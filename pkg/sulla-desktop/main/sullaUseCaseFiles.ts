@@ -35,7 +35,7 @@ const ROOT = 'Use Cases';
 const OWNER_HOME_AREA = 'sulla';
 const TYPES = ['agents', 'skills', 'workflows', 'functions', 'recipes'] as const;
 type UseCaseType = typeof TYPES[number];
-type FilesRow = { id:string; path:string; published_version_id?:string|null; publishedVersionId?:string|null; deleted_at?:string|null };
+type FilesRow = { id:string; path:string; current_version_id?:string; published_version_id?:string|null; publishedVersionId?:string|null; deleted_at?:string|null };
 type Request = (endpoint:string, init?:RequestInit) => Promise<Response>;
 
 let activeUseCaseFiles: SullaUseCaseFiles | undefined;
@@ -174,12 +174,12 @@ export class SullaUseCaseFiles {
     return files;
   }
 
-  private async ingestPublished(collectionId:string, path:string, body:Buffer):Promise<void> {
+  private async ingestPublished(collectionId:string, path:string, body:Buffer, baseVersionId?:string):Promise<void> {
     const hash = crypto.createHash('sha256').update(body).digest('hex');
     const query = new URLSearchParams({ collectionId, path });
     const payload = new ArrayBuffer(body.byteLength); new Uint8Array(payload).set(body);
     const endpoint = `/v1/local/system-areas/ingest?${ query }`;
-    const ingested = await this.requestFiles(endpoint, { method:'PUT', headers:{ 'content-type':'application/octet-stream', 'x-sulla-source-hash':hash }, body:payload });
+    const ingested = await this.requestFiles(endpoint, { method:'PUT', headers:{ 'content-type':'application/octet-stream', 'x-sulla-source-hash':hash, ...(baseVersionId ? { 'x-sulla-files-base-version':baseVersionId } : {}) }, body:payload });
     if (!ingested.ok) throw new Error(`Files request ${ endpoint } failed (${ ingested.status }): ${ await ingested.text() }`);
     const row = await ingested.json() as { id:string; current_version_id:string };
     const published = await this.requestFiles(`/v1/files/${ encodeURIComponent(row.id) }/versions/${ encodeURIComponent(row.current_version_id) }/publish`, { method:'POST', body:json({ comment:'Initial Postgres use-case export' }) });
@@ -224,7 +224,8 @@ export class SullaUseCaseFiles {
         ? { kind:'agent' as const, manifest:await (await import('./marketplace/localAgentPackages')).exportLocalAgentPackage(item.slug, { includeModelTiers:true }), files:{} }
         : await readDatabaseArtifact(item.kind, item.slug);
       for (const [name, stored] of Object.entries(this.packageFiles(artifact))) {
-        await this.ingestPublished(collectionId, `${ ROOT }/${ typeFor(item.kind) }/${ item.slug }/${ name }`, bytes(stored));
+        const path = `${ ROOT }/${ typeFor(item.kind) }/${ item.slug }/${ name }`;
+        await this.ingestPublished(collectionId, path, bytes(stored), existing.find(file => file.path === path)?.current_version_id);
       }
     }
     await postgresClient.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW(),last_error=NULL WHERE singleton=TRUE');
@@ -299,16 +300,17 @@ export class SullaUseCaseFiles {
         const title = rename && metadata.title === rename[2] ? rename[3] : metadata.title;
         const profileChoice = spec.modelChoice?.mode === 'class' ? spec.modelChoice : spec.config?.modelChoice;
         const category = profileChoice?.mode === 'class' ? new AgentModelCategoryPolicy().resolve({ choice: profileChoice, slug }) : null;
+        // A missing value preserves the row at conflict time, not the pre-transaction snapshot.
         const registered = await client.query(`INSERT INTO agent_definitions(id,slug,name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,model_priority,version,status,enabled,config,prompt_content,goals_content,prompt_files,provider,model,model_slot,source_kind,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door,use_case_file_id,use_case_version_id,agent_awareness,model_choice)
-          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]','1.0.0','production',TRUE,$10,$5,$11,$12,$13,NULL,$14,'local',$15,$16,$17,$18,$19,$20,$21,$22,$23,COALESCE($24,TRUE),$25)
-          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=TRUE,config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,when_to_call=EXCLUDED.when_to_call,when_not_to_call=EXCLUDED.when_not_to_call,send=EXCLUDED.send,returns=EXCLUDED.returns,cost_tier=EXCLUDED.cost_tier,can_call=EXCLUDED.can_call,front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),updated_at=NOW()` }
+          VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]','1.0.0','production',COALESCE($26,TRUE),$10,$5,$11,$12,$13,NULL,$14,'local',$15,$16,$17,$18,$19,$20,$21,$22,$23,COALESCE($24,TRUE),$25)
+          ${ !observedAgent ? 'ON CONFLICT DO NOTHING' : `ON CONFLICT(slug) DO UPDATE SET name=EXCLUDED.name,description=EXCLUDED.description,system_prompt=EXCLUDED.system_prompt,soul_content=EXCLUDED.soul_content,allowed_tools=EXCLUDED.allowed_tools,skill_refs=EXCLUDED.skill_refs,routine_refs=EXCLUDED.routine_refs,status='production',enabled=COALESCE($26,agent_definitions.enabled),config=EXCLUDED.config,prompt_content=EXCLUDED.prompt_content,goals_content=EXCLUDED.goals_content,prompt_files=EXCLUDED.prompt_files,provider=EXCLUDED.provider,model=NULL,model_slot=EXCLUDED.model_slot,when_to_call=EXCLUDED.when_to_call,when_not_to_call=EXCLUDED.when_not_to_call,send=EXCLUDED.send,returns=EXCLUDED.returns,cost_tier=EXCLUDED.cost_tier,can_call=EXCLUDED.can_call,front_door=COALESCE(agent_definitions.front_door,EXCLUDED.front_door),use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,agent_awareness=COALESCE($24,agent_definitions.agent_awareness),updated_at=NOW()` }
           ${ !observedAgent ? '' : `WHERE agent_definitions.id=EXCLUDED.id
-            AND agent_definitions.source_kind=$26
-            AND agent_definitions.use_case_file_id IS NOT DISTINCT FROM $27
-            AND agent_definitions.use_case_version_id IS NOT DISTINCT FROM $28
+            AND agent_definitions.source_kind=$27
+            AND agent_definitions.use_case_file_id IS NOT DISTINCT FROM $28
+            AND agent_definitions.use_case_version_id IS NOT DISTINCT FROM $29
             AND NOT COALESCE(agent_definitions.config @> '{"removedFromEditor":true}'::jsonb,FALSE)` }
           RETURNING id`,
-        [agentId,slug,title,metadata.description??'',spec.prompt,spec.soul??'',strings(spec.tools),strings(spec.skills),strings(spec.routines),json(spec.config??{}),spec.goals??'',json(spec.promptFiles??{}),spec.provider??null,agentModelSlot(spec.modelSlot,spec.model),directory.whenToCall??'',directory.whenNotToCall??'',directory.send??'',directory.returns??'',directory.costTier??null,strings(directory.canCall),typeof directory.frontDoor==='boolean'?directory.frontDoor:null,anchor.id,versionId,typeof spec.agentAwareness==='boolean'?spec.agentAwareness:null,category ? json(category) : null,...(observedAgent ? [observedAgent.source_kind,observedAgent.use_case_file_id,observedAgent.use_case_version_id] : [])]);
+        [agentId,slug,title,metadata.description??'',spec.prompt,spec.soul??'',strings(spec.tools),strings(spec.skills),strings(spec.routines),json(spec.config??{}),spec.goals??'',json(spec.promptFiles??{}),spec.provider??null,agentModelSlot(spec.modelSlot,spec.model),directory.whenToCall??'',directory.whenNotToCall??'',directory.send??'',directory.returns??'',directory.costTier??null,strings(directory.canCall),typeof directory.frontDoor==='boolean'?directory.frontDoor:null,anchor.id,versionId,typeof spec.agentAwareness==='boolean'?spec.agentAwareness:null,category ? json(category) : null,spec.enabled??null,...(observedAgent ? [observedAgent.source_kind,observedAgent.use_case_file_id,observedAgent.use_case_version_id] : [])]);
         if (!registered.rows.length || String(registered.rows[0]?.id ?? '') !== agentId) {
           throw new Error(`agents/${ slug } ${ pending ? 'was registered concurrently' : 'changed during activation' }; the newer definition was preserved`);
         }

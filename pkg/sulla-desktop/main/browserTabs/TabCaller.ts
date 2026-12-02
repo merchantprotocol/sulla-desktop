@@ -12,9 +12,11 @@
 // human is looking at.
 
 import type { TabOwner } from './TabRegistry';
+import { randomUUID } from 'node:crypto';
 
 export class TabCaller {
   readonly owner?: TabOwner;
+  private readonly callId = randomUUID();
 
   constructor(readonly threadId: string, owner?: TabOwner) {
     if (owner) this.owner = { ...owner };
@@ -27,19 +29,25 @@ export class TabCaller {
     const threadId = (typeof thread === 'string' || typeof thread === 'number') && String(thread).trim()
       ? String(thread).trim()
       : 'default';
-    return new TabCaller(threadId, owner);
+    const contextualOwner = metadata.__browserTabOwner;
+    const boundOwner = owner ?? (
+      contextualOwner && typeof contextualOwner === 'object' &&
+      (contextualOwner as TabOwner).kind === 'graph' &&
+      typeof (contextualOwner as TabOwner).sessionId === 'string'
+        ? contextualOwner as TabOwner
+        : undefined
+    );
+    return new TabCaller(threadId, boundOwner);
   }
 
-  /**
-   * A sessionless caller (no thread, no graph owner). Every such caller
-   * shares one key, so it has no tab of its own to remember.
-   */
+  /** A sessionless caller gets a per-invocation key, never a cross-call identity. */
   get anonymous(): boolean {
     return !this.owner && this.threadId === 'default';
   }
 
   /** Stable identity: the graph owner when bound, otherwise the thread. */
   get key(): string {
-    return this.owner ? `${ this.owner.kind }:${ this.owner.sessionId }` : `thread:${ this.threadId }`;
+    if (this.owner) return `${ this.owner.kind }:${ this.owner.sessionId }`;
+    return this.anonymous ? `call:${ this.callId }` : `thread:${ this.threadId }`;
   }
 }

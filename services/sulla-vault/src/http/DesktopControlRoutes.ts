@@ -10,7 +10,7 @@ import { isTransientDbError, warnDatabaseUnavailable } from '../db.js';
 import type { VaultFilesKeyBundleAuthority } from '../filesKeyBundleAuthority.js';
 import { createFilesKeyBundleRouter } from '../filesKeyBundleRoutes.js';
 import type { LocalVaultAuthority } from '../localAuthority.js';
-import type { PostgresVaultHealthRepository } from '../repositories/PostgresVaultHealthRepository.js';
+import type { VaultHealthCheck } from '../health/VaultHealthCheck.js';
 import type { VaultRequestInput } from './VaultRequestInput.js';
 
 /**
@@ -22,7 +22,7 @@ export class DesktopControlRoutes {
     private readonly config: VaultConfig,
     private readonly localAuthority: LocalVaultAuthority,
     private readonly filesKeyBundleAuthority: VaultFilesKeyBundleAuthority,
-    private readonly health: PostgresVaultHealthRepository,
+    private readonly health: VaultHealthCheck,
     private readonly input: VaultRequestInput,
     private readonly buildCommitSha = 'unknown',
   ) {}
@@ -33,7 +33,7 @@ export class DesktopControlRoutes {
 
     app.get('/healthz', async(_request, response) => {
       try {
-        await health.ping();
+        await health.check();
       } catch (error) {
         // Report unhealthy while Postgres is down; keep the process (and logs) calm.
         if (!isTransientDbError(error)) throw error;

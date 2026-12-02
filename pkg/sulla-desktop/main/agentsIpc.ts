@@ -42,6 +42,7 @@ import { DEFAULT_AGENT_RUN_LOCATION } from '@pkg/agent/database/models/AgentDefi
 import type { ActiveAgent } from '@pkg/agent/services/ActiveAgentsRegistry';
 import { getDatabaseReadGuard } from './DatabaseReadGuard';
 import { debugErrorService } from './DebugErrorService';
+import type { TeamDirectoryEntry } from '../shared/teamDirectory';
 import {
   validateAgentDefinitionId,
   validateAgentEditorCreateInput,
@@ -269,16 +270,24 @@ const agentStatePublisher = new AgentStatePublisher(agentJobProvider.states, age
 const strandedManagerLifecycle = new StrandedManagerLifecycle(agentJobProvider.stranded, app);
 
 /** `strict` callers are told when the database is unreachable instead of receiving an empty list. */
-export interface AgentDefinitionsListOptions { strict?: boolean }
+export interface AgentDefinitionsListOptions { strict?: boolean; teams?: boolean }
 export const AGENT_DEFINITIONS_UNAVAILABLE = 'Agent definitions are temporarily unavailable while the database reconnects.';
 
-export async function listAgentDefinitions(options: AgentDefinitionsListOptions = {}): Promise<AgentDefinitionResponse[]> {
+export function listAgentDefinitions(options: { strict?: boolean; teams: true }): Promise<TeamDirectoryEntry[]>;
+export function listAgentDefinitions(options?: { strict?: boolean; teams?: false }): Promise<AgentDefinitionResponse[]>;
+export function listAgentDefinitions(options?: AgentDefinitionsListOptions): Promise<AgentDefinitionResponse[] | TeamDirectoryEntry[]>;
+export async function listAgentDefinitions(options: AgentDefinitionsListOptions = {}): Promise<AgentDefinitionResponse[] | TeamDirectoryEntry[]> {
   const { agentDefinitionService } = await import('@pkg/agent/services/AgentDefinitionService');
   // [] while the database is still starting; Studio Agents reloads on `database:available`.
   // A strict caller keeping a loaded catalog gets an error instead, never a false empty list.
-  const strict = options?.strict === true;
+  const teams = options?.teams === true;
+  const strict = teams || options?.strict === true;
   const definitions = await getDatabaseReadGuard().run<Awaited<ReturnType<typeof agentDefinitionService.list>> | null>('agent-definitions:list', () => agentDefinitionService.list(), strict ? null : []);
   if (definitions === null) throw new Error(AGENT_DEFINITIONS_UNAVAILABLE);
+  if (teams) {
+    const { TeamDirectoryProjection } = await import('./TeamDirectoryProjection');
+    return new TeamDirectoryProjection().project(definitions);
+  }
   return definitions.filter(a => a.status !== 'archive').map(a => ({
     id:                 a.id,
     slug:               a.slug,

@@ -58,8 +58,8 @@ export class PublishApprovalSettlement {
   ) {}
 
   isPublishApproval(record: DecisionRecord): boolean {
-    return record.kind === 'approval' && typeof record.payload?.filesPublishRequestId === 'string'
-      && record.payload.filesPublishRequestId.length > 0;
+    return record.kind === 'approval' && (Boolean(record.payload?.publishBatch)
+      || (typeof record.payload?.filesPublishRequestId === 'string' && record.payload.filesPublishRequestId.length > 0));
   }
 
   /** Create a durable publish approval and supersede older drafts of that file that were never published. */

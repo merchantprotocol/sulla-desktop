@@ -17,7 +17,7 @@ interface OutboxRow { decision_id: string; channel: string; thread_id: string; k
  * answerable one) or an approval that is pending and not past its deadline.
  * Settled, dismissed and expired-approval history is never put back in chat.
  */
-const LIVE_DECISION = `d.status NOT IN ('answered','approved','denied') AND COALESCE(d.record->>'attention','') NOT IN ('dismissed','answered') AND
+const LIVE_DECISION = `d.record#>'{payload,publishBatch}' IS NULL AND d.status NOT IN ('answered','approved','denied') AND COALESCE(d.record->>'attention','') NOT IN ('dismissed','answered') AND
   ((d.record->>'kind'='question' AND (d.record->>'attention'='active' OR d.status IN ('pending','deferred'))) OR
    (d.record->>'kind'='approval' AND d.status IN ('pending','deferred') AND COALESCE((d.record->>'expiresAt')::bigint, 0) > $1))`;
 
@@ -32,8 +32,9 @@ export class DecisionChatCardOutboxRepository {
   constructor(private readonly client: OutboxQueryClient) {}
 
   async undelivered(threadId?: string, limit = 200): Promise<DecisionChatCard[]> {
+    const scope = threadId === undefined ? '' : 'AND thread_id = $2';
     const rows = await this.client.query<OutboxRow>(`SELECT decision_id, channel, thread_id, kind, card FROM decision_chat_cards
-      WHERE delivered_at IS NULL AND ($1::text IS NULL OR thread_id = $1) ORDER BY created_at ASC LIMIT $2`, [threadId ?? null, limit]);
+      WHERE delivered_at IS NULL ${ scope } ORDER BY created_at ASC LIMIT $1`, threadId === undefined ? [limit] : [limit, threadId]);
     return rows.map(row => ({ decisionId: row.decision_id, channel: row.channel, threadId: row.thread_id, kind: row.kind, card: row.card }));
   }
 

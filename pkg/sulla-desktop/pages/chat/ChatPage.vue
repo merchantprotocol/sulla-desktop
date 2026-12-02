@@ -197,7 +197,7 @@ import {
 import { findModel }             from './services/ModelRegistry';
 
 import { RestoringThreadPersister } from './services/RestoringThreadPersister';
-import { ThreadDbRestore }          from './services/ThreadDbRestore';
+import { PENDING_THREAD_RESTORE, ThreadDbRestore } from './services/ThreadDbRestore';
 import { LocalStoragePersister } from './services/LocalStoragePersister';
 import { PersonaAdapter }        from './services/PersonaAdapter';
 
@@ -325,18 +325,14 @@ let startedNewThread = false;
 // Set by initController when this tab's thread must be restored from the
 // database under its own id (see ThreadDbRestore).
 let restoreId: ThreadId | null = null;
-// Set once the human picks Default, a model or an agent in this tab. A slower
-// restore must not replace that newer choice with the saved one.
-let humanSelectedModel = false;
-
-/** Merge the restored DB copy into the open chat, keeping a model the human picked meanwhile. */
+/**
+ * Merge the restored DB copy into the open chat. The controller keeps the
+ * settings a person changed during the read (it records them at the human
+ * action), so the selector only follows the merged thread's pin.
+ */
 function adoptRestoredThread(state: ThreadState): void {
-  const pick = humanSelectedModel
-    ? { model: controller.model.value, providerId: controller.thread.value.providerId ?? null, agentId: controller.thread.value.agentId ?? null }
-    : null;
   controller.adoptRestoredState(state);
-  if (pick) controller.selectForChat(pick.model, pick.providerId, pick.agentId);
-  else restoreSelectorFromThread();
+  restoreSelectorFromThread();
 }
 
 // Same bounded retry as ThreadDbRestore. A failure keeps the cached tail and the
@@ -420,12 +416,11 @@ const modelSelector   = new AgentModelSelectorController({
   modelName:   _modelName,
   modelMode:   _modelMode,
   onSelectForChat: ({ providerId, modelId, agentId, label }) => {
-    humanSelectedModel = true;
     const known = findModel(modelId);
     const selected = modelId
       ? known ?? { id: modelId, name: label || modelId, tier: 'hosted' as const, ctx: '' }
       : { id: '', name: 'Default', tier: 'hosted' as const, ctx: '' };
-    controller.selectForChat(selected, providerId || null, agentId);
+    controller.selectForChatByHuman(selected, providerId || null, agentId);
   },
 });
 controller.agentModelOf = agentId => modelSelector.agentOptions.value.find(agent => agent.slug === agentId)?.model;
@@ -467,6 +462,8 @@ watch(
 // Provide so every descendant can call `useChatController()`.
 const reportingLevel = ref<ReportingLevel>('info');
 provide(ChatControllerKey, controller);
+// The composer's remote session waits for this restore before it binds or sends.
+provide(PENDING_THREAD_RESTORE, restore);
 provide(ThreadRegistryKey, registry);
 provide(ModelSelectorKey,  modelSelector);
 const traceDisclosure = new TraceDisclosureController();
@@ -1039,7 +1036,7 @@ watch(
   () => tabs.find(t => t.id === props.tabId)?.customTitle,
   (name) => {
     if (!props.tabId || !name) return;
-    if (name !== controller.thread.value.title) controller.renameThread(name);
+    if (name !== controller.thread.value.title) controller.renameByHuman(name);
     updateTab(props.tabId, { customTitle: undefined });
   },
   { immediate: true },

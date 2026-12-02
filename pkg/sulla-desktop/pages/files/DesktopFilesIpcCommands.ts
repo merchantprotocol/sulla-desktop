@@ -59,7 +59,7 @@ export abstract class DesktopFilesIpcCommands {
     if (paths.some(value => !value)) throw new Error('Sulla could not read one or more dropped files. Use Choose files instead.');
     return this.uploadPaths(paths, destination);
   }
-  updateFolderDescription(folderId:string, description:string, namingHint?:string):Promise<void> { return this.ipc.invoke('files-ui:update-folder-description', { folderId, description, namingHint }) }
+  updateFolderDescription(folderId:string, expectedRevision:string, description:string, namingHint?:string):Promise<void> { return this.ipc.invoke('files-ui:update-folder-description', { folderId, expectedRevision, description, namingHint }) }
   setCollectionCloudSync(collectionId:string, enabled:boolean):Promise<void> { return this.ipc.invoke('files-ui:set-collection-cloud-sync', { collectionId, enabled }) }
   async setCloudBackup(collectionId:string, enabled:boolean):Promise<void> { await this.ipc.invoke('files-ui:set-cloud-backup', { collectionId, enabled }) }
   listCloudCollections():Promise<{ collectionId:string; bytes:number; updatedAt:string }[]> { return this.ipc.invoke('files-ui:cloud-collections') }

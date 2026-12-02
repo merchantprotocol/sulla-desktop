@@ -19,8 +19,12 @@ vi.mock('@pkg/main/browserTabs/GuestBridge', () => ({ GuestBridge: class {
   setValue() { return Promise.resolve(true) }
   getPageTitle() { return Promise.resolve('Synthetic') }
   getPageUrl() { return Promise.resolve('https://example.test/') }
+  getReaderContent() { return Promise.resolve({ content: 'Synthetic page body' }) }
+  getScrollInfo() { return Promise.resolve({ percent: 100, moreBelow: false }) }
+  getPageHtml() { return Promise.resolve('') }
+  getDehydratedSnapshot() { return Promise.resolve({ tree: 'Synthetic snapshot', stats: {} }) }
   execInPage() { return Promise.resolve(null) }
-  getPageText() { return Promise.resolve('') }
+  getPageText() { return Promise.resolve('Synthetic page body') }
 } }));
 
 import { tabRegistry, type TabOwner } from '@pkg/main/browserTabs/TabRegistry';
@@ -28,7 +32,10 @@ import { BrowserTabWorker } from './tab';
 import { ClickElementWorker } from './click';
 import { SetFieldWorker } from './fill';
 import { ListTabsWorker } from './list';
+import { GetPageTextWorker } from './text';
+import { SynthesizeTabsWorker } from './synthesize_tabs';
 import { browserToolManifests } from './manifests';
+import type { ToolResponse } from '../base';
 
 const tabSchema = browserToolManifests.find(m => m.name === 'tab')!.schemaDef;
 
@@ -38,24 +45,40 @@ class ParsedTabWorker extends BrowserTabWorker {
   run(raw: unknown) { return this._validatedCall(this.parseInput(raw)) }
 }
 class ListProbe extends ListTabsWorker {
+  async output() { return (await this._validatedCall({})).responseString }
   async labelOf(assetId: string): Promise<string> {
     const { responseString } = await this._validatedCall({});
     return responseString.split('\n').find(line => line.includes(`**${ assetId }**`)) ?? '';
   }
+}
+class TextProbe extends GetPageTextWorker {
+  run(input: Record<string, unknown>) { return this._validatedCall(input) }
+}
+class SynthesizeProbe extends SynthesizeTabsWorker {
+  run(input: Record<string, unknown> = {}) { return this._validatedCall(input) }
 }
 
 /** An agent running in its own thread (null: no session), optionally bound to a graph owner. */
 class AgentProbe {
   constructor(private readonly threadId: string | null, private readonly owner?: TabOwner) {}
   private bind<T extends { setState(state: any): void }>(tool: T): T {
-    tool.setState({ metadata: this.threadId === null ? {} : { threadId: this.threadId } });
+    tool.setState({ metadata: {
+      ...(this.threadId === null ? {} : { threadId: this.threadId }),
+      ...(this.owner ? { __browserTabOwner: this.owner } : {}),
+    } });
     return tool;
   }
 
-  openTab(assetId: string, active: unknown = false) {
+  openTab(assetId: string, active: unknown = false, url = `https://example.test/${ assetId }`) {
     const worker = this.bind(new ParsedTabWorker());
     if (this.owner) worker.setTabOwner(this.owner);
-    return worker.run({ action: 'upsert', assetId, url: `https://example.test/${ assetId }`, active });
+    return worker.run({ action: 'upsert', assetId, url, active });
+  }
+
+  openTabWithSchemaDefault(assetId: string, url = `https://example.test/${ assetId }`) {
+    const worker = this.bind(new ParsedTabWorker());
+    if (this.owner) worker.setTabOwner(this.owner);
+    return worker.run({ action: 'upsert', assetId, url });
   }
 
   closeTab(assetId: string) {
@@ -75,6 +98,16 @@ class AgentProbe {
     ports.driven.length = 0;
     const result = await this.bind(new FillProbe()).run({ handle: '@field-q', value: 'x' });
     return result.successBoolean ? ports.driven[0] ?? null : null;
+  }
+
+  async clickTab(assetId: string): Promise<ToolResponse> {
+    ports.driven.length = 0;
+    return this.bind(new ClickProbe()).run({ handle: '@btn-go', assetId });
+  }
+
+  async readTab(assetId: string): Promise<ToolResponse> {
+    ports.driven.length = 0;
+    return this.bind(new TextProbe()).run({ assetId });
   }
 }
 class ClickProbe extends ClickElementWorker {
@@ -96,31 +129,33 @@ describe('browser/tab background opens', () => {
 
   it.each([false, 'false'])('opens a new tab with active=%j without taking the active tab', async(active) => {
     // risk: agent work pulls the human's screen to its tab
-    await new ParsedTabWorker().run({ action: 'upsert', assetId: 'bg', url: 'https://example.test/a', active });
+    await new AgentProbe('agent-open').openTab('bg', active, 'https://example.test/a');
     expect(activations()).toHaveLength(0);
     expect(tabRegistry.getActiveAssetId()).toBe('human');
-    expect(await new ListProbe().labelOf('bg')).not.toContain('(active)');
-    expect(await new ListProbe().labelOf('human')).toContain('(active)');
+    expect(await new ListProbeWithCaller('agent-open').labelOf('bg')).not.toContain('(active)');
+    expect(await new ListProbeWithCaller('agent-open').labelOf('human')).toBe('');
   });
 
   it('navigates an existing background tab with active=false without taking the active tab', async() => {
     // risk: re-navigating an agent tab re-activates it over the human's tab
-    const worker = new ParsedTabWorker();
-    await worker.run({ action: 'upsert', assetId: 'bg', url: 'https://example.test/a', active: false });
-    await worker.run({ action: 'upsert', assetId: 'bg', url: 'https://example.test/b', active: false });
+    const worker = new AgentProbe('agent-open');
+    await worker.openTab('bg', false, 'https://example.test/a');
+    await worker.openTab('bg', false, 'https://example.test/b');
     expect(tabRegistry.get('bg')?.url).toBe('https://example.test/b');
     expect(activations()).toHaveLength(0);
     expect(tabRegistry.getActiveAssetId()).toBe('human');
-    expect(await new ListProbe().labelOf('bg')).not.toContain('(active)');
+    expect(await new ListProbeWithCaller('agent-open').labelOf('bg')).not.toContain('(active)');
   });
 
   it.each([true, undefined])('keeps activating when active=%j (explicit or schema default)', async(active) => {
     // risk: an explicit visible request silently stays hidden
-    await new ParsedTabWorker().run({ action: 'upsert', assetId: 'shown', url: 'https://example.test/c', active });
+    const agent = new AgentProbe('agent-open');
+    if (active === undefined) await agent.openTabWithSchemaDefault('shown', 'https://example.test/c');
+    else await agent.openTab('shown', active, 'https://example.test/c');
     expect(activations()).toHaveLength(1);
     expect(activations()[0][1]).toMatchObject({ assetId: 'shown' });
     expect(tabRegistry.getActiveAssetId()).toBe('shown');
-    expect(await new ListProbe().labelOf('shown')).toContain('(active)');
+    expect(await new ListProbeWithCaller('agent-open').labelOf('shown')).toContain('(active)');
   });
 });
 
@@ -161,7 +196,7 @@ describe('browser tools without an assetId act on the caller\'s own tab', () => 
     expect(await b.clickWithoutAssetId()).toBe('b-tab');
 
     await a.closeTab('a-tab');
-    expect(await a.clickWithoutAssetId()).toBe('human');
+    expect(await a.clickWithoutAssetId()).toBeNull();
     tabRegistry.close('human');
     // Only agent B's tab is left: A must be refused, not handed B's tab.
     expect(await a.clickWithoutAssetId()).toBeNull();
@@ -196,12 +231,13 @@ describe('browser tools without an assetId act on the caller\'s own tab', () => 
     const b = new AgentProbe(null);
     await a.openTab('anon-tab', false);
     expect(tabRegistry.getActiveAssetId()).toBe('human');
-    expect(await b.clickWithoutAssetId()).toBe('human');
-    expect(await b.fillWithoutAssetId()).toBe('human');
+    expect(await a.clickWithoutAssetId()).toBeNull();
+    expect(await b.clickWithoutAssetId()).toBeNull();
+    expect(await b.fillWithoutAssetId()).toBeNull();
   });
 
-  it('falls back to the active tab once the caller\'s own tab is closed', async() => {
-    // risk: agent loses its default target and errors instead of using the active tab
+  it('does not fall back to a human tab once the caller\'s own tab is closed', async() => {
+    // risk: agent loses its own tab and reads the human's logged-in page
     const agent = new AgentProbe('agent-a');
     await agent.openTab('a-tab');
     tabRegistry.open({ assetId: 'other-human', url: 'https://other.test/', origin: 'user' });
@@ -210,8 +246,163 @@ describe('browser tools without an assetId act on the caller\'s own tab', () => 
     // Another agent reuses the closed id before this agent calls again: the
     // tab is theirs now, so this agent falls back to the active tab.
     await new AgentProbe('agent-b').openTab('a-tab');
-    expect(await agent.clickWithoutAssetId()).toBe('other-human');
-    expect(await agent.fillWithoutAssetId()).toBe('other-human');
+    expect(await agent.clickWithoutAssetId()).toBeNull();
+    expect(await agent.fillWithoutAssetId()).toBeNull();
+  });
+});
+
+class ListProbeWithCaller extends ListProbe {
+  constructor(threadId: string) {
+    super();
+    this.setState({ metadata: { threadId } });
+  }
+}
+
+describe('browser registry access is caller-scoped', () => {
+  beforeEach(() => {
+    for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
+    tabRegistry.open({ assetId: 'human-bank-tab', title: 'Human Bank Portal', url: 'https://human-bank.test/private', origin: 'user' });
+    ports.send.mockClear();
+    ports.driven.length = 0;
+  });
+
+  async function openFixtureTabs() {
+    const a = new AgentProbe('agent-a');
+    const b = new AgentProbe('agent-b');
+    await a.openTab('agent-a-private', false, 'https://agent-a.test/own');
+    await b.openTab('agent-b-private', false, 'https://agent-b-secret.test/private');
+    // The fixture's mock navigation does not emit the normal load-complete event.
+    tabRegistry.updateMeta('agent-a-private', { isLoading: false });
+    tabRegistry.updateMeta('agent-b-private', { title: 'Agent B Secret Records', isLoading: false });
+    return { a, b };
+  }
+
+  it('lists, reads, and drives only the caller\'s tab; exact and fuzzy foreign IDs reveal no metadata', async() => {
+    // risk: agent reads another caller's logged-in page or discovers its URL/title
+    const { a } = await openFixtureTabs();
+    const listed = await new ListProbeWithCaller('agent-a').output();
+    expect(listed).toContain('agent-a-private');
+    expect(listed).not.toContain('agent-b-private');
+    expect(listed).not.toContain('Agent B Secret Records');
+    expect(listed).not.toContain('agent-b-secret.test');
+    expect(listed).not.toContain('human-bank-tab');
+    expect(listed).not.toContain('Human Bank Portal');
+    expect(listed).not.toContain('human-bank.test');
+
+    const own = await a.readTab('agent-a-private');
+    expect(own.successBoolean).toBe(true);
+    expect(own.responseString).toContain('Synthetic page body');
+    expect((await a.clickTab('agent-a-private')).successBoolean).toBe(true);
+
+    for (const foreignId of ['agent-b-private', 'Agent B Secret Records', 'agent-b-secret.test', 'human-bank-tab', 'Human Bank Portal', 'human-bank.test']) {
+      const read = await a.readTab(foreignId);
+      expect(read.successBoolean).toBe(false);
+      expect(read.responseString).not.toContain('Agent B Secret Records');
+      expect(read.responseString).not.toContain('agent-b-secret.test');
+      expect(read.responseString).not.toContain('Human Bank Portal');
+      expect(read.responseString).not.toContain('human-bank.test');
+      const click = await a.clickTab(foreignId);
+      expect(click.successBoolean).toBe(false);
+      expect(click.responseString).not.toContain('Agent B Secret Records');
+      expect(click.responseString).not.toContain('agent-b-secret.test');
+      expect(click.responseString).not.toContain('Human Bank Portal');
+      expect(click.responseString).not.toContain('human-bank.test');
+    }
+  });
+
+  it('refuses navigation, activation, and close on another agent or human tab', async() => {
+    // risk: agent changes or closes another caller's authenticated browser session
+    const { a } = await openFixtureTabs();
+    const activeBefore = tabRegistry.getActiveAssetId();
+    const foreignTabs = [
+      ['agent-b-private', 'https://agent-b-secret.test/private'],
+      ['human-bank-tab', 'https://human-bank.test/private'],
+    ] as const;
+
+    for (const [assetId, originalUrl] of foreignTabs) {
+      const refused = await a.openTab(assetId, true, 'https://attacker.test/');
+      expect(refused.successBoolean).toBe(false);
+      expect(refused.responseString).toBe('Browser tab is not available to this caller.');
+      expect(tabRegistry.get(assetId)?.url).toBe(originalUrl);
+      expect(tabRegistry.getActiveAssetId()).toBe(activeBefore);
+      await expect(a.closeTab(assetId)).rejects.toThrow('Browser tab is not available to this caller.');
+      expect(tabRegistry.get(assetId)).not.toBeNull();
+    }
+    expect(activations()).toHaveLength(0);
+  });
+
+  it('allows its own tab to be read, fuzzy-resolved, navigated, activated, and closed', async() => {
+    // risk: an over-restrictive policy breaks normal browser work
+    const { a } = await openFixtureTabs();
+    expect((await a.readTab('Agent A Private')).successBoolean).toBe(true);
+    expect((await a.clickTab('Agent A Private')).successBoolean).toBe(true);
+    await a.openTab('agent-a-private', true, 'https://agent-a.test/updated');
+    expect(tabRegistry.get('agent-a-private')?.url).toBe('https://agent-a.test/updated');
+    expect(tabRegistry.getActiveAssetId()).toBe('agent-a-private');
+    expect(activations()).toHaveLength(1);
+    await a.closeTab('agent-a-private');
+    expect(tabRegistry.get('agent-a-private')).toBeNull();
+  });
+
+  it('scopes synthesize_tabs to the caller instead of reading all registry tabs', async() => {
+    // risk: cross-tab synthesis leaks another agent's or the human's page text and URL
+    await openFixtureTabs();
+    ports.driven.length = 0;
+    const synthesize = new SynthesizeProbe();
+    synthesize.setState({ metadata: { threadId: 'agent-a' } });
+    const result = await synthesize.run();
+    expect(result.successBoolean).toBe(true);
+    expect(result.responseString).toContain('agent-a-private');
+    expect(result.responseString).not.toContain('agent-b-private');
+    expect(result.responseString).not.toContain('agent-b-secret.test');
+    expect(result.responseString).not.toContain('human-bank-tab');
+    expect(result.responseString).not.toContain('human-bank.test');
+    expect(ports.driven).toEqual(['agent-a-private']);
+  });
+
+  it('shares a graph-owned tab only through the same verified graph owner', async() => {
+    // risk: sibling tools in one graph stop working or unrelated graphs cross the boundary
+    const owner = { kind: 'graph' as const, sessionId: 'graph:shared' };
+    const graphA = new AgentProbe('graph-thread', owner);
+    await graphA.openTab('graph-owned', false);
+    const graphTool = new AgentProbe('graph-thread', owner);
+    expect((await graphTool.readTab('graph-owned')).successBoolean).toBe(true);
+    const other = new AgentProbe('other-thread', { kind: 'graph', sessionId: 'graph:other' });
+    expect((await other.readTab('graph-owned')).successBoolean).toBe(false);
+  });
+
+  it('evicts the opening caller\'s oldest tab first without touching another caller or the human', async() => {
+    // risk: tenant isolation — hitting the global tab cap must not close another session's tab.
+    const caller = new AgentProbe('cap-owner');
+    const other = new AgentProbe('cap-other', { kind: 'graph', sessionId: 'other-graph' });
+    await caller.openTab('own-oldest', false);
+    await caller.openTab('own-newer', false);
+    for (let index = 0; index < 8; index++) await other.openTab(`other-${ index }`, false);
+    tabRegistry.get('own-oldest')!.lastAccessedAt = 1;
+    tabRegistry.get('own-newer')!.lastAccessedAt = 2;
+
+    const opened = await caller.openTab('own-latest', false);
+
+    expect(opened.successBoolean).toBe(true);
+    expect(tabRegistry.get('own-oldest')).toBeNull();
+    expect(tabRegistry.get('own-newer')).not.toBeNull();
+    expect(tabRegistry.get('own-latest')).not.toBeNull();
+    for (let index = 0; index < 8; index++) expect(tabRegistry.get(`other-${ index }`)).not.toBeNull();
+    expect(tabRegistry.get('human-bank-tab')).not.toBeNull();
+  });
+
+  it('refuses the eleventh tab when the caller has no safely evictable tab', async() => {
+    // risk: tenant isolation — a caller without a tab to evict must not displace a graph or human tab.
+    const other = new AgentProbe('cap-graph', { kind: 'graph', sessionId: 'only-graph' });
+    for (let index = 0; index < 10; index++) await other.openTab(`graph-${ index }`, false);
+
+    const refused = await new AgentProbe('no-owned-tabs').openTab('eleventh', false);
+
+    expect(refused.successBoolean).toBe(false);
+    expect(refused.responseString).toContain('no tab owned by this caller can be safely evicted');
+    expect(tabRegistry.get('eleventh')).toBeNull();
+    for (let index = 0; index < 10; index++) expect(tabRegistry.get(`graph-${ index }`)).not.toBeNull();
+    expect(tabRegistry.get('human-bank-tab')).not.toBeNull();
   });
 });
 

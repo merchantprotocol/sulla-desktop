@@ -4,14 +4,17 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ClientRequest, IncomingMessage } from 'node:http';
+import { Transform, type Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import https from 'node:https';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as retryDelay } from 'node:timers/promises';
 
 import type { BrokerExecuteResponse } from '../contracts.js';
 import { pinnedAddressesLookup, pinnedLookup, type PinnedAddress } from '../pinnedLookup.js';
 import {
   describeUpstreamError, familySummary, formatUpstreamFailureLog, isReconnectableUpstreamError, retryAddressOrder,
-  UPSTREAM_CONNECT_TIMEOUT_MS, UPSTREAM_FIRST_ATTEMPT_FAMILY_TIMEOUT_MS, UPSTREAM_MAX_ATTEMPTS,
+  UPSTREAM_FIRST_ATTEMPT_FAMILY_TIMEOUT_MS, UPSTREAM_MAX_ATTEMPTS,
   UPSTREAM_RETRY_ATTEMPT_FAMILY_TIMEOUT_MS, UPSTREAM_RETRY_DELAYS_MS,
   upstreamFailurePhase, upstreamFailureReason,
 } from '../upstreamEgress.js';
@@ -20,19 +23,16 @@ import { MAX_RESPONSE_BYTES } from './LocalAuthorityLimits.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
+import { BufferedBrokerResponseReader } from './BufferedBrokerResponseReader.js';
 import { CredentialBufferedResponseHandler } from './CredentialBufferedResponseHandler.js';
+import { UpstreamConnectDeadline } from './UpstreamConnectDeadline.js';
 import { ValidatedUpstreamResolver } from './ValidatedUpstreamResolver.js';
+import { UpstreamPinnedAddressResolver } from './UpstreamPinnedAddressResolver.js';
+import { UpstreamTargetValidator } from './UpstreamTargetValidator.js';
+import { NodeHttpsUpstreamRequestFactory, type UpstreamHttpRequestFactory } from './UpstreamHttpRequestFactory.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 
-export interface UpstreamHttpRequestFactory {
-  request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest;
-}
-
-class NodeHttpsRequestFactory implements UpstreamHttpRequestFactory {
-  request(options: https.RequestOptions, callback: (response: IncomingMessage) => void): ClientRequest {
-    return https.request(options, callback);
-  }
-}
+export type { UpstreamHttpRequestFactory } from './UpstreamHttpRequestFactory.js';
 
 /**
  * Pinned, SSRF-checked HTTPS to broker upstreams: cached initial DNS validation, fresh DNS on
@@ -40,53 +40,36 @@ class NodeHttpsRequestFactory implements UpstreamHttpRequestFactory {
  * Moved verbatim from LocalVaultAuthority (E9); in-flight requests and generation live on the host.
  */
 export class UpstreamHttpClient {
+  private readonly pinnedAddressResolver: UpstreamPinnedAddressResolver;
+  private readonly targetValidator: UpstreamTargetValidator;
+
   constructor(
     private readonly host: LocalAuthorityHost,
-    private readonly upstreamResolver = new ValidatedUpstreamResolver(),
+    upstreamResolver = new ValidatedUpstreamResolver(),
     /** Only explicit code compositions may add a private CA; production defaults to system trust. */
     private readonly trustAnchor?: string | Buffer,
-    private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsRequestFactory(),
+    private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsUpstreamRequestFactory(),
     private readonly bufferedResponseHandler = new CredentialBufferedResponseHandler(),
-  ) {}
+    private readonly bufferedResponseReader = new BufferedBrokerResponseReader(),
+    private readonly connectDeadline = new UpstreamConnectDeadline(),
+  ) {
+    this.pinnedAddressResolver = new UpstreamPinnedAddressResolver(upstreamResolver);
+    this.targetValidator = new UpstreamTargetValidator(this.pinnedAddressResolver);
+  }
 
   async validateTarget(
     raw: string,
     timeline?: CallTimeline,
+    signal?: AbortSignal,
   ): Promise<URL & { pinnedAddress: string; pinnedFamily: 4 | 6; pinnedAddresses: PinnedAddress[] }> {
-    let url: URL;
-    try { url = new URL(raw); } catch { throw new LocalVaultError('invalid_destination', 400, 'Destination URL is invalid'); }
-    if (url.protocol !== 'https:' || url.username || url.password || url.hash) {
-      throw new LocalVaultError('invalid_destination', 403, 'Destination must be HTTPS without credentials or fragments');
-    }
-    const pinnedAddresses = await this.resolvePinnedAddresses(url.hostname, {}, 1, timeline);
-    return Object.assign(url, {
-      pinnedAddress: pinnedAddresses[0].address,
-      pinnedFamily: pinnedAddresses[0].family,
-      pinnedAddresses,
-    });
+    return this.targetValidator.validate(raw, timeline, signal);
   }
 
   /** Resolve validated public pins, optionally bypassing the cache for connect retries. */
   protected async resolvePinnedAddresses(
-    hostname: string, options: { fresh?: boolean } = {}, attempt = 1, timeline?: CallTimeline,
+    hostname: string, options: { fresh?: boolean } = {}, attempt = 1, timeline?: CallTimeline, signal?: AbortSignal,
   ): Promise<PinnedAddress[]> {
-    try {
-      const resolve = () => this.upstreamResolver.resolve(hostname, options);
-      return timeline ? await timeline.measureAsync('dnsMs', resolve) : await resolve();
-    } catch (error) {
-      if (error instanceof LocalVaultError) throw error;
-      const detail = describeUpstreamError(error);
-      const willRetry = detail.code === 'EAI_AGAIN' && attempt < UPSTREAM_MAX_ATTEMPTS;
-      console.warn(formatUpstreamFailureLog({
-        operation: 'dns.lookup', hostname, attempt, maxAttempts: UPSTREAM_MAX_ATTEMPTS, phase: 'dns', detail,
-        families: 'none', reusedSocket: false, willRetry, callId: timeline?.callId,
-      }));
-      if (willRetry) {
-        await new Promise(resolve => setTimeout(resolve, UPSTREAM_RETRY_DELAYS_MS[attempt - 1]));
-        return this.resolvePinnedAddresses(hostname, options, attempt + 1, timeline);
-      }
-      throw new LocalVaultError('upstream_failed', 502, 'Broker upstream DNS lookup failed', upstreamFailureReason('dns', detail.code));
-    }
+    return this.pinnedAddressResolver.resolvePinnedAddresses(hostname, options, attempt, timeline, signal);
   }
 
   /**
@@ -106,6 +89,9 @@ export class UpstreamHttpClient {
       headers:    Record<string, string>;
       timeoutMs:  number;
       payload?:   Buffer;
+      payloadStream?: Readable;
+      maxPayloadBytes?: number;
+      onPayloadBytes?: (bytes: number) => void;
       generation: number;
       failureMessage: string;
       timeoutError: () => LocalVaultError;
@@ -195,7 +181,7 @@ export class UpstreamHttpClient {
         connectStartedAt = performance.now();
         connectTimer = setTimeout(() => {
           request.destroy(Object.assign(new Error('Upstream connect timed out'), { code: 'UPSTREAM_CONNECT_TIMEOUT', syscall: 'connect' }));
-        }, UPSTREAM_CONNECT_TIMEOUT_MS);
+        }, this.connectDeadline.milliseconds);
         connectTimer.unref?.();
         socket.once('secureConnect', () => { connected = true; recordConnectTime(); clearConnectTimer() });
         socket.once('close', clearConnectTimer);
@@ -206,6 +192,13 @@ export class UpstreamHttpClient {
         recordConnectTime();
         clearConnectTimer();
         this.host.inFlight.delete(request);
+        if (options.signal?.aborted) {
+          const cancelled = error instanceof LocalVaultError && error.status === 499
+            ? error
+            : new LocalVaultError('upstream_failed', 499, 'Broker client disconnected');
+          hooks.onError(request, cancelled);
+          return;
+        }
         if (error instanceof LocalVaultError) {
           hooks.onError(request, error);
           return;
@@ -224,28 +217,22 @@ export class UpstreamHttpClient {
           return;
         }
         // Initial validation may use the cache; after a connect failure, bypass it so a network change is observed immediately.
-        this.resolvePinnedAddresses(target.hostname, { fresh: true }, 1, options.timeline).then(fresh => {
-          if (!(hooks.canRetry?.() ?? true)) {
-            hooks.onError(request, failure);
-            return;
-          }
+        const signal = options.signal;
+        this.resolvePinnedAddresses(target.hostname, { fresh: true }, 1, options.timeline, signal).then(async fresh => {
+          if (!(hooks.canRetry?.() ?? true)) throw failure;
           const retryAddresses = retryAddressOrder(fresh, detail.attempts.length ? detail.attempts : addresses.map(candidate => `v${ candidate.family }:${ detail.code }`));
-          setTimeout(() => {
-            if (!(hooks.canRetry?.() ?? true)) {
-              hooks.onError(request, failure);
-              return;
-            }
-            try {
-              start(retryAddresses, attempt + 1);
-            } catch (retryError) {
-              hooks.onError(request, retryError instanceof LocalVaultError ? retryError : failure);
-            }
-          }, UPSTREAM_RETRY_DELAYS_MS[attempt - 1]);
-        }).catch(resolveError => {
-          hooks.onError(request, resolveError instanceof LocalVaultError ? resolveError : failure);
+          await retryDelay(UPSTREAM_RETRY_DELAYS_MS[attempt - 1], undefined, { signal });
+          signal?.throwIfAborted();
+          if (!(hooks.canRetry?.() ?? true)) throw failure;
+          start(retryAddresses, attempt + 1);
+        }).catch(error => {
+          const chosen = signal?.aborted ? signal.reason : error;
+          hooks.onError(request, chosen instanceof LocalVaultError ? chosen : failure);
         });
       });
-      const onAbort = () => request.destroy(new LocalVaultError('invalid_operation', 400, 'Broker request cancelled'));
+      const onAbort = () => request.destroy(options.signal?.reason instanceof LocalVaultError
+        ? options.signal.reason
+        : new LocalVaultError('invalid_operation', 400, 'Broker request cancelled'));
       const removeAbortListener = () => options.signal?.removeEventListener('abort', onAbort);
       if (options.signal) {
         options.signal.addEventListener('abort', onAbort, { once: true });
@@ -255,8 +242,32 @@ export class UpstreamHttpClient {
           return;
         }
       }
-      if (options.payload) request.write(options.payload);
-      request.end();
+      if (options.payloadStream) {
+        let forwarded = 0;
+        const maxPayloadBytes = options.maxPayloadBytes ?? MAX_RESPONSE_BYTES;
+        const bounded = new Transform({
+          writableHighWaterMark: 16 * 1024,
+          readableHighWaterMark: 16 * 1024,
+          transform(chunk: Buffer, _encoding, callback) {
+            forwarded += chunk.byteLength;
+            options.onPayloadBytes?.(forwarded);
+            if (forwarded > maxPayloadBytes) {
+              callback(new LocalVaultError('request_too_large', 413, 'Broker request body is too large'));
+              return;
+            }
+            callback(null, chunk);
+          },
+        });
+        const transfer = options.signal
+          ? pipeline(options.payloadStream, bounded, request, { signal: options.signal })
+          : pipeline(options.payloadStream, bounded, request);
+        void transfer.catch(error => {
+          if (!request.destroyed) request.destroy(error instanceof Error ? error : new Error('Broker request stream failed'));
+        });
+      } else {
+        if (options.payload) request.write(options.payload);
+        request.end();
+      }
     };
     start(target.pinnedAddresses?.length ? [...target.pinnedAddresses] : [], 1);
   }
@@ -352,25 +363,32 @@ export class UpstreamHttpClient {
             request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Compressed broker responses are not accepted'));
             return;
           }
-          const chunks: Buffer[] = [];
-          let size = 0;
-          response.on('data', (chunk: Buffer) => {
-            size += chunk.byteLength;
-            if (size > maxResponseBytes) request.destroy(new LocalVaultError('response_too_large', 502, 'Broker response exceeded the size limit'));
-            else chunks.push(chunk);
-          });
-          response.on('end', () => {
-            try {
-              this.host.requireGeneration(generation);
-              const result = this.bufferedResponseHandler.process(
-                Buffer.concat(chunks), response, responseType, secrets, redactResponseBody, maxResponseBytes,
-              );
-              this.host.inFlight.delete(request);
-              resolve({ status: response.statusCode ?? 502, ...result });
-            } catch (error) {
-              this.host.inFlight.delete(request);
-              reject(error);
-            }
+          const githubJsonLimit = redactResponseBody && secrets.length > 0
+            ? this.bufferedResponseHandler.githubJsonLimit(operation, responseType, response)
+            : undefined;
+          this.bufferedResponseReader.read(response, method, githubJsonLimit ?? maxResponseBytes, githubJsonLimit !== undefined, {
+            onError: (error, incomplete) => {
+              if (incomplete) {
+                this.host.inFlight.delete(request);
+                reject(signal?.aborted ? signal.reason : error);
+              }
+              request.destroy(error);
+            },
+            onBody: bytes => {
+              try {
+                signal?.throwIfAborted();
+                this.host.requireGeneration(generation);
+                const result = this.bufferedResponseHandler.process(
+                  bytes, response, responseType, secrets, redactResponseBody,
+                  githubJsonLimit ?? maxResponseBytes, githubJsonLimit !== undefined,
+                );
+                this.host.inFlight.delete(request);
+                resolve({ status: response.statusCode ?? 502, ...result });
+              } catch (error) {
+                this.host.inFlight.delete(request);
+                reject(error);
+              }
+            },
           });
         },
         canRetry: () => allowPreTlsRetries && !signal?.aborted,

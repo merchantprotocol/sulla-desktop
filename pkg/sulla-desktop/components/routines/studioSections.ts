@@ -8,12 +8,12 @@
 // through the `section` slot.
 export type StudioSection =
   | 'browse' | 'library' | 'updates'
-  | 'workflows' | 'skills' | 'agents' | 'recipes'
+  | 'workflows' | 'skills' | 'agents' | 'teams' | 'recipes'
   | 'live' | 'usage';
 
 export const USE_CASE_SECTIONS: StudioSection[] = ['browse', 'library', 'updates'];
 
-const ALL_SECTIONS: readonly StudioSection[] = ['browse', 'library', 'updates', 'workflows', 'skills', 'agents', 'recipes', 'live', 'usage'];
+const ALL_SECTIONS: readonly StudioSection[] = ['browse', 'library', 'updates', 'workflows', 'skills', 'agents', 'teams', 'recipes', 'live', 'usage'];
 
 export function isStudioSection(value: unknown): value is StudioSection {
   return typeof value === 'string' && (ALL_SECTIONS as readonly string[]).includes(value);

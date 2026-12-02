@@ -114,9 +114,9 @@ export class SullaFilesIpcBrowseHandlers {
       if (!collectionId || !UUID.test(collectionId)) throw new Error('Choose a Files collection before creating a folder');
       await this.api.json('/v1/folders', { method: 'POST', body: JSON.stringify({ collectionId, path: relativePath }) });
     });
-    ipc.handle('files-ui:update-folder-description', async(_event, input:{ folderId:string; description:string; namingHint?:string }) => {
+    ipc.handle('files-ui:update-folder-description', async(_event, input:{ folderId:string; expectedRevision:string; description:string; namingHint?:string }) => {
       if (!UUID.test(input.folderId)) throw new Error('Choose a valid Files folder');
-      await this.api.json(`/v1/folders/${ encodeURIComponent(input.folderId) }/description`, { method: 'PATCH', body: JSON.stringify({ description: input.description, namingHint: input.namingHint }) });
+      await this.api.json(`/v1/folders/${ encodeURIComponent(input.folderId) }/description`, { method: 'PATCH', body: JSON.stringify({ description: input.description, namingHint: input.namingHint, expectedRevision: input.expectedRevision }) });
     });
     ipc.handle('files-ui:delete-folder', async(_event, input:{ collectionId:string; path:string }) => {
       if (!UUID.test(input.collectionId)) throw new Error('Choose a Files collection before removing a folder');

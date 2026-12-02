@@ -32,6 +32,7 @@ export interface VersionWriteInput {
   createdByType?:string;
   createdById?:string;
   message:string;
+  reviveTrashed?:boolean;
   baseVersionId?:string | null;
   staged:StagedVersionContent;
 }
@@ -74,13 +75,6 @@ export class VersionWriter {
     // Every writer must stage before entering its metadata transaction. Never add a fallback here.
     const staged = input.staged;
     if (staged.collectionId !== input.collectionId || staged.size !== input.bytes.length) throw new Error('staged content does not match the version being written');
-    const chunkIds = [...staged.chunkIds]; const chunks = staged.chunks; const manifestHash = staged.manifestHash;
-    await this.versions.recordManifest(client, manifestHash, chunkIds, input.bytes.length);
-    for (const chunk of chunks) await this.versions.recordChunk(client, input.collectionId, chunk);
-    // Residency is derived from the durable chunk/version record and staged blob; couple its
-    // bookkeeping to this version commit instead of issuing one autocommit per chunk.
-    for (const chunk of chunks) await this.store.recordResident(client, input.collectionId, chunk.id, chunk.storedSize);
-    await this.chunkRegistry.assertRegistered(client, input.collectionId, chunkIds);
     let file:any;
     if (input.fileId) {
       file = await this.versions.lockFile(client, input.fileId);
@@ -88,10 +82,21 @@ export class VersionWriter {
         file = await this.versions.createFileWithId(client, input.fileId, input.collectionId, input.path, createdByType, createdById, input.mime, input.bytes.length);
       } else {
         if (file?.collection_id !== input.collectionId) throw new HttpError(404, 'file not found');
+        // Hold the persisted head lock through the history insert and head update.
+        if (!input.baseVersionId || file.current_version_id !== input.baseVersionId || file.path !== input.path || (file.deleted_at && !input.reviveTrashed)) {
+          throw new HttpError(input.baseVersionId ? 409 : 428, 'Files replacement requires the original current version');
+        }
         await this.versions.reviveFile(client, file.id, input.path, input.mime, input.bytes.length);
       }
     } else file = await this.versions.createFile(client, input.collectionId, input.path, createdByType, createdById, input.mime, input.bytes.length);
-    const parent = input.baseVersionId === undefined ? file.current_version_id : input.baseVersionId;
+    const chunkIds = [...staged.chunkIds]; const chunks = staged.chunks; const manifestHash = staged.manifestHash;
+    await this.versions.recordManifest(client, manifestHash, chunkIds, input.bytes.length);
+    for (const chunk of chunks) await this.versions.recordChunk(client, input.collectionId, chunk);
+    // Residency is derived from the durable chunk/version record and staged blob; couple its
+    // bookkeeping to this version commit instead of issuing one autocommit per chunk.
+    for (const chunk of chunks) await this.store.recordResident(client, input.collectionId, chunk.id, chunk.storedSize);
+    await this.chunkRegistry.assertRegistered(client, input.collectionId, chunkIds);
+    const parent = file.current_version_id;
     const version = await this.versions.insertVersion(client, { id: input.versionId ?? randomUUID(), fileId: file.id, collectionId: input.collectionId, parentVersionId: parent, manifestHash,
       size: input.bytes.length, createdByType, createdById, message: input.message, deviceId: input.actor.jobId || input.actor.deviceId || this.config.deviceId, publicationStatus });
     await this.versions.setCurrentVersion(client, file.id, version.id);

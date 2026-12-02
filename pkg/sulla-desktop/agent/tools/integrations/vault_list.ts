@@ -13,7 +13,7 @@ type VaultListIntegrationService = Pick<IntegrationService, 'initialize' | 'getA
 
 /**
  * Vault List Tool — lists website logins the caller may know about by name and origin.
- * Credential values and identifying account IDs are NEVER returned.
+ * Credential values are never returned. The safe account ID is included as the autofill handle.
  */
 export class VaultListWorker extends BaseTool {
   name = '';
@@ -34,7 +34,7 @@ export class VaultListWorker extends BaseTool {
 
       const accounts = await service.getAccounts('website', { strict: true });
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const visibleAccounts: Array<{ name: string; origin: string }> = [];
+      const visibleAccounts: Array<{ accountId: string | undefined; name: string; origin: string }> = [];
 
       for (const acct of accounts) {
         const formValues = await service.getFormValues('website', acct.account_id, { strict: true });
@@ -59,6 +59,7 @@ export class VaultListWorker extends BaseTool {
         }
 
         visibleAccounts.push({
+          accountId: this.safeAccountIdFrom(acct.account_id),
           name: this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
           origin,
         });
@@ -71,7 +72,8 @@ export class VaultListWorker extends BaseTool {
         };
       }
 
-      const lines = visibleAccounts.map(({ name, origin }) => `- ${ name }: ${ origin }`);
+      const lines = visibleAccounts.map(({ accountId, name, origin }) =>
+        `- ${ name }: ${ origin }${ accountId ? ` (account_id: ${ accountId })` : '' }`);
 
       return {
         successBoolean: true,
@@ -97,5 +99,12 @@ export class VaultListWorker extends BaseTool {
     }
 
     return name;
+  }
+
+  /** Only UUID handles are safe to echo; legacy IDs may contain usernames or email addresses. */
+  private safeAccountIdFrom(accountId: string): string | undefined {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(accountId)
+      ? accountId
+      : undefined;
   }
 }

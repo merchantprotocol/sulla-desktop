@@ -6,7 +6,7 @@ import type { AgentInboxTarget } from './AgentInbox';
 import type { AgentJob } from '../tools/agents/jobRegistry';
 
 export interface AgentInboxReceiverResolver { resolve(channel: string, targetId?: string, replyToThreadId?: string): Promise<AgentInboxTarget> }
-export interface AgentInboxJobReader { allJobs(): Promise<AgentJob[]>; activeJobs?(): Promise<AgentJob[]> }
+export interface AgentInboxJobReader { activeJobs(): Promise<AgentJob[]> }
 export interface AgentInboxCandidate { channel: string; threadId: string; label: string; jobId?: string; executing?: boolean; manager?: boolean }
 
 export class NoAgentInboxTargetError extends Error {
@@ -26,7 +26,7 @@ export class DurableAgentInboxReceiverResolver implements AgentInboxReceiverReso
 
   async resolve(channel: string, targetId?: string, replyToThreadId?: string): Promise<AgentInboxTarget> {
     const candidates = [...this.activeThreads(channel)];
-    const jobs = await (this.jobs.activeJobs?.() ?? this.jobs.allJobs());
+    const jobs = await this.jobs.activeJobs();
     jobs.sort((left, right) => Number(left.createdAt) - Number(right.createdAt));
     for (const job of jobs) {
       for (const task of job.tasks) {

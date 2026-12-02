@@ -98,7 +98,7 @@ export class SyntheticFilesDataSource implements FilesDataSource {
   async chooseUpload(_destination = '') { return 0 }
   async uploadPaths(_paths:string[], _destination = '') { return 0 }
   async createFolder(path:string) { const collection = this.store.currentCollection(); const value = this.store.normalizePath(path); if (!this.store.activeFileAt(collection, value) && !this.store.activeFolderAt(collection, value)) collection.folders.push({ folderId: this.store.nextId('synthetic-folder'), path: value, revision: this.store.nextRevision() }); this.store.persist() }
-  async updateFolderDescription(folderId:string,description:string,namingHint?:string) { const folder=this.store.currentCollection().folders.find(item=>item.folderId===folderId); if(folder){folder.description=description;folder.namingHint=namingHint;folder.needsDescription=false;folder.revision=this.store.nextRevision();this.store.persist()} }
+  async updateFolderDescription(folderId:string,expectedRevision:string,description:string,namingHint?:string) { const folder=this.store.currentCollection().folders.find(item=>item.folderId===folderId); if(folder){if(folder.revision!==expectedRevision)throw new Error('Folder guidance changed');folder.description=description;folder.namingHint=namingHint;folder.needsDescription=false;folder.revision=this.store.nextRevision();this.store.persist()} }
   async setCollectionCloudSync(collectionId:string,enabled:boolean) { const collection=this.store.state.collections.find(item=>item.id===collectionId); if(collection){collection.cloudCatalogSync=enabled;this.store.persist()} }
   async openFolder() {}
   async openFile() {}

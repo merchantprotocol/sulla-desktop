@@ -62,6 +62,11 @@ export interface UserMessage extends MessageBase {
   attachments?:   readonly AttachedFile[];
   /** If this turn is a re-run of an earlier message */
   editedFrom?:    MessageId;
+  /**
+   * A remote message the device hasn't received: 'unsent' (held, e.g. for a pending restore) or
+   * 'failed' (the device didn't take it). Absent once sent. See RemoteUnsentMessages.
+   */
+  delivery?:      'unsent' | 'failed';
 }
 
 export interface AttachedFile {

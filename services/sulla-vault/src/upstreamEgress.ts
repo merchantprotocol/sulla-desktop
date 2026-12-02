@@ -20,8 +20,12 @@ import {
 export { UpstreamEgressDiagnostics };
 export type { UpstreamErrorDetail, UpstreamFailureLog, UpstreamFailurePhase };
 
-/** A fresh socket must finish TCP + TLS within this window or the attempt is treated as a connect timeout. */
-export const UPSTREAM_CONNECT_TIMEOUT_MS = 3_000;
+/**
+ * Default window for a fresh socket to finish TCP + TLS before the attempt is treated as a connect timeout.
+ * Raised from 3 s: under CPU starvation the handshake callback runs seconds late. Override per process with
+ * SULLA_VAULT_UPSTREAM_CONNECT_TIMEOUT_MS (see UpstreamConnectDeadline).
+ */
+export const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 /** Happy-eyeballs per-address window. Node's 250 ms default aborts slow-but-working paths (VPNs, tethering). */
 export const UPSTREAM_FIRST_ATTEMPT_FAMILY_TIMEOUT_MS = 1_000;
 export const UPSTREAM_RETRY_ATTEMPT_FAMILY_TIMEOUT_MS = 3_000;

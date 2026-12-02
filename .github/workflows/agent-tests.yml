@@ -52,7 +52,7 @@ jobs:
   typecheck:
     name: typecheck
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25  # three tsc graphs take ~13 min plus install; 15 cancelled runs before the gate could report
     # write access is only exercised by the write-baseline steps below,
     # which are themselves gated on workflow_dispatch + write_baseline=true.
     # A pull_request-triggered run never reaches them.
@@ -63,11 +63,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         id: checkout
+        with:
+          # Full history so typecheck-gate.mjs can find the merge base with the PR's base
+          # branch and list the PR's own errors before pre-existing ones elsewhere.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         id: setup-node
         with:
           node-version: 22.22.0
           cache: yarn
+      - name: Typecheck gate script specs
+        id: gate-specs
+        if: env.WRITE_BASELINE == 'false'
+        continue-on-error: true
+        run: node --test .github/scripts/typecheck-gate.test.mjs
       - name: Install dependencies (no lifecycle scripts, no Electron download)
         id: dependencies
         env:
@@ -196,6 +205,7 @@ jobs:
           RENDERER_GRAPH: ${{ steps.typecheck-renderer.outcome }}
           RENDERER_DURATION: ${{ steps.typecheck-renderer.outputs.duration_seconds }}
           BUNDLE: ${{ steps.agent-bundle.outcome }}
+          GATE_SPECS: ${{ steps.gate-specs.outcome }}
           BASELINE_AGENT: ${{ steps.baseline-agent.outcome }}
           BASELINE_MAIN: ${{ steps.baseline-main.outcome }}
           BASELINE_RENDERER: ${{ steps.baseline-renderer.outcome }}
@@ -208,8 +218,8 @@ jobs:
             fi
             echo "::notice title=Typecheck baseline graph outcomes::$outcomes"
           else
-            outcomes="checkout=$CHECKOUT setup=$NODE_SETUP install=$DEPENDENCIES agent=$AGENT_GRAPH(${AGENT_DURATION}s) main=$MAIN_GRAPH(${MAIN_DURATION}s) renderer=$RENDERER_GRAPH(${RENDERER_DURATION}s) bundle=$BUNDLE"
-            if [[ "$CHECKOUT" != "success" || "$NODE_SETUP" != "success" || "$DEPENDENCIES" != "success" || "$AGENT_GRAPH" != "success" || "$MAIN_GRAPH" != "success" || "$RENDERER_GRAPH" != "success" || "$BUNDLE" != "success" ]]; then
+            outcomes="checkout=$CHECKOUT setup=$NODE_SETUP install=$DEPENDENCIES agent=$AGENT_GRAPH(${AGENT_DURATION}s) main=$MAIN_GRAPH(${MAIN_DURATION}s) renderer=$RENDERER_GRAPH(${RENDERER_DURATION}s) bundle=$BUNDLE gate-specs=$GATE_SPECS"
+            if [[ "$CHECKOUT" != "success" || "$NODE_SETUP" != "success" || "$DEPENDENCIES" != "success" || "$AGENT_GRAPH" != "success" || "$MAIN_GRAPH" != "success" || "$RENDERER_GRAPH" != "success" || "$BUNDLE" != "success" || "$GATE_SPECS" != "success" ]]; then
               echo "::error title=Typecheck graph outcomes::$outcomes"
               exit 1
             fi

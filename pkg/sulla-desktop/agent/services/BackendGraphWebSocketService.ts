@@ -541,7 +541,7 @@ export class BackendGraphWebSocketService {
       const completions = (Array.isArray(metadata.completionEntries) ? metadata.completionEntries as PendingCompletion[] : [])
         .filter(entry => completionIds.has(CompletionKey.of(entry)));
       for (const entry of completions) {
-        if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.jobs.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+        if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
         await agentJobProvider.completionAcknowledgements.acknowledge(entry);
       }
       (completionConsumption ?? this.activeCompletionConsumptions.get(this.abortKey(channelId, threadId)))?.confirmConsumed(completions);
@@ -680,7 +680,7 @@ export class BackendGraphWebSocketService {
       { take: takeAgentCompletions, format: formatCompletionBatch, currentEntries: (...args) => completionInboxStore.currentEntries(...args) },
       agentJobLifecycle,
       {
-        firstDelivered: entry => agentJobProvider.jobs.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now()),
+        firstDelivered: entry => agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now()),
         acknowledge:    entry => agentJobProvider.completionAcknowledgements.acknowledge(entry),
       },
       (state, message, options) => { injectSteer(state as any, message, options) },
@@ -2633,7 +2633,7 @@ export class BackendGraphWebSocketService {
       for (const entry of decisionTurn ? [] : this.claimedCompletionEntries(state, metadata)) {
         if (!completionConsumption.hasPending(entry)) continue;
         if (pendingCompletionIds.has(CompletionKey.of(entry))) continue;
-        if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.jobs.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+        if (CompletionKey.isTaskCompletion(entry)) await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
         await agentJobProvider.completionAcknowledgements.acknowledge(entry);
         completionConsumption.confirmConsumed([entry]);
       }

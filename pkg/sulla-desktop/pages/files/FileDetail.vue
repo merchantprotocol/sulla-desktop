@@ -222,7 +222,7 @@ onMounted(async() => {
 function onMediaError() { mediaUrl.value = ''; previewError.value = 'Couldn’t load this preview. Check your Files connection or try opening the file.' }
 const downloadAttributes = computed(() => ({ 'aria-label': 'Download ' + name.value, disabled: busy.value }));
 function download() { return downloadAction.download(name.value, viewVersionId.value) }
-async function restore(id:string) { await runLifecycle(() => props.dataSource.restoreVersion(item.id, id)) }
+async function restore(id:string) { await runLifecycle(() => props.dataSource.restoreVersion(item.id, id, item.currentVersionId)) }
 type ActionForm = 'publish' | 'checkin' | 'retention'; const actionForm = ref<ActionForm>(); const actionVersionId = ref(''); const actionKind = ref<'major'|'minor'>('minor'); const actionComment = ref(''); const retentionError = ref(''); const policyLockConfirmed = ref(false); const disposalExtendedUntil = ref(''); const purgeConfirmed = ref(false);
 const lifecycleForm = reactive({ enabled: item.versioning?.enabled ?? false, majorMinor: item.versioning?.majorMinor ?? false, requireApproval: item.versioning?.requireApproval ?? false, requireCheckout: item.versioning?.requireCheckout ?? false });
 const retentionForm = reactive({ mode: (item.retention?.mode === 'retain-until' ? 'date' : item.retention?.mode === 'event' ? 'event' : 'none') as 'none'|'date'|'event', date: item.retention?.retainUntil?.slice(0, 10) || '', eventType: item.retention?.eventType || '', durationDays: item.retention?.durationDays ?? 0, eventOccurred: Boolean(item.retention?.eventOccurredAt), eventOccurredAt: item.retention?.eventOccurredAt?.slice(0, 16) || '' });
