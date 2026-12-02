@@ -26,6 +26,7 @@ import { stripProtocolTagsForUi, stripProtocolTagsStreaming } from '@pkg/agent/u
 import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
+import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
 
 import type { ChatMessage, AgentPersonaRegistry, RemoteA2aMessageMetadata } from '../registry/AgentPersonaRegistry';
@@ -108,6 +109,8 @@ export interface DispatchContext {
   registry:             AgentPersonaRegistry;
   toolRunIdToMessageId: Map<string, string>;
   speakListeners:       SpeakListener[];
+  /** Stable identity rules shared by a dispatcher and its per-event contexts. */
+  replySegmentIdentity?: ReplySegmentIdentity;
 
   setThreadId(threadId: string): void;
   getThreadId(): string | undefined;
@@ -200,6 +203,7 @@ export class MessageDispatcher {
   private readonly handlers = new Map<string, MessageHandler>();
   private readonly recentChatEvents = new Set<string>();
   private restoredChatEvents = false;
+  readonly replySegmentIdentity = new ReplySegmentIdentity();
 
   constructor(private readonly remoteA2aMetadataReader = new RemoteA2aMetadataReader()) {}
 
@@ -430,7 +434,11 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   const kindRaw = typeof data.kind === 'string' ? data.kind : undefined;
   const replyStreamId = msg.type === 'assistant_message' && typeof data.replyStreamId === 'string'
     ? data.replyStreamId : undefined;
-  const replySegment = replyStreamId && Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
+  const replyIdentity = ctx.replySegmentIdentity ?? new ReplySegmentIdentity();
+  const requestedReplySegment = replyStreamId && Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
+  const replySegment = kindRaw === 'streaming'
+    ? replyIdentity.segment(ctx.messages, agentId, msgThreadId, replyStreamId, requestedReplySegment)
+    : requestedReplySegment;
   const agentReporting = (msg.type === 'assistant_message' || msg.type === 'subconscious_message' || msg.type === 'chat_message') &&
     (data.role === undefined || data.role === 'assistant') &&
     (data.agentReporting === 'brief' || data.agentReporting === 'standard')
@@ -826,7 +834,15 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       // A late chunk of a segment a tool card already sealed only updates its
       // text; the thinking that followed that tool card is still live.
       const resumedOpenBubble = !(ctx.messages[existingIdx] as any)._completed;
-      ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
+      const current = ctx.messages[existingIdx];
+      ctx.messages[existingIdx] = {
+        ...current,
+        ...(replyStreamId && replySegment !== undefined
+          ? { replyStreamId, replySegment }
+          : {}),
+        content: finalContent,
+        ...referenceUpdate,
+      };
       // Text resumed in the same open bubble after thinking: this agent's thinking is over.
       for (let i = existingIdx + 1; resumedOpenBubble && i < ctx.messages.length; i++) {
         const m = ctx.messages[i];
@@ -852,9 +868,9 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     }
     // A fresh view may first see a later chunk, so numbered segments derive
     // their row ID from the producer's segment identity, not its first packet.
-    const id = replySegment === undefined
+    const id = !replyStreamId || replySegment === undefined
       ? chatEventMessageId(ctx, agentId, msgThreadId, msg, 'streaming')
-      : `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, replyStreamId, replySegment])) }`;
+      : replyIdentity.messageId(agentId, msgThreadId, replyStreamId, replySegment);
     ctx.messages.push({
       id,
       ...creationTime,

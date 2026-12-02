@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Real SQL on an in-process PostgreSQL (PGlite). The tables mirror the columns the conversations
 // store uses (migrations 0019, 0058, 0127, 0128); the store's own statements run unchanged.
+import '../Support/TestHomeEnv';
+
 import { PGlite } from '@electric-sql/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ref } from 'vue';
 
 // The restore scenarios below drive the real renderer chat; its IPC is never reached (the store is called directly).
+vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(() => Promise.resolve()), on: vi.fn(), removeListener: vi.fn() } }));
+vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
 
-import { loadThreadStateWith, saveThreadStateWith } from '@pkg/agent/database/models/ConversationThreadStore';
+import { loadThreadStateWith, saveThreadStateWith, threadStateToRows } from '@pkg/agent/database/models/ConversationThreadStore';
+import { createMessageDispatcher } from '@pkg/agent/database/models/MessageDispatcher';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
+import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolGroups';
+import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { RestoringThreadPersister } from '@pkg/pages/chat/services/RestoringThreadPersister';
 import { ThreadDbRestore } from '@pkg/pages/chat/services/ThreadDbRestore';
 import { asMessageId, asThreadId } from '@pkg/pages/chat/types/chat';
+import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 
 import type { ThreadState } from '@pkg/pages/chat/models/Thread';
 
@@ -199,5 +208,105 @@ describe('an incomplete save merges live collections and bindings into the store
     const loaded = await loadThreadStateWith(db, 'R6');
     expect(loaded?.thread).not.toHaveProperty('remote');
     expect(loaded?.thread.title).toBe('T&B Staging Test');
+  }, 60_000);
+});
+
+describe('reply segment ids remain stable through partial saves and reload (real SQL)', () => {
+  // risk: duplicate replies — an id rewrite after the first partial save must not leave an orphan row beside the canonical copy.
+  it('keeps one stored row and one visible final reply when a cached id gains its canonical segment key', async() => {
+    const replyStreamId = 'provider-reply-1';
+    const cachedId = asMessageId('first-envelope-id');
+    const chat = new ChatController();
+    const threadId = chat.thread.value.id;
+    let reopened: ChatController | undefined;
+
+    try {
+      chat.appendMessage({
+        id: cachedId, kind: 'streaming', createdAt: 1, startedAt: 1,
+        replyStreamId, replySegment: 0, text: 'Cached first chunk.',
+      } as any);
+      const cachedSnapshot = { ...chat.serialize(), partialHistory: true };
+      expect(threadStateToRows(threadId, cachedSnapshot).map(row => row.id)).toEqual([`${ threadId }:${ cachedId }`]);
+      await saveThreadStateWith(db, threadId, cachedSnapshot as any);
+
+      const dispatcher = createMessageDispatcher();
+      const backendMessages: any[] = [];
+      const graphRunning = ref(true);
+      const context = {
+        messages: backendMessages,
+        graphRunning,
+        waitingForUser: ref(false),
+        stopReason: ref<string | null>(null),
+        currentActivity: ref(''),
+        registry: { setLoading() {} },
+        toolRunIdToMessageId: new Map<string, string>(),
+        speakListeners: [],
+        replySegmentIdentity: dispatcher.replySegmentIdentity,
+        setThreadId: () => {},
+        getThreadId: () => threadId,
+        handleTokenInfo: () => {},
+        removeAsset: () => {},
+      };
+      const adapter = Object.assign(Object.create(PersonaAdapter.prototype), {
+        controller: chat,
+        ci: { messages: ref(backendMessages), graphRunning, threadId: ref(threadId) },
+        seen: new Set(), seenRunning: new Set(), optimisticUserMessages: new Map(), pendingA2aStatuses: new Map(),
+        firstSeenAt: new Map(), firstCompletedAt: new Map(), lastMappedHash: new Map(), lastRawSignature: new Map(),
+        persistentArtifacts: new Set(), decisionStatus: new Map(), decisionExpiry: new Map(),
+        replySegmentIdentity: new ReplySegmentIdentity(),
+      }) as unknown as { syncMessages(): void };
+      const deliver = (id: string, data: Record<string, unknown>) => {
+        dispatcher.dispatch(context as any, 'fixture-agent', threadId, { type: 'assistant_message', id, data } as any);
+        adapter.syncMessages();
+      };
+
+      deliver('live-first-chunk', { kind: 'streaming', role: 'assistant', content: 'The answer is being completed.', replyStreamId });
+      expect(chat.messages.value).toHaveLength(1);
+      const liveSnapshot = { ...chat.serialize(), partialHistory: true };
+      await saveThreadStateWith(db, threadId, liveSnapshot as any);
+      let rows = await db.query('SELECT id FROM conversation_messages WHERE conversation_id = $1 AND deleted_at IS NULL', [threadId]);
+      expect(rows.rows.map(row => row.id)).toEqual([`${ threadId }:${ cachedId }`]);
+
+      // The numbered canonical copy has a different backend row id, but the live message keeps its first id.
+      deliver('canonical-segment-copy', {
+        kind: 'streaming', role: 'assistant', content: 'The final answer.', replyStreamId, replySegment: 0,
+      });
+      expect(chat.messages.value).toHaveLength(1);
+      const completed = { ...chat.serialize(), partialHistory: true };
+      await saveThreadStateWith(db, threadId, completed as any);
+      rows = await db.query('SELECT id, payload FROM conversation_messages WHERE conversation_id = $1 AND deleted_at IS NULL', [threadId]);
+      expect(rows.rows.map(row => row.id)).toEqual([`${ threadId }:${ cachedId }`]);
+
+      deliver('canonical-segment-complete', {
+        kind: 'streaming_complete', replyStreamId, replySegment: 0, replyDisposition: 'final',
+      });
+      expect(chat.messages.value).toHaveLength(1);
+      expect(chat.messages.value[0]).toMatchObject({
+        id: cachedId, kind: 'sulla', replyStreamId, replySegment: 0,
+        replyDisposition: 'final', text: 'The final answer.',
+      });
+
+      // A complete save updates that same row with the final payload; partial saves above never forked it.
+      await saveThreadStateWith(db, threadId, chat.serialize() as any);
+      rows = await db.query('SELECT id, payload FROM conversation_messages WHERE conversation_id = $1 AND deleted_at IS NULL', [threadId]);
+      expect(rows.rows).toHaveLength(1);
+      expect(rows.rows[0]).toMatchObject({
+        id: `${ threadId }:${ cachedId }`,
+        payload: { kind: 'sulla', text: 'The final answer.', replyStreamId, replySegment: 0, replyDisposition: 'final' },
+      });
+
+      const stored = await loadThreadStateWith(db, threadId);
+      reopened = new ChatController({ hydrateFrom: stored as ThreadState });
+      expect(reopened.messages.value).toHaveLength(1);
+      const visibleReplies = new TranscriptReporting().entries(reopened.messages.value, 'info')
+        .filter(entry => entry.kind === 'card' && (entry.message.kind === 'sulla' || entry.message.kind === 'streaming'));
+      expect(visibleReplies).toHaveLength(1);
+      expect(visibleReplies[0]).toMatchObject({
+        kind: 'card', message: { kind: 'sulla', text: 'The final answer.', replyDisposition: 'final' },
+      });
+    } finally {
+      reopened?.dispose();
+      chat.dispose();
+    }
   }, 60_000);
 });

@@ -623,6 +623,7 @@ export class AgentPersonaService {
       registry:                  this.registry,
       toolRunIdToMessageId:      this.toolRunIdToMessageId,
       speakListeners:            this.speakListeners,
+      replySegmentIdentity:      this.dispatcher.replySegmentIdentity,
       setThreadId:     (id: string) => this.setThreadId(id),
       getThreadId:     () => this.getThreadId(),
       handleTokenInfo: (...args) => this.handleTokenInfo(...args),
