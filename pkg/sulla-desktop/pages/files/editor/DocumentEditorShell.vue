@@ -84,6 +84,12 @@
       </aside>
       <ShareSheet v-if="shareTarget" :data-source="dataSource" :target="shareTarget" @close="shareTarget=null" />
       <p v-if="shareError" class="rename-error" role="alert">{{ shareError }}</p>
+      <details v-if="recoveryDrafts.length" class="live-recovery">
+        <summary>The file was replaced. Local drafts were not synced.</summary>
+        <label v-for="(draft,index) in recoveryDrafts" :key="index">Copy any edits you want to keep
+          <textarea :value="draft" readonly rows="4" />
+        </label>
+      </details>
       <div v-if="conflict" class="conflict-banner" role="alert"><b>This file changed elsewhere.</b><span>Your text is still here.</span><button type="button" @click="reloadLatest">Reload latest</button><button type="button" class="primary" @click="keepMine">Keep mine</button></div>
       <div v-else-if="saveError" class="conflict-banner error" role="alert"><b>Couldn't save.</b><span>{{ saveError }}</span><button type="button" @click="saveNow">Try again</button></div>
     </template>
@@ -133,6 +139,7 @@ const props=defineProps<{ dataSource:FilesDataSource; item:FilesItem; collection
 const emit=defineEmits<{ back:[]; saved:[item:FilesItem]; navigate:[href:string]; openExternal:[href:string]; navigateHistory:[direction:'back'|'forward'] }>();
 // Yjs objects must never be wrapped in Vue proxies.
 const liveBinding=shallowRef<EditorCollaboration|null>(null);
+const recoveryDrafts=shallowRef<readonly string[]>([]);
 const liveState=ref<'live'|'syncing'|'offline'|null>(null),peers=ref<{id:string;name:string;kind:string}[]>([]);
 let live:LiveDocument|undefined;let loadGeneration=0;
 const area=ref<{revealProperties?:()=>void;insertBlock?:(text:string)=>void;addProperty?:()=>void}|null>(null);
@@ -178,9 +185,9 @@ async function openInsertMenu(point:{x:number;y:number}){if(readOnly.value||edit
 function navigateMenu(event:KeyboardEvent){if(!['ArrowDown','ArrowUp','Home','End'].includes(event.key))return;event.preventDefault();const buttons=Array.from(insertMenu.value?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')??[]);if(!buttons.length)return;const index=buttons.indexOf(document.activeElement as HTMLButtonElement);const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:event.key==='ArrowDown'?(index+1)%buttons.length:(index<0?buttons.length-1:(index-1+buttons.length)%buttons.length);buttons[next]?.focus()}
 function closeMenus(){slashOpen.value=false;moreOpen.value=false;editorContextMenu.value=null}
 function outsideClick(event:PointerEvent){const target=event.target as Node;if(!insertMenu.value?.contains(target))slashOpen.value=false;if(!moreMenu.value?.contains(target))moreOpen.value=false;if(!(event.target as HTMLElement)?.closest('.editor-context-menu'))editorContextMenu.value=null}
-async function load(versionId?:string){const generation=++loadGeneration;const fileId=props.item.id;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];await previous?.close();if(previewToken){void props.dataSource.revokeHtmlPreview?.(previewToken);previewToken='';previewUrl.value=''}loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
+async function load(versionId?:string){const generation=++loadGeneration;const fileId=props.item.id;const previous=live;live=undefined;liveBinding.value=null;liveState.value=null;peers.value=[];recoveryDrafts.value=[];await previous?.close();if(previewToken){void props.dataSource.revokeHtmlPreview?.(previewToken);previewToken='';previewUrl.value=''}loading.value=true;loadError.value='';clearTimeout(timer);pendingSave=false;try{const metadata=await props.dataSource.detail(fileId);if(generation!==loadGeneration)return;const loadedVersion=versionId||metadata.version?.id||props.item.currentVersionId;const preview=await props.dataSource.preview(fileId,loadedVersion);if(generation!==loadGeneration)return;content.value=new TextDecoder().decode(preview.data);savedContent.value=content.value;baseVersionId.value=loadedVersion;detail.value=metadata;saveState.value='saved';conflict.value=null;
 if(!versionId&&editorType.value.id==='html'&&props.dataSource.openHtmlPreview){const collectionId=props.collectionId||(await loadCollection()).id;const grant=await props.dataSource.openHtmlPreview(collectionId,fileId);if(generation===loadGeneration){previewToken=grant.token;previewUrl.value=grant.url}else void props.dataSource.revokeHtmlPreview?.(grant.token)}
-if(!versionId&&props.dataSource.openLive){const session=new LiveDocument(props.dataSource,fileId,value=>{if(generation===loadGeneration)content.value=value;},value=>{if(generation===loadGeneration)liveState.value=value;},value=>{if(generation===loadGeneration)peers.value=value;});live=session;try{await session.start();if(generation===loadGeneration&&live===session)liveBinding.value=markRaw({ytext:session.ytext,undoManager:session.undoManager});}catch{await session.close();if(live===session){live=undefined;liveBinding.value=null;liveState.value=null;}}}
+if(!versionId&&props.dataSource.openLive){const session=new LiveDocument(props.dataSource,fileId,value=>{if(generation===loadGeneration)content.value=value;},value=>{if(generation===loadGeneration)liveState.value=value;},value=>{if(generation===loadGeneration)peers.value=value;},undefined,drafts=>{if(generation===loadGeneration)recoveryDrafts.value=drafts;});live=session;try{await session.start();if(generation===loadGeneration&&live===session)liveBinding.value=markRaw({ytext:session.ytext,undoManager:session.undoManager});}catch{await session.close();if(live===session){live=undefined;liveBinding.value=null;liveState.value=null;}}}
 }catch(cause){loadError.value=cause instanceof Error?cause.message:String(cause)}finally{if(generation===loadGeneration)loading.value=false}}
 function queueSave(){if(readOnly.value)return;if(live){live.edit(content.value);return;}saveState.value='saving';conflict.value=null;saveError.value='';clearTimeout(timer);timer=setTimeout(saveNow,850)}
 // Single-range diff: enough to tell whether two edits touch the same span.

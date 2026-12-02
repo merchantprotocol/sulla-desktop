@@ -28,7 +28,7 @@ class FakeLivePeer {
     return { openLive: async(_fileId:string, _onEvent:(event:FilesLiveEvent) => void):Promise<FilesLiveConnection> => {
       this.state = A.initSyncState();
       return {
-        join:  { peerId: 'peer-1', editable: true, versionId: 'v1' },
+        join:  { peerId: 'peer-1', editable: true, versionId: 'v1', lineage: A.getHistory(this.doc)[0].change.hash },
         close: async() => undefined,
         sync:  async(message:string) => {
           if (this.offline) throw new Error('offline');

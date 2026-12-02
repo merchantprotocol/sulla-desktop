@@ -70,6 +70,13 @@ export class AutomergeYjsBridge {
     return true;
   }
 
+  /** Detach an unrelated CRDT while keeping the editor's binding instance. */
+  reset(doc:A.Doc<TextDoc>):void {
+    this.current=doc;
+    this.ydoc.transact(()=>this.replace(doc.text??''),AUTOMERGE_ORIGIN);
+    this.undoManager.clear();
+  }
+
   /** Replaces the text through Yjs with a minimal edit, so it is undoable and synced like typing. */
   setText(value:string):void {
     const before = this.text;

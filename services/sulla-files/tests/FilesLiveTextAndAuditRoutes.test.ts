@@ -9,10 +9,46 @@ import { createHash } from 'node:crypto';
 import * as Automerge from '@automerge/automerge';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { LiveDocument } from '../../../pkg/sulla-desktop/pages/files/editor/liveDocument';
+import { LiveDocumentRecoveryStore } from '../../../pkg/sulla-desktop/pages/files/editor/LiveDocumentRecoveryStore';
+import type { FilesLiveJoin } from '../../../pkg/sulla-desktop/pages/files/liveTypes';
+import type { FilesDataSource } from '../../../pkg/sulla-desktop/pages/files/types';
+
 import { editTextDocument, type TextDocument } from '../src/automergeText.js';
 import { databaseUrl, FilesRoutesFixture } from './FilesAppFixture.js';
 
 vi.mock('@aws-sdk/client-s3', () => ({ S3Client:class {}, PutObjectCommand:class {}, GetObjectCommand:class {}, HeadObjectCommand:class {}, DeleteObjectCommand:class {}, ListObjectsV2Command:class {} }));
+
+/** Real live routes/Automerge, with a deliberately severable transport in place of IPC/SSE. */
+class ReconnectTransport {
+  private disconnect?:()=>void;
+  join?:FilesLiveJoin;
+
+  constructor(private readonly fixture:FilesRoutesFixture) {}
+
+  drop():void { this.disconnect?.() }
+
+  openLive:NonNullable<FilesDataSource['openLive']> = async(fileId,onEvent)=>{
+    const path=`/v1/files/${ fileId }/live`;
+    const opened=await this.fixture.request(path,'POST',{body:{}});
+    expect(opened.status).toBe(200);
+    const join:FilesLiveJoin=opened.body;
+    this.join=join;
+    let down=false;
+    this.disconnect=()=>{down=true;onEvent({type:'error',error:'Transport closed'});};
+    const peer=`${ path }/${ join.peerId }`;
+    return {
+      join,
+      sync:async(message)=>{
+        if(down)throw new Error('Transport closed');
+        const reply=await this.fixture.request(`${ peer }/sync`,'POST',{body:{message}});
+        if(reply.status!==200)throw new Error(JSON.stringify(reply.body));
+        return reply.body;
+      },
+      close:async()=>{await this.fixture.request(peer,'DELETE');},
+    };
+  };
+}
 
 describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app, real Postgres)', () => {
   const fixture = new FilesRoutesFixture();
@@ -104,6 +140,68 @@ describe.skipIf(!databaseUrl)('Files live text and audit-event routes (real app,
     await sync(fileId, fresh.body.peerId, editTextDocument(next.doc, 'external + web + live'), next.state);
     expect((await fixture.request(`${ url }/live/${ fresh.body.peerId }`, 'DELETE')).status).toBe(204);
     expect((await fixture.request(contentUrl)).body).toBe('external + web + live');
+  });
+
+  it.each([true,false])('reconnects the same desktop client with replacement=%s', async(replace)=>{
+    // risk: data loss — an offline client must not replay an obsolete history into replacement bytes;
+    // edits from the same root must still resume even when the durable version has advanced.
+    const fileId=await fixture.createFile(`live/reconnect-${ replace }.md`);
+    const original=`body of live/reconnect-${ replace }.md`;
+    const offlineText=`offline ${ original }`;
+    const transport=new ReconnectTransport(fixture);
+    const store=new LiveDocumentRecoveryStore();
+    let status:string|undefined;
+    const client=new LiveDocument({openLive:transport.openLive} as FilesDataSource,fileId,()=>{},next=>{status=next;},()=>{},store);
+    const contentUrl=`/v1/fuse/files/${ fileId }/content`;
+    try{
+      await client.start();
+      const originalJoin=transport.join!;
+      expect(client.ytext.toString()).toBe(original);
+      transport.drop();
+      client.edit(offlineText);
+      const payload=replace?'replacement':`${ original } + online`;
+      const write=replace
+        ? await fixture.request(contentUrl,'PUT',{body:Buffer.from(payload),headers:{
+          'content-type':'text/plain','if-match':`"${ originalJoin.versionId }"`,
+          'x-sulla-source-hash':createHash('sha256').update(original).digest('hex'),
+        }})
+        : await fixture.request(`/v1/files/${ fileId }/content`,'PUT',{
+          body:{baseVersionId:originalJoin.versionId,content:payload},
+        });
+      expect(write.status).toBe(200);
+      const expected=replace?payload:`${ offlineText } + online`;
+      await vi.waitFor(()=>{
+        expect(transport.join?.peerId).not.toBe(originalJoin.peerId);
+        expect(status).toBe('live');
+        expect(client.ytext.toString()).toBe(expected);
+      },{timeout:4_000});
+      expect(transport.join?.versionId).not.toBe(originalJoin.versionId);
+      if(replace)expect(store.drafts(fileId)).toEqual([offlineText]);
+      else expect(store.drafts(fileId)).toEqual([]);
+      await client.close();
+      expect((await fixture.request(contentUrl)).body).toBe(expected);
+    }finally{await client.close();}
+  },8_000);
+
+  it('refuses an independent document root even from a newly joined peer',async()=>{
+    // risk: data accuracy — older clients must not bypass the renderer handshake.
+    const fileId=await fixture.createFile('live/independent.md');
+    const {body:{peerId}}=await fixture.request(`/v1/files/${ fileId }/live`,'POST',{body:{}});
+    const url=`/v1/files/${ fileId }/live/${ peerId }`;
+    let stale=Automerge.from<TextDocument>({text:'obsolete'});
+    let state=Automerge.initSyncState(),status:number|undefined;
+    for(let round=0;round<12;round++){
+      const [sent,frame]=Automerge.generateSyncMessage(stale,state);
+      state=sent;
+      if(!frame)break;
+      const reply=await fixture.request(`${ url }/sync`,'POST',{body:{message:Buffer.from(frame).toString('base64')}});
+      status=reply.status;
+      if(status!==200)break;
+      if(reply.body.message)[stale,state]=Automerge.receiveSyncMessage(stale,state,Buffer.from(reply.body.message,'base64'));
+    }
+    expect(status).toBe(409);
+    expect((await fixture.request(url,'DELETE')).status).toBe(204);
+    expect((await fixture.request(`/v1/fuse/files/${ fileId }/content`)).body).toBe('body of live/independent.md');
   });
 
   it('spools service audit events behind the local token', async() => {
