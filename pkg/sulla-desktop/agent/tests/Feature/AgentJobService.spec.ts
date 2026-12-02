@@ -57,24 +57,27 @@ dbDescribe('AgentJobService state machine with real Postgres', () => {
     expect(exhausted.exhausted.map(job => job.jobId)).toContain(hiddenId);
     expect((await agentJobProvider.jobs.job(hiddenId))?.status).toBe('failed');
   });
-  it('claims one persisted queued task once after restart rehydration', async() => {
-    // risk: restart/double-start — concurrent recovery sweeps must not launch the same queued container twice.
+  it('claims one persisted queued task once across fresh spawn and restart recovery', async() => {
+    // risk: restart/double-start — fresh launch and recovery must not both start the same queued container.
     const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
     const queued = await registry.createJob([{ agentId: 'worker', label: 'queued worker', prompt: 'work', status: 'queued', runLocation: 'container', threadId: 'queued-worker-thread' }]);
     const restored = await registry.getJob(queued.jobId);
     expect(restored?.tasks[0]).toMatchObject({ status: 'queued', runLocation: 'container', threadId: 'queued-worker-thread' });
 
-    const claims = await Promise.all([
+    const [freshSpawn, recovery] = await Promise.all([
       agentJobProvider.service.claimQueuedTask(queued.jobId, 0, 'queued-worker-thread'),
-      agentJobProvider.service.claimQueuedTask(queued.jobId, 0, 'queued-worker-thread'),
+      agentJobProvider.service.claimRecoverableTask(queued.jobId, 0, 'queued-worker-thread'),
     ]);
-    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect([freshSpawn, recovery].filter(Boolean)).toHaveLength(1);
+    expect(agentJobProvider.service.isTaskDispatchClaimed(queued.jobId, 0)).toBe(true);
     expect((await registry.getJob(queued.jobId))?.tasks[0]).toMatchObject({ status: 'running', threadId: 'queued-worker-thread' });
     expect((await registry.getJob(queued.jobId))?.tasks[0].startedAt).toBeUndefined();
 
     await agentJobProvider.service.markQueuedTaskStarted(queued.jobId, 0, 'queued-worker-thread');
     const started = (await registry.getJob(queued.jobId))?.tasks[0];
     expect(started?.startedAt).toEqual(expect.any(Number));
+    expect(agentJobProvider.service.isTaskDispatchClaimed(queued.jobId, 0)).toBe(true);
+    agentJobProvider.service.releaseTaskDispatchClaim(queued.jobId, 0);
   });
 
   it('stopping a queued agent task aborts its waiter and removes it from the durable FIFO', async() => {

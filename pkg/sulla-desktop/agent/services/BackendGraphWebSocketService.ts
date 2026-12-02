@@ -1516,6 +1516,7 @@ export class BackendGraphWebSocketService {
       const remaining = pending.get(job.jobId);
       const key = keyOf(task, taskIndex);
       if (remaining && !remaining.has(key)) return false;
+      if (agentJobProvider.service.isTaskDispatchClaimed(job.jobId, taskIndex)) return false;
       if (task.status === 'queued') {
         if (!task.threadId) return true;
         const runtime = probeAgentContainerRuntime(undefined, task.threadId, 'desktop');
@@ -1660,14 +1661,16 @@ export class BackendGraphWebSocketService {
       return budgetWorkerAdmission.run(limits, async() => {
         let dispatchJob = await agentJobProvider.jobs.job(job.jobId);
         const latest = dispatchJob?.tasks[taskIndex];
-        if (latest?.status === 'queued') {
-          dispatchJob = await agentJobProvider.service.claimQueuedTask(job.jobId, taskIndex, threadId);
-          if (!dispatchJob) return false;
-          initialQueuedDispatch = true;
+        if (!dispatchJob || !latest || !['queued', 'running'].includes(latest.status)
+            || latest.threadId !== threadId || latest.returnedAt) return false;
+        initialQueuedDispatch = latest.status === 'queued' || (latest.status === 'running' && !latest.startedAt);
+        dispatchJob = await agentJobProvider.service.claimRecoverableTask(job.jobId, taskIndex, threadId);
+        if (!dispatchJob) return false; // Fresh spawn or another recovery already owns this task's dispatch.
+        try {
+          return await dispatcher.dispatchIfRunning(dispatchJob, taskIndex, () => Promise.resolve(), expected);
+        } finally {
+          agentJobProvider.service.releaseTaskDispatchClaim(job.jobId, taskIndex);
         }
-        if (!dispatchJob || !['running'].includes(dispatchJob.tasks[taskIndex]?.status)
-            || dispatchJob.tasks[taskIndex]?.threadId !== threadId) return false;
-        return dispatcher.dispatchIfRunning(dispatchJob, taskIndex, () => Promise.resolve(), expected);
       }, admissionSignal, nestedSync ? 1 : 0, true);
     })();
     this.dispatchedRuns.add(run);

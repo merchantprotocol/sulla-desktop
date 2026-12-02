@@ -685,6 +685,7 @@ export class SpawnAgentWorker extends BaseTool {
     // Abort signal for THIS job (set once the job is created below).
     // Threaded into each sub-agent so stop_agent_job(jobId) can cancel them.
     const taskAbortSignals: AbortSignal[] = [];
+    const freshTaskDispatchClaims = new Set<number>();
     // Set once a job exists; its id is the dead-run activity key for the job.
     let activityJobId: string | undefined;
     // Delegation-log row per task index, so delivery can be recorded later.
@@ -1186,6 +1187,11 @@ export class SpawnAgentWorker extends BaseTool {
             turnTiming,
             admission: lease,
           };
+          if (activityJobId) {
+            const taskClaim = await agentJobProvider.service.claimQueuedTask(activityJobId, index, threadId);
+            if (!taskClaim) throw Object.assign(new Error('Task dispatch was claimed by runtime recovery.'), { runtimeInterrupted: true });
+            freshTaskDispatchClaims.add(index);
+          }
           return taskRunner.run(taskRun);
         }, taskAbortSignals[index], nestedSync ? 1 : 0, true);
         outcome = TurnTimingOutcomePolicy.forDelegatedResult(result.status);
@@ -1202,26 +1208,32 @@ export class SpawnAgentWorker extends BaseTool {
     // Each task is committed and offered to the parent as soon as it settles.
     // The final job completion below is bookkeeping only; it never re-delivers.
     const settleTask = async(task: (typeof tasks)[number], index: number): Promise<AgentJobResult> => {
-      let result: AgentJobResult;
       try {
-        result = await executeSingle(task, index);
-      } catch (reason) {
-        if ((reason as any)?.runtimeInterrupted) throw reason;
-        result = {
-          label:    task.label || taskAgentSelector(task) || `task-${ index }`,
-          status: 'error',
-          output: `Unexpected error: ${ reason }`,
-          threadId: '',
-        };
-      }
+        let result: AgentJobResult;
+        try {
+          result = await executeSingle(task, index);
+        } catch (reason) {
+          if ((reason as any)?.runtimeInterrupted) throw reason;
+          result = {
+            label:    task.label || taskAgentSelector(task) || `task-${ index }`,
+            status: 'error',
+            output: `Unexpected error: ${ reason }`,
+            threadId: '',
+          };
+        }
 
-      // A settler may already have recorded and delivered this task; only the CAS winner delivers.
-      if (activityJobId && !await this.runnerSettlement.settle(activityJobId, index, result)) {
-        console.log(`[spawn_agent] Task ${ activityJobId }#${ index } was already settled and delivered; skipping the runner's delivery`);
+        // A settler may already have recorded and delivered this task; only the CAS winner delivers.
+        if (activityJobId && !await this.runnerSettlement.settle(activityJobId, index, result)) {
+          console.log(`[spawn_agent] Task ${ activityJobId }#${ index } was already settled and delivered; skipping the runner's delivery`);
+        }
+        // Completion anywhere can release a slot for this FIFO queue.
+        await budgetWorkerAdmission.slotMayHaveFreed();
+        return result;
+      } finally {
+        if (activityJobId && freshTaskDispatchClaims.delete(index)) {
+          agentJobProvider.service.releaseTaskDispatchClaim(activityJobId, index);
+        }
       }
-      // Completion anywhere can release a slot for this FIFO queue.
-      await budgetWorkerAdmission.slotMayHaveFreed();
-      return result;
     };
 
     const executeAll = async(): Promise<AgentJobResult[]> => {
