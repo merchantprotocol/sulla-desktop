@@ -258,7 +258,7 @@ function rowState(row: AgentStateRow): ThreadActivityState {
 }
 const CHIP = { working: 'Working', waiting: 'Waiting', idle: 'Idle', you: 'Needs you', stalled: 'No progress', quiet: 'Quiet', starting: 'Starting', scheduled: 'Scheduled', blocked: 'Blocked' } as const;
 function rowChip(row: AgentStateRow): string {
-  if (row.state === 'queued') return CHIP.starting;
+  if (row.state === 'queued') return row.queuePosition ? `Queued #${ row.queuePosition }` : CHIP.starting;
   if (waitTarget(row) === 'github') return 'On GitHub';
   if (row.state === 'blocked') return CHIP.blocked;
   return CHIP[rowState(row)];
@@ -266,6 +266,7 @@ function rowChip(row: AgentStateRow): string {
 /** Full commit hashes swamp a one-line summary; the full text stays in the title and the expanded detail. */
 function shortShas(text: string): string { return text.replace(/\b([0-9a-f]{7})[0-9a-f]{33}\b/g, '$1') }
 function rowDetail(row: AgentStateRow): string {
+  if (row.state === 'queued' && row.queuePosition) return `Queued at position ${ row.queuePosition }`;
   if (row.state === 'parked') return parkedActivity(row).detail;
   if (row.state === 'quiet') return quietDetail(row, now.value);
   if (row.state === 'blocked') return blockedDetail(row);

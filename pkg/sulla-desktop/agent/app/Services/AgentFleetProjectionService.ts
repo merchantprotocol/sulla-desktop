@@ -11,6 +11,7 @@ import { AgentLineageIndex } from './AgentLineageIndex';
 import type { FleetJobView, FleetReviewItemView, FleetTaskView } from './AgentFleetTypes';
 import { AgentTaskActivityProjector } from './AgentTaskActivityProjector';
 import { DescendantWaitCounter } from './DescendantWaitCounter';
+import { AgentQueuePositionProjector, type QueuedAgentTaskIdentity } from './AgentQueuePositionProjector';
 
 export interface AgentFleetTelemetryReader {
   telemetryForJob(jobId: string): Promise<Record<number, AgentJobTaskTelemetry>>;
@@ -45,6 +46,7 @@ interface FleetReadContext {
   openTasksOnly: boolean;
   reviews: Record<string, AgentJobReviewItem[]>;
   openBlockerTasks?: Set<string>;
+  queuePositions: Map<string, number>;
 }
 
 /** Authoritative, lineage-enriched fleet read model consumed by agent supervision tools. */
@@ -58,6 +60,8 @@ export class AgentFleetProjectionService {
     private readonly activity = new AgentTaskActivityProjector({ lastActivityAt: () => undefined }, now),
     private readonly reviews?: AgentFleetReviewReader,
     private readonly blockerDecisions?: AgentFleetBlockerDecisionReader,
+    private readonly queue?: { queuedAgentTasks(): Promise<QueuedAgentTaskIdentity[]> },
+    private readonly queueProjector = new AgentQueuePositionProjector(),
   ) {}
 
   async list(request: AgentFleetRequest): Promise<FleetJobView[]> {
@@ -158,7 +162,9 @@ export class AgentFleetProjectionService {
     const index = new AgentLineageIndex(all);
     const roots = [...new Set(selected.map(job => index.lineage(job).rootThreadId).filter((value): value is string => !!value))];
     const titles = await this.titles.titlesForThreadIds(roots);
-    const view: FleetReadContext = { index, waits: new DescendantWaitCounter(index), titles, detailed, stranded, openTasksOnly, reviews, openBlockerTasks };
+    const queuedTasks = this.queue ? await this.queue.queuedAgentTasks().catch(() => []) : [];
+    const queuePositions = this.queueProjector.project(queuedTasks);
+    const view: FleetReadContext = { index, waits: new DescendantWaitCounter(index), titles, detailed, stranded, openTasksOnly, reviews, openBlockerTasks, queuePositions };
     return selected
       .map(job => this.jobView(job, view, telemetry[job.jobId] ?? {}))
       .filter(job => !openTasksOnly || job.tasks.length > 0);
@@ -210,6 +216,8 @@ export class AgentFleetProjectionService {
       status: activity.state,
       lifecycleStatus: task.status,
       state: activity.state,
+      ...(task.status === 'queued' && context.queuePositions.has(`${ job.jobId }#${ taskIndex }`)
+        ? { queuePosition: context.queuePositions.get(`${ job.jobId }#${ taskIndex }`) } : {}),
       visibility: task.visibility ?? job.visibility ?? 'hidden',
       promotedToTab: task.promotedToTab === true,
       ...(task.requestedVisibility ? { requestedVisibility: task.requestedVisibility, downgradeReason: task.downgradeReason } : {}),

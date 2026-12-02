@@ -57,6 +57,39 @@ dbDescribe('AgentJobService state machine with real Postgres', () => {
     expect(exhausted.exhausted.map(job => job.jobId)).toContain(hiddenId);
     expect((await agentJobProvider.jobs.job(hiddenId))?.status).toBe('failed');
   });
+  it('claims one persisted queued task once after restart rehydration', async() => {
+    // risk: restart/double-start — concurrent recovery sweeps must not launch the same queued container twice.
+    const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
+    const queued = await registry.createJob([{ agentId: 'worker', label: 'queued worker', prompt: 'work', status: 'queued', runLocation: 'container', threadId: 'queued-worker-thread' }]);
+    const restored = await registry.getJob(queued.jobId);
+    expect(restored?.tasks[0]).toMatchObject({ status: 'queued', runLocation: 'container', threadId: 'queued-worker-thread' });
+
+    const claims = await Promise.all([
+      agentJobProvider.service.claimQueuedTask(queued.jobId, 0, 'queued-worker-thread'),
+      agentJobProvider.service.claimQueuedTask(queued.jobId, 0, 'queued-worker-thread'),
+    ]);
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    expect((await registry.getJob(queued.jobId))?.tasks[0]).toMatchObject({ status: 'running', threadId: 'queued-worker-thread' });
+    expect((await registry.getJob(queued.jobId))?.tasks[0].startedAt).toBeUndefined();
+
+    await agentJobProvider.service.markQueuedTaskStarted(queued.jobId, 0, 'queued-worker-thread');
+    const started = (await registry.getJob(queued.jobId))?.tasks[0];
+    expect(started?.startedAt).toEqual(expect.any(Number));
+  });
+
+  it('stopping a queued agent task aborts its waiter and removes it from the durable FIFO', async() => {
+    // risk: stop semantics — cancelled queued work must never start after a later slot release.
+    const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
+    const queued = await registry.createJob([{ agentId: 'worker', label: 'stopped queued worker', prompt: 'work', status: 'queued', runLocation: 'container', threadId: 'stopped-queued-thread' }]);
+    const signal = agentJobProvider.service.ensureTaskAbortSignal(queued.jobId, 0);
+    expect((await agentJobProvider.service.queuedAgentTasks()).map(task => task.jobId)).toContain(queued.jobId);
+
+    expect(await registry.stopJobTask(queued.jobId, 0, StopPrincipal.human(), 'cancel queued work')).toBe('stopped');
+
+    expect(signal.aborted).toBe(true);
+    expect(await agentJobProvider.service.queuedAgentTasks()).not.toContainEqual(expect.objectContaining({ jobId: queued.jobId, taskIndex: 0 }));
+    expect((await registry.getJob(queued.jobId))?.tasks[0].status).toBe('stopped');
+  });
 
   it('saves the actual model and effort when a resumed worker completes directly', async() => {
     const threadId = 'resumed-worker-with-model';

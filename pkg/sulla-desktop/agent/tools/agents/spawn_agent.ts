@@ -25,6 +25,7 @@ import {
   getRunningWorkerCount,
   getJob,
   getTaskAbortSignal,
+  getRunningContainerWorkerCount,
   markCompletionDelivered,
   markTaskCompletionDelivered,
   recordTaskCompletionOnce,
@@ -63,6 +64,7 @@ import { trackHiddenAgentRun } from '../../services/HiddenAgentRuns';
 import { HiddenAgentTaskRunner } from '../../services/HiddenAgentTaskRunner';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
 import { budgetWorkerAdmission } from '../../services/BudgetWorkerAdmission';
+import type { AdmissionLimitSnapshot } from '../../services/BudgetWorkerAdmission';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingOutcomePolicy } from '../../services/TurnTiming';
 import { TurnTimingRouteLabel } from '../../services/TurnTimingRouteLabel';
 import { cliPinnedModelId } from '../../languagemodels/ModelTierResolver';
@@ -642,11 +644,13 @@ export class SpawnAgentWorker extends BaseTool {
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
-    const jobTasks: AgentJobTask[] = tasks.map((task, index) => {
+    const jobTasks: AgentJobTask[] = await Promise.all(tasks.map(async(task, index) => {
       const agentId = taskAgentSelector(task) || parentChannel;
+      const definition = await agentDefinitionService.findBySlug(agentId);
+      const label = task.label || agentId || `task-${ index }`;
       return {
         agentId,
-        label:      task.label || agentId || `task-${ index }`,
+        label,
         prompt:           task.prompt,
         workerModelRoute: this.workerRoutes.get(task),
         modelDecision: this.modelDecisions.get(task),
@@ -656,7 +660,8 @@ export class SpawnAgentWorker extends BaseTool {
         provider:         task.provider?.trim() || undefined,
         model:      task.model?.trim() || undefined,
         ...(task.effort !== undefined ? { effort: task.effort } : {}),
-        runLocation: task.runLocation,
+        runLocation: effectiveAgentRunLocation(String(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION)),
+        threadId: `spawn-agent-${ threadSlug(label) }-${ Date.now() }-${ index }-${ randomUUID().slice(0, 8) }`,
         workspacePath: task.workspacePath,
         taskId:           task.projectTaskId?.trim(),
         followUpOf:       task.followUpOf,
@@ -668,7 +673,7 @@ export class SpawnAgentWorker extends BaseTool {
         contract:   contracts[index],
         depth:      parentDepth + 1,
       };
-    });
+    }));
     const jobOptions = {
       visibility:  'hidden' as const,
       parentAgentId,
@@ -686,7 +691,7 @@ export class SpawnAgentWorker extends BaseTool {
     const delegationIds: (string | null)[] = [];
 
     // ── Single task executor ────────────────────────────────────
-    const executePersistedTask = async(input: { task: AgentJobTask; taskIndex: number; threadId: string; generation: number; turnTiming?: TurnTiming }): Promise<AgentJobResult> => {
+    const executePersistedTask = async(input: { task: AgentJobTask; taskIndex: number; threadId: string; generation: number; turnTiming?: TurnTiming; admission?: import('../../services/BudgetWorkerAdmission').AdmissionLease }): Promise<AgentJobResult> => {
       const task: SpawnTask = { ...input.task, agentId: input.task.agentId, projectTaskId: input.task.taskId };
       const index = input.taskIndex;
       const threadId = input.threadId;
@@ -699,7 +704,9 @@ export class SpawnAgentWorker extends BaseTool {
       delegationIds[index] = delegationId;
 
       if (activityJobId) {
-        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now() });
+        // `startedAt` is the restart-recovery boundary. Leave it empty until
+        // the original assignment has been saved with the durable thread.
+        await updateJobTask(activityJobId, index, { status: 'running', threadId });
         await emitSubAgentExchange(parentChannel, parentThreadId, {
           direction: 'to_agent',
           agentId: selector || parentChannel,
@@ -781,6 +788,12 @@ export class SpawnAgentWorker extends BaseTool {
           content: activityJobId
             ? `${ task.prompt }\n\n${ contractFooter({ jobId: activityJobId, contract, visibility: 'hidden' }) }`
             : task.prompt,
+          ...(activityJobId ? { metadata: {
+            source: 'delegated_task_assignment',
+            delegatedJobId: activityJobId,
+            delegatedTaskIndex: index,
+            generation: input.generation ?? 1,
+          } } : {}),
         });
 
         // Mark as sub-agent. Spawned agents do real delegated work — primary
@@ -828,6 +841,13 @@ export class SpawnAgentWorker extends BaseTool {
         if (combined) {
           subState.metadata.options ??= {};
           subState.metadata.options.abort = combined;
+        }
+
+        if (activityJobId) {
+          // Persist the assignment before startedAt changes recovery from
+          // "start original queued work" to "resume saved work".
+          await saveThreadState(subState);
+          await agentJobProvider.service.markQueuedTaskStarted(activityJobId, index, threadId);
         }
 
         // Register this threadId on the parent so user-abort fans out to it
@@ -935,9 +955,11 @@ export class SpawnAgentWorker extends BaseTool {
             await agentWaitProvider.parking.park(activityJobId, index, AgentWaitRequest.create(300, reason));
             subState.metadata.delegatedRunActive = false;
             await containerLifecycle?.park();
+            input.admission?.release();
             await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
             if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
             if (taskAbortSignal?.aborted) break;
+            await input.admission?.reacquire();
             await agentJobLifecycle.resume(activityJobId, index);
             await agentWaitProvider.cancel(activityJobId, index);
             if (settlementPolicy.decide({ returned: false, openChildren: 0, pendingWait: false, reminderSent: true, autoParkCount, finalText: turnOutcome.text, schemaContract: Boolean(contract.schema) }) === 'fail') {
@@ -957,14 +979,18 @@ export class SpawnAgentWorker extends BaseTool {
           // parkWhenWaiting(), including its own fresh open-child check.
           if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
           subState.metadata.delegatedRunActive = false;
-          if (settlement === 'wait_park') await containerLifecycle?.park();
+          if (settlement === 'wait_park' || settlement === 'child_park') {
+            await containerLifecycle?.park();
+            input.admission?.release();
+          }
           await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
           if (returned) continue;
+          if (settlement === 'wait_park' || settlement === 'child_park') await input.admission?.reacquire();
           await agentJobLifecycle.resume(activityJobId, index);
-          if (settlement === 'wait_park') await containerLifecycle?.resume();
+          if (settlement === 'wait_park' || settlement === 'child_park') await containerLifecycle?.resume();
           subState.metadata.delegatedRunActive = true;
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;
@@ -1102,7 +1128,7 @@ export class SpawnAgentWorker extends BaseTool {
       const route = jobTasks[index].workerModelRoute;
       const selectedRoute = route?.candidates?.[route.selected];
       const timingRoute = new TurnTimingRouteLabel(cliPinnedModelId).route(task.provider || selectedRoute?.provider, task.model || selectedRoute?.model || null);
-      const threadId = `spawn-agent-${ threadSlug(label) }-${ Date.now() }-${ index }`;
+      const threadId = jobTasks[index].threadId!;
       const timingClock = new SystemTurnTimingClock();
       const acceptedAtClockMs = timingClock.now();
       const startedAtMs = timingClock.epochNow();
@@ -1120,16 +1146,37 @@ export class SpawnAgentWorker extends BaseTool {
       });
       let outcome: 'ok' | 'error' | 'aborted' = 'error';
       try {
+        const job = activityJobId ? await getJob(activityJobId) : undefined;
+        const parent = job?.parentJobId ? await getJob(job.parentJobId) : undefined;
+        const parentTask = parent?.tasks[job?.parentTaskIndex ?? -1];
+        const nestedSync = jobTasks[index].spawnMode === 'sync' && parentTask?.status === 'running';
         const result = await budgetWorkerAdmission.run(async() => {
           const policy = await budgetPolicyService.read();
           const liveRunning = await getBudgetWorkerCount();
-          return {
-            allowance: policy?.machine?.max_concurrent_workers ?? null,
+          const liveContainers = jobTasks[index].runLocation === 'vm' ? 0 : await getRunningContainerWorkerCount();
+          const machineAllowance = policy?.machine?.max_concurrent_workers ?? null;
+          const containerAllowance = await budgetPolicyService.containerAgentCap();
+          const limits: AdmissionLimitSnapshot[] = [{
+            key: 'workers',
+            allowance: machineAllowance == null || !nestedSync ? machineAllowance : machineAllowance + jobTasks.length,
             // Running tasks held by this gate have reserved a slot but may not
             // yet have persisted status=running. Don't count them twice.
-            running: Math.max(0, liveRunning - budgetWorkerAdmission.running),
+            running: Math.max(0, liveRunning - budgetWorkerAdmission.reserved('workers')),
+          }];
+          if (jobTasks[index].runLocation !== 'vm') limits.push({
+            key: 'containers',
+            // A synchronous child is awaited inside its live parent turn. Give
+            // the whole child batch an escape capacity credit or a full queue
+            // can hold the parent and every child forever.
+            allowance: containerAllowance + (nestedSync ? jobTasks.length : 0),
+            running: Math.max(0, liveContainers - budgetWorkerAdmission.reserved('containers')),
+          });
+          return {
+            allowance: null,
+            running: 0,
+            limits,
           };
-        }, () => {
+        }, lease => {
           turnTiming.setQueueWaitMs(timingClock.now() - acceptedAtClockMs);
           const taskRun = {
             task: jobTasks[index],
@@ -1137,9 +1184,10 @@ export class SpawnAgentWorker extends BaseTool {
             threadId,
             generation: jobTasks[index].generation ?? 1,
             turnTiming,
+            admission: lease,
           };
           return taskRunner.run(taskRun);
-        });
+        }, taskAbortSignals[index], nestedSync ? 1 : 0, true);
         outcome = TurnTimingOutcomePolicy.forDelegatedResult(result.status);
         return result;
       } catch (reason) {

@@ -362,6 +362,30 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     return Number(row?.count) || 0;
   }
 
+  /** Live container-backed hidden tasks; VM tasks are intentionally outside the container cap. */
+  async countRunningContainerTasks(): Promise<number> {
+    const row = await this.connection.first(`SELECT count(*)::int AS count
+      FROM agent_job_tasks task
+      JOIN agent_jobs job ON job.job_id = task.job_id
+      WHERE task.task_status = 'running'
+        AND COALESCE(job.visibility, 'hidden') <> 'tab'
+        AND task.run_location = 'container'`);
+    return Number(row?.count) || 0;
+  }
+
+  /** Durable admission queue order, independent of in-memory admission waiters. */
+  async queuedAgentTasks(): Promise<Array<{ jobId: string; taskIndex: number; createdAt: number }>> {
+    const rows = await this.connection.select(`SELECT task.job_id, task.task_index,
+        (extract(epoch from job.created_at) * 1000)::bigint AS created_at_ms
+      FROM agent_job_tasks task
+      JOIN agent_jobs job ON job.job_id = task.job_id
+      WHERE task.task_status = 'queued'
+        AND job.status IN ('running', 'parked')
+        AND COALESCE(job.visibility, 'hidden') <> 'tab'
+      ORDER BY job.created_at ASC, task.task_index ASC, task.job_id ASC`);
+    return rows.map(row => ({ jobId: String(row.job_id), taskIndex: Number(row.task_index), createdAt: Number(row.created_at_ms) || 0 }));
+  }
+
   /**
    * Live Agents projection input: every running/parked job, jobs that ended within `recentMs`, and the
    * ancestor chain of each (so root threads still resolve). Replaces a full-table read of every job

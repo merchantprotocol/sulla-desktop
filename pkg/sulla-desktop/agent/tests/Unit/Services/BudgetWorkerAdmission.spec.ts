@@ -121,8 +121,24 @@ describe('BudgetWorkerAdmission', () => {
     let childStarted = false;
     await admission.run(snapshot, async() => { childStarted = true; });
     expect(childStarted).toBe(true);
+    await parentLease.reacquire(); // The awakened manager must reacquire before continuing its container turn.
+    expect(admission.reserved('containers')).toBe(1);
     releaseParent();
     await parent;
+  });
+
+  it('fails closed when a container admission snapshot cannot read the live count', async() => {
+    // risk: disk/RAM protection — a temporary DB/settings failure must not turn the default cap into unlimited starts.
+    const admission = new BudgetWorkerAdmission();
+    const controller = new AbortController();
+    let started = false;
+    const queued = admission.run(async() => { throw new Error('count unavailable'); }, async() => { started = true; }, controller.signal, 0, true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(started).toBe(false);
+    expect(admission.queued).toBe(1);
+    controller.abort();
+    await expect(queued).rejects.toMatchObject({ name: 'AbortError' });
+    expect(admission.queued).toBe(0);
   });
 
   it('drains existing FIFO work when the configured cap is raised without preempting running work when lowered', async() => {

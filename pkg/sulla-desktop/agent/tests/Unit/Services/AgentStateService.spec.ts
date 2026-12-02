@@ -182,6 +182,21 @@ describe('authoritative live agent state', () => {
     expect(rows.find(row => row.agentId === 'opus-worker')?.canLaunchAgents).toBe(false);
   });
 
+  it('projects durable FIFO queue positions to the renderer status rows', async() => {
+    // risk: the sub-agent drawer and Live Agents can show a queued task as starting without its place in line.
+    const queued = job('queued', [task({ status: 'queued', threadId: 'queued-thread', runLocation: 'container' })]);
+    const { states, store } = harness([queued]);
+    store.jobsForProjection = async() => [queued];
+    const queue = { queuedAgentTasks: async() => [
+      { jobId: 'earlier', taskIndex: 0, createdAt: 500 },
+      { jobId: 'queued', taskIndex: 0, createdAt: 1_000 },
+    ] };
+    const projector = new AgentStateProjector(states, new EmptyTelemetry(), () => 10_000,
+      {}, undefined, undefined, 0, undefined, queue);
+
+    expect((await projector.snapshot()).rows[0]).toMatchObject({ state: 'queued', queuePosition: 2 });
+  });
+
   it('uses point reads for mutation and on-demand job lookup without loading history', async() => {
     const { states, store, cache } = harness([job('worker', [task()])]);
     const history = vi.spyOn(store, 'allJobs');

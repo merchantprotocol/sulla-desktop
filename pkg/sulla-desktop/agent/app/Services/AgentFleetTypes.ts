@@ -29,6 +29,7 @@ export interface FleetTaskView {
   status: string;
   lifecycleStatus?: string;
   state: string;
+  queuePosition?: number;
   returned: boolean;
   startedAt: string;
   finishedAt: string | null;

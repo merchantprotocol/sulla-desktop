@@ -59,6 +59,29 @@ dbDescribe('AgentJobRepository', () => {
       .toEqual([expect.objectContaining({ generation: 1, result: { answer: 1 }, completion: expect.objectContaining({ output: 'first' }) })]);
   });
 
+  it('persists the container FIFO across repository reads and excludes VM tasks from its container count', async() => {
+    // risk: restart/liveness — a process-local queue must not erase accepted work or count VM tasks as containers.
+    const makeQueued = (jobId: string, createdAt: number, runLocation: 'vm' | 'container'): AgentJob => ({
+      ...job(jobId, createdAt), tasks: [{ agentId: 'worker', label: jobId, prompt: 'work', status: 'queued', runLocation }],
+    });
+    const old = makeQueued('cap-queue-old', 100, 'container');
+    const newest = makeQueued('cap-queue-new', 300, 'container');
+    const vm = makeQueued('cap-queue-vm', 200, 'vm');
+    const runningContainer = job('cap-running-container', 400);
+    runningContainer.tasks[0] = { ...runningContainer.tasks[0], runLocation: 'container' };
+    const runningVm = job('cap-running-vm', 500);
+    runningVm.tasks[0] = { ...runningVm.tasks[0], runLocation: 'vm' };
+    await Promise.all([old, newest, vm, runningContainer, runningVm].map(value => repository.insertJob(value)));
+
+    expect(await repository.queuedAgentTasks()).toEqual([
+      { jobId: old.jobId, taskIndex: 0, createdAt: 100 },
+      { jobId: vm.jobId, taskIndex: 0, createdAt: 200 },
+      { jobId: newest.jobId, taskIndex: 0, createdAt: 300 },
+    ]);
+    expect(await repository.countRunningContainerTasks()).toBe(1);
+    expect((await repository.job(old.jobId))?.tasks[0]).toMatchObject({ status: 'queued', runLocation: 'container' });
+  });
+
   it('reports open child work, including a child blocked on an unanswered question, and ignores settled children', async() => {
     // risk: a parent heartbeat wakes a manager while its child is still blocked waiting on it, or never
     // wakes it again because a returned blocker is still counted as open work.

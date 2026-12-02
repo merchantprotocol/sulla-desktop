@@ -60,6 +60,30 @@ describe('AgentFleetProjectionService', () => {
     expect(stateReader.listReads).toEqual([[25, true, true]]);
   });
 
+  it('exposes durable queue status and FIFO position for container and VM work in check_agent_jobs projections', async() => {
+    // risk: queued work looks like it started, hiding backlog and its start order from operators.
+    const queued = { ...task('queued-thread'), status: 'queued' as const, runLocation: 'container' as const };
+    const vmQueued = { ...task('vm-queued-thread'), status: 'queued' as const, runLocation: 'vm' as const };
+    const stateReader = new FleetStateReader([
+      job('queued-job', 'root', [queued], 100),
+      job('vm-job', 'root', [vmQueued], 200),
+    ]);
+    const queue = { queuedAgentTasks: async() => [
+      { jobId: 'queued-job', taskIndex: 0, createdAt: 100 },
+      { jobId: 'vm-job', taskIndex: 0, createdAt: 200 },
+    ] };
+    const fleet = new AgentFleetProjectionService(stateReader as any, new FleetTelemetryReader(), new FleetTitleReader() as any,
+      () => 1_000, undefined, undefined, undefined, undefined, queue);
+
+    const projected = (await fleet.list({ scope: 'all' })).find(value => value.jobId === 'queued-job')!;
+    const response = await new CheckAgentJobsHarness(fleet).callValidated({ scope: 'all', view: 'tree' });
+
+    expect(projected.tasks[0]).toMatchObject({ status: 'queued', lifecycleStatus: 'queued', queuePosition: 1 });
+    expect(response.responseString).toContain('"queuePosition": 1');
+    const vmJob = await fleet.job('vm-job');
+    expect(vmJob).toMatchObject({ tasks: [{ status: 'queued', lifecycleStatus: 'queued', queuePosition: 2 }] });
+  });
+
   it('isolates recursive descendants by calling thread and enriches every job and task from one bulk title read', async() => {
     // risk: policy / cross-chat data exposure
     const values = [

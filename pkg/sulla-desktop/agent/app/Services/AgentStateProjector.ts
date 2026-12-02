@@ -10,6 +10,7 @@ import { describeHungTool } from '../../services/RunLivenessClock';
 
 import type { AgentRuntimeLiveness } from './AgentRuntimeLiveness';
 import type { AgentStateService } from './AgentStateService';
+import { AgentQueuePositionProjector, type QueuedAgentTaskIdentity } from './AgentQueuePositionProjector';
 import type { AgentStateRow, AgentStateSnapshot, AgentRowState } from '../../../shared/agentState/AgentStateSnapshot';
 import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 
@@ -39,7 +40,9 @@ export class AgentStateProjector {
     private readonly runtime?: Pick<AgentRuntimeLiveness, 'alive'>,
     /** When this process started watching: activity before it (a restart) is unknown, not silence. */
     private readonly observedSince: number = clock(),
-    private readonly launchCapabilities?: AgentLaunchCapabilityReader) { this.config = { ...DEFAULT_CONFIG, ...config }; }
+    private readonly launchCapabilities?: AgentLaunchCapabilityReader,
+    private readonly queue?: { queuedAgentTasks(): Promise<QueuedAgentTaskIdentity[]> },
+    private readonly queueProjector = new AgentQueuePositionProjector()) { this.config = { ...DEFAULT_CONFIG, ...config }; }
 
   snapshot(): Promise<AgentStateSnapshot> {
     if (this.inFlight) return this.inFlight;
@@ -59,10 +62,12 @@ export class AgentStateProjector {
     const now = this.clock();
     const jobIds = [...new Set(jobs.map(job => job.jobId))];
     const agentIds = [...new Set(jobs.flatMap(job => job.tasks.map(task => task.agentId).filter(Boolean)))];
-    const [latestByJob, answeredByJob] = await Promise.all([
+    const [latestByJob, answeredByJob, queuedTasks] = await Promise.all([
       this.telemetry.latestForJobs ? this.telemetry.latestForJobs(jobIds) : undefined,
       this.telemetry.answeredForJobs ? this.telemetry.answeredForJobs(jobIds).catch(() => undefined) : undefined,
+      this.queue ? this.queue.queuedAgentTasks().catch(() => []) : undefined,
     ]);
+    const queuePositions = queuedTasks ? this.queueProjector.project(queuedTasks) : new Map<string, number>();
     const launchableAgentIds = this.launchCapabilities
       ? await this.launchCapabilities.launchableAgentIds(agentIds).catch(() => new Set<string>())
       : new Set<string>();
@@ -96,6 +101,8 @@ export class AgentStateProjector {
         taskId:             task.taskId,
         modelStatus:        AgentModelStatusRegistry.get(task.threadId) ?? savedWorkerModelStatus(task.workerModelRoute) ?? (task.model ? { model: task.model, provider: task.provider, effort: task.effort ?? null, source: 'requested' } : undefined),
         visibility: task.visibility === 'tab' || job.visibility === 'tab' ? 'tab' : 'hidden', state,
+        ...(task.status === 'queued' && queuePositions.has(`${ job.jobId }#${ taskIndex }`)
+          ? { queuePosition: queuePositions.get(`${ job.jobId }#${ taskIndex }`) } : {}),
         stateReason: this.reason(state, job, task, checkin),
         ...resultTracking(task),
         // Why a parked task is waiting and when it checks again, so the window can say "waiting on GitHub checks · 12:12".

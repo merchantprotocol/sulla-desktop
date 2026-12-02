@@ -96,6 +96,27 @@ async getJobsForList(limit = 25, includeFinished = true): Promise<AgentJob[]> { 
 async getLiveJobsForRoster(): Promise<AgentJob[]> { return this.states.jobsForRoster(); }
 async runningWorkerCount(): Promise<number> { return this.repository.countRunningNonTabTasks(); }
 async budgetWorkerCount(): Promise<number> { return this.repository.countBudgetWorkers(); }
+async runningContainerWorkerCount(): Promise<number> { return this.repository.countRunningContainerTasks(); }
+async queuedAgentTasks(): Promise<Array<{ jobId: string; taskIndex: number; createdAt: number }>> { return this.repository.queuedAgentTasks(); }
+
+/** Atomic in-process claim used when durable queued tasks are rehydrated after restart. */
+async claimQueuedTask(jobId: string, taskIndex: number, threadId: string): Promise<AgentJob | undefined> {
+  return this.states.mutateJob(jobId, current => {
+    const task = current.tasks[taskIndex];
+    if (current.status !== 'running' || task?.status !== 'queued' || (task.threadId && task.threadId !== threadId)) return undefined;
+    return { ...current, tasks: current.tasks.map((item, index) => index === taskIndex ? { ...item, status: 'running', threadId } : item) };
+  });
+}
+
+/** Records that a claimed queued task actually entered its first dispatched turn. */
+async markQueuedTaskStarted(jobId: string, taskIndex: number, threadId: string): Promise<void> {
+  await this.states.mutateJob(jobId, current => {
+    const task = current.tasks[taskIndex];
+    if (current.status !== 'running' || task?.status !== 'running' || task.threadId !== threadId || task.startedAt) return undefined;
+    const startedAt = this.clock.now().getTime();
+    return { ...current, tasks: current.tasks.map((item, index) => index === taskIndex ? { ...item, startedAt } : item) };
+  });
+}
 
 /**
  * Task status is the source of truth; job.status is a rollup of its

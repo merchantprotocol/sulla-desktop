@@ -11,6 +11,8 @@ type WaitingTask = {
   snapshot: () => Promise<AdmissionSnapshot>;
   signal?: AbortSignal;
   abort?: () => void;
+  priority: number;
+  failClosedOnError: boolean;
 };
 
 /** Count hidden running tasks, excluding managers that currently own child jobs. */
@@ -38,12 +40,13 @@ export class BudgetWorkerAdmission {
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   get queued(): number { return this.waiting.length; }
   get running(): number { return this.active.get('workers') ?? 0; }
+  reserved(key: string): number { return this.active.get(key) ?? 0; }
 
-  async run<T>(snapshot: () => Promise<AdmissionSnapshot>, operation: (lease: AdmissionLease) => Promise<T>, signal?: AbortSignal): Promise<T> {
-    let release: (() => void) | undefined = await this.acquire(snapshot, signal);
+  async run<T>(snapshot: () => Promise<AdmissionSnapshot>, operation: (lease: AdmissionLease) => Promise<T>, signal?: AbortSignal, priority = 0, failClosedOnError = false): Promise<T> {
+    let release: (() => void) | undefined = await this.acquire(snapshot, signal, priority, failClosedOnError);
     const lease: AdmissionLease = {
       release: () => { release?.(); release = undefined; },
-      reacquire: async() => { if (!release) release = await this.acquire(snapshot, signal); },
+      reacquire: async() => { if (!release) release = await this.acquire(snapshot, signal, priority, failClosedOnError); },
     };
     try { return await operation(lease); } finally { lease.release(); }
   }
@@ -51,10 +54,10 @@ export class BudgetWorkerAdmission {
   /** Call on every task settlement, including tasks started outside this gate. */
   async slotMayHaveFreed(): Promise<void> { await this.drain(); }
 
-  private async acquire(snapshot: () => Promise<AdmissionSnapshot>, signal?: AbortSignal): Promise<() => void> {
+  private async acquire(snapshot: () => Promise<AdmissionSnapshot>, signal?: AbortSignal, priority = 0, failClosedOnError = false): Promise<() => void> {
     if (signal?.aborted) throw Object.assign(new Error('Agent task was stopped while queued.'), { name: 'AbortError' });
     return new Promise((resolve, reject) => {
-      const waiter: WaitingTask = { resolve, reject, snapshot, signal };
+      const waiter: WaitingTask = { resolve, reject, snapshot, signal, priority, failClosedOnError };
       if (signal) {
         waiter.abort = () => {
           const index = this.waiting.indexOf(waiter);
@@ -65,7 +68,9 @@ export class BudgetWorkerAdmission {
         };
         signal.addEventListener('abort', waiter.abort, { once: true });
       }
-      this.waiting.push(waiter);
+      const beforeLowerPriority = this.waiting.findIndex(queued => queued.priority < priority);
+      if (beforeLowerPriority < 0) this.waiting.push(waiter);
+      else this.waiting.splice(beforeLowerPriority, 0, waiter);
       void this.drain();
     });
   }
@@ -89,7 +94,11 @@ export class BudgetWorkerAdmission {
     while (this.waiting.length) {
       const first = this.waiting[0];
       let state: AdmissionSnapshot;
-      try { state = await first.snapshot(); } catch { state = { allowance: null, running: 0 }; }
+      try { state = await first.snapshot(); } catch {
+        state = first.failClosedOnError
+          ? { allowance: 0, running: 0, limits: [{ key: 'workers', allowance: 0, running: 0 }] }
+          : { allowance: null, running: 0 };
+      }
       if (this.waiting[0] !== first || first.signal?.aborted) continue;
       const limits = state.limits?.length ? state.limits : [{ key: state.key ?? 'workers', allowance: state.allowance, running: state.running }];
       const blocked = limits.some(limit => {
