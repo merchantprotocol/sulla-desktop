@@ -57,7 +57,7 @@ describe('AgentDmDeliveryReceiptReporter', () => {
   it('stops after maxAttempts, warns once, and resolves', async() => { // risk: unbounded retries can stall the delivery caller
     const client = new FakeReceiptClient([new Error('offline'), new Error('offline'), new Error('offline')]);
     const logger = new FakeReceiptLogger();
-    const delay = vi.fn(async() => undefined);
+    const delay = vi.fn(async(_milliseconds: number) => undefined);
     const reporter = new AgentDmDeliveryReceiptReporter(client, logger, delay, 3, 2_000);
     await expect(reporter.report('dm-1', 'msg-1')).resolves.toBeUndefined();
     expect(client.calls).toHaveLength(3);

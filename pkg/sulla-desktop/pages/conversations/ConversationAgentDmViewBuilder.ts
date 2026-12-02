@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { ConversationAgentDmEntry } from '../../shared/conversationAgentDmViewContract';
+import type { ConversationChannelMessage } from '../../shared/conversationChannelContract';
 import type { AgentDmParticipant, ConversationA2aMessage } from '../../shared/conversationServerA2a';
 import type { ConversationAgentDmGroup } from './ConversationAgentDmGrouper';
 import { ConversationChannelMessagePresentation } from './ConversationChannelMessagePresentation';
@@ -104,7 +105,16 @@ export class ConversationAgentDmViewBuilder {
     const byMessage = new Map(messages.map(message => [message.id, message]));
     const ownerNames = new Map(dm.agents.map(agent => [agent.ownerUserId, agent.ownerDisplayName]));
     const items: ConversationTimelineItem[] = [];
-    for (const entry of this.presentation.timeline(messages, ownerNames, viewerUserId)) {
+    const timelineMessages: ConversationChannelMessage[] = messages.map(message => ({
+      id: message.id,
+      seq: message.seq,
+      authorUserId: message.authorUserId,
+      authorAgentId: message.authorAgentId ?? null,
+      kind: message.kind === 'text' ? 'text' : 'a2a',
+      body: message.body,
+      createdAt: message.createdAt,
+    }));
+    for (const entry of this.presentation.timeline(timelineMessages, ownerNames, viewerUserId)) {
       if (entry.kind === 'day') {
         items.push({ kind: 'day', key: entry.key, label: this.days.label(entry.dateKey, entry.label) });
         continue;
