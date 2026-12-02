@@ -15,7 +15,10 @@
 // registered, so every listener/handler first checks the sender: requests from
 // the browser-tab session (tabs, their popups, hidden agent browsers) are
 // rejected unless the channel is on a tiny allowlist the tab preload actually
-// uses. Sulla's own windows (default session) are unaffected.
+// uses. Plugin guests (persist:sulla-plugin-* sessions, sulla-plugin: pages)
+// are rejected on EVERY global channel: their only route to main is the
+// per-guest webContents.ipc bridge (main/plugins/PluginViewRegistry.ts).
+// Sulla's own windows (default session) are unaffected.
 //
 // Import this module FIRST in background.ts: ES imports execute in order and
 // several modules register handlers as an import side effect.
@@ -23,6 +26,7 @@
 import Electron from 'electron';
 
 import { BROWSER_SESSION_PARTITION } from './browserTabs/browserSession';
+import { PluginPartition } from './plugins/PluginPartition';
 
 type AnyListener = (event: any, ...args: any[]) => any;
 
@@ -62,6 +66,7 @@ export function isBrowserGuestSender(event: any): boolean {
 
 /** Whether `channel` with `args` may be delivered from `event`'s sender. */
 export function isIpcAllowed(event: any, channel: string, args: unknown[]): boolean {
+  if (PluginPartition.isPluginSender(event)) return false;
   if (!isBrowserGuestSender(event)) return true;
   const check = GUEST_ALLOWED_CHANNELS[channel];
 
