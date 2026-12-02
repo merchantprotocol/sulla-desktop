@@ -412,7 +412,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   }
 
   async runTransaction<T>(operation: (client: pg.PoolClient) => Promise<T>): Promise<T> {
-    let changedCredentialRows = false;
     try {
       return await this.localStore.transaction(client => {
         const trackedClient = new Proxy(client, {
@@ -423,7 +422,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
             }
             return (...args: unknown[]) => {
               if (this.isCredentialPolicyMutation(args[0])) {
-                changedCredentialRows = true;
                 this.credentialReadCache.invalidateAll();
               }
               const query = Reflect.get(target, property, target) as (...queryArgs: unknown[]) => unknown;
@@ -434,14 +432,19 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
         return operation(trackedClient);
       });
     } finally {
-      // The second generation bump runs after COMMIT, so a fill that observed the old
-      // row while the write was uncommitted cannot survive the transaction boundary.
-      if (changedCredentialRows) this.credentialReadCache.invalidateAll();
+      // SQL mutation detection above is only an early optimization: wrappers,
+      // comments and alternative PostgreSQL syntax must fail closed at commit.
+      this.credentialReadCache.invalidateAll();
     }
   }
 
   private isCredentialPolicyMutation(statement: unknown): boolean {
-    if (typeof statement !== 'string') return false;
+    if (typeof statement !== 'string') {
+      if (typeof statement !== 'object' || statement === null || !('text' in statement)) return false;
+      const text = (statement as { text?: unknown }).text;
+      if (typeof text !== 'string') return false;
+      statement = text;
+    }
     const mutation = /^\s*(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:ONLY\s+)?((?:"[^\"]+"|[a-z_][\w$]*)(?:\.(?:"[^\"]+"|[a-z_][\w$]*))?)/i.exec(statement);
     const table = mutation?.[1].split('.').at(-1)?.replaceAll('"', '').toLowerCase();
     return ['items', 'collections', 'org_members', 'collection_members', 'group_members', 'collection_group_members'].includes(table ?? '');

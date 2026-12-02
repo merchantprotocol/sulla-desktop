@@ -33,6 +33,7 @@ interface CredentialCacheFill<T> {
 export class CredentialReadCache implements CredentialReadCachePort {
   private static readonly MAX_TTL_MS = 5_000;
   private static readonly MAX_ENTRIES = 512;
+  private static readonly MAX_GENERATION_RETRIES = 2;
 
   private readonly entries = new Map<string, CredentialCacheEntry>();
   private readonly fills = new Map<string, CredentialCacheFill<unknown>>();
@@ -61,21 +62,28 @@ export class CredentialReadCache implements CredentialReadCachePort {
   }
 
   async getOrLoad<T>(key: string, loader: () => Promise<T>): Promise<CredentialCacheRead<T>> {
+    return this.load(key, loader, 0);
+  }
+
+  private async load<T>(key: string, loader: () => Promise<T>, retries: number): Promise<CredentialCacheRead<T>> {
     if (!this.enabled) return { value: await loader(), cacheHit: false };
 
     const cached = this.find(key);
-    if (cached.found) return { value: cached.value as T, cacheHit: true };
+    if (cached.found) return { value: structuredClone(cached.value) as T, cacheHit: true };
 
     const activeFill = this.fills.get(key) as CredentialCacheFill<T> | undefined;
     if (activeFill) {
       const result = await activeFill.promise;
-      return { value: result.value, cacheHit: true };
+      return { value: structuredClone(result.value), cacheHit: true };
     }
 
     const generation = this.generation;
     const fill: CredentialCacheFill<T> = {
       promise: Promise.resolve().then(loader).then(value => {
-        if (generation !== this.generation) return this.getOrLoad(key, loader);
+        if (generation !== this.generation) {
+          if (retries >= CredentialReadCache.MAX_GENERATION_RETRIES) return { value, cacheHit: false };
+          return this.load(key, loader, retries + 1);
+        }
         this.remember(key, value);
         return { value, cacheHit: false };
       }),
@@ -108,8 +116,9 @@ export class CredentialReadCache implements CredentialReadCachePort {
   }
 
   private remember(key: string, value: unknown): void {
+    this.removeExpired();
     this.entries.delete(key);
-    this.entries.set(key, { value, expiresAt: this.now() + this.ttlMs });
+    this.entries.set(key, { value: structuredClone(value), expiresAt: this.now() + this.ttlMs });
     while (this.entries.size > this.maxEntries) {
       const oldest = this.entries.keys().next().value as string | undefined;
       if (oldest === undefined) return;
