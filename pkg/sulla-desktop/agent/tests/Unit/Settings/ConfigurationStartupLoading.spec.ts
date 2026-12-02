@@ -108,9 +108,9 @@ describe('configuration startup', () => {
     vault = mount(VaultPage, { props: { tabId: 'tab?session=' + marker } });
 
     await flushPromises();
-    expect(vault.get('[role=status]').exists()).toBe(true);
+    expect(vault.find('[role=status]').exists()).toBe(true);
     await vi.advanceTimersByTimeAsync(9_999);
-    expect(vault.get('[role=status]').exists()).toBe(true);
+    expect(vault.find('[role=status]').exists()).toBe(true);
     await vi.advanceTimersByTimeAsync(1);
 
     expect(vault.get('[role=alert] button').text()).toBe('Retry');

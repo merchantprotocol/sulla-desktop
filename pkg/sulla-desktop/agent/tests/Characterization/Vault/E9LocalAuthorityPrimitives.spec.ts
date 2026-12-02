@@ -16,7 +16,7 @@ vi.mock('node:https', async importOriginal => (await import('../../Support/E9Leg
 import * as current from '../../../../../../services/sulla-vault/src/localAuthority';
 import { BrokerCredentialFields } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerCredentialFields.js';
 import * as legacy from '../../Support/E9Legacy/localAuthority.legacy';
-import { E9_TOKENS, E9_USER_ID, E9BootstrapClient, E9Normalizer, E9RelayManagerDouble } from '../../Support/E9Legacy/E9LocalAuthorityEquivalence';
+import { E9_TOKENS, E9_USER_ID, E9BootstrapClient, E9Normalizer, E9RelayManagerDouble, E9StreamSink } from '../../Support/E9Legacy/E9LocalAuthorityEquivalence';
 import { E9Clock, E9FakeUpstream, E9NodeDeterminism } from '../../Support/E9Legacy/E9TestDoubles';
 
 type Module = typeof current;
@@ -264,7 +264,7 @@ describe('E9 localAuthority gates that need no database (legacy == current)', ()
     await E9DualRun.same(E9DualRun.script([
       ...cases.map(([name, input]) => [`execute ${ name }`, (authority: Authority) => authority.execute(input as never, 'broker', E9_TOKENS.broker)] as [string, (authority: Authority) => unknown]),
       ['execute wrong broker token', authority => authority.execute(request as never, 'broker', E9_TOKENS.files)],
-      ['stream locked', authority => authority.executeStream(request as never, 'broker', E9_TOKENS.broker, { start() {}, write: () => true, onceDrain() {}, end() {}, destroy() {}, onAbort() {} })],
+      ['stream locked', authority => authority.executeStream(request as never, 'broker', E9_TOKENS.broker, new E9StreamSink())],
       ['list items bad claims', authority => authority.listBrokerItems({ sub: 'x' } as never, 'broker', E9_TOKENS.broker)],
       ['list items locked', authority => authority.listBrokerItems(claims as never, 'broker', E9_TOKENS.broker)],
       ['list items wrong token', authority => authority.listBrokerItems(claims as never, 'files', E9_TOKENS.broker)],

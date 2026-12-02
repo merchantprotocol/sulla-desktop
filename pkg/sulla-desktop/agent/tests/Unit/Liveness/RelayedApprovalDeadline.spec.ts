@@ -41,7 +41,7 @@ class HumanDecisionPort implements ToolDecisionPort {
 class RelayedWriteTool extends BaseTool {
   name = 'relayed_write';
   description = 'A relayed write that needs approval.';
-  metadata = { category: 'test', operationTypes: ['execute'] };
+  metadata: BaseTool['metadata'] = { category: 'test', operationTypes: ['execute'] };
   readonly executions: number[] = [];
   constructor(private readonly workMs = 0) { super() }
   protected async _validatedCall(): Promise<ToolResponse> {
