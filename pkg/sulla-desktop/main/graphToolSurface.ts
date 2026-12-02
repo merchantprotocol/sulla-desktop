@@ -110,7 +110,7 @@ export function buildGraphToolHandler(
           const graphSignal = execution.state.metadata.options?.abort?.signal;
           const signal = graphSignal ? AbortSignal.any([graphSignal, extra.signal]) : extra.signal;
           worker.bindClerkCaller(await execution.resolveClerkCaller(tool, signal));
-        } else if (execution.executionContext) worker.executionContext = execution.executionContext;
+        } else worker.executionContext = execution.executionContext;
         chatTransport.attach(worker, execution.state);
         const runtime = execution.executionContext
           ? containerRuntimeForExecution(execution.executionContext, execution.executionTarget(tool))

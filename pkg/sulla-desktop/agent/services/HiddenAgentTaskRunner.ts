@@ -9,6 +9,8 @@ export interface ReopenableTaskRun {
   taskIndex: number;
   threadId: string;
   generation: number;
+  /** Optional initial-run budget lease; reopened task generations acquire independently. */
+  admissionWait?: (wait: () => Promise<void>, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface ReopenableTaskRunner {

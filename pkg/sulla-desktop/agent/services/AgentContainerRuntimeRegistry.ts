@@ -22,6 +22,7 @@ export class ContainerExecutionContextFactory {
       v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: runtime.subject,
       org_id: runtime.orgId, agent_id: runtime.agentId, pod_id: runtime.podId,
       thread_id: runtime.threadId, job_id: runtime.jobId, task_index: runtime.taskIndex, device_id: runtime.deviceId,
+      container_generation_id: runtime.generationId,
       scopes: allowed.length === 0 || allowed.includes('exec') ? ['*'] : [...allowed],
       iat: now, exp: now + Math.ceil(ttlMs / 1000), jti: crypto.randomUUID(), request_id: crypto.randomUUID(),
     };
@@ -32,6 +33,8 @@ export interface AgentContainerRuntimeBinding {
   podId: string;
   /** Immutable Docker generation; absent on legacy inventory-only snapshots. */
   containerId?: string;
+  /** Immutable lifecycle generation, signed into every container capability. */
+  generationId?: string;
   subject: string;
   orgId?: string;
   agentId?: string;
@@ -117,10 +120,26 @@ export class AgentContainerRuntimeRegistry {
   isCurrent(binding: AgentContainerRuntimeBinding): boolean {
     const current = this.bindings.get(binding.podId);
     return !!current && binding.origin !== 'inventory' && current.origin !== 'inventory' &&
-      !!binding.containerId && current.containerId === binding.containerId &&
+      !!binding.containerId && current.containerId === binding.containerId && current.generationId === binding.generationId &&
       current.jobId === binding.jobId && current.taskIndex === binding.taskIndex &&
       current.subject === binding.subject && current.deviceId === binding.deviceId &&
       current.threadId === binding.threadId && current.agentId === binding.agentId && current.orgId === binding.orgId;
+  }
+  /** Admission can trust a rehydrated parent only while the exact inventory binding remains registered. */
+  isAdmissionParentCurrent(binding: AgentContainerRuntimeBinding): boolean {
+    if (binding.origin !== 'inventory') return this.isCurrent(binding);
+    return this.bindings.get(binding.podId) === binding && this.recovered.has(binding) &&
+      !!binding.containerId && !!binding.generationId;
+  }
+  /** Resolve controller-spawn provenance without changing the tool's execution target. */
+  admissionParent(context: ToolExecutionContext | undefined): AgentContainerRuntimeBinding | undefined {
+    if (!context?.pod_id || !context.container_generation_id || !Number.isSafeInteger(context.task_index)) return undefined;
+    const binding = this.bindings.get(context.pod_id);
+    if (!binding || !this.isAdmissionParentCurrent(binding) || context.container_generation_id !== binding.generationId ||
+        context.sub !== binding.subject || context.org_id !== binding.orgId || context.agent_id !== binding.agentId ||
+        context.job_id !== binding.jobId || context.task_index !== binding.taskIndex || context.thread_id !== binding.threadId ||
+        context.device_id !== binding.deviceId) return undefined;
+    return binding;
   }
   register(binding: AgentContainerRuntimeBinding, leases?: ContainerSessionLeases): () => void {
     const owned = { ...binding, origin: 'desktop' as const };

@@ -13,24 +13,29 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
 import { createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { AgentContainerAdmissionDeferredError, AgentContainerLaunchAdmission, MAX_LIVE_AGENT_CONTAINERS, MIN_FREE_AGENT_DISK_BYTES } from '../../../services/AgentContainerLaunchAdmission';
 import { agentContainerRuntimeRegistry, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
+import { acquireWhenReady } from '../../../services/ContainerLifecycleRecovery';
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
 import { BaseTool } from '../../../tools/base';
 import { ClerkWorker } from '../../../tools/clerk/ClerkWorker';
 import { clerkToolManifests } from '../../../tools/clerk/manifests';
+import { agentToolManifests } from '../../../tools/agents/manifests';
 import { toolRegistry } from '../../../tools/registry';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import * as runner from '../../../tools/util/CommandRunner';
 
 import { ClerkToolSessionResolver } from '@pkg/main/ClerkToolSessionResolver';
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
+import { executeThroughRegistry } from '@pkg/main/relayToolTunnel';
 import { deriveCapabilitySigningKey, verifyCapabilityToken, issueCapabilityToken } from '@pkg/runtime/capabilityToken';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
 const edges = vi.hoisted(() => ({ spawn: vi.fn() }));
+const workspaceInspection = vi.hoisted(() => vi.fn(async() => ({ remove: true, persistent: false, reason: 'empty ephemeral workspace' })));
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: () => 'fixture-desktop' }) }));
@@ -41,7 +46,7 @@ vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<ob
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
   getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }), createGuestRuntimeDirectory: async() => '/fixture/work',
   seedContentAddressedDirectoryIntoGuest: async() => '/fixture/memory', seedDirectoryIntoGuest: async() => '/fixture/memory',
-  chownGuestPaths: async() => {}, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
+  chownGuestPaths: async() => {}, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: (...args: any[]) => workspaceInspection(...args),
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
 vi.mock('../../../services/ContainerProviderFileTransport', () => ({
@@ -52,7 +57,7 @@ vi.mock('../../../database/models/WorkFileClaimModel', () => ({ WorkFileClaimMod
 vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {} } }));
 
 const binding = { podId: 'sulla-agent-clock-0', subject: 'owner', agentId: 'agent', threadId: 'thread', jobId: 'clock',
-  taskIndex: 0, deviceId: 'device', workspacePath: '/fixture/work' };
+  taskIndex: 0, deviceId: 'device', workspacePath: '/fixture/work', generationId: 'fixture-generation' };
 const state = { metadata: { agentId: 'agent', threadId: 'thread', deviceId: 'device', userId: 'owner',
   allowedToolNames: ['meta/ping', 'clerk_get_user'] } } as BaseThreadState;
 const key = deriveCapabilitySigningKey('fixture-desktop');
@@ -91,6 +96,7 @@ describe('session registration authority', () => {
         const verify = (token: string) => verifyCapabilityToken(token, key, { category: 'clerk', tool: name });
         const claims = await verify(signed);
         expect(claims.tool_session_generation).toBe(session.executionContext!.jti);
+        expect(claims.container_generation_id).toBe(binding.generationId);
         const forwarded = async(token: string) => policy.bindForwarded(worker(), name, launcher.id,
           { ...await verify(token), request_id: 'fixture' }, signal);
 
@@ -258,7 +264,107 @@ function guestLauncher(version: '1' | '2') {
   return { files, attached, detach: () => detach?.(), created: () => created };
 }
 
+describe('forwarded controller spawn provenance', () => {
+  it('uses signed parent generation at the real relay dispatch without rebinding target or skipping child disk checks', async() => {
+    // risk: a real container parent deadlocks at the soft cap, a stale generation bypasses it, or a child bypasses the disk floor
+    if (!toolRegistry.resolveRegisteredName('meta', 'spawn_agent')) toolRegistry.registerManifests(agentToolManifests);
+    const registeredName = toolRegistry.resolveRegisteredName('meta', 'spawn_agent')!;
+    expect(toolRegistry.getExecutionTarget(registeredName)).toBe('controller');
+
+    const parentBinding = { ...binding, containerId: 'a'.repeat(64) };
+    const parentDetails = {
+      Id: parentBinding.containerId,
+      Name: `/${ parentBinding.podId }`,
+      State: { Running: true, Paused: false, Restarting: false },
+      Config: { Labels: {
+        'com.sulla.workload': 'agent', 'com.sulla.job-id': parentBinding.jobId,
+        'com.sulla.task-index': String(parentBinding.taskIndex), 'com.sulla.capability-jti': parentBinding.generationId,
+        'com.sulla.subject': parentBinding.subject, 'com.sulla.device-id': parentBinding.deviceId,
+        'com.sulla.thread-id': parentBinding.threadId, 'com.sulla.agent-id': parentBinding.agentId,
+      } },
+    };
+    const runtime = {
+      list: vi.fn(async() => Array.from({ length: MAX_LIVE_AGENT_CONTAINERS }, (_, index) => ({ State: 'running', ID: `agent-${ index }` }))),
+      inspect: vi.fn(async() => parentDetails),
+    };
+    const disk = { read: vi.fn(async() => ({ state: 'ok' as const, totalBytes: 20 * 1024 ** 3, freeBytes: MIN_FREE_AGENT_DISK_BYTES, percentFree: 15 })) };
+    const registry = new AgentContainerRuntimeRegistry();
+    const unregister = registry.register(parentBinding);
+    let admission = new AgentContainerLaunchAdmission(runtime, disk, registry);
+    const controller: any = {
+      name: 'spawn_agent', metadata: { category: 'meta' },
+      invoke: vi.fn(async() => {
+        await admission.assertInitialAdmission(undefined, controller.executionContext);
+        return { success: true, result: 'accepted' };
+      }),
+    };
+    const createTool = vi.spyOn(toolRegistry, 'createTool').mockResolvedValue(controller);
+    const withRuntime = vi.spyOn(agentContainerRuntimeRegistry, 'withRuntime');
+    const signal = new AbortController().signal;
+    const contextFor = async(generationId: string) => {
+      const token = issueCapabilityToken({
+        sub: parentBinding.subject, agent_id: parentBinding.agentId, pod_id: parentBinding.podId,
+        job_id: parentBinding.jobId, task_index: parentBinding.taskIndex, thread_id: parentBinding.threadId,
+        device_id: parentBinding.deviceId, container_generation_id: generationId, scopes: ['*'], expiresInSeconds: 60,
+      }, key);
+      return { ...await verifyCapabilityToken(token, key), request_id: 'forwarded-controller-spawn' } as any;
+    };
+
+    try {
+      await expect(executeThroughRegistry(await contextFor(parentBinding.generationId), 'meta', 'spawn_agent', {}, signal))
+        .resolves.toMatchObject({ success: true, result: 'accepted' });
+      expect(controller.executionContext.container_generation_id).toBe(parentBinding.generationId);
+      expect(runtime.inspect).toHaveBeenCalledWith(parentBinding.containerId, undefined, expect.any(Number));
+      expect(controller.invoke).toHaveBeenCalledOnce();
+      expect(withRuntime).not.toHaveBeenCalled(); // controller target remains on Desktop
+
+      await expect(executeThroughRegistry(await contextFor('stale-generation'), 'meta', 'spawn_agent', {}, signal))
+        .rejects.toMatchObject({ name: 'AgentContainerAdmissionDeferredError', reason: expect.stringContaining('24 agent-container slots') });
+      expect(runtime.inspect).toHaveBeenCalledOnce(); // stale capability is rejected before Docker parent inspection
+
+      admission = new AgentContainerLaunchAdmission(runtime, {
+        read: vi.fn(async() => ({ state: 'ok' as const, totalBytes: 20 * 1024 ** 3, freeBytes: MIN_FREE_AGENT_DISK_BYTES - 1, percentFree: 0 })),
+      }, registry);
+      await expect(executeThroughRegistry(await contextFor(parentBinding.generationId), 'meta', 'spawn_agent', {}, signal))
+        .rejects.toMatchObject({ name: 'AgentContainerAdmissionDeferredError', reason: 'VM data disk has less than 3 GiB free' });
+      expect(controller.invoke).toHaveBeenCalledTimes(3);
+      expect(withRuntime).not.toHaveBeenCalled();
+    } finally {
+      createTool.mockRestore(); withRuntime.mockRestore(); unregister();
+    }
+  });
+});
+
 describe('launcher compatibility', () => {
+  it.each(['inspection failure', 'retained launch-owned prep'] as const)('does not retry a late disk deferral after %s', async cleanupCase => {
+    // risk: repeated launch attempts leave launch-owned ephemeral prep retained after an unconfirmed cleanup
+    const guest = guestLauncher('2');
+    const port = host['port']; host['port'] = 1;
+    if (cleanupCase === 'inspection failure') workspaceInspection.mockRejectedValue(new Error('guest workspace inspection failed'));
+    else workspaceInspection.mockResolvedValue({ remove: false, persistent: false, reason: 'workspace retained pending independent publication and file-preservation verification' });
+    const admission = {
+      assertInitialAdmission: vi.fn(async() => undefined),
+      assertDiskBeforeCreate: vi.fn(async() => {
+        throw new AgentContainerAdmissionDeferredError('VM data disk has less than 3 GiB free', 'late disk sample is low');
+      }),
+    };
+    const backoff = { wait: vi.fn(async() => { throw new Error('cleanup failure must not retry'); }) };
+    try {
+      await expect(acquireWhenReady(() => createAgentContainerLifecycle({
+        kind: 'delegated', jobId: 'cleanup-deferral', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture',
+      }, admission as any), vi.fn(), undefined, { admissionMode: 'admission-only', admissionBackoff: backoff as any }))
+        .rejects.toMatchObject({ name: 'AgentContainerAdmissionCleanupError' });
+      expect(admission.assertInitialAdmission).toHaveBeenCalledOnce();
+      expect(admission.assertDiskBeforeCreate).toHaveBeenCalledOnce();
+      expect(workspaceInspection).toHaveBeenCalledOnce();
+      expect(backoff.wait).not.toHaveBeenCalled();
+      expect(guest.created()).toBe(false);
+    } finally {
+      guest.detach(); host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      workspaceInspection.mockReset().mockResolvedValue({ remove: true, persistent: false, reason: 'empty ephemeral workspace' });
+    }
+  });
+
   it.each([['persistent', createAgentContainerLifecycle], ['standalone', runAgentContainer]] as const)(
     'creates a %s container on a v1-only image with an ordinary, non-Clerk capability', async(_kind, launch) => {
       const { files, created } = guestLauncher('1');

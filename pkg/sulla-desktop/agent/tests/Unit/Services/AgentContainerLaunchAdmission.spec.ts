@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
+import { issueCapabilityToken, verifyCapabilityToken } from '@pkg/runtime/capabilityToken';
 
 import { acquireWhenReady } from '../../../services/ContainerLifecycleRecovery';
 import { AgentContainerAdmissionBackoff, AgentContainerLaunchAdmission, AGENT_CONTAINER_INVENTORY_LABEL, MAX_LIVE_AGENT_CONTAINERS, MIN_FREE_AGENT_DISK_BYTES } from '../../../services/AgentContainerLaunchAdmission';
@@ -30,17 +31,29 @@ function admissionFor(rows: () => any[], freeBytes: number | null, registry = ne
 }
 
 const parentBinding: AgentContainerRuntimeBinding = {
-  podId: 'sulla-agent-parent-job-0', containerId: 'a'.repeat(64), subject: 'user-1', jobId: 'parent-job', taskIndex: 0,
+  podId: 'sulla-agent-parent-job-0', containerId: 'a'.repeat(64), generationId: 'parent-generation-1', subject: 'user-1', jobId: 'parent-job', taskIndex: 0,
   threadId: 'parent-thread', agentId: 'builder', deviceId: 'device-1', workspacePath: '/workspace',
 };
 const parentDetails = {
   Id: parentBinding.containerId, Name: `/${ parentBinding.podId }`, State: { Running: true, Paused: false, Restarting: false },
   Config: { Labels: {
     'com.sulla.workload': 'agent', 'com.sulla.job-id': parentBinding.jobId, 'com.sulla.task-index': '0',
+    'com.sulla.capability-jti': parentBinding.generationId,
     'com.sulla.subject': parentBinding.subject, 'com.sulla.device-id': parentBinding.deviceId,
     'com.sulla.thread-id': parentBinding.threadId, 'com.sulla.agent-id': parentBinding.agentId,
   } },
 };
+
+async function signedParentContext(generationId = parentBinding.generationId!) {
+  const key = Buffer.alloc(32, 17);
+  const token = issueCapabilityToken({
+    sub: parentBinding.subject, org_id: parentBinding.orgId, agent_id: parentBinding.agentId,
+    pod_id: parentBinding.podId, thread_id: parentBinding.threadId, job_id: parentBinding.jobId,
+    task_index: parentBinding.taskIndex, device_id: parentBinding.deviceId, container_generation_id: generationId,
+    scopes: ['*'], expiresInSeconds: 60,
+  }, key);
+  return { ...await verifyCapabilityToken(token, key), request_id: 'controller-spawn-fixture' };
+}
 
 describe('stateless agent-container admission', () => {
   it('waits at the soft cap, retries from fresh inventory, and clears the same readiness status', async() => {
@@ -87,7 +100,8 @@ describe('stateless agent-container admission', () => {
         .mockRejectedValueOnce(launchError)
         .mockResolvedValue('lifecycle');
       const waiting = vi.fn();
-      const pending = acquireWhenReady(acquire, waiting, undefined, { admissionMode: 'admission-only' });
+      const admissionWait = vi.fn(async(wait: () => Promise<void>) => wait());
+      const pending = acquireWhenReady(acquire, waiting, undefined, { admissionMode: 'admission-only', admissionWait });
 
       await Promise.resolve();
       expect(acquire).toHaveBeenCalledOnce();
@@ -98,6 +112,7 @@ describe('stateless agent-container admission', () => {
 
       await expect(pending).resolves.toBe('lifecycle');
       expect(acquire).toHaveBeenCalledTimes(2);
+      expect(admissionWait).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -139,15 +154,45 @@ describe('stateless agent-container admission', () => {
     const unregister = registry.register(parentBinding);
     const { admission, runtime } = admissionFor(() => liveInventory(24), MIN_FREE_AGENT_DISK_BYTES, registry, parentDetails);
     try {
-      await expect(registry.withRuntime(parentBinding, () => admission.assertInitialAdmission())).resolves.toBeUndefined();
+      const context = await signedParentContext();
+      await expect(admission.assertInitialAdmission(undefined, context)).resolves.toBeUndefined();
       expect(runtime.inspect).toHaveBeenCalledWith(parentBinding.containerId, undefined, expect.any(Number));
 
       const low = admissionFor(() => liveInventory(24), MIN_FREE_AGENT_DISK_BYTES - 1, registry, parentDetails).admission;
-      await expect(registry.withRuntime(parentBinding, () => low.assertInitialAdmission()))
+      await expect(low.assertInitialAdmission(undefined, context))
         .rejects.toMatchObject({ name: 'AgentContainerAdmissionDeferredError', reason: 'VM data disk has less than 3 GiB free' });
     } finally {
       unregister();
     }
+  });
+
+  it('rejects stale or partial controller provenance at the cap without rebinding the parent', async() => {
+    // risk: a recycled pod name or unauthenticated/missing generation grants a cap exception
+    const registry = new AgentContainerRuntimeRegistry();
+    const unregister = registry.register(parentBinding);
+    const { admission, runtime } = admissionFor(() => liveInventory(24), MIN_FREE_AGENT_DISK_BYTES, registry, parentDetails);
+    try {
+      await expect(admission.assertInitialAdmission(undefined, await signedParentContext('old-generation')))
+        .rejects.toMatchObject({ name: 'AgentContainerAdmissionDeferredError', reason: expect.stringContaining('24 agent-container slots') });
+      await expect(admission.assertInitialAdmission(undefined, { ...(await signedParentContext()), container_generation_id: undefined }))
+        .rejects.toMatchObject({ name: 'AgentContainerAdmissionDeferredError', reason: expect.stringContaining('24 agent-container slots') });
+      expect(runtime.inspect).not.toHaveBeenCalled();
+    } finally { unregister() }
+  });
+
+  it('accepts only a rehydrated inventory parent carrying its exact Docker and capability generation', async() => {
+    // risk: a restarted Desktop deadlocks a live parent or grants a recycled inventory name a child slot
+    const inventoryBinding = { ...parentBinding, origin: 'inventory' as const };
+    const registry = new AgentContainerRuntimeRegistry({ liveBindings: async() => [inventoryBinding] });
+    await registry.rehydrate();
+    const { admission, runtime } = admissionFor(() => liveInventory(24), MIN_FREE_AGENT_DISK_BYTES, registry, parentDetails);
+
+    await expect(admission.assertInitialAdmission(undefined, await signedParentContext())).resolves.toBeUndefined();
+    expect(runtime.inspect).toHaveBeenCalledWith(parentBinding.containerId, undefined, expect.any(Number));
+
+    await expect(admission.assertInitialAdmission(undefined, await signedParentContext('stale-generation')))
+      .rejects.toMatchObject({ name: 'AgentContainerAdmissionDeferredError', reason: expect.stringContaining('24 agent-container slots') });
+    expect(runtime.inspect).toHaveBeenCalledOnce();
   });
 
   it('does not trust a same-name or replaced parent generation for the exemption', async() => {
@@ -188,7 +233,7 @@ describe('stateless agent-container admission', () => {
     const admission = new AgentContainerLaunchAdmission(runtime, dataDisk, registry);
 
     try {
-      await expect(registry.withRuntime(parentBinding, () => admission.assertInitialAdmission())).rejects.toMatchObject({
+      await expect(admission.assertInitialAdmission(undefined, await signedParentContext())).rejects.toMatchObject({
         name: 'AgentContainerAdmissionDeferredError', reason: expect.stringContaining('24 agent-container slots'),
       });
     } finally {

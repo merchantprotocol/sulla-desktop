@@ -13,6 +13,19 @@ const runtime = (inspect: ContainerRuntimeDriver['inspect']): ContainerRuntimeDr
 } as unknown as ContainerRuntimeDriver);
 
 describe('GuestAgentContainerRuntimeSupervisor', () => {
+  it('rehydrates immutable Docker and capability generations for authenticated admission provenance', async() => {
+    // risk: after restart a recycled pod name can inherit an old parent's soft-cap exemption
+    const containerId = 'a'.repeat(64);
+    const generationId = '11111111-2222-3333-4444-555555555555';
+    const supervisor = new GuestAgentContainerRuntimeSupervisor(runtime(async() => ({
+      Id: containerId, Name: '/pod-1', State: { Running: true }, Config: { WorkingDir: '/work', Labels: {
+        'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.subject': 'subject-1',
+        'com.sulla.device-id': 'device-1', 'com.sulla.capability-jti': generationId,
+      } },
+    })));
+    await expect(supervisor.liveBindings()).resolves.toEqual([expect.objectContaining({ containerId, generationId, origin: 'inventory' })]);
+  });
+
   it('rehydrates current and upgrade-era labels through durable task identity', async() => {
     // risk: upgrade restart falsely marks a live container task lost
     const current = new GuestAgentContainerRuntimeSupervisor(runtime(async() => ({ Name: '/pod-1', State: { Running: true }, Config: { WorkingDir: '/work', Labels: { 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.subject': 'subject-1', 'com.sulla.device-id': 'device-1' } } })));

@@ -24,6 +24,92 @@ describe('BudgetWorkerAdmission', () => {
     expect(admission.running).toBe(0);
   });
 
+  it('releases the active reservation during admission backoff and reacquires through FIFO before retry', async() => {
+    // risk: a container-capacity wait occupies a worker budget slot and starves unrelated ready work
+    const admission = new BudgetWorkerAdmission();
+    let liveRunning = 0;
+    const snapshot = async() => ({ allowance: 1, running: Math.max(0, liveRunning - admission.running - admission.yieldedReservations) });
+    const order: string[] = [];
+    let firstStarted!: () => void;
+    let resumeAdmissionWait!: () => void;
+    let resumeSecond!: () => void;
+    let secondStarted!: () => void;
+    const admissionWait = new Promise<void>(resolve => { resumeAdmissionWait = resolve });
+    const firstStartedSignal = new Promise<void>(resolve => { firstStarted = resolve });
+    const secondStartedSignal = new Promise<void>(resolve => { secondStarted = resolve });
+    const secondWait = new Promise<void>(resolve => { resumeSecond = resolve });
+
+    const first = admission.run(snapshot, async reservation => {
+      liveRunning++;
+      order.push('first');
+      firstStarted();
+      await reservation.waitWithoutReservation(async() => { order.push('backoff'); await admissionWait });
+      order.push('first-reacquired');
+      liveRunning--;
+    });
+    await firstStartedSignal;
+    const second = admission.run(snapshot, async() => { liveRunning++; order.push('second'); secondStarted(); await secondWait; liveRunning-- });
+    await secondStartedSignal;
+    expect(admission.yieldedReservations).toBe(1);
+    const third = admission.run(snapshot, async() => { order.push('third') });
+    resumeAdmissionWait();
+    await Promise.resolve();
+    expect(order).toEqual(['first', 'backoff', 'second']);
+    resumeSecond();
+    await Promise.all([first, second, third]);
+    expect(order).toEqual(['first', 'backoff', 'second', 'third', 'first-reacquired']);
+    expect(admission.running).toBe(0);
+    expect(admission.yieldedReservations).toBe(0);
+    expect(admission.queued).toBe(0);
+  });
+
+  it('does not reacquire or retain a slot after an admission wait aborts', async() => {
+    // risk: cancelled admission retries keep consuming the delegated worker allowance
+    const admission = new BudgetWorkerAdmission();
+    const controller = new AbortController();
+    await expect(admission.run(async() => ({ allowance: 1, running: 0 }), async reservation => {
+      await reservation.waitWithoutReservation(async() => {
+        controller.abort();
+        throw Object.assign(new Error('cancelled'), { name: 'AbortError' });
+      }, controller.signal);
+    })).rejects.toMatchObject({ name: 'AbortError' });
+    expect(admission.running).toBe(0);
+    expect(admission.yieldedReservations).toBe(0);
+    expect(admission.queued).toBe(0);
+  });
+
+  it('removes an aborted FIFO reacquisition instead of retaining a yielded reservation', async() => {
+    // risk: a stopped task remains budget-queued after its capacity wait ends
+    const admission = new BudgetWorkerAdmission();
+    const snapshot = async() => ({ allowance: 1, running: 0 });
+    const controller = new AbortController();
+    let finishBackoff!: () => void;
+    let finishOther!: () => void;
+    let backoffStarted!: () => void;
+    let otherStarted!: () => void;
+    const backoffStartedSignal = new Promise<void>(resolve => { backoffStarted = resolve });
+    const otherStartedSignal = new Promise<void>(resolve => { otherStarted = resolve });
+    const backoffGate = new Promise<void>(resolve => { finishBackoff = resolve });
+    const otherGate = new Promise<void>(resolve => { finishOther = resolve });
+
+    const yielded = admission.run(snapshot, async reservation => {
+      await reservation.waitWithoutReservation(async() => { backoffStarted(); await backoffGate }, controller.signal);
+    });
+    await backoffStartedSignal;
+    const other = admission.run(snapshot, async() => { otherStarted(); await otherGate });
+    await otherStartedSignal;
+    finishBackoff();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(admission.queued).toBe(1);
+    controller.abort();
+    await expect(yielded).rejects.toMatchObject({ name: 'AbortError' });
+    expect(admission.queued).toBe(0);
+    expect(admission.yieldedReservations).toBe(0);
+    finishOther();
+    await other;
+    expect(admission.running).toBe(0);
+  });
+
   it('recounts live work when an unrelated task settles and starts queued work FIFO', async() => {
     // risk: stale cross-job counts strand workers or exceed machine allowance
     const admission = new BudgetWorkerAdmission();

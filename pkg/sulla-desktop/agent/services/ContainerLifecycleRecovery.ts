@@ -50,6 +50,8 @@ export interface ContainerLifecycleRecoveryOptions {
   /** Opt in to resource-free retries for typed capacity deferrals; startup retries remain unchanged. */
   admissionMode?: 'disabled' | 'admission-only';
   admissionBackoff?: Pick<AgentContainerAdmissionBackoff, 'wait'>;
+  /** Release the caller's worker-budget reservation during the bounded admission wait, then re-enter FIFO. */
+  admissionWait?: (wait: () => Promise<void>, signal?: AbortSignal) => Promise<void>;
   launchBackoff?: Pick<AgentLaunchRetryBackoff, 'wait'>;
 }
 
@@ -88,7 +90,10 @@ export async function acquireWhenReady<T>(
         lastReason = launch.message ?? '';
         onWaiting(capacityDeferral ? lastReason : `${ lastReason } - retrying…`);
       }
-      if (capacityDeferral) await admissionBackoff.wait(attempt++, signal);
+      if (capacityDeferral) {
+        const wait = () => admissionBackoff.wait(attempt++, signal);
+        await (options.admissionWait ?? (runWait => runWait()))(wait, signal);
+      }
       else await launchBackoff.wait(signal);
     }
   }

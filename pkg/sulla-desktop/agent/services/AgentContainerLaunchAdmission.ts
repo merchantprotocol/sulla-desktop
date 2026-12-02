@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DataDiskHealthStatus } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
+import type { ToolExecutionContext } from '../tools/executionContext';
 
 import type { AgentContainerRuntimeBinding, AgentContainerRuntimeRegistry } from './AgentContainerRuntimeRegistry';
 
@@ -31,6 +32,16 @@ export class AgentContainerAdmissionDeferredError extends Error {
   }
 }
 
+/** Non-retryable: an admission deferral whose launch-owned prep was not confirmed released. */
+export class AgentContainerAdmissionCleanupError extends Error {
+  readonly retryable = false;
+
+  constructor(readonly reason: string) {
+    super(`Agent-container admission stopped because launch cleanup could not confirm release: ${ reason }`);
+    this.name = 'AgentContainerAdmissionCleanupError';
+  }
+}
+
 /** Stateless checks against guest Docker inventory and a fresh guest /mnt/data df sample. */
 export class AgentContainerLaunchAdmission {
   constructor(
@@ -39,7 +50,7 @@ export class AgentContainerLaunchAdmission {
     private readonly registry: AgentContainerRuntimeRegistry,
   ) {}
 
-  async assertInitialAdmission(signal?: AbortSignal): Promise<void> {
+  async assertInitialAdmission(signal?: AbortSignal, parentContext?: ToolExecutionContext): Promise<void> {
     this.throwIfAborted(signal);
     const [inventoryResult, diskResult] = await Promise.allSettled([
       this.runtime.list(AGENT_CONTAINER_INVENTORY_LABEL, signal, AGENT_ADMISSION_PROBE_TIMEOUT_MS),
@@ -52,7 +63,7 @@ export class AgentContainerLaunchAdmission {
       reasons.push('agent-container inventory is unavailable');
     } else {
       const liveCount = inventoryResult.value.filter(container => this.isRelevantContainer(container)).length;
-      if (liveCount >= MAX_LIVE_AGENT_CONTAINERS && !await this.hasVerifiedRunningParent(signal)) {
+      if (liveCount >= MAX_LIVE_AGENT_CONTAINERS && !await this.hasVerifiedRunningParent(signal, parentContext)) {
         reasons.push(`all ${ MAX_LIVE_AGENT_CONTAINERS } agent-container slots are occupied`);
       }
     }
@@ -78,13 +89,13 @@ export class AgentContainerLaunchAdmission {
     if (reason) throw new AgentContainerAdmissionDeferredError(reason, 'Fresh pre-create VM data-disk sample was not safe.');
   }
 
-  private async hasVerifiedRunningParent(signal?: AbortSignal): Promise<boolean> {
-    const binding = this.registry.current();
-    if (!binding || !this.isEligibleParentBinding(binding) || !this.registry.isCurrent(binding)) return false;
+  private async hasVerifiedRunningParent(signal?: AbortSignal, parentContext?: ToolExecutionContext): Promise<boolean> {
+    const binding = parentContext ? this.registry.admissionParent(parentContext) : this.registry.current();
+    if (!binding || !this.isEligibleParentBinding(binding) || !this.registry.isAdmissionParentCurrent(binding)) return false;
     try {
       const details = await this.runtime.inspect(binding.containerId!, signal, AGENT_ADMISSION_PROBE_TIMEOUT_MS);
       this.throwIfAborted(signal);
-      if (!this.registry.isCurrent(binding)) return false;
+      if (!this.registry.isAdmissionParentCurrent(binding)) return false;
       const labels = details?.Config?.Labels ?? {};
       return details?.Id === binding.containerId &&
         details?.Name?.replace(/^\//, '') === binding.podId &&
@@ -92,6 +103,7 @@ export class AgentContainerLaunchAdmission {
         labels['com.sulla.workload'] === 'agent' &&
         labels['com.sulla.job-id'] === binding.jobId &&
         labels['com.sulla.task-index'] === String(binding.taskIndex) &&
+        labels['com.sulla.capability-jti'] === binding.generationId &&
         labels['com.sulla.subject'] === binding.subject &&
         labels['com.sulla.device-id'] === binding.deviceId &&
         this.optionalLabelMatches(labels, 'com.sulla.thread-id', binding.threadId) &&
@@ -104,7 +116,7 @@ export class AgentContainerLaunchAdmission {
   }
 
   private isEligibleParentBinding(binding: AgentContainerRuntimeBinding): boolean {
-    return binding.origin !== 'inventory' && /^[a-f0-9]{64}$/.test(binding.containerId ?? '') &&
+    return /^[a-f0-9]{64}$/.test(binding.containerId ?? '') && !!binding.generationId &&
       Number.isSafeInteger(binding.taskIndex) && !!binding.jobId && !!binding.subject && !!binding.deviceId;
   }
 

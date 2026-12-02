@@ -15,7 +15,7 @@ import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type A
 import { AgentWorkspaceBinder } from './AgentWorkspaceBinding';
 import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
 import { agentContainerRuntimeRegistry, registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
-import { AGENT_ADMISSION_PROBE_TIMEOUT_MS, AgentContainerAdmissionDeferredError, AgentContainerLaunchAdmission } from './AgentContainerLaunchAdmission';
+import { AGENT_ADMISSION_PROBE_TIMEOUT_MS, AgentContainerAdmissionCleanupError, AgentContainerAdmissionDeferredError, AgentContainerLaunchAdmission } from './AgentContainerLaunchAdmission';
 import { assertWorkspacePath, ContainerProviderFileTransport } from './ContainerProviderFileTransport';
 import { buildContainerProviderKillScript } from './containerProviderKill';
 import {
@@ -68,6 +68,7 @@ import { ensureOnDemandService, setOnDemandServiceDemand } from '@pkg/backend/on
 import { isSullaRuntimeActive } from '@pkg/backend/sullaRuntime/state';
 import { bundledImagesDir, currentBundledImageLock, ensureBundledImages, sullaRuntimeGuestDocker } from '@pkg/backend/bundledImages';
 import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
+import type { ToolExecutionContext } from '../tools/executionContext';
 import { resolveSullaServiceImage, shouldRefreshSullaServiceImage } from '@pkg/backend/sullaServiceImages';
 import {
   AGENT_NETWORK, agentCaTrust, connectServiceNetworkCommand, ensureAgentNetworkCommand,
@@ -283,6 +284,9 @@ export interface AgentContainerResult {
 export interface AgentContainerCleanupReceipt {
   removedGuestPaths:       string[];
   retainedGuestPaths:      string[];
+  preservedDurableGuestPaths: string[];
+  /** True only when every launch-owned ephemeral path was confirmed released. */
+  admissionRetrySafe?:      boolean;
   recoveryWorkspacePath?:  string;
   workspaceDecisionReason: string;
 }
@@ -303,6 +307,8 @@ export type AgentContainerLifecycleRun = Omit<AgentContainerRun, 'prompt' | 'ins
   /** Old container identity used for delegated conversations before job-scoped WebSocket launches. */
   legacyConversationJobId?: string;
   recoverExistingWorkspace?: boolean;
+  /** Authenticated parent context used only for the soft container-count exception. */
+  admissionParentContext?: ToolExecutionContext;
 };
 
 /**
@@ -478,11 +484,14 @@ export class GuestAgentContainerRuntimeSupervisor implements AgentContainerRunti
         ? await this.legacyIdentity?.resolve(jobId, taskIndex) : undefined;
       const subject = labels['com.sulla.subject'] || legacy?.subject; const deviceId = labels['com.sulla.device-id'] || legacy?.deviceId;
       if (!subject || !deviceId) continue;
-      const binding = { podId: details.Name?.replace(/^\//, '') ?? container.Names, subject,
+      const containerId = details.Id ?? container.ID ?? container.Id;
+      if (typeof containerId !== 'string') continue;
+      const binding = { podId: details.Name?.replace(/^\//, '') ?? container.Names, containerId,
+        generationId: labels['com.sulla.capability-jti'], subject,
         orgId: labels['com.sulla.org-id'] || legacy?.orgId, agentId: labels['com.sulla.agent-id'] || legacy?.agentId,
         jobId, taskIndex, threadId: labels['com.sulla.thread-id'] || legacy?.threadId, deviceId,
         workspacePath: details?.Config?.WorkingDir ?? '', origin: 'inventory' as const };
-      this.recovered.remember(binding, details, details.Id ?? container.ID ?? container.Id);
+      this.recovered.remember(binding, details, containerId);
       bindings.push(binding);
     }
     return bindings;
@@ -1075,11 +1084,14 @@ async function cleanupContainerResources(
     name: containerId ?? 'unknown', reason: 'resource-cleanup', caller: 'cleanupContainerResources',
   },
   workspaceClaim?: GuestWorkspaceClaim,
+  preservedDurableWorkspacePath?: string,
 ): Promise<AgentContainerCleanupReceipt> {
   const failures: unknown[] = [];
   const receipt: AgentContainerCleanupReceipt = {
     removedGuestPaths:       [],
     retainedGuestPaths:      [],
+    preservedDurableGuestPaths: preservedDurableWorkspacePath ? [preservedDurableWorkspacePath] : [],
+    admissionRetrySafe:      true,
     workspaceDecisionReason: workspacePath ? 'workspace cleanup not evaluated' : 'no guest workspace was created',
   };
   let containerRemoved = !containerId;
@@ -1121,15 +1133,19 @@ async function cleanupContainerResources(
         } catch (error) {
           failures.push(error);
         }
-      } else if (!decision.persistent) {
+      } else if (decision.persistent) {
+        receipt.preservedDurableGuestPaths.push(workspacePath);
+      } else {
         receipt.retainedGuestPaths.push(workspacePath);
         receipt.recoveryWorkspacePath = workspacePath;
+        receipt.admissionRetrySafe = false;
       }
     }
   } else if (workspacePath) {
     receipt.workspaceDecisionReason = 'workspace retained because the container could not be removed safely';
     receipt.retainedGuestPaths.push(workspacePath);
     receipt.recoveryWorkspacePath = workspacePath;
+    receipt.admissionRetrySafe = false;
   }
   if (secretDir) {
     await cleanupOwner.run(`secrets:${ secretDir }`, () => removeContainerSecrets(secretDir)).catch(error => failures.push(error));
@@ -1415,7 +1431,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     execCommand: async(options: { capture: true; expectFailure?: boolean; signal?: AbortSignal }, ...command: string[]) =>
       (await guestExec(command, undefined, { signal: options.signal, timeoutMs: AGENT_ADMISSION_PROBE_TIMEOUT_MS })).stdout,
   }), agentContainerRuntimeRegistry);
-  await admission.assertInitialAdmission(run.signal);
+  await admission.assertInitialAdmission(run.signal, run.admissionParentContext);
   const cliSettings = providerCliContainerSettings(run.providerCliSnapshot);
   const { image, version } = await ensureAgentImage().catch((error) => {
     throw new AgentLaunchError('Sulla is still loading its assistant', true, (error as Error)?.message ?? String(error));
@@ -1506,7 +1522,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const scopes = allowed === undefined || allowed.includes('exec') ? ['*'] : allowed;
     const toolBinding: AgentContainerRuntimeBinding = {
       podId: containerName, subject, orgId: metadata.orgId, agentId, jobId: run.jobId,
-      taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: run.workspacePath ?? '',
+      taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: run.workspacePath ?? '', generationId: capabilityJti,
     };
 
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
@@ -1865,7 +1881,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         await redisClient.set(`sulla:capability:revoked:${ capabilityJti }`, '1', Math.max(1, (leases?.expiresAt ?? 0) - Math.floor(Date.now() / 1000))).catch(() => {});
         return await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, recoveredLegacyWorkspace ? undefined : workspacePath, guestRuntimePaths, {
           name: containerName, reason: closeRemoval.reason, caller: closeRemoval.caller,
-        }, workspaceClaim);
+        }, workspaceClaim, recoveredLegacyWorkspace ? workspacePath : undefined);
       });
       return closePromise;
     };
@@ -1906,9 +1922,12 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         name: containerName,
         reason: admissionDeferred ? 'lifecycle-admission-deferred' : 'lifecycle-startup-failed',
         caller: 'createAgentContainerLifecycle.catch',
-      }, workspaceClaim)).catch(cleanupError => {
+      }, workspaceClaim, recoveredLegacyWorkspace ? workspacePath : undefined)).catch(cleanupError => {
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
+    if (admissionDeferred && receipt.admissionRetrySafe !== true) {
+      throw new AgentContainerAdmissionCleanupError(receipt.workspaceDecisionReason);
+    }
     if (receipt.recoveryWorkspacePath && error instanceof Error) {
       error.message += ` Guest recovery workspace retained at ${ receipt.recoveryWorkspacePath }.`;
     }
@@ -1945,7 +1964,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     const toolBinding: AgentContainerRuntimeBinding = {
       podId: containerName, subject, orgId: metadata.orgId,
       agentId: metadata.agentId ?? run.state.metadata.wsChannel, jobId: run.jobId,
-      taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: run.workspacePath ?? '',
+      taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: run.workspacePath ?? '', generationId: capabilityJti,
     };
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,

@@ -16,6 +16,8 @@ export interface CapabilityTokenClaims {
   pod_id?:                string;
   thread_id?:             string;
   job_id?:                string;
+  /** Immutable lifecycle identity; unlike pod_id it cannot be recycled when a container restarts. */
+  container_generation_id?: string;
   tool_session_generation?: string;
   task_index?:            number;
   workflow_execution_id?: string;
