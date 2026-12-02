@@ -112,6 +112,7 @@ export class ConversationAgentDmViewBuilder {
       const message = byMessage.get(entry.message.id) ?? (entry.message as ConversationA2aMessage);
       if (this.isHuman(message)) {
         // A person's own row, as in a channel: no A2A card, no storage caveat.
+        const deliveryStatus = this.deliveryStatus(dm, message, viewerUserId);
         items.push({
           kind: 'message',
           key: entry.key,
@@ -126,6 +127,7 @@ export class ConversationAgentDmViewBuilder {
             role: null,
             timeLabel: entry.timeLabel,
             isoTime: message.createdAt,
+            ...(deliveryStatus ? { deliveryStatus } : {}),
             segments: entry.segments,
             reactions: [],
             replyCount: 0,
@@ -138,6 +140,7 @@ export class ConversationAgentDmViewBuilder {
       const sender = this.sender(dm, message);
       const recipient = this.recipient(dm, message);
       const owner = sender.person ?? 'its owner';
+      const deliveryStatus = this.deliveryStatus(dm, message, viewerUserId);
       items.push({
         kind: 'a2a',
         key: entry.key,
@@ -152,6 +155,7 @@ export class ConversationAgentDmViewBuilder {
           role: { text: `Agent · acts for ${ owner }`, tone: 'theirs' },
           timeLabel: entry.timeLabel,
           isoTime: message.createdAt,
+          ...(deliveryStatus ? { deliveryStatus } : {}),
           segments: entry.segments,
           reactions: [],
           replyCount: 0,
@@ -175,6 +179,16 @@ export class ConversationAgentDmViewBuilder {
   /** Human rows carry authorKind 'human'; an older Cloud without authorKind only stored agent rows. */
   private isHuman(message: ConversationA2aMessage): boolean {
     return message.authorKind === 'human' || (message.authorKind === undefined && !message.authorAgentId && message.kind === 'text');
+  }
+
+  private deliveryStatus(dm: ConversationAgentDmEntry, message: ConversationA2aMessage, viewerUserId?: string): 'Not delivered' | 'Delivered' | undefined {
+    if (!viewerUserId || message.deliveredAt === undefined) return undefined;
+    const isOwnHumanMessage = this.isHuman(message) && message.authorUserId === viewerUserId;
+    const sender = !this.isHuman(message) && message.authorKind !== 'system'
+      ? this.participant(dm, message.authorAgentId)
+      : undefined;
+    if (!isOwnHumanMessage && sender?.ownerUserId !== viewerUserId) return undefined;
+    return message.deliveredAt === null ? 'Not delivered' : 'Delivered';
   }
 
   private sender(dm: ConversationAgentDmEntry, message: ConversationA2aMessage): ConversationServerA2aCardEndpoint {

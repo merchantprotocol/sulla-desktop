@@ -85,6 +85,13 @@ export class ConversationAgentDmsCloudClient {
     };
   }
 
+  /** Route 5: recipient-owned device confirms that a DM message was durably enqueued locally. */
+  async markDelivered(dmId: string, messageId: string): Promise<void> {
+    const path = `/conversation-servers/agent-dms/${ encodeURIComponent(dmId) }/messages/${ encodeURIComponent(messageId) }/delivered`;
+    const response = await this.requestRaw('POST', path);
+    if (!response.ok) throw await this.errors.map(response);
+  }
+
   /**
    * Route 2. Posts the same immutable body (same clientMessageId) at most three times; Cloud dedupes on
    * (author, clientMessageId), so a retry after a lost response replays instead of delivering twice.
