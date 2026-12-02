@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 name: Publish sulla-tools image
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - 'services/sulla-tools/**'

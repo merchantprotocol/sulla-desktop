@@ -4,10 +4,8 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ConversationServersCloudClient } from '../../../../main/ConversationServersCloudClient';
-import { ConversationAgentRegistrar } from '../../../../main/cloud/ConversationAgentRegistrar';
-import { ConversationAgentRegistrarProvider } from '../../../../main/cloud/ConversationAgentRegistrarProvider';
 import { ConversationServersHumanThreadRepository } from '../../../../main/cloud/ConversationServersHumanThreadRepository';
-import { ConversationServersSendAgentMessageTool } from '../../../tools/conversation_servers/ConversationServersTools';
+import { ConversationServersReplyInChannelThreadTool } from '../../../tools/conversation_servers/ConversationServersTools';
 import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionPort } from '../../../tools/toolDecisionPort';
 
 class NoApprovalNeededPort implements ToolDecisionPort {
@@ -25,7 +23,7 @@ class MemorySettings {
 type Call = { method: string; path: string; body?: Record<string, unknown> };
 
 /** Cloud over the brokered request seam; only HTTP is faked. */
-function fixture(visibility: 'organization' | 'public' = 'organization') {
+function fixture(visibility: 'organization' | 'public' = 'organization', joinedPublic = true) {
   const calls: Call[] = [];
   const cloud = new ConversationServersCloudClient(async(method, path, init) => {
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
@@ -34,7 +32,10 @@ function fixture(visibility: 'organization' | 'public' = 'organization') {
       return new Response(JSON.stringify({ servers: [{ id: 'server-1', name: 'Team', visibility, orgId: visibility === 'organization' ? 'org-1' : undefined }] }), { status: 200 });
     }
     if (method === 'GET' && path === '/conversation-servers?scope=joined') {
-      return new Response(JSON.stringify({ servers: [{ id: 'server-1', name: 'Community', visibility: 'public', joined: true }] }), { status: 200 });
+      const servers = visibility === 'public' && joinedPublic
+        ? [{ id: 'server-1', name: 'Community', visibility: 'public', joined: true }]
+        : [];
+      return new Response(JSON.stringify({ servers }), { status: 200 });
     }
     if (method === 'PUT' && path === '/conversation-servers/agent-registrations') {
       return new Response(JSON.stringify({ registration: {
@@ -47,18 +48,13 @@ function fixture(visibility: 'organization' | 'public' = 'organization') {
     }
     return new Response('{}', { status: 200 });
   }, async() => 'device-1', async() => undefined);
-  const registrar = new ConversationAgentRegistrar(cloud, {
-    listEnabledRoutableAgents: async() => [{ localAgentId: 'agent-local', displayName: 'Writer' }],
-  }, { listOrgIds: async() => ['org-1'] });
-  const registrarProvider = new ConversationAgentRegistrarProvider();
-  registrarProvider.set(registrar);
   const grants = new ConversationServersHumanThreadRepository(new MemorySettings());
-  const tool = new ConversationServersSendAgentMessageTool({ cloud, textReplyCloud: cloud, registrarProvider, humanReplyGrants: grants });
+  const tool = new ConversationServersReplyInChannelThreadTool({ cloud, textReplyCloud: cloud, humanReplyGrants: grants });
   tool.setState({ metadata: { agentId: 'agent-local', threadId: 'local-thread' } } as any);
   return { calls, tool, grants };
 }
 
-describe('conversation_servers/send_agent_message human-thread reply', () => {
+describe('conversation_servers/reply_in_channel_thread', () => {
   beforeEach(() => { toolDecisionPort.register(new NoApprovalNeededPort()) });
   afterEach(() => { toolDecisionPort.register(new UnavailableToolDecisionPort()) });
 
@@ -98,5 +94,15 @@ describe('conversation_servers/send_agent_message human-thread reply', () => {
       path: '/conversation-servers/server-1/channels/general/messages/h1/thread',
       body: { kind: 'text', body: 'hello', agentId: 'reg-agent-local' },
     });
+  });
+
+  it('refuses a public-server reply when the owner has not joined the server', async() => { // risk: permissions; a public invite/listing alone does not grant thread access
+    const { calls, tool, grants } = fixture('public', false);
+    await grants.grant('server-1', 'general', { threadRootId: 'h1', localAgentId: 'agent-local', registrationId: 'reg-agent-local' });
+
+    const result = await tool.call({ serverId: 'server-1', channelId: 'general', threadRootId: 'h1', message: 'hello' });
+
+    expect(result.success).toBe(false);
+    expect(calls.some(call => call.method === 'POST')).toBe(false);
   });
 });
