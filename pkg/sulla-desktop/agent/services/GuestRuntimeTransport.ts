@@ -251,7 +251,7 @@ export async function seedGitWorktreeIntoStableGuest(source: string, target: str
 }
 
 export async function writeGuestFileAtomic(target: string, data: string | Buffer, mode = 0o600, expectedParent?: string): Promise<void> {
-  await new GuestRuntimeAtomicFileWriter(runGuest, GUEST_PATH_ROOTS).write(target, data, mode, expectedParent);
+  await new GuestRuntimeAtomicFileWriter(runGuest, GUEST_RUNTIME_ROOT, GUEST_PATH_ROOTS).write(target, data, mode, expectedParent);
 }
 
 export async function chmodGuestPath(target: string, mode: number): Promise<void> {

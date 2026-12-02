@@ -277,7 +277,7 @@ describe('stable agent provider workspace aliases', () => {
         if (!command) throw new Error('Missing guest command executable');
         return childProcess.execFileSync(command, args.slice(1), { input, encoding: 'utf8', timeout: 5_000 });
       };
-      const writer = new GuestRuntimeAtomicFileWriter(runLocal, [trustedRoot]);
+      const writer = new GuestRuntimeAtomicFileWriter(runLocal, trustedRoot, [trustedRoot]);
       const markerName = '.provider-workspace-layout-test.marker';
       const firstMarker = path.join(firstConversation, markerName);
       await writer.write(firstMarker, 'agent-alias-v1:' + 'a'.repeat(24), 0o600, firstConversation);
