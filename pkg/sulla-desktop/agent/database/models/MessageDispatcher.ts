@@ -328,7 +328,7 @@ function reconcileStreamSegments(segments: string[], final: string, oneStream: b
 function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage): void {
   if (msg.data && typeof msg.data === 'object' && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, msg.data as Record<string, unknown>)) return;
   const creationTime = Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {};
-  const activity = msg.data as { kind?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity'] } | null;
+  const activity = msg.data as { kind?: string; role?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity']; metadata?: { source?: string } } | null;
   const inline = msg.data && typeof msg.data === 'object' ? (msg.data as any).inlineFileReference : undefined;
   if ((msg.data as any)?.kind === 'inline_file_reference') {
     const reference = inline?.reference;
@@ -380,8 +380,12 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (!ctx.graphRunning.value) ctx.registry.setLoading(agentId, false);
   }
 
-  // user_message: already pushed locally before send — skip
-  if (msg.type === 'user_message') return;
+  // Normal user sends already have a renderer-owned optimistic bubble. A decision
+  // answer is backend-originated, so it has no such bubble and must use the same
+  // transcript path as any other message from the user. Keep the id-based event
+  // replay guard above so a restored transcript does not append it twice.
+  const isDecisionFollowUp = msg.type === 'user_message' && activity?.role === 'user' && activity.metadata?.source === 'decision_follow_up';
+  if (msg.type === 'user_message' && !isDecisionFollowUp) return;
 
   // ── String payload (simple content) ──
   if (typeof msg.data === 'string') {
