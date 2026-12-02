@@ -7,8 +7,9 @@ import { describe, expect, it } from 'vitest';
 
 import { TestOnlyEgressPolicy } from '../../../../../../services/sulla-vault/scripts/load/TestOnlyEgressPolicy.mjs';
 import { TestOnlyEgressLoader } from '../../../../../../services/sulla-vault/scripts/load/TestOnlyEgressLoader.mjs';
-import { DerivedVaultTestImage } from '../../../../../../services/sulla-vault/scripts/load/DerivedVaultTestImage.mjs';
+import { DerivedVaultTestImage, TEST_IMAGE_NODE_OPTIONS } from '../../../../../../services/sulla-vault/scripts/load/DerivedVaultTestImage.mjs';
 import { LoadContainerRuntime } from '../../../../../../services/sulla-vault/scripts/load/LoadContainerRuntime.mjs';
+import { TestOnlyEgressPreload } from '../../../../../../services/sulla-vault/scripts/load/TestOnlyEgressPreload.mjs';
 import { ValidatedUpstreamResolver } from '../../../../../../services/sulla-vault/src/localAuthority/ValidatedUpstreamResolver.js';
 
 describe('derived-image Vault load harness', () => {
@@ -54,6 +55,29 @@ describe('derived-image Vault load harness', () => {
       });
       await expect(resolver.resolve('upstream.example')).rejects.toMatchObject({ code: 'destination_denied', status: 403 });
     }
+  });
+
+  it('installs the hook only with the pinned Node options, threadpool size and 768 MiB limit', async() => {
+    const registrations: Array<[string, string]> = [];
+    const output: string[] = [];
+    const preload = new TestOnlyEgressPreload({
+      LOADTEST_SYNTHETIC_UPSTREAM: 'api.openai.com:45123',
+      NODE_OPTIONS: TEST_IMAGE_NODE_OPTIONS,
+      UV_THREADPOOL_SIZE: '16',
+    }, { version: 'v24.11.0' }, async() => String(768 * 1024 * 1024),
+    (specifier, parentUrl) => registrations.push([specifier, parentUrl]), line => output.push(line));
+
+    await preload.install();
+
+    expect(registrations).toHaveLength(1);
+    expect(registrations[0][0]).toBe('./TestOnlyEgressLoader.mjs');
+    expect(output).toEqual(['[sulla-vault-loadtest] active upstream=api.openai.com:45123 node=v24.11.0 memoryLimitBytes=805306368 uvThreadpoolSize=16\n']);
+    await expect(new TestOnlyEgressPreload({
+      LOADTEST_SYNTHETIC_UPSTREAM: 'api.openai.com:45123',
+      NODE_OPTIONS: TEST_IMAGE_NODE_OPTIONS,
+      UV_THREADPOOL_SIZE: '16',
+    }, { version: 'v24.11.0' }, async() => 'max').install())
+      .rejects.toThrow('finite container memory limit');
   });
 
   // risk: release-artifact integrity — a test image must derive from the requested pin and never become a shipping/latest image.
