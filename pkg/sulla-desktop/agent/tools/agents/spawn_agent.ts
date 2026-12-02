@@ -851,6 +851,9 @@ export class SpawnAgentWorker extends BaseTool {
           }
           const { createAgentContainerLifecycle } = await import('../../services/AgentContainerLauncher');
           const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
+          const { acquireWhenReady } = await import('../../services/ContainerLifecycleRecovery');
+          const { AgentReadinessStatus } = await import('../../../shared/agentReadinessStatus');
+          const launchSignal = combined?.signal ?? taskAbortSignal;
           const createLifecycle = () => createAgentContainerLifecycle({
             kind: 'delegated',
             jobId: activityJobId!,
@@ -865,7 +868,15 @@ export class SpawnAgentWorker extends BaseTool {
             // runtimes must resume the same workspace and provider home.
             persistenceKey: delegatedThreadPersistenceKey(threadId),
           });
-          containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
+          const acquireLifecycle = () => AgentReadinessStatus.wait(
+            (_signal, waiting) => acquireWhenReady(createLifecycle, waiting, launchSignal),
+            launchSignal,
+            async(content, status) => {
+              const { getBackendGraphWebSocketService } = await import('../../services/BackendGraphWebSocketService');
+              getBackendGraphWebSocketService().publishReadinessStatus(parentChannel, parentThreadId, content, status);
+            },
+          );
+          containerLifecycle = new ParkedContainerLifecycle(await acquireLifecycle(), acquireLifecycle);
         }
 
         // Execute and settle every delegated turn through one policy loop.

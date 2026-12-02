@@ -30,6 +30,8 @@ export class ContainerExecutionContextFactory {
 
 export interface AgentContainerRuntimeBinding {
   podId: string;
+  /** Immutable Docker generation; absent on legacy inventory-only snapshots. */
+  containerId?: string;
   subject: string;
   orgId?: string;
   agentId?: string;
@@ -111,6 +113,15 @@ export class AgentContainerRuntimeRegistry {
       (!threadId || binding.threadId === threadId) && (!origin || (binding.origin ?? 'desktop') === origin));
   }
   current(): AgentContainerRuntimeBinding | undefined { return this.activeRuntime.getStore(); }
+  /** Whether this exact immutable container generation still owns its registered name. */
+  isCurrent(binding: AgentContainerRuntimeBinding): boolean {
+    const current = this.bindings.get(binding.podId);
+    return !!current && binding.origin !== 'inventory' && current.origin !== 'inventory' &&
+      !!binding.containerId && current.containerId === binding.containerId &&
+      current.jobId === binding.jobId && current.taskIndex === binding.taskIndex &&
+      current.subject === binding.subject && current.deviceId === binding.deviceId &&
+      current.threadId === binding.threadId && current.agentId === binding.agentId && current.orgId === binding.orgId;
+  }
   register(binding: AgentContainerRuntimeBinding, leases?: ContainerSessionLeases): () => void {
     const owned = { ...binding, origin: 'desktop' as const };
     const previous = this.bindings.get(owned.podId);

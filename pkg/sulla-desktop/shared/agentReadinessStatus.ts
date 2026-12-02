@@ -10,11 +10,11 @@ interface ReadinessMessage { id: string; channelId: string; threadId?: string; r
 const LEGACY_WAIT = /^Waiting for (?:required services|database|recovery storage|model configuration|Password Vault|vault unlock|paused agents)\. (?:Work|Sulla) will continue when it is ready\.$/;
 
 export class AgentReadinessStatus {
-  static async wait(
-    wait: (signal: AbortSignal | undefined, waiting: (reason: string) => void) => Promise<void>,
+  static async wait<T>(
+    wait: (signal: AbortSignal | undefined, waiting: (reason: string) => void) => Promise<T>,
     signal: AbortSignal | undefined,
     publish: (content: string, status: ReadinessStatus) => Promise<unknown>,
-  ): Promise<void> {
+  ): Promise<T> {
     const readinessWaitId = `readiness-${ globalThis.crypto.randomUUID() }`;
     let updates = Promise.resolve();
     let resumed = false;
@@ -23,12 +23,13 @@ export class AgentReadinessStatus {
         .catch(() => { console.warn('[AgentReadiness] Could not publish transient status') });
     };
     try {
-      await wait(signal, reason => send(reason === 'Password Vault'
+      const result = await wait(signal, reason => send(reason === 'Password Vault'
         ? 'Connecting to Password Vault. Sulla is retrying; this does not mean the vault is locked.'
         : reason === 'vault unlock'
           ? 'Password Vault is locked. Work will continue after it unlocks.'
           : `Waiting for ${ reason }. Sulla will retry automatically.`, 'waiting'));
       resumed = true;
+      return result;
     } finally {
       // Even an immediately successful check can clear a legacy waiting bubble.
       send('', resumed ? 'resumed' : 'cancelled');

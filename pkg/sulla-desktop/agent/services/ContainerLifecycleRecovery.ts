@@ -8,10 +8,43 @@ import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 
 import type { AgentContainerLifecycle } from './AgentContainerLauncher';
+import { AgentContainerAdmissionBackoff } from './AgentContainerLaunchAdmission';
 
 /** How long a chat keeps retrying a launch that failed because Sulla is still starting. */
 const LAUNCH_RETRY_BUDGET_MS = 8 * 60_000;
 const LAUNCH_RETRY_DELAY_MS = 10_000;
+
+/** Preserve the established chat-start retry cadence for ordinary startup errors. */
+export class AgentLaunchRetryBackoff {
+  constructor(private readonly delayMs = LAUNCH_RETRY_DELAY_MS) {}
+
+  static throwIfAborted(signal?: AbortSignal): void {
+    if (signal?.aborted) throw this.abortError();
+  }
+
+  wait(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(AgentLaunchRetryBackoff.abortError());
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', abort);
+        resolve();
+      }, this.delayMs);
+      const abort = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        reject(AgentLaunchRetryBackoff.abortError());
+      };
+      signal?.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted) abort();
+    });
+  }
+
+  private static abortError(): Error {
+    const error = new Error('Agent-container launch retry was aborted.');
+    error.name = 'AbortError';
+    return error;
+  }
+}
 
 /**
  * Acquire the conversation's container, retrying while the launch fails only
@@ -23,33 +56,30 @@ export async function acquireWhenReady<T>(
   acquire: () => Promise<T>,
   onWaiting: (message: string) => void,
   signal?: AbortSignal,
+  backoff: Pick<AgentContainerAdmissionBackoff, 'wait'> = new AgentContainerAdmissionBackoff(),
+  launchBackoff: Pick<AgentLaunchRetryBackoff, 'wait'> = new AgentLaunchRetryBackoff(),
 ): Promise<T> {
   const deadline = Date.now() + LAUNCH_RETRY_BUDGET_MS;
   let lastReason = '';
+  let attempt = 0;
 
   for (;;) {
+    AgentLaunchRetryBackoff.throwIfAborted(signal);
     try {
       return await acquire();
     } catch (error) {
       const launch = error as { name?: string; retryable?: boolean; message?: string; detail?: string };
 
-      if (launch?.name !== 'AgentLaunchError' || !launch.retryable || signal?.aborted || Date.now() >= deadline) throw error;
+      const capacityDeferral = launch?.name === 'AgentContainerAdmissionDeferredError';
+      if ((!capacityDeferral && launch?.name !== 'AgentLaunchError') || !launch.retryable || signal?.aborted || (!capacityDeferral && Date.now() >= deadline)) throw error;
       console.warn(`[AgentContainer] Launch not ready (${ launch.message }); retrying: ${ launch.detail ?? '' }`);
       firstRunTrace('chat', 'agent launch not ready; retrying', { shown: launch.message, detail: launch.detail });
       if (launch.message !== lastReason) {
         lastReason = launch.message ?? '';
-        onWaiting(`${ lastReason } - retrying…`);
+        onWaiting(capacityDeferral ? lastReason : `${ lastReason } - retrying…`);
       }
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          signal?.removeEventListener('abort', done);
-          resolve();
-        };
-        const timer = setTimeout(done, LAUNCH_RETRY_DELAY_MS);
-
-        signal?.addEventListener('abort', done, { once: true });
-      });
+      if (capacityDeferral) await backoff.wait(attempt++, signal);
+      else await launchBackoff.wait(signal);
     }
   }
 }
