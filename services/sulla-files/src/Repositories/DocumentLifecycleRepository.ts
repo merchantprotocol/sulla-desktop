@@ -102,8 +102,8 @@ export class DocumentLifecycleRepository {
   async upsertPublishRequest(client:Queryable, file:any, versionId:string, requestedBy:string, reason:string | null, receiptCapable:boolean):Promise<any> {
     return (await client.query(`INSERT INTO files_publish_requests(
         file_id,version_id,requested_by,reason,reviewed_collection_id,reviewed_path,reviewed_published_version_id,reviewed_occurrence_id,receipt_capability)
-      VALUES($1,$2,$3,$4,CASE WHEN $5 THEN $6 ELSE NULL END,CASE WHEN $5 THEN $7 ELSE NULL END,
-        CASE WHEN $5 THEN $8 ELSE NULL END,CASE WHEN $5 THEN $9 ELSE NULL END,CASE WHEN $5 THEN 'exact-v1' ELSE NULL END)
+      VALUES($1,$2,$3,$4,CASE WHEN $5 THEN $6::uuid ELSE NULL END,CASE WHEN $5 THEN $7 ELSE NULL END,
+        CASE WHEN $5 THEN $8::uuid ELSE NULL END,CASE WHEN $5 THEN $9::uuid ELSE NULL END,CASE WHEN $5 THEN 'exact-v1' ELSE NULL END)
       ON CONFLICT(file_id,version_id) WHERE status='pending' DO UPDATE SET
         reason=COALESCE(EXCLUDED.reason,files_publish_requests.reason)
       RETURNING *`, [file.id,versionId,requestedBy,reason,receiptCapable,file.collection_id,file.path,file.published_version_id,file.publication_occurrence_id])).rows[0];
