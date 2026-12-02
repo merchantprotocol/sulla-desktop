@@ -14,6 +14,11 @@ export const CLERK_APPROVAL_TTL_MS = 10 * 60_000;
 export const HUMAN_SESSION_TTL_MS = 15 * 60_000;
 export const MAX_RESPONSE_BYTES = 1_048_576;
 export const MAX_CREDENTIAL_RESPONSE_FRAME_BYTES = MAX_RESPONSE_BYTES;
+// The JSON inspector holds a raw buffer (1x), UTF-16 source text (2x), parsed and scrubbed trees (4x each),
+// and serialized output before its final-size check (2x): a 13x working set, rounded to 16x for allocator/GC slack.
+// Its stream scanner does not keep a duplicate chunk list, so this is a single inspection path, not two full buffers.
+export const CREDENTIAL_JSON_INSPECTION_RESERVATION_MULTIPLIER = 16;
+export const CREDENTIAL_JSON_INSPECTION_RESERVATION_STEP_BYTES = 64 * 1024;
 export const MAX_CREDENTIAL_JSON_DEPTH = 64;
 export const MAX_CREDENTIAL_JSON_NODES = 100_000;
 export const MAX_CREDENTIAL_RESPONSE_SECRETS = 32;

@@ -10,6 +10,7 @@ import type { LocalVaultAuthority } from '../localAuthority.js';
 import type { VaultRequestInput } from './VaultRequestInput.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 import type { VaultCallInstrumentation } from '../observability/VaultCallInstrumentation.js';
+import type { BrokerStreamRequestContext } from './AdmissionController.js';
 
 /** Brokered execution: buffered and streamed requests, and relay sessions (create, NDJSON events, send, close). */
 export class BrokerExecutionRoutes {
@@ -63,6 +64,18 @@ export class BrokerExecutionRoutes {
     });
     app.post('/v1/broker/execute-stream', async(request, response) => {
       const timeline = this.timeline(request);
+      const controller = new AbortController();
+      let clientAborted = false;
+      let serverTerminating = false;
+      const abort = () => {
+        if (clientAborted || serverTerminating || response.writableFinished) return;
+        clientAborted = true;
+        timeline?.markClientAbort();
+        controller.abort();
+      };
+      request.once('aborted', abort);
+      response.once('close', abort);
+      if (request.aborted || response.destroyed) abort();
       try {
         const identity = timeline
           ? timeline.measureSync('callerIdentityMs', () => serviceIdentity(request))
@@ -70,7 +83,8 @@ export class BrokerExecutionRoutes {
         if (timeline) timeline.measureSync('callerIdentityMs', () => localAuthority.requireBrokerIdentity(identity.serviceId, identity.token));
         else localAuthority.requireBrokerIdentity(identity.serviceId, identity.token);
         this.calls.trustAuthenticatedCorrelation(request, response);
-        await localAuthority.executeStream(request.body, identity.serviceId, identity.token, {
+        const streamedRequest = response.locals.brokerStreamRequest as BrokerStreamRequestContext | undefined;
+        await localAuthority.executeStream(streamedRequest?.input ?? request.body, identity.serviceId, identity.token, {
           start: (status, headers) => {
             timeline?.setStatus(status);
             response.status(status);
@@ -81,14 +95,30 @@ export class BrokerExecutionRoutes {
             response.flushHeaders();
           },
           write: chunk => response.write(chunk),
-          onceDrain: callback => response.once('drain', callback),
+          onceDrain: callback => {
+            response.once('drain', callback);
+            return () => response.removeListener('drain', callback);
+          },
+          reserveResponseBytes: bytes => {
+            const reserve = response.locals.reserveBrokerResponseBytes as ((bytes: number) => boolean) | undefined;
+            return reserve?.(bytes) ?? false;
+          },
           end: () => response.end(),
-          destroy: error => { timeline?.fail(error); response.destroy(error); },
-          onAbort: callback => response.once('close', () => {
-            if (!response.writableFinished) timeline?.markClientAbort();
-            callback();
-          }),
-        }, timeline);
+          destroy: error => { serverTerminating = true; timeline?.fail(error); response.destroy(error); },
+          onAbort: callback => {
+            let aborted = false;
+            const cancel = () => {
+              if (aborted || response.writableFinished) return;
+              aborted = true;
+              callback();
+            };
+            if (request.aborted || response.destroyed || response.socket?.destroyed) cancel();
+            else {
+              request.once('aborted', cancel);
+              response.once('close', cancel);
+            }
+          },
+        }, timeline, streamedRequest?.bodyStream, controller.signal);
       } catch (error) {
         timeline?.fail(error);
         throw error;
