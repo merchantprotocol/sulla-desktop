@@ -57,7 +57,8 @@ export class ConversationServersHumanChannelRowHandler implements ConversationSe
 
   constructor(private readonly dependencies: {
     roster: ConversationServersMentionRoster;
-    humanThreads: Pick<ConversationServersHumanThreadRepository, 'rememberHumanRoot' | 'isHumanRoot' | 'rememberAgentRoot' | 'agentRootAuthor'>;
+    humanThreads: Pick<ConversationServersHumanThreadRepository,
+      'rememberHumanRoot' | 'isHumanRoot' | 'rememberAgentRoot' | 'agentRootAuthor' | 'rememberNonDispatchingRoot' | 'isNonDispatchingRoot'>;
     delivery: ConversationServersHumanMessageDelivery;
     log: ConversationServersHumanMessageLog;
     matcher?: ConversationServersMentionMatcher;
@@ -85,11 +86,16 @@ export class ConversationServersHumanChannelRowHandler implements ConversationSe
 
   async hasKnownThreadRoot(serverId: string, channelId: string, threadRootId: string): Promise<boolean> {
     return await this.dependencies.humanThreads.isHumanRoot(serverId, channelId, threadRootId) ||
-      !!await this.dependencies.humanThreads.agentRootAuthor(serverId, channelId, threadRootId);
+      !!await this.dependencies.humanThreads.agentRootAuthor(serverId, channelId, threadRootId) ||
+      await this.dependencies.humanThreads.isNonDispatchingRoot(serverId, channelId, threadRootId);
+  }
+
+  async isNonDispatchingThreadRoot(serverId: string, channelId: string, threadRootId: string): Promise<boolean> {
+    return this.dependencies.humanThreads.isNonDispatchingRoot(serverId, channelId, threadRootId);
   }
 
   async observeThreadRoot(serverId: string, channelId: string, threadRootId: string, message: ConversationServersA2aMessage): Promise<void> {
-    if (message.id !== threadRootId || message.threadRootId) throw new Error('Cloud returned a mismatched conversation thread root');
+    if (message.id !== threadRootId) throw new Error('Cloud returned a mismatched conversation thread root');
     const kind = this.rowClassifier.classify(message);
     if (kind === 'human') {
       await this.dependencies.humanThreads.rememberHumanRoot(serverId, channelId, threadRootId);
@@ -99,7 +105,8 @@ export class ConversationServersHumanChannelRowHandler implements ConversationSe
       await this.dependencies.humanThreads.rememberAgentRoot(serverId, channelId, threadRootId, message.authorAgentId);
       return;
     }
-    throw new Error('Cloud returned a thread root with unknown authorship');
+    const newlyIgnored = await this.dependencies.humanThreads.rememberNonDispatchingRoot(serverId, channelId, threadRootId);
+    if (newlyIgnored) this.dependencies.log.threadRootIgnored(channelId, threadRootId);
   }
 
   async observeAgentRoot(serverId: string, channelId: string, message: ConversationServersA2aMessage): Promise<void> {

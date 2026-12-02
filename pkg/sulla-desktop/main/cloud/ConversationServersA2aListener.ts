@@ -496,6 +496,10 @@ export class ConversationServersA2aListener {
     if (message.threadRootId && (rowKind === 'human' || rowKind === 'a2a')) {
       await this.ensureThreadRootObserved(serverId, channelId, message.threadRootId);
     }
+    if (message.threadRootId && humanRows?.isNonDispatchingThreadRoot &&
+      await humanRows.isNonDispatchingThreadRoot(serverId, channelId, message.threadRootId)) {
+      return 'thread rooted by a non-dispatching author is display-only';
+    }
     if (rowKind === 'agent_text') {
       await humanRows?.observeAgentRoot(serverId, channelId, message);
       return 'agent-authored text is display-only';
@@ -530,7 +534,7 @@ export class ConversationServersA2aListener {
     const fetchRoot = this.dependencies.messageSource.getThreadRoot;
     if (!fetchRoot) throw new Error('A2A message source cannot resolve an unknown thread root');
     const root = await fetchRoot.call(this.dependencies.messageSource, serverId, channelId, threadRootId);
-    if (!root) throw new PermanentConversationServersA2aMessageError('Cloud did not return the referenced conversation thread root.', undefined, undefined, threadRootId);
+    if (!root) throw new Error('Cloud did not return the referenced conversation thread root.');
     await humanRows.observeThreadRoot(serverId, channelId, threadRootId, root);
   }
 

@@ -28,6 +28,10 @@ export class ConversationServersHumanMessageLog {
     this.logger.log(`[A2A] Human message ignored (${ reason })`);
     return reason;
   }
+
+  threadRootIgnored(channelId: string, threadRootId: string): void {
+    this.logger.log(`[A2A] Thread root ignored (system author, ${ channelId }/${ threadRootId })`);
+  }
 }
 
 /** One local agent a human row is handed to. */

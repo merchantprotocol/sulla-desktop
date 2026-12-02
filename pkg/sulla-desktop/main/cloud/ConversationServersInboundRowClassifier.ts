@@ -46,6 +46,8 @@ export interface ConversationServersHumanRowHandler {
   handle(context: ConversationServersHumanRowContext): Promise<string | null>;
   /** True when a person authored this thread's root, so agent rows in it are display-only. */
   isHumanRootedThread(serverId: string, channelId: string, threadRootId: string): Promise<boolean>;
+  /** True when every reply to this root must remain display-only. */
+  isNonDispatchingThreadRoot?(serverId: string, channelId: string, threadRootId: string): Promise<boolean>;
   /** Sees every agent-authored root so a later human reply in that thread can reach its local author. */
   observeAgentRoot(serverId: string, channelId: string, message: ConversationServersA2aMessage): Promise<void>;
   /** Optional channel handler hooks for recovering root authorship after a no-history baseline. */

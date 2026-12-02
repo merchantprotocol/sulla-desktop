@@ -158,6 +158,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/main/power/A2aWakeAssertionService.spec.ts',
     // Human messages reach agents (channel + DM listener, channel-thread reply tool).
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersHumanChannelMessages.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/ConversationServersSystemThreadRoot.spec.ts',
     'pkg/sulla-desktop/main/cloud/__tests__/ConversationAgentDmHumanMessages.spec.ts',
     'pkg/sulla-desktop/agent/tests/Unit/Tools/ConversationServersTools.spec.ts',
     'pkg/sulla-desktop/agent/tests/Unit/Tools/ConversationServersReplyInChannelThread.spec.ts',
