@@ -36,6 +36,12 @@ import { PluginBridgeHarness, PLUGIN_ID as BRIDGE_PLUGIN_ID } from './PluginBrid
 
 const PLUGIN_ID = 'com.sulla.test-plugin';
 
+function failedResponse(responses: PluginBridgeResponse[], id: string): Extract<PluginBridgeResponse, { ok: false }> {
+  const response = responses.find(item => item.id === id);
+  if (!response || response.ok) throw new Error(`Expected failed response ${ id }`);
+  return response;
+}
+
 type Listener = (...args: any[]) => void;
 type SentMessage = { channel: string; payload: any };
 
@@ -259,8 +265,8 @@ describe('PluginViewRegistry', () => {
     guest.request({ id: 'sub-1', method: 'bridge.subscribe', params: { topic: 'chat.agents' } });
     guest.request({ id: 'bad-1', method: 'chat.agents.list', params: [] });
 
-    expect(guest.responses().find(response => response.id === 'sub-1')?.error?.code).toBe('unavailable');
-    expect(guest.responses().find(response => response.id === 'bad-1')?.error?.code).toBe('invalid_params');
+    expect(failedResponse(guest.responses(), 'sub-1').error.code).toBe('unavailable');
+    expect(failedResponse(guest.responses(), 'bad-1').error.code).toBe('invalid_params');
     expect(harness.registry.subscriptions('settings-view')).toEqual([]);
     expect(harness.handler.calls).toEqual([]);
   });
@@ -274,7 +280,7 @@ describe('PluginViewRegistry', () => {
 
     guest.request({ id: 'sub-denied', method: 'bridge.subscribe', params: { topic: 'chat.agents' } });
 
-    expect(guest.responses().find(response => response.id === 'sub-denied')?.error?.code).toBe('permission_denied');
+    expect(failedResponse(guest.responses(), 'sub-denied').error.code).toBe('permission_denied');
     expect(harness.registry.subscriptions('denied-view')).toEqual([]);
   });
 
@@ -387,7 +393,7 @@ describe('PluginViewRegistry', () => {
     }
     await harness.settle();
 
-    expect(guest.responses().find(response => response.id === `request-${ PLUGIN_BRIDGE_LIMITS.burst + 1 }`)?.error?.code).toBe('rate_limited');
+    expect(failedResponse(guest.responses(), `request-${ PLUGIN_BRIDGE_LIMITS.burst + 1 }`).error.code).toBe('rate_limited');
     expect(guest.killed).toBe(false);
     expect(harness.registry.list().map(view => view.viewId)).toEqual(['rate-view']);
   });

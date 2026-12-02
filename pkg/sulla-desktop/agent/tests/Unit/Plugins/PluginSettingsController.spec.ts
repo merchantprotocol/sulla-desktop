@@ -98,7 +98,7 @@ describe('PluginSettingsController', () => {
     ipc.invoke = ((channel: any, input: any) => {
       if (channel === 'plugins:set-enabled') {
         ipc.calls.push({ channel, input });
-        return new Promise(resolve => { finish = resolve });
+        return new Promise<PluginListItem>(resolve => { finish = resolve });
       }
       return original(channel, input);
     }) as PluginSettingsIpc['invoke'];
