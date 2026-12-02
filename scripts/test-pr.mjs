@@ -95,15 +95,10 @@ class PerPrTestRunner {
       if (proofDelay > 0) await this.processRunner.run(process.execPath, ['-e', `setTimeout(() => {}, ${ proofDelay })`], deadline);
       if (files.length > 0) {
         const changedSpecs = files.filter(file => file.endsWith('.spec.ts'));
-        // A broad cross-cutting change set with focused specs should not expand
-        // into an unbounded reverse-import graph and consume the 60 s PR budget.
-        // Run the explicit coverage plus the small smoke set; typecheck and the
-        // architecture guard still cover the changed production graph.
-        const focusedSelection = this.requiresSmoke(files) || (files.length >= 20 && changedSpecs.length > 0);
-        const selection = focusedSelection
+        const selection = this.requiresSmoke(files)
           ? ['run', '--config', 'vitest.agent.config.mts', ...new Set([...PerPrTestRunner.smokeSpecs, ...changedSpecs])]
           : ['related', ...files, '--run', '--config', 'vitest.agent.config.mts'];
-        this.output.log(focusedSelection ? 'Running focused changed specs with the fast smoke set.' : 'Running related specs only.');
+        this.output.log(this.requiresSmoke(files) ? 'Sensitive test infrastructure changed; running the fast smoke set.' : 'Running related specs only.');
         await this.processRunner.run('yarn', ['vitest', ...selection, ...this.vitestArgs], deadline);
       }
       this.output.log(`Per-PR tests completed in ${ ((this.clock.now() - started) / 1_000).toFixed(2) }s (budget: 60s).`);
