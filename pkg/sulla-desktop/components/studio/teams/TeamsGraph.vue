@@ -25,8 +25,8 @@
         <marker :id="`${uid}-active`" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto">
           <path class="arrow active" d="M0 0L8 4L0 8Z" />
         </marker>
-        <clipPath :id="`${uid}-name`"><rect x="12" width="166" height="39" /></clipPath>
-        <clipPath :id="`${uid}-model`"><rect x="18" y="42" width="104" height="17" /></clipPath>
+        <clipPath :id="`${uid}-name`"><rect x="12" width="200" height="39" /></clipPath>
+        <clipPath :id="`${uid}-model`"><rect x="18" y="42" width="132" height="17" /></clipPath>
       </defs>
       <g :transform="`translate(${viewport.x} ${viewport.y}) scale(${viewport.scale})`">
         <g aria-hidden="true">
@@ -63,9 +63,12 @@
             <text class="name" x="12" y="22">{{ node.name }}</text>
             <text v-if="node.id !== node.name" class="slug" x="12" y="36">{{ node.id }}</text>
           </g>
-          <rect class="model-chip" :class="{ placeholder: !node.modelLabel }" x="12" y="42" width="118" height="17" rx="8" />
-          <text class="model-label" x="18" y="54" :clip-path="`url(#${uid}-model)`">{{ node.modelChipLabel || node.modelLabel || (node.missing ? 'Missing' : 'Default') }}</text>
-          <text class="status" x="178" y="54" text-anchor="end">{{ node.missing ? '● Missing' : node.enabled ? '● On' : '● Off' }}</text>
+          <rect class="model-chip" :class="{ placeholder: !node.modelLabel }" x="12" y="42" width="144" height="17" rx="8" />
+          <g :clip-path="`url(#${uid}-model)`">
+            <title>{{ node.modelLabel || node.modelChipLabel || (node.missing ? 'Missing agent' : 'Default model') }}</title>
+            <text class="model-label" x="18" y="54">{{ layout.modelChipText(node) }}</text>
+          </g>
+          <text class="status" x="212" y="54" text-anchor="end">{{ node.missing ? '● Missing' : node.enabled ? '● On' : '● Off' }}</text>
         </g>
       </g>
     </svg>

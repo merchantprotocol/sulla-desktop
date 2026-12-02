@@ -21,7 +21,7 @@ export interface TeamsGraphFocusRequest {
   token: number;
 }
 
-export const NODE_WIDTH = 190;
+export const NODE_WIDTH = 224;
 export const NODE_HEIGHT = 66;
 const COLUMN_GAP = 44;
 const ROW_STEP = 120;
@@ -47,6 +47,12 @@ export class TeamsGraphLayout {
   readonly width: number;
   readonly height: number;
   private readonly incident = new Map<string, GraphEdge[]>();
+
+  modelChipText(node: GraphNode) {
+    const label = node.modelChipLabel || node.modelLabel || (node.missing ? 'Missing' : 'Default');
+    const visibleCharacters = 20;
+    return label.length > visibleCharacters ? `${label.slice(0, visibleCharacters).trimEnd()}…` : label;
+  }
 
   constructor(agents: readonly TeamsGraphAgent[], memberships: readonly TeamsGraphMembership[], visibleIds?: readonly string[]) {
     const directory = new Map<string, TeamsGraphAgent>();

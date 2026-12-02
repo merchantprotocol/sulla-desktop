@@ -5,7 +5,7 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
-  color: var(--uc-text);
+  color: var(--text-primary);
 }
 .teams-content {
   flex: 1;
@@ -17,14 +17,14 @@
 .team-title, .filters, .notice { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 12px; }
 .team-title { justify-content: space-between; margin-bottom: 16px; }
 .team-title h1 { font-size: 22px; font-weight: 600; line-height: 1.2; margin: 0; }
-.team-title p { margin: 4px 0 0; color: var(--uc-muted); }
-.segment { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--uc-line); border-radius: 9px; padding: 2px; background: var(--uc-paper); }
-button, select { font: inherit; color: var(--uc-text); background: var(--uc-card); border: 1px solid var(--uc-line-strong); border-radius: 8px; min-height: 30px; max-width: 100%; }
+.team-title p { margin: 4px 0 0; color: var(--text-muted); }
+.segment { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border-subtle); border-radius: 9px; padding: 2px; background: var(--bg-surface-alt); }
+button, select { font: inherit; color: var(--text-primary); background: var(--bg-elevated); border: 1px solid var(--border-strong); border-radius: 8px; min-height: 30px; max-width: 100%; }
 button { cursor: pointer; padding: 3px 9px; overflow-wrap: anywhere; }
 select { padding: 3px 8px; }
 .segment button { border: 0; background: transparent; min-height: 26px; }
-.segment button[aria-pressed="true"] { background: var(--uc-accent-soft); color: var(--uc-accent); font-weight: 600; }
-.notice { padding: 8px 10px; border: 1px solid var(--uc-line); border-radius: 9px; background: var(--uc-card); }
+.segment button[aria-pressed="true"] { background: var(--bg-accent); color: var(--accent); font-weight: 600; }
+.notice { padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: 9px; background: var(--bg-elevated); }
 .attention { background: var(--status-warning-soft); border-color: var(--border-warning); }
 .attention strong { color: var(--status-error); }
 .attention span { flex: 1 1 180px; }
