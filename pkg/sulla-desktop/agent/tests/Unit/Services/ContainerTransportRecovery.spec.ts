@@ -13,6 +13,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
 import { createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
+import { AgentContainerSlotAdmission, getAgentContainerSlotAdmission } from '../../../services/AgentContainerSlotAdmission';
 import { agentContainerRuntimeRegistry, AgentContainerRuntimeRegistry, ContainerExecutionContextFactory } from '../../../services/AgentContainerRuntimeRegistry';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
@@ -31,6 +32,13 @@ import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 import type { BaseThreadState } from '../../../nodes/Graph';
 
 const edges = vi.hoisted(() => ({ spawn: vi.fn() }));
+const guestPreparation = vi.hoisted(() => ({
+  createGuestRuntimeDirectory: vi.fn(async() => '/fixture/work'),
+  seedContentAddressedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
+  seedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
+  seedGitWorktreeIntoGuest: vi.fn(async() => undefined),
+  chownGuestPaths: vi.fn(async() => {}),
+}));
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: () => 'fixture-desktop' }) }));
@@ -39,9 +47,13 @@ vi.mock('@pkg/main/sullaFilesMountManager', () => ({ getSullaFilesMountManager: 
 vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, applyCurrentEgressPolicy: async() => {} }));
 vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<object>(), resolveMemorySeedDir: () => '/fixture/seed' }));
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
-  getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }), createGuestRuntimeDirectory: async() => '/fixture/work',
-  seedContentAddressedDirectoryIntoGuest: async() => '/fixture/memory', seedDirectoryIntoGuest: async() => '/fixture/memory',
-  chownGuestPaths: async() => {}, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
+  getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }),
+  createGuestRuntimeDirectory: guestPreparation.createGuestRuntimeDirectory,
+  seedContentAddressedDirectoryIntoGuest: guestPreparation.seedContentAddressedDirectoryIntoGuest,
+  seedDirectoryIntoGuest: guestPreparation.seedDirectoryIntoGuest,
+  seedGitWorktreeIntoGuest: guestPreparation.seedGitWorktreeIntoGuest,
+  chownGuestPaths: guestPreparation.chownGuestPaths,
+  removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
 vi.mock('../../../services/ContainerProviderFileTransport', () => ({
@@ -215,7 +227,9 @@ describe('session registration authority', () => {
 // Only the guest subprocess/clock are simulated; the launcher, registry and lease issuer are real.
 function guestLauncher(version: '1' | '2') {
   const files = new Map<string, string>();
+  const commands: string[][] = [];
   let created = false;
+  const agentNamesInspected = new Set<string>();
   let detach: (() => void) | undefined;
   let notifyAttached!: () => void;
   const attached = new Promise<void>(resolve => { notifyAttached = resolve });
@@ -225,6 +239,7 @@ function guestLauncher(version: '1' | '2') {
   edges.spawn.mockImplementation((_cmd, argv: string[]) => {
     const p = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
     const args = argv.slice(2);
+    commands.push(args);
     if (args.includes('sulla-container-secrets')) {
       p.stdin.on('data', chunk => {
         for (const line of String(chunk).trimEnd().split('\n')) {
@@ -249,14 +264,105 @@ function guestLauncher(version: '1' | '2') {
       } else if (version === '1' && args[2]?.includes('files-fuse/actors;')) {
         p.emit('close', 1); return;
       } else if (args[0] === 'docker' && args[1] === 'inspect') {
+        if (args[2]?.startsWith('sulla-agent-') && !agentNamesInspected.has(args[2])) {
+          agentNamesInspected.add(args[2]);
+          p.stderr.write(`Error: No such object: ${ args[2] }`);
+          p.emit('close', 1); return;
+        }
         p.stdout.write(JSON.stringify([{ State: { Running: true } }]));
       }
       p.emit('close', 0);
     });
     return p;
   });
-  return { files, attached, detach: () => detach?.(), created: () => created };
+  return { files, commands, attached, detach: () => detach?.(), created: () => created };
 }
+
+describe('early slot admission', () => {
+  it('does not seed guest data or mint a token while below the disk floor', async() => {
+    const freeDisk = {
+      state: 'ok' as const,
+      totalBytes: 8 * 1024 ** 3,
+      freeBytes: 2 * 1024 ** 3,
+      percentFree: 25,
+    };
+    const admission = getAgentContainerSlotAdmission(() => new AgentContainerSlotAdmission({
+      inventory: { listAgentContainerIds: async() => [] },
+      capSettings: { readCap: async() => 24 },
+      diskFloorSettings: { readFloorBytes: async() => 3 * 1024 ** 3 },
+      diskProbe: { read: async() => freeDisk },
+    }))!;
+    const guest = guestLauncher('2');
+    guestPreparation.createGuestRuntimeDirectory.mockClear();
+    guestPreparation.seedContentAddressedDirectoryIntoGuest.mockClear();
+    guestPreparation.seedGitWorktreeIntoGuest.mockClear();
+    const port = host['port']; host['port'] = 1;
+    const caller = new AbortController();
+    const starting = createAgentContainerLifecycle({ kind: 'chat', jobId: 'disk-wait', taskIndex: 0, state, provider: 'codex', signal: caller.signal });
+    let status: string | undefined;
+
+    for (let attempt = 0; attempt < 200 && !status; attempt++) {
+      status = admission.status('disk-wait#0');
+      if (!status) await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    if (!status) {
+      const premature = await starting;
+      await premature.close();
+    }
+    expect(status).toContain('VM disk below floor');
+    expect(guestPreparation.createGuestRuntimeDirectory).not.toHaveBeenCalled();
+    expect(guestPreparation.seedContentAddressedDirectoryIntoGuest).not.toHaveBeenCalled();
+    expect(guestPreparation.seedGitWorktreeIntoGuest).not.toHaveBeenCalled();
+    expect(guest.files.has('SULLA_API_TOKEN')).toBe(false);
+    expect(guest.commands.some(args => args.includes('sulla-container-secrets'))).toBe(false);
+    expect(guest.commands).toEqual([]);
+
+    freeDisk.freeBytes = 4 * 1024 ** 3;
+    freeDisk.percentFree = 50;
+    await admission.reconcile();
+    let lifecycle: Awaited<typeof starting> | undefined;
+    try {
+      lifecycle = await starting;
+      expect(guestPreparation.seedContentAddressedDirectoryIntoGuest).toHaveBeenCalled();
+      expect(guest.files.has('SULLA_API_TOKEN')).toBe(true);
+      caller.abort();
+      expect(lifecycle.closed).toBe(false);
+      await lifecycle.close();
+      lifecycle = undefined;
+
+      guest.files.delete('SULLA_API_TOKEN');
+      guest.commands.length = 0;
+      guestPreparation.seedContentAddressedDirectoryIntoGuest.mockImplementationOnce(async() => {
+        freeDisk.freeBytes = 2 * 1024 ** 3;
+        freeDisk.percentFree = 25;
+        return '/fixture/memory';
+      });
+      const preparingWhileDiskFalls = createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'disk-falls-during-prep', taskIndex: 0, state, provider: 'codex',
+      });
+      let finalAdmissionStatus: string | undefined;
+      for (let attempt = 0; attempt < 200 && !finalAdmissionStatus; attempt++) {
+        finalAdmissionStatus = admission.status('disk-falls-during-prep#0');
+        if (!finalAdmissionStatus) await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      if (!finalAdmissionStatus) lifecycle = await preparingWhileDiskFalls;
+      expect(finalAdmissionStatus).toContain('VM disk below floor');
+      expect(guest.files.has('SULLA_API_TOKEN')).toBe(false);
+      expect(guest.commands.some(args => args.includes('sulla-container-secrets'))).toBe(false);
+
+      freeDisk.freeBytes = 4 * 1024 ** 3;
+      freeDisk.percentFree = 50;
+      await admission.reconcile();
+      lifecycle = await preparingWhileDiskFalls;
+      expect(guest.files.has('SULLA_API_TOKEN')).toBe(true);
+    } finally {
+      await lifecycle?.close();
+      admission.stop();
+      host['port'] = port;
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+    }
+  });
+});
 
 describe('launcher compatibility', () => {
   it.each([['persistent', createAgentContainerLifecycle], ['standalone', runAgentContainer]] as const)(

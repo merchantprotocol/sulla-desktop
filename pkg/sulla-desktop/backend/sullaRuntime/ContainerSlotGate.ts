@@ -34,10 +34,12 @@ interface Deferred<T> {
 interface Waiter {
   request:       ContainerSlotRequest;
   deferred:      Deferred<SlotGrant>;
+  queuedAtMs:    number;
   inventoryDeadlineAt: number;
   state:         'queued' | 'granted' | 'aborted' | 'failed';
   block?:        ContainerSlotPosition;
   abortHandler?: () => void;
+  queueWaitNotified: boolean;
 }
 
 /**
@@ -46,10 +48,11 @@ interface Waiter {
  */
 export class ContainerSlotGate {
   #serial:           Promise<void> = Promise.resolve();
+  #reconcileInFlight?: Promise<void>;
   #waiters:          Waiter[] = [];
   #reservations = new Map<string, Reservation>();
   #liveContainerIds = new Set<string>();
-  #inventoryKnown = false;
+  #inventoryFresh = false;
   #cap = DEFAULT_AGENT_CONTAINER_CAP;
   #diskFloorBytes = DEFAULT_AGENT_CONTAINER_DISK_FLOOR_BYTES;
   #diskAvailability: DiskAvailability = 'unknown';
@@ -86,23 +89,34 @@ export class ContainerSlotGate {
     for (const waiter of this.#waiters.splice(0)) {
       waiter.state = 'aborted';
       this.cleanupAbortListener(waiter);
+      this.notifyQueueWait(waiter);
       waiter.deferred.reject(this.createAbortError());
     }
   }
 
-  async acquire(request: ContainerSlotRequest): Promise<SlotGrant> {
-    if (!request.ownerKey) throw new TypeError('ownerKey is required');
+  acquire(request: ContainerSlotRequest): Promise<SlotGrant> {
+    if (!request.ownerKey) return Promise.reject(new TypeError('ownerKey is required'));
     const waiter = this.createWaiter(request);
+    waiter.abortHandler = () => this.removeAbortedWaiter(waiter);
+    if (request.signal?.aborted) {
+      this.removeAbortedWaiter(waiter);
+      return waiter.deferred.promise;
+    }
+    request.signal?.addEventListener('abort', waiter.abortHandler, { once: true });
 
-    await this.serialize(async() => {
-      if (request.signal?.aborted) throw this.createAbortError();
-      waiter.abortHandler = () => {
-        this.removeAbortedWaiter(waiter).catch(error => console.warn('[Sulla] Agent container gate abort cleanup failed:', (error as Error)?.message));
-      };
-      request.signal?.addEventListener('abort', waiter.abortHandler, { once: true });
+    // Return the caller's promise immediately. A prior slow inventory probe
+    // must not keep this caller's abort from unlinking its own waiter.
+    void this.serialize(async() => {
+      if (waiter.state !== 'queued') return;
       this.#waiters.push(waiter);
       await this.refreshAndDrain();
-
+    }).catch(error => {
+      if (waiter.state !== 'queued') return;
+      this.removeWaiter(waiter);
+      waiter.state = 'failed';
+      this.cleanupAbortListener(waiter);
+      this.notifyQueueWait(waiter);
+      waiter.deferred.reject(error);
     });
 
     return waiter.deferred.promise;
@@ -135,7 +149,7 @@ export class ContainerSlotGate {
       const hadReservation = Array.from(this.#reservations.values()).some(reservation => reservation.dockerId === dockerId);
 
       await this.refreshInputs();
-      const confirmedAbsent = this.#inventoryKnown && !this.#liveContainerIds.has(dockerId);
+      const confirmedAbsent = this.#inventoryFresh && !this.#liveContainerIds.has(dockerId);
       if (confirmedAbsent) {
         for (const [reservationId, reservation] of this.#reservations) {
           if (reservation.dockerId === dockerId) this.#reservations.delete(reservationId);
@@ -149,8 +163,15 @@ export class ContainerSlotGate {
   }
 
   /** Re-read inventory/settings/disk and drain eligible waiters in FIFO order. */
-  async reconcile(): Promise<void> {
-    await this.serialize(() => this.refreshAndDrain());
+  reconcile(): Promise<void> {
+    if (!this.#reconcileInFlight) {
+      const tracked = this.serialize(() => this.refreshAndDrain()).finally(() => {
+        if (this.#reconcileInFlight === tracked) this.#reconcileInFlight = undefined;
+      });
+      this.#reconcileInFlight = tracked;
+    }
+
+    return this.#reconcileInFlight;
   }
 
   /** Returns the first queued position for an owner, or undefined after it has a grant. */
@@ -184,20 +205,20 @@ export class ContainerSlotGate {
     return {
       request,
       deferred: { promise, resolve: resolveWaiter, reject: rejectWaiter },
+      queuedAtMs: Date.now(),
       inventoryDeadlineAt: Date.now() + this.inventoryFailureTimeoutMs,
       state: 'queued',
+      queueWaitNotified: false,
     };
   }
 
   private async removeAbortedWaiter(waiter: Waiter): Promise<void> {
-    await this.serialize(async() => {
-      if (waiter.state !== 'queued') return;
-      this.removeWaiter(waiter);
-      waiter.state = 'aborted';
-      this.cleanupAbortListener(waiter);
-      waiter.deferred.reject(this.createAbortError());
-      await this.refreshAndDrain();
-    });
+    if (waiter.state !== 'queued') return;
+    this.removeWaiter(waiter);
+    waiter.state = 'aborted';
+    this.cleanupAbortListener(waiter);
+    this.notifyQueueWait(waiter);
+    waiter.deferred.reject(this.createAbortError());
   }
 
   private async refreshAndDrain(): Promise<void> {
@@ -207,7 +228,9 @@ export class ContainerSlotGate {
   }
 
   private rejectExpiredInventoryWaiters(): void {
-    if (this.#inventoryKnown) return;
+    // Disk pressure is an independent, known wait condition. Do not turn that
+    // wait into an inventory error merely because Docker is still unavailable.
+    if (this.#inventoryFresh || this.#diskAvailability === 'below_floor') return;
     const error = new Error('Agent container inventory is unavailable; Docker must be reachable before a container can start.');
 
     for (const waiter of [...this.#waiters]) {
@@ -215,11 +238,15 @@ export class ContainerSlotGate {
       this.removeWaiter(waiter);
       waiter.state = 'failed';
       this.cleanupAbortListener(waiter);
+      this.notifyQueueWait(waiter);
       waiter.deferred.reject(error);
     }
   }
 
   private async refreshInputs(): Promise<void> {
+    // Keep the last successful ID set for occupancy, but never use it as proof
+    // that current capacity or a removal is safe after a failed refresh.
+    this.#inventoryFresh = false;
     const [containerIds, rawCap, rawDiskFloorBytes, diskStatus] = await Promise.all([
       this.listInventoryWithRetry(),
       this.capSettings.readCap().catch(() => undefined),
@@ -229,7 +256,7 @@ export class ContainerSlotGate {
 
     if (Array.isArray(containerIds) && containerIds.every(id => typeof id === 'string' && id.length > 0)) {
       this.#liveContainerIds = new Set(containerIds);
-      this.#inventoryKnown = true;
+      this.#inventoryFresh = true;
       // An observed Docker ID now represents occupancy itself; discard the matching reservation.
       for (const [reservationId, reservation] of this.#reservations) {
         if (reservation.dockerId && this.#liveContainerIds.has(reservation.dockerId)) {
@@ -279,8 +306,16 @@ export class ContainerSlotGate {
         this.removeWaiter(waiter);
         waiter.state = 'aborted';
         this.cleanupAbortListener(waiter);
+        this.notifyQueueWait(waiter);
         waiter.deferred.reject(this.createAbortError());
         continue;
+      }
+
+      if (!this.#inventoryFresh) {
+        const blocked = this.blockReason(false);
+        if (blocked) this.setWaiterBlocks(blocked);
+
+        return;
       }
 
       let exempt = this.isVerifiedLiveChild(waiter.request.parentLiveLifecycleId);
@@ -291,6 +326,7 @@ export class ContainerSlotGate {
         this.removeWaiter(waiter);
         waiter.state = 'aborted';
         this.cleanupAbortListener(waiter);
+        this.notifyQueueWait(waiter);
         waiter.deferred.reject(this.createAbortError());
         continue;
       }
@@ -298,9 +334,9 @@ export class ContainerSlotGate {
       const blocked = this.blockReason(exempt);
       if (blocked) {
         // A verified-live parent must be able to start its child at a full pool
-        // even if an ordinary waiter arrived first. Keep FIFO for ordinary work,
-        // but let the first currently-live child bypass a count-only block.
-        const bypassIndex = blocked.reason === 'count_cap'
+        // even if an ordinary waiter arrived first. Inventory freshness is a
+        // separate hard block; the exemption is count-only and cannot bypass it.
+        const bypassIndex = this.#inventoryFresh && blocked.reason === 'count_cap'
           ? this.#waiters.findIndex((candidate, index) => index > 0
             && !candidate.request.signal?.aborted
             && this.isVerifiedLiveChild(candidate.request.parentLiveLifecycleId))
@@ -310,7 +346,7 @@ export class ContainerSlotGate {
           exempt = this.isVerifiedLiveChild(waiter.request.parentLiveLifecycleId);
           if (waiter.request.signal?.aborted || !exempt || this.blockReason(exempt)) continue;
         } else {
-          for (const remaining of this.#waiters) remaining.block = blocked;
+          this.setWaiterBlocks(blocked);
 
           return;
         }
@@ -321,12 +357,14 @@ export class ContainerSlotGate {
         this.removeWaiter(waiter);
         waiter.state = 'aborted';
         this.cleanupAbortListener(waiter);
+        this.notifyQueueWait(waiter);
         waiter.deferred.reject(this.createAbortError());
         continue;
       }
       this.removeWaiter(waiter);
       waiter.state = 'granted';
       this.cleanupAbortListener(waiter);
+      this.notifyQueueWait(waiter);
       const reservationId = `agent-slot-${ ++this.#nextReservationId }`;
 
       this.#reservations.set(reservationId, {});
@@ -352,12 +390,12 @@ export class ContainerSlotGate {
     if (this.#diskAvailability === 'below_floor') {
       return { position: 0, of: this.#waiters.length, reason: 'disk_floor', detail: this.#diskBlockDetail };
     }
-    if (!this.#inventoryKnown || (!exempt && this.occupancy() >= this.#cap)) {
+    if (!this.#inventoryFresh || (!exempt && this.occupancy() >= this.#cap)) {
       return {
         position: 0,
         of:       this.#waiters.length,
         reason:   'count_cap',
-        ...(!this.#inventoryKnown ? { detail: 'Agent container inventory is unavailable.' } : {}),
+        ...(!this.#inventoryFresh ? { detail: 'Agent container inventory is unavailable or stale.' } : {}),
       };
     }
 
@@ -375,6 +413,23 @@ export class ContainerSlotGate {
   private removeWaiter(waiter: Waiter): void {
     const index = this.#waiters.indexOf(waiter);
     if (index >= 0) this.#waiters.splice(index, 1);
+  }
+
+  private setWaiterBlocks(blocked: ContainerSlotPosition): void {
+    const count = this.#waiters.length;
+    this.#waiters.forEach((waiter, index) => {
+      const position = { ...blocked, position: index + 1, of: count };
+      const previous = waiter.block;
+      if (previous?.position === position.position && previous.of === position.of && previous.reason === position.reason && previous.detail === position.detail) return;
+      waiter.block = position;
+      try { waiter.request.onWaiting?.(position) } catch { /* progress callbacks cannot break admission */ }
+    });
+  }
+
+  private notifyQueueWait(waiter: Waiter): void {
+    if (waiter.queueWaitNotified) return;
+    waiter.queueWaitNotified = true;
+    try { waiter.request.onQueueWait?.(Math.max(0, Date.now() - waiter.queuedAtMs)) } catch { /* accounting callbacks cannot break admission */ }
   }
 
   private cleanupAbortListener(waiter: Waiter): void {

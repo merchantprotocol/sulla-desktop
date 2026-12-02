@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import '../../Support/TestHomeEnv';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test' } } }));
@@ -16,23 +18,44 @@ vi.mock('node:child_process', async(importActual) => {
     },
   };
 });
-import { createAgentContainer, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer } from '../../../services/AgentContainerLauncher';
+import { createAgentContainer, GuestDockerRuntimeDriver, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer } from '../../../services/AgentContainerLauncher';
 
 const spec = { name: 'sulla-agent-chat-test-0', image: 'agent-image' } as any;
 const oldId = 'a'.repeat(64);
 const cleanupCommand = ['exec', '--', 'sh', '-c', expect.stringContaining('/var/lib/sulla/files-fuse/actors/$1'), 'sh', oldId];
+const birthForTest = () => ({
+  admission: {
+    acquire: vi.fn(async() => ({ reservationId: 'test-reservation' })),
+    bindContainer: vi.fn(async() => {}),
+    release: vi.fn(async() => {}),
+    releaseContainerReservation: vi.fn(async() => {}),
+  },
+  state: { metadata: {} }, ownerKey: 'launcher-test#0',
+}) as any;
 beforeEach(() => guestCommands.mockClear());
 
 describe('createAgentContainer', () => {
+  it('lists complete Docker IDs so a newly bound container replaces its reservation', async() => {
+    // risk: count cap — truncated inventory IDs do not match create's full ID and double-charge one container.
+    const fullId = 'a'.repeat(64);
+    const runGuestExec = vi.fn().mockResolvedValue({ stdout: `${ fullId }\n`, stderr: '' });
+    const runtime = new GuestDockerRuntimeDriver(runGuestExec as any);
+
+    await expect(runtime.listAgentContainerIds()).resolves.toEqual([fullId]);
+    expect(runGuestExec).toHaveBeenCalledExactlyOnceWith([
+      'docker', 'ps', '--quiet', '--no-trunc', '--filter', 'label=com.sulla.workload=agent',
+    ], undefined, { timeoutMs: 5_000 });
+  });
+
   it('removes an untracked owned container and retries a name conflict once', async() => {
     // risk: stale --rm cleanup race leaves every new chat turn failing with Docker Conflict
     const runtime = {
       create: vi.fn().mockRejectedValueOnce(new Error('Conflict. The container name is already in use')).mockResolvedValueOnce('new-id'),
-      inspect: vi.fn().mockResolvedValue({ Id: oldId, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      inspect: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ Id: oldId, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
       remove: vi.fn().mockResolvedValue(undefined),
     } as any;
-    await expect(createAgentContainer(runtime, spec)).resolves.toBe('new-id');
-    expect(runtime.remove).toHaveBeenCalledExactlyOnceWith(oldId, true);
+    await expect(createAgentContainer(runtime, spec, birthForTest())).resolves.toBe('new-id');
+    expect(runtime.remove).toHaveBeenCalledExactlyOnceWith(oldId);
     expect(guestCommands).toHaveBeenCalledExactlyOnceWith(cleanupCommand);
     expect(runtime.remove.mock.invocationCallOrder[0]).toBeLessThan(guestCommands.mock.invocationCallOrder[0]);
     expect(guestCommands.mock.invocationCallOrder[0]).toBeLessThan(runtime.create.mock.invocationCallOrder[1]);
@@ -43,13 +66,13 @@ describe('createAgentContainer', () => {
     // risk: concurrent chat launch deletes the active lifecycle container and kills its turn
     const runtime = {
       create: vi.fn().mockResolvedValueOnce('live-id').mockRejectedValueOnce(new Error('Conflict. name already in use')),
-      inspect: vi.fn().mockResolvedValue({ Id: 'live-id', State: { Running: true }, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      inspect: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ Id: 'live-id', State: { Running: true }, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
       remove: vi.fn(),
     } as any;
-    await createAgentContainer(runtime, { ...spec, name: 'sulla-agent-chat-live-test-0' });
-    await expect(createAgentContainer(runtime, { ...spec, name: 'sulla-agent-chat-live-test-0' }))
+    await createAgentContainer(runtime, { ...spec, name: 'sulla-agent-chat-live-test-0' }, birthForTest());
+    await expect(createAgentContainer(runtime, { ...spec, name: 'sulla-agent-chat-live-test-0' }, birthForTest()))
       .rejects.toMatchObject({ name: 'AgentLaunchError', message: expect.stringMatching(/already using/) });
-    expect(runtime.inspect).toHaveBeenCalledTimes(1);
+    expect(runtime.inspect).toHaveBeenCalledTimes(2);
     expect(runtime.remove).not.toHaveBeenCalled();
   });
 
@@ -63,7 +86,7 @@ describe('createAgentContainer', () => {
     } as any;
     await expect(createAgentContainer(runtime, { ...spec, name: 'sulla-agent-chat-other-task-0', labels: {
       'com.sulla.workload': 'agent', 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.thread-id': 'thread-1',
-    } })).rejects.toMatchObject({ name: 'AgentLaunchError', message: expect.stringMatching(/safely replace/) });
+    } }, birthForTest())).rejects.toMatchObject({ name: 'AgentLaunchError', message: expect.stringMatching(/safely replace/) });
     expect(runtime.remove).not.toHaveBeenCalled();
   });
 
@@ -73,12 +96,12 @@ describe('createAgentContainer', () => {
     const runtime = {
       create: vi.fn().mockResolvedValueOnce('old-id').mockRejectedValueOnce(new Error('Conflict. name already in use'))
         .mockResolvedValueOnce('replacement-id'),
-      inspect: vi.fn().mockResolvedValue({ Id: 'old-id', State: { Running: false, Restarting: false }, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      inspect: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ Id: 'old-id', State: { Running: false, Restarting: false }, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
       remove: vi.fn().mockResolvedValue(undefined),
     } as any;
-    await createAgentContainer(runtime, { ...spec, name });
-    await expect(createAgentContainer(runtime, { ...spec, name })).resolves.toBe('replacement-id');
-    expect(runtime.inspect).toHaveBeenCalledTimes(1);
+    await createAgentContainer(runtime, { ...spec, name }, birthForTest());
+    await expect(createAgentContainer(runtime, { ...spec, name }, birthForTest())).resolves.toBe('replacement-id');
+    expect(runtime.inspect).toHaveBeenCalledTimes(3);
     expect(runtime.remove).toHaveBeenCalledTimes(1);
     expect(runtime.create).toHaveBeenCalledTimes(3);
   });
@@ -87,16 +110,28 @@ describe('createAgentContainer', () => {
     // risk: a transient cleanup failure makes every later turn fail until app restart
     const name = 'sulla-agent-chat-remove-failure-test-0';
     const runtime = {
-      create: vi.fn().mockResolvedValueOnce('live-id').mockRejectedValueOnce(new Error('Conflict. name already in use'))
-        .mockResolvedValueOnce('replacement-id'),
-      inspect: vi.fn().mockResolvedValue({ Id: 'stale-id', Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      create: vi.fn().mockResolvedValueOnce('live-id').mockResolvedValueOnce('replacement-id'),
+      inspect: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ Id: 'live-id', State: { Running: true }, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
       remove: vi.fn().mockRejectedValueOnce(new Error('temporary runtime failure')).mockResolvedValueOnce(undefined),
     } as any;
-    await createAgentContainer(runtime, { ...spec, name });
+    await createAgentContainer(runtime, { ...spec, name }, birthForTest());
     await expect(removeAgentContainer(runtime, 'live-id', name, 'test', 'test')).rejects.toThrow('temporary runtime failure');
-    await expect(createAgentContainer(runtime, { ...spec, name })).resolves.toBe('replacement-id');
-    expect(runtime.inspect).toHaveBeenCalledTimes(1);
-    expect(runtime.create).toHaveBeenCalledTimes(3);
+    await expect(createAgentContainer(runtime, { ...spec, name }, birthForTest())).resolves.toBe('replacement-id');
+    expect(runtime.inspect).toHaveBeenCalledTimes(2);
+    expect(runtime.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves AbortError when a same-name retry is cancelled', async() => {
+    // risk: cancellation — retry wrapping must not convert a caller stop into a retryable launch failure.
+    const name = 'sulla-agent-chat-aborted-replacement-0';
+    const abort = Object.assign(new Error('caller stopped'), { name: 'AbortError' });
+    const runtime = {
+      create: vi.fn().mockRejectedValueOnce(new Error('Conflict. name already in use')).mockRejectedValueOnce(abort),
+      inspect: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ Id: 'old-id', Name: `/${ name }`, State: { Running: false, Restarting: false }, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    } as any;
+
+    await expect(createAgentContainer(runtime, { ...spec, name }, birthForTest())).rejects.toBe(abort);
   });
 });
 
@@ -135,7 +170,8 @@ describe('retireLegacyConversationContainer', () => {
 
   it('retries a legacy name currently owned by a live Desktop lifecycle', async() => {
     const runtime = runtimeFor();
-    await createAgentContainer(runtime as any, { ...spec, name });
+    runtime.inspect.mockResolvedValueOnce(undefined);
+    await createAgentContainer(runtime as any, { ...spec, name }, birthForTest());
     try {
       await expect(retireLegacyConversationContainer(runtime as any, job, 'legacy-thread', 'subject', 'device'))
         .rejects.toMatchObject({ name: 'AgentLaunchError', retryable: true });
@@ -169,20 +205,21 @@ describe('prepareAgentContainerWorkspace', () => {
     const old = { ...labels, 'com.sulla.agent-id': 'persona-a', 'com.sulla.capability-jti': 'old-test-lease' };
     const next = { ...labels, 'com.sulla.agent-id': 'persona-b', 'com.sulla.capability-jti': 'new-test-lease' };
     const runtime = {
-      inspect: vi.fn().mockResolvedValue({ Id: oldId, Name: '/' + name, State: { Running: true }, Config: { Labels: old } }),
-      create: vi.fn().mockRejectedValueOnce(new Error('Conflict: name in use')).mockResolvedValueOnce('new-id'),
+      inspect: vi.fn().mockResolvedValueOnce({ Id: oldId, Name: '/' + name, State: { Running: true }, Config: { Labels: old } })
+        .mockResolvedValueOnce(undefined),
+      create: vi.fn().mockResolvedValueOnce('new-id'),
       remove: vi.fn().mockResolvedValue(undefined),
     } as any;
     try {
       await prepareAgentContainerWorkspace(runtime, 'chat', {
         ...identity, jobId: 'chat-persona-switch', taskIndex: 0, threadId: 'persona-switch', agentId: 'persona-b',
       }, undefined, async() => '/workspace');
-      await expect(createAgentContainer(runtime, { ...spec, name, labels: next })).resolves.toBe('new-id');
+      await expect(createAgentContainer(runtime, { ...spec, name, labels: next }, birthForTest())).resolves.toBe('new-id');
       expect(revoke).toHaveBeenCalledExactlyOnceWith('sulla:capability:revoked:old-test-lease', '1', expect.any(Number));
       expect(revoke.mock.invocationCallOrder[0]).toBeLessThan(runtime.remove.mock.invocationCallOrder[0]);
-      expect(runtime.remove).toHaveBeenCalledExactlyOnceWith(oldId, true);
+      expect(runtime.remove).toHaveBeenCalledExactlyOnceWith(oldId);
       expect(guestCommands).toHaveBeenCalledExactlyOnceWith(cleanupCommand);
-      expect(guestCommands.mock.invocationCallOrder[0]).toBeLessThan(runtime.create.mock.invocationCallOrder[1]);
+      expect(guestCommands.mock.invocationCallOrder[0]).toBeLessThan(runtime.create.mock.invocationCallOrder[0]);
       expect(runtime.create).toHaveBeenLastCalledWith(expect.objectContaining({ labels: next }));
     } finally {
       revoke.mockRestore();

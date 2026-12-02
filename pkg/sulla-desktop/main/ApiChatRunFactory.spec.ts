@@ -64,6 +64,25 @@ describe('ApiChatRunFactory', () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
+  it('passes the request disconnect signal to the owner runtime so its gate waiter can unlink', async() => {
+    // risk: a disconnected API caller leaves its owner-authorized container request queued.
+    const controller = new AbortController();
+    const failure = Object.assign(new Error('request disconnected'), { name: 'AbortError' });
+    const runtime = vi.fn(async(_state: AgentGraphState, _operation: () => Promise<string>, signal?: AbortSignal) => {
+      expect(signal).toBe(controller.signal);
+      if (signal?.aborted) throw failure;
+      return await new Promise<string>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(failure), { once: true });
+      });
+    });
+    const factory = new ApiChatRunFactory(async() => 'local-owner', () => ({ revoke: vi.fn() }), runtime);
+    const waiting = factory.run(state(), true, async() => 'done', controller.signal);
+    controller.abort();
+
+    await expect(waiting).rejects.toBe(failure);
+    expect(runtime).toHaveBeenCalledOnce();
+  });
+
   it('refuses an owner run when no local identity is available', async () => {
     // risk: preventing fallback to untrusted or attacker-supplied identity
     const register = vi.fn();

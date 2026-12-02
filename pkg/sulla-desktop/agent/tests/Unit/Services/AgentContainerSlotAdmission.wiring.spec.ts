@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import '../../Support/TestHomeEnv';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test' } } }));
@@ -63,6 +65,20 @@ afterEach(() => {
 });
 
 describe('AgentContainerLauncher slot wiring', () => {
+  // risk: request cancellation — an API/chat waiter must unlink while the admission owner's initial probe is pending.
+  it('cancels an admission owner without waiting for the initial inventory probe', async() => {
+    const fixture = new SlotFixture();
+    fixture.runtime.listAgentContainerIds = () => new Promise<readonly string[]>(() => {});
+    const controller = new AbortController();
+    const waiting = fixture.admission.acquire('initial-probe-abort#0', fixture.state, controller.signal);
+    const outcome = waiting.then(() => 'granted', error => error.name as string);
+    controller.abort();
+
+    await expect(Promise.race([outcome, new Promise(resolve => setTimeout(() => resolve('still waiting'), 30))]))
+      .resolves.toBe('AbortError');
+    expect(fixture.admission.status('initial-probe-abort#0')).toBeUndefined();
+  });
+
   // risk: soft-cap enforcement — a fresh delegated birth reaches the real launcher and waits before Docker create.
   it('does not call Docker create while an ordinary birth is queued at the cap', async() => {
     const fixture = new SlotFixture();

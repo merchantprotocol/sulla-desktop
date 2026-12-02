@@ -41,6 +41,8 @@ export interface ContainerSlotRequest {
   ownerKey:               string;
   parentLiveLifecycleId?: string;
   signal?:                AbortSignal;
+  onWaiting?:             (position: ContainerSlotPosition) => void;
+  onQueueWait?:            (durationMs: number) => void;
 }
 
 export interface SlotGrant {

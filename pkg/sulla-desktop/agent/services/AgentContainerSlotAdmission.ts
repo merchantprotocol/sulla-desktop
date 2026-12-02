@@ -70,11 +70,42 @@ export class AgentContainerSlotAdmission {
     this.gate.stop();
   }
 
-  async acquire(ownerKey: string, state: BaseThreadState, signal?: AbortSignal): Promise<SlotGrant> {
-    await this.gate.start();
+  async acquire(
+    ownerKey: string,
+    state: BaseThreadState,
+    signal?: AbortSignal,
+    onWaiting?: (message: string) => void,
+    onQueueWait?: (durationMs: number) => void,
+  ): Promise<SlotGrant> {
+    // Attach the waiter before awaiting the initial probe so its abort signal
+    // can unlink it even when Docker or the disk probe is still pending.
+    void this.gate.start().catch(() => {});
     const parentLiveLifecycleId = this.lifecycleIdsByState.get(state as object);
 
-    return await this.gate.acquire({ ownerKey, parentLiveLifecycleId, signal });
+    return await this.gate.acquire({
+      ownerKey, parentLiveLifecycleId, signal, onQueueWait,
+      onWaiting: position => {
+        if (position.reason === 'disk_floor') {
+          onWaiting?.(`Waiting for agent container capacity: ${ position.detail ?? 'VM disk below floor' }.`);
+          return;
+        }
+        onWaiting?.(`Waiting for agent container capacity: count cap, position ${ position.position } of ${ position.of }.`);
+      },
+    });
+  }
+
+  /** Refresh admission after workspace preparation, replacing the early reservation with a fresh grant. */
+  async recheck(
+    ownerKey: string,
+    state: BaseThreadState,
+    earlyGrant: SlotGrant,
+    signal?: AbortSignal,
+    onWaiting?: (message: string) => void,
+    onQueueWait?: (durationMs: number) => void,
+  ): Promise<SlotGrant> {
+    await this.release(earlyGrant.reservationId);
+
+    return await this.acquire(ownerKey, state, signal, onWaiting, onQueueWait);
   }
 
   async bindContainer(reservationId: string, dockerId: string): Promise<void> {

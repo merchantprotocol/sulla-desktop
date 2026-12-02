@@ -137,6 +137,22 @@ describe('ContainerSlotGate', () => {
     expect(fixture.inventory.calls).toBe(3);
   });
 
+  // risk: guest daemon load — overlapping periodic requests share one in-flight inventory reconciliation.
+  it('coalesces overlapping reconciliations into one probe', async() => {
+    const fixture = new GateFixture();
+    let finishInventory!: (ids: readonly string[]) => void;
+    const probe = vi.fn(() => new Promise<readonly string[]>(resolve => { finishInventory = resolve }));
+    fixture.inventory.listAgentContainerIds = probe;
+    const first = fixture.gate.reconcile();
+    const second = fixture.gate.reconcile();
+    await vi.waitFor(() => expect(typeof finishInventory).toBe('function'));
+
+    expect(probe).toHaveBeenCalledOnce();
+    finishInventory([]);
+    await Promise.all([first, second]);
+    expect(probe).toHaveBeenCalledOnce();
+  });
+
   // risk: permanent startup failure — unreachable Docker must surface instead of leaving an unbounded count-cap waiter.
   it('surfaces a permanently unavailable cold Docker inventory without retaining a waiter', async() => {
     const fixture = new GateFixture({ cap: 1, inventoryFailureTimeoutMs: 50 });
@@ -144,6 +160,20 @@ describe('ContainerSlotGate', () => {
 
     await expect(fixture.gate.acquire({ ownerKey: 'docker-offline' })).rejects.toThrow('Docker must be reachable');
     expect(fixture.gate.positionOf('docker-offline')).toBeUndefined();
+  });
+
+  // risk: request cancellation — a queued caller must unlink while a shared Docker inventory probe is still pending.
+  it('rejects and unlinks an aborted waiter without waiting for inventory completion', async() => {
+    const fixture = new GateFixture({ cap: 1 });
+    fixture.inventory.listAgentContainerIds = () => new Promise(() => {});
+    const controller = new AbortController();
+    const waiting = fixture.gate.acquire({ ownerKey: 'probe-independent-abort', signal: controller.signal });
+    const outcome = waiting.then(() => 'granted', error => error.name as string);
+    controller.abort();
+
+    await expect(Promise.race([outcome, new Promise(resolve => setTimeout(() => resolve('still waiting'), 30))]))
+      .resolves.toBe('AbortError');
+    expect(fixture.gate.positionOf('probe-independent-abort')).toBeUndefined();
   });
 
   // risk: fail-closed inventory — even an exempt child must surface a cold-start Docker outage.
@@ -220,6 +250,35 @@ describe('ContainerSlotGate', () => {
     fixture.inventory.ids = [];
     await fixture.gate.reconcile();
     await expect(waiter).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: stale inventory over-admission — a failed refresh must not authorize work from the last good snapshot.
+  it('blocks ordinary work when a formerly known inventory becomes stale', async() => {
+    const fixture = new GateFixture({ cap: 1, inventoryFailureTimeoutMs: 1_000 });
+    await fixture.gate.reconcile();
+    fixture.inventory.ids = ['external-container'];
+    fixture.inventory.fail = true;
+    const { promise: waiter } = await fixture.enqueue('stale-inventory');
+
+    expect(fixture.gate.positionOf('stale-inventory')).toMatchObject({ reason: 'count_cap' });
+    fixture.inventory.fail = false;
+    fixture.inventory.ids = [];
+    await fixture.gate.reconcile();
+    await expect(waiter).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: false removal confirmation — a failed refresh cannot clear a reservation absent from the last good snapshot.
+  it('does not confirm a reservation removal while the inventory is stale', async() => {
+    const fixture = new GateFixture({ cap: 1 });
+    const grant = await fixture.gate.acquire({ ownerKey: 'created' });
+    await fixture.gate.bindContainer(grant.reservationId, 'full-container-id');
+    fixture.inventory.fail = true;
+
+    await expect(fixture.gate.notifyRemoved('full-container-id')).resolves.toBe(false);
+    const { promise: waiter } = await fixture.enqueue('still-occupied');
+    expect(fixture.gate.positionOf('still-occupied')).toMatchObject({ reason: 'count_cap' });
+    fixture.gate.stop();
+    await expect(waiter).rejects.toMatchObject({ name: 'AbortError' });
   });
 
   // risk: container cap accuracy — distinct Docker IDs with the same workload label consume distinct slots.
@@ -348,6 +407,24 @@ describe('ContainerSlotGate', () => {
     await expect(child).resolves.toHaveProperty('reservationId');
   });
 
+  // risk: user-visible queue — the waiting caller receives the current disk reason and queue duration.
+  it('reports the blocking reason and elapsed queue time to the waiter', async() => {
+    const fixture = new GateFixture({ diskFreeBytes: 2 * 1024 ** 3 });
+    const onWaiting = vi.fn();
+    const onQueueWait = vi.fn();
+    const waiter = fixture.gate.acquire({ ownerKey: 'progress-waiter', onWaiting, onQueueWait });
+    await fixture.gate.reconcile();
+
+    expect(onWaiting).toHaveBeenLastCalledWith(expect.objectContaining({
+      position: 1, of: 1, reason: 'disk_floor', detail: 'VM disk below floor (2.00 GB free)',
+    }));
+    fixture.disk.status = { state: 'ok', totalBytes: 8 * 1024 ** 3, freeBytes: 4 * 1024 ** 3, percentFree: 50 };
+    await fixture.gate.reconcile();
+    await expect(waiter).resolves.toHaveProperty('reservationId');
+    expect(onQueueWait).toHaveBeenCalledWith(expect.any(Number));
+    expect(onQueueWait.mock.calls[0][0]).toBeGreaterThanOrEqual(0);
+  });
+
   // risk: stale child exemption — a child queued on disk pressure must lose the bypass if its parent parks before admission.
   it('rechecks a queued child parent when the disk floor recovers', async() => {
     const fixture = new GateFixture({ ids: ['already-live'], cap: 1, diskFreeBytes: 2 * 1024 ** 3 });
@@ -412,6 +489,19 @@ describe('ContainerSlotGate', () => {
     fixture.inventory.fail = false;
     await fixture.gate.reconcile();
     await expect(waiter).resolves.toHaveProperty('reservationId');
+  });
+
+  // risk: independent wait conditions — a known disk-floor wait must not expire as an inventory outage.
+  it('keeps a waiter queued when inventory timeout expires but disk is known below floor', async() => {
+    const fixture = new GateFixture({ diskFreeBytes: 2 * 1024 ** 3, inventoryFailureTimeoutMs: 1 });
+    fixture.inventory.fail = true;
+    const controller = new AbortController();
+    const waiter = fixture.gate.acquire({ ownerKey: 'disk-floor-waiter', signal: controller.signal });
+    await fixture.gate.reconcile();
+
+    expect(fixture.gate.positionOf('disk-floor-waiter')).toMatchObject({ reason: 'disk_floor' });
+    controller.abort();
+    await expect(waiter).rejects.toMatchObject({ name: 'AbortError' });
   });
 
   // risk: cold-start capacity — invalid settings cannot replace the default cap of 24.

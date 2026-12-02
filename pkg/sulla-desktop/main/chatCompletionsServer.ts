@@ -152,11 +152,11 @@ export class ChatCompletionsServer {
   private readonly apiChatRunFactory = new ApiChatRunFactory(
     getCurrentUserId,
     state => getMCPServerHost().registerSession(state),
-    (state, operation) => {
+    (state, operation, signal, onProgress) => {
       const service = getBackendGraphWebSocketService();
       const channelId = state.metadata.wsChannel;
       if (service.resolveRunLocation(state, channelId) !== 'container') return operation();
-      return service.executeOwnerApiGraph(state, channelId, state.metadata.threadId, operation);
+      return service.executeOwnerApiGraph(state, channelId, state.metadata.threadId, operation, onProgress, signal);
     },
   );
   private readonly toolDeadlinePolicy = new ToolDeadlinePolicy();
@@ -752,7 +752,20 @@ export class ChatCompletionsServer {
       const resolvedThreadId = thread_id || nextThreadId();
       const installationBearer = req.headers.authorization?.replace(/^Bearer\s+/i, '') === this.apiToken;
       const runAsOwner = installationBearer && req.body?.sulla?.run_as_owner === true;
-      const responseContent = await this.processUserInputDirect(messages, model, resolvedThreadId, runAsOwner);
+      const requestAbort = new AbortController();
+      const onRequestAborted = () => requestAbort.abort();
+      const onResponseClose = () => { if (!res.writableEnded) requestAbort.abort(); };
+      const containerWaitMessages = new Set<string>();
+      const reportContainerWait = (message: string) => containerWaitMessages.add(message);
+      req.once('aborted', onRequestAborted);
+      res.once('close', onResponseClose);
+      let responseContent: string;
+      try {
+        responseContent = await this.processUserInputDirect(messages, model, resolvedThreadId, runAsOwner, requestAbort.signal, reportContainerWait);
+      } finally {
+        req.off('aborted', onRequestAborted);
+        res.off('close', onResponseClose);
+      }
 
       // Return the response in OpenAI format
       const response = {
@@ -761,6 +774,7 @@ export class ChatCompletionsServer {
         created:   Math.floor(Date.now() / 1000),
         model,
         thread_id: resolvedThreadId,
+        ...(containerWaitMessages.size ? { sulla: { container_wait_messages: [...containerWaitMessages] } } : {}),
         choices:   [{
           index:   0,
           message: {
@@ -797,7 +811,14 @@ export class ChatCompletionsServer {
    * Process user input directly, without any UI interaction.
    * The agentId is used as the wsChannel so the graph loads that agent's prompts.
    */
-  private async processUserInputDirect(messages: any, agentId: string = WS_CHANNEL, threadId?: string, runAsOwner = false): Promise<string> {
+  private async processUserInputDirect(
+    messages: any,
+    agentId: string = WS_CHANNEL,
+    threadId?: string,
+    runAsOwner = false,
+    signal?: AbortSignal,
+    onProgress?: (message: string) => void,
+  ): Promise<string> {
     threadId = threadId || nextThreadId();
 
     // Get or create persistent AgentGraph for this thread
@@ -826,7 +847,7 @@ export class ChatCompletionsServer {
       state.metadata.waitingForUser = false;
 
       // Execute on the persistent AgentGraph starting from input_handler
-      await this.apiChatRunFactory.run(state, runAsOwner, () => graph.execute(state, 'input_handler'));
+      await this.apiChatRunFactory.run(state, runAsOwner, () => graph.execute(state, 'input_handler'), signal, onProgress);
 
       // Extract the final response text
       const agentMeta = (state.metadata as any).agent;
