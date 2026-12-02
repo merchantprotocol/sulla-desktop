@@ -190,7 +190,7 @@ describe('PluginBridgeController permission races', () => {
 
     await h.lifecycle.revoke(PLUGIN_ID, 'chat.agents.read');
     await h.lifecycle.restore(PLUGIN_ID, 'chat.agents.read');
-    pending.resolve([agentRow('job-a:0', THREAD_A)]);
+    pending.resolve([{ id: 'job-a:0', label: 'Agent job-a:0', agent: 'agent', status: 'running' }]);
 
     await expect(request).rejects.toMatchObject({ code: 'permission_denied' });
   });
@@ -222,7 +222,7 @@ describe('PluginBridgeController permission races', () => {
     await h.lifecycle.revoke(PLUGIN_ID, 'chat.agents.read');
     await h.lifecycle.restore(PLUGIN_ID, 'chat.agents.read');
     expect(h.registry.subscribe('view-a', 'chat.agents')).toBe('ok');
-    pending.resolve([agentRow('job-a:0', THREAD_A)]);
+    pending.resolve([{ id: 'job-a:0', label: 'Agent job-a:0', agent: 'agent', status: 'running' }]);
     await flushing;
 
     expect(h.registry.events.filter(event => event.topic === 'chat.agents')).toEqual([]);

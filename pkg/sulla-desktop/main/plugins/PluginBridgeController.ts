@@ -57,7 +57,7 @@ export class PluginBridgeController implements PluginBridgeHandler {
     if (!permissions.isActive(call.pluginId)) throw this.fail('permission_denied', 'This plugin is disabled.');
     if (typeof call.method !== 'string' || !PluginBridgeController.METHODS.has(call.method)) throw this.fail('unknown_method', 'Unknown method.');
     const method = call.method as PluginBridgeMethod;
-    const required = PLUGIN_METHOD_PERMISSIONS[method];
+    const required = PLUGIN_METHOD_PERMISSIONS[method] ?? undefined;
     if (required && !permissions.check(call.pluginId, required)) throw this.fail('permission_denied', `Permission "${ required }" is not granted.`);
     const generation = permissions.generation(call.pluginId);
     if ((method.startsWith('chat.') || method.startsWith('navigate.')) && !call.threadId) throw this.notInChat();
