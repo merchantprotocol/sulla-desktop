@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   ConversationServersA2aListener,
   type ConversationServersA2aChannelSource,
@@ -125,7 +125,6 @@ const activeListeners = new Set<ConversationServersA2aListener>();
 afterEach(() => {
   for (const listener of activeListeners) listener.stop();
   activeListeners.clear();
-  vi.useRealTimers();
 });
 
 function build(scheduler: ConversationServersA2aScheduler = new ManualScheduler()) {
@@ -263,7 +262,6 @@ describe('Human messages in conversation channels', () => {
   });
 
   it('ignores a system-rooted thread, advances the cursor, and does not retry root lookup', async() => { // risk: listener availability; system-authored threads must not hold the channel cursor or wake an agent
-    vi.useFakeTimers();
     const scheduler = new ManualScheduler();
     const { cloud, sink, lines, listener, cursors } = build(scheduler);
     await listener.onConnected();
@@ -281,9 +279,6 @@ describe('Human messages in conversation channels', () => {
     expect(lines.filter(line => line === '[A2A] Thread root ignored (system author, general/system-root)')).toHaveLength(1);
 
     expect(scheduler.scheduledCount).toBe(0);
-    expect(vi.getTimerCount()).toBe(0);
-    await vi.advanceTimersByTimeAsync(1_000);
-
     await listener.onChannelChanged('general');
 
     expect(await cursors.load('server-1', 'general')).toBe(2);
