@@ -116,3 +116,78 @@ describe.skipIf(!databaseUrl)('publish request listing route precedence (real ap
     expect(await fixture.request(`/v1/files/${ fileId }`)).toMatchObject({ status: 200, body: { id: fileId, path } });
   });
 });
+
+describe.skipIf(!databaseUrl)('canonical prompt receipt capability negotiation (real Files app, real Postgres)', () => {
+  const fixture = new FilesRoutesFixture();
+  let canonicalFileId = '';
+  let canonicalVersionId = '';
+  let secondCanonicalFileId = '';
+  let secondCanonicalVersionId = '';
+  let ordinaryFileId = '';
+  let ordinaryVersionId = '';
+
+  async function addDraft(fileId:string, collectionId:string):Promise<string> {
+    const versionId = (await fixture.pool.query(`INSERT INTO file_versions(file_id,chunk_collection_id,manifest_hash,size,created_by_type,created_by_id,device_id)
+      VALUES($1,$2,NULL,1,'agent-run','qa-agent','test-device') RETURNING id`, [fileId,collectionId])).rows[0].id as string;
+    await fixture.pool.query('UPDATE files SET current_version_id=$2 WHERE id=$1', [fileId,versionId]);
+    return versionId;
+  }
+
+  async function addPromptFile(collectionId:string, path:string):Promise<{ fileId:string; versionId:string }> {
+    const fileId = randomUUID();
+    await fixture.pool.query(`INSERT INTO files(id,collection_id,path,created_by_type,created_by_id) VALUES($1,$2,$3,'user',$4)`,
+      [fileId,collectionId,path,fixture.userId]);
+    return { fileId, versionId:await addDraft(fileId,collectionId) };
+  }
+
+  beforeAll(async() => {
+    await fixture.start();
+    const systemCollectionId = randomUUID();
+    await fixture.pool.query(`INSERT INTO collections(id,owner_user_id,name,kind,home,encrypted_data_key,dedup_key_ciphertext,retention_policy,
+        published,legacy_source,explorer_path,system_area)
+      VALUES($1,$2,'Sulla','knowledge','desktop-only','{}','{}','{}',TRUE,FALSE,$3,'sulla')`,
+    [systemCollectionId,fixture.userId,`spec-sulla-${ systemCollectionId }`]);
+    const canonical = await addPromptFile(systemCollectionId,'Use Cases/agents/coding-manager/prompt.md');
+    canonicalFileId=canonical.fileId; canonicalVersionId=canonical.versionId;
+    const second = await addPromptFile(systemCollectionId,'Use Cases/agents/coding-manager/second.md');
+    secondCanonicalFileId=second.fileId; secondCanonicalVersionId=second.versionId;
+    const ordinary = await addPromptFile(fixture.collectionId,'Use Cases/agents/coding-manager/prompt.md');
+    ordinaryFileId=ordinary.fileId; ordinaryVersionId=ordinary.versionId;
+  },60_000);
+  afterAll(() => fixture.stop());
+
+  it('negotiates exact-v1 separately and grants it only to the canonical Files prompt', async() => {
+    const exact = await fixture.request(`/v1/files/${ canonicalFileId }/versions/${ canonicalVersionId }/publish-request`, 'POST', {
+      token:fixture.token({ agent_id:'qa-agent', job_id:'job-receipt' }), body:{ reason:'exact capability' },
+      headers:{ 'x-sulla-publish-review':'locked-v1', 'x-sulla-publish-receipt':'exact-v1' },
+    });
+    expect(exact.status).toBe(202);
+    expect(exact.headers['x-sulla-publish-review']).toBe('locked-v1');
+    expect(exact.headers['x-sulla-publish-receipt']).toBe('exact-v1');
+    expect(exact.body.receipt_capability).toBe('exact-v1');
+
+    const wrongPath = await fixture.request(`/v1/files/${ secondCanonicalFileId }/versions/${ secondCanonicalVersionId }/publish-request`, 'POST', {
+      token:fixture.token({ agent_id:'qa-agent', job_id:'job-receipt' }), body:{},
+      headers:{ 'x-sulla-publish-review':'locked-v1', 'x-sulla-publish-receipt':'exact-v1' },
+    });
+    expect(wrongPath.status).toBe(202);
+    expect(wrongPath.headers['x-sulla-publish-receipt']).toBeUndefined();
+    expect(wrongPath.body.receipt_capability).toBeUndefined();
+
+    const wrongCollection = await fixture.request(`/v1/files/${ ordinaryFileId }/versions/${ ordinaryVersionId }/publish-request`, 'POST', {
+      token:fixture.token({ agent_id:'qa-agent', job_id:'job-receipt' }), body:{},
+      headers:{ 'x-sulla-publish-review':'locked-v1', 'x-sulla-publish-receipt':'exact-v1' },
+    });
+    expect(wrongCollection.status).toBe(202);
+    expect(wrongCollection.headers['x-sulla-publish-receipt']).toBeUndefined();
+    expect(wrongCollection.body.receipt_capability).toBeUndefined();
+
+    const noReceiptSupport = await fixture.request(`/v1/files/${ canonicalFileId }/versions/${ canonicalVersionId }/publish-request`, 'POST', {
+      token:fixture.token({ agent_id:'qa-agent', job_id:'job-receipt' }), body:{},
+      headers:{ 'x-sulla-publish-review':'locked-v1' },
+    });
+    expect(noReceiptSupport.status).toBe(202);
+    expect(noReceiptSupport.headers['x-sulla-publish-receipt']).toBeUndefined();
+    expect(noReceiptSupport.body.receipt_capability).toBeUndefined();
+  });
+});

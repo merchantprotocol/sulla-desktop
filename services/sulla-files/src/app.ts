@@ -347,6 +347,7 @@ export class FilesApplication {
     new AgentKeepRoutes(db, config, store, accessGate, versionWriter, transactions, new AgentKeepRepository(db, FILE_COLUMNS_SQL), requestAudit).register(app);
     agentFiles.registerRunEnd(app);
     registerDocumentLifecycleRoutes(app, db, { identity: accessGate.identity, requireFile: accessGate.requireFile, audit: requestAudit.record,
+      loadImmutableVersion:(fileId,versionId)=>loadFileContent(db,config,store,fileId,versionId),
       deleteChunk:(collectionId,chunkId)=>store.delete(collectionId,chunkId),
       ...(manager?{disposeTrashReceipt:(receiptId:string)=>manager.disposeTrashReceipt(receiptId)}:{}),
     });

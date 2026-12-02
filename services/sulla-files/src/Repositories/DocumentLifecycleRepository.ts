@@ -5,6 +5,8 @@
 
 import type pg from 'pg';
 
+export const CODING_MANAGER_PROMPT_PATH = 'Use Cases/agents/coding-manager/prompt.md';
+
 type Queryable = Pick<pg.Pool, 'query'>;
 
 /**
@@ -91,10 +93,20 @@ export class DocumentLifecycleRepository {
     return (await client.query("SELECT id FROM file_versions WHERE id=$1 AND file_id=$2 AND deleted=FALSE AND (publication_status IS NULL OR publication_status='draft')", [versionId,fileId])).rows[0];
   }
 
-  async upsertPublishRequest(client:Queryable, fileId:string, versionId:string, requestedBy:string, reason:string | null):Promise<any> {
-    return (await client.query(`INSERT INTO files_publish_requests(file_id,version_id,requested_by,reason) VALUES($1,$2,$3,$4)
-        ON CONFLICT(file_id,version_id) WHERE status='pending' DO UPDATE SET reason=COALESCE(EXCLUDED.reason,files_publish_requests.reason) RETURNING *`,
-    [fileId,versionId,requestedBy,reason])).rows[0];
+  async isCanonicalCodingManagerPrompt(client:Queryable, fileId:string):Promise<boolean> {
+    return Boolean((await client.query(`SELECT f.id FROM files f JOIN collections c ON c.id=f.collection_id
+      WHERE f.id=$1 AND f.path=$2 AND f.deleted_at IS NULL AND c.system_area='sulla'
+        AND c.published=TRUE AND c.legacy_source=FALSE FOR SHARE OF c`, [fileId,CODING_MANAGER_PROMPT_PATH])).rows[0]);
+  }
+
+  async upsertPublishRequest(client:Queryable, file:any, versionId:string, requestedBy:string, reason:string | null, receiptCapable:boolean):Promise<any> {
+    return (await client.query(`INSERT INTO files_publish_requests(
+        file_id,version_id,requested_by,reason,reviewed_collection_id,reviewed_path,reviewed_published_version_id,reviewed_occurrence_id,receipt_capability)
+      VALUES($1,$2,$3,$4,CASE WHEN $5 THEN $6 ELSE NULL END,CASE WHEN $5 THEN $7 ELSE NULL END,
+        CASE WHEN $5 THEN $8 ELSE NULL END,CASE WHEN $5 THEN $9 ELSE NULL END,CASE WHEN $5 THEN 'exact-v1' ELSE NULL END)
+      ON CONFLICT(file_id,version_id) WHERE status='pending' DO UPDATE SET
+        reason=COALESCE(EXCLUDED.reason,files_publish_requests.reason)
+      RETURNING *`, [file.id,versionId,requestedBy,reason,receiptCapable,file.collection_id,file.path,file.published_version_id,file.publication_occurrence_id])).rows[0];
   }
 
   async listPublishRequests(status:string, fileId:string | null):Promise<any[]> {
@@ -104,6 +116,68 @@ export class DocumentLifecycleRepository {
 
   async lockPublishRequest(client:Queryable, requestId:string):Promise<any> {
     return (await client.query('SELECT * FROM files_publish_requests WHERE id=$1 FOR UPDATE', [requestId])).rows[0];
+  }
+
+  async findPublishRequest(client:Queryable, requestId:string):Promise<any> {
+    return (await client.query('SELECT * FROM files_publish_requests WHERE id=$1', [requestId])).rows[0];
+  }
+
+  /** Reads the current pointer, its occurrence and only the receipt for that exact active occurrence. */
+  async activePublicationSnapshot(client:Queryable, fileId:string):Promise<any> {
+    return (await client.query(`SELECT f.id AS file_id,f.collection_id,f.path,f.deleted_at,f.published_version_id,
+        f.publication_occurrence_id,
+        r.decision_id AS receipt_decision_id,r.request_id AS receipt_request_id,r.collection_id AS receipt_collection_id,
+        r.file_id AS receipt_file_id,r.path AS receipt_path,r.version_id AS receipt_version_id,
+        r.reviewed_published_version_id AS receipt_reviewed_published_version_id,
+        r.reviewed_occurrence_id AS receipt_reviewed_occurrence_id,r.active_occurrence_id AS receipt_active_occurrence_id,
+        p.status AS receipt_request_status,p.version_id AS receipt_request_version_id,
+        p.receipt_capability,p.reviewed_published_version_id,p.reviewed_occurrence_id
+      FROM files f LEFT JOIN files_publish_decision_receipts r
+        ON r.file_id=f.id AND r.collection_id=f.collection_id AND r.path=f.path
+        AND r.version_id=f.published_version_id AND r.active_occurrence_id=f.publication_occurrence_id
+      LEFT JOIN files_publish_requests p ON p.id=r.request_id AND p.file_id=f.id
+      WHERE f.id=$1`, [fileId])).rows[0];
+  }
+
+  /** One MVCC snapshot of the sole canonical prompt, its live pointer, occurrence and matching receipt. */
+  async canonicalCodingManagerPromptSnapshot(client:Queryable):Promise<any> {
+    return (await client.query(`SELECT f.id AS file_id,f.collection_id,f.path,f.deleted_at,f.published_version_id,
+        c.system_area AS collection_system_area,c.published AS collection_published,c.legacy_source AS collection_legacy_source,
+        f.publication_occurrence_id AS active_occurrence_id,
+        r.decision_id AS receipt_decision_id,r.request_id AS receipt_request_id,r.collection_id AS receipt_collection_id,
+        r.file_id AS receipt_file_id,r.path AS receipt_path,r.version_id AS receipt_version_id,
+        r.reviewed_published_version_id AS receipt_reviewed_published_version_id,
+        r.reviewed_occurrence_id AS receipt_reviewed_occurrence_id,r.active_occurrence_id AS receipt_active_occurrence_id,
+        p.status AS receipt_request_status,p.version_id AS receipt_request_version_id,
+        p.receipt_capability,p.reviewed_published_version_id,p.reviewed_occurrence_id
+      FROM files f JOIN collections c ON c.id=f.collection_id AND c.system_area='sulla'
+      LEFT JOIN files_publish_decision_receipts r ON r.file_id=f.id AND r.collection_id=f.collection_id
+        AND r.path=f.path AND r.version_id=f.published_version_id AND r.active_occurrence_id=f.publication_occurrence_id
+      LEFT JOIN files_publish_requests p ON p.id=r.request_id AND p.file_id=f.id
+      WHERE f.path=$1 AND f.deleted_at IS NULL AND c.published=TRUE AND c.legacy_source=FALSE`, [CODING_MANAGER_PROMPT_PATH])).rows[0];
+  }
+
+  /** One statement gives receipt reconciliation and the current file state a consistent snapshot. */
+  async publishDecisionSnapshot(client:Queryable, requestId:string, decisionId:string):Promise<any> {
+    return (await client.query(`SELECT p.id AS request_id,p.file_id AS request_file_id,p.version_id AS request_version_id,p.status AS request_status,
+        p.reviewed_collection_id,p.reviewed_path,p.reviewed_published_version_id,p.reviewed_occurrence_id,p.receipt_capability,
+        f.id AS file_id,f.collection_id,f.path,f.deleted_at,f.draft_version_id,f.published_version_id,f.publication_occurrence_id,
+        r.decision_id AS receipt_decision_id,r.request_id AS receipt_request_id,r.collection_id AS receipt_collection_id,
+        r.file_id AS receipt_file_id,r.path AS receipt_path,r.version_id AS receipt_version_id,
+        r.reviewed_published_version_id AS receipt_reviewed_published_version_id,
+        r.reviewed_occurrence_id AS receipt_reviewed_occurrence_id,r.active_occurrence_id AS receipt_active_occurrence_id,
+        r.committed_at AS receipt_committed_at,p.status AS receipt_request_status
+      FROM files_publish_requests p JOIN files f ON f.id=p.file_id
+      LEFT JOIN files_publish_decision_receipts r ON r.request_id=p.id AND r.decision_id=$2
+      WHERE p.id=$1`, [requestId,decisionId])).rows[0];
+  }
+
+  async insertPublishDecisionReceipt(client:Queryable, receipt:{ decisionId:string; requestId:string; collectionId:string; fileId:string; path:string; versionId:string;
+    reviewedPublishedVersionId:string | null; reviewedOccurrenceId:string; activeOccurrenceId:string }):Promise<any> {
+    return (await client.query(`INSERT INTO files_publish_decision_receipts(
+      decision_id,request_id,collection_id,file_id,path,version_id,reviewed_published_version_id,reviewed_occurrence_id,active_occurrence_id)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`, [receipt.decisionId,receipt.requestId,receipt.collectionId,receipt.fileId,
+      receipt.path,receipt.versionId,receipt.reviewedPublishedVersionId,receipt.reviewedOccurrenceId,receipt.activeOccurrenceId])).rows[0];
   }
 
   async decidePublishRequest(client:Queryable, requestId:string, status:'approved' | 'rejected', userId:string):Promise<any> {
