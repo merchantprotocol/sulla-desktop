@@ -17,6 +17,7 @@ export class PluginBridgeRedactor {
   private readonly pathPatterns: readonly RegExp[] = [
     /(["'])(?:\/(?:Users|home|root|tmp|var|private|mnt|opt|System|Applications|Volumes|etc|usr)\/[^"'\r\n]+|[A-Z]:\\[^"'\r\n]+)\1/gi,
     /(?:\/(?:Users|home|root|tmp|var|private|mnt|opt|System|Applications|Volumes|etc|usr)\/|[A-Z]:\\)[^\s"'<>]*/gi,
+    /(?<![A-Za-z0-9:/])\/(?:[^\s"'<>/]+\/)*[^\s"'<>/]+/g,
   ];
 
   redact(value: unknown, maxLength = 500): string {

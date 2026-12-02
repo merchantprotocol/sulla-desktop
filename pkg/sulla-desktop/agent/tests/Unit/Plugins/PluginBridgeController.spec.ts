@@ -125,6 +125,7 @@ describe('PluginBridgeController chat data', () => {
     const longBase64 = `${ 'Q'.repeat(48) }==`;
     const posixPath = '/Users/agent/Library/Application Support/token.json';
     const linuxPath = '/home/worker/.cache/private.json';
+    const workspacePath = '/workspace/project/.secrets/private.json';
     const windowsPath = 'C:\\Users\\worker\\AppData\\token.json';
     h.rows = [agentRow('job-a:0', THREAD_A, {
       state: 'blocked',
@@ -137,7 +138,7 @@ describe('PluginBridgeController chat data', () => {
     h.projection.put({
       threadId: THREAD_A,
       artifacts: [{ id: 'a1', title: `Artifact ${ longHex }`, kind: 'markdown' }],
-      results: [{ id: 'job-a:0', title: `Result ${ openAiKey }`, summary: `JWT ${ jwt }; ${ longBase64 }; ${ linuxPath }`, status: 'done', at: '2026-12-01T10:04:00.000Z' }],
+      results: [{ id: 'job-a:0', title: `Result ${ openAiKey }`, summary: `JWT ${ jwt }; ${ longBase64 }; ${ linuxPath }; ${ workspacePath }`, status: 'done', at: '2026-12-01T10:04:00.000Z' }],
       runIds: ['run-a'],
     });
     h.files = [{ id: 'f1', name: `Report ${ jwt }`, path: posixPath, mime: `application/pdf ${ longBase64 }` }];
@@ -149,7 +150,7 @@ describe('PluginBridgeController chat data', () => {
       files: await h.call('view-a', 'chat.files.list'),
       artifacts: await h.call('view-a', 'chat.artifacts.list'),
     });
-    for (const secret of [githubToken, githubOauthToken, slackToken, openAiKey, awsKey, jwt, longHex, longBase64, posixPath, linuxPath, 'C:\\Users\\worker']) {
+    for (const secret of [githubToken, githubOauthToken, slackToken, openAiKey, awsKey, jwt, longHex, longBase64, posixPath, linuxPath, workspacePath, 'C:\\Users\\worker']) {
       expect(payload).not.toContain(secret);
     }
     expect(payload.match(/\[redacted\]/g)?.length).toBeGreaterThanOrEqual(10);
