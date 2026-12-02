@@ -25,7 +25,6 @@ import {
   getRunningWorkerCount,
   getJob,
   getTaskAbortSignal,
-  getRunningContainerWorkerCount,
   markCompletionDelivered,
   markTaskCompletionDelivered,
   recordTaskCompletionOnce,
@@ -64,8 +63,6 @@ import { trackHiddenAgentRun } from '../../services/HiddenAgentRuns';
 import { HiddenAgentTaskRunner } from '../../services/HiddenAgentTaskRunner';
 import { budgetPolicyService } from '../../services/BudgetPolicyService';
 import { budgetWorkerAdmission } from '../../services/BudgetWorkerAdmission';
-import { AgentQueuePositionProjector } from '../../app/Services/AgentQueuePositionProjector';
-import type { AdmissionLimitSnapshot } from '../../services/BudgetWorkerAdmission';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingOutcomePolicy } from '../../services/TurnTiming';
 import { TurnTimingRouteLabel } from '../../services/TurnTimingRouteLabel';
 import { cliPinnedModelId } from '../../languagemodels/ModelTierResolver';
@@ -643,19 +640,13 @@ export class SpawnAgentWorker extends BaseTool {
 
     const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
-    const parentMetadata = (this.state as any)?.metadata;
-    const parentAdmissionOwnerKey = typeof parentMetadata?.delegatedJobId === 'string'
-      && Number.isInteger(parentMetadata?.delegatedTaskIndex)
-      ? `${ parentMetadata.delegatedJobId }#${ parentMetadata.delegatedTaskIndex }` : undefined;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
-    const jobTasks: AgentJobTask[] = await Promise.all(tasks.map(async(task, index) => {
+    const jobTasks: AgentJobTask[] = tasks.map((task, index) => {
       const agentId = taskAgentSelector(task) || parentChannel;
-      const definition = await agentDefinitionService.findBySlug(agentId);
-      const label = task.label || agentId || `task-${ index }`;
       return {
         agentId,
-        label,
+        label:      task.label || agentId || `task-${ index }`,
         prompt:           task.prompt,
         workerModelRoute: this.workerRoutes.get(task),
         modelDecision: this.modelDecisions.get(task),
@@ -665,8 +656,7 @@ export class SpawnAgentWorker extends BaseTool {
         provider:         task.provider?.trim() || undefined,
         model:      task.model?.trim() || undefined,
         ...(task.effort !== undefined ? { effort: task.effort } : {}),
-        runLocation: effectiveAgentRunLocation(task.runLocation ?? definition?.run_location ?? DEFAULT_AGENT_RUN_LOCATION),
-        threadId: `spawn-agent-${ threadSlug(label) }-${ Date.now() }-${ index }-${ randomUUID().slice(0, 8) }`,
+        runLocation: task.runLocation,
         workspacePath: task.workspacePath,
         taskId:           task.projectTaskId?.trim(),
         followUpOf:       task.followUpOf,
@@ -678,7 +668,7 @@ export class SpawnAgentWorker extends BaseTool {
         contract:   contracts[index],
         depth:      parentDepth + 1,
       };
-    }));
+    });
     const jobOptions = {
       visibility:  'hidden' as const,
       parentAgentId,
@@ -690,14 +680,13 @@ export class SpawnAgentWorker extends BaseTool {
     // Abort signal for THIS job (set once the job is created below).
     // Threaded into each sub-agent so stop_agent_job(jobId) can cancel them.
     const taskAbortSignals: AbortSignal[] = [];
-    const freshTaskDispatchClaims = new Set<number>();
     // Set once a job exists; its id is the dead-run activity key for the job.
     let activityJobId: string | undefined;
     // Delegation-log row per task index, so delivery can be recorded later.
     const delegationIds: (string | null)[] = [];
 
     // ── Single task executor ────────────────────────────────────
-    const executePersistedTask = async(input: { task: AgentJobTask; taskIndex: number; threadId: string; generation: number; turnTiming?: TurnTiming; admission?: import('../../services/BudgetWorkerAdmission').AdmissionLease }): Promise<AgentJobResult> => {
+    const executePersistedTask = async(input: { task: AgentJobTask; taskIndex: number; threadId: string; generation: number; turnTiming?: TurnTiming }): Promise<AgentJobResult> => {
       const task: SpawnTask = { ...input.task, agentId: input.task.agentId, projectTaskId: input.task.taskId };
       const index = input.taskIndex;
       const threadId = input.threadId;
@@ -710,9 +699,7 @@ export class SpawnAgentWorker extends BaseTool {
       delegationIds[index] = delegationId;
 
       if (activityJobId) {
-        // `startedAt` is the restart-recovery boundary. Leave it empty until
-        // the original assignment has been saved with the durable thread.
-        await updateJobTask(activityJobId, index, { status: 'running', threadId });
+        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now() });
         await emitSubAgentExchange(parentChannel, parentThreadId, {
           direction: 'to_agent',
           agentId: selector || parentChannel,
@@ -794,12 +781,6 @@ export class SpawnAgentWorker extends BaseTool {
           content: activityJobId
             ? `${ task.prompt }\n\n${ contractFooter({ jobId: activityJobId, contract, visibility: 'hidden' }) }`
             : task.prompt,
-          ...(activityJobId ? { metadata: {
-            source: 'delegated_task_assignment',
-            delegatedJobId: activityJobId,
-            delegatedTaskIndex: index,
-            generation: input.generation ?? 1,
-          } } : {}),
         });
 
         // Mark as sub-agent. Spawned agents do real delegated work — primary
@@ -849,13 +830,6 @@ export class SpawnAgentWorker extends BaseTool {
           subState.metadata.options.abort = combined;
         }
 
-        if (activityJobId) {
-          // Persist the assignment before startedAt changes recovery from
-          // "start original queued work" to "resume saved work".
-          await saveThreadState(subState);
-          await agentJobProvider.service.markQueuedTaskStarted(activityJobId, index, threadId);
-        }
-
         // Register this threadId on the parent so user-abort fans out to it
         const parentMeta = (this.state as any)?.metadata;
         if (parentMeta) {
@@ -892,10 +866,6 @@ export class SpawnAgentWorker extends BaseTool {
             persistenceKey: delegatedThreadPersistenceKey(threadId),
           });
           containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
-          input.admission?.setWaitHooks({
-            park: async() => { await containerLifecycle?.park(); },
-            resume: async() => { await containerLifecycle?.resume(); },
-          });
         }
 
         // Execute and settle every delegated turn through one policy loop.
@@ -965,11 +935,9 @@ export class SpawnAgentWorker extends BaseTool {
             await agentWaitProvider.parking.park(activityJobId, index, AgentWaitRequest.create(300, reason));
             subState.metadata.delegatedRunActive = false;
             await containerLifecycle?.park();
-            input.admission?.release();
             await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
             if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
             if (taskAbortSignal?.aborted) break;
-            await input.admission?.reacquire();
             await agentJobLifecycle.resume(activityJobId, index);
             await agentWaitProvider.cancel(activityJobId, index);
             if (settlementPolicy.decide({ returned: false, openChildren: 0, pendingWait: false, reminderSent: true, autoParkCount, finalText: turnOutcome.text, schemaContract: Boolean(contract.schema) }) === 'fail') {
@@ -989,18 +957,14 @@ export class SpawnAgentWorker extends BaseTool {
           // parkWhenWaiting(), including its own fresh open-child check.
           if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
           subState.metadata.delegatedRunActive = false;
-          if (settlement === 'wait_park' || settlement === 'child_park') {
-            await containerLifecycle?.park();
-            input.admission?.release();
-          }
+          if (settlement === 'wait_park') await containerLifecycle?.park();
           await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           if (taskAbortSignal?.aborted) break;
           returned = await returnedTask();
           if (returned) continue;
-          if (settlement === 'wait_park' || settlement === 'child_park') await input.admission?.reacquire();
           await agentJobLifecycle.resume(activityJobId, index);
-          if (settlement === 'wait_park' || settlement === 'child_park') await containerLifecycle?.resume();
+          if (settlement === 'wait_park') await containerLifecycle?.resume();
           subState.metadata.delegatedRunActive = true;
           const turn = await runFreshTurn(finalState);
           finalState = turn.finalState;
@@ -1138,7 +1102,7 @@ export class SpawnAgentWorker extends BaseTool {
       const route = jobTasks[index].workerModelRoute;
       const selectedRoute = route?.candidates?.[route.selected];
       const timingRoute = new TurnTimingRouteLabel(cliPinnedModelId).route(task.provider || selectedRoute?.provider, task.model || selectedRoute?.model || null);
-      const threadId = jobTasks[index].threadId!;
+      const threadId = `spawn-agent-${ threadSlug(label) }-${ Date.now() }-${ index }`;
       const timingClock = new SystemTurnTimingClock();
       const acceptedAtClockMs = timingClock.now();
       const startedAtMs = timingClock.epochNow();
@@ -1156,40 +1120,16 @@ export class SpawnAgentWorker extends BaseTool {
       });
       let outcome: 'ok' | 'error' | 'aborted' = 'error';
       try {
-        const job = activityJobId ? await getJob(activityJobId) : undefined;
-        const parent = job?.parentJobId ? await getJob(job.parentJobId) : undefined;
-        const parentTask = parent?.tasks[job?.parentTaskIndex ?? -1];
-        const parentWaitOwnerKey = jobTasks[index].spawnMode === 'sync' && parentTask?.status === 'running'
-          && job?.parentJobId && job.parentTaskIndex !== undefined
-          ? `${ job.parentJobId }#${ job.parentTaskIndex }` : undefined;
-        const queueOrder = activityJobId && job
-          ? { jobId: activityJobId, taskIndex: index, createdAt: job.createdAt } : undefined;
         const result = await budgetWorkerAdmission.run(async() => {
           const policy = await budgetPolicyService.read();
           const liveRunning = await getBudgetWorkerCount();
-          const liveContainers = jobTasks[index].runLocation === 'vm' ? 0 : await getRunningContainerWorkerCount();
-          const machineAllowance = policy?.machine?.max_concurrent_workers ?? null;
-          const containerAllowance = await budgetPolicyService.containerAgentCap();
-          const queuePositions = new AgentQueuePositionProjector().project(await agentJobProvider.service.queuedAgentTasks());
-          const limits: AdmissionLimitSnapshot[] = [{
-            key: 'workers',
-            allowance: machineAllowance,
+          return {
+            allowance: policy?.machine?.max_concurrent_workers ?? null,
             // Running tasks held by this gate have reserved a slot but may not
             // yet have persisted status=running. Don't count them twice.
-            running: Math.max(0, liveRunning - budgetWorkerAdmission.reserved('workers')),
-          }];
-          if (jobTasks[index].runLocation !== 'vm') limits.push({
-            key: 'containers',
-            allowance: containerAllowance,
-            running: Math.max(0, liveContainers - budgetWorkerAdmission.reserved('containers')),
-          });
-          return {
-            allowance: null,
-            running: 0,
-            limits,
-            queuePosition: activityJobId ? queuePositions.get(`${ activityJobId }#${ index }`) : undefined,
+            running: Math.max(0, liveRunning - budgetWorkerAdmission.running),
           };
-        }, async lease => {
+        }, () => {
           turnTiming.setQueueWaitMs(timingClock.now() - acceptedAtClockMs);
           const taskRun = {
             task: jobTasks[index],
@@ -1197,18 +1137,9 @@ export class SpawnAgentWorker extends BaseTool {
             threadId,
             generation: jobTasks[index].generation ?? 1,
             turnTiming,
-            admission: lease,
           };
-          if (activityJobId) {
-            const taskClaim = await agentJobProvider.service.claimQueuedTask(activityJobId, index, threadId);
-            if (!taskClaim) throw Object.assign(new Error('Task dispatch was claimed by runtime recovery.'), { runtimeInterrupted: true });
-            freshTaskDispatchClaims.add(index);
-            // Removing this row from the durable queue can admit the next task.
-            await budgetWorkerAdmission.slotMayHaveFreed();
-          }
           return taskRunner.run(taskRun);
-        }, taskAbortSignals[index], true,
-        activityJobId ? `${ activityJobId }#${ index }` : undefined, queueOrder, parentWaitOwnerKey);
+        });
         outcome = TurnTimingOutcomePolicy.forDelegatedResult(result.status);
         return result;
       } catch (reason) {
@@ -1223,32 +1154,26 @@ export class SpawnAgentWorker extends BaseTool {
     // Each task is committed and offered to the parent as soon as it settles.
     // The final job completion below is bookkeeping only; it never re-delivers.
     const settleTask = async(task: (typeof tasks)[number], index: number): Promise<AgentJobResult> => {
+      let result: AgentJobResult;
       try {
-        let result: AgentJobResult;
-        try {
-          result = await executeSingle(task, index);
-        } catch (reason) {
-          if ((reason as any)?.runtimeInterrupted) throw reason;
-          result = {
-            label:    task.label || taskAgentSelector(task) || `task-${ index }`,
-            status: 'error',
-            output: `Unexpected error: ${ reason }`,
-            threadId: '',
-          };
-        }
-
-        // A settler may already have recorded and delivered this task; only the CAS winner delivers.
-        if (activityJobId && !await this.runnerSettlement.settle(activityJobId, index, result)) {
-          console.log(`[spawn_agent] Task ${ activityJobId }#${ index } was already settled and delivered; skipping the runner's delivery`);
-        }
-        // Completion anywhere can release a slot for this FIFO queue.
-        await budgetWorkerAdmission.slotMayHaveFreed();
-        return result;
-      } finally {
-        if (activityJobId && freshTaskDispatchClaims.delete(index)) {
-          agentJobProvider.service.releaseTaskDispatchClaim(activityJobId, index);
-        }
+        result = await executeSingle(task, index);
+      } catch (reason) {
+        if ((reason as any)?.runtimeInterrupted) throw reason;
+        result = {
+          label:    task.label || taskAgentSelector(task) || `task-${ index }`,
+          status: 'error',
+          output: `Unexpected error: ${ reason }`,
+          threadId: '',
+        };
       }
+
+      // A settler may already have recorded and delivered this task; only the CAS winner delivers.
+      if (activityJobId && !await this.runnerSettlement.settle(activityJobId, index, result)) {
+        console.log(`[spawn_agent] Task ${ activityJobId }#${ index } was already settled and delivered; skipping the runner's delivery`);
+      }
+      // Completion anywhere can release a slot for this FIFO queue.
+      await budgetWorkerAdmission.slotMayHaveFreed();
+      return result;
     };
 
     const executeAll = async(): Promise<AgentJobResult[]> => {
@@ -1339,8 +1264,7 @@ export class SpawnAgentWorker extends BaseTool {
     for (let index = 0; index < tasks.length; index++) taskAbortSignals[index] = getTaskAbortSignal(jobId, index)!;
     let results: AgentJobResult[];
     try {
-      results = await budgetWorkerAdmission.waitWhileOwnerReleased(parentAdmissionOwnerKey,
-        () => trackHiddenAgentRun(executeAll()), tasks.length);
+      results = await trackHiddenAgentRun(executeAll());
     } catch (err) {
       if ((err as any)?.runtimeInterrupted || agentExecutionReadiness.draining) throw executionAbort();
       failJob(syncJob.jobId, (err as Error).message);

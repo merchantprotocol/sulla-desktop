@@ -46,11 +46,7 @@ import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { cleanVoiceTurnId } from '../utils/voiceTurn';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { agentJobProvider } from '../app/Providers/AgentJobServiceProvider';
-import { AgentQueuePositionProjector } from '../app/Services/AgentQueuePositionProjector';
-import { QueuedContainerTaskRecovery } from '../app/Services/QueuedContainerTaskRecovery';
-import { agentQueuedTaskPacket, agentRestartResumePacket } from './AgentRestartResumePacket';
-import { budgetPolicyService } from './BudgetPolicyService';
-import { budgetWorkerAdmission, type AdmissionLimitSnapshot } from './BudgetWorkerAdmission';
+import { agentRestartResumePacket } from './AgentRestartResumePacket';
 import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
 import { AgentInbox, type AgentInboxDeliveryReceipt, type AgentInboxEntry, type AgentInboxRepository, type AgentInboxTarget, type RemoteA2aStopEnvelope } from './AgentInbox';
 import type { A2aInboundEnvelope, AgentDmScope, RemoteA2aSkipNotice } from '../../shared/conversationServerA2a';
@@ -1503,58 +1499,27 @@ export class BackendGraphWebSocketService {
     await this.agentInbox.replayPending();
     await this.retryDecisionAnswers();
     type Job = import('../tools/agents/jobRegistry').AgentJob;
-    const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId ?? null, task.generation ?? 1]);
-    const resumableKeys = (job: Job) => new Set(job.tasks.flatMap((task, index) =>
-      ['queued', 'running'].includes(task.status) && !task.returnedAt
-        && !(task.status === 'queued' && !task.startedAt && task.runLocation !== 'vm')
-        && (task.status === 'queued' || task.threadId) ? [keyOf(task, index)] : []));
+    const keyOf = (task: Job['tasks'][number], index: number) => JSON.stringify([index, task.threadId, task.generation ?? 1]);
+    const runningKeys = (job: Job) => new Set(job.tasks.flatMap((task, index) =>
+      task.status === 'running' && task.threadId && !task.returnedAt ? [keyOf(task, index)] : []));
     // Undefined until the durable job claim succeeds. A claim consumes one restart
     // attempt for the whole job, not one per sibling or decision recheck.
-    const pending = new Map<string, Set<string> | undefined>((await agentJobProvider.jobs.jobsForList(1000, false))
+    const pending = new Map<string, Set<string> | undefined>((await agentJobProvider.jobs.jobsForList(1, false))
       .filter(job => job.createdAt <= this.recoveryCutoff && job.status === 'running' && job.visibility !== 'tab')
-      .sort((left, right) => left.createdAt - right.createdAt || left.jobId.localeCompare(right.jobId))
-      .map(job => [job.jobId, resumableKeys(job)]));
-    const queuedContainerRecovery = new QueuedContainerTaskRecovery(
-      { queuedNeverStartedContainerTasksPage: (after, limit, createdBefore) => agentJobProvider.service.queuedNeverStartedContainerTasksPage(after, limit, createdBefore) },
-      {
-        job: jobId => agentJobProvider.jobs.job(jobId),
-        isTaskDispatchClaimed: (jobId, taskIndex) => agentJobProvider.service.isTaskDispatchClaimed(jobId, taskIndex),
-      },
-      (job, taskIndex) => { void this.resumeInterruptedTask(job, taskIndex); },
-      identity => {
-        const remaining = pending.get(identity.jobId);
-        if (!remaining) return;
-        const prefix = `[${ identity.taskIndex },`;
-        for (const key of remaining) if (key.startsWith(prefix)) remaining.delete(key);
-      },
-    );
-    await queuedContainerRecovery.run(this.recoveryCutoff, 128, this.recoveryAbort.signal);
+      .map(job => [job.jobId, undefined]));
     const eligibleTask = async(job: Job, taskIndex: number): Promise<boolean> => {
       const task = job.tasks[taskIndex];
-      if (!task || !['queued', 'running'].includes(task.status) || (task.status === 'running' && !task.threadId) || task.returnedAt || this.recoveryAbort.signal.aborted) return false;
-      if (task.status === 'queued' && !task.startedAt && task.runLocation !== 'vm') return false;
+      if (!task || task.status !== 'running' || !task.threadId || task.returnedAt || this.recoveryAbort.signal.aborted) return false;
       const remaining = pending.get(job.jobId);
       const key = keyOf(task, taskIndex);
       if (remaining && !remaining.has(key)) return false;
-      if (agentJobProvider.service.isTaskDispatchClaimed(job.jobId, taskIndex)) return false;
-      if (task.status === 'queued') {
-        if (!task.threadId) return true;
-        const runtime = probeAgentContainerRuntime(undefined, task.threadId, 'desktop');
-        if (runtime === true || this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', task.threadId)) {
-          remaining?.delete(key); // A queued row with a live owner is already being dispatched.
-          return false;
-        }
-        return !this.deliveringDecisionThreads.has(task.threadId) && !await this.hasPendingDecision(task.threadId);
-      }
-      const threadId = task.threadId;
-      if (!threadId) return false;
-      const runtime = probeAgentContainerRuntime(undefined, threadId, 'desktop');
-      if (runtime === true || this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', threadId)) {
+      const runtime = probeAgentContainerRuntime(undefined, task.threadId, 'desktop');
+      if (runtime === true || this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', task.threadId)) {
         remaining?.delete(key); // A live owner has taken responsibility for this task.
         return false;
       }
-      if (runtime === undefined || this.deliveringDecisionThreads.has(threadId)) return false;
-      return !await this.hasPendingDecision(threadId);
+      if (runtime === undefined || this.deliveringDecisionThreads.has(task.threadId)) return false;
+      return !await this.hasPendingDecision(task.threadId);
     };
     const eligible = async(job: Job): Promise<boolean> => {
       const exhausted = (job.restartResumeCount ?? 0) >= 2;
@@ -1574,9 +1539,8 @@ export class BackendGraphWebSocketService {
     const recovery = new InterruptedAgentRecoveryService({
       claimInterruptedJobs: max => agentJobProvider.states.claimInterruptedJobs(max, eligible),
       recoveryCandidates:   async() => {
-        const candidates = (await agentJobProvider.jobs.jobsForList(1000, false))
-          .filter(job => pending.has(job.jobId) && job.status === 'running')
-          .sort((left, right) => left.createdAt - right.createdAt || left.jobId.localeCompare(right.jobId));
+        const candidates = (await agentJobProvider.jobs.jobsForList(1, false))
+          .filter(job => pending.has(job.jobId) && job.status === 'running');
         const active = new Set(candidates.map(job => job.jobId));
         for (const id of pending.keys()) if (!active.has(id)) pending.delete(id);
         return candidates;
@@ -1587,12 +1551,12 @@ export class BackendGraphWebSocketService {
           // List rows omit thread/generation. Recheck the full durable row but
           // never charge the job again or adopt a newer task generation.
           const job = await agentJobProvider.jobs.job(id);
-          const active = job?.status === 'running' && job.visibility !== 'tab' ? resumableKeys(job) : new Set<string>();
+          const active = job?.status === 'running' && job.visibility !== 'tab' ? runningKeys(job) : new Set<string>();
           for (const key of remaining) if (!active.has(key)) remaining.delete(key);
           return { resumable: job && remaining.size ? [job] : [], exhausted: [] };
         }
         const claimed = await agentJobProvider.states.claimInterruptedJob(id, max, eligible);
-        for (const job of claimed.resumable) pending.set(id, resumableKeys(job));
+        for (const job of claimed.resumable) pending.set(id, runningKeys(job));
         if (claimed.exhausted.length) pending.delete(id);
         return claimed;
       },
@@ -1626,10 +1590,8 @@ export class BackendGraphWebSocketService {
 
   private resumeInterruptedTask(job: import('../tools/agents/jobRegistry').AgentJob, taskIndex: number, wakeClaim?: RuntimeWakeRecoveryClaim): Promise<HiddenWorkerResumeResult> {
     const claimedTask = job.tasks[taskIndex];
-    if (!claimedTask || (claimedTask.status === 'running' && !claimedTask.threadId)) return Promise.resolve('stale');
-    const threadId = wakeClaim?.threadId ?? claimedTask.threadId ?? `spawn-agent-queued-${ job.jobId }-${ taskIndex }-${ randomUUID().slice(0, 8) }`;
-    const expected = { threadId, generation: wakeClaim?.generation ?? (claimedTask.generation ?? 1) };
-    let initialQueuedDispatch = claimedTask.status === 'queued' || (claimedTask.status === 'running' && !claimedTask.startedAt);
+    if (!claimedTask?.threadId) return Promise.resolve('stale');
+    const expected = { threadId: wakeClaim?.threadId ?? claimedTask.threadId, generation: wakeClaim?.generation ?? (claimedTask.generation ?? 1) };
     let receipt: AgentInboxDeliveryReceipt = 'deferred';
     const dispatcher = new RecoveredAgentTaskDispatcher(agentJobProvider.service, async(current, index, controller) => {
       const task = current.tasks[index], channel = current.parentChannel || 'sulla-desktop';
@@ -1637,71 +1599,17 @@ export class BackendGraphWebSocketService {
         receipt = 'failed';
         return;
       }
-      const checkin = initialQueuedDispatch ? null : await this.restartResumeCheckin(current.jobId, index);
-      if (this.recoveryAbort.signal.aborted || controller.signal.aborted) { receipt = 'failed'; return; }
-      const packet = initialQueuedDispatch
-        ? agentQueuedTaskPacket(current, task, index)
-        : agentRestartResumePacket(current, task, index, checkin);
+      const checkin = await this.restartResumeCheckin(current.jobId, index);
+      if (this.recoveryAbort.signal.aborted || controller.signal.aborted) { receipt = 'failed'; return }
       receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
-        packet,
+        agentRestartResumePacket(current, task, index, checkin),
         task.threadId, undefined, task.agentId, 'system', {
-          source: initialQueuedDispatch ? 'runtime_queued_task_dispatch' : 'runtime_restart_recovery',
-          delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
-          ...(task.runLocation ? { runLocation: task.runLocation } : {}),
-          ...(task.workerModelRoute ? { workerModelRoute: task.workerModelRoute } : {}),
+          source: 'runtime_restart_recovery', delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
           ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
         }, undefined, controller);
       if (receipt === 'failed') console.warn('[BackendGraphWS] Interrupted worker turn failed; recovery will not replay it in this startup.');
     });
-    const taskSignal = agentJobProvider.service.ensureTaskAbortSignal(job.jobId, taskIndex);
-    const admissionSignal = AbortSignal.any([taskSignal, this.recoveryAbort.signal]);
-    const run = (async() => {
-      await waitForAutomaticAgentExecution(admissionSignal);
-      const currentJob = await agentJobProvider.jobs.job(job.jobId) ?? job;
-      const parent = currentJob.parentJobId ? await agentJobProvider.jobs.job(currentJob.parentJobId) : undefined;
-      const parentTask = parent?.tasks[currentJob.parentTaskIndex ?? -1];
-      const parentWaitOwnerKey = claimedTask.spawnMode === 'sync' && parentTask?.status === 'running'
-        && currentJob.parentJobId && currentJob.parentTaskIndex !== undefined
-        ? `${ currentJob.parentJobId }#${ currentJob.parentTaskIndex }` : undefined;
-      const queueOrder = { jobId: currentJob.jobId, taskIndex, createdAt: currentJob.createdAt };
-      const limits = async(): Promise<{ allowance: number | null; running: number; limits: AdmissionLimitSnapshot[]; queuePosition?: number }> => {
-        const policy = await budgetPolicyService.read();
-        const liveWorkers = await agentJobProvider.service.budgetWorkerCount();
-        const machineAllowance = policy?.machine?.max_concurrent_workers ?? null;
-        const queuePositions = new AgentQueuePositionProjector().project(await agentJobProvider.service.queuedAgentTasks());
-        const limits: AdmissionLimitSnapshot[] = [{
-          key: 'workers',
-          allowance: machineAllowance,
-          running: Math.max(0, liveWorkers - budgetWorkerAdmission.reserved('workers')),
-        }];
-        if (claimedTask.runLocation !== 'vm') {
-          const liveContainers = await agentJobProvider.service.runningContainerWorkerCount();
-          limits.push({
-            key: 'containers',
-            allowance: await budgetPolicyService.containerAgentCap(),
-            running: Math.max(0, liveContainers - budgetWorkerAdmission.reserved('containers')),
-          });
-        }
-        return { allowance: null, running: 0, limits, queuePosition: queuePositions.get(`${ currentJob.jobId }#${ taskIndex }`) };
-      };
-      return budgetWorkerAdmission.run(limits, async() => {
-        let dispatchJob = await agentJobProvider.jobs.job(job.jobId);
-        const latest = dispatchJob?.tasks[taskIndex];
-        if (!dispatchJob || !latest || !['queued', 'running'].includes(latest.status)
-            || latest.threadId !== threadId || latest.returnedAt) return false;
-        initialQueuedDispatch = latest.status === 'queued' || (latest.status === 'running' && !latest.startedAt);
-        dispatchJob = latest.status === 'queued'
-          ? await agentJobProvider.service.claimQueuedTask(job.jobId, taskIndex, threadId)
-          : await agentJobProvider.service.claimRecoverableTask(job.jobId, taskIndex, threadId);
-        if (!dispatchJob) return false; // Fresh spawn or another recovery already owns this task's dispatch.
-        await budgetWorkerAdmission.slotMayHaveFreed();
-        try {
-          return await dispatcher.dispatchIfRunning(dispatchJob, taskIndex, () => Promise.resolve(), expected);
-        } finally {
-          agentJobProvider.service.releaseTaskDispatchClaim(job.jobId, taskIndex);
-        }
-      }, admissionSignal, true, `${ job.jobId }#${ taskIndex }`, queueOrder, parentWaitOwnerKey);
-    })();
+    const run = dispatcher.dispatchIfRunning(job, taskIndex, () => waitForAutomaticAgentExecution(this.recoveryAbort.signal), expected);
     this.dispatchedRuns.add(run);
     return run.then((dispatched): HiddenWorkerResumeResult => !dispatched ? 'stale' : receipt === 'deferred' ? 'deferred' : 'accepted').catch((error): HiddenWorkerResumeResult => {
       if (error?.name !== 'AbortError') console.error('[BackendGraphWS] Interrupted worker dispatch failed:', error);
@@ -2614,19 +2522,6 @@ export class BackendGraphWebSocketService {
         ]
         : contextualMessage;
 
-      const queuedTaskDispatch = metadata?.source === 'runtime_queued_task_dispatch'
-        && typeof metadata.delegatedJobId === 'string' && Number.isInteger(metadata.delegatedTaskIndex)
-        ? { jobId: metadata.delegatedJobId, taskIndex: Number(metadata.delegatedTaskIndex) }
-        : null;
-      const queuedTaskGeneration = Number(metadata?.generation ?? 1);
-      const queuedAssignmentAlreadyPersisted = !!queuedTaskDispatch && state.messages.some((message: any) => {
-        const saved = message?.metadata;
-        return ['delegated_task_assignment', 'runtime_queued_task_dispatch'].includes(saved?.source)
-          && saved?.delegatedJobId === queuedTaskDispatch.jobId
-          && saved?.delegatedTaskIndex === queuedTaskDispatch.taskIndex
-          && Number(saved?.generation ?? 1) === queuedTaskGeneration;
-      });
-
       const humanSend = metadata?.humanSend as HumanSendDispatch | undefined;
       if (humanSend && this.cancelledHumanSend(channelId, threadId, humanSend)) return 'deferred';
 
@@ -2649,26 +2544,13 @@ export class BackendGraphWebSocketService {
             inputSource: inputSource || 'keyboard',
           },
         } as any;
-        if (!queuedAssignmentAlreadyPersisted) {
-          if (Array.isArray(metadata?.parentInputWait) && metadata.parentInputWait.length) {
-            injectSteer(state as any, inputMessage, {
-              recorder: this.parentInputWaitRecorder,
-              onConsumed: this.parentInputAcknowledger(channelId, threadId, metadata.parentInputWait, metadata, completionConsumption),
-            });
-          } else DeferredStallInput.appendActionable(state, inputMessage);
-          if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
-        }
-      }
-
-      if (queuedTaskDispatch) {
-        assertDecisionOwner();
-        // A recovery can race a crash after the task row is claimed but before
-        // graph execution starts. Save the original assignment first; the
-        // persisted message key above makes that retry idempotent.
-        await saveThreadState(state);
-        assertDecisionOwner();
-        await agentJobProvider.service.markQueuedTaskStarted(queuedTaskDispatch.jobId, queuedTaskDispatch.taskIndex, threadId);
-        assertDecisionOwner();
+        if (Array.isArray(metadata?.parentInputWait) && metadata.parentInputWait.length) {
+          injectSteer(state as any, inputMessage, {
+            recorder: this.parentInputWaitRecorder,
+            onConsumed: this.parentInputAcknowledger(channelId, threadId, metadata.parentInputWait, metadata, completionConsumption),
+          });
+        } else DeferredStallInput.appendActionable(state, inputMessage);
+        if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
       }
 
       // Resume from current node if the agent was waiting for user input
