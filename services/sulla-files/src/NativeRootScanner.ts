@@ -92,7 +92,10 @@ export class NativeRootScanner {
       this.progress.advance(info.size);
     }
     const currentStates = await this.repository.rootStates(root.id);
-    if (scanned.complete) for (const row of reconciledStates) if (!diskSet.has(row.path) && !currentStates.some(current => current.file_id === row.file_id && current.path !== row.path)) { await this.ingestor.softDelete(row); changed++ }
+    if (scanned.complete) for (const row of reconciledStates) if (!diskSet.has(row.path) && !currentStates.some(current => current.file_id === row.file_id && current.path !== row.path)) {
+      try { await this.ingestor.softDelete(row); changed++ }
+      catch (error:any) { scanned.errors.push(`Could not trash ${ row.path }: ${ error?.code ?? error?.message ?? 'filesystem error' }`); }
+    }
     this.progress.finishScan(); await this.repository.markRuntimeScanned();
     const scanError = scanned.errors.length ? scanned.errors.slice(0, 5).join('; ').slice(0, 2000) : null;
     await this.repository.finishRootScan(root.id, scanError);

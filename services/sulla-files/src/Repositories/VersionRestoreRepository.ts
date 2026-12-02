@@ -13,6 +13,10 @@ export class VersionRestoreRepository {
     return (await this.db.query('SELECT * FROM file_versions WHERE id=$1 AND file_id=$2 AND NOT deleted', [versionId, fileId])).rows[0];
   }
 
+  async lockFile(client:pg.PoolClient, fileId:string):Promise<void> {
+    await client.query('SELECT id FROM files WHERE id=$1 FOR UPDATE', [fileId]);
+  }
+
   async lockLiveVersion(client:pg.PoolClient, versionId:string, fileId:string):Promise<boolean> {
     return Boolean((await client.query('SELECT id FROM file_versions WHERE id=$1 AND file_id=$2 AND NOT deleted FOR UPDATE', [versionId, fileId])).rowCount);
   }
