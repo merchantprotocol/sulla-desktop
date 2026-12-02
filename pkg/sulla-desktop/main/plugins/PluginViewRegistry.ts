@@ -151,11 +151,14 @@ export class PluginViewRegistry {
     return true;
   }
 
-  /** Push a topic event to every subscribed, granted view matching `filter` (e.g. one thread). */
-  publish(topic: PluginBridgeTopic, data: unknown, filter?: (view: PluginViewInfo) => boolean): number {
+  /** Push chat events only to their source thread; only global topics may omit that scope. */
+  publish(topic: PluginBridgeTopic, data: unknown, sourceThreadId?: string): number {
+    const hasSourceThread = typeof sourceThreadId === 'string' && sourceThreadId.length > 0;
+    if (topic.startsWith('chat.') && !hasSourceThread) return 0;
+    if (!hasSourceThread && topic !== 'theme') return 0;
     let delivered = 0;
     for (const binding of [...this.views.values()]) {
-      if (filter && !filter(this.info(binding))) continue;
+      if (hasSourceThread && binding.threadId !== sourceThreadId) continue;
       if (this.pushEvent(binding.viewId, topic, data)) delivered++;
     }
 

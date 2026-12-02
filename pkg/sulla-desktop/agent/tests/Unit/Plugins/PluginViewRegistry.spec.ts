@@ -292,6 +292,27 @@ describe('PluginViewRegistry', () => {
     expect(events).toEqual([{ topic: PLUGIN_BRIDGE_REVOKED_TOPIC, data: { topic: 'chat.agents' } }]);
   });
 
+  // risk: tenant isolation — chat pushes require a source thread and global unfiltered pushes are theme-only.
+  it('publishes chat topics only to the bound source thread', async() => {
+    const harness = new RegistryHarness();
+    const first = harness.guest();
+    const second = harness.guest();
+    harness.bind('first', first, { threadId: 'thread-a' });
+    harness.bind('second', second, { threadId: 'thread-b' });
+    for (const topic of ['chat.results', 'host.thread', 'theme']) {
+      first.request({ id: `sub-a-${ topic }`, method: 'bridge.subscribe', params: { topic } });
+      second.request({ id: `sub-b-${ topic }`, method: 'bridge.subscribe', params: { topic } });
+    }
+    await harness.settle();
+
+    expect(harness.registry.publish('chat.results', { thread: 'a' })).toBe(0);
+    expect(harness.registry.publish('chat.results', { thread: 'a' }, 'thread-a')).toBe(1);
+    expect(harness.registry.publish('host.thread', { changed: true })).toBe(0);
+    expect(harness.registry.publish('theme', { mode: 'dark' })).toBe(2);
+    expect(first.sent.filter(message => message.channel === PLUGIN_BRIDGE_CHANNELS.event).map(message => message.payload.topic)).toEqual(['chat.results', 'theme']);
+    expect(second.sent.filter(message => message.channel === PLUGIN_BRIDGE_CHANNELS.event).map(message => message.payload.topic)).toEqual(['theme']);
+  });
+
   // risk: availability — excess bridge calls receive rate_limited without killing a view inside its burst allowance.
   it('rate-limits requests after the per-view burst is exhausted', async() => {
     const harness = new RegistryHarness();
