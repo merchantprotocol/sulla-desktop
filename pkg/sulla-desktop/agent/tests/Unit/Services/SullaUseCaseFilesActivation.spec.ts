@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { PGlite } from '@electric-sql/pglite';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const db = new PGlite();
 
 const f = vi.hoisted(() => ({
-  storedAgent: undefined as { id:string; source_kind:string; use_case_file_id:string|null; use_case_version_id:string|null } | undefined,
+  disableBeforeWrite: false,
   failRegistrations: 1,
   insertParams: [] as any[][],
   insertSql: [] as string[],
@@ -15,7 +18,7 @@ vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), i
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
   queryOne: vi.fn(async(sql: string) => sql.includes('initial_export_completed_at')
     ? { initial_export_completed_at: 'done' }
-    : f.storedAgent),
+    : (await db.query(sql, ['grok-pr-reviewer'])).rows[0]),
   query: vi.fn(async() => []),
   transaction: vi.fn(async(work: (client: any) => Promise<unknown>) => work({ query: async(sql: string, params: any[] = []) => {
     if (!sql.includes('INSERT INTO agent_definitions')) return { rows: [] };
@@ -25,10 +28,8 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
       f.failRegistrations--;
       throw new Error('temporary projection failure');
     }
-    const [id, , , , , , , , , , , , , , , , , , , , , fileId, versionId] = params;
-    f.storedAgent = { id: String(id), source_kind: 'local', use_case_file_id: String(fileId), use_case_version_id: String(versionId) };
-    // node-postgres returns rows for an upsert only when the statement asks for them.
-    return { rows: /\bRETURNING\s+id\b/i.test(sql) ? [{ id: String(id) }] : [] };
+    if (f.disableBeforeWrite) await db.exec('UPDATE agent_definitions SET enabled=FALSE');
+    return db.query(sql, params);
   } })),
 } }));
 vi.mock('@pkg/agent/database/repositories/UseCaseRemovalRepository', () => ({
@@ -50,31 +51,53 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
 
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
 
-const packageRows = [{ id: 'grok-file', path: 'Use Cases/agents/grok-pr-reviewer/agent.json', published_version_id: 'published-v1' }];
+const packageRows = [{ id: 'grok-file', path: 'Use Cases/agents/grok-pr-reviewer/agent.json', published_version_id: 'published-v1', draft_version_id: 'draft-v2' }];
 const packageText = JSON.stringify({
   apiVersion: 'sulla/v3', kind: 'Agent', manifestVersion: 1,
   metadata: { slug: 'grok-pr-reviewer', title: 'Grok PR Reviewer', description: 'Reviews PRs.', version: '1.0.0' },
   spec: { agentAwareness: false, provider: 'grok', model: 'grok-4.7', prompt: 'Review the approved pull request head.', tools: [], skills: [], routines: [], config: {}, promptFiles: {} },
 });
 let currentPackageText = packageText;
+const versions = new Map<string, string>();
 
 function response(value: unknown): Response { return new Response(JSON.stringify(value), { status: 200 }); }
 
 function request(endpoint: string): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Promise.resolve(response([{ id: 'home', systemArea: 'sulla' }]));
   if (endpoint.startsWith('/v1/files?')) return Promise.resolve(response(packageRows));
-  if (endpoint.startsWith('/v1/files/grok-file/preview')) return Promise.resolve(new Response(currentPackageText, { status: 200 }));
+  if (endpoint === '/v1/files/grok-file') return Promise.resolve(response(packageRows[0]));
+  const preview = '/v1/files/grok-file/preview?versionId=';
+  if (endpoint === preview + 'published-v1') return Promise.resolve(new Response(currentPackageText));
+  if (endpoint.startsWith(preview) && versions.has(endpoint.slice(preview.length))) {
+    return Promise.resolve(new Response(versions.get(endpoint.slice(preview.length))));
+  }
   if (endpoint === '/v1/local/system-areas/audit') return Promise.resolve(response({ ok: true }));
   throw new Error(`Unexpected Files request ${ endpoint }`);
 }
 
 describe('published legacy agent registration retry', () => {
-  beforeEach(() => {
-    f.storedAgent = undefined;
+  beforeAll(async() => {
+    await db.exec(`CREATE TABLE agent_definitions (
+      id text PRIMARY KEY, slug text UNIQUE, name text, description text, system_prompt text,
+      soul_content text, allowed_tools text[], skill_refs text[], routine_refs text[], model_priority jsonb,
+      version text, status text, enabled boolean NOT NULL, config jsonb, prompt_content text,
+      goals_content text, prompt_files jsonb, provider text, model text, model_slot text, source_kind text,
+      when_to_call text, when_not_to_call text, send text, returns text, cost_tier text, can_call text[],
+      front_door boolean, use_case_file_id text, use_case_version_id text, agent_awareness boolean,
+      model_choice jsonb, updated_at timestamptz
+    )`);
+  });
+  afterAll(async() => { await db.close() });
+
+  beforeEach(async() => {
+    await db.exec('TRUNCATE agent_definitions');
+    f.disableBeforeWrite = false;
     f.failRegistrations = 1;
     f.insertParams = [];
     f.insertSql = [];
     currentPackageText = packageText;
+    versions.clear();
+    packageRows[0].published_version_id = 'published-v1';
     f.initializedRoutes = [];
     f.routeCreated = false;
   });
@@ -92,14 +115,15 @@ describe('published legacy agent registration retry', () => {
     expect(f.insertParams[0][12]).toBe('grok');
     expect(f.insertParams[0][23]).toBe(false);
     expect(f.routeCreated).toBe(false);
-    expect(f.storedAgent).toBeUndefined();
+    expect((await db.query('SELECT id FROM agent_definitions')).rows).toEqual([]);
 
     await service.scan();
     expect(f.insertParams).toHaveLength(2);
     expect(f.insertParams[1][0]).toBe(f.insertParams[0][0]);
     expect(f.initializedRoutes).toHaveLength(2);
     expect(f.initializedRoutes[1][1]).toBe(f.initializedRoutes[0][1]);
-    expect(f.storedAgent).toMatchObject({ id: f.insertParams[0][0], source_kind: 'local', use_case_file_id: 'grok-file' });
+    expect((await db.query('SELECT id, source_kind, use_case_file_id FROM agent_definitions')).rows)
+      .toEqual([{ id: f.insertParams[0][0], source_kind: 'local', use_case_file_id: 'grok-file' }]);
 
     await service.scan();
     expect(f.insertParams).toHaveLength(2);
@@ -126,5 +150,43 @@ describe('published legacy agent registration retry', () => {
     expect(f.insertParams).toHaveLength(2);
     expect(f.insertParams[1][23]).toBeNull();
     expect(f.insertSql[1]).toContain('agent_awareness=COALESCE($24,agent_definitions.agent_awareness)');
+  });
+
+  it('defaults an omitted enabled field on insert and preserves the current disabled value on republish', async() => {
+    // risk: a legacy manifest must not silently re-enable an agent.
+    f.failRegistrations = 0;
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: true }]);
+    f.disableBeforeWrite = true;
+    await new SullaUseCaseFiles(request).scan();
+    expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: false }]);
+  });
+
+  it('projects explicit false on insert and explicit true on a later approved version, not a draft', async() => {
+    // risk: only the published file version may change whether the agent runs.
+    f.failRegistrations = 0;
+    const manifest = JSON.parse(packageText);
+    manifest.spec.enabled = false;
+    currentPackageText = JSON.stringify(manifest);
+    const service = new SullaUseCaseFiles(request);
+    await service.scan();
+    expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: false }]);
+
+    manifest.spec.enabled = true;
+    versions.set('draft-v2', JSON.stringify(manifest));
+    await service.scan();
+    expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: false }]);
+
+    packageRows[0].published_version_id = packageRows[0].draft_version_id;
+    await service.scan();
+    expect((await db.query('SELECT enabled, use_case_version_id FROM agent_definitions')).rows)
+      .toEqual([{ enabled: true, use_case_version_id: 'draft-v2' }]);
+
+    manifest.spec.enabled = false;
+    versions.set('published-v3', JSON.stringify(manifest));
+    packageRows[0].published_version_id = 'published-v3';
+    await service.scan();
+    expect((await db.query('SELECT enabled, use_case_version_id FROM agent_definitions')).rows)
+      .toEqual([{ enabled: false, use_case_version_id: 'published-v3' }]);
   });
 });

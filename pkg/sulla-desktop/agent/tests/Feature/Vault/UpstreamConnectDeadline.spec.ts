@@ -60,7 +60,7 @@ class ConnectProbe {
 
   open(): void {
     const client = this.deadline
-      ? new UpstreamHttpClient(this.host, undefined, undefined, this.factory, undefined, this.deadline)
+      ? new UpstreamHttpClient(this.host, undefined, undefined, this.factory, undefined, undefined, this.deadline)
       : new UpstreamHttpClient(this.host, undefined, undefined, this.factory);
     const target = Object.assign(new URL('https://api.example.test/v1/messages'), {
       pinnedAddress: '93.184.216.34', pinnedFamily: 4 as const, pinnedAddresses: [{ address: '93.184.216.34', family: 4 as const }],

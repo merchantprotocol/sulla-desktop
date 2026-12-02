@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { PublishBatch } from './publishBatch';
+
 export type DecisionAuthority = 'human' | 'any';
 export type DecisionAgentAction = 'answer' | 'pass';
 export type DecisionActor = { kind: 'human' } | { kind: 'agent'; agentId?: string; label?: string; threadId?: string; note?: string };
@@ -25,6 +27,7 @@ export type DecisionRouteHistoryEntry = {
 };
 export interface DecisionPayload extends Record<string, unknown> {
   filesPublishRequestId?: string;
+  publishBatch?: PublishBatch;
   fileId?: string;
   versionId?: string;
   path?: string;
