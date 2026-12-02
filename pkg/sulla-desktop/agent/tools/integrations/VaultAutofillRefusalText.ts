@@ -25,6 +25,8 @@ export class VaultAutofillRefusalText {
       return `Wrong site: the page's host does not match the saved login for ${ site }. Logins match by host name only.`;
     case 'origin_changed':
       return `Page changed: the tab left ${ site } while the login was being filled, so nothing was filled. Open the login page again and retry.`;
+    case 'page_scripted':
+      return `Page is not eligible: arbitrary JavaScript has already run in this document, so the saved login was not filled. Reload the page, then retry.`;
     case 'fill_in_progress':
       return 'Busy: another autofill is already running in this tab. Wait for it to finish, then try again.';
     case 'fill_failed':

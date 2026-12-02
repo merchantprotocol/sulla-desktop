@@ -38,7 +38,7 @@ function matchScore(query: string, tab: TabRecord): number {
   ];
   let hits = 0;
   for (const qt of qTokens) {
-    if (targetTokens.some(t => t.includes(qt) || qt.includes(t))) hits++;
+    if (targetTokens.some(t => t === qt || (qt.length >= 3 && t.includes(qt)) || (t.length >= 3 && qt.includes(t)))) hits++;
   }
   if (hits > 0 && qTokens.length > 0) {
     return 20 + Math.round((hits / qTokens.length) * 20);
@@ -98,7 +98,8 @@ export async function resolveBridge(assetId: string | undefined, caller: TabCall
     .filter(s => s.score > 0)
     .sort((a, b) => b.score - a.score);
 
-  if (scored.length === 1 || (scored.length > 1 && scored[0].score >= 60 && scored[0].score > scored[1].score + 20)) {
+  if ((scored.length === 1 && scored[0].score >= 40) ||
+      (scored.length > 1 && scored[0].score >= 60 && scored[0].score > scored[1].score + 20)) {
     return requireBridge(scored[0].tab.assetId);
   }
 
@@ -106,14 +107,14 @@ export async function resolveBridge(assetId: string | undefined, caller: TabCall
     const list = scored.slice(0, 5).map(s => `${ formatTabLine(s.tab) } (match: ${ s.score }%)`).join('\n');
     return {
       successBoolean: false,
-      responseString: `Asset "${ query }" not found. Multiple close matches — did you mean one of these?\n${ list }`,
+      responseString: `Multiple close matches found. Specify an available assetId:\n${ list }`,
     };
   }
 
   const available = all.map(formatTabLine).join('\n');
   return {
     successBoolean: false,
-    responseString: `Asset "${ query }" not found.\n\nAvailable tabs:\n${ available }`,
+    responseString: `Asset not found.\n\nAvailable tabs:\n${ available }`,
   };
 }
 

@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import Logging from '@pkg/utils/logging';
 
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
+import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
@@ -35,7 +36,7 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
-  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable';
+  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable' | 'page_scripted';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -119,13 +120,15 @@ export class WebsiteLoginAutofillHandler {
       const targetUrl = webContents.getURL();
       const targetOrigin = this.websiteLoginMetadata.originFrom(targetUrl);
       if (!targetOrigin || !this.websiteLoginMetadata.matchesSite(savedSite, targetUrl)) return this.finish(accountId, false, false, false, 'origin_mismatch');
+      const documentGuard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
+      if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
 
       // Plain-http pages have no WebCrypto, so the page-key exchange below cannot run there.
       // Those pages are filled from the trusted side instead; https keeps the page-key path.
       if (this.isInsecurePage(targetUrl)) {
         // Same as the https path (executeJavaScript wakes the view): a slept tab cannot run the fill.
         this.tabViewManager.wakeView(tabId);
-        return await this.fillFromTrustedSide(webContents as unknown as IsolatedWorldFillTarget, accountId, savedSite, savedSiteParts, targetOrigin, input.displayNameCandidate, signal);
+        return await this.fillFromTrustedSide(webContents as unknown as IsolatedWorldFillTarget, accountId, savedSite, savedSiteParts, targetOrigin, input.displayNameCandidate, documentGuard, signal);
       }
 
       // The renderer creates the private half and only returns its public JWK.
@@ -154,6 +157,11 @@ export class WebsiteLoginAutofillHandler {
         if (!this.websiteLoginMetadata.matchesSite(savedSite, webContents.getURL())) return this.finish(accountId, false, false, false, 'origin_mismatch');
         // Past the deadline the caller has been answered and the slot is free: never write late.
         if (signal.aborted) return this.finish(accountId, true, false, false, 'fill_failed');
+
+        if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
+        // Mark before the renderer receives the fill action. This closes the
+        // eval_js race while the page is applying the credential.
+        documentGuard.markCredentialFilled();
 
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,
@@ -184,6 +192,7 @@ export class WebsiteLoginAutofillHandler {
     savedSiteParts: WebsiteLoginSiteParts,
     tabOrigin: string,
     displayNameCandidate: string | undefined,
+    documentGuard: CredentialFilledDocumentGuard,
     signal: AbortSignal,
   ): Promise<WebsiteLoginAutofillResult> {
     const fillKey = await this.fillKeyFactory();
@@ -191,6 +200,7 @@ export class WebsiteLoginAutofillHandler {
     try {
       const action = await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate);
       if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
+      if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
 
       // Navigation while the vault prepared the envelope: drop it unopened.
       if (!this.websiteLoginMetadata.matchesSite(savedSite, target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
@@ -201,6 +211,9 @@ export class WebsiteLoginAutofillHandler {
 
       credentials = fillKey.open(action);
       if (!credentials) return this.finish(accountId, true, false, false, 'fill_failed');
+
+      if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
+      documentGuard.markCredentialFilled();
 
       const outcome = await this.isolatedFiller.fill(target, savedSiteParts, credentials);
       if (outcome === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
@@ -349,6 +362,8 @@ export class WebsiteLoginAutofillHandler {
           if (!bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return false;
           var form = bridge.detectLoginForm();
           if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return false;
+          if (typeof bridge.markCredentialField !== 'function' ||
+              !bridge.markCredentialField(form.usernameHandle) || !bridge.markCredentialField(form.passwordHandle)) return false;
           var usernameOk = bridge.setValue(form.usernameHandle, credentials.username);
           var passwordOk = bridge.setValue(form.passwordHandle, credentials.password);
           return Boolean(usernameOk && passwordOk);

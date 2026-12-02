@@ -22,6 +22,7 @@ vi.mock('@pkg/main/browserTabs/GuestBridge', () => ({ GuestBridge: class {
   getReaderContent() { return Promise.resolve({ content: 'Synthetic page body' }) }
   getScrollInfo() { return Promise.resolve({ percent: 100, moreBelow: false }) }
   getPageHtml() { return Promise.resolve('') }
+  getDehydratedSnapshot() { return Promise.resolve({ tree: 'Synthetic snapshot', stats: {} }) }
   execInPage() { return Promise.resolve(null) }
   getPageText() { return Promise.resolve('Synthetic page body') }
 } }));
@@ -270,7 +271,9 @@ describe('browser registry access is caller-scoped', () => {
     const b = new AgentProbe('agent-b');
     await a.openTab('agent-a-private', false, 'https://agent-a.test/own');
     await b.openTab('agent-b-private', false, 'https://agent-b-secret.test/private');
-    tabRegistry.updateMeta('agent-b-private', { title: 'Agent B Secret Records' });
+    // The fixture's mock navigation does not emit the normal load-complete event.
+    tabRegistry.updateMeta('agent-a-private', { isLoading: false });
+    tabRegistry.updateMeta('agent-b-private', { title: 'Agent B Secret Records', isLoading: false });
     return { a, b };
   }
 
@@ -317,7 +320,9 @@ describe('browser registry access is caller-scoped', () => {
     ] as const;
 
     for (const [assetId, originalUrl] of foreignTabs) {
-      await expect(a.openTab(assetId, true, 'https://attacker.test/')).rejects.toThrow('Browser tab is not available to this caller.');
+      const refused = await a.openTab(assetId, true, 'https://attacker.test/');
+      expect(refused.successBoolean).toBe(false);
+      expect(refused.responseString).toBe('Browser tab is not available to this caller.');
       expect(tabRegistry.get(assetId)?.url).toBe(originalUrl);
       expect(tabRegistry.getActiveAssetId()).toBe(activeBefore);
       await expect(a.closeTab(assetId)).rejects.toThrow('Browser tab is not available to this caller.');
@@ -364,6 +369,40 @@ describe('browser registry access is caller-scoped', () => {
     expect((await graphTool.readTab('graph-owned')).successBoolean).toBe(true);
     const other = new AgentProbe('other-thread', { kind: 'graph', sessionId: 'graph:other' });
     expect((await other.readTab('graph-owned')).successBoolean).toBe(false);
+  });
+
+  it('evicts the opening caller\'s oldest tab first without touching another caller or the human', async() => {
+    // risk: tenant isolation — hitting the global tab cap must not close another session's tab.
+    const caller = new AgentProbe('cap-owner');
+    const other = new AgentProbe('cap-other', { kind: 'graph', sessionId: 'other-graph' });
+    await caller.openTab('own-oldest', false);
+    await caller.openTab('own-newer', false);
+    for (let index = 0; index < 8; index++) await other.openTab(`other-${ index }`, false);
+    tabRegistry.get('own-oldest')!.lastAccessedAt = 1;
+    tabRegistry.get('own-newer')!.lastAccessedAt = 2;
+
+    const opened = await caller.openTab('own-latest', false);
+
+    expect(opened.successBoolean).toBe(true);
+    expect(tabRegistry.get('own-oldest')).toBeNull();
+    expect(tabRegistry.get('own-newer')).not.toBeNull();
+    expect(tabRegistry.get('own-latest')).not.toBeNull();
+    for (let index = 0; index < 8; index++) expect(tabRegistry.get(`other-${ index }`)).not.toBeNull();
+    expect(tabRegistry.get('human-bank-tab')).not.toBeNull();
+  });
+
+  it('refuses the eleventh tab when the caller has no safely evictable tab', async() => {
+    // risk: tenant isolation — a caller without a tab to evict must not displace a graph or human tab.
+    const other = new AgentProbe('cap-graph', { kind: 'graph', sessionId: 'only-graph' });
+    for (let index = 0; index < 10; index++) await other.openTab(`graph-${ index }`, false);
+
+    const refused = await new AgentProbe('no-owned-tabs').openTab('eleventh', false);
+
+    expect(refused.successBoolean).toBe(false);
+    expect(refused.responseString).toContain('no tab owned by this caller can be safely evicted');
+    expect(tabRegistry.get('eleventh')).toBeNull();
+    for (let index = 0; index < 10; index++) expect(tabRegistry.get(`graph-${ index }`)).not.toBeNull();
+    expect(tabRegistry.get('human-bank-tab')).not.toBeNull();
   });
 });
 

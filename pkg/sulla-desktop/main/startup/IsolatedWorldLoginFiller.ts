@@ -124,6 +124,8 @@ export class IsolatedWorldLoginFiller {
             el.dispatchEvent(new Event('input', { bubbles: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
           };
+          usernameField.setAttribute('data-sulla-credential-field', '1');
+          passwordField.setAttribute('data-sulla-credential-field', '1');
           write(usernameField, credentials.username);
           write(passwordField, credentials.password);
           return 'filled';
