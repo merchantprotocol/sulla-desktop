@@ -111,6 +111,49 @@ describe('PluginBridgeController chat data', () => {
     expect(h.fileQueries).toEqual([{ threadId: THREAD_A, runIds: ['run-a'] }]);
     expect(files).toEqual([{ id: 'f1', name: 'report.pdf', kind: 'application/pdf', size: 12, updatedAt: '2026-12-01T10:00:00.000Z' }]);
   });
+
+  // risk: privacy — bridge prose must not disclose credential-looking strings or absolute paths.
+  it('redacts secrets and local paths in check-ins, blockers, decisions, results, files, and artifacts', async() => {
+    const h = await setup(['chat.agents.read', 'chat.results.read', 'chat.decisions.read', 'chat.files.read', 'chat.artifacts.read']);
+    const githubToken = `ghp_${ 'a'.repeat(36) }`;
+    const githubOauthToken = `gho_${ 'g'.repeat(36) }`;
+    const slackToken = `xoxb-${ 'h'.repeat(36) }`;
+    const openAiKey = `sk-proj-${ 'b'.repeat(36) }`;
+    const awsKey = `AKIA${ 'C'.repeat(16) }`;
+    const jwt = `eyJ${ 'd'.repeat(20) }.eyJ${ 'e'.repeat(20) }.${ 'f'.repeat(20) }`;
+    const longHex = 'a'.repeat(64);
+    const longBase64 = `${ 'Q'.repeat(48) }==`;
+    const posixPath = '/Users/agent/Library/Application Support/token.json';
+    const linuxPath = '/home/worker/.cache/private.json';
+    const windowsPath = 'C:\\Users\\worker\\AppData\\token.json';
+    h.rows = [agentRow('job-a:0', THREAD_A, {
+      state: 'blocked',
+      label: `Agent ${ posixPath } ${ githubOauthToken }`,
+      stateReason: `Blocked by ${ githubToken } at ${ linuxPath }`,
+      lastCheckinSummary: `Authorization: Bearer ${ 'm'.repeat(40) } ${ windowsPath }`,
+      lastCheckinAt: '2026-12-01T10:04:00.000Z',
+    })];
+    h.decisions = [decision('d1', THREAD_A, { title: `Approval ${ awsKey } ${ slackToken }` })];
+    h.projection.put({
+      threadId: THREAD_A,
+      artifacts: [{ id: 'a1', title: `Artifact ${ longHex }`, kind: 'markdown' }],
+      results: [{ id: 'job-a:0', title: `Result ${ openAiKey }`, summary: `JWT ${ jwt }; ${ longBase64 }; ${ linuxPath }`, status: 'done', at: '2026-12-01T10:04:00.000Z' }],
+      runIds: ['run-a'],
+    });
+    h.files = [{ id: 'f1', name: `Report ${ jwt }`, path: posixPath, mime: `application/pdf ${ longBase64 }` }];
+
+    const payload = JSON.stringify({
+      agents: await h.call('view-a', 'chat.agents.list'),
+      decisions: await h.call('view-a', 'chat.decisions.list'),
+      results: await h.call('view-a', 'chat.results.list'),
+      files: await h.call('view-a', 'chat.files.list'),
+      artifacts: await h.call('view-a', 'chat.artifacts.list'),
+    });
+    for (const secret of [githubToken, githubOauthToken, slackToken, openAiKey, awsKey, jwt, longHex, longBase64, posixPath, linuxPath, 'C:\\Users\\worker']) {
+      expect(payload).not.toContain(secret);
+    }
+    expect(payload.match(/\[redacted\]/g)?.length).toBeGreaterThanOrEqual(10);
+  });
 });
 
 describe('PluginBridgeController navigation', () => {

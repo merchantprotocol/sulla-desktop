@@ -5,6 +5,7 @@
 
 import type { ArtifactItem, ResultItem } from '@pkg/shared/plugins/PluginBridgeProtocol';
 import type { PluginProjectionPayload } from '@pkg/shared/plugins/PluginHostIpc';
+import { PluginBridgeRedactor } from './PluginBridgeRedactor';
 
 export interface PluginThreadProjection {
   artifacts: ArtifactItem[];
@@ -28,6 +29,8 @@ export class PluginThreadProjectionStore {
 
   private readonly threads = new Map<string, PluginThreadProjection>();
   private readonly listeners = new Set<PluginProjectionListener>();
+
+  constructor(private readonly redactor: PluginBridgeRedactor = new PluginBridgeRedactor()) {}
 
   get(threadId: string): PluginThreadProjection {
     return this.threads.get(threadId) ?? { artifacts: [], results: [], runIds: [] };
@@ -97,6 +100,6 @@ export class PluginThreadProjectionStore {
   }
 
   private text(value: unknown): string | null {
-    return typeof value === 'string' && value ? value.slice(0, PluginThreadProjectionStore.MAX_TEXT) : null;
+    return typeof value === 'string' && value ? this.redactor.redact(value, PluginThreadProjectionStore.MAX_TEXT) : null;
   }
 }

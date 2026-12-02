@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { AgentTreeBuilder } from '@pkg/services/agentState/AgentTreeBuilder';
+import { PluginBridgeRedactor } from './PluginBridgeRedactor';
 import type { ResultActivityRecord } from '@pkg/shared/agentResults/AgentResultCard';
 import type { AgentRowState, AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { DecisionRecord } from '@pkg/shared/decisions';
@@ -40,6 +41,8 @@ export class PluginChatDataMapper {
   };
 
   private static readonly SETTLED_RESULT = new Set(['completed', 'blocked', 'error', 'failed', 'stopped']);
+
+  constructor(private readonly redactor: PluginBridgeRedactor = new PluginBridgeRedactor()) {}
 
   /** Agents in the bound chat's tree only (rows whose root thread is that chat), in tree order. */
   agents(rows: readonly AgentStateRow[], threadId: string): AgentRow[] {
@@ -97,7 +100,8 @@ export class PluginChatDataMapper {
       const item: FileItem = { id, name: this.text(source.split(/[\\/]/).filter(Boolean).pop() ?? ''), kind: this.text(typeof row.mime === 'string' && row.mime ? row.mime : 'file') };
       const size = Number(row.size);
       if (Number.isFinite(size) && size >= 0) item.size = size;
-      if (typeof row.updated_at === 'string' && row.updated_at) item.updatedAt = row.updated_at;
+      const updatedAt = this.text(row.updated_at);
+      if (updatedAt) item.updatedAt = updatedAt;
       items.push(item);
     }
     return items;
@@ -110,15 +114,22 @@ export class PluginChatDataMapper {
    */
   results(projected: readonly ResultItem[], tracked: readonly ResultActivityRecord[], rows: readonly AgentStateRow[]): ResultItem[] {
     const byKey = new Map(rows.map(row => [row.key, row]));
-    const status = new Map(tracked.map(record => [`${ record.jobId }:${ record.taskIndex }`, String(record.status)]));
-    const items = projected.map(item => status.has(item.id) ? { ...item, status: status.get(item.id) as string } : { ...item });
+    const status = new Map(tracked.map(record => [`${ record.jobId }:${ record.taskIndex }`, this.text(record.status)]));
+    const items = projected.map(item => {
+      const result: ResultItem = { id: item.id, title: this.text(item.title), at: this.text(item.at) };
+      if (item.summary !== undefined) result.summary = this.text(item.summary);
+      if (item.status !== undefined) result.status = this.text(item.status);
+      if (item.messageId) result.messageId = item.messageId;
+      if (status.has(item.id)) result.status = status.get(item.id) as string;
+      return result;
+    });
     const shown = new Set(items.map(item => item.id));
     for (const record of tracked) {
       const id = `${ record.jobId }:${ record.taskIndex }`;
       if (shown.has(id) || !PluginChatDataMapper.SETTLED_RESULT.has(String(record.status))) continue;
       shown.add(id);
       const row = byKey.get(id);
-      items.push({ id, title: this.text(row?.label ?? 'Agent result'), status: String(record.status), at: row?.endedAt ?? row?.lastActivityAt ?? '' });
+      items.push({ id, title: this.text(row?.label ?? 'Agent result'), status: this.text(record.status), at: this.text(row?.endedAt ?? row?.lastActivityAt ?? '') });
     }
     return items;
   }
@@ -128,6 +139,6 @@ export class PluginChatDataMapper {
   }
 
   private text(value: unknown): string {
-    return typeof value === 'string' ? value.slice(0, PluginChatDataMapper.MAX_TEXT) : '';
+    return this.redactor.redact(value, PluginChatDataMapper.MAX_TEXT);
   }
 }
