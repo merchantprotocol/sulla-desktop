@@ -7,6 +7,9 @@
 // legacy copy and once on the current class; step results, errors, every vault table row,
 // every upstream request (headers, body, credential injection) and every relay open must match.
 
+import { createServer, request as httpRequest } from 'node:http';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import express from 'express';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('node:crypto', async importOriginal => (await import('../../Support/E9Legacy/E9TestDoubles')).E9NodeDeterminism.cryptoModule(await importOriginal<Record<string, unknown>>()));
@@ -14,6 +17,11 @@ vi.mock('node:dns', async importOriginal => (await import('../../Support/E9Legac
 vi.mock('node:https', async importOriginal => (await import('../../Support/E9Legacy/E9TestDoubles')).E9FakeUpstream.httpsModule(await importOriginal<Record<string, unknown>>()));
 
 import { LocalVaultAuthority } from '../../../../../../services/sulla-vault/src/localAuthority';
+import { BrokerExecutionRoutes } from '../../../../../../services/sulla-vault/src/http/BrokerExecutionRoutes';
+import { BufferedGitHubAdmission } from '../../../../../../services/sulla-vault/src/http/BufferedGitHubAdmission';
+import { VaultErrorHandler } from '../../../../../../services/sulla-vault/src/http/VaultErrorHandler';
+import { VaultRequestInput } from '../../../../../../services/sulla-vault/src/http/VaultRequestInput';
+import { VaultCallInstrumentation } from '../../../../../../services/sulla-vault/src/observability/VaultCallInstrumentation';
 import { SULLA_CLOUD_HOST } from '../../../../../../services/sulla-vault/src/sullaCloudRelay';
 import { LocalVaultAuthority as LegacyLocalVaultAuthority } from '../../Support/E9Legacy/localAuthority.legacy';
 import {
@@ -23,8 +31,91 @@ import { E9Clock } from '../../Support/E9Legacy/E9TestDoubles';
 
 const SLOW = 180_000;
 
+class GitHubFixtureReply {
+  constructor(readonly status: number, private readonly headers: import('node:http').IncomingHttpHeaders, private readonly body: Buffer) {}
+
+  header(name: string): string | undefined {
+    const value = this.headers[name];
+    return typeof value === 'string' ? value : undefined;
+  }
+
+  json(): unknown { return JSON.parse(this.body.toString('utf8')); }
+}
+
+class GitHubBrokerRouteFixture {
+  private readonly app = express();
+  private readonly server = createServer(this.app);
+  private origin = '';
+
+  constructor(context: E9Context, private readonly input: Record<string, unknown>, admission: BufferedGitHubAdmission) {
+    const calls = new VaultCallInstrumentation(() => undefined);
+    this.app.use(express.json());
+    new BrokerExecutionRoutes(context.authority, new VaultRequestInput({} as never), calls, admission).register(this.app);
+    new VaultErrorHandler(calls).register(this.app);
+  }
+
+  async start(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      this.server.once('error', reject);
+      this.server.listen(0, '127.0.0.1', resolve);
+    });
+    const address = this.server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected an HTTP port');
+    this.origin = `http://127.0.0.1:${ address.port }/v1/broker/execute`;
+  }
+
+  async close(): Promise<void> {
+    this.server.closeAllConnections();
+    await new Promise<void>(resolve => this.server.close(() => resolve()));
+  }
+
+  post(): Promise<GitHubFixtureReply> {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest(this.origin, { method: 'POST', headers: this.headers() }, response => {
+        const chunks: Buffer[] = [];
+        response.on('data', (chunk: Buffer) => chunks.push(chunk));
+        response.once('error', reject);
+        response.once('end', () => {
+          resolve(new GitHubFixtureReply(response.statusCode ?? 502, response.headers, Buffer.concat(chunks)));
+        });
+      });
+      request.once('error', reject);
+      request.end(JSON.stringify(this.input));
+    });
+  }
+
+  disconnectAfter(partial: Promise<void>): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest(this.origin, { method: 'POST', headers: this.headers() }, response => {
+        response.resume();
+        resolve(false);
+      });
+      request.once('error', error => {
+        if ((error as NodeJS.ErrnoException).code === 'ECONNRESET') resolve(true);
+        else reject(error);
+      });
+      void partial.then(() => request.destroy(), reject);
+      request.end(JSON.stringify(this.input));
+    });
+  }
+
+  async waitForAdmission(): Promise<number> {
+    for (let count = 0; count < 25; count++) {
+      const reply = await this.post();
+      if (reply.status !== 503) return reply.status;
+      await nextTurn();
+    }
+    return 503;
+  }
+
+  private headers(): Record<string, string> {
+    return { 'content-type': 'application/json', 'x-sulla-service-id': 'broker', authorization: `Bearer ${ E9_TOKENS.broker }` };
+  }
+}
+
 /** Builders for the scripted scenarios (inputs only; every result comes from the code under test). */
 class E9Scripts {
+  private static readonly GITHUB_FIXTURE_TOKEN = ['synthetic', 'vault', 'github', 'fixture'].join('-');
   static readonly MASTER = Buffer.alloc(32, 0x11);
   static readonly WRONG_MASTER = Buffer.alloc(32, 0x22);
   static readonly NONCE = 'n'.repeat(43);
@@ -54,6 +145,117 @@ class E9Scripts {
       operation: 'github.api', ref: { integrationId: 'github', accountId: 'personal' }, url: 'https://api.github.com/user', method: 'GET',
       headers: { accept: 'application/vnd.github+json' }, injections: [{ field: 'token', target: 'header', name: 'authorization', scheme: 'Bearer' }], ...extra,
     };
+  }
+
+  static largeGitHubJson(): E9Step[] {
+    const s = E9Scripts.step;
+    const path = 'https://api.github.com/repos/fixture/repo/issues';
+    const target = 'GET api.github.com/repos/fixture/repo/issues';
+    const jsonHeaders = { 'content-type': 'application/vnd.github+json; charset=utf-8' };
+    const mib = 1024 * 1024;
+    const wrap = (tail: string, bytes = 2 * mib) => {
+      const prefix = '[ { "description": "café';
+      return prefix + 'x'.repeat(bytes - Buffer.byteLength(prefix + tail)) + tail;
+    };
+    const reply = (context: E9Context, body: string, headers: Record<string, string> = jsonHeaders) => {
+      context.upstream.reply(target, { status: 200, headers, body });
+      return context.authority.execute(E9Scripts.github({ url: path, responseType: 'json' }) as never, 'broker', E9_TOKENS.broker);
+    };
+    return [
+      s('unlock', c => c.bootstrap.unlock(c.authority, E9Scripts.MASTER, E9Scripts.NONCE)),
+      s('configure GitHub', c => c.authority.importDesktopIntegrationAccount('approval', E9_TOKENS.approval, 'github', {
+        accountId: 'personal', values: { token: E9Scripts.GITHUB_FIXTURE_TOKEN },
+      } as never)),
+      ...[2 * mib, 5 * mib].map(bytes => s(`clean ${ bytes }`, async c => {
+        const upstream = wrap('" , "id": 73 } ]', bytes);
+        const expected = JSON.parse(upstream);
+        const result = await reply(c, upstream, { ...jsonHeaders, 'content-length': String(bytes) });
+        const delivered = JSON.stringify(result.body);
+        return { status: result.status, intact: delivered === JSON.stringify(expected), framed: result.headers['content-length'] === String(Buffer.byteLength(delivered)) };
+      })),
+      s('fragmented many-record clean JSON', async c => {
+        const records = Array.from({ length: 4_096 }, (_, id) => ({ id, description: 'café' + 'x'.repeat(520) }));
+        const bytes = Buffer.from(JSON.stringify(records));
+        const fragments = Array.from({ length: Math.ceil(bytes.length / 257) }, (_, index) => bytes.subarray(index * 257, (index + 1) * 257));
+        c.upstream.reply(target, { status: 200, headers: { ...jsonHeaders, 'transfer-encoding': 'chunked', trailer: 'x-fixture' }, fragments });
+        const result = await c.authority.execute(E9Scripts.github({ url: path, responseType: 'json' }) as never, 'broker', E9_TOKENS.broker);
+        return { intact: bytes.equals(Buffer.from(JSON.stringify(result.body))), transferFramingRemoved: !('transfer-encoding' in result.headers || 'trailer' in result.headers) };
+      }),
+      s('upstream aborted mid-body', c => {
+        c.upstream.reply(target, { status: 200, headers: jsonHeaders, body: wrap('"}]'), termination: 'abort' });
+        return c.authority.execute(E9Scripts.github({ url: path, responseType: 'json' }) as never, 'broker', E9_TOKENS.broker);
+      }),
+      s('caller disconnect destroys upstream and releases capacity', async c => {
+        const route = new GitHubBrokerRouteFixture(c, E9Scripts.github({ url: path, responseType: 'json' }), new BufferedGitHubAdmission(1));
+        await route.start();
+        try {
+          let partial!: () => void;
+          let resumeDisconnect!: () => void;
+          let destroyObserved!: (error?: Error) => void;
+          const bodyRead = new Promise<void>(resolve => { partial = resolve; });
+          const disconnect = new Promise<void>(resolve => { resumeDisconnect = resolve; });
+          const destroyed = new Promise<Error | undefined>(resolve => { destroyObserved = resolve; });
+          c.upstream.reply(target, { status: 200, headers: jsonHeaders, body: wrap('"}]'), termination: 'hold', onPartial: partial, onDestroyed: destroyObserved });
+          const caller = route.disconnectAfter(disconnect);
+          await bodyRead;
+          const busy = await route.post();
+          const busyReason = busy.header('x-sulla-vault-error-reason');
+          c.upstream.reply(target, { status: 200, headers: jsonHeaders, body: '{"ok":true}' });
+          resumeDisconnect();
+          const noResponse = await caller;
+          const destroyReason = ((await destroyed) as (Error & { reason?: string }) | undefined)?.reason;
+          const recovered = await route.waitForAdmission();
+          return { busyStatus: busy.status, busyReason, noResponse, destroyReason, recovered };
+        } finally {
+          await route.close();
+        }
+      }),
+      s('absolute deadline destroys upstream and releases capacity', async c => {
+        const route = new GitHubBrokerRouteFixture(c, E9Scripts.github({ url: path, responseType: 'json' }), new BufferedGitHubAdmission(1, 1_000));
+        await route.start();
+        try {
+          let destroyObserved!: (error?: Error) => void;
+          const destroyed = new Promise<Error | undefined>(resolve => { destroyObserved = resolve; });
+          c.upstream.reply(target, { status: 200, headers: jsonHeaders, body: wrap('"}]'), termination: 'hold', onDestroyed: destroyObserved });
+          const timedOut = await route.post();
+          const body = timedOut.json() as { reason?: string };
+          const destroyReason = ((await destroyed) as (Error & { reason?: string }) | undefined)?.reason;
+          c.upstream.reply(target, { status: 200, headers: jsonHeaders, body: '{"ok":true}' });
+          return { status: timedOut.status, reason: body.reason, upstreamBodyReturned: Object.hasOwn(body, 'body'), destroyReason, recovered: await route.waitForAdmission() };
+        } finally {
+          await route.close();
+        }
+      }),
+      s('monotonic cutoff wins over pre-header rejection', async c => {
+        let monotonicNow = 0;
+        const timeoutMs = 30_000;
+        const route = new GitHubBrokerRouteFixture(c, E9Scripts.github({ url: path, responseType: 'json' }),
+          new BufferedGitHubAdmission(1, timeoutMs, () => monotonicNow));
+        await route.start();
+        try {
+          c.upstream.reply(target, {
+            status: 200, headers: jsonHeaders, body: wrap('"}]'), termination: 'abort',
+            // Simulate work resuming at the deadline before the timer callback has run.
+            onPartial: () => { monotonicNow = timeoutMs; },
+          });
+          const result = await route.post();
+          const body = result.json() as { reason?: string };
+          return { status: result.status, reason: body.reason, upstreamBodyReturned: Object.hasOwn(body, 'body') };
+        } finally {
+          await route.close();
+        }
+      }),
+      s('large direct echo', c => reply(c, wrap(`", "nested": {"value": "${ E9Scripts.GITHUB_FIXTURE_TOKEN }"}}]`))),
+      s('large JSON-escaped echo in key', c => {
+        const escaped = [...E9Scripts.GITHUB_FIXTURE_TOKEN].map(char => `\\u${ char.charCodeAt(0).toString(16).padStart(4, '0') }`).join('');
+        return reply(c, wrap(`", "${ escaped }": 1}]`));
+      }),
+      s('one byte over cap', c => reply(c, wrap('"}]', 5 * mib + 1))),
+      s('incomplete frame', c => reply(c, wrap('"}]'), { ...jsonHeaders, 'content-length': String(3 * mib) })),
+      s('malformed JSON', c => reply(c, wrap('"}'))),
+      s('over-depth JSON', c => reply(c, wrap('", "nested": ' + '['.repeat(66) + '0' + ']'.repeat(66) + '}]'))),
+      s('non-JSON retains old cap', c => reply(c, 'x'.repeat(2 * mib), { 'content-type': 'text/plain' })),
+    ];
   }
 
   static grok(operation: string, url: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -182,7 +384,7 @@ class E9Scripts {
       }),
       s('item.http approval is single use', c => E9Scripts.execute(c, E9Scripts.itemHttp(E9Scripts.item(c, 'B'), { approvalId: c.memory.get('approvalId') }))),
       s('github api', c => {
-        c.upstream.reply('GET api.github.com/user', { status: 200, headers: { 'content-type': 'application/json' }, body: '{"login":"octo","token":"ghp_personal_secret"}' });
+        c.upstream.reply('GET api.github.com/user', { status: 200, headers: { 'content-type': 'application/json' }, body: '{"login":"octo"}' });
         return E9Scripts.execute(c, E9Scripts.github());
       }),
       s('github api redirect denied', c => {
@@ -370,6 +572,39 @@ describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () =
     expect(transcript.upstream.length).toBeGreaterThan(5);
     expect(transcript.relays.length).toBeGreaterThan(0);
     expect(transcript.tables.items.length).toBeGreaterThan(5);
+  }, SLOW);
+
+  it('delivers bounded GitHub JSON intact and blocks unsafe responses before returning a body', async() => {
+    // risk: credential custody and data integrity — new room to buffer must not bypass complete-body inspection.
+    const runner = new E9ScenarioRunner();
+    const transcript = await runner.run(LocalVaultAuthority as unknown as E9AuthorityConstructor, E9Scripts.largeGitHubJson());
+    const step = (name: string) => (transcript.steps as Array<{ step: string }>).find(entry => entry.step === name);
+    for (const bytes of [2 * 1024 * 1024, 5 * 1024 * 1024]) {
+      expect(step(`clean ${ bytes }`)).toMatchObject({ ok: true, value: { status: 200, intact: true, framed: true } });
+    }
+    for (const name of ['large direct echo', 'large JSON-escaped echo in key']) {
+      expect(step(name)).toMatchObject({ ok: false, error: { code: 'invalid_upstream_response', status: 502, reason: 'upstream_echoed_credential' } });
+    }
+    for (const name of ['one byte over cap', 'non-JSON retains old cap']) {
+      expect(step(name)).toMatchObject({ ok: false, error: { code: 'response_too_large', status: 502 } });
+    }
+    expect(step('fragmented many-record clean JSON')).toMatchObject({ ok: true, value: { intact: true, transferFramingRemoved: true } });
+    for (const name of ['incomplete frame', 'upstream aborted mid-body']) {
+      expect(step(name)).toMatchObject({ ok: false, error: { reason: 'upstream_response_incomplete' } });
+    }
+    const disconnect = step('caller disconnect destroys upstream and releases capacity') as { error?: { name?: string; code?: string; reason?: string } } | undefined;
+    expect(disconnect, JSON.stringify({ name: disconnect?.error?.name, code: disconnect?.error?.code, reason: disconnect?.error?.reason })).toMatchObject({
+      ok: true, value: { busyStatus: 503, busyReason: 'github_json_capacity', noResponse: true, destroyReason: 'client_disconnected', recovered: 200 },
+    });
+    expect(step('absolute deadline destroys upstream and releases capacity')).toMatchObject({
+      ok: true, value: { status: 504, reason: 'github_json_deadline', upstreamBodyReturned: false, destroyReason: 'github_json_deadline', recovered: 200 },
+    });
+    expect(step('monotonic cutoff wins over pre-header rejection')).toMatchObject({
+      ok: true, value: { status: 504, reason: 'github_json_deadline', upstreamBodyReturned: false },
+    });
+    for (const name of ['malformed JSON', 'over-depth JSON']) {
+      expect(step(name)).toMatchObject({ ok: false, error: { reason: 'response_uninspectable' } });
+    }
   }, SLOW);
 
   it('password unlock, cache hand-off, password change, recovery, backup and Cloud ownership behave identically', async() => {

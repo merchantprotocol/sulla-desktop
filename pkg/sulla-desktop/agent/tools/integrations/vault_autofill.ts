@@ -5,6 +5,9 @@
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
+import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
@@ -16,6 +19,7 @@ import { VaultAutofillRefusalText } from './VaultAutofillRefusalText';
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getIntegrationValue'>;
 type AutofillHandlerFactory = (service: WebsiteLoginService, access: AgentCredentialAccess) => WebsiteLoginAutofillHandler;
+type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents'>;
 
 interface WebsiteLoginTarget {
   accountId: string;
@@ -46,6 +50,7 @@ export class VaultAutofillWorker extends BaseTool {
   private readonly serviceProvider: () => WebsiteLoginService;
   private readonly handlerFactory: AutofillHandlerFactory;
   private readonly websiteLoginMetadata: WebsiteLoginMetadata;
+  private readonly tabViewManager: AutofillTabViewManager;
 
   constructor(
     serviceProvider: () => WebsiteLoginService = getIntegrationService,
@@ -53,10 +58,12 @@ export class VaultAutofillWorker extends BaseTool {
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly refusalText: VaultAutofillRefusalText = new VaultAutofillRefusalText(),
+    tabViewManager: AutofillTabViewManager = BrowserTabViewManager.getInstance(),
   ) {
     super();
     this.serviceProvider = serviceProvider;
     this.websiteLoginMetadata = websiteLoginMetadata;
+    this.tabViewManager = tabViewManager;
     this.handlerFactory = handlerFactory ?? ((service, access) => new WebsiteLoginAutofillHandler(
       () => service,
       BrowserTabViewManager.getInstance(),
@@ -70,11 +77,17 @@ export class VaultAutofillWorker extends BaseTool {
     if (!assetId) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'invalid_request');
 
     try {
+      tabRegistry.assertCanAccess(assetId, TabCaller.fromToolState(this.state));
+    } catch {
+      return { successBoolean: false, responseString: TabAccessPolicy.refusalMessage };
+    }
+
+    try {
       const service = this.serviceProvider();
       await service.initialize();
 
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const { target, reason } = await this.findTarget(service, input, agentId);
+      const { target, reason } = await this.findTarget(service, input, agentId, assetId);
       if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
 
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
@@ -93,19 +106,23 @@ export class VaultAutofillWorker extends BaseTool {
     }
   }
 
-  private async findTarget(service: WebsiteLoginService, input: any, agentId: string): Promise<WebsiteLoginTargetLookup> {
+  private async findTarget(service: WebsiteLoginService, input: any, agentId: string, tabId: string): Promise<WebsiteLoginTargetLookup> {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
-    const requestedSite = typeof input?.origin === 'string' && input.origin.trim()
+    const suppliedSite = typeof input?.origin === 'string' && input.origin.trim()
       ? input.origin.trim()
       : undefined;
+    const tabUrl = suppliedSite ? undefined : this.tabViewManager.getWebContents(tabId)?.getURL();
+    const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
     if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
 
     const accounts = await service.getAccounts('website', { strict: true });
     let missingUrl = false;
     let originMismatch = false;
     let notAllowed = false;
+    let firstAllowedTarget: WebsiteLoginTarget | null = null;
+    let callerOnlyTarget: WebsiteLoginTarget | null = null;
     for (const account of accounts) {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
@@ -122,27 +139,37 @@ export class VaultAutofillWorker extends BaseTool {
       }
       // Choosing for the agent: skip logins it may not autofill. A named account still
       // reaches the handler, which refuses it with policy_denied.
-      if (!requestedAccountId && !await this.mayAutofill(service, account.account_id, agentId)) {
-        notAllowed = true;
-        continue;
+      let callerOnly = false;
+      if (!requestedAccountId) {
+        const access = await this.autofillAccess(service, account.account_id, agentId);
+        if (!access.allowed) {
+          notAllowed = true;
+          continue;
+        }
+        callerOnly = access.callerOnly;
       }
 
       const candidate = typeof account.label === 'string' ? account.label.trim() : '';
-      return {
-        target: {
-          accountId:            account.account_id,
-          accountName:          this.displayNameFrom(candidate),
-          origin,
-          displayNameCandidate: candidate,
-        },
+      const target = {
+        accountId:            account.account_id,
+        accountName:          this.displayNameFrom(candidate),
+        origin,
+        displayNameCandidate: candidate,
       };
+      if (requestedAccountId) return { target };
+      if (!firstAllowedTarget) firstAllowedTarget = target;
+      // AgentItemWriter stores exactly the creator's ID in this allow-list for its new logins.
+      // Prefer those only among the same-site candidates; otherwise retain the vault's existing
+      // first-eligible-account ordering.
+      if (requestedSite && callerOnly && !callerOnlyTarget) callerOnlyTarget = target;
     }
 
+    if (callerOnlyTarget || firstAllowedTarget) return { target: callerOnlyTarget ?? firstAllowedTarget };
     return { target: null, reason: notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
   }
 
   /** Same metadata rule the fill handler enforces; a read failure propagates and fails closed. */
-  private async mayAutofill(service: WebsiteLoginService, accountId: string, agentId: string): Promise<boolean> {
+  private async autofillAccess(service: WebsiteLoginService, accountId: string, agentId: string): Promise<{ allowed: boolean; callerOnly: boolean }> {
     const access = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
     const agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
     const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
@@ -151,7 +178,10 @@ export class VaultAutofillWorker extends BaseTool {
       agentId,
       agents:      agents === null ? undefined : agents,
     });
-    return level === 'autofill' || level === 'full';
+    return {
+      allowed: level === 'autofill' || level === 'full',
+      callerOnly: agents?.length === 1 && agents[0] === agentId,
+    };
   }
 
   private displayNameFrom(candidate: string): string {

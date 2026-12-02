@@ -23,12 +23,16 @@ export function readAgentPackage(files: Record<string, string>, slug: string): {
     metadata: { slug, title: value.name, description: value.description ?? '', version: value.version ?? '1.0.0' },
     spec: { prompt: value.systemPrompt, soul: value.soulContent ?? '', tools: value.allowedTools ?? [], skills: value.skillRefs ?? [],
       provider: value.provider, model: value.model, modelChoice: value.modelChoice, modelSlot: value.modelSlot,
+      ...(value.enabled !== undefined ? { enabled: value.enabled } : {}),
       ...(value.models !== undefined ? { models: value.models } : {}),
       config: value.config ?? {}, promptFiles: {}, directory },
   });
 }
 
 function parsedAgentPackage(anchor: string, manifest: Record<string, any>) {
+  if (manifest?.spec?.enabled !== undefined && typeof manifest.spec.enabled !== 'boolean') {
+    throw new Error('spec.enabled must be a boolean');
+  }
   if (manifest?.spec?.models !== undefined) agentPackageModels(manifest);
   return { anchor, manifest };
 }

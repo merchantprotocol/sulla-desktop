@@ -7,9 +7,12 @@ import { computed, ref, watch, type Ref } from 'vue';
 
 import type { ChatController } from '../controller/ChatController';
 import type { Message } from '../models/Message';
+import type { RecordedField } from '../models/LiveThreadEdits';
 import type { RemoteThreadBinding } from '../models/Thread';
-import { asMessageId } from '../types/chat';
+import { asMessageId, type MessageId } from '../types/chat';
 import { RemoteChatHistory } from './RemoteChatHistory';
+import type { PendingThreadRestore } from './ThreadDbRestore';
+import { RemoteUnsentMessages } from './RemoteUnsentMessages';
 
 type Frame = Record<string, unknown>;
 type Scope = { accountId: string; workspaceId: string; deviceId?: string; historyOnly?: boolean };
@@ -59,11 +62,16 @@ export class RemoteChatSession {
   private history: RemoteChatHistory;
   private cleanup?: () => void;
   private disposed = false;
+  /** The bind a send in flight made, and what was recorded for the binding before it. */
+  private tentative?: { pendingId: string; prior: RecordedField<'remote'> };
+  private readonly unsent: RemoteUnsentMessages;
 
   constructor(private readonly chat: ChatController, private readonly transport: RemoteChatTransport,
-    private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean) {
+    private readonly acceptedDraft: (text: string) => void, private readonly active: () => boolean,
+    private readonly restore: PendingThreadRestore | null = null) {
     this.history = new RemoteChatHistory((...args) => transport.history(...args));
     this.running = chat.remoteRunning;
+    this.unsent = new RemoteUnsentMessages(chat);
   }
 
   mount(): void {
@@ -76,6 +84,7 @@ export class RemoteChatSession {
       void this.refresh();
     });
     this.chat.remoteStop = () => this.stop();
+    this.chat.remoteResend = id => { void this.resend(id) };
     this.cleanup = () => {
       this.disposed = true;
       this.unsubscribe();
@@ -83,6 +92,7 @@ export class RemoteChatSession {
       this.inventory = '';
       this.offline(true);
       this.chat.remoteStop = undefined;
+      this.chat.remoteResend = undefined;
       this.chat.remoteDraftSelected = false;
       this.chat.remoteDiscoveries.value = [];
       stopListening();
@@ -254,26 +264,85 @@ export class RemoteChatSession {
     if (!text.trim() || !this.canSend() || !this.scope) return;
     this.note.value = '';
     const selectedThread = this.chat.thread.value.id;
+    if (this.restore?.pending && this.restore.id === selectedThread) {
+      // The binding is unknown until the restore settles, so nothing binds or sends yet. The message
+      // joins the thread now (shown, and saved by the restore's held/flush path, so closing the tab
+      // or quitting keeps it) and is sent under its own id once the restore settles.
+      const held = this.unsent.hold(text);
+      this.acceptedDraft(text);
+      if (await this.afterRestore(selectedThread)) await this.deliver(held.text, held.id);
+      return;
+    }
+    await this.deliver(text);
+  }
+
+  /** Send a remote message that is still unsent or failed, under its own id. Never while a send is in flight. */
+  async resend(id: MessageId): Promise<void> {
+    const message = this.unsent.find(id);
+    if (!message || this.bound.value?.pending) return;
+    if (!this.canSend()) { this.note.value = 'Can\'t send yet: connect to the device and pick its model. Your message is saved here.'; return }
+    await this.deliver(message.text, message.id);
+  }
+
+  /** Bind against the current (settled) binding and send. `messageId` is a message already in the thread. */
+  private async deliver(text: string, messageId?: MessageId): Promise<void> {
+    const selectedThread = this.chat.thread.value.id;
+    const target = this.chosen.value, chosenModel = this.model.value, scope = this.scope;
+    if (!target || !chosenModel || !scope) return;
     const previous = this.bound.value;
-    const pending = { id: crypto.randomUUID(), text };
-    const binding = { ...(previous ?? { accountId: this.scope.accountId, workspaceId: this.scope.workspaceId, threadId: `remote_${ crypto.randomUUID() }`, deviceId: device.id, name: device.name }), pending };
+    const pending = { id: messageId ?? crypto.randomUUID(), text };
+    const binding = { ...(previous ?? { accountId: scope.accountId, workspaceId: scope.workspaceId, threadId: `remote_${ crypto.randomUUID() }`, deviceId: target.id, name: target.name }), pending };
+    // The bind is tentative until the device takes the send: a failure undoes it exactly.
+    this.tentative = { pendingId: pending.id, prior: this.chat.recordedRemote() };
     this.updateBinding(binding);
     this.routing = true;
     this.status.value = 'Connecting…';
-    const sent = await this.send(this.command('chat', binding, { ...model, text, userMessageId: pending.id }));
+    const sent = await this.send(this.command('chat', binding, { ...chosenModel, text, userMessageId: pending.id }));
     if (this.disposed || this.chat.thread.value.id !== selectedThread || this.bound.value?.pending?.id !== pending.id) return;
     if (!sent) {
       this.routing = false;
-      this.updateBinding(previous);
+      this.rollbackBinding(pending.id, previous);
       this.status.value = this.subscribed ? 'Connected' : 'Offline';
-      this.note.value = 'Device unavailable. Your draft stays here.';
+      if (messageId) this.unsent.failed(messageId);
+      this.note.value = messageId ? 'Device unavailable. Your message wasn\'t sent.' : 'Device unavailable. Your draft stays here.';
       return;
     }
     this.sendTimer = setTimeout(() => { this.routing = false; this.checkReceipt() }, 8000);
   }
 
+  /**
+   * Wait for the pending restore (composer locked as "Connecting…"). True when the send can go
+   * ahead against the settled binding; false when it can't (the session ended, the chat moved on,
+   * or the settled thread is bound to a device thread not joined yet): the message stays unsent.
+   */
+  private async afterRestore(threadId: string): Promise<boolean> {
+    this.routing = true;
+    this.status.value = 'Connecting…';
+    // False when the tab or app closed first, or the chat moved on: the message stays saved, unsent.
+    const holdsThread = await this.restore!.settled();
+    if (!holdsThread || this.disposed || this.chat.thread.value.id !== threadId) return false;
+    this.routing = false;
+    if (this.canSend() && this.chosen.value) return true;
+    // e.g. the stored copy was bound to a device thread this session hasn't subscribed to yet.
+    this.status.value = this.subscribed ? 'Connected' : 'Offline';
+    this.note.value = 'Not connected to the device yet. Your message is saved here.';
+    void this.refresh();
+    return false;
+  }
+
   private updateBinding(remote: RemoteThreadBinding | undefined): void {
-    this.chat.thread.value = { ...this.chat.thread.value, remote };
+    this.chat.bindRemote(remote);
+    this.chat.persistThread();
+  }
+
+  /** The device never took send `pendingId`: put the binding back without recording a deliberate clear. */
+  private rollbackBinding(pendingId: string | undefined, previous: RemoteThreadBinding | undefined): void {
+    // Only a recorded tentative bind for this exact send can supply the prior; with no
+    // tentative, undefined === undefined must not match (it would read a missing record).
+    const tentative = this.tentative;
+    const prior = tentative && tentative.pendingId === pendingId ? tentative.prior : this.chat.recordedRemote();
+    this.tentative = undefined;
+    this.chat.rollbackRemote(previous, prior);
     this.chat.persistThread();
   }
 
@@ -287,7 +356,7 @@ export class RemoteChatSession {
     const thread = this.chat.thread.value;
     if (thread.messages.some(existing => existing.id === message.id) || !thread.remote) return;
     const unconfirmedMessageIds = [...new Set([...(thread.remote.unconfirmedMessageIds ?? []), String(message.id)])];
-    this.chat.thread.value = { ...thread, remote: { ...thread.remote, unconfirmedMessageIds } };
+    this.chat.bindRemote({ ...thread.remote, unconfirmedMessageIds });
     this.chat.appendMessage(message);
     this.chat.persistThread();
   }
@@ -315,14 +384,15 @@ export class RemoteChatSession {
       merged.set(id, message);
       unconfirmed.add(id);
     }
+    // A message the device has never received exists only here: the device's history can't drop it.
+    for (const message of this.unsent.local(this.chat.messages.value)) if (!merged.has(String(message.id))) merged.set(String(message.id), message);
     const messages = [...merged.values()].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const stream = this.chat.messages.value.find(message => message.kind === 'streaming');
     if (stream) messages.push(stream);
     const removedFromCache = result.removed.filter(id => !merged.has(id));
-    this.chat.thread.value = { ...this.chat.thread.value, messages,
-      remote: { ...this.bound.value!, cursor: result.cursor, removedFromCache, unconfirmedMessageIds: [...unconfirmed] } };
+    this.chat.bindRemote({ ...this.bound.value!, cursor: result.cursor, removedFromCache, unconfirmedMessageIds: [...unconfirmed] }, messages);
     this.chat.persistThread();
-    this.chat.thread.value = { ...this.chat.thread.value, remote: { ...this.bound.value!, removedFromCache: undefined } };
+    this.chat.bindRemote({ ...this.bound.value!, removedFromCache: undefined });
     this.status.value = 'Connected';
     if (this.historyDirty) void this.catchUp(this.bound.value!);
   }
@@ -356,8 +426,8 @@ export class RemoteChatSession {
         const thread = this.chat.thread.value;
         const accepted: Message = { kind: 'user', id: asMessageId(pending.id), text: pending.text, createdAt: Date.now() };
         const unconfirmedMessageIds = [...new Set([...(binding.unconfirmedMessageIds ?? []), pending.id])];
-        this.chat.thread.value = { ...thread, remote: { ...binding, unconfirmedMessageIds }, messages:
-          thread.messages.some(message => message.id === pending.id) ? thread.messages : [...thread.messages, accepted] };
+        this.chat.bindRemote({ ...binding, unconfirmedMessageIds },
+          thread.messages.some(message => message.id === pending.id) ? this.unsent.delivered(thread.messages, pending.id) : [...thread.messages, accepted]);
         this.chat.persistThread();
         if (this.chat.thread.value.title === 'New chat') {
           this.chat.renameThread(pending.text.trim().slice(0, 44));
@@ -377,7 +447,9 @@ export class RemoteChatSession {
         clearTimeout(this.sendTimer);
         this.routing = false;
         const { pending: _pending, ...binding } = b;
-        this.updateBinding(this.subscribed ? binding : undefined);
+        if (this.subscribed) this.updateBinding(binding);
+        else this.rollbackBinding(b.pending?.id, undefined);
+        this.unsent.failed(asMessageId(b.pending.id));
         this.status.value = this.subscribed ? 'Connected' : 'Offline';
         this.note.value = frame.reason === 'selection_unavailable' ? 'Choose a model available on this device.' : 'Message rejected. Your draft stays here.';
         return;

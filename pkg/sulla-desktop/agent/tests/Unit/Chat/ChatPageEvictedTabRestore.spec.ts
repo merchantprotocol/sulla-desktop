@@ -234,7 +234,7 @@ describe('nothing made while a restore read is pending is lost', () => {
     f.hold.add('chat-messages:load');
     const controller = mountChat();
     await flushPromises();
-    controller().renameThread('Renamed live');
+    controller().renameByHuman('Renamed live');
     window.dispatchEvent(new CustomEvent('chat:new-chat'));
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();

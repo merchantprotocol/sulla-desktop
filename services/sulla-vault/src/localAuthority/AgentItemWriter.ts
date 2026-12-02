@@ -43,12 +43,11 @@ export class AgentItemWriter {
     return keys;
   }
 
-  /** Website login account reference for an http(s) URL; other URLs keep the plain-login shape. */
-  private websiteAccountIdFor(url: string | undefined): string | null {
+  /** Use the returned item UUID as its website account reference; non-website items stay plain. */
+  private websiteAccountIdFor(url: string | undefined, itemId: string): string | null {
     const site = this.websiteLoginMetadata.sitePartsFrom(url);
     if (!site) return null;
-    const host = site.hostname.replace(/[^A-Za-z0-9.-]/g, '-').slice(0, 100) || 'site';
-    return `${ host }-${ randomBytes(6).toString('hex') }`;
+    return itemId;
   }
 
   /**
@@ -170,7 +169,7 @@ export class AgentItemWriter {
       // A web URL makes this a website login, the same shape vault/set_credential website writes, so
       // vault/list and vault/autofill can use it. Only the creating agent is on its allow-list, and
       // the policy says so: autofill for the creator on this host.
-      const websiteAccountId = this.websiteAccountIdFor(input.url);
+      const websiteAccountId = this.websiteAccountIdFor(input.url, id);
       if (websiteAccountId) {
         item.agentPolicy = { ...item.agentPolicy!, level: 'autofill' };
         item.integration = {

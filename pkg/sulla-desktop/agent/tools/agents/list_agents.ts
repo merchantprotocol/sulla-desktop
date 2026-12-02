@@ -46,10 +46,10 @@ export class ListAgentsWorker extends BaseTool {
       }));
 
     try {
-      const { getAllJobs } = await import('./jobRegistry');
+      const { getLiveJobsForRoster } = await import('./jobRegistry');
       const byThread = new Map<string, { row: Record<string, any>; createdAt: number }>();
       const managerByThread = new Map<string, Record<string, any>>();
-      for (const job of await getAllJobs()) {
+      for (const job of await getLiveJobsForRoster()) {
         for (const task of job.tasks) {
           if (!task.threadId || !['running', 'parked'].includes(task.status)) continue;
           const row = { name: task.label, channel: task.agentId, address: `${task.agentId}#${task.threadId}`, threadId: task.threadId, jobId: job.jobId, label: task.label, status: task.status, uptimeMins: 0, idleMins: 0, description: task.label };

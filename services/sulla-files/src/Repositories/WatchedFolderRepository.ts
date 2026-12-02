@@ -59,8 +59,13 @@ export class WatchedFolderRepository {
     await this.db.query('UPDATE watched_folder_state SET size=$3,mtime_ms=$4 WHERE collection_id=$1 AND path=$2', [collectionId, path, size, Math.trunc(mtimeMs)]);
   }
 
-  async fileAtPath(collectionId:string, path:string):Promise<{ id:string; deleted_at:Date | null; manifest_hash:string | null } | undefined> {
-    return (await this.db.query(`SELECT f.id,f.deleted_at,v.manifest_hash FROM files f LEFT JOIN file_versions v ON v.id=f.current_version_id
+  async lockState(client:pg.PoolClient, row:WatchedRow):Promise<WatchedRow | undefined> {
+    return (await client.query<WatchedRow>('SELECT * FROM watched_folder_state WHERE collection_id=$1 AND path=$2 FOR UPDATE',
+      [row.collection_id, row.path])).rows[0];
+  }
+
+  async fileAtPath(collectionId:string, path:string):Promise<{ id:string; current_version_id:string | null; deleted_at:Date | null; manifest_hash:string | null } | undefined> {
+    return (await this.db.query(`SELECT f.id,f.current_version_id,f.deleted_at,v.manifest_hash FROM files f LEFT JOIN file_versions v ON v.id=f.current_version_id
       WHERE f.collection_id=$1 AND f.path=$2`, [collectionId, path])).rows[0];
   }
 
@@ -81,8 +86,8 @@ export class WatchedFolderRepository {
     await client.query('INSERT INTO chunks(collection_id,id,size,stored_size,location,refcount) VALUES($1,$2,$3,$4,$5,0) ON CONFLICT DO NOTHING', [collectionId, chunk.id, chunk.size, chunk.storedSize, `chunks/${ collectionId }/${ chunk.id }`]);
   }
 
-  async lockCurrentVersion(client:pg.PoolClient, fileId:string):Promise<{ current_version_id:string | null } | undefined> {
-    return (await client.query('SELECT current_version_id FROM files WHERE id=$1 FOR UPDATE', [fileId])).rows[0];
+  async lockCurrentVersion(client:pg.PoolClient, fileId:string):Promise<{ current_version_id:string | null; collection_id:string; path:string; deleted_at:Date | null } | undefined> {
+    return (await client.query('SELECT current_version_id,collection_id,path,deleted_at FROM files WHERE id=$1 FOR UPDATE', [fileId])).rows[0];
   }
 
   async reopenForNewContent(client:pg.PoolClient, fileId:string, path:string, mime:string, size:number):Promise<void> {

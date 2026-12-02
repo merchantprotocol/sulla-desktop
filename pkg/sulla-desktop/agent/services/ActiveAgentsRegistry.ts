@@ -225,8 +225,10 @@ export class ActiveAgentsRegistry {
     const taskByThread = new Map<string, { task: any; job: any }>();
     const managerByThread = new Map<string, string>();
     try {
-      const { getAllJobs } = await import('../tools/agents/jobRegistry');
-      for (const job of await getAllJobs()) {
+      // Turn-context is rebuilt for every agent turn. Keep dismissed live work
+      // visible without hydrating terminal history or result JSON.
+      const { getLiveJobsForRoster } = await import('../tools/agents/jobRegistry');
+      for (const job of await getLiveJobsForRoster()) {
         for (const task of job.tasks) if (task.threadId && ['running', 'parked'].includes(task.status)) {
           const previous = taskByThread.get(task.threadId);
           if (!previous || Number(job.createdAt) > Number(previous.job.createdAt)) taskByThread.set(task.threadId, { task, job });

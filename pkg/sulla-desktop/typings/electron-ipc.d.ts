@@ -707,7 +707,7 @@ export interface IpcMainInvokeEvents {
   'files-ui:upload-paths': (input: { paths: string[]; destination?: string; collectionId?: string }) => number;
   'files-ui:import-path-references': (input: { paths: string[] }) => import('@pkg/main/sullaFilesChatImport').ChatFilesReference[] | import('@pkg/main/sullaFilesChatImport').PartialChatFilesImport;
   'files-ui:create-folder': (input: string | { collectionId?: string; path: string }) => void;
-  'files-ui:update-folder-description': (input:{folderId:string;description:string;namingHint?:string}) => void;
+  'files-ui:update-folder-description': (input:{folderId:string;expectedRevision:string;description:string;namingHint?:string}) => void;
   'files-ui:set-collection-cloud-sync': (input:{collectionId:string;enabled:boolean}) => void;
   'files-ui:cloud-backup-status': () => import('@pkg/main/cloud/filesSyncV1/containerClient').FilesSyncStatus;
   'files-ui:set-cloud-backup': (input:{collectionId:string;enabled:boolean}) => import('@pkg/main/cloud/filesSyncV1/containerClient').FilesSyncStatus;
@@ -770,7 +770,7 @@ export interface IpcMainInvokeEvents {
   'sulla-files:preview':         (input: { fileId: string; versionId?: string; thumbnail?: boolean }) => { mime: string; data: Uint8Array };
   'sulla-files:save-content':    (input: { fileId: string; baseVersionId: string; content: string }) => import('@pkg/sulla-desktop/pages/files/types').FilesSaveSuccess | { conflict: import('@pkg/sulla-desktop/pages/files/types').FilesSaveConflict };
   'sulla-files:history':         (input: { fileId: string }) => any[];
-  'sulla-files:restore-version': (input: { fileId: string; versionId: string }) => { ok: boolean; versionId: string };
+  'sulla-files:restore-version': (input: { fileId: string; versionId: string; expectedVersionId: string }) => { ok: boolean; versionId: string };
   'sulla-files:lifecycle': (input: { fileId: string; settings: import('@pkg/sulla-desktop/pages/files/types').FilesVersioningSettings }) => void;
   'sulla-files:checkout': (input: { fileId: string; force?: boolean }) => void;
   'sulla-files:checkin': (input: { fileId: string; versionId: string; kind: 'major' | 'minor'; comment: string; publish: boolean }) => void;
@@ -783,7 +783,7 @@ export interface IpcMainInvokeEvents {
   'sulla-files:trash':           (input: { fileId: string }) => void;
   'sulla-files:trash-restore':   (input: { id:string; kind:import('@pkg/sulla-desktop/pages/files/types').FilesTrashItem['kind']; expectedRevision:string; currentTombstone:{ id:string; receiptId?:string } }) => import('@pkg/sulla-desktop/pages/files/types').FilesTrashRestoreResult;
   'sulla-files:trash-purge':     (input: { id:string; kind?:'folder'; expectedRevision:string; currentTombstone:{ id:string; kind?:'receipt'; receiptId?:string }; invalidateUndo?:true }) => import('@pkg/sulla-desktop/pages/files/types').FilesTrashPurgeResult;
-  'sulla-files:upload':          (input: { collectionId: string; path: string; mime?: string; data: Uint8Array }) => any;
+  'sulla-files:upload':          (input: { collectionId: string; path: string; mime?: string; baseVersionId?: string; data: Uint8Array }) => any;
   'sulla-files:shares':          (input: { collectionId: string }) => any[];
   'sulla-files:share':           (input: { collectionId: string; folderPath: string; principalType: 'user' | 'group'; principalId: string; role: 'view' | 'edit' }) => any;
   'sulla-files:unshare':         (input: { collectionId: string; folderPath: string; principalType: 'user' | 'group'; principalId: string }) => void;
@@ -824,7 +824,7 @@ export interface IpcMainInvokeEvents {
   'agents:stop-job':               (jobId: string) => import('@pkg/shared/agentState/AgentStateSnapshot').AgentActionResult;
   'agents:conversations':          (channel: string, limit?: number, offset?: number) => import('@pkg/main/agentsIpc').AgentConversationSummary[];
   'agents:conversation':           (id: string) => import('@pkg/main/agentsIpc').AgentConversationDetail | null;
-  'agent-definitions:list':        (options?: import('@pkg/main/agentsIpc').AgentDefinitionsListOptions) => import('@pkg/main/agentsIpc').AgentDefinitionResponse[];
+  'agent-definitions:list':        (options?: import('@pkg/main/agentsIpc').AgentDefinitionsListOptions) => import('@pkg/main/agentsIpc').AgentDefinitionResponse[] | import('@pkg/shared/teamDirectory').TeamDirectoryEntry[];
   'agent-definitions:create':      (input: import('@pkg/shared/agentEditor').AgentEditorCreateRequest) => import('@pkg/shared/agentEditor').AgentEditorCreateResponse;
   'agent-definitions:update':      (id: string, patch: import('@pkg/shared/agentEditor').AgentEditorPatch) => import('@pkg/agent/database/models/AgentDefinitionModel').AgentDefinition | null;
   'agent-definitions:delete':      (id: string) => boolean;
@@ -875,6 +875,9 @@ export interface IpcMainInvokeEvents {
   'decisions:transcript-history': (conversationId: string) => import('@pkg/shared/decisions').DecisionRecord[];
   'decisions:dismiss':      (id: string, conversationId: string) => { settled: boolean };
   'decisions:list': () => import('@pkg/shared/decisions').DecisionRecord[];
+  'teams:write-draft': (input: import('@pkg/shared/teamsEdit').TeamsDraftWrite) => import('@pkg/shared/teamsEdit').TeamsDraftReceipt;
+  'decisions:request-publish-batch': (items: import('@pkg/shared/publishBatch').PublishBatchSelection[]) => { decisionId: string; status: import('@pkg/shared/decisions').DecisionRecord['status'] };
+  'decisions:retry-publish-batch': (id: string) => void;
   'decisions:resolve': (response: import('@pkg/shared/decisions').DecisionResponse) => { settled: boolean; conversationId?: string; reason?: string; late?: boolean; closed?: boolean };
   'decisions:policies': () => { name: string; category: string; description: string; required: boolean }[];
   'decisions:set-policy':   (name: string, required: boolean) => { saved: boolean };

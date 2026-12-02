@@ -28,6 +28,9 @@ interface IpcRenderer {
   send<eventName extends keyof IpcMainEvents>(channel: eventName, ...args: Parameters<IpcMainEvents[eventName]>): void;
   sendSync<eventName extends keyof IpcMainEvents>(channel: eventName, ...args: Parameters<IpcMainEvents[eventName]>): void;
 
+  invoke(channel: 'agent-definitions:list', options: { strict?: boolean; teams: true }): Promise<import('@pkg/shared/teamDirectory').TeamDirectoryEntry[]>;
+  invoke(channel: 'agent-definitions:list', options?: { strict?: boolean; teams?: false }): Promise<import('@pkg/main/agentsIpc').AgentDefinitionResponse[]>;
+
   // When the renderer side is implement in JavaScript (rather than TypeScript),
   // the type checking for arguments seems to fail and always prefers the
   // generic overload (which we want to avoid) rather than the specific overload

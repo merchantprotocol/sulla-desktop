@@ -11,7 +11,7 @@ import { ref } from 'vue';
 import ChatHeader from '@pkg/pages/chat/components/chrome/ChatHeader.vue';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 
-const controller = { thread: ref({ title: 'Fix · #4350 round 2' }), sidebar: ref({ historyOpen: false }), toggleHistory: vi.fn(), renameThread: vi.fn() };
+const controller = { thread: ref({ title: 'Fix · #4350 round 2' }), sidebar: ref({ historyOpen: false }), toggleHistory: vi.fn(), renameByHuman: vi.fn() };
 const props = {};
 
 describe('an agent\'s own chat tab', () => {

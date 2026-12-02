@@ -195,7 +195,20 @@ export class DatabaseManager {
 
       try {
         console.log(`[DB] Running migration: ${ mig.name }`);
-        if (typeof mig.up === 'function') {
+        if ('transactional' in mig && mig.transactional === false) {
+          // Another starter may have read the same stale ledger. The opt-in
+          // migration must serialize its own work and recognize completed DDL;
+          // the ledger INSERT below is independently idempotent.
+          const client = await postgresClient.getClient();
+          let completed = false;
+          try {
+            await mig.up(client);
+            completed = true;
+          } finally {
+            // A failed migration might not have released its session advisory lock.
+            client.release(!completed);
+          }
+        } else if (typeof mig.up === 'function') {
           await postgresClient.transaction(mig.up);
         } else {
           await postgresClient.query(mig.up);
