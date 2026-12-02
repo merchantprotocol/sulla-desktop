@@ -8,6 +8,7 @@ import { resultTracking, type ResultActivityRecord } from '../../../shared/agent
 
 import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
 import type { AgentJobFailureObserver } from './AgentJobFailureLogger';
+import { AgentStateReadSnapshots } from './AgentStateReadSnapshots';
 
 
 /** A blocked task is live only while its blocker is open; a returned blocked result is settled. */
@@ -68,15 +69,13 @@ export class AgentStateService {
   private readiness:            () => Promise<void> = () => Promise.resolve();
   private readonly pendingTerminalWrites = new Set<string>();
   private readonly pendingTerminalPromises = new Map<string, Promise<void>>();
-  /** Presentation snapshots stay hot until the existing durable-write event advances this instance. */
-  private readonly listSnapshots = new Map<string, { writeVersion: number; jobs: AgentJob[] }>();
-  private readonly projectionSnapshots = new Map<string, { writeVersion: number; expiresAt: number; jobs: AgentJob[] }>();
-  private rosterSnapshot?: { writeVersion: number; jobs: AgentJob[] };
+  private readonly readSnapshots: AgentStateReadSnapshots;
 
   constructor(private readonly store: AgentStateStore, private readonly cache: AgentStateCache, now: () => number = Date.now,
     private readonly mutations = new AgentJobMutationQueue(), private readonly failures?: AgentJobFailureObserver) {
     this.versionValue = now();
     this.clock = now;
+    this.readSnapshots = new AgentStateReadSnapshots(store, this.clock, () => this.writeVersion, job => this.withDerivedStatus(job));
   }
 
   get version(): number { return this.versionValue; }
@@ -176,34 +175,13 @@ export class AgentStateService {
    * load every historical job. Status is derived in memory only; reconciliation still owns persisted changes.
    */
   async jobsForProjection(recentMs: number, options: { liveChildren?: boolean } = {}): Promise<AgentJob[]> {
-    const boundedRecentMs = Math.max(0, Math.trunc(recentMs) || 0);
-    const liveChildren = options.liveChildren === true;
-    const cacheKey = `${ boundedRecentMs }:${ liveChildren }`;
-    const now = this.clock();
-    const readVersion = this.writeVersion;
-    const cached = this.projectionSnapshots.get(cacheKey);
-    if (cached?.writeVersion === this.writeVersion && now < cached.expiresAt) return this.cloneJobs(cached.jobs);
-    const compact = this.store.jobsForProjection
-      ? await this.store.jobsForProjection(boundedRecentMs, { liveChildren })
-      : await this.store.jobsForList(100, true);
-    const jobs = compact.map(job => this.withDerivedStatus(job));
-    const nextExpiry = jobs
-      .filter(job => !['running', 'parked'].includes(job.status))
-      .reduce((expiry, job) => Math.min(expiry, (job.finishedAt ?? job.createdAt) + boundedRecentMs), Number.POSITIVE_INFINITY);
-    if (this.writeVersion === readVersion) this.rememberProjection(cacheKey, jobs, nextExpiry, readVersion);
-    return this.cloneJobs(jobs);
+    return this.readSnapshots.jobsForProjection(recentMs, options);
   }
 
   /** Bounded compact live task ownership for the turn roster, including dismissed live jobs. */
   async jobsForRoster(): Promise<AgentJob[]> {
     await this.ready();
-    if (this.rosterSnapshot?.writeVersion === this.writeVersion) return this.cloneJobs(this.rosterSnapshot.jobs);
-    const readVersion = this.writeVersion;
-    if (!this.store.jobsForRoster) throw new Error('Compact live roster read is unavailable');
-    const compact = await this.store.jobsForRoster();
-    const jobs = compact.map(job => this.withDerivedStatus(job));
-    if (this.writeVersion === readVersion) this.rosterSnapshot = { writeVersion: readVersion, jobs: this.cloneJobs(jobs) };
-    return this.cloneJobs(jobs);
+    return this.readSnapshots.jobsForRoster();
   }
   async job(jobId: string): Promise<AgentJob | undefined> { await this.ready(); return this.loadJob(jobId); }
   private async loadJob(jobId: string): Promise<AgentJob | undefined> {
@@ -269,19 +247,7 @@ export class AgentStateService {
 
   async list(limit = 25, includeFinished = true, includeReports = false): Promise<AgentJob[]> {
     await this.ready();
-    const safeLimit = Math.min(100, Math.max(1, Math.trunc(limit) || 25));
-    const cacheKey = `${ safeLimit }:${ includeFinished }:${ includeReports }`;
-    const readVersion = this.writeVersion;
-    const cached = this.listSnapshots.get(cacheKey);
-    if (cached?.writeVersion === this.writeVersion) return this.cloneJobs(cached.jobs);
-    const compact = await this.store.jobsForList(safeLimit, includeFinished, includeReports);
-    // Compact rows are presentation-only: never cache or persist them as whole jobs.
-    const jobs = compact.map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt).sort((a, b) => b.createdAt - a.createdAt);
-    const active = jobs.filter(job => ['running', 'parked'].includes(job.status));
-    const terminal = includeFinished ? jobs.filter(job => !['running', 'parked'].includes(job.status)).slice(0, safeLimit) : [];
-    const snapshot = [...active, ...terminal].sort((a, b) => b.createdAt - a.createdAt);
-    if (this.writeVersion === readVersion) this.rememberList(cacheKey, snapshot, readVersion);
-    return this.cloneJobs(snapshot);
+    return this.readSnapshots.list(limit, includeFinished, includeReports);
   }
 
   isLive(job: AgentJob, task: AgentJobTask): boolean { return ['running', 'parked'].includes(job.status) && ['queued', 'running', 'parked', 'blocked'].includes(task.status); }
@@ -418,15 +384,4 @@ export class AgentStateService {
   }
   private emitChange(): void { this.versionValue = Math.max(this.versionValue + 1, Date.now()); this.changes.emit('change', this.versionValue); }
 
-  private cloneJobs(jobs: AgentJob[]): AgentJob[] { return jobs.map(job => structuredClone(job)); }
-
-  private rememberList(key: string, jobs: AgentJob[], writeVersion: number): void {
-    if (this.listSnapshots.size >= 64 && !this.listSnapshots.has(key)) this.listSnapshots.delete(this.listSnapshots.keys().next().value!);
-    this.listSnapshots.set(key, { writeVersion, jobs: this.cloneJobs(jobs) });
-  }
-
-  private rememberProjection(key: string, jobs: AgentJob[], expiresAt: number, writeVersion: number): void {
-    if (this.projectionSnapshots.size >= 16 && !this.projectionSnapshots.has(key)) this.projectionSnapshots.delete(this.projectionSnapshots.keys().next().value!);
-    this.projectionSnapshots.set(key, { writeVersion, expiresAt, jobs: this.cloneJobs(jobs) });
-  }
 }
