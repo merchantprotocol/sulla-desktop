@@ -50,14 +50,15 @@ class MigratedPglite {
   async migrate(): Promise<void> {
     const client = { query: (sql: string, params?: unknown[]) => this.raw(sql, params) };
     for (const migration of migrationsRegistry) {
-      await this.db.exec('BEGIN');
+      const transactional = !('transactional' in migration && migration.transactional === false);
+      if (transactional) await this.db.exec('BEGIN');
       try {
         if (typeof migration.up === 'function') await migration.up(client as any);
         else await this.db.exec(migration.up);
-        await this.db.exec('COMMIT');
+        if (transactional) await this.db.exec('COMMIT');
       } catch (error) {
         // Only extension-backed migrations (pg_trgm, pgcrypto, pg_stat_statements) and their dependants fail here.
-        await this.db.exec('ROLLBACK');
+        if (transactional) await this.db.exec('ROLLBACK');
         this.skipped.push(`${ migration.name }: ${ String(error).slice(0, 80) }`);
       }
     }
