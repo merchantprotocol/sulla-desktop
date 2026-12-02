@@ -286,6 +286,7 @@ class DecisionStore {
     findOpenQuestion: vi.fn(async() => undefined),
     findById: vi.fn(async(id: string) => this.rows.get(id)),
     findApproval: vi.fn(async() => undefined),
+    preserveAncestry: vi.fn(async() => undefined),
     openPublishApprovalsForFile: vi.fn(async(fileId: string) => [...this.rows.values()]
       .filter(row => ['pending', 'deferred'].includes(row.status) && row.kind === 'approval'
         && !!row.payload?.filesPublishRequestId && row.payload?.fileId === fileId)
@@ -334,7 +335,7 @@ class DecisionStore {
     decisions:         this.repository as any,
     pendingDecisions:  this.pending as any,
     parentFyiNotifier: { notify: async() => undefined } as any,
-    askerWaiter:       { parkQuestionAsker: async() => false },
+    askerWaiter:       { park: async() => undefined, parkQuestionAsker: async() => false },
     routeResolver:     { resolve: async() => [] } as any,
     cardWriter:        this.writer,
     cardBackfillStore: this.backfillStore,
