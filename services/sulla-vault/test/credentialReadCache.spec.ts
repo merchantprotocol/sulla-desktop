@@ -22,6 +22,11 @@ const ITEM_ID = '00000000-0000-4000-8000-000000000002';
 class SyntheticItemDatabase extends EventEmitter {
   acquisitions = 0;
   deleted = false;
+  private nextItemReadGate?: {
+    snapshot: ItemRow & { item_type: string; integration_ref: string };
+    started(): void;
+    wait: Promise<void>;
+  };
   row: ItemRow & { item_type: string; integration_ref: string } = {
     id: ITEM_ID,
     owner_user_id: USER_ID,
@@ -38,16 +43,25 @@ class SyntheticItemDatabase extends EventEmitter {
     group_can_use_by_agents: false,
   };
 
-  async query<T extends pg.QueryResultRow = pg.QueryResultRow>(sql: string, values: unknown[] = []): Promise<pg.QueryResult<T>> {
+  async query<T extends pg.QueryResultRow = pg.QueryResultRow>(sql: string | pg.QueryConfig, values: unknown[] = []): Promise<pg.QueryResult<T>> {
     return this.run<T>(sql, values);
   }
 
   async connect(): Promise<pg.PoolClient> {
     this.acquisitions++;
     return {
-      query: async <T extends pg.QueryResultRow = pg.QueryResultRow>(sql: string, values: unknown[] = []) => this.run<T>(sql, values),
+      query: async <T extends pg.QueryResultRow = pg.QueryResultRow>(sql: string | pg.QueryConfig, values: unknown[] = []) => this.run<T>(sql, values),
       release: () => undefined,
     } as unknown as pg.PoolClient;
+  }
+
+  holdNextItemRead(): { started: Promise<void>; release(): void } {
+    let signalStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { signalStarted = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    this.nextItemReadGate = { snapshot: { ...this.row }, started: signalStarted, wait };
+    return { started, release };
   }
 
   async end(): Promise<void> {}
@@ -63,8 +77,17 @@ class SyntheticItemDatabase extends EventEmitter {
     finally { timing.onQuery(performance.now() - queryAt); client.release(); }
   };
 
-  private async run<T extends pg.QueryResultRow>(sql: string, values: unknown[]): Promise<pg.QueryResult<T>> {
+  private async run<T extends pg.QueryResultRow>(statement: string | pg.QueryConfig, values: unknown[]): Promise<pg.QueryResult<T>> {
+    const sql = typeof statement === 'string' ? statement : statement.text;
+    const parameters = typeof statement === 'string' ? values : statement.values ?? values;
     if (sql.includes('FROM items i LEFT JOIN collections')) {
+      const gate = this.nextItemReadGate;
+      this.nextItemReadGate = undefined;
+      if (gate) {
+        gate.started();
+        await gate.wait;
+        return { rows: this.deleted ? [] : [{ ...gate.snapshot }] as unknown as T[], rowCount: this.deleted ? 0 : 1 } as pg.QueryResult<T>;
+      }
       return { rows: this.deleted ? [] : [{ ...this.row }] as unknown as T[], rowCount: this.deleted ? 0 : 1 } as pg.QueryResult<T>;
     }
     if (sql.startsWith('UPDATE items SET deleted_at=now()')) {
@@ -74,15 +97,19 @@ class SyntheticItemDatabase extends EventEmitter {
     if (sql.includes('UPDATE items SET ciphertext=$1,encrypted_item_key=$2,agent_policy=$3')) {
       this.row = {
         ...this.row,
-        ciphertext: values[0] as never,
-        encrypted_item_key: values[1] as never,
-        agent_policy: values[2] as never,
+        ciphertext: parameters[0] as never,
+        encrypted_item_key: parameters[1] as never,
+        agent_policy: parameters[2] as never,
         revision: 2,
       };
       return { rows: [], rowCount: 1 } as unknown as pg.QueryResult<T>;
     }
     if (sql.startsWith('UPDATE items SET ciphertext=')) {
-      this.row = { ...this.row, ciphertext: values[0] as never, encrypted_item_key: values[1] as never, revision: 2 };
+      this.row = { ...this.row, ciphertext: parameters[0] as never, encrypted_item_key: parameters[1] as never, revision: 2 };
+      return { rows: [], rowCount: 1 } as unknown as pg.QueryResult<T>;
+    }
+    if (/\b(?:UPDATE\s+(?:ONLY\s+)?(?:[\w"]+\.)?items|MERGE\s+INTO\s+(?:[\w"]+\.)?items)\b/i.test(sql)) {
+      this.row = { ...this.row, ciphertext: parameters[0] as never, revision: this.row.revision + 1 };
       return { rows: [], rowCount: 1 } as unknown as pg.QueryResult<T>;
     }
     return { rows: [], rowCount: 0 } as unknown as pg.QueryResult<T>;
@@ -176,6 +203,106 @@ describe('broker credential read cache', () => {
     harness.installUnlockedKeys();
     await harness.read();
     expect(harness.database.acquisitions).toBe(acquisitionsBeforeLock + 1);
+  });
+
+  it('caps generation retries and returns an unstable value without caching it', async() => {
+    // risk: availability and memory safety — repeated invalidation must not recurse forever or retain a result from a changing generation.
+    const cache = new CredentialReadCache();
+    let loads = 0;
+    const unstable = await cache.getOrLoad('synthetic-unstable', async() => {
+      loads++;
+      if (loads <= 3) cache.invalidateAll();
+      return { marker: `synthetic-${loads}` };
+    });
+
+    expect(loads).toBe(3);
+    expect(unstable.value).toEqual({ marker: 'synthetic-3' });
+    expect(cache.size).toBe(0);
+    const stable = await cache.getOrLoad('synthetic-unstable', async() => ({ marker: 'synthetic-stable' }));
+    expect(stable).toMatchObject({ value: { marker: 'synthetic-stable' }, cacheHit: false });
+  });
+
+  it('isolates cached rows from mutations by the miss caller and later hit callers', async() => {
+    // risk: authorization — one request must not mutate the cached policy/row another request relies on.
+    const cache = new CredentialReadCache();
+    const original = { revision: 1, policy: { agents: ['synthetic-agent'] } };
+    await cache.getOrLoad('synthetic-row', async() => original);
+    original.policy.agents.push('synthetic-after-miss');
+
+    const firstHit = await cache.getOrLoad('synthetic-row', async() => ({ revision: 0, policy: { agents: [] } }));
+    firstHit.value.policy.agents.push('synthetic-after-hit');
+    const secondHit = await cache.getOrLoad('synthetic-row', async() => ({ revision: 0, policy: { agents: [] } }));
+
+    expect(secondHit.value).toEqual({ revision: 1, policy: { agents: ['synthetic-agent'] } });
+    expect(secondHit.cacheHit).toBe(true);
+  });
+
+  it('sweeps expired entries when remembering a new row', async() => {
+    // risk: memory safety — continuous cache fills must not keep expired rows resident until an unrelated read or size check.
+    let now = 0;
+    const cache = new CredentialReadCache({ ttlMs: 10, now: () => now });
+    await cache.getOrLoad('synthetic-expired', async() => 'old');
+    now = 11;
+    await cache.getOrLoad('synthetic-live', async() => 'new');
+
+    const entries = (cache as unknown as { entries: Map<string, unknown> }).entries;
+    expect([...entries.keys()]).toEqual(['synthetic-live']);
+  });
+
+  it('invalidates after every transaction regardless of SQL wrapper or query shape', async() => {
+    // risk: credential custody — comments, CTEs, alternate DML syntax, qualification, and pg QueryConfig must not leave a stale row cached.
+    const harness = new BrokerCredentialHarness();
+    const writes: Array<string | pg.QueryConfig> = [
+      '/* leading comment */ UPDATE public.items SET ciphertext=$1 WHERE id=$2',
+      'WITH changed AS (UPDATE items SET ciphertext=$1 WHERE id=$2 RETURNING id) SELECT id FROM changed',
+      'MERGE INTO items AS target USING (VALUES ($1, $2)) AS source(ciphertext, id) ON target.id=source.id WHEN MATCHED THEN UPDATE SET ciphertext=source.ciphertext',
+      '(UPDATE items SET ciphertext=$1 WHERE id=$2)',
+      { text: 'UPDATE items SET ciphertext=$1 WHERE id=$2', values: [{ marker: 'synthetic-query-config' }, ITEM_ID] },
+    ];
+
+    for (const [index, statement] of writes.entries()) {
+      await harness.read();
+      const ciphertext = { marker: `synthetic-write-${index}` };
+      await harness.authority.runTransaction(async client => {
+        await client.query(statement as never, [ciphertext, ITEM_ID]);
+      });
+      const acquisitionsBeforeRead = harness.database.acquisitions;
+      const next = await harness.read();
+      expect(next.ciphertext).toEqual(ciphertext);
+      expect(harness.database.acquisitions).toBe(acquisitionsBeforeRead + 1);
+    }
+  });
+
+  it('discards a cache fill that starts during an uncommitted QueryConfig write', async() => {
+    // risk: credential integrity — a pre-commit snapshot cannot repopulate the cache across transaction commit.
+    const harness = new BrokerCredentialHarness();
+    const readGate = harness.database.holdNextItemRead();
+    let signalTransactionReady!: () => void;
+    let releaseCommit!: () => void;
+    const transactionReady = new Promise<void>(resolve => { signalTransactionReady = resolve; });
+    const commitGate = new Promise<void>(resolve => { releaseCommit = resolve; });
+    let inFlightRead!: Promise<ItemRow>;
+
+    const transaction = harness.authority.runTransaction(async client => {
+      await client.query({
+        text: '/* transaction write */ WITH changed AS (UPDATE public.items SET ciphertext=$1 WHERE id=$2 RETURNING id) SELECT id FROM changed',
+        values: [{ marker: 'synthetic-committed' }, ITEM_ID],
+      });
+      inFlightRead = harness.read();
+      await readGate.started;
+      signalTransactionReady();
+      await commitGate;
+    });
+
+    await transactionReady;
+    releaseCommit();
+    await transaction;
+    readGate.release();
+
+    await expect(inFlightRead).resolves.toMatchObject({ ciphertext: { marker: 'synthetic-committed' } });
+    const next = await harness.read();
+    expect(next.ciphertext).toEqual({ marker: 'synthetic-committed' });
+    expect(harness.database.acquisitions).toBe(3);
   });
 
   it('invalidates a cached agent policy transactionally and records hit/miss on the existing timing line', async() => {

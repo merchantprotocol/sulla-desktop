@@ -68,6 +68,16 @@ describe('LocalVaultAuthority profile invalidation', () => {
     expect(pool.query).not.toHaveBeenCalled();
   });
 
+  it('clears credential reads when an operation detects a profile switch', async () => {
+    // risk: tenant isolation — a mismatched profile cannot continue serving rows cached for the retired identity.
+    const localAuthority = authority('profile-a');
+    await localAuthority.credentialReadCache.getOrLoad('synthetic-profile-row', async() => ({ marker: 'synthetic-profile-a' }));
+    expect(localAuthority.credentialReadCache.size).toBe(1);
+
+    expect(() => localAuthority.assertProfileCurrent('profile-b', new ProfileGeneration(1))).toThrow(/profile changed/i);
+    expect(localAuthority.credentialReadCache.size).toBe(0);
+  });
+
   it('clears only this profile map entries and zeroizes its key buffers on lock', () => {
     // risk: secret custody — lock erases this profile's bytes without removing another profile's scoped entries.
     const a = authority('profile-a');
