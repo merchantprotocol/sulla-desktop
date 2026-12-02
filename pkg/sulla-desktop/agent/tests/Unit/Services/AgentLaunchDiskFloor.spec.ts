@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AGENT_LAUNCH_DISK_FLOOR_BYTES, waitForDiskFloor } from '../../../services/AgentLaunchDiskFloor';
 
-const GiB = 1024 ** 3;
+const GB = 1_000_000_000;
 const dfOutput = (freeBytes: number) => {
   const totalKiB = 10_000_000;
   const freeKiB = Math.floor(freeBytes / 1024);
@@ -15,12 +15,13 @@ const dfOutput = (freeBytes: number) => {
 
 describe('AgentLaunchDiskFloor', () => {
   // risk: false launch blocking — sufficient data-disk space, including exactly the floor, must not delay a launch.
-  it.each([AGENT_LAUNCH_DISK_FLOOR_BYTES, 4 * GiB])('returns immediately with %i bytes free', async freeBytes => {
+  it.each([['at the exact decimal 3 GB floor', AGENT_LAUNCH_DISK_FLOOR_BYTES], ['above the floor', 4 * GB]] as const)('returns immediately %s', async(_label, freeBytes) => {
     const execGuest = vi.fn(async() => dfOutput(freeBytes));
     const sleep = vi.fn(async() => {});
     const onWaiting = vi.fn();
+    const parser = { parseDfOutput: vi.fn(() => ({ state: 'ok' as const, totalBytes: 4 * GB, freeBytes, percentFree: 75 })) };
 
-    await waitForDiskFloor(undefined, onWaiting, { execGuest, sleep });
+    await waitForDiskFloor(undefined, onWaiting, { execGuest, parser, sleep });
 
     expect(execGuest).toHaveBeenCalledExactlyOnceWith(['df', '-P', '-k', '/mnt/data'], expect.any(AbortSignal));
     expect(sleep).not.toHaveBeenCalled();
@@ -29,7 +30,7 @@ describe('AgentLaunchDiskFloor', () => {
 
   // risk: resource exhaustion — low disk must keep waiting, report the current free space, then recover without relaunching.
   it('rechecks after low disk and continues once space recovers', async() => {
-    const execGuest = vi.fn().mockResolvedValueOnce(dfOutput(2 * GiB)).mockResolvedValueOnce(dfOutput(4 * GiB));
+    const execGuest = vi.fn().mockResolvedValueOnce(dfOutput(2 * GB)).mockResolvedValueOnce(dfOutput(4 * GB));
     const sleep = vi.fn(async() => {});
     const onWaiting = vi.fn();
 
@@ -44,7 +45,7 @@ describe('AgentLaunchDiskFloor', () => {
   // risk: cancellation — an abort during the bounded retry sleep must not trigger another probe or continue provisioning.
   it('stops while waiting when the launch signal aborts', async() => {
     const controller = new AbortController();
-    const execGuest = vi.fn(async() => dfOutput(2 * GiB));
+    const execGuest = vi.fn(async() => dfOutput(2 * GB));
     const sleep = vi.fn((_ms: number, signal?: AbortSignal) => new Promise<void>(resolve => {
       signal?.addEventListener('abort', resolve, { once: true });
     }));

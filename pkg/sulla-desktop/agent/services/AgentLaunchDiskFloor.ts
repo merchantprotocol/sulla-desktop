@@ -4,13 +4,14 @@
 
 import { DATA_DISK_MOUNT_PATH, DataDiskHealthParser } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 
-export const AGENT_LAUNCH_DISK_FLOOR_BYTES = 3 * 1024 ** 3;
+export const AGENT_LAUNCH_DISK_FLOOR_BYTES = 3_000_000_000;
 const DISK_PROBE_TIMEOUT_MS = 10_000;
 const MIN_RETRY_MS = 10_000;
 const MAX_RETRY_MS = 60_000;
 
 export interface AgentLaunchDiskFloorOptions {
   execGuest: (args: string[], signal: AbortSignal) => Promise<string>;
+  parser?:   Pick<DataDiskHealthParser, 'parseDfOutput'>;
   sleep?:    (ms: number, signal?: AbortSignal) => Promise<void>;
   random?:   () => number;
   warn?:     (message: string) => void;
@@ -18,12 +19,13 @@ export interface AgentLaunchDiskFloorOptions {
 
 /** Waits for room on the VM data disk before allocating launch resources. */
 export class AgentLaunchDiskFloor {
-  private readonly parser = new DataDiskHealthParser();
+  private readonly parser: Pick<DataDiskHealthParser, 'parseDfOutput'>;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly random: () => number;
   private readonly warn: (message: string) => void;
 
   constructor(private readonly options: AgentLaunchDiskFloorOptions) {
+    this.parser = options.parser ?? new DataDiskHealthParser();
     this.sleep = options.sleep ?? AgentLaunchDiskFloor.abortableSleep;
     this.random = options.random ?? Math.random;
     this.warn = options.warn ?? (message => console.warn(`[AgentContainer] ${ message }`));
@@ -35,7 +37,7 @@ export class AgentLaunchDiskFloor {
       const freeBytes = await this.readFreeBytes(signal);
       if (signal?.aborted || freeBytes === undefined || freeBytes >= AGENT_LAUNCH_DISK_FLOOR_BYTES) return;
 
-      onWaiting(`waiting: low disk, ${ (freeBytes / (1024 ** 3)).toFixed(1) } GB free, need 3 GB`);
+      onWaiting(`waiting: low disk, ${ (freeBytes / 1_000_000_000).toFixed(1) } GB free, need 3 GB`);
       const ceiling = Math.min(MAX_RETRY_MS, MIN_RETRY_MS * 2 ** (attempt + 1));
       const jitter = Math.max(0, Math.min(0.999999, this.random()));
       await this.sleep(MIN_RETRY_MS + Math.floor(jitter * (ceiling - MIN_RETRY_MS)), signal);
