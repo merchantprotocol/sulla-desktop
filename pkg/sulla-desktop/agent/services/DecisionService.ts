@@ -543,6 +543,8 @@ export class DecisionService {
     if (!entry && actor.kind === 'human' && agentHolder && response.action === 'answered') {
       return this.escalation.answerAsHuman(record, response, async answered => {
         if (answered.payload?.workflowHumanInput) return this.lateAnswerHandler.handle(answered, response);
+        // Direct delivery is at-most-once: a crash between settlement and this send can leave answerDelivery='processing'.
+        // Do not sweep or replay it; stale processing belongs to Decide expiry.
         const delivered = await this.lateAnswerHandler.deliverHumanAnswer(answered);
         const updated = await this.pendingDecisions.findById?.(answered.id);
         if (updated) this.changed(updated);
