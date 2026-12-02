@@ -57,19 +57,24 @@ export class LateDecisionAnswerHandler {
     const answers = this.validateAnswers(record, response.answers);
     if (!answers) throw new Error('Answer could not be recorded.');
     const actor = record.answeredBy ?? { kind: 'human' as const };
+    // A workflow already paused on its own decision resumes through WorkflowDecisionResumer.
+    // Keep its existing mailbox claim instead of adding a second independent chat turn.
+    const workflowExecutionId = record.payload?.workflowExecutionId;
+    const workflowResume = Boolean(record.payload?.workflowHumanInput && typeof workflowExecutionId === 'string' && workflowExecutionId);
     const answerText = answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ');
     const envelope = `[Decision answered by ${ this.answererLabels.label(actor) ?? 'agent' }]\n${ record.title }\n${ answerText }`;
     const asker = await this.decisions.taskForThread?.(record.conversationId);
     const jobId = record.payload?.askerJobId ?? asker?.jobId;
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
     const delegated = jobId && Number.isInteger(taskIndex) && taskIndex >= 0 ? { jobId: String(jobId), taskIndex } : undefined;
-    if (delegated && actor.kind === 'agent') return this.handleJobAnswer(record, answers, envelope, delegated.jobId, taskIndex, asker);
+    if (delegated && (actor.kind === 'agent' || workflowResume)) return this.handleJobAnswer(record, answers, envelope, delegated.jobId, taskIndex, asker);
     const conversation = delegated || await this.conversations.find(record.conversationId);
     if (!conversation) {
       return { settled: true, conversationId: record.conversationId, late: true, closed: true, reason: 'The original chat is no longer available. Your request is still here; dismiss it when you no longer need it.' };
     }
-    if (actor.kind === 'human') return this.handleHumanChatAnswer(record, answers, delegated, asker);
-    const queued = await this.decisions.queueLateAnswer(record, answers, envelope);
+    if (actor.kind === 'human' && !workflowResume) return this.handleHumanChatAnswer(record, answers, delegated, asker);
+    const body = actor.kind === 'human' ? `My answers to your earlier question "${ record.title }": ${ answerText }` : envelope;
+    const queued = await this.decisions.queueLateAnswer(record, answers, body);
     if (!queued) {
       const existing = await this.decisions.findById(record.id);
       if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, actor, answers)) return { settled: true, conversationId: record.conversationId, late: true, reason: existing.answerDelivery === 'unavailable' ? 'The answer is recorded, but its original asker is no longer available.' : 'Answer queued in the original chat.' };

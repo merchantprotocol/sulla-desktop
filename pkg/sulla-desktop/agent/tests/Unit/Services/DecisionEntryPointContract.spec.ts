@@ -292,13 +292,8 @@ class DecisionStore {
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))),
     latestBlockerForTask: vi.fn(async() => undefined),
     findConversation: vi.fn(async(id: string) => ({ id })),
-    recordQuestionAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
-      const row = this.rows.get(record.id);
-      if (!row || row.attention === 'answered') return undefined;
-      const next = { ...row, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: 'queued' as const };
-      this.rows.set(record.id, next);
-      return next;
-    }),
+    recordQuestionAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.recordAnswer(record, answers)),
+    queueLateAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.recordAnswer(record, answers)),
     markQuestionAnswerDelivered: vi.fn(async() => true),
   };
 
@@ -332,8 +327,8 @@ class DecisionStore {
     send: async(channel: string, message: unknown) => { if (!this.busUp) return false; this.sent.push({ channel, message }); return true },
   }));
 
-  /** Real mailbox handler for durable (inbox) question answers; the wake signal is local. */
-  readonly lateAnswers = new LateDecisionAnswerHandler(this.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true });
+  readonly answerBus = { send: vi.fn(async(_channel: string, _message: { type: string; data: Record<string, unknown> }) => true) };
+  readonly lateAnswers = new LateDecisionAnswerHandler(this.pending as any, { find: async(id: string) => ({ id }) }, this.answerBus);
 
   readonly service = new DecisionService(this.lateAnswers, {
     decisions:         this.repository as any,
@@ -344,6 +339,14 @@ class DecisionStore {
     cardWriter:        this.writer,
     cardBackfillStore: this.backfillStore,
   });
+
+  private recordAnswer(record: DecisionRecord, answers: DecisionRecord['answers']): DecisionRecord | undefined {
+    const row = this.rows.get(record.id);
+    if (!row || row.attention === 'answered') return undefined;
+    const next = { ...row, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: 'queued' as const };
+    this.rows.set(record.id, next);
+    return next;
+  }
 
   private transition(id: string, next: DecisionRecord): boolean {
     const row = this.rows.get(id);
@@ -648,6 +651,10 @@ describe('decision entry-point contract — (c) answering a workflow decision re
     expect(fromChat.settled).toBe(true);
     expect(fromDecide.settled).toBe(false);
     expect(resumes).toBe(1);
+    expect(store.answerBus.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', {
+      type: 'decision_answer_queued', data: { decisionId: id },
+    });
+    expect(store.pending.recordQuestionAnswer).not.toHaveBeenCalled();
     live.service = undefined;
   });
 });
