@@ -148,6 +148,8 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/conversations/ConversationServerPresenceHeartbeat.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationAgentDmGrouper.spec.ts',
     'pkg/sulla-desktop/pages/conversations/ConversationAgentDmStore.spec.ts',
+    // Vault startup fatal-reporting regression coverage.
+    'services/sulla-vault/test/StartupFailureReporter.spec.ts',
   ];
 }
 

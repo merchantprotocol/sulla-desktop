@@ -123,6 +123,10 @@ export interface E9UpstreamReply {
   status:   number;
   headers?: Record<string, string>;
   body?:    string | Buffer;
+  fragments?: readonly Buffer[];
+  termination?: 'abort' | 'hold';
+  onPartial?: () => void;
+  onDestroyed?: (error?: Error) => void;
 }
 
 class E9FakeIncomingMessage extends EventEmitter {
@@ -141,6 +145,7 @@ class E9FakeClientRequest extends EventEmitter {
   reusedSocket = false;
   destroyed = false;
   private readonly chunks: Buffer[] = [];
+  private onDestroyed?: (error?: Error) => void;
 
   constructor(
     private readonly upstream: E9FakeUpstream,
@@ -163,6 +168,7 @@ class E9FakeClientRequest extends EventEmitter {
   destroy(error?: Error): this {
     if (this.destroyed) return this;
     this.destroyed = true;
+    this.onDestroyed?.(error);
     if (error) setImmediate(() => this.emit('error', error));
     return this;
   }
@@ -179,12 +185,23 @@ class E9FakeClientRequest extends EventEmitter {
     };
     this.upstream.requests.push(record);
     const reply = this.upstream.replyFor(record);
+    this.onDestroyed = reply.onDestroyed;
     const body = reply.body === undefined ? Buffer.alloc(0) : Buffer.isBuffer(reply.body) ? reply.body : Buffer.from(reply.body);
     const response = new E9FakeIncomingMessage(reply.status, { ...(reply.headers ?? {}) });
     this.callback(response);
     setImmediate(() => {
       if (response.destroyed || this.destroyed) return;
-      if (body.length) response.emit('data', body);
+      for (const fragment of reply.fragments ?? [body]) {
+        if (response.destroyed || this.destroyed) return;
+        if (fragment.length) response.emit('data', fragment);
+      }
+      reply.onPartial?.();
+      if (reply.termination === 'hold') return;
+      if (reply.termination === 'abort') {
+        response.emit('error', new Error('Synthetic upstream connection aborted'));
+        response.emit('close');
+        return;
+      }
       setImmediate(() => {
         if (!response.destroyed && !this.destroyed) response.emit('end');
       });

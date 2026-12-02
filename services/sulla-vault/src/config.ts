@@ -72,9 +72,13 @@ export function loadConfig(): VaultConfig {
     throw new Error('SULLA_VAULT_CREDENTIAL_CACHE_ENABLED must be true, false, 1, or 0');
   }
   const credentialReadCacheEnabled = cacheEnabledText !== 'false' && cacheEnabledText !== '0';
+  const port = Number(process.env.SULLA_VAULT_PORT ?? 8787);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('SULLA_VAULT_PORT must be an integer between 1 and 65535');
+  }
   return {
     mode,
-    port:                       Number(process.env.SULLA_VAULT_PORT ?? 8787),
+    port,
     databaseUrl,
     databasePoolMax,
     databaseAcquireTimeoutMs,

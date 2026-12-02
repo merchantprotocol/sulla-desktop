@@ -30,6 +30,7 @@ export interface AgentMarketplaceManifest {
   manifestVersion: 1;
   metadata:        { slug: string; title: string; description: string; version: string; author?: string; marketplaceTemplateId?: string };
   spec: {
+    enabled?: boolean;
     agentAwareness?: boolean;
     provider?:   string;
     /** @deprecated Read for compatibility only; new manifests write modelSlot. */
@@ -205,6 +206,7 @@ export class AgentDefinitionService {
         ...(agent.marketplace_template_id ? { marketplaceTemplateId: agent.marketplace_template_id } : {}),
       },
       spec: {
+        enabled: agent.enabled,
         agentAwareness: agent.agent_awareness,
         ...(agent.provider ? { provider: agent.provider } : {}),
         ...(agent.model ? { model: agent.model } : {}),

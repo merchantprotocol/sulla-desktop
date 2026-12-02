@@ -10,6 +10,8 @@ import type { BrokerExecuteResponse } from '../contracts.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 
+const MAX_GITHUB_JSON_RESPONSE_BYTES = 5 * 1024 * 1024;
+
 export type BufferedResponseType = 'json' | 'text' | 'base64';
 
 export interface CredentialSafeBufferedBody {
@@ -19,6 +21,19 @@ export interface CredentialSafeBufferedBody {
 
 /** Validates and sanitizes bounded response bodies before the broker can return them. */
 export class CredentialBufferedResponseHandler {
+  /** Only verified GitHub REST/GraphQL JSON gets the larger buffered allowance. */
+  githubJsonLimit(operation: string, responseType: BufferedResponseType, response: IncomingMessage): number | undefined {
+    if ((operation === 'github.api' || operation === 'github.graphql') &&
+        responseType === 'json' && this.declaresJson(String(response.headers['content-type'] ?? ''))) {
+      return MAX_GITHUB_JSON_RESPONSE_BYTES;
+    }
+    return undefined;
+  }
+
+  private declaresJson(contentType: string): boolean {
+    return /^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json$/.test(contentType.split(';', 1)[0].trim().toLowerCase());
+  }
+
   process(
     bytes: Buffer,
     response: IncomingMessage,
@@ -26,6 +41,7 @@ export class CredentialBufferedResponseHandler {
     secrets: readonly string[],
     redactResponseBody: boolean,
     maxResponseBytes: number,
+    rejectJsonEcho = false,
   ): CredentialSafeBufferedBody {
     if (responseType === 'base64') {
       if (redactResponseBody && secrets.length > 0) {
@@ -44,7 +60,7 @@ export class CredentialBufferedResponseHandler {
 
     const contentType = String(response.headers['content-type'] ?? '');
     const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
-    const declaredJson = /^application\/(?:[a-z0-9!#$&^_.+-]+\+)?json$/.test(mediaType);
+    const declaredJson = this.declaresJson(contentType);
     const charset = /(?:^|;)\s*charset\s*=\s*["']?([^;"']+)/i.exec(contentType)?.[1]?.trim().toLowerCase();
     if (redactResponseBody && secrets.length > 0 && charset && !['utf-8', 'utf8'].includes(charset)) {
       throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing response charset cannot be inspected safely', 'upstream_charset_unsupported');
@@ -63,10 +79,11 @@ export class CredentialBufferedResponseHandler {
     let scrubbedJson = false;
     try {
       raw = shouldInspectJson
-        ? BrokerCredentialFields.scrubJsonResponse(upstream, secrets, maxResponseBytes)
+        ? BrokerCredentialFields.scrubJsonResponse(upstream, secrets, maxResponseBytes, rejectJsonEcho)
         : redactResponseBody ? BrokerCredentialFields.redact(upstream, [...secrets]) : upstream;
       scrubbedJson = shouldInspectJson;
-    } catch {
+    } catch (error) {
+      if (error instanceof LocalVaultError && error.reason === 'upstream_echoed_credential') throw error;
       throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing JSON response could not be inspected safely', 'response_uninspectable');
     }
     if (inspectBody && !scrubbedJson && !['text/plain', ''].includes(mediaType)) {
@@ -79,6 +96,7 @@ export class CredentialBufferedResponseHandler {
     const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
     const headers: Record<string, string> = {};
     for (const [name, value] of Object.entries(response.headers)) {
+      if (rejectJsonEcho && (name === 'transfer-encoding' || name === 'trailer')) continue;
       if (blockedResponseHeaders.test(name) || typeof value !== 'string' || BrokerCredentialFields.redact(name, [...secrets]) !== name) continue;
       if (redactResponseBody && secrets.length > 0 && BrokerCredentialFields.hasUnsupportedTextEncoding(value)) continue;
       headers[name] = BrokerCredentialFields.redact(value, [...secrets]);
