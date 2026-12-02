@@ -184,6 +184,17 @@ describe('PluginBridgeController storage', () => {
     await h.call('view-a', 'storage.set', { key: 'almost', value: 'y'.repeat(1024 * 1024 - 64) });
     expect(await h.call('view-a', 'storage.get', { key: 'almost' })).toHaveLength(1024 * 1024 - 64);
   });
+
+  // risk: availability — deeply nested bridge values are rejected before recursive serialization.
+  it('rejects over-depth values without changing stored data', async() => {
+    const h = await setup();
+    await h.call('view-a', 'storage.set', { key: 'stable', value: 'kept' });
+    let deep: unknown = 'leaf';
+    for (let depth = 0; depth < 70; depth++) deep = { next: deep };
+    expect(await h.code('view-a', 'storage.set', { key: 'deep', value: deep as any })).toBe('invalid_params');
+    expect(await h.call('view-a', 'storage.get', { key: 'deep' })).toBeNull();
+    expect(await h.call('view-a', 'storage.get', { key: 'stable' })).toBe('kept');
+  });
 });
 
 describe('PluginBridgeController non-chat views (Amendment 3)', () => {
