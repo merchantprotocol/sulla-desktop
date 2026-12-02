@@ -134,6 +134,36 @@ describe('createAgentContainer', () => {
     await expect(createAgentContainer(runtime, { ...spec, name }, birthForTest())).rejects.toBe(abort);
   });
 
+  // risk: token freshness — a conflict retry must not release and requeue its slot after spec credentials were minted.
+  it('retains the admitted slot across a delayed create-conflict retry', async() => {
+    const name = 'sulla-agent-chat-delayed-conflict-0';
+    const grant = { reservationId: 'held-slot' };
+    const admission = {
+      acquire: vi.fn(async() => grant),
+      bindContainer: vi.fn(async() => {}),
+      release: vi.fn(async() => {}),
+      releaseContainerReservation: vi.fn(async() => {}),
+    };
+    let finishRemove!: () => void;
+    const runtime = {
+      create: vi.fn().mockRejectedValueOnce(new Error('Conflict. name already in use')).mockResolvedValueOnce('replacement-id'),
+      inspect: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ Id: 'stale-id', Name: `/${ name }`, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      remove: vi.fn(() => new Promise<void>(resolve => { finishRemove = resolve })),
+    } as any;
+    const birth = { ...birthForTest(), admission } as any;
+    const containerSpec = { ...spec, name, env: { SULLA_API_TOKEN: 'issued-after-admission' } };
+    const starting = createAgentContainer(runtime, containerSpec, birth);
+    await vi.waitFor(() => expect(runtime.remove).toHaveBeenCalledOnce());
+    expect(admission.acquire).toHaveBeenCalledOnce();
+    expect(admission.release).not.toHaveBeenCalled();
+
+    finishRemove();
+    await expect(starting).resolves.toBe('replacement-id');
+    expect(admission.acquire).toHaveBeenCalledOnce();
+    expect(admission.release).not.toHaveBeenCalled();
+    expect(runtime.create).toHaveBeenNthCalledWith(2, containerSpec);
+  });
+
   // risk: lifecycle ownership — a concurrent birth must not remove a same-name container between create and start.
   it('holds the same-name lease through start and does not treat an owned created container as abandoned', async() => {
     const name = 'sulla-agent-chat-created-owner-0';

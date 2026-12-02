@@ -808,11 +808,13 @@ async function createContainerOnce(
 
     return dockerId;
   } catch (error) {
+    const retryNameConflict = !dockerId && /conflict|already in use/i.test((error as Error)?.message ?? String(error));
+    if (retryNameConflict) birth.preAdmittedGrant = grant;
     if (dockerId) {
       await removeAgentContainer(runtime, dockerId, spec.name, 'container-birth-aborted', 'createAgentContainerLifecycle').catch(() => {});
     }
     if (bound && dockerId) await birth.admission.releaseContainerReservation(dockerId).catch(() => {});
-    await birth.admission.release(grant.reservationId).catch(() => {});
+    if (!retryNameConflict) await birth.admission.release(grant.reservationId).catch(() => {});
 
     throw error;
   }
