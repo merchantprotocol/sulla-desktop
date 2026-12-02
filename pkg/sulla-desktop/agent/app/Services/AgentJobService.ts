@@ -93,6 +93,7 @@ boundJobList(allJobs: AgentJob[], limit: number, includeFinished: boolean): Agen
  * history, never the unbounded durable table.
  */
 async getJobsForList(limit = 25, includeFinished = true): Promise<AgentJob[]> { return this.states.list(limit, includeFinished); }
+async getLiveJobsForRoster(): Promise<AgentJob[]> { return this.states.jobsForRoster(); }
 async runningWorkerCount(): Promise<number> { return this.repository.countRunningNonTabTasks(); }
 async budgetWorkerCount(): Promise<number> { return this.repository.countBudgetWorkers(); }
 

@@ -202,6 +202,7 @@ export const stopJobCascade = (...args: Parameters<typeof agentJobProvider.servi
 export const getJob = (...args: Parameters<typeof agentJobProvider.service.getJob>) => agentJobProvider.service.getJob(...args);
 export const boundJobList = (...args: Parameters<typeof agentJobProvider.service.boundJobList>) => agentJobProvider.service.boundJobList(...args);
 export const getJobsForList = (...args: Parameters<typeof agentJobProvider.service.getJobsForList>) => agentJobProvider.service.getJobsForList(...args);
+export const getLiveJobsForRoster = (...args: Parameters<typeof agentJobProvider.service.getLiveJobsForRoster>) => agentJobProvider.service.getLiveJobsForRoster(...args);
 export const getRunningWorkerCount = () => agentJobProvider.service.runningWorkerCount();
 export const getBudgetWorkerCount = () => agentJobProvider.service.budgetWorkerCount();
 export const parkJobTask = (...args: Parameters<typeof agentJobProvider.service.parkJobTask>) => agentJobProvider.service.parkJobTask(...args);

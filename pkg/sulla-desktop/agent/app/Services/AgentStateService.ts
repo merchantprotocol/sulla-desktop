@@ -17,6 +17,8 @@ export interface AgentStateStore {
   resultTrackingForParentThread?(owner: string): Promise<ResultActivityRecord[]>;
   /** Running/parked jobs only (bounded working set). Optional so test doubles may omit it. */
   liveJobs?(): Promise<AgentJob[]>;
+  /** Compact running/parked roster projection; unlike UI lists it retains dismissed live jobs. */
+  jobsForRoster?(): Promise<AgentJob[]>;
   jobsForParentThread?(parentThreadId: string): Promise<AgentJob[]>;
   lineageForParentThread?(parentThreadId: string, limit?: number): Promise<AgentJob[]>;
   job(jobId: string): Promise<AgentJob | undefined>;
@@ -69,6 +71,7 @@ export class AgentStateService {
   /** Presentation snapshots stay hot until the existing durable-write event advances this instance. */
   private readonly listSnapshots = new Map<string, { writeVersion: number; jobs: AgentJob[] }>();
   private readonly projectionSnapshots = new Map<string, { writeVersion: number; expiresAt: number; jobs: AgentJob[] }>();
+  private rosterSnapshot?: { writeVersion: number; jobs: AgentJob[] };
 
   constructor(private readonly store: AgentStateStore, private readonly cache: AgentStateCache, now: () => number = Date.now,
     private readonly mutations = new AgentJobMutationQueue(), private readonly failures?: AgentJobFailureObserver) {
@@ -188,6 +191,18 @@ export class AgentStateService {
       .filter(job => !['running', 'parked'].includes(job.status))
       .reduce((expiry, job) => Math.min(expiry, (job.finishedAt ?? job.createdAt) + boundedRecentMs), Number.POSITIVE_INFINITY);
     if (this.writeVersion === readVersion) this.rememberProjection(cacheKey, jobs, nextExpiry, readVersion);
+    return this.cloneJobs(jobs);
+  }
+
+  /** Bounded compact live task ownership for the turn roster, including dismissed live jobs. */
+  async jobsForRoster(): Promise<AgentJob[]> {
+    await this.ready();
+    if (this.rosterSnapshot?.writeVersion === this.writeVersion) return this.cloneJobs(this.rosterSnapshot.jobs);
+    const readVersion = this.writeVersion;
+    if (!this.store.jobsForRoster) throw new Error('Compact live roster read is unavailable');
+    const compact = await this.store.jobsForRoster();
+    const jobs = compact.map(job => this.withDerivedStatus(job));
+    if (this.writeVersion === readVersion) this.rosterSnapshot = { writeVersion: readVersion, jobs: this.cloneJobs(jobs) };
     return this.cloneJobs(jobs);
   }
   async job(jobId: string): Promise<AgentJob | undefined> { await this.ready(); return this.loadJob(jobId); }

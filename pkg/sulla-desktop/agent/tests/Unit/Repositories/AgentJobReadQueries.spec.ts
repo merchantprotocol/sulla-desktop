@@ -95,4 +95,21 @@ describe('AgentJobRepository read projections', () => {
     for (const sql of [runningCount, budgetCount]) expect(sql).not.toMatch(/\b(tasks|results)\b/i);
     capture.expectNoSelectStar();
   });
+
+  it('reads compact live roster ownership without filtering dismissed jobs or selecting results', async() => {
+    // risk: dismissed-but-running work disappears from the per-turn roster or large result JSON is hydrated.
+    const capture = new AgentJobSqlCapture();
+    const repository = new AgentJobRepository(capture.connection);
+
+    await repository.jobsForRoster();
+
+    const [roster] = capture.normalized();
+    expect(roster).toMatch(/FROM agent_jobs j WHERE j\.status IN \('running', 'parked'\)/);
+    expect(roster).toMatch(/LIMIT 1000/);
+    expect(roster).toContain('agent_job_tasks task WHERE task.job_id = j.job_id');
+    expect(roster).toContain("'[]'::jsonb AS results");
+    expect(roster).not.toMatch(/j\.results\b/);
+    expect(roster).not.toMatch(/dismissed_at\s+IS\s+NULL/i);
+    capture.expectNoSelectStar();
+  });
 });

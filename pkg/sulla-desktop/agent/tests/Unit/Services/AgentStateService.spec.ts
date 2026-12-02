@@ -106,6 +106,26 @@ describe('authoritative live agent state', () => {
     expect(boundedRead).toHaveBeenCalledTimes(2);
   });
 
+  it('reuses the compact live roster read without hiding dismissed active work', async() => {
+    // risk: repeated per-turn ownership reads hit Postgres or omit dismissed jobs that are still running.
+    const original = job('dismissed-roster', [task({ threadId: 'dismissed-roster-thread', dismissed: true })], { dismissedAt: 9_000 });
+    const { states, store } = harness([original]);
+    const boundedRead = vi.fn(async() => [structuredClone(original)]);
+    store.jobsForRoster = boundedRead;
+    const unboundedRead = vi.spyOn(store, 'allJobs').mockRejectedValue(new Error('unfiltered job reads are forbidden'));
+    const listRead = vi.spyOn(store, 'jobsForList').mockRejectedValue(new Error('dismiss-filtered list reads are forbidden'));
+
+    expect((await states.jobsForRoster())[0]).toMatchObject({ jobId: 'dismissed-roster', dismissedAt: 9_000 });
+    await states.jobsForRoster();
+    expect(boundedRead).toHaveBeenCalledTimes(1);
+    expect(unboundedRead).not.toHaveBeenCalled();
+    expect(listRead).not.toHaveBeenCalled();
+
+    await states.transition(original.jobId, 0, { status: 'parked' });
+    expect((await states.jobsForRoster())[0].tasks[0].status).toBe('parked');
+    expect(boundedRead).toHaveBeenCalledTimes(2);
+  });
+
   it('uses full task records rather than compact list rows during restart recovery', async() => {
     const original = job('recover-full', [task({ threadId: 'recover-thread' })]);
     const { states, store } = harness([original]);

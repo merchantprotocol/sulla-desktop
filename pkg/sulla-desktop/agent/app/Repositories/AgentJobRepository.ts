@@ -295,6 +295,21 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   /** Compact active work for operational callers that do not need durable history or result payloads. */
   async activeJobs(): Promise<AgentJob[]> { return this.jobsForList(1, false) }
 
+  /**
+   * Per-turn roster ownership only needs live task identity and status. Unlike the
+   * user-facing list, dismissed jobs remain visible while their tasks are live.
+   */
+  async jobsForRoster(): Promise<AgentJob[]> {
+    const rows = await this.connection.select(`SELECT j.job_id, j.status, j.created_at, j.finished_at,
+      j.task_count, j.parent_thread_id, j.parent_agent_id, j.dismissed_at, '[]'::jsonb AS results,
+      COALESCE((SELECT jsonb_agg(jsonb_build_object(
+        'agentId', task.agent_id, 'label', task.label, 'threadId', task.thread_id, 'status', task.task_status
+      ) ORDER BY task.task_index) FROM agent_job_tasks task WHERE task.job_id = j.job_id), '[]'::jsonb) AS tasks
+      FROM agent_jobs j WHERE j.status IN ('running', 'parked')
+      ORDER BY j.created_at DESC LIMIT 1000`);
+    return rows.map(row => this.map(row));
+  }
+
   /** Equivalent to the raw task count used by budget/status, without hydrating job/task JSON. */
   async countRunningNonTabTasks(): Promise<number> {
     const row = await this.connection.first(`SELECT count(*)::int AS count
