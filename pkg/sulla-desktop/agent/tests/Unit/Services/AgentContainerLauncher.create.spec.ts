@@ -18,7 +18,7 @@ vi.mock('node:child_process', async(importActual) => {
     },
   };
 });
-import { acquireAgentContainerNameLease, createAgentContainer, GuestDockerRuntimeDriver, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer } from '../../../services/AgentContainerLauncher';
+import { acquireAgentContainerNameLease, assertAgentContainerCapabilityFresh, createAgentContainer, GuestDockerRuntimeDriver, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer, startAgentContainerWithFreshCapability } from '../../../services/AgentContainerLauncher';
 
 const spec = { name: 'sulla-agent-chat-test-0', image: 'agent-image' } as any;
 const oldId = 'a'.repeat(64);
@@ -45,6 +45,21 @@ describe('createAgentContainer', () => {
     expect(runGuestExec).toHaveBeenCalledExactlyOnceWith([
       'docker', 'ps', '--quiet', '--no-trunc', '--filter', 'label=com.sulla.workload=agent',
     ], undefined, { timeoutMs: 5_000 });
+  });
+
+  // risk: slot lease — a stalled Docker inspection in the conflict-retry path must not hold the same-name lease forever.
+  it('bounds a hung Docker inspect before retrying a name conflict', async() => {
+    vi.useFakeTimers();
+    try {
+      const runGuestExec = vi.fn(() => new Promise<{ stdout: string; stderr: string }>(() => {}));
+      const runtime = new GuestDockerRuntimeDriver(runGuestExec as any);
+      const inspection = runtime.inspect(spec.name);
+      const rejected = expect(inspection).rejects.toMatchObject({ name: 'AgentLaunchError', retryable: true });
+      await vi.advanceTimersByTimeAsync(15_000);
+
+      await rejected;
+      expect(runGuestExec).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers() }
   });
 
   it('removes an untracked owned container and retries a name conflict once', async() => {
@@ -150,18 +165,39 @@ describe('createAgentContainer', () => {
       inspect: vi.fn().mockResolvedValueOnce(undefined).mockResolvedValue({ Id: 'stale-id', Name: `/${ name }`, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
       remove: vi.fn(() => new Promise<void>(resolve => { finishRemove = resolve })),
     } as any;
-    const birth = { ...birthForTest(), admission, preAdmittedGrant: grant } as any;
+    let nowMs = Date.now();
+    const expiresAt = Math.floor((nowMs + 90_000) / 1000);
+    const birth = {
+      ...birthForTest(), admission, preAdmittedGrant: grant,
+      assertCredentialsFresh: () => assertAgentContainerCapabilityFresh(expiresAt, nowMs),
+    } as any;
     const containerSpec = { ...spec, name, env: { SULLA_API_TOKEN: 'issued-after-admission' } };
     const starting = createAgentContainer(runtime, containerSpec, birth);
     await vi.waitFor(() => expect(runtime.remove).toHaveBeenCalledOnce());
     expect(admission.acquire).not.toHaveBeenCalled();
     expect(admission.release).not.toHaveBeenCalled();
 
+    nowMs += 31_000;
     finishRemove();
-    await expect(starting).resolves.toBe('replacement-id');
+    await expect(starting).rejects.toMatchObject({
+      name: 'AgentLaunchError', retryable: true, message: expect.stringMatching(/credentials are about to expire/),
+    });
     expect(admission.acquire).not.toHaveBeenCalled();
     expect(admission.release).not.toHaveBeenCalled();
-    expect(runtime.create).toHaveBeenNthCalledWith(2, containerSpec);
+    expect(runtime.create).toHaveBeenCalledTimes(1);
+  });
+
+  // risk: credential egress — a delayed conflict retry may never boot with a token inside the 60-second safety margin.
+  it('does not invoke Docker start after a conflict retry consumes the credential safety margin', async() => {
+    let nowMs = Date.now();
+    const expiresAt = Math.floor((nowMs + 90_000) / 1000);
+    const start = vi.fn(async() => {});
+    nowMs += 31_000;
+
+    await expect(startAgentContainerWithFreshCapability(
+      () => assertAgentContainerCapabilityFresh(expiresAt, nowMs), start,
+    )).rejects.toMatchObject({ name: 'AgentLaunchError', retryable: true });
+    expect(start).not.toHaveBeenCalled();
   });
 
   // risk: lifecycle ownership — a concurrent birth must not remove a same-name container between create and start.
