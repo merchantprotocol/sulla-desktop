@@ -57,7 +57,7 @@ type CapturedComponents = {
   messages: string;
   inlinePromptInInput: boolean;
   toolSchema: string;
-  toolNames: string[];
+  toolIdentities: string[];
   metadata: string | null;
 };
 
@@ -149,13 +149,10 @@ class RequestPrefixProjector {
       throw new Error(`unsupported provider request schema; present=${ present }`);
     }
 
-    const toolNames = rawTools.map(tool => {
-      if (!tool || typeof tool !== 'object' || typeof (tool as Record<string, unknown>).name !== 'string') {
-        throw new Error('unsupported provider tool schema');
-      }
-      return (tool as Record<string, unknown>).name as string;
-    });
-    if (!toolNames.some(name => name.includes('synthetic_probe'))) throw new Error('synthetic MCP tool missing from request');
+    const toolIdentities = rawTools.map(tool => this.classifyTool(tool));
+    if (!toolIdentities.some(identity => identity.startsWith('function:') && identity.includes('synthetic_probe'))) {
+      throw new Error('synthetic MCP tool missing from request');
+    }
 
     const system = JSON.stringify(systemField);
     const messages = JSON.stringify(messagesField);
@@ -173,10 +170,37 @@ class RequestPrefixProjector {
       system,
       messages,
       inlinePromptInInput,
+      // Preserve every descriptor and field verbatim for exact prefix comparison.
       toolSchema: JSON.stringify(rawTools),
-      toolNames,
+      toolIdentities,
       metadata,
     };
+  }
+
+  private classifyTool(tool: unknown): string {
+    const shapeType = (value: unknown): string => {
+      if (value === undefined) return 'missing';
+      if (value === null) return 'null';
+      if (Array.isArray(value)) return 'array';
+      return typeof value;
+    };
+    const reject = (): never => {
+      const itemType = tool === null ? 'null' : Array.isArray(tool) ? 'array' : typeof tool;
+      const descriptor = tool && typeof tool === 'object' && !Array.isArray(tool)
+        ? tool as Record<string, unknown>
+        : {};
+      throw new Error(`unsupported provider tool schema; shape=item_${ itemType }_type_${ shapeType(descriptor.type) }_name_${ shapeType(descriptor.name) }`);
+    };
+
+    if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return reject();
+    const descriptor = tool as Record<string, unknown>;
+    if (descriptor.type === undefined || descriptor.type === 'function') {
+      if (typeof descriptor.name !== 'string' || descriptor.name.length === 0) return reject();
+      return `function:${ descriptor.name }`;
+    }
+    if (typeof descriptor.type !== 'string' || descriptor.type.length === 0 ||
+      (descriptor.name !== undefined && typeof descriptor.name !== 'string')) return reject();
+    return `non_function:${ descriptor.type }`;
   }
 
   compare(first: CapturedComponents, second: CapturedComponents): SafeDiff {
@@ -187,7 +211,7 @@ class RequestPrefixProjector {
 
     if (first.inlinePromptInInput !== second.inlinePromptInInput) categories.add('request_schema');
     if (first.model !== second.model) categories.add('model');
-    if (first.toolNames.join('\0') !== second.toolNames.join('\0')) categories.add('tool_order_or_set');
+    if (first.toolIdentities.join('\0') !== second.toolIdentities.join('\0')) categories.add('tool_order_or_set');
     else if (first.toolSchema !== second.toolSchema) categories.add('tool_schema');
     if (first.metadata !== second.metadata) categories.add('metadata');
     return {
@@ -274,6 +298,11 @@ class LoopbackProviderReceiver {
     const capture = this.pending;
     const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
     const expectedPath = capture?.provider === 'claude-code' ? '/v1/messages' : '/v1/responses';
+    if (capture?.provider === 'claude-code' && request.method === 'HEAD' && path.startsWith('/api/')) {
+      request.resume();
+      response.writeHead(204, { allow: 'HEAD' }).end();
+      return;
+    }
     if (capture?.provider === 'claude-code' && request.method === 'POST' && path === '/v1/messages/count_tokens') {
       await this.replyToTokenCountRequest(request, response);
       return;
@@ -755,6 +784,8 @@ class StartupRequestCaptureSuite {
       return `unsupported_endpoint_${ endpointShape[1] }_${ endpointShape[2] }`;
     }
     if (message.includes('unsupported provider request schema')) return 'unsupported_request_schema';
+    const toolShape = message.match(/unsupported provider tool schema; shape=([a-z_]+)/);
+    if (toolShape) return `unsupported_tool_schema_${ toolShape[1] }`;
     if (message.includes('unsupported provider tool schema')) return 'unsupported_tool_schema';
     if (message.includes('unsupported provider metadata schema')) return 'unsupported_metadata_schema';
     if (message.includes('synthetic MCP tool missing')) return 'synthetic_mcp_tool_missing';
@@ -868,10 +899,54 @@ describe('synthetic Codex inline-input projection', () => {
     expect(first.messages).toBe(JSON.stringify(input));
     expect(projector.compare(first, second).changedCategories).toContain('request_input');
   });
+
+  it('classifies non-function descriptors and compares their complete raw schemas', () => {
+    // risk: cache-prefix evidence — built-in tools must not be dropped just because they have no function name.
+    const projector = new RequestPrefixProjector();
+    const input = [
+      { type: 'message', role: 'developer', content: 'SYNTHETIC_AGENT_PROMPT_SENTINEL' },
+      { type: 'message', role: 'user', content: 'SYNTHETIC_USER_REQUEST_SENTINEL' },
+    ];
+    const firstTools = [
+      { type: 'function', name: 'synthetic_probe', description: 'Harmless synthetic MCP probe.' },
+      { type: 'web_search_preview' },
+    ];
+    const secondTools = [
+      { type: 'function', name: 'synthetic_probe', description: 'Harmless synthetic MCP probe.' },
+      { type: 'web_search_preview', search_context_size: 'medium' },
+    ];
+    const first = projector.project('codex', '/synthetic/workspace', {
+      model: 'synthetic-model', input, tools: firstTools,
+    });
+    const second = projector.project('codex', '/synthetic/workspace', {
+      model: 'synthetic-model', input, tools: secondTools,
+    });
+
+    expect(first.toolIdentities).toEqual(['function:synthetic_probe', 'non_function:web_search_preview']);
+    expect(first.toolSchema).toBe(JSON.stringify(firstTools));
+    expect(projector.compare(first, second).changedCategories).toContain('tool_schema');
+  });
+
+  it('rejects malformed function descriptors and requires the synthetic MCP function', () => {
+    // risk: synthetic-fixture integrity — malformed or absent functions cannot masquerade as MCP evidence.
+    const projector = new RequestPrefixProjector();
+    const input = [
+      { type: 'message', role: 'developer', content: 'SYNTHETIC_AGENT_PROMPT_SENTINEL' },
+      { type: 'message', role: 'user', content: 'SYNTHETIC_USER_REQUEST_SENTINEL' },
+    ];
+    const project = (tools: unknown[]) => projector.project('codex', '/synthetic/workspace', {
+      model: 'synthetic-model', input, tools,
+    });
+
+    expect(() => project([{ type: 'function' }])).toThrow('unsupported provider tool schema');
+    expect(() => project([{ type: 'web_search_preview', name: 7 }, { name: 'synthetic_probe' }]))
+      .toThrow('unsupported provider tool schema');
+    expect(() => project([{ type: 'web_search_preview' }])).toThrow('synthetic MCP tool missing from request');
+  });
 });
 
 describe('synthetic provider ancillary routes', () => {
-  it('answers token-count preflight without consuming the first model request capture', async() => {
+  it('answers token-count and API HEAD preflights without consuming the first model request capture', async() => {
     // risk: provider request evidence — ancillary traffic must not replace the first prompt-bearing request.
     const receiver = new LoopbackProviderReceiver();
     await receiver.start();
@@ -887,6 +962,9 @@ describe('synthetic provider ancillary routes', () => {
       });
       expect(tokenCount.status).toBe(200);
       expect(await tokenCount.json()).toEqual({ input_tokens: 1 });
+
+      const apiHeadProbe = await fetch(`${ baseUrl }/api/health`, { method: 'HEAD' });
+      expect(apiHeadProbe.status).toBe(204);
 
       const oversizedTokenCount = await fetch(`${ baseUrl }/v1/messages/count_tokens`, {
         method: 'POST',
@@ -911,6 +989,27 @@ describe('synthetic provider ancillary routes', () => {
       expect(capture.provider).toBe('claude-code');
       expect(capture.system).toContain('SYNTHETIC_AGENT_PROMPT_SENTINEL');
       expect(capture.messages).toContain('SYNTHETIC_USER_REQUEST_SENTINEL');
+    } finally {
+      await receiver.close();
+    }
+  });
+
+  it('rejects a Claude API POST alias rather than treating it as the exact model endpoint', async() => {
+    // risk: provider request evidence — only POST /v1/messages may settle the Claude inference capture.
+    const receiver = new LoopbackProviderReceiver();
+    await receiver.start();
+    const pending = receiver.waitFor('claude-code', '/synthetic/workspace');
+    void pending.catch(() => undefined);
+
+    try {
+      const alias = await fetch(`${ receiver.baseUrl('claude-code') }/api/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'synthetic-model', system: 'synthetic', messages: [], tools: [] }),
+      });
+
+      expect(alias.status).toBe(403);
+      await expect(pending).rejects.toThrow('unsupported endpoint; route=api_v1_messages; method=post');
     } finally {
       await receiver.close();
     }
