@@ -1,0 +1,150 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { StartupMemoryFormatter } from './StartupMemoryFormatter';
+import type {
+  StartupMemoryLogEvent,
+  StartupMemoryLogger,
+  StartupMemoryScope,
+  StartupMemorySnapshot,
+  StartupMemorySnapshotKey,
+  StartupMemorySnapshotLayer,
+  StartupMemorySnapshotStore,
+} from './StartupMemoryLayers';
+
+/** Scoped persistent snapshots plus an instance-local single-flight map. */
+export class StartupMemorySnapshotService {
+  private readonly inFlight = new Map<string, Promise<StartupMemorySnapshot>>();
+
+  constructor(
+    private readonly store: StartupMemorySnapshotStore,
+    private readonly logger: StartupMemoryLogger,
+    private readonly formatter: StartupMemoryFormatter,
+    private readonly maxBytes: number,
+  ) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new RangeError('maxSnapshotBytes must be a positive integer');
+  }
+
+  async getOrCreate(key: StartupMemorySnapshotKey, generate: () => Promise<Omit<StartupMemorySnapshot, 'key'>>): Promise<StartupMemorySnapshot> {
+    if (!key.ownerId.trim() || !key.agentId.trim() || !key.period.trim()) {
+      this.writeLog({ layer: key.layer, outcome: 'snapshot_rejected' });
+      return this.empty(key);
+    }
+    const cacheKey = this.keyId(key);
+    const pending = this.inFlight.get(cacheKey);
+    if (pending) return this.copy(await pending);
+
+    const request = this.loadOrGenerate(key, generate);
+    this.inFlight.set(cacheKey, request);
+    try {
+      return this.copy(await request);
+    } finally {
+      if (this.inFlight.get(cacheKey) === request) this.inFlight.delete(cacheKey);
+    }
+  }
+
+  private async loadOrGenerate(key: StartupMemorySnapshotKey, generate: () => Promise<Omit<StartupMemorySnapshot, 'key'>>): Promise<StartupMemorySnapshot> {
+    try {
+      const stored = await this.store.read(key);
+      if (stored) {
+        if (this.isValid(stored, key)) {
+          this.writeLog({ layer: key.layer, outcome: 'snapshot_hit' });
+          return this.copy(stored);
+        }
+        this.writeLog({ layer: key.layer, outcome: 'snapshot_rejected' });
+      }
+    } catch {
+      this.writeLog({ layer: key.layer, outcome: 'snapshot_read_failed' });
+    }
+
+    let candidate: StartupMemorySnapshot;
+    try {
+      const generated = await generate();
+      if (typeof generated.text !== 'string' || !Array.isArray(generated.rules)) throw new TypeError('Invalid generated snapshot');
+      const rules = this.formatter.canonicalRules(generated.rules);
+      if (this.formatter.utf8Bytes(generated.text) + this.formatter.utf8Bytes(JSON.stringify(rules)) > this.maxBytes) {
+        this.writeLog({ layer: key.layer, outcome: 'snapshot_too_large' });
+        return await this.lastGoodOrEmpty(key);
+      }
+      candidate = { key: { ...key }, text: generated.text, rules };
+    } catch {
+      this.writeLog({ layer: key.layer, outcome: 'snapshot_generation_failed' });
+      return await this.lastGoodOrEmpty(key);
+    }
+
+    try {
+      await this.store.write(this.copy(candidate));
+      this.writeLog({ layer: key.layer, outcome: 'snapshot_generated' });
+      return candidate;
+    } catch {
+      this.writeLog({ layer: key.layer, outcome: 'snapshot_write_failed' });
+      const lastGood = await this.lastGoodOrEmpty(key);
+      return lastGood.text ? lastGood : candidate;
+    }
+  }
+
+  private async lastGoodOrEmpty(key: StartupMemorySnapshotKey): Promise<StartupMemorySnapshot> {
+    try {
+      const snapshot = await this.store.readLastGood({ ownerId: key.ownerId, agentId: key.agentId }, key.layer);
+      if (snapshot && this.isValidLastGood(snapshot, key)) {
+        this.writeLog({ layer: key.layer, outcome: 'last_good_used' });
+        return this.copy(snapshot);
+      }
+    } catch {
+      this.writeLog({ layer: key.layer, outcome: 'snapshot_read_failed' });
+    }
+    this.writeLog({ layer: key.layer, outcome: 'last_good_unavailable' });
+    return this.empty(key);
+  }
+
+  private isValid(snapshot: StartupMemorySnapshot, expected: StartupMemorySnapshotKey): boolean {
+    return this.sameKey(snapshot.key, expected) && this.hasBoundedContent(snapshot);
+  }
+
+  private isValidLastGood(snapshot: StartupMemorySnapshot, expected: StartupMemorySnapshotKey): boolean {
+    return snapshot.key.layer === expected.layer
+      && snapshot.key.ownerId === expected.ownerId
+      && snapshot.key.agentId === expected.agentId
+      && Boolean(snapshot.key.period.trim())
+      && this.hasBoundedContent(snapshot);
+  }
+
+  private hasBoundedContent(snapshot: StartupMemorySnapshot): boolean {
+    if (typeof snapshot.text !== 'string' || !Array.isArray(snapshot.rules)) return false;
+    const canonical = this.formatter.canonicalRules(snapshot.rules);
+    return this.formatter.utf8Bytes(snapshot.text) + this.formatter.utf8Bytes(JSON.stringify(canonical)) <= this.maxBytes
+      && canonical.length === snapshot.rules.length && canonical.every((rule, index) => {
+      const stored = snapshot.rules[index];
+      return rule.id === stored.id && rule.revision === stored.revision && rule.text === stored.text;
+    });
+  }
+
+  private sameKey(left: StartupMemorySnapshotKey, right: StartupMemorySnapshotKey): boolean {
+    return left.layer === right.layer
+      && left.ownerId === right.ownerId
+      && left.agentId === right.agentId
+      && left.period === right.period;
+  }
+
+  private keyId(key: StartupMemorySnapshotKey): string {
+    return JSON.stringify([key.layer, key.ownerId, key.agentId, key.period]);
+  }
+
+  private empty(key: StartupMemorySnapshotKey): StartupMemorySnapshot {
+    return { key: { ...key }, text: '', rules: [] };
+  }
+
+  private copy(snapshot: StartupMemorySnapshot): StartupMemorySnapshot {
+    return {
+      key: { ...snapshot.key },
+      text: snapshot.text,
+      rules: snapshot.rules.map(rule => ({ ...rule })),
+    };
+  }
+
+  private writeLog(event: StartupMemoryLogEvent): void {
+    try { this.logger.write(event) } catch { /* logging never changes fail-open behavior */ }
+  }
+}
