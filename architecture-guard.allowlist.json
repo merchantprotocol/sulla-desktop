@@ -3354,12 +3354,6 @@
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
     },
-    "pkg/sulla-desktop/window/vaultViewManager.ts": {
-      "rules": {
-        "long-file": 526
-      },
-      "reason": "Frozen 2026-11-29 (L1 ratchet, PO-approved): pre-existing file over the line limit; split into classes"
-    },
     "scripts/build-builtin-skills.mjs": {
       "rules": {
         "mutable-state": 1
