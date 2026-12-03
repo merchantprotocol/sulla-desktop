@@ -49,7 +49,7 @@ import { redisClient } from '../database/RedisClient';
 import type { ProviderCliBridgeLease } from '../../vault-broker';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
-import { normalizeClaudeLimitSnapshot, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import { normalizeClaudeLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
 import { buildEditPatch, buildWritePatch, type FilePatchInfo } from '../util/linePatch';
 import { RecallDedupe } from '../utils/recallDedupe';
 import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } from '../utils/steerChannel';
@@ -279,7 +279,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
 
   // conversationId → Claude session_id — in-memory cache backed by Redis.
   private sessions = new Map<string, string>();
-  private readonly usageRecorder = new UsageRecorder(line => perf.log(line));
+  private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
   private readonly recallDedupe = new RecallDedupe();
 
   // Routes background-task completions from held CLI processes back into
@@ -1772,7 +1772,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             this.usageRecorder.recordClaude(lastUsage, {
               runId:       options.state?.metadata?.runId,
               convId,
-              threadId:    capturedSessionId ?? existingSession,
+              threadId:    task?.threadId ?? options.state?.metadata?.threadId ?? convId,
+              sessionId:   capturedSessionId ?? existingSession,
               model:       parsed.model ?? this.getModel(),
               effort:      this.getEffort(),
               sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',

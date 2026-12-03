@@ -35,7 +35,7 @@ import { CodexToolEventEmitter } from './codexToolEvents';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import { CodexTurnOutcome } from './codexTurnOutcome';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
-import { normalizeCodexLimitSnapshot, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import { normalizeCodexLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
 import { resolveCodexExecutionAuth, type CodexExecutionAuth } from './codexExecutionAuth';
 import { graphBrowserControllerContext } from '../utils/graphBrowserController';
 import { RecallDedupe } from '../utils/recallDedupe';
@@ -154,7 +154,7 @@ const STEER_RESUME_NOTE = '[Steering message] The user sent the message below wh
 export class CodexService extends BaseLanguageModel {
   private readonly toolEventEmitter = new CodexToolEventEmitter();
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
-  private readonly usageRecorder = new UsageRecorder(line => perf.log(line));
+  private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
   override managesOwnLoop(): boolean {
     return true;
   }
@@ -1270,7 +1270,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             this.usageRecorder.recordCodex(lastUsage, {
               runId:      options.state?.metadata?.runId,
               convId,
-              threadId:   capturedSessionId ?? existingSession,
+              threadId:   task?.threadId ?? options.state?.metadata?.threadId ?? convId,
+              sessionId:  capturedSessionId ?? existingSession,
               model:      this.launchModel() || this.getModel(),
               effort:     this.getEffort(),
               sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
