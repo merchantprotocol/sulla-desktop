@@ -14,15 +14,15 @@ import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore
 import { MemoryHeartbeatStore } from '../../Support/MemoryHeartbeatStore';
 
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
-const mocks = vi.hoisted(() => ({ pending: vi.fn(async() => true), wake: vi.fn(async() => true) }));
+const mocks = vi.hoisted(() => ({ pending: vi.fn(async() => true), wake: vi.fn(async() => true), wakeChat: vi.fn(async() => true) }));
 vi.mock('@pkg/agent/services/AgentWaitServices', () => ({ agentWaitProvider: { repository: { pending: mocks.pending } } }));
 vi.mock('@pkg/agent/services/BackendGraphWebSocketService', () => ({
   BackendGraphWebSocketService: { isThreadExecutionOwned: () => false },
-  getBackendGraphWebSocketService: () => ({ wakeParkedAgent: mocks.wake }),
+  getBackendGraphWebSocketService: () => ({ wakeParkedAgent: mocks.wake, wakeChatHeartbeat: mocks.wakeChat }),
 }));
 
 describe('Desktop heartbeat composition', () => {
-  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(10_000); mocks.wake.mockClear() });
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(10_000); mocks.wake.mockClear(); mocks.wakeChat.mockClear() });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers() });
 
   it('shares one Desktop authority with the companion getter', () => {
@@ -62,5 +62,42 @@ describe('Desktop heartbeat composition', () => {
     await changed?.(parked as any, { ...parked, status: 'completed' } as any);
     vi.clearAllTimers();
     expect(await make().scheduler().read('task-thread')).toMatchObject({ enabled: false, actor: 'system' });
+  });
+
+  it('delivers to the authenticated thread when a historical or missing job link cannot be used', async() => {
+    // risk: stale linkage either rejects the caller or silently wakes a dead/sibling job task.
+    const callerThreads = ['closed-task-thread', 'missing-task-thread', 'unverified-task-thread', 'lookup-error-thread'];
+    const lookups = new Map([
+      ['closed-task-thread', { jobId: 'closed-job', taskIndex: 0, jobStatus: 'completed', taskStatus: 'completed' }],
+      ['missing-task-thread', null],
+      ['unverified-task-thread', { jobId: 'missing-job', taskIndex: 3, jobStatus: 'running', taskStatus: 'parked' }],
+    ]);
+    const getJob = vi.fn(async() => undefined);
+    const provider = new ChatHeartbeatServiceProvider({
+      records: new MemoryChatHeartbeatStore(), jobHeartbeats: new MemoryHeartbeatStore(), getJob,
+      taskForThread: async(threadId) => {
+        if (threadId === 'lookup-error-thread') throw new Error('synthetic lookup failure');
+        return lookups.get(threadId) ?? null;
+      },
+      hasRunningChildren: async() => false,
+    });
+
+    for (const threadId of callerThreads) {
+      const status = await provider.scheduler().configure(threadId, {
+        intervalMinutes: 5, message: `Check ${ threadId }`, setBy: 'agent',
+      }, () => provider.route(threadId, 'authenticated-caller-channel'));
+      expect(status.enabled).toBe(true);
+    }
+
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+
+    expect(mocks.wakeChat).toHaveBeenCalledTimes(callerThreads.length);
+    for (const threadId of callerThreads) {
+      expect(mocks.wakeChat).toHaveBeenCalledWith('authenticated-caller-channel', threadId,
+        expect.stringContaining(`Check ${ threadId }`), 5, expect.objectContaining({ canDispatch: expect.any(Function) }));
+      expect(await provider.scheduler().read(threadId)).toMatchObject({ enabled: true, intervalMinutes: 5 });
+    }
+    expect(mocks.wake).not.toHaveBeenCalled();
+    expect(getJob).toHaveBeenCalledTimes(1);
   });
 });

@@ -15,7 +15,7 @@ export class SetChatHeartbeatWorker extends ChatHeartbeatTool {
 
   protected async _validatedCall(input: { intervalMinutes?: number; message?: string }): Promise<ToolResponse> {
     try {
-      const { threadId, channel } = this.resolveThreadId();
+      const { threadId, channel } = this.resolveCaller();
       const service = chatHeartbeatProvider.scheduler();
       if (input.intervalMinutes === undefined) {
         return { successBoolean: true, responseString: this.report(await service.read(threadId)) };

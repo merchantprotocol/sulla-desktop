@@ -43,6 +43,21 @@ function firstCommand(result: string): string {
 }
 
 describe('browse_tools exact discovery', () => {
+  it('discovers read_heartbeat as a read-only chat command with no write options', async() => {
+    // risk: callers must find a distinct pure status tool instead of passing a write-shaped payload.
+    const result = await browse(buildWorker(idSource(new Set())), { category: 'chat' });
+    const command = result.split('\n').find(line => line.includes('sulla chat/read_heartbeat'));
+    const registry = registryWithAllTools();
+    const manifest = allToolManifests.find(entry => entry.category === 'chat' && entry.name === 'read_heartbeat');
+    const llmTool = await registry.convertToolToLLM('read_heartbeat');
+
+    expect(command).toBe("  sulla chat/read_heartbeat '{}'");
+    expect(manifest?.operationTypes).toEqual(['read']);
+    expect(manifest?.schemaDef).toEqual({});
+    expect(llmTool.function.parameters.properties).toEqual({});
+    expect(llmTool.function.parameters.required ?? []).toEqual([]);
+  });
+
   it.each(['ready_pr', 'ready pr', 'github/ready_pr', 'github_ready_pr'])('puts github ready_pr first for %s', async(query) => {
     // risk: operability — agents must find the un-draft command instead of closing and reopening PRs.
     const result = await browse(buildWorker(idSource(new Set())), { query });

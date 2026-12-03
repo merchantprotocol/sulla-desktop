@@ -7,7 +7,7 @@ import { BaseTool } from '../base';
 import type { ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
 
 export abstract class ChatHeartbeatTool extends BaseTool {
-  protected resolveThreadId(): { threadId: string; channel: string } {
+  protected resolveCaller(): { threadId: string; channel: string } {
     const metadata = (this.state as any)?.metadata as Record<string, unknown> | undefined;
     const stateThread = String(metadata?.threadId || '').trim();
     const executionThread = String(this.executionContext?.thread_id || '').trim();

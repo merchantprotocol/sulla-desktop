@@ -120,7 +120,7 @@ describe('scoped heartbeat tools', () => {
       },
       {
         threadId: 'delegated-thread', interval: 8,
-        metadata: { threadId: 'delegated-thread', wsChannel: 'codex-sol-worker',
+        metadata: { wsChannel: 'codex-sol-worker',
           modelDecisionTask: { jobId: 'stale-parent', taskIndex: 1, threadId: 'delegated-thread' } },
         executionContext: { thread_id: 'delegated-thread', job_id: 'stale-child', task_index: 8 },
       },
