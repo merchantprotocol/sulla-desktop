@@ -13,6 +13,12 @@ import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import { AgentWorkspaceBinder } from './AgentWorkspaceBinding';
+import {
+  AgentProviderWorkspaceLayoutPolicy,
+  AgentProviderWorkspaceResolver,
+  GuestProviderWorkspaceMarkerStore,
+  ProviderWorkspaceSessionDetector,
+} from './AgentProviderWorkspace';
 import { probeAgentMcpHost, retryIdempotent, STARTUP_RETRY_DELAYS_MS } from './AgentContainerStartupRetry';
 import { registerAgentContainerRuntime, withAgentContainerRuntime, type AgentContainerRuntimeBinding, type AgentContainerRuntimeSupervisor } from './AgentContainerRuntimeRegistry';
 import { assertWorkspacePath, ContainerProviderFileTransport } from './ContainerProviderFileTransport';
@@ -52,6 +58,7 @@ import {
 } from '../languagemodels/ProviderExecutionTransport';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { ContainerLifecycleLostError, isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
+import { providerSessionStore } from '../languagemodels/providerSessionStore';
 import { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
 import { VaultLocked } from '../languagemodels/failures';
@@ -433,7 +440,8 @@ export interface LegacyAgentContainerIdentityResolver {
 /** Reconstructs live bindings from current and upgrade-era Docker labels. */
 export class GuestAgentContainerRuntimeSupervisor implements AgentContainerRuntimeSupervisor {
   constructor(private readonly runtime: ContainerRuntimeDriver = new GuestDockerRuntimeDriver(),
-    private readonly legacyIdentity?: LegacyAgentContainerIdentityResolver, private readonly timeoutMs = 10_000) {}
+    private readonly legacyIdentity?: LegacyAgentContainerIdentityResolver, private readonly timeoutMs = 10_000,
+    private readonly providerWorkspaceResolver = new AgentProviderWorkspaceResolver()) {}
   private readonly recovered = new RecoveredContainerLeaseAuthority((binding, scopes, lifecycle, directory, uid, gid, ceiling, containerId) => {
     const secret = getChatCompletionsServer().getApiToken();
     if (!secret) throw new Error('Desktop tool API is not initialized');
@@ -472,10 +480,23 @@ export class GuestAgentContainerRuntimeSupervisor implements AgentContainerRunti
         ? await this.legacyIdentity?.resolve(jobId, taskIndex) : undefined;
       const subject = labels['com.sulla.subject'] || legacy?.subject; const deviceId = labels['com.sulla.device-id'] || legacy?.deviceId;
       if (!subject || !deviceId) continue;
+      let workspacePath: string;
+      try {
+        workspacePath = this.providerWorkspaceResolver.storagePathFromInventory(
+          labels['com.sulla.agent-id'] || legacy?.agentId,
+          details?.Config?.WorkingDir ?? '',
+          details?.Mounts ?? [],
+        );
+      } catch {
+        // A container's Config.WorkingDir is not proof of its host-side bind
+        // source. Do not register a runtime binding from untrusted inventory.
+        log.warn('[AgentContainer] Skipping live binding with an untrusted workspace mount inventory');
+        continue;
+      }
       const binding = { podId: details.Name?.replace(/^\//, '') ?? container.Names, subject,
         orgId: labels['com.sulla.org-id'] || legacy?.orgId, agentId: labels['com.sulla.agent-id'] || legacy?.agentId,
         jobId, taskIndex, threadId: labels['com.sulla.thread-id'] || legacy?.threadId, deviceId,
-        workspacePath: details?.Config?.WorkingDir ?? '', origin: 'inventory' as const };
+        workspacePath, origin: 'inventory' as const };
       this.recovered.remember(binding, details, details.Id ?? container.ID ?? container.Id);
       bindings.push(binding);
     }
@@ -1577,7 +1598,21 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     workspacePath = dirs.workspace;
     // Resolving the directory changes no session claim. Rebinding here would invalidate the lease just provisioned.
     const binding = { ...toolBinding, workspacePath };
-    const providerWorkspace = workspacePath;
+    const conversationId = metadata.threadId ?? '__default__';
+    const hasStoredProviderSession = await new ProviderWorkspaceSessionDetector(providerSessionStore)
+      .hasExistingSession(run.provider, conversationId, run.model ?? undefined);
+    const providerWorkspaceLayout = await new AgentProviderWorkspaceLayoutPolicy(
+      new AgentProviderWorkspaceResolver(),
+      new GuestProviderWorkspaceMarkerStore(),
+      () => log.warn('[AgentContainer] Provider workspace layout marker unavailable; using the private legacy cwd'),
+    ).resolve({
+      agentId,
+      storageWorkspacePath: dirs.workspace,
+      metadataRoot: dirs.persistentRoot,
+      sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey(run.provider, run.model ?? undefined),
+      hasExistingSession: Boolean(run.recoverExistingWorkspace || hasStoredProviderSession),
+    });
+    const providerWorkspace = providerWorkspaceLayout.providerWorkspacePath;
     for (const pin of cliSettings.pinned) {
       const executable = pin.provider === 'claude-code' ? 'claude' : 'codex';
       await guestExec(['sh', '-c', [
@@ -1592,6 +1627,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const binds = [
       `${ secretDir }:/run/secrets/sulla-agent:ro`,
       `${ workspacePath }:${ workspacePath }:rw`,
+      ...(providerWorkspaceLayout.layout === 'agent-alias-v1' ? [providerWorkspaceLayout.bindMount] : []),
       '/mnt/worktrees:/mnt/worktrees:rw',
       providerFiles.bindMount,
       `${ memorySeedPath }:/opt/sulla-memory-seed:ro`,
@@ -1862,7 +1898,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     }
     return {
       containerName,
-      workspacePath: providerWorkspace,
+      workspacePath,
       execute<T>(action: () => T): T {
         return withAgentContainerRuntime(binding, () => withProviderExecutionTransport(providerTransport, action));
       },
