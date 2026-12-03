@@ -17,7 +17,6 @@ import paths from '@pkg/utils/paths';
 
 import { GuestCommandRunner, type GuestExecFile } from './GuestCommandRunner';
 import { GuestDiskFullError } from './GuestDiskFullError';
-import { GuestRuntimeAtomicFileWriter } from './GuestRuntimeAtomicFileWriter';
 import { GuestWorkspaceCleanupInspector, type GuestWorkspaceCleanupDecision } from './GuestWorkspaceCleanupInspector';
 
 export const GUEST_RUNTIME_ROOT = '/mnt/data/sulla/runtime';
@@ -250,8 +249,26 @@ export async function seedGitWorktreeIntoStableGuest(source: string, target: str
   return assertGuestPath(workspace, [GUEST_AGENT_WORKSPACES_ROOT]);
 }
 
-export async function writeGuestFileAtomic(target: string, data: string | Buffer, mode = 0o600, expectedParent?: string): Promise<void> {
-  await new GuestRuntimeAtomicFileWriter(runGuest, GUEST_RUNTIME_ROOT, GUEST_PATH_ROOTS).write(target, data, mode, expectedParent);
+export async function writeGuestFileAtomic(target: string, data: string | Buffer, mode = 0o600): Promise<void> {
+  const boundedTarget = assertGuestPath(target);
+  if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) throw new Error('Invalid guest file mode');
+  await runGuest([
+    'sh', '-c',
+    [
+      'set -eu',
+      'umask 077',
+      'parent=$(realpath "$(dirname "$1")")',
+      'case "$parent" in "$4"|"$4"/*) ;; *) exit 73;; esac',
+      '[ ! -L "$1" ]',
+      'next="$parent/.$(basename "$1").next-$3"',
+      'trap \'rm -f -- "$next"\' EXIT',
+      'cat > "$next"',
+      'chmod "$2" "$next"',
+      'mv -f -- "$next" "$1"',
+      'trap - EXIT',
+    ].join('; '),
+    'sulla-guest-write', boundedTarget, mode.toString(8), crypto.randomUUID(), GUEST_RUNTIME_ROOT,
+  ], data);
 }
 
 export async function chmodGuestPath(target: string, mode: number): Promise<void> {

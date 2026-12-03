@@ -22,7 +22,6 @@ import {
   ProviderWorkspaceSessionDetector,
   type ProviderWorkspaceLayoutMarkerStore,
 } from '../../../services/AgentProviderWorkspace';
-import { GuestRuntimeAtomicFileWriter } from '../../../services/GuestRuntimeAtomicFileWriter';
 import {
   GUEST_AGENT_WORKSPACES_ROOT,
   GUEST_CONVERSATIONS_ROOT,
@@ -264,35 +263,37 @@ describe('stable agent provider workspace aliases', () => {
 
   it('rejects an aliased parent when writing under a trusted metadata root', async() => {
     // risk: data isolation — a parent symlink cannot redirect one conversation marker into another private storage directory.
-    const trustedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'guest-atomic-write-'));
-    const firstConversation = path.join(trustedRoot, 'conversations', 'thread-a');
-    const secondConversation = path.join(trustedRoot, 'conversations', 'thread-b');
-    const aliasParent = path.join(trustedRoot, 'conversations', 'thread-a-alias');
+    const localConversationsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'guest-provider-marker-'));
+    const firstConversation = `${ GUEST_CONVERSATIONS_ROOT }/thread-a`;
+    const secondConversation = `${ GUEST_CONVERSATIONS_ROOT }/thread-b`;
+    const aliasParent = `${ GUEST_CONVERSATIONS_ROOT }/thread-a-alias`;
+    const firstLocalConversation = path.join(localConversationsRoot, 'thread-a');
+    const secondLocalConversation = path.join(localConversationsRoot, 'thread-b');
+    const localAliasParent = path.join(localConversationsRoot, 'thread-a-alias');
     try {
-      fs.mkdirSync(firstConversation, { recursive: true });
-      fs.mkdirSync(secondConversation, { recursive: true });
-      fs.symlinkSync(secondConversation, aliasParent);
+      fs.mkdirSync(firstLocalConversation, { recursive: true });
+      fs.mkdirSync(secondLocalConversation, { recursive: true });
+      fs.symlinkSync(secondLocalConversation, localAliasParent);
       const runLocal = async(args: string[], input?: string | Buffer): Promise<string> => {
-        const command = args[0];
+        const translated = args.map(arg => arg.replace(GUEST_CONVERSATIONS_ROOT, localConversationsRoot));
+        const command = translated[0];
         if (!command) throw new Error('Missing guest command executable');
-        return childProcess.execFileSync(command, args.slice(1), { input, encoding: 'utf8', timeout: 5_000 });
+        return childProcess.execFileSync(command, translated.slice(1), { input, encoding: 'utf8', timeout: 5_000 });
       };
-      const writer = new GuestRuntimeAtomicFileWriter(runLocal, trustedRoot, [trustedRoot]);
-      const markerName = '.provider-workspace-layout-test.marker';
-      const firstMarker = path.join(firstConversation, markerName);
-      await writer.write(firstMarker, 'agent-alias-v1:' + 'a'.repeat(24), 0o600, firstConversation);
-      expect(fs.readFileSync(firstMarker, 'utf8')).toBe('agent-alias-v1:' + 'a'.repeat(24));
+      const markerStore = new GuestProviderWorkspaceMarkerStore(runLocal);
+      const sessionKey = 'marker-symlink-regression';
+      const marker = `agent-alias-v1:${ 'a'.repeat(24) }`;
+      await markerStore.write(firstConversation, sessionKey, marker);
+      await expect(markerStore.read(firstConversation, sessionKey)).resolves.toBe(marker);
+      const markerFiles = fs.readdirSync(firstLocalConversation);
+      expect(markerFiles).toHaveLength(1);
+      expect(fs.statSync(path.join(firstLocalConversation, markerFiles[0])).mode & 0o777).toBe(0o600);
 
-      await expect(writer.write(
-        path.join(aliasParent, markerName),
-        'agent-alias-v1:' + 'b'.repeat(24),
-        0o600,
-        aliasParent,
-      )).rejects.toThrow();
-      expect(fs.existsSync(path.join(secondConversation, markerName))).toBe(false);
-      expect(fs.readdirSync(firstConversation).filter(name => name.startsWith('.sulla-write.'))).toEqual([]);
+      await expect(markerStore.write(aliasParent, sessionKey, `agent-alias-v1:${ 'b'.repeat(24) }`)).rejects.toThrow();
+      expect(fs.readdirSync(secondLocalConversation)).toEqual([]);
+      expect(fs.readdirSync(firstLocalConversation).filter(name => name.startsWith('.sulla-write.'))).toEqual([]);
     } finally {
-      fs.rmSync(trustedRoot, { recursive: true, force: true });
+      fs.rmSync(localConversationsRoot, { recursive: true, force: true });
     }
   });
 

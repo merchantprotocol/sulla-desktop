@@ -12,7 +12,6 @@ import {
   GUEST_AGENT_WORKSPACES_ROOT,
   GUEST_CONVERSATIONS_ROOT,
   runGuest,
-  writeGuestFileAtomic,
 } from './GuestRuntimeTransport';
 
 export interface ResolvedAgentProviderWorkspace {
@@ -54,6 +53,67 @@ export interface ProviderSessionIdReader {
   get(key: string): Promise<string | undefined>;
 }
 
+type ProviderWorkspaceMarkerAtomicWriter = (
+  target: string,
+  data: string | Buffer,
+  mode: number,
+  expectedParent: string,
+) => Promise<void>;
+
+/** Atomically writes only private provider-layout markers under conversation storage. */
+class ProviderWorkspaceMarkerFileWriter {
+  constructor(private readonly runGuestCommand: typeof runGuest) {}
+
+  async write(target: string, data: string | Buffer, mode: number, expectedParent: string): Promise<void> {
+    const boundedTarget = this.assertGuestPath(target);
+    const boundedExpectedParent = this.assertGuestPath(expectedParent);
+    if (!Number.isInteger(mode) || mode < 0 || mode > 0o777) throw new Error('Invalid provider workspace marker mode');
+    if (path.posix.dirname(boundedTarget) !== boundedExpectedParent) {
+      throw new Error('Provider workspace marker parent does not match expected parent');
+    }
+
+    await this.runGuestCommand([
+      'sh', '-c',
+      [
+        'set -eu',
+        'umask 077',
+        'parent=$(realpath "$(dirname "$1")")',
+        'case "$parent" in "$3"|"$3"/*) ;; *) exit 73;; esac',
+        '[ "$parent" = "$4" ]',
+        'cd "$parent"',
+        'current=$(pwd -P)',
+        'case "$current" in "$3"|"$3"/*) ;; *) exit 73;; esac',
+        '[ "$current" = "$4" ]',
+        'name=$(basename "$1")',
+        '[ ! -L "$name" ] && [ ! -d "$name" ]',
+        'next=$(mktemp ./.sulla-write.XXXXXXXX)',
+        'cleanup() { rm -f -- "$next"; }',
+        'trap cleanup EXIT',
+        'cat > "$next"',
+        'chmod "$2" "$next"',
+        'mv -f -- "$next" "$name"',
+        'trap - EXIT',
+      ].join('; '),
+      'sulla-provider-workspace-marker-write',
+      boundedTarget,
+      mode.toString(8),
+      GUEST_CONVERSATIONS_ROOT,
+      boundedExpectedParent,
+    ], data);
+  }
+
+  private assertGuestPath(candidate: string): string {
+    if (typeof candidate !== 'string' || !path.posix.isAbsolute(candidate) || /[:\0]/.test(candidate)) {
+      throw new Error('Provider workspace marker path must be an absolute guest path');
+    }
+    const resolved = path.posix.resolve(candidate);
+    if (!resolved.startsWith(`${ path.posix.resolve(GUEST_CONVERSATIONS_ROOT) }/`)) {
+      throw new Error('Provider workspace marker path escaped private conversation storage');
+    }
+    return resolved;
+  }
+}
+
 /** Reads only whether the provider has a resumable session for this thread/model. */
 export class ProviderWorkspaceSessionDetector {
   constructor(private readonly sessionStore: ProviderSessionIdReader) {}
@@ -76,10 +136,15 @@ export class ProviderWorkspaceSessionDetector {
 
 /** Persists only a layout version in conversation-private guest metadata. */
 export class GuestProviderWorkspaceMarkerStore implements ProviderWorkspaceLayoutMarkerStore {
+  private readonly writeFileAtomic: ProviderWorkspaceMarkerAtomicWriter;
+
   constructor(
     private readonly runGuestCommand: typeof runGuest = runGuest,
-    private readonly writeFileAtomic: typeof writeGuestFileAtomic = writeGuestFileAtomic,
-  ) {}
+    writeFileAtomic?: ProviderWorkspaceMarkerAtomicWriter,
+  ) {
+    const markerWriter = new ProviderWorkspaceMarkerFileWriter(this.runGuestCommand);
+    this.writeFileAtomic = writeFileAtomic ?? markerWriter.write.bind(markerWriter);
+  }
 
   async read(metadataRoot: string, sessionKey: string): Promise<string | undefined> {
     const markerName = this.markerName(sessionKey);
