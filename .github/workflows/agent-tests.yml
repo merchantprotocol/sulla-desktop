@@ -241,7 +241,7 @@ jobs:
           TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
         run: node scripts/agent-test-ci-gate.mjs
       - name: Selection unit tests
-        run: node --test scripts/agent-test-selection.test.mjs
+        run: node --test scripts/agent-test-selection.test.mjs scripts/test-pr.test.mjs
 
   # Per-PR run: a hard 60-second test budget (enforced inside scripts/test-pr.mjs
   # itself, which exits 124 on overrun). timeout-minutes here is deliberately
