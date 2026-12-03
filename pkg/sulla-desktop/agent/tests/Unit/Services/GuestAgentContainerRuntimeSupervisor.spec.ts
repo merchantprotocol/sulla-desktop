@@ -5,19 +5,24 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test' } } }));
 import type { ContainerRuntimeDriver } from '@pkg/runtime/containerRuntime';
+import { AgentProviderWorkspaceResolver } from '../../../services/AgentProviderWorkspace';
 import { GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
 import { AgentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
+import { GUEST_AGENT_WORKSPACES_ROOT, GUEST_CONVERSATIONS_ROOT } from '../../../services/GuestRuntimeTransport';
 
 const runtime = (inspect: ContainerRuntimeDriver['inspect']): ContainerRuntimeDriver => ({
   list: vi.fn(async() => [{ ID: 'pod-1', Names: 'pod-1' }]), inspect,
 } as unknown as ContainerRuntimeDriver);
 
+const legacyWorkspace = `${ GUEST_AGENT_WORKSPACES_ROOT }/inventory-workspace`;
+const legacyMounts = [{ Type: 'bind', Source: legacyWorkspace, Destination: legacyWorkspace, RW: true }];
+
 describe('GuestAgentContainerRuntimeSupervisor', () => {
   it('rehydrates current and upgrade-era labels through durable task identity', async() => {
     // risk: upgrade restart falsely marks a live container task lost
-    const current = new GuestAgentContainerRuntimeSupervisor(runtime(async() => ({ Name: '/pod-1', State: { Running: true }, Config: { WorkingDir: '/work', Labels: { 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.subject': 'subject-1', 'com.sulla.device-id': 'device-1' } } })));
+    const current = new GuestAgentContainerRuntimeSupervisor(runtime(async() => ({ Name: '/pod-1', State: { Running: true }, Mounts: legacyMounts, Config: { WorkingDir: legacyWorkspace, Labels: { 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.subject': 'subject-1', 'com.sulla.device-id': 'device-1' } } })));
     expect(await current.liveBindings()).toEqual([expect.objectContaining({ jobId: 'job-1', taskIndex: 0, subject: 'subject-1', deviceId: 'device-1' })]);
-    const legacy = new GuestAgentContainerRuntimeSupervisor(runtime(async() => ({ Name: '/pod-1', State: { Status: 'running' }, Config: { WorkingDir: '/work', Labels: { 'com.sulla.workload': 'agent', 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.agent-id': 'worker' } } })), {
+    const legacy = new GuestAgentContainerRuntimeSupervisor(runtime(async() => ({ Name: '/pod-1', State: { Status: 'running' }, Mounts: legacyMounts, Config: { WorkingDir: legacyWorkspace, Labels: { 'com.sulla.workload': 'agent', 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.agent-id': 'worker' } } })), {
       resolve: async(jobId, taskIndex) => jobId === 'job-1' && taskIndex === 0 ? { subject: 'legacy-subject', deviceId: 'legacy-device', threadId: 'thread-1' } : undefined,
     });
     expect(await legacy.liveBindings()).toEqual([expect.objectContaining({ jobId: 'job-1', taskIndex: 0, subject: 'legacy-subject', threadId: 'thread-1' })]);
@@ -27,11 +32,34 @@ describe('GuestAgentContainerRuntimeSupervisor', () => {
     const labels = { 'com.sulla.job-id': 'job-1', 'com.sulla.subject': 'owner', 'com.sulla.device-id': 'device',
       ...(label === undefined ? {} : { 'com.sulla.task-index': label }) };
     const supervisor = new GuestAgentContainerRuntimeSupervisor(runtime(async() => ({
-      Name: '/pod-1', State: { Running: true }, Config: { Labels: labels },
+      Name: '/pod-1', State: { Running: true }, Config: { WorkingDir: legacyWorkspace, Labels: labels },
+      Mounts: legacyMounts,
     })));
     const [live] = await supervisor.liveBindings();
     expect(live.jobId).toBe('job-1');
     expect(live.taskIndex).toBeUndefined();
+  });
+
+  it('maps alias working directories back to Docker-inventoried private sources and rejects forged paths', async() => {
+    // risk: workspace custody — cleanup and recovered bindings use the mount source, never the stable container alias.
+    const backing = `${ GUEST_CONVERSATIONS_ROOT }/thread-1/workspace`;
+    const resolver = new AgentProviderWorkspaceResolver();
+    const alias = resolver.resolve('billing-helper', backing).providerWorkspacePath;
+    const details = (source: string) => ({
+      Name: '/pod-1', State: { Running: true },
+      Config: { WorkingDir: alias, Labels: {
+        'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0', 'com.sulla.subject': 'owner',
+        'com.sulla.device-id': 'device', 'com.sulla.agent-id': 'billing-helper',
+      } },
+      Mounts: [{ Type: 'bind', Source: source, Destination: alias, RW: true }],
+    });
+    const recovered = new GuestAgentContainerRuntimeSupervisor(runtime(async() => details(backing)), undefined, 10_000, resolver);
+    await expect(recovered.liveBindings()).resolves.toEqual([expect.objectContaining({ workspacePath: backing })]);
+
+    // Config.WorkingDir remains alias-shaped, but a shared/untrusted mount is not accepted as its backing source.
+    const forged = new GuestAgentContainerRuntimeSupervisor(runtime(async() => details('/workspace/shared')),
+      undefined, 10_000, resolver);
+    await expect(forged.liveBindings()).resolves.toEqual([]);
   });
 
   it('fails closed on inventory rejection and timeout', async() => {
