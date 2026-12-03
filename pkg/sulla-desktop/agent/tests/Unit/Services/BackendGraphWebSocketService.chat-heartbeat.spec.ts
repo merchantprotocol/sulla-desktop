@@ -124,6 +124,8 @@ describe('backend chat-heartbeat dispatch', () => {
   it('routes a targetless wake to the authenticated parked task identity', async() => {
     // risk: an unresolved/stale task-link fallback reaches dispatch without delegated identity and is deferred.
     const f = await fixture();
+    const { ChatHeartbeatServiceProvider } = await import('../../../app/Providers/ChatHeartbeatServiceProvider');
+    const { ChatHeartbeatDeliveryService } = await import('../../../services/ChatHeartbeatDeliveryService');
     const { resolveLaunchModelPrecedence } = await import('../../../languagemodels/modelPrecedence');
     const task = { threadId, status: 'parked', agentId: 'worker' };
     const identity = {
@@ -134,8 +136,23 @@ describe('backend chat-heartbeat dispatch', () => {
     const { agentJobLifecycle } = await import('../../../services/AgentJobLifecycleService');
     vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
     vi.spyOn(agentJobLifecycle, 'endDormantWakeTurn').mockResolvedValue(undefined);
+    const provider = new ChatHeartbeatServiceProvider({
+      records: new MemoryChatHeartbeatStore(), jobHeartbeats: new MemoryHeartbeatStore(), getJob: async() => undefined,
+      taskForThread: async() => { throw new Error('task link unavailable'); },
+    });
+    const route = await provider.route(threadId, 'authenticated-caller-channel');
+    expect(route).toEqual({ channel: 'authenticated-caller-channel' });
+    const delivery = new ChatHeartbeatDeliveryService({
+      getJob: async() => undefined,
+      wakeParkedAgent: (wakeChannel, wakeThread, wakeMessage, agentId, metadata, options) =>
+        f.service.wakeParkedAgent(wakeChannel, wakeThread, wakeMessage, agentId, metadata, options),
+      wakeChat: (wakeChannel, wakeThread, wakeMessage, intervalMinutes, options) =>
+        f.service.wakeChatHeartbeat(wakeChannel, wakeThread, wakeMessage, intervalMinutes, options),
+      send: async() => false,
+      now: Date.now,
+    });
 
-    const delivered = await f.service.wakeChatHeartbeat(channel, threadId, 'Check the resumed work', 5, {
+    const delivered = await delivery.deliver(route.channel, threadId, 'Check the resumed work', 5, route.target, {
       canDispatch: () => true, actor: 'agent', changedAt: Date.now(),
     });
 
