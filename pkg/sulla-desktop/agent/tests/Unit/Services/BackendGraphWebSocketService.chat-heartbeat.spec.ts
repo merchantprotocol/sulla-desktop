@@ -41,7 +41,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const definition = vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue(null);
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunStarted').mockImplementation(() => {});
   vi.spyOn(agentJobProvider.workSleepPrevention, 'chatRunEnded').mockImplementation(() => {});
-  vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
+  const terminal = vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
   const parked = vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
   const { agentExecutionReadiness } = await import('../../../services/AgentExecutionReadiness');
   const readiness = vi.spyOn(await import('../../../services/AgentExecutionReadiness'), 'waitForAutomaticAgentExecution').mockResolvedValue(undefined);
@@ -80,7 +80,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const stop = (target: string) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
     type: 'stop_run', data: { threadId },
   });
-  return { makeAuthority, definition, execute, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked };
+  return { makeAuthority, definition, execute, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked, terminal };
 }
 
 describe('backend chat-heartbeat dispatch', () => {
@@ -119,6 +119,46 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(entry).toBe('input_handler');
     expect(state.messages.at(-1)?.metadata?.source).toBe('agent_heartbeat');
     if (saved) expect(state.messages[0]?.content).toBe('Previous chat turn');
+  });
+
+  it('routes a targetless wake to the authenticated parked task identity', async() => {
+    // risk: an unresolved/stale task-link fallback reaches dispatch without delegated identity and is deferred.
+    const f = await fixture();
+    const { resolveLaunchModelPrecedence } = await import('../../../languagemodels/modelPrecedence');
+    const task = { threadId, status: 'parked', agentId: 'worker' };
+    const identity = {
+      agentId: 'worker', job: { jobId: 'authenticated-job', status: 'parked', parentChannel: 'owning-channel', tasks: [task] },
+      task, taskIndex: 0, modelPrecedence: resolveLaunchModelPrecedence({}),
+    } as ParkedAgentIdentity;
+    f.parked.mockImplementation(async requestedThread => requestedThread === threadId ? identity : null);
+    const { agentJobLifecycle } = await import('../../../services/AgentJobLifecycleService');
+    vi.spyOn(agentJobLifecycle, 'beginWakeTurn').mockResolvedValue(undefined);
+    vi.spyOn(agentJobLifecycle, 'endDormantWakeTurn').mockResolvedValue(undefined);
+
+    const delivered = await f.service.wakeChatHeartbeat(channel, threadId, 'Check the resumed work', 5, {
+      canDispatch: () => true, actor: 'agent', changedAt: Date.now(),
+    });
+
+    expect(delivered).toBe(true);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+    const state = f.execute.mock.calls[0][0] as BaseThreadState;
+    expect(state.metadata).toMatchObject({
+      wsChannel: 'owning-channel', agentId: 'worker', delegatedJobId: 'authenticated-job', delegatedTaskIndex: 0,
+    });
+    expect(state.messages.at(-1)?.content).toContain('Check the resumed work');
+  });
+
+  it('does not dispatch a targetless heartbeat into a terminal historical thread', async() => {
+    // risk: a stale heartbeat route resurrects a stopped or completed delegated task.
+    const f = await fixture();
+    f.terminal.mockResolvedValue(true);
+    f.parked.mockResolvedValue(null);
+
+    await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Do not resurrect', 5, {
+      canDispatch: () => true,
+    })).resolves.toBe(false);
+
+    expect(f.execute).not.toHaveBeenCalled();
   });
 
   it.each(['human', 'heartbeat'] as const)('keeps one graph owner when %s starts first on another channel', async first => {

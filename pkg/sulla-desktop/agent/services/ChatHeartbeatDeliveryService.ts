@@ -44,7 +44,7 @@ export class ChatHeartbeatDeliveryService {
     target?: ChatHeartbeatJobTarget, options: ChatHeartbeatDeliveryOptions = {}): Promise<ChatHeartbeatDeliveryResult> {
     if (options.canDispatch && !options.canDispatch()) return { delivered: false, skipped: true };
     if (!target) return this.ports.wakeChat
-      ? this.ports.wakeChat(channel, threadId, this.formatter.format(message), intervalMinutes, options)
+      ? this.ports.wakeChat(channel, threadId, message, intervalMinutes, options)
       : this.send(channel, threadId, message, intervalMinutes, options);
 
     const job = await this.ports.getJob(target.jobId);

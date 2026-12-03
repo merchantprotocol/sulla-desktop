@@ -60,6 +60,16 @@ describe('scoped heartbeat tools', () => {
       worker.setState({ metadata: { threadId: 'installed-tool-chat', wsChannel: 'sulla-desktop' } } as any);
       expect((await worker.call({ intervalMinutes: 10 })).success).toBe(true);
       const before = await authority.read('installed-tool-chat');
+
+      // risk: BaseTool turns an empty string or false into 0 and accidentally switches the schedule off.
+      for (const rawInterval of ['', false, '0', {}]) {
+        expect((await worker.call({ intervalMinutes: rawInterval })).success).toBe(false);
+        expect(await authority.read('installed-tool-chat')).toEqual(before);
+      }
+      expect((await worker.call({ input: { intervalMinutes: '' } })).success).toBe(false);
+      expect((await worker.call(JSON.stringify({ intervalMinutes: '' }))).success).toBe(false);
+      expect(await authority.read('installed-tool-chat')).toEqual(before);
+
       const status = await worker.call({});
       expect(status.success).toBe(true);
       expect(JSON.parse(String(status.result))).toMatchObject({ enabled: true, nextAt: before.nextAt, actor: 'agent' });
