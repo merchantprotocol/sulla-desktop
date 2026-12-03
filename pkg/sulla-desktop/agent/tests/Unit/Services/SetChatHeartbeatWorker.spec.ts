@@ -36,6 +36,7 @@ describe('scoped heartbeat tools', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    mocks.route.mockClear();
     deliver.mockClear();
     mocks.getJob.mockResolvedValue(job);
     routes.clear();
@@ -168,7 +169,7 @@ describe('scoped heartbeat tools', () => {
     expect(deliver.mock.calls[0]?.slice(0, 2)).toEqual(['top-channel', 'top-thread']);
     await vi.advanceTimersByTimeAsync(2 * 60_000);
     expect(deliver).toHaveBeenCalledTimes(2);
-    expect(deliver.mock.calls[1]?.slice(0, 5)).toEqual(['job-channel', 'delegated-thread', expect.any(String), 5,
+    expect(deliver.mock.calls[1]?.slice(0, 5)).toEqual(['job-channel', 'delegated-thread', expect.any(String), 8,
       { jobId: 'job', taskIndex: 0 }]);
     await vi.advanceTimersByTimeAsync(2 * 60_000);
     expect(deliver).toHaveBeenCalledTimes(3);
