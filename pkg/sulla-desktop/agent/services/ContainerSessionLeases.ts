@@ -63,7 +63,7 @@ export class ContainerSessionLeases {
     // The v2 generation binds ordinary CLI traffic; signing must never grant Clerk.
     return issueCapabilityToken({
       sub: b.subject, org_id: b.orgId, agent_id: b.agentId, pod_id: b.podId, thread_id: b.threadId,
-      job_id: b.jobId, task_index: b.taskIndex, device_id: b.deviceId, scopes: this.scopes,
+      job_id: b.jobId, task_index: b.taskIndex, device_id: b.deviceId, container_generation_id: b.generationId, scopes: this.scopes,
       ...(this.version === '2' ? { tool_session_generation: ctx.jti } : {}), jti: this.lifecycleId, expiresInSeconds: exp - now,
     }, this.signingKey);
   }

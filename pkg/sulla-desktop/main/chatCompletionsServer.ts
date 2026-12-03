@@ -106,7 +106,7 @@ function sendToolRejection(response: JsonStatusReply, result: AgentToolResult): 
   return true;
 }
 
-const EXECUTION_IDENTITY_FIELDS = ['sub', 'org_id', 'agent_id', 'pod_id', 'thread_id', 'job_id', 'device_id'] as const;
+const EXECUTION_IDENTITY_FIELDS = ['sub', 'org_id', 'agent_id', 'pod_id', 'thread_id', 'job_id', 'task_index', 'container_generation_id', 'device_id'] as const;
 const LOCAL_GITHUB_TOOLS = new Set([
   'add_remote', 'init', 'git_blame', 'git_conflicts', 'git_add', 'git_commit', 'git_worktree',
   'git_branch', 'git_status', 'git_log', 'git_diff', 'git_stash', 'git_checkout',
@@ -1606,7 +1606,7 @@ export class ChatCompletionsServer {
             catch (error) { return res.status(403).json({ success: false, error: (error as Error).message }); }
           }
         }
-        if (executionContext) tool.executionContext = executionContext;
+        tool.executionContext = executionContext;
 
         // Prefer the optional stateless service for catalog-target tools. A
         // stopped/unhealthy container falls through to today's in-process path.
@@ -1619,7 +1619,8 @@ export class ChatCompletionsServer {
                 sub: executionContext.sub, org_id: executionContext.org_id,
                 group_ids: executionContext.group_ids, agent_id: executionContext.agent_id,
                 pod_id: executionContext.pod_id, thread_id: executionContext.thread_id,
-                job_id: executionContext.job_id, task_index: executionContext.task_index, workflow_execution_id: executionContext.workflow_execution_id,
+                job_id: executionContext.job_id, task_index: executionContext.task_index, container_generation_id: executionContext.container_generation_id,
+                workflow_execution_id: executionContext.workflow_execution_id,
                 device_id: executionContext.device_id, credential_scope: executionContext.credential_scope,
                 scopes: executionContext.scopes.length ? executionContext.scopes : [`${ canonicalCategory }/*`],
                 expiresInSeconds: Math.max(1, Math.min(60, executionContext.exp - now)),

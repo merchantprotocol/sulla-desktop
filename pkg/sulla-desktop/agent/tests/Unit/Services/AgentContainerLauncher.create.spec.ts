@@ -16,7 +16,9 @@ vi.mock('node:child_process', async(importActual) => {
     },
   };
 });
-import { createAgentContainer, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer } from '../../../services/AgentContainerLauncher';
+import { createAgentContainer, createAgentContainerLifecycle, prepareAgentContainerWorkspace, removeAgentContainer, retireLegacyConversationContainer } from '../../../services/AgentContainerLauncher';
+import { AgentContainerAdmissionDeferredError, AgentContainerLaunchAdmission, MAX_LIVE_AGENT_CONTAINERS, MIN_FREE_AGENT_DISK_BYTES } from '../../../services/AgentContainerLaunchAdmission';
+import { AgentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
 
 const spec = { name: 'sulla-agent-chat-test-0', image: 'agent-image' } as any;
 const oldId = 'a'.repeat(64);
@@ -24,6 +26,40 @@ const cleanupCommand = ['exec', '--', 'sh', '-c', expect.stringContaining('/var/
 beforeEach(() => guestCommands.mockClear());
 
 describe('createAgentContainer', () => {
+  it('checks disk before each Docker create and preserves the typed deferral after a safe conflict cleanup', async() => {
+    // risk: stale-name recovery bypasses the fresh disk check or wraps a capacity defer as a generic conflict
+    const runtime = {
+      create: vi.fn().mockRejectedValueOnce(new Error('Conflict. The container name is already in use')),
+      inspect: vi.fn().mockResolvedValue({ Id: oldId, Config: { Labels: { 'com.sulla.workload': 'agent' } } }),
+      remove: vi.fn().mockResolvedValue(undefined),
+    } as any;
+    const diskGate = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(
+      new AgentContainerAdmissionDeferredError('VM data disk has less than 3 GiB free', 'Fresh pre-create sample was low.'),
+    );
+
+    await expect(createAgentContainer(runtime, spec, diskGate)).rejects.toMatchObject({
+      name: 'AgentContainerAdmissionDeferredError', reason: 'VM data disk has less than 3 GiB free',
+    });
+    expect(diskGate).toHaveBeenCalledTimes(2);
+    expect(runtime.create).toHaveBeenCalledOnce();
+    expect(runtime.remove).toHaveBeenCalledExactlyOnceWith(oldId, true);
+    expect(diskGate.mock.invocationCallOrder[0]).toBeLessThan(runtime.create.mock.invocationCallOrder[0]);
+  });
+
+  it('runs the initial inventory/disk gate before image, credential, workspace or Files guest work', async() => {
+    // risk: a queued launch retains credentials, workspace claims, or guest resources while capacity is full
+    const runtime = { list: vi.fn(async() => Array.from({ length: MAX_LIVE_AGENT_CONTAINERS }, (_, index) => ({ State: 'running', ID: `agent-${ index }` }))), inspect: vi.fn() };
+    const disk = { read: vi.fn(async() => ({ state: 'ok' as const, totalBytes: 20 * 1024 ** 3, freeBytes: MIN_FREE_AGENT_DISK_BYTES, percentFree: 15 })) };
+    const admission = new AgentContainerLaunchAdmission(runtime, disk, new AgentContainerRuntimeRegistry());
+
+    await expect(createAgentContainerLifecycle({
+      kind: 'delegated', jobId: 'queued-job', taskIndex: 0, provider: 'codex', state: { metadata: {} },
+    } as any, admission)).rejects.toMatchObject({ name: 'AgentContainerAdmissionDeferredError' });
+    expect(runtime.list).toHaveBeenCalledOnce();
+    expect(disk.read).toHaveBeenCalledOnce();
+    expect(guestCommands).not.toHaveBeenCalled();
+  });
+
   it('removes an untracked owned container and retries a name conflict once', async() => {
     // risk: stale --rm cleanup race leaves every new chat turn failing with Docker Conflict
     const runtime = {

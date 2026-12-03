@@ -3,10 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { VMExecutor } from '@pkg/backend/backend';
-
 export const DATA_DISK_MOUNT_PATH = '/mnt/data';
 export const DATA_DISK_WARNING_THRESHOLD_PERCENT = 10;
+
+interface DataDiskHealthGuest {
+  execCommand(options: { capture: true; expectFailure?: boolean; signal?: AbortSignal }, ...command: string[]): Promise<string>;
+}
 
 export type DataDiskHealthState = 'ok' | 'warning' | 'unknown';
 
@@ -94,15 +96,15 @@ export class DataDiskHealthParser {
 /** Reads only the VM data-disk mount through the already-running guest executor. */
 export class DataDiskHealthService {
   constructor(
-    private readonly guest: Pick<VMExecutor, 'execCommand'>,
+    private readonly guest: DataDiskHealthGuest,
     private readonly parser = new DataDiskHealthParser(),
   ) {}
 
-  async read(): Promise<DataDiskHealthStatus> {
+  async read(signal?: AbortSignal): Promise<DataDiskHealthStatus> {
     try {
       // `-k` keeps GNU and BusyBox output in 1024-byte units without relying on GNU-only --block-size.
       const output = await this.guest.execCommand(
-        { capture: true, expectFailure: true },
+        { capture: true, expectFailure: true, ...(signal ? { signal } : {}) },
         'df', '-P', '-k', DATA_DISK_MOUNT_PATH,
       );
 

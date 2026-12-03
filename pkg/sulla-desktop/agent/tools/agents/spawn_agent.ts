@@ -238,6 +238,9 @@ export class SpawnAgentWorker extends BaseTool {
   }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
+    // Capture dispatcher-authenticated provenance before any awaits; this is
+    // metadata only and never changes the controller tool's execution target.
+    const admissionParentContext = this.executionContext;
     // ── Validate tasks ──────────────────────────────────────────
     const tasks: SpawnTask[] = Array.isArray(input.tasks) ? input.tasks.map((task: SpawnTask) => ({ ...task })) : input.tasks;
 
@@ -483,7 +486,7 @@ export class SpawnAgentWorker extends BaseTool {
       }), decisions);
     }
 
-    const hidden = await this.launchHidden(hiddenTasks, input, parentDepth, hiddenDecisions);
+    const hidden = await this.launchHidden(hiddenTasks, input, parentDepth, hiddenDecisions, admissionParentContext);
     if (tabs.length === 0 || !hidden.successBoolean) return this.withTaskVisibility(hidden, decisions);
     return this.withTaskVisibility(this.response({ ...(hidden.result as Record<string, unknown>), tabs }, hidden.successBoolean), decisions);
   }
@@ -628,7 +631,7 @@ export class SpawnAgentWorker extends BaseTool {
   }
 
   /** Background children: one job for the batch, each child a full graph run. */
-  private async launchHidden(tasks: SpawnTask[], input: any, parentDepth: number, decisions: TabVisibilityDecision[]): Promise<ToolResponse> {
+  private async launchHidden(tasks: SpawnTask[], input: any, parentDepth: number, decisions: TabVisibilityDecision[], admissionParentContext?: import('../executionContext').ToolExecutionContext): Promise<ToolResponse> {
     // ── Options ───────────────────────────────────────────────────
     const parallel: boolean = input.parallel !== false; // default true
     const async_: boolean = input.async !== false;       // default true
@@ -686,7 +689,7 @@ export class SpawnAgentWorker extends BaseTool {
     const delegationIds: (string | null)[] = [];
 
     // ── Single task executor ────────────────────────────────────
-    const executePersistedTask = async(input: { task: AgentJobTask; taskIndex: number; threadId: string; generation: number; turnTiming?: TurnTiming }): Promise<AgentJobResult> => {
+    const executePersistedTask = async(input: { task: AgentJobTask; taskIndex: number; threadId: string; generation: number; turnTiming?: TurnTiming; admissionWait?: (wait: () => Promise<void>, signal?: AbortSignal) => Promise<void> }): Promise<AgentJobResult> => {
       const task: SpawnTask = { ...input.task, agentId: input.task.agentId, projectTaskId: input.task.taskId };
       const index = input.taskIndex;
       const threadId = input.threadId;
@@ -851,6 +854,9 @@ export class SpawnAgentWorker extends BaseTool {
           }
           const { createAgentContainerLifecycle } = await import('../../services/AgentContainerLauncher');
           const { delegatedThreadPersistenceKey } = await import('../../services/DelegatedContainerKey');
+          const { acquireWhenReady } = await import('../../services/ContainerLifecycleRecovery');
+          const { AgentReadinessStatus } = await import('../../../shared/agentReadinessStatus');
+          const launchSignal = combined?.signal ?? taskAbortSignal;
           const createLifecycle = () => createAgentContainerLifecycle({
             kind: 'delegated',
             jobId: activityJobId!,
@@ -861,11 +867,22 @@ export class SpawnAgentWorker extends BaseTool {
             workspacePath:  task.workspacePath,
             state: subState,
             signal: combined?.signal ?? taskAbortSignal,
+            admissionParentContext,
             // A scheduled wait may exceed the container idle limit. Recreated
             // runtimes must resume the same workspace and provider home.
             persistenceKey: delegatedThreadPersistenceKey(threadId),
           });
-          containerLifecycle = new ParkedContainerLifecycle(await createLifecycle(), createLifecycle);
+          const acquireLifecycle = () => AgentReadinessStatus.wait(
+            (_signal, waiting) => acquireWhenReady(createLifecycle, waiting, launchSignal, {
+              admissionMode: 'admission-only', admissionWait: input.admissionWait,
+            }),
+            launchSignal,
+            async(content, status) => {
+              const { getBackendGraphWebSocketService } = await import('../../services/BackendGraphWebSocketService');
+              getBackendGraphWebSocketService().publishReadinessStatus(parentChannel, parentThreadId, content, status);
+            },
+          );
+          containerLifecycle = new ParkedContainerLifecycle(await acquireLifecycle(), acquireLifecycle);
         }
 
         // Execute and settle every delegated turn through one policy loop.
@@ -1126,10 +1143,12 @@ export class SpawnAgentWorker extends BaseTool {
           return {
             allowance: policy?.machine?.max_concurrent_workers ?? null,
             // Running tasks held by this gate have reserved a slot but may not
-            // yet have persisted status=running. Don't count them twice.
-            running: Math.max(0, liveRunning - budgetWorkerAdmission.running),
+            // yet have persisted status=running. Don't count them twice. A
+            // yielded admission waiter has already persisted its running row,
+            // but is deliberately outside the budget until it re-enters FIFO.
+            running: Math.max(0, liveRunning - budgetWorkerAdmission.running - budgetWorkerAdmission.yieldedReservations),
           };
-        }, () => {
+        }, reservation => {
           turnTiming.setQueueWaitMs(timingClock.now() - acceptedAtClockMs);
           const taskRun = {
             task: jobTasks[index],
@@ -1138,7 +1157,10 @@ export class SpawnAgentWorker extends BaseTool {
             generation: jobTasks[index].generation ?? 1,
             turnTiming,
           };
-          return taskRunner.run(taskRun);
+          return taskRunner.run({
+            ...taskRun,
+            admissionWait: (wait, signal) => reservation.waitWithoutReservation(wait, signal),
+          });
         });
         outcome = TurnTimingOutcomePolicy.forDelegatedResult(result.status);
         return result;

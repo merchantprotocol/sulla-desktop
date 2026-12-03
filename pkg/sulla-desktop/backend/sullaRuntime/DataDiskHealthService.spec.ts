@@ -93,6 +93,17 @@ describe('DataDiskHealthService', () => {
     expect(status).toMatchObject({ state: 'warning', percentFree: 9.5 });
   });
 
+  // risk: cancelled launches leave a guest df process running through repeated admission retries.
+  it('forwards the launch abort signal to the guest data-disk probe', async() => {
+    const signal = new AbortController().signal;
+    const execCommand = vi.fn(async() => 'Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/vda1 100000 90500 9500 91% /mnt/data');
+    const service = new DataDiskHealthService({ execCommand } as any);
+
+    await service.read(signal);
+
+    expect(execCommand).toHaveBeenCalledWith({ capture: true, expectFailure: true, signal }, 'df', '-P', '-k', DATA_DISK_MOUNT_PATH);
+  });
+
   // risk: false OK — a guest command failure must never turn into a healthy status or crash the tray panel.
   it('returns unknown when guest filesystem statistics cannot be read', async() => {
     const execCommand = vi.fn(async() => { throw new Error('guest unavailable'); });

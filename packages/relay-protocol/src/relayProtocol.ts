@@ -23,6 +23,9 @@ export interface RelayToolExecutionContext {
   pod_id?:                string;
   thread_id?:             string;
   job_id?:                string;
+  task_index?:            number;
+  /** Preserved from the authenticated container capability for controller-spawn provenance. */
+  container_generation_id?: string;
   workflow_execution_id?: string;
   device_id?:             string;
   credential_scope?:      {

@@ -79,7 +79,7 @@ import type { OrgConversationStartRequest } from './OrgMessenger';
 import type { MessageEnvelope } from '@sulla/domain';
 import { OrgContactRequestDecisionPrompter } from './OrgContactRequestDecisionPrompter';
 import { PostgresOrgMessagingStateRepository } from '../app/Repositories/PostgresOrgMessagingStateRepository';
-import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
+import { AgentReadinessStatus, type ReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendPath, type HumanSendRoute } from '@pkg/shared/HumanSend';
 import Logging from '@pkg/utils/logging';
 import { SystemTurnTimingClock, TurnTiming, TurnTimingDispatchContext, TurnTimingDispatchLifecycle } from './TurnTiming';
@@ -612,13 +612,30 @@ export class BackendGraphWebSocketService {
     return this.runInConversationContainer(state, channelId, threadId, action, onProgress, signal);
   }
 
+  /** Publish a scoped, transient wait status through the existing chat message surface. */
+  publishReadinessStatus(channelId: string | undefined, threadId: string | undefined, content: string, status: ReadinessStatus): boolean {
+    if (!channelId || !threadId) return false;
+    this.emitMessage(channelId, 'assistant_message', {
+      content, ...status, role: 'assistant', kind: 'progress', thread_id: threadId,
+    });
+    return true;
+  }
+
   private async runInConversationContainer<T>(state: AgentGraphState, channelId: string, threadId: string, action: () => T, onProgress?: (message: string) => void, signal?: AbortSignal, assertOwner: () => void = () => {}): Promise<Awaited<T>> {
     const routed = await this.resolveConversationContainerModel(state, signal);
     assertOwner();
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
+    const runSignal = signal ?? state.metadata.options?.abort?.signal;
+    const acquire = (factory: () => Promise<import('./AgentContainerLauncher').AgentContainerLifecycle>) => AgentReadinessStatus.wait(
+      (_signal, waiting) => acquireWhenReady(() => { assertOwner(); return factory() }, waiting, runSignal, { admissionMode: 'admission-only' }),
+      runSignal,
+      async(content, status) => {
+        if (!this.publishReadinessStatus(channelId, threadId, content, status) && content) onProgress?.(content);
+      },
+    );
     return executeWithContainerLifecycleRecovery(
-      () => acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal),
-      lost => { assertOwner(); return this.recoverConversationContainer(channelId, threadId, provider, state, lost) },
+      () => acquire(() => this.conversationContainer(channelId, threadId, provider, state, undefined, runSignal)),
+      lost => acquire(() => this.recoverConversationContainer(channelId, threadId, provider, state, lost, runSignal)),
       action,
     );
   }
@@ -1244,6 +1261,7 @@ export class BackendGraphWebSocketService {
     provider: string,
     state: AgentGraphState,
     recoveryCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot,
+    signal?: AbortSignal,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const agentId = String((state.metadata as any).agentId ?? state.metadata.wsChannel ?? '');
@@ -1266,7 +1284,7 @@ export class BackendGraphWebSocketService {
         await starting.catch(() => undefined);
         continue;
       }
-      const start = this.createOrReuseConversationContainer(channelId, threadId, provider, state, key, recoveryCliSnapshot);
+      const start = this.createOrReuseConversationContainer(channelId, threadId, provider, state, key, recoveryCliSnapshot, signal);
       this.conversationContainerStarts.set(key, start);
       try {
         return await start;
@@ -1282,6 +1300,7 @@ export class BackendGraphWebSocketService {
   private async createOrReuseConversationContainer(
     channelId: string, threadId: string, provider: string, state: AgentGraphState, key: string,
     recoveryCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot,
+    signal?: AbortSignal,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const existing = this.conversationContainers.get(key);
     const metadata = state.metadata as any;
@@ -1369,6 +1388,7 @@ export class BackendGraphWebSocketService {
       recoverExistingWorkspace,
       legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
       persistenceKey: conversationPersistenceKey(channelId, threadId, state),
+      signal,
     });
     const idleTimer = this.armConversationIdle(key, lifecycle);
     this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
@@ -1381,6 +1401,7 @@ export class BackendGraphWebSocketService {
     provider: string,
     state: AgentGraphState,
     lost: import('./AgentContainerLauncher').AgentContainerLifecycle,
+    signal?: AbortSignal,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const current = this.conversationContainers.get(key);
@@ -1392,7 +1413,7 @@ export class BackendGraphWebSocketService {
     await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer')
       .catch(error => console.warn('[BackendGraphWS] Failed to close vanished conversation container:', error));
     console.warn(`[BackendGraphWS] Rebuilding vanished conversation container for ${ key }; retrying the same provider`);
-    return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
+    return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot, signal);
   }
 
   /**

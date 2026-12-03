@@ -51,6 +51,21 @@ function harness() {
 afterEach(() => { vi.restoreAllMocks(); f.captured = []; f.resolve.mockClear() });
 
 describe('spawn_agent worker mapping identity', () => {
+  it('carries the authenticated parent context into hidden container admission without changing controller dispatch', async() => {
+    // risk: controller-spawned children deadlock at the live-container soft cap
+    const { worker, launch } = harness();
+    const context = {
+      v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: 'owner', pod_id: 'parent-pod', job_id: 'parent-job',
+      task_index: 0, thread_id: 'parent-thread', device_id: 'device-1', container_generation_id: 'generation-1',
+      scopes: ['*'], iat: 1, exp: 2, jti: 'signed-generation', request_id: 'spawn-request',
+    } as any;
+    worker.executionContext = context;
+
+    const result = await worker.call({ tasks: [{ prompt: 'synthetic child' }] });
+    expect(result.successBoolean).toBe(true);
+    expect(launch.mock.calls[0][4]).toBe(context);
+  });
+
   it('uses an explicit launch model without reading or attaching a saved mapping', async() => {
     const { worker, launch, routeFor } = harness();
     const result = await worker.call({ tasks: [{ prompt: 'synthetic work', model: 'gpt-6-luna' }] });
