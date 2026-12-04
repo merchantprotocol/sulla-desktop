@@ -32,7 +32,7 @@ describe('FileConversationEventAppender', () => {
     appender.append(transcriptPath, '{"synthetic":"transcript"}\n');
     appender.closeDiagnosticLog(diagnosticPath);
 
-    const segmentPath = path.join(logsDir, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, 'conv_thread-1', '2026-12-04T00-00-00-000-segment-fixed-001', 'conv_thread-1.log');
+    const segmentPath = path.join(logsDir, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, 'conv_thread-1', '2026-12-04T00-00-00-000Z-segment-fixed-001', 'conv_thread-1.log');
     expect(fs.readFileSync(segmentPath, 'utf8')).toBe('synthetic diagnostic\n');
     expect(fs.existsSync(diagnosticPath)).toBe(false);
     expect(fs.readFileSync(transcriptPath, 'utf8')).toBe('{"synthetic":"transcript"}\n');
