@@ -130,7 +130,7 @@ class SyntheticProviderExecutionTransport implements ProviderExecutionTransport 
   context(input: Parameters<ProviderExecutionTransport['context']>[0]): ProviderTransportContext {
     const opaqueConfigRef = `synthetic-${ input.provider }-config`;
     const baseUrl = input.provider === 'codex' ? 'https://fixture.invalid/v1' : 'https://fixture.invalid';
-    const environment = input.provider === 'codex'
+    const environment: Readonly<Record<string, string>> = input.provider === 'codex'
       ? { SULLA_PROVIDER_BRIDGE_TOKEN: 'synthetic-capability' }
       : { ANTHROPIC_API_KEY: 'synthetic-capability', ANTHROPIC_BASE_URL: baseUrl };
     return {
