@@ -12,6 +12,8 @@ import { transformWithEsbuild, type Plugin } from 'vite';
 import { defineConfig } from 'vitest/config';
 import yaml from 'yaml';
 
+import { AgentShardSequencer } from './scripts/pr-shard-telemetry.mjs';
+
 const root = path.dirname(fileURLToPath(import.meta.url));
 
 // Compiles .vue SFCs for agent specs that mount components (e.g. Unit/Studio/StudioLivePage.spec.ts).
@@ -92,6 +94,9 @@ const agentTestConfig = defineConfig({
     setupFiles:      ['pkg/sulla-desktop/agent/tests/Support/UnexpectedNetworkGuard.ts'],
     // Specs that share the real database run in one worker, one file at a time.
     fileParallelism: false,
+    ...(process.env.SULLA_PR_SHARD_TELEMETRY === '1'
+      ? { sequence: { sequencer: AgentShardSequencer } }
+      : {}),
     pool:            'threads',
     maxWorkers:      2,
     passWithNoTests: true,
