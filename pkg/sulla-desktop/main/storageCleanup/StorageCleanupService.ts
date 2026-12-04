@@ -548,7 +548,7 @@ function cleanupReceipts(job:AgentJob, task:AgentJobTask) {
 
 /** A terminal label alone is not release: delivery, reopen leases, and wake notices remain recoverable. */
 function taskOwnerReleased(job:AgentJob, task:AgentJobTask):boolean {
-  if (!TERMINAL_JOB_STATUSES.has(String(job.status)) || !TERMINAL_TASK_STATUSES.has(String(task.status)) || typeof job.finishedAt !== 'number' || !Number.isFinite(job.finishedAt)) return false;
+  if (!TERMINAL_JOB_STATUSES.includes(String(job.status)) || !TERMINAL_TASK_STATUSES.includes(String(task.status)) || typeof job.finishedAt !== 'number' || !Number.isFinite(job.finishedAt)) return false;
   if (task.reopenLeaseId || task.waitReason || (task.parentLifecycleNotices?.length ?? 0) > 0 || (job.waitingOnChildren ?? 0) > 0) return false;
   if (task.status === 'stopped' && (task.stoppedBy === 'human' || job.stoppedBy === 'human')) return true;
   return task.completionDeliveredAt != null || job.completionDeliveredAt != null || job.dismissedAt != null;

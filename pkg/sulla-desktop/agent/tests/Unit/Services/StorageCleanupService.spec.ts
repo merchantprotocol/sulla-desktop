@@ -208,6 +208,20 @@ describe('StorageCleanupService eligibility', () => {
     expect((await service.inventory()).targets[0]).toMatchObject({ assessment: 'protected', reasonCode: 'active-owner' });
   });
 
+  it('releases a workspace only after terminal job and task delivery is durable', async() => {
+    // risk: irreversible deletion of resumable workspace data before its owner is fully released.
+    const item = candidate('delivery-release');
+    const delivered = jobFor(item.path);
+    const completed = harness([item], { jobs: [delivered] });
+    expect((await completed.service.inventory()).targets[0]).toMatchObject({ assessment: 'eligible', selectable: true });
+
+    const undelivered = jobFor(item.path);
+    undelivered.completionDeliveredAt = null;
+    undelivered.tasks[0].completionDeliveredAt = undefined;
+    const pending = harness([item], { jobs: [undelivered] });
+    expect((await pending.service.inventory()).targets[0]).toMatchObject({ assessment: 'protected', reasonCode: 'active-owner', selectable: false });
+  });
+
   it('requires an exact, delivered scratch owner and retains stale ownerless scratch', async() => {
     // risk: irreversible file deletion; a job-shaped directory is not proof that its owner released it.
     const ownerJobId = 'agent-job-1796367905392-105';
