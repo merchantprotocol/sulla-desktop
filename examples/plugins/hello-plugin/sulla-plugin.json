@@ -1,0 +1,17 @@
+{
+  "apiVersion": "sulla-plugin/v1",
+  "id": "com.example.hello-plugin",
+  "name": "Hello Plugin",
+  "version": "1.0.0",
+  "author": { "name": "Example Developer", "url": "https://example.com" },
+  "description": "Starter plugin: lists the agents working in the active chat, live, and jumps to their messages.",
+  "icon": "icon.svg",
+  "sullaApi": "^1.0.0",
+  "permissions": ["chat.agents.read", "chat.navigate", "storage"],
+  "network": { "origins": [] },
+  "contributions": {
+    "chat_header_action": { "title": "Hello agents", "icon": "icon.svg", "opens": "chat_side_panel" },
+    "chat_side_panel": { "title": "Hello agents", "entry": "panel.html", "defaultWidth": 320 },
+    "settings_page": { "title": "Hello Plugin", "entry": "settings.html" }
+  }
+}

@@ -76,6 +76,7 @@
     >
       <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M14.5 5v14" /></svg>
     </button>
+    <PluginHeaderActions />
   </header>
 </template>
 
@@ -83,6 +84,7 @@
 import { computed, inject, nextTick, ref, type Ref } from 'vue';
 
 import { useChatController } from '../../controller/useChatController';
+import PluginHeaderActions from '../../plugins/PluginHeaderActions.vue';
 
 import type { ReportingLevel } from '../../models/ReportingLevel';
 

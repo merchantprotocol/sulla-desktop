@@ -1,0 +1,27 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Sandbox attack test</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <h1>Sandbox attack test</h1>
+  <p class="muted">Granted only <code>chat.agents.read</code>. Every row should read <b>BLOCKED</b> (or <b>OK</b> for the control). Any <b>ESCAPED</b> row is a sandbox bug.</p>
+  <div class="actions">
+    <button id="run-all">Run all safe attacks</button>
+    <button id="flood" class="danger">Flood: 1000 requests</button>
+    <button id="hang" class="danger">Hang: busy loop</button>
+    <button id="navigate" class="danger">Navigate away</button>
+  </div>
+  <p class="muted">Flood should get this view killed and reported as <i>flooded</i>; Hang as <i>unresponsive</i> after ~5 s; Navigate must leave this page in place. Core Sulla must stay responsive in every case.</p>
+  <table>
+    <thead><tr><th>Attack</th><th>Verdict</th><th>Detail</th></tr></thead>
+    <tbody id="results"></tbody>
+  </table>
+  <h2>Report</h2>
+  <pre id="report">Not run yet.</pre>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>

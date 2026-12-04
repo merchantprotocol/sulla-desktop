@@ -11,7 +11,7 @@
 
 export type PreferencesSectionId =
   'general' | 'appearance' | 'customizations' |
-  'models' | 'personality' | 'heartbeat' | 'voice' | 'workflows' | 'extensions' |
+  'models' | 'personality' | 'heartbeat' | 'voice' | 'workflows' | 'extensions' | 'plugins' |
   'account' | 'files' | 'security' | 'threat' |
   'docker' |
   'advanced';
@@ -46,6 +46,7 @@ export const PREFERENCES_NAV: PreferencesNavGroup[] = [
       { id: 'voice', icon: 'mic', label: 'Voice & audio' },
       { id: 'workflows', icon: 'flow', label: 'Workflows' },
       { id: 'extensions', icon: 'plug', label: 'Extensions' },
+      { id: 'plugins', icon: 'puzzle', label: 'Plugins' },
     ],
   },
   {
