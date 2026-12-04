@@ -32,8 +32,8 @@ const PLAN_TTL_MS = 5 * 60_000;
 const MAX_PLAN_TARGETS = 100;
 const MAX_REMOTE_REFS = 500;
 const MAX_REMOTE_COMPARISONS = 250;
-const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'stopped']);
-const TERMINAL_TASK_STATUSES = new Set(['completed', 'stopped']);
+const TERMINAL_JOB_STATUSES: readonly string[] = ['completed', 'failed', 'stopped'];
+const TERMINAL_TASK_STATUSES: readonly string[] = ['completed', 'stopped'];
 
 export type StorageCleanupAssessment = 'eligible' | 'protected' | 'blocked' | 'unknown';
 
