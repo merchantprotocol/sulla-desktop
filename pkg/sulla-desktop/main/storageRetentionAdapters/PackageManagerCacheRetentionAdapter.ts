@@ -38,6 +38,7 @@ export interface PackageManagerCacheSnapshot {
   complete: boolean;
   observedAt: string;
   caches: readonly SharedPackageCacheSnapshot[];
+  blockers?: readonly string[];
 }
 
 export interface PackageManagerCacheGcRequest {
@@ -56,6 +57,7 @@ export interface PackageManagerCacheGcResult {
   status: 'completed' | 'partial' | 'blocked';
   removedBytes: number;
   skippedCount: number;
+  blockerCode?: string;
 }
 
 /**
@@ -101,7 +103,7 @@ export class PackageManagerCacheRetentionAdapter implements StorageRetentionAdap
     try {
       const snapshot = await this.owner.inspectSharedCaches();
       if (!snapshot.complete || !Number.isFinite(Date.parse(snapshot.observedAt))) {
-        return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: ['package-cache-inventory-incomplete'] }, observedAt);
+        return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: snapshot.blockers?.length ? [...snapshot.blockers] : ['package-cache-inventory-incomplete'] }, observedAt);
       }
 
       const caches = [...snapshot.caches];
@@ -195,7 +197,7 @@ export class PackageManagerCacheRetentionAdapter implements StorageRetentionAdap
       if (!Number.isSafeInteger(outcome.removedBytes) || outcome.removedBytes < 0) {
         return this.policy.receipt('partial', ['package-cache-reclaimed-size-unknown'], { skippedCount: this.safeCount(outcome.skippedCount) });
       }
-      const blockerCodes = outcome.status === 'blocked' ? ['package-cache-owner-blocked']
+      const blockerCodes = outcome.status === 'blocked' ? [outcome.blockerCode ?? 'package-cache-owner-blocked']
         : outcome.status === 'partial' ? ['package-cache-owner-partial'] : [];
       return this.policy.receipt(outcome.status, blockerCodes, {
         removedBytes: outcome.removedBytes,

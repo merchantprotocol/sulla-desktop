@@ -41,6 +41,7 @@ export interface BuildKitCacheSnapshot {
   complete: boolean;
   observedAt: string;
   builder?: BuildKitManagedBuilderSnapshot;
+  blockers?: readonly string[];
 }
 
 export interface BuildKitCachePruneRequest {
@@ -105,7 +106,7 @@ export class BuildKitCacheRetentionAdapter implements StorageRetentionAdapterPor
       const builder = snapshot.builder;
       if (!this.isComplete(snapshot) || !builder) {
         const inventoryObservedAt = Number.isFinite(Date.parse(snapshot.observedAt)) ? snapshot.observedAt : observedAt;
-        return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: ['buildkit-inventory-incomplete'] }, inventoryObservedAt);
+        return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: snapshot.blockers?.length ? [...snapshot.blockers] : ['buildkit-inventory-incomplete'] }, inventoryObservedAt);
       }
       if (!this.isAllowlisted(builder)) {
         return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: ['buildkit-builder-not-allowlisted'] }, snapshot.observedAt);
@@ -188,7 +189,7 @@ export class BuildKitCacheRetentionAdapter implements StorageRetentionAdapterPor
       if (!Number.isSafeInteger(outcome.removedBytes) || outcome.removedBytes < 0) {
         return this.policy.receipt('partial', ['buildkit-reclaimed-size-unknown'], { skippedCount: this.safeCount(outcome.skippedCount) });
       }
-      const blockerCodes = outcome.status === 'blocked' ? ['buildkit-owner-blocked']
+      const blockerCodes = outcome.status === 'blocked' ? [outcome.blockerCode ?? 'buildkit-owner-blocked']
         : outcome.status === 'partial' ? ['buildkit-owner-partial'] : [];
       return this.policy.receipt(outcome.status, blockerCodes, {
         removedBytes: outcome.removedBytes,

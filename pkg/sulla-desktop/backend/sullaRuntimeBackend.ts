@@ -23,7 +23,7 @@ import { decideFilesFuseRecovery, hashFilesFuseServiceDefinition, toFilesFuseCon
 import { Architecture, BackendError, BackendEvents, BackendProgress, BackendSettings, execOptions, FailureDetails, RestartReasons, State, VMBackend, VMExecutor } from './backend';
 import { ContainerEngineClient, MobyClient } from './containerClient';
 import {
-  bundledImageLockError, bundledImagesDir, BundledImagesDiskSpaceGuard, currentBundledImageLock, ensureBundledImages, pinComposeImages, sullaRuntimeGuestDocker, useBundledImages,
+  bundledImageLockError, bundledImagesDir, BundledImagesDiskSpaceGuard, currentBundledImageLock, ensureBundledImages, imageRepositoryKey, pinComposeImages, sullaRuntimeGuestDocker, useBundledImages,
 } from './bundledImages';
 import ProgressTracker, { getProgressErrorDescription } from './progressTracker';
 import { composeImageFields, resolveSullaServiceImage, shouldRefreshSullaServiceImage } from './sullaServiceImages';
@@ -56,6 +56,7 @@ import { FilesCloudIdentityProjection } from './sullaRuntime/FilesCloudIdentityP
 import { GuestTlsIdentityProvisioner } from './sullaRuntime/GuestTlsIdentityProvisioner';
 import { HostServiceIdentityStore } from './sullaRuntime/HostServiceIdentityStore';
 import { ManagedContainerHealthWatcher } from './sullaRuntime/ManagedContainerHealthWatcher';
+import type { StorageRetentionRuntime, SullaRuntimeImagePinInventory } from './sullaRuntime/StorageRetentionRuntime';
 import { SullaServiceImageFreshness } from './sullaRuntime/SullaServiceImageFreshness';
 import { SullaAccountsDatabaseRepository } from './Repositories/SullaAccountsDatabaseRepository';
 import { sullaRuntimeShareList } from './sullaRuntime/shares';
@@ -179,7 +180,7 @@ function bootFailure(error: unknown): SullaRuntimeBootError {
 /** Bundled image names (packaging/bundled-images.yaml) that Postgres and Redis run from; loaded and started first. */
 const DATABASE_IMAGE_NAMES: readonly string[] = ['sulla-postgres', 'redis'];
 
-export default class SullaRuntimeBackend extends events.EventEmitter implements VMBackend, VMExecutor {
+export default class SullaRuntimeBackend extends events.EventEmitter implements VMBackend, VMExecutor, StorageRetentionRuntime {
   constructor(arch: Architecture) {
     super();
     this.arch = arch;
@@ -1103,6 +1104,64 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     this.assertManagedServicesGeneration(generation);
   }
 
+
+  /**
+   * Exact image pins and managed repositories known to this runtime generation.
+   * A missing or invalid bundled lock makes the whole inventory incomplete.
+   * The current lock's immutable refs, manifest digests and config IDs cover the
+   * digest-pinned app-bundled images; runtime maps add selected overrides and rollback fallbacks.
+   */
+  storageRetentionImagePinInventory(): SullaRuntimeImagePinInventory {
+    const lock = currentBundledImageLock();
+    const lockError = bundledImageLockError();
+    if (!lock || lockError) {
+      return {
+        complete: false,
+        references: [],
+        managedRepositories: [],
+        imageIds: [],
+        blockers: [lockError ? 'docker-image-bundled-pin-inventory-invalid' : 'docker-image-bundled-pin-inventory-missing'],
+      };
+    }
+
+    const references = new Set<string>();
+    const managedRepositories = new Set<string>();
+    const imageIds = new Set<string>();
+    let complete = true;
+    const addReference = (reference: unknown): void => {
+      if (typeof reference !== 'string' || !reference.trim()) {
+        complete = false;
+        return;
+      }
+      const exact = reference.trim();
+      try {
+        references.add(exact);
+        managedRepositories.add(imageRepositoryKey(exact));
+      } catch {
+        complete = false;
+      }
+    };
+
+    for (const image of lock.images) {
+      const repository = imageRepositoryKey(image.ref);
+      addReference(image.ref);
+      addReference(image.source);
+      addReference(`${ repository }@${ image.manifestDigest }`);
+      addReference(`${ repository }@${ image.sourceDigest }`);
+      imageIds.add(image.configDigest);
+    }
+    for (const image of this.#pinnedSullaImages.values()) addReference(image);
+    for (const image of this.#managedSullaRefreshImages.values()) addReference(image);
+    for (const fallback of this.#optionalSullaFallbackImages.values()) addReference(fallback.image);
+
+    return {
+      complete,
+      references: [...references],
+      managedRepositories: [...managedRepositories],
+      imageIds: [...imageIds],
+      ...(complete ? {} : { blockers: ['docker-image-runtime-pin-reference-invalid'] }),
+    };
+  }
 
   /**
    * Load the app's bundled images the guest does not have yet (first boot, or

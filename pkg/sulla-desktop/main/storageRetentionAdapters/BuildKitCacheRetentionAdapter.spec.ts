@@ -42,6 +42,8 @@ const context = (overrides: Partial<RetentionAdapterContext['policy']> = {}): Re
   deadlineAt: NOW + 60_000,
   signal: new AbortController().signal,
   maxCandidates: 1,
+  cursor: null,
+  cleanup: { inventory: async() => ({}) as never },
 });
 
 class FakeBuildKitOwner implements BuildKitCacheRetentionOwnerApi {

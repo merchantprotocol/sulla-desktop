@@ -23,7 +23,7 @@ const IMAGE_ID = 'b'.repeat(64);
 const image = (overrides: Partial<DockerImageRetentionImage> = {}): DockerImageRetentionImage => ({
   id: IMAGE_ID,
   repoDigests: [DIGEST],
-  repoTags: [TAG],
+  repoTags: ['<none>:<none>'],
   createdAt: OLD,
   uniqueBytes: 128,
   ...overrides,
@@ -53,6 +53,8 @@ const context = (overrides: Partial<RetentionAdapterContext['policy']> = {}): Re
   deadlineAt: NOW + 60_000,
   signal: new AbortController().signal,
   maxCandidates: 1,
+  cursor: null,
+  cleanup: { inventory: async() => ({}) as never },
 });
 
 class FakeDockerImageOwner implements DockerImageRetentionOwnerApi {
@@ -154,6 +156,18 @@ describe('DockerImageRetentionAdapter', () => {
     const usage = await cleanup.inspect(context());
     await expect(cleanup.plan(context(), usage)).resolves.toBeUndefined();
     expect(unverified.removeImageByDigest).not.toHaveBeenCalled();
+  });
+
+  // risk: data-loss — immutable bundled image IDs remain protected even when a tag changes.
+  it('protects a config-digest image ID recorded in the bundled pin inventory', async() => {
+    const owner = new FakeDockerImageOwner(snapshot({ pins: {
+      complete: true, references: [], managedRepositories: ['ghcr.io/merchantprotocol/sulla-agent'], imageIds: [IMAGE_ID],
+    } }));
+    const cleanup = adapter(owner);
+    const usage = await cleanup.inspect(context());
+
+    await expect(cleanup.plan(context(), usage)).resolves.toBeUndefined();
+    expect(owner.removeImageByDigest).not.toHaveBeenCalled();
   });
 
   // risk: image availability — an image size without proven exclusive layers

@@ -4,30 +4,50 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * Structural copy of the engine's adapter boundary for owner adapters that
- * need to be developed before the engine lands on the epic branch. Keep this
- * exactly compatible with StorageRetentionContracts.ts and replace this file
- * with type-only imports once that contract is part of the branch base.
+ * Structural copy of the adapter boundary in StorageRetentionContracts.ts.
+ * The engine is not on this story's base yet; replace these local declarations
+ * with type-only imports once the engine contract lands in the epic branch.
  */
-export type RetentionAdapterCategory = 'docker-images' | 'buildkit-cache' | 'package-cache';
-export type RetentionAdapterOperation = 'docker-verified-image-tags' | 'buildkit-builder-cache' | 'package-manager-cache-gc';
-export type RetentionAdapterPressureTier = 'normal' | '80' | '90' | '95';
-export type RetentionAdapterStatus = 'completed' | 'partial' | 'failed' | 'blocked' | 'expired' | 'cancelled';
+export type StorageRetentionCategory =
+  | 'conversation-runtime'
+  | 'conversation-logs'
+  | 'application-logs'
+  | 'agent-workspaces'
+  | 'scratch'
+  | 'package-cache'
+  | 'provider-cli'
+  | 'docker-logs'
+  | 'docker-images'
+  | 'buildkit-cache'
+  | 'postgres';
 
-export interface RetentionAdapterPolicy {
+export type StorageRetentionPressureTier = 'normal' | '80' | '90' | '95';
+export type StorageRetentionTrigger = 'startup' | 'hourly' | 'disk-pressure' | 'manual';
+export type StorageRetentionOperation =
+  | 'storage-cleanup'
+  | 'conversation-runtime-owner-api'
+  | 'diagnostic-log-writer'
+  | 'docker-verified-image-tags'
+  | 'buildkit-builder-cache'
+  | 'package-manager-cache-gc'
+  | 'provider-cli-version-prune'
+  | 'scratch-owner-api';
+export type StorageRetentionOperationStatus = 'completed' | 'partial' | 'failed' | 'blocked' | 'expired' | 'cancelled';
+
+export interface StorageRetentionCategoryPolicy {
   automatic: boolean;
   maxAgeDays: number | null;
   maxBytes: number | null;
 }
 
-export interface RetentionAdapterDiskSnapshot {
+export interface StorageRetentionDiskSnapshot {
   status: 'measured' | 'unknown';
   totalBytes: number | null;
   freeBytes: number | null;
   usedPercent: number | null;
 }
 
-export interface RetentionAdapterUsage {
+export interface StorageRetentionCategoryUsage {
   status: 'measured' | 'partial' | 'unknown';
   usedBytes: number | null;
   safelyReclaimableBytes: number | null;
@@ -36,10 +56,10 @@ export interface RetentionAdapterUsage {
   blockers: string[];
 }
 
-export interface RetentionAdapterPlan {
+export interface StorageRetentionOwnerOperationPlan {
   adapterId: string;
-  category: RetentionAdapterCategory;
-  operation: RetentionAdapterOperation;
+  category: StorageRetentionCategory;
+  operation: Exclude<StorageRetentionOperation, 'storage-cleanup'>;
   planId: string;
   createdAt: string;
   expiresAt: string;
@@ -47,30 +67,66 @@ export interface RetentionAdapterPlan {
   estimatedReclaimableBytes: number;
 }
 
-export interface RetentionAdapterReceipt {
-  status: RetentionAdapterStatus;
+export interface StorageRetentionStorageCleanupPlan {
+  adapterId: string;
+  category: 'agent-workspaces';
+  operation: 'storage-cleanup';
+  createdAt: string;
+  expiresAt: string;
+  targetIds: string[];
+  estimatedReclaimableBytes: number;
+  nextCursor?: string;
+}
+
+export type StorageRetentionPlan = StorageRetentionOwnerOperationPlan | StorageRetentionStorageCleanupPlan;
+
+export interface StorageRetentionOperationReceipt {
+  status: StorageRetentionOperationStatus;
   completedAt: string;
   removedBytes: number;
   guestFreeSpaceDeltaBytes: number | null;
   skippedCount: number;
   blockerCodes: string[];
+  nextCursor?: string;
 }
 
-export interface RetentionAdapterContext {
-  policy: RetentionAdapterPolicy;
-  pressureTier: RetentionAdapterPressureTier;
-  disk: RetentionAdapterDiskSnapshot;
+export interface StorageRetentionCleanupAuthority {
+  /** The adapters in this story do not call cleanup inventory; this keeps the engine shape compatible. */
+  inventory(): Promise<unknown>;
+}
+
+export interface StorageRetentionAdapterContext {
+  policy: StorageRetentionCategoryPolicy;
+  pressureTier: StorageRetentionPressureTier;
+  disk: StorageRetentionDiskSnapshot;
   deadlineAt: number;
   signal: AbortSignal;
-  maxCandidates: 1;
+  maxCandidates: number;
+  cursor: string | null;
+  cleanup: Pick<StorageRetentionCleanupAuthority, 'inventory'>;
 }
 
-export interface StorageRetentionAdapterPort {
-  readonly category: RetentionAdapterCategory;
+export interface StorageRetentionCategoryAdapter {
+  readonly category: StorageRetentionCategory;
   readonly adapterId: string;
-  readonly operation: RetentionAdapterOperation;
-  inspect(context: RetentionAdapterContext): Promise<RetentionAdapterUsage>;
-  plan(context: RetentionAdapterContext, usage: RetentionAdapterUsage): Promise<RetentionAdapterPlan | undefined>;
+  readonly operation: StorageRetentionOperation;
+  inspect(context: StorageRetentionAdapterContext): Promise<StorageRetentionCategoryUsage>;
+  plan(context: StorageRetentionAdapterContext, usage: StorageRetentionCategoryUsage): Promise<StorageRetentionPlan | undefined>;
+  execute?(plan: StorageRetentionOwnerOperationPlan, context: StorageRetentionAdapterContext): Promise<StorageRetentionOperationReceipt>;
+}
+
+export type RetentionAdapterCategory = StorageRetentionCategory;
+export type RetentionAdapterOperation = Exclude<StorageRetentionOperation, 'storage-cleanup'>;
+export type RetentionAdapterPressureTier = StorageRetentionPressureTier;
+export type RetentionAdapterStatus = StorageRetentionOperationStatus;
+export type RetentionAdapterPolicy = StorageRetentionCategoryPolicy;
+export type RetentionAdapterDiskSnapshot = StorageRetentionDiskSnapshot;
+export type RetentionAdapterUsage = StorageRetentionCategoryUsage;
+export type RetentionAdapterPlan = StorageRetentionOwnerOperationPlan;
+export type RetentionAdapterReceipt = StorageRetentionOperationReceipt;
+export type RetentionAdapterContext = StorageRetentionAdapterContext;
+
+export interface StorageRetentionAdapterPort extends StorageRetentionCategoryAdapter {
   execute(plan: RetentionAdapterPlan, context: RetentionAdapterContext): Promise<RetentionAdapterReceipt>;
 }
 
@@ -78,8 +134,8 @@ export class RetentionAdapterPolicyGate {
   constructor(private readonly now: () => number = Date.now) {}
 
   mayPlan(context: RetentionAdapterContext, usage: RetentionAdapterUsage): boolean {
-    if (!context.policy.automatic || context.maxCandidates !== 1 || context.signal.aborted
-      || !Number.isFinite(context.deadlineAt) || this.now() >= context.deadlineAt) return false;
+    if (!context.policy.automatic || !Number.isSafeInteger(context.maxCandidates) || context.maxCandidates < 1
+      || context.signal.aborted || !Number.isFinite(context.deadlineAt) || this.now() >= context.deadlineAt) return false;
     if (usage.status !== 'measured' || usage.usedBytes === null || usage.safelyReclaimableBytes === null) return false;
 
     const ageConfigured = context.policy.maxAgeDays !== null;
@@ -102,7 +158,7 @@ export class RetentionAdapterPolicyGate {
 
   executionState(context: RetentionAdapterContext): 'cancelled' | 'expired' | undefined {
     if (context.signal.aborted) return 'cancelled';
-    if (this.now() >= context.deadlineAt) return 'expired';
+    if (!Number.isFinite(context.deadlineAt) || this.now() >= context.deadlineAt) return 'expired';
     return undefined;
   }
 
@@ -110,7 +166,7 @@ export class RetentionAdapterPolicyGate {
     return { ...input, observedAt, blockers: [...input.blockers] };
   }
 
-  receipt(status: RetentionAdapterStatus, blockerCodes: string[] = [], input: Partial<Pick<RetentionAdapterReceipt, 'removedBytes' | 'guestFreeSpaceDeltaBytes' | 'skippedCount'>> = {}): RetentionAdapterReceipt {
+  receipt(status: RetentionAdapterStatus, blockerCodes: string[] = [], input: Partial<Pick<RetentionAdapterReceipt, 'removedBytes' | 'guestFreeSpaceDeltaBytes' | 'skippedCount' | 'nextCursor'>> = {}): RetentionAdapterReceipt {
     return {
       status,
       completedAt: new Date(this.now()).toISOString(),
@@ -118,6 +174,7 @@ export class RetentionAdapterPolicyGate {
       guestFreeSpaceDeltaBytes: input.guestFreeSpaceDeltaBytes ?? null,
       skippedCount: input.skippedCount ?? 0,
       blockerCodes: [...blockerCodes],
+      ...(input.nextCursor !== undefined ? { nextCursor: input.nextCursor } : {}),
     };
   }
 }

@@ -37,6 +37,9 @@ export interface DockerImageRetentionPins {
   references: readonly string[];
   /** Repository keys this Desktop installation actually manages; not a wildcard. */
   managedRepositories: readonly string[];
+  /** Config-digest image IDs from the current bundled image lock. */
+  imageIds?: readonly string[];
+  blockers?: readonly string[];
 }
 
 export interface DockerImageRetentionSnapshot {
@@ -46,6 +49,7 @@ export interface DockerImageRetentionSnapshot {
   images: readonly DockerImageRetentionImage[];
   containers: readonly DockerImageRetentionContainer[];
   pins: DockerImageRetentionPins;
+  blockers?: readonly string[];
 }
 
 /** Domain API only. Implementations must use Docker image/container APIs, never store files or force removal. */
@@ -53,6 +57,13 @@ export interface DockerImageRetentionOwnerApi {
   inspect(): Promise<DockerImageRetentionSnapshot>;
   verifyRegistryDigest(reference: string): Promise<boolean>;
   removeImageByDigest(reference: string, options: { force: false }): Promise<{ removedBytes: number }>;
+}
+
+export class DockerImageRetentionBlockedError extends Error {
+  constructor(readonly blockerCode: string) {
+    super(blockerCode);
+    this.name = 'DockerImageRetentionBlockedError';
+  }
 }
 
 interface DockerImageCandidate {
@@ -93,16 +104,20 @@ export class DockerImageRetentionAdapter implements StorageRetentionAdapterPort 
       const snapshot = await this.owner.inspect();
       if (!this.isComplete(snapshot)) {
         const inventoryObservedAt = Number.isFinite(Date.parse(snapshot.observedAt)) ? snapshot.observedAt : observedAt;
-        return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: ['docker-image-inventory-incomplete'] }, inventoryObservedAt);
+        return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: this.snapshotBlockers(snapshot) }, inventoryObservedAt);
       }
+      if (snapshot.usedBytes === null) {
+        return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: ['docker-image-total-size-unavailable'] }, snapshot.observedAt);
+      }
+      const usedBytes = snapshot.usedBytes;
       const candidates = this.candidates(snapshot, context);
       const lowerBoundBytes = candidates.reduce((sum, candidate) => sum + candidate.estimatedBytes, 0);
       return this.policy.usage({
         status: 'measured',
-        usedBytes: snapshot.usedBytes,
-        safelyReclaimableBytes: Math.min(snapshot.usedBytes, lowerBoundBytes),
-        protectedBytes: Math.max(0, snapshot.usedBytes - lowerBoundBytes),
-        blockers: [],
+        usedBytes,
+        safelyReclaimableBytes: Math.min(usedBytes, lowerBoundBytes),
+        protectedBytes: Math.max(0, usedBytes - lowerBoundBytes),
+        blockers: this.snapshotBlockers(snapshot),
       }, snapshot.observedAt);
     } catch {
       return this.policy.usage({ status: 'unknown', usedBytes: null, safelyReclaimableBytes: null, protectedBytes: null, blockers: ['docker-image-owner-unavailable'] }, observedAt);
@@ -166,8 +181,11 @@ export class DockerImageRetentionAdapter implements StorageRetentionAdapterPort 
         return this.policy.receipt('partial', ['docker-image-reclaimed-size-unknown']);
       }
       return this.policy.receipt('completed', [], { removedBytes: removed.removedBytes });
-    } catch {
+    } catch (error) {
       this.planStore.delete(plan.planId);
+      if (error instanceof DockerImageRetentionBlockedError) {
+        return this.policy.receipt('blocked', [error.blockerCode], { skippedCount: 1 });
+      }
       return this.policy.receipt('partial', ['docker-image-removal-failed'], { skippedCount: 1 });
     }
   }
@@ -190,6 +208,8 @@ export class DockerImageRetentionAdapter implements StorageRetentionAdapterPort 
       if (!Number.isFinite(Date.parse(image.createdAt)) || image.uniqueBytes === null
         || !Number.isSafeInteger(image.uniqueBytes) || image.uniqueBytes <= 0) continue;
       if (image.repoDigests.length !== 1) continue;
+      // Only a digest-only local image is reclaimable by the exact digest owner.
+      if (image.repoTags.some(tag => tag.trim() && tag.trim() !== '<none>:<none>')) continue;
       const reference = this.exactRegistryDigest(image.repoDigests[0]);
       if (!reference) continue;
       const parsed = DIGEST_REF.exec(reference);
@@ -197,7 +217,7 @@ export class DockerImageRetentionAdapter implements StorageRetentionAdapterPort 
       const repository = parsed[1].toLowerCase();
       if (!snapshot.pins.managedRepositories.some(value => value.toLowerCase() === repository)) continue;
       if (this.isLocalOnly(reference, image.repoTags)) continue;
-      if (this.isPinned(reference, image.repoTags, snapshot.pins.references)) continue;
+      if (this.isPinned(image.id, reference, image.repoTags, snapshot.pins)) continue;
       if (this.usedByContainer(image, reference, snapshot.containers)) continue;
       candidates.push({
         imageId: image.id.toLowerCase().replace(/^sha256:/, ''),
@@ -231,9 +251,17 @@ export class DockerImageRetentionAdapter implements StorageRetentionAdapterPort 
     return localRepository || localTag;
   }
 
-  private isPinned(reference: string, tags: readonly string[], pins: readonly string[]): boolean {
+  private isPinned(imageId: string, reference: string, tags: readonly string[], pins: DockerImageRetentionPins): boolean {
     const refs = new Set([reference.toLowerCase(), ...tags.map(tag => tag.toLowerCase())]);
-    return pins.some(pin => refs.has(pin.trim().toLowerCase()));
+    const normalizedId = imageId.toLowerCase().replace(/^sha256:/, '');
+    return pins.references.some(pin => refs.has(pin.trim().toLowerCase()))
+      || (pins.imageIds ?? []).some(pin => pin.toLowerCase().replace(/^sha256:/, '') === normalizedId);
+  }
+
+  private snapshotBlockers(snapshot: DockerImageRetentionSnapshot): string[] {
+    const blockers = [...(snapshot.blockers ?? [])];
+    if (!blockers.length && !this.isComplete(snapshot)) blockers.push('docker-image-inventory-incomplete');
+    return [...new Set(blockers)];
   }
 
   private usedByContainer(image: DockerImageRetentionImage, reference: string, containers: readonly DockerImageRetentionContainer[]): boolean {
