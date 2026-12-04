@@ -72,6 +72,10 @@ function isReasonCode(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(value);
 }
 
+function isSafeIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z0-9][a-z0-9._:-]{0,127}$/i.test(value);
+}
+
 /** Validates every persisted or UI-supplied policy; unsafe values are rejected, never clamped. */
 export class StorageRetentionPolicyValidator {
   defaultPolicy(): StorageRetentionPolicy {
@@ -115,7 +119,7 @@ export class StorageRetentionReceiptValidator {
   validate(input: unknown): StorageRetentionRunReceipt | null {
     if (input === null) return null;
     if (!isRecord(input)
-      || typeof input.runId !== 'string' || input.runId.length < 1 || input.runId.length > 128
+      || !isSafeIdentifier(input.runId)
       || !this.isTrigger(input.trigger)
       || !isIsoDate(input.startedAt)
       || !(input.finishedAt === undefined || isIsoDate(input.finishedAt))
@@ -225,7 +229,7 @@ export class StorageRetentionReceiptValidator {
       || !(STORAGE_RETENTION_CATEGORIES as readonly unknown[]).includes(input.category)
       || typeof input.adapterId !== 'string' || !/^[a-z0-9][a-z0-9.-]{0,63}$/i.test(input.adapterId)
       || !this.isOperation(input.operation)
-      || typeof input.planId !== 'string' || input.planId.length < 1 || input.planId.length > 128
+      || !isSafeIdentifier(input.planId)
       || !this.isOperationStatus(input.status)
       || !isSafeNonNegativeInteger(input.targetCount)
       || !isSafeNonNegativeInteger(input.estimatedReclaimableBytes)

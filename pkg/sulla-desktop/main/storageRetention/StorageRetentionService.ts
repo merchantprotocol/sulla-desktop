@@ -143,8 +143,7 @@ export class StorageRetentionPressureController {
 
 /** One bounded coordinator; adapters are registered before start and own only their domain APIs. */
 export class StorageRetentionService {
-  private static activeService: StorageRetentionService | undefined;
-  private static readonly pendingAdapters = new Map<StorageRetentionCategory, StorageRetentionCategoryAdapter>();
+  static readonly SHUTDOWN_TIMEOUT_MS = MAX_PASS_DURATION_MS + 50 * 60 * 1000;
 
   private readonly adapters = new Map<StorageRetentionCategory, StorageRetentionCategoryAdapter>();
   private readonly policyValidator = new StorageRetentionPolicyValidator();
@@ -152,6 +151,7 @@ export class StorageRetentionService {
   private readonly pressure = new StorageRetentionPressureController();
   private readonly timers: StorageRetentionTimers;
   private started = false;
+  private adaptersSealed = false;
   private hourlyTimer: TimerHandle | undefined;
   private pressureTimer: TimerHandle | undefined;
   private inFlight: Promise<StorageRetentionRunReceipt> | undefined;
@@ -168,30 +168,9 @@ export class StorageRetentionService {
     for (const adapter of dependencies.adapters ?? []) this.registerAdapter(adapter);
   }
 
-  /** Register from an owning subsystem without editing the orchestration or lifecycle modules. */
-  static registerAdapter(adapter: StorageRetentionCategoryAdapter): void {
-    if (this.activeService) {
-      this.activeService.registerAdapter(adapter);
-      return;
-    }
-    if (this.pendingAdapters.has(adapter.category)) throw new Error('Only one composed adapter is allowed per storage category');
-    this.pendingAdapters.set(adapter.category, adapter);
-  }
-
-  /** Called by the application lifecycle before start(); flushes any owner modules loaded earlier. */
-  static activate(service: StorageRetentionService): void {
-    if (this.activeService && this.activeService !== service) throw new Error('A storage-retention service is already active');
-    this.activeService = service;
-    for (const adapter of this.pendingAdapters.values()) service.registerAdapter(adapter);
-    this.pendingAdapters.clear();
-  }
-
-  static deactivate(service: StorageRetentionService): void {
-    if (this.activeService === service) this.activeService = undefined;
-  }
-
-  /** An active pass uses a snapshot; adapters registered during it become eligible next pass. */
+  /** The composition root registers its typed owner adapters before any pass can start. */
   registerAdapter(adapter: StorageRetentionCategoryAdapter): void {
+    if (this.adaptersSealed) throw new Error('Storage-retention adapters must be registered before first start');
     if (!this.isValidAdapter(adapter)) throw new Error('Invalid storage-retention adapter');
     if (this.adapters.has(adapter.category)) throw new Error('Only one composed adapter is allowed per storage category');
     this.adapters.set(adapter.category, adapter);
@@ -200,24 +179,51 @@ export class StorageRetentionService {
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.hourlyTimer = this.timers.setInterval(() => { void this.run('hourly'); }, HOUR_MS);
-    this.pressureTimer = this.timers.setInterval(() => { void this.checkDiskPressure(); }, PRESSURE_POLL_MS);
+    this.adaptersSealed = true;
+    this.hourlyTimer = this.timers.setInterval(() => { void this.run('hourly').catch(() => undefined); }, HOUR_MS);
+    this.pressureTimer = this.timers.setInterval(() => { void this.checkDiskPressure().catch(() => undefined); }, PRESSURE_POLL_MS);
     this.unref(this.hourlyTimer);
     this.unref(this.pressureTimer);
-    void this.run('startup');
+    if (this.inFlight) {
+      void this.runAfterCurrent('startup', () => this.started).catch(() => undefined);
+    } else {
+      void this.run('startup').catch(() => undefined);
+    }
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     this.started = false;
-    if (this.hourlyTimer) this.timers.clearInterval(this.hourlyTimer);
-    if (this.pressureTimer) this.timers.clearInterval(this.pressureTimer);
+    if (this.hourlyTimer !== undefined) this.timers.clearInterval(this.hourlyTimer);
+    if (this.pressureTimer !== undefined) this.timers.clearInterval(this.pressureTimer);
     this.hourlyTimer = undefined;
     this.pressureTimer = undefined;
     this.activeAbortController?.abort();
+    try {
+      await this.inFlight;
+    } catch {
+      // The lifecycle must wait until a pending owner operation settles.
+    }
   }
 
   /** Explicit one-pass entry point used by startup, the hourly timer, pressure, and focused tests. */
   run(trigger: StorageRetentionTrigger = 'manual'): Promise<StorageRetentionRunReceipt> {
+    return this.beginRun(trigger);
+  }
+
+  /** Queue a startup reconciliation after an abort-aware pass has fully settled. */
+  async runAfterCurrent(
+    trigger: StorageRetentionTrigger,
+    shouldRun: () => boolean = () => true,
+  ): Promise<StorageRetentionRunReceipt | undefined> {
+    const current = this.inFlight;
+    if (current) {
+      try {
+        await current;
+      } catch {
+        // A later pass can still reconcile state after a failed pass.
+      }
+    }
+    if (!shouldRun()) return undefined;
     return this.beginRun(trigger);
   }
 
@@ -259,13 +265,14 @@ export class StorageRetentionService {
     const deadlineAt = started.getTime() + MAX_PASS_DURATION_MS;
     this.activeAbortController = controller;
     const deadlineTimer = this.timers.setTimeout(() => controller.abort(), MAX_PASS_DURATION_MS);
-    const run = this.performRun(trigger, suppliedDisk, suppliedTier, started, controller, deadlineAt);
-    this.inFlight = run;
-    return run.finally(() => {
+    const execution = this.performRun(trigger, suppliedDisk, suppliedTier, started, controller, deadlineAt);
+    const run = execution.finally(() => {
       this.timers.clearTimeout(deadlineTimer);
       if (this.inFlight === run) this.inFlight = undefined;
       if (this.activeAbortController === controller) this.activeAbortController = undefined;
     });
+    this.inFlight = run;
+    return run;
   }
 
   private async performRun(
