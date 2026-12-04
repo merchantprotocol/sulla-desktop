@@ -88,7 +88,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
     try {
       const rootPath = this.rootPath(category);
       const root = this.directoryStat(rootPath, false);
-      if (!root || this.safety.isMountedPath(rootPath, rootPath) !== false) return this.unknown('diagnostic-log-root-unsafe');
+      if (!root || root === 'unsafe' || this.safety.isMountedPath(rootPath, rootPath) !== false) return this.unknown('diagnostic-log-root-unsafe');
 
       const provenance = category === 'conversation-logs' ? await this.conversationOwnerPolicy.provenance() : new Map<string, DiagnosticLogConversationProvenance>();
       if (provenance === undefined) return this.unknown('diagnostic-log-owner-unavailable');
@@ -207,7 +207,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
 
       const rootPath = this.rootPath(category);
       const root = this.directoryStat(rootPath, false);
-      if (!root || this.safety.isMountedPath(rootPath, rootPath) !== false) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-root-unsafe' };
+      if (!root || root === 'unsafe' || this.safety.isMountedPath(rootPath, rootPath) !== false) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-root-unsafe' };
       const topicRoot = path.join(rootPath, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, path.basename(candidate.basename, '.log'));
       const segmentPath = path.join(topicRoot, candidate.segmentId);
       const filePath = path.join(segmentPath, candidate.basename);
@@ -244,7 +244,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
       // accepted between this synchronous check and unlink.
       const finalDirectory = this.directoryStat(segmentPath, true, root.dev);
       const immediatelyBeforeExpiry = this.regularFileStat(filePath, root.dev, true);
-      if (!finalDirectory || finalDirectory === 'unsafe' || !directory || directory === 'unsafe'
+      if (!finalDirectory || finalDirectory === 'unsafe'
         || finalDirectory.dev !== directory.dev || finalDirectory.ino !== directory.ino
         || !immediatelyBeforeExpiry || immediatelyBeforeExpiry === 'unsafe' || !this.matchesStat(immediatelyBeforeExpiry, candidate)
         || (cutoffMs !== null && immediatelyBeforeExpiry.mtimeMs > cutoffMs)
