@@ -13,20 +13,12 @@ import {
 } from '@pkg/utils/DiagnosticLogFileWriter';
 import { DiagnosticLogBackupPolicy, type DiagnosticLogBackupIdentity } from '@pkg/utils/DiagnosticLogBackupPolicy';
 import { DIAGNOSTIC_LOG_SEGMENT_NAME } from '@pkg/utils/DiagnosticLogSegmentBackupRetention';
-import { ConversationDiagnosticLogPath } from '@pkg/agent/services/ConversationDiagnosticLogPath';
+import { DiagnosticLogConversationOwnerPolicy } from './DiagnosticLogConversationOwnerPolicy';
+import type { DiagnosticLogConversationProvenance } from './DiagnosticLogConversationOwnerPolicy';
+import type { DiagnosticLogConversationOwnerRepository as ConversationOwnerRepository } from './DiagnosticLogConversationOwnerPolicy';
+export type { DiagnosticLogConversationOwner, DiagnosticLogConversationOwnerRepository } from './DiagnosticLogConversationOwnerPolicy';
 import type { DiagnosticLogRetentionCategory } from './DiagnosticRetentionAdapterPort';
 import { ProcessDiagnosticLogPathSafety, type DiagnosticLogPathSafety } from '@pkg/utils/DiagnosticLogPathSafety';
-
-export interface DiagnosticLogConversationOwner {
-  id: string;
-  channel_id: string | null;
-  status: string;
-  closed_at: string | null;
-}
-
-export interface DiagnosticLogConversationOwnerRepository {
-  listDiagnosticLogOwners(): Promise<readonly DiagnosticLogConversationOwner[]>;
-}
 
 export interface DiagnosticLogRetentionPaths {
   applicationLogsDir(): string;
@@ -65,10 +57,6 @@ export interface DiagnosticLogSegmentOwner {
 }
 
 
-interface ConversationLogProvenance {
-  state: 'closed' | 'active' | 'protected' | 'unknown';
-}
-
 interface FoundSegment {
   identity: DiagnosticLogSegmentIdentity;
   filePath: string;
@@ -81,6 +69,7 @@ interface FoundSegment {
  */
 export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwner {
   private readonly uid = process.getuid?.();
+  private readonly conversationOwnerPolicy: DiagnosticLogConversationOwnerPolicy;
   private readonly backupPolicy = new DiagnosticLogBackupPolicy(
     APPLICATION_DIAGNOSTIC_LOG_NAMES,
     APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS,
@@ -88,10 +77,12 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
 
   constructor(
     private readonly paths: DiagnosticLogRetentionPaths,
-    private readonly conversations: DiagnosticLogConversationOwnerRepository,
+    conversations: ConversationOwnerRepository,
     private readonly safety: DiagnosticLogPathSafety = new ProcessDiagnosticLogPathSafety(),
     private readonly fileSystem: typeof fs = fs,
-  ) {}
+  ) {
+    this.conversationOwnerPolicy = new DiagnosticLogConversationOwnerPolicy(conversations);
+  }
 
   async inspect(category: DiagnosticLogRetentionCategory): Promise<DiagnosticLogSegmentInventory> {
     try {
@@ -99,7 +90,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
       const root = this.directoryStat(rootPath, false);
       if (!root || this.safety.isMountedPath(rootPath, rootPath) !== false) return this.unknown('diagnostic-log-root-unsafe');
 
-      const provenance = category === 'conversation-logs' ? await this.conversationProvenance() : new Map<string, ConversationLogProvenance>();
+      const provenance = category === 'conversation-logs' ? await this.conversationOwnerPolicy.provenance() : new Map<string, DiagnosticLogConversationProvenance>();
       if (provenance === undefined) return this.unknown('diagnostic-log-owner-unavailable');
       const knownNames = this.knownNames(category, provenance);
       let usedBytes = 0;
@@ -229,7 +220,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
         return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-candidate-revalidation-failed' };
       }
 
-      if (category === 'conversation-logs' && !await this.isClosedConversationLog(candidate.basename)) {
+      if (category === 'conversation-logs' && !await this.conversationOwnerPolicy.isClosed(candidate.basename)) {
         return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-owner-no-longer-closed' };
       }
       if (!isExecutionAllowed()) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-execution-stopped' };
@@ -273,32 +264,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
     }
   }
 
-  private async conversationProvenance(): Promise<Map<string, ConversationLogProvenance> | undefined> {
-    const rows = await this.conversations.listDiagnosticLogOwners();
-    if (!Array.isArray(rows)) return undefined;
-    const owners = new Map<string, ConversationLogProvenance>();
-    for (const row of rows) {
-      if (!row || typeof row.id !== 'string' || !row.id || typeof row.status !== 'string') return undefined;
-      const basename = ConversationDiagnosticLogPath.basename(row.id, row.channel_id);
-      const closedAt = row.closed_at ? Date.parse(row.closed_at) : NaN;
-      const state: ConversationLogProvenance['state'] = row.status === 'active' ? 'active'
-        : (row.status === 'closed' || row.status === 'archived') && Number.isFinite(closedAt) ? 'closed' : 'protected';
-      owners.set(basename, owners.has(basename) ? { state: 'unknown' } : { state });
-    }
-    return owners;
-  }
-
-  private async isClosedConversationLog(basename: string): Promise<boolean> {
-    if (CONVERSATION_DIAGNOSTIC_LOG_NAMES.includes(basename as (typeof CONVERSATION_DIAGNOSTIC_LOG_NAMES)[number])) return true;
-    try {
-      const owners = await this.conversationProvenance();
-      return owners?.get(basename)?.state === 'closed';
-    } catch {
-      return false;
-    }
-  }
-
-  private knownNames(category: DiagnosticLogRetentionCategory, owners: Map<string, ConversationLogProvenance>): Set<string> {
+  private knownNames(category: DiagnosticLogRetentionCategory, owners: Map<string, DiagnosticLogConversationProvenance>): Set<string> {
     return new Set(category === 'application-logs'
       ? APPLICATION_DIAGNOSTIC_LOG_NAMES
       : [...CONVERSATION_DIAGNOSTIC_LOG_NAMES, ...owners.keys()]);
@@ -311,7 +277,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
     basename: string,
     segmentId: string,
     rootDevice: number,
-    provenance: Map<string, ConversationLogProvenance>,
+    provenance: Map<string, DiagnosticLogConversationProvenance>,
   ): FoundSegment | undefined {
     const segmentPath = path.join(rootPath, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, topicName, segmentId);
     const segmentDirectory = this.directoryStat(segmentPath, true, rootDevice);

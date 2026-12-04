@@ -172,6 +172,31 @@ describe('DiagnosticLogFileWriter', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('overflow\n');
   });
 
+  it('keeps overflow history when a segment may still have an open descriptor', () => {
+    // risk: retention deletes a segment while another process may still be writing through it
+    const { directory, file } = activeFile();
+    let now = 1_000;
+    let nextId = 0;
+    let descriptorMayBeOpen = false;
+    const writer = new ApplicationDiagnosticLogFileWriter(file, {
+      now: () => now,
+      rotationIntervalMs: 1,
+      segmentId: () => 'segment-' + String(++nextId).padStart(8, '0'),
+      pathSafety: { hasOpenDescriptor: () => descriptorMayBeOpen, isMountedPath: () => false },
+    });
+
+    for (let index = 0; index <= APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS; index += 1) {
+      if (index > 0) now += 1;
+      writer.append('entry-' + index + '\n');
+    }
+    descriptorMayBeOpen = true;
+    now += 1;
+    writer.append('overflow\n');
+
+    expect(closedSegments(directory)).toHaveLength(APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS + 1);
+    expect(fs.readFileSync(file, 'utf8')).toBe('overflow\n');
+  });
+
   it('preserves the larger cap for non-application diagnostic writers', () => {
     // risk: restoring the app-topic cap accidentally truncates conversation diagnostics
     const { directory, file } = activeFile();
