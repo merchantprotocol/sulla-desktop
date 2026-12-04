@@ -48,6 +48,16 @@ All agent and workflow logs are written to `~/sulla/logs/` by SullaLogger. Usefu
 | `frontend-graph.log` | Message routing and graph execution lifecycle |
 | `dispatcher.log` | Message validation — look for dropped or malformed messages |
 
+### Model CLI retry and failure diagnostics
+
+Model CLI diagnostics use the Desktop **background.log** file. In Sulla Desktop, open **Troubleshooting → Desktop → background.log**. On macOS the file is **~/Library/Logs/sulla-desktop/background.log**.
+
+Search for **[ModelCliError]** to find structured retry, recovery, stop, or failure records. Each record includes a **runId**; filter by that exact value to see the attempts and final outcome for one run:
+
+    grep -F '[ModelCliError]' ~/Library/Logs/sulla-desktop/background.log | grep -F '"runId":"RUN_ID"'
+
+These records contain only bounded diagnostic fields such as CLI, phase, status, provider error code, and retry/reset delay. They do not include prompts, provider response bodies, stderr, or credentials.
+
 Tail any log in real time:
 
 ```bash

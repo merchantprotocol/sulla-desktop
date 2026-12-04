@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext } from './CliAgentService';
+import type { ModelCliErrorDiagnostics } from './ModelCliErrorDiagnostics';
 
 function opencodeArgs(context: CliAgentRunContext): string[] {
   const args = ['opencode', 'run', '--format', 'json', '--auto', '--agent', 'sulla'];
@@ -34,7 +35,7 @@ function opencodeEnv(context: CliAgentRunContext): Record<string, string> {
   return { OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
 }
 
-function parseOpenCodeEvent(event: any): CliAgentEventResult {
+export function parseOpenCodeEvent(event: any): CliAgentEventResult {
   const part = event?.part ?? {};
   const sessionId = event?.sessionID ?? part?.sessionID;
   if (event?.type === 'text' && typeof part.text === 'string') {
@@ -78,14 +79,24 @@ function parseOpenCodeEvent(event: any): CliAgentEventResult {
     };
   }
   if (event?.type === 'error') {
-    return { sessionId, error: event.error?.data?.message ?? event.error?.message ?? 'OpenCode failed.' };
+    const detail = event.error?.data && typeof event.error.data === 'object' ? event.error.data : event.error ?? {};
+    return {
+      sessionId,
+      error: event.error?.data?.message ?? event.error?.message ?? 'OpenCode failed.',
+      failureEvidence: {
+        status: detail.status ?? detail.statusCode ?? event.status,
+        code: detail.code ?? detail.type ?? event.error?.type,
+        retryAfterSeconds: detail.retryAfterSeconds ?? detail.retry_after_seconds,
+        resetAfterSeconds: detail.resetAfterSeconds ?? detail.reset_after_seconds ?? detail.resets_in_seconds,
+      },
+    };
   }
   if (event?.type === 'step_start') return { sessionId, activity: 'OpenCode is working…' };
   return { sessionId };
 }
 
 export class OpenCodeService extends CliAgentService {
-  constructor() {
+  constructor(diagnostics?: ModelCliErrorDiagnostics) {
     super({
       id:              'opencode',
       name:            'OpenCode',
@@ -97,7 +108,7 @@ export class OpenCodeService extends CliAgentService {
       buildEnv:        opencodeEnv,
       parseEvent:      parseOpenCodeEvent,
       isResumeFailure: message => /(?:failed|unable) to (?:load|resume|find).*session|session.*(?:not found|does not exist|invalid|expired)/i.test(message),
-    });
+    }, diagnostics);
   }
 }
 
