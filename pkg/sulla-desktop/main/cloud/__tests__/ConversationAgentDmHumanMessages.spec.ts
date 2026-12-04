@@ -65,10 +65,14 @@ class FakeDmCloud implements ConversationAgentDmReader {
 
   private add(dmId: string, fields: Record<string, unknown>): void {
     const rows = this.dms.get(dmId) ?? [];
+    const id = fields.id;
+    if (typeof id !== 'string') throw new Error('DM test messages require a string id');
+    const sequence = fields.seq;
     const row = {
       dmId, orgId: 'org-1', seq: rows.length + 1, createdAt: '2026-12-01T20:00:00.000Z', threadRootId: null,
-      systemKind: null, maxHops: null, recipient: null, ...fields,
-    } as DmRow;
+      systemKind: null, maxHops: null, recipient: null, ...fields, id,
+      seq: typeof sequence === 'number' ? sequence : rows.length + 1,
+    } satisfies DmRow;
     this.dms.set(dmId, [...rows, row]);
   }
 
