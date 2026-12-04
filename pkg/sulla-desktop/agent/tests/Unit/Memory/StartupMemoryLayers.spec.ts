@@ -48,8 +48,17 @@ class InMemoryStartupSnapshotStore implements StartupMemorySnapshotStore {
     return this.clone(this.latest.get(JSON.stringify([layer, scopeKey.ownerId, scopeKey.agentId])) || null);
   }
 
-  async write(value: StartupMemorySnapshot): Promise<void> {
-    this.seed(value);
+  async insertOrReadCanonicalWinner(value: StartupMemorySnapshot): Promise<StartupMemorySnapshot> {
+    const key = this.key(value.key);
+    const winner = this.snapshots.get(key);
+    if (winner) return this.clone(winner)!;
+
+    const copy = this.clone(value)!;
+    this.snapshots.set(key, copy);
+    const latestKey = JSON.stringify([copy.key.layer, copy.key.ownerId, copy.key.agentId]);
+    const latest = this.latest.get(latestKey);
+    if (!latest || copy.key.period > latest.key.period) this.latest.set(latestKey, copy);
+    return this.clone(copy)!;
   }
 
   seed(value: StartupMemorySnapshot): void {
@@ -295,7 +304,7 @@ describe('Stage 2 startup memory layers', () => {
     const foreignStore: StartupMemorySnapshotStore = {
       read: async () => foreign,
       readLastGood: async () => foreign,
-      write: async () => undefined,
+      insertOrReadCanonicalWinner: async value => value,
     };
     const source = new StubStartupMemorySource();
     source.daily = async () => { throw new Error('generation failed'); };

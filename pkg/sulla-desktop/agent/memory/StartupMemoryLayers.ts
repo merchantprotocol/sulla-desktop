@@ -38,7 +38,13 @@ export interface StartupMemorySnapshotStore {
   read(key: StartupMemorySnapshotKey): Promise<StartupMemorySnapshot | null>;
   /** Returns the most recent successful snapshot, possibly from an earlier period. */
   readLastGood(scope: StartupMemoryScope, layer: StartupMemorySnapshotLayer): Promise<StartupMemorySnapshot | null>;
-  write(snapshot: StartupMemorySnapshot): Promise<void>;
+  /**
+   * Atomically insert when this key is absent and return that persisted winner
+   * to every concurrent caller for the key. In the same transaction, advance
+   * the scoped last-good pointer only when the canonical UTC period is newer
+   * than its current value; fixed-width ISO UTC periods are lexically sortable.
+   */
+  insertOrReadCanonicalWinner(snapshot: StartupMemorySnapshot): Promise<StartupMemorySnapshot>;
 }
 
 export interface StartupMemorySubject {

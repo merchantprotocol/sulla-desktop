@@ -28,7 +28,7 @@ export class StartupMemorySnapshotService {
   }
 
   async getOrCreate(key: StartupMemorySnapshotKey, generate: () => Promise<Omit<StartupMemorySnapshot, 'key'>>): Promise<StartupMemorySnapshot> {
-    if (!key.ownerId.trim() || !key.agentId.trim() || !key.period.trim()) {
+    if (!key.ownerId.trim() || !key.agentId.trim() || !this.isValidPeriod(key.layer, key.period)) {
       this.writeLog({ layer: key.layer, outcome: 'snapshot_rejected' });
       return this.empty(key);
     }
@@ -75,9 +75,13 @@ export class StartupMemorySnapshotService {
     }
 
     try {
-      await this.store.write(this.copy(candidate));
+      const winner = await this.store.insertOrReadCanonicalWinner(this.copy(candidate));
+      if (!this.isValid(winner, key)) {
+        this.writeLog({ layer: key.layer, outcome: 'snapshot_rejected' });
+        return await this.lastGoodOrEmpty(key);
+      }
       this.writeLog({ layer: key.layer, outcome: 'snapshot_generated' });
-      return candidate;
+      return this.copy(winner);
     } catch {
       this.writeLog({ layer: key.layer, outcome: 'snapshot_write_failed' });
       const lastGood = await this.lastGoodOrEmpty(key);
@@ -92,6 +96,7 @@ export class StartupMemorySnapshotService {
         this.writeLog({ layer: key.layer, outcome: 'last_good_used' });
         return this.copy(snapshot);
       }
+      if (snapshot) this.writeLog({ layer: key.layer, outcome: 'snapshot_rejected' });
     } catch {
       this.writeLog({ layer: key.layer, outcome: 'snapshot_read_failed' });
     }
@@ -100,15 +105,33 @@ export class StartupMemorySnapshotService {
   }
 
   private isValid(snapshot: StartupMemorySnapshot, expected: StartupMemorySnapshotKey): boolean {
-    return this.sameKey(snapshot.key, expected) && this.hasBoundedContent(snapshot);
+    return this.sameKey(snapshot.key, expected)
+      && this.isValidPeriod(snapshot.key.layer, snapshot.key.period)
+      && this.hasBoundedContent(snapshot);
   }
 
   private isValidLastGood(snapshot: StartupMemorySnapshot, expected: StartupMemorySnapshotKey): boolean {
     return snapshot.key.layer === expected.layer
       && snapshot.key.ownerId === expected.ownerId
       && snapshot.key.agentId === expected.agentId
-      && Boolean(snapshot.key.period.trim())
+      && this.isValidPeriod(expected.layer, snapshot.key.period)
+      && this.isValidPeriod(expected.layer, expected.period)
+      && snapshot.key.period <= expected.period
       && this.hasBoundedContent(snapshot);
+  }
+
+  private isValidPeriod(layer: StartupMemorySnapshotLayer, period: string): boolean {
+    if (layer === 'daily-map') {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(period)) return false;
+      const instant = new Date(`${ period }T00:00:00.000Z`);
+      return Number.isFinite(instant.getTime()) && instant.toISOString().slice(0, 10) === period;
+    }
+    if (layer === 'hourly-digest') {
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}$/.test(period)) return false;
+      const instant = new Date(`${ period }:00:00.000Z`);
+      return Number.isFinite(instant.getTime()) && instant.toISOString().slice(0, 13) === period;
+    }
+    return false;
   }
 
   private hasBoundedContent(snapshot: StartupMemorySnapshot): boolean {
