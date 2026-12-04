@@ -15,8 +15,13 @@ vi.mock('../../../middleware/SubconsciousMiddleware', () => ({
 import { AgentGraphRouter } from '../../../nodes/AgentGraphRouter';
 import { AgentNode } from '../../../nodes/AgentNode';
 import { BaseTool, type ToolResponse } from '../../../tools/base';
+import type { BaseThreadState } from '../../../nodes/Graph';
 
 const NO_ANSWER_DIAGNOSTIC = "I couldn't produce a reply for this turn.";
+
+type AgentExecutionTarget = {
+  executeAgent(systemPrompt: string, state: BaseThreadState): Promise<string | null>;
+};
 
 function createState(metadataOverrides: Record<string, unknown> = {}, messages?: any[]): any {
   return {
@@ -50,10 +55,11 @@ class InlineFileReferenceTestTool extends BaseTool {
   }
 }
 
-function createNodeHarness(resultText: string | null, afterAgent?: (state: any) => void) {
+function createNodeHarness(resultText: string | null, afterAgent?: (state: BaseThreadState) => void) {
   const node = new AgentNode();
   const sentMessages: any[] = [];
-  const executeAgent = vi.spyOn(node as any, 'executeAgent').mockImplementation(async(_prompt: string, state: any) => {
+  const executionTarget = node as unknown as AgentExecutionTarget;
+  const executeAgent = vi.spyOn(executionTarget, 'executeAgent').mockImplementation(async(_prompt: string, state: BaseThreadState) => {
     afterAgent?.(state);
     return resultText;
   });
