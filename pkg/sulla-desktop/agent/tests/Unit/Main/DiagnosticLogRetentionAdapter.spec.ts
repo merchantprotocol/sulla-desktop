@@ -5,14 +5,14 @@
 
 import { describe, expect, it } from 'vitest';
 import { APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS } from '@pkg/utils/DiagnosticLogFileWriter';
-import { DiagnosticLogRetentionAdapter } from './DiagnosticLogRetentionAdapter';
+import { DiagnosticLogRetentionAdapter } from '@pkg/main/storageRetentionAdapters/DiagnosticLogRetentionAdapter';
 import type {
   DiagnosticLogSegmentExpiryResult,
   DiagnosticLogSegmentIdentity,
   DiagnosticLogSegmentInventory,
   DiagnosticLogSegmentOwner,
-} from './DiagnosticLogSegmentOwnerService';
-import type { DiagnosticLogRetentionCategory, RetentionAdapterContext } from './DiagnosticRetentionAdapterPort';
+} from '@pkg/main/storageRetentionAdapters/DiagnosticLogSegmentOwnerService';
+import type { DiagnosticLogRetentionCategory, RetentionAdapterContext } from '@pkg/main/storageRetentionAdapters/DiagnosticRetentionAdapterPort';
 
 const MiB = 1024 * 1024;
 const now = Date.parse('2026-12-04T00:00:00.000Z');

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, DiagnosticLogFileWriter } from '@pkg/utils/DiagnosticLogFileWriter';
-import { FileConversationEventAppender } from './ConversationEventAppender';
+import { FileConversationEventAppender } from '@pkg/agent/services/ConversationEventAppender';
 
 describe('FileConversationEventAppender', () => {
   let logsDir: string;

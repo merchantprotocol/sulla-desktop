@@ -7,9 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { Log } from './logging';
-import { spawnFile } from './childProcess';
-import { LogFileRotator } from './DiagnosticLogFileWriter';
+import { Log } from '@pkg/utils/logging';
+import { spawnFile } from '@pkg/utils/childProcess';
+import { LogFileRotator } from '@pkg/utils/DiagnosticLogFileWriter';
 
 describe('spawnFile log stdio', () => {
   const directories: string[] = [];

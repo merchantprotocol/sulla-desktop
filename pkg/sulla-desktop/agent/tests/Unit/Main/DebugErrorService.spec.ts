@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DebugErrorService, type DebugError } from './DebugErrorService';
+import { DebugErrorService, type DebugError } from '@pkg/main/DebugErrorService';
 import { DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, DiagnosticLogFileWriter } from '@pkg/utils/DiagnosticLogFileWriter';
 
 describe('DebugErrorService', () => {

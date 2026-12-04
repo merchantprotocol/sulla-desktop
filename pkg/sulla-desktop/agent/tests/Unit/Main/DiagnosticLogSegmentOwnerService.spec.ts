@@ -16,7 +16,7 @@ import {
   DiagnosticLogSegmentOwnerService,
   type DiagnosticLogConversationOwner,
   type DiagnosticLogConversationOwnerRepository,
-} from './DiagnosticLogSegmentOwnerService';
+} from '@pkg/main/storageRetentionAdapters/DiagnosticLogSegmentOwnerService';
 import type { DiagnosticLogPathSafety } from '@pkg/utils/DiagnosticLogPathSafety';
 
 class SyntheticConversationOwners implements DiagnosticLogConversationOwnerRepository {
