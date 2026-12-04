@@ -857,7 +857,7 @@ it('keeps the paragraph break when the next message starts with a token the extr
 // tool-free consecutive Claude messages are paragraph-spaced, not glued.
 it('persists tool-free consecutive Claude messages with the same paragraph break the live bubble shows', async() => {
   const fixture = new TranscriptFixture();
-  const service = Object.create(ClaudeCodeService.prototype) as any;
+  const service = new ClaudeCodeService() as any;
   service.getModel = () => 'fixture-model';
   service.recordMeterableTokens = async() => {};
   service.usageEventId = () => 'fixture-usage';
