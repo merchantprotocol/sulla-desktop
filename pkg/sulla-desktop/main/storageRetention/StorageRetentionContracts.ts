@@ -28,7 +28,6 @@ export type StorageRetentionPressureTier = 'normal' | '80' | '90' | '95';
 export type StorageRetentionTrigger = 'startup' | 'hourly' | 'disk-pressure' | 'manual';
 export type StorageRetentionOperation =
   | 'storage-cleanup'
-  | 'conversation-runtime-owner-api'
   | 'diagnostic-log-writer'
   | 'docker-verified-image-tags'
   | 'buildkit-builder-cache'

@@ -260,7 +260,7 @@ export class StorageRetentionReceiptValidator {
   }
 
   private isOperation(value: unknown): value is StorageRetentionOperation {
-    return ['storage-cleanup', 'conversation-runtime-owner-api', 'diagnostic-log-writer', 'docker-verified-image-tags',
+    return ['storage-cleanup', 'diagnostic-log-writer', 'docker-verified-image-tags',
       'buildkit-builder-cache', 'package-manager-cache-gc', 'provider-cli-version-prune', 'scratch-owner-api'].includes(String(value));
   }
 

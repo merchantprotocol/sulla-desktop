@@ -47,7 +47,7 @@ export class StorageRetentionAdapterRegistry {
     if (!adapter || !(STORAGE_RETENTION_CATEGORIES as readonly string[]).includes(adapter.category)
       || typeof adapter.adapterId !== 'string' || !/^[a-z0-9][a-z0-9.-]{0,63}$/i.test(adapter.adapterId)) return false;
     const allowedOperations:Partial<Record<StorageRetentionCategory, StorageRetentionOperation[]>> = {
-      'conversation-runtime': ['storage-cleanup', 'conversation-runtime-owner-api'],
+      'conversation-runtime': ['storage-cleanup'],
       'conversation-logs': ['diagnostic-log-writer'],
       'application-logs': ['diagnostic-log-writer'],
       'agent-workspaces': ['storage-cleanup'],

@@ -248,6 +248,36 @@ describe('StorageRetentionService', () => {
     await service.stop();
   });
 
+  it('rejects a runtime adapter route that bypasses StorageCleanupService', () => {
+    // risk: data safety — runtime eligibility, plan, and receipt must come from the shared cleanup authority.
+    const directDeleteAdapter = {
+      category: 'conversation-runtime',
+      adapterId: 'conversation-runtime',
+      operation: 'conversation-runtime-owner-api',
+      inspect: async() => usage(),
+      plan: async() => undefined,
+      execute: async() => ({
+        status: 'completed', completedAt: NOW.toISOString(), removedBytes: 0,
+        guestFreeSpaceDeltaBytes: 0, skippedCount: 0, blockerCodes: [],
+      }),
+    } as unknown as StorageRetentionCategoryAdapter;
+    const cleanup:StorageRetentionCleanupAuthority = {
+      inventory: async() => inventory([]),
+      plan: async() => { throw new Error('unused'); },
+      execute: async() => { throw new Error('unused'); },
+    };
+
+    expect(() => new StorageRetentionService({
+      readDiskHealth: async() => ({ state: 'unknown', totalBytes: null, freeBytes: null, percentFree: null }),
+      repository: new MemoryStorageRetentionStateRepository(),
+      cleanup,
+      adapters: [directDeleteAdapter],
+      now: () => new Date(NOW),
+      randomId: () => 'reject-direct-runtime-delete',
+      timers: timers().implementation,
+    })).toThrow('Invalid storage-retention adapter');
+  });
+
   it('keeps the overlap lock while an abort-ignoring plan is pending and rejects its late plan', async() => {
     // risk: data safety — a late plan cannot execute and an overlapping run cannot take the lock.
     const waiting = deferred<StorageRetentionPlan | undefined>();
