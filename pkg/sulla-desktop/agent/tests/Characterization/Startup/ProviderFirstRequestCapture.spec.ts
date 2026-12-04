@@ -6,7 +6,7 @@
 import '../../Support/TestHomeEnv';
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createServer, type Server } from 'node:http';
+import { createServer, request as createHttpRequest, type IncomingMessage, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { constants as fsConstants } from 'node:fs';
@@ -35,7 +35,12 @@ const syntheticFixtures = vi.hoisted(() => ({
   sessionNumber: 0,
   host: {
     running: true,
-    registerSession: vi.fn(),
+    registerSession: vi.fn(() => ({
+      id: 'synthetic-mcp-session',
+      url: 'http://127.0.0.1/mcp',
+      header: 'Bearer synthetic-mcp-session',
+      revoke: vi.fn(),
+    })),
     rebindSession: vi.fn(() => false),
   },
 }));
@@ -128,6 +133,58 @@ class LoopbackMcpServer {
   }
 }
 
+type LoopbackHttpResponse = { statusCode: number; text: () => Promise<string>; cancel: () => void };
+
+class LoopbackHttpClient {
+  send(url: string, method: string, body?: string): Promise<LoopbackHttpResponse> {
+    const target = new URL(url);
+    if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1') {
+      throw new Error('synthetic HTTP client requires a 127.0.0.1 endpoint');
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const outgoing = createHttpRequest(target, {
+        method,
+        ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' } }),
+      }, (incoming: IncomingMessage) => {
+        settled = true;
+        let bodyPromise: Promise<string> | undefined;
+        resolve({
+          statusCode: incoming.statusCode ?? 0,
+          text: () => {
+            bodyPromise ??= new Promise((resolveBody, rejectBody) => {
+              const chunks: Buffer[] = [];
+              incoming.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+              incoming.on('end', () => {
+                const bytes = Buffer.concat(chunks);
+                chunks.forEach(part => part.fill(0));
+                resolveBody(bytes.toString('utf8'));
+                bytes.fill(0);
+              });
+              incoming.on('error', error => {
+                chunks.forEach(part => part.fill(0));
+                rejectBody(error);
+              });
+            });
+            return bodyPromise;
+          },
+          cancel: () => {
+            incoming.destroy();
+            outgoing.destroy();
+          },
+        });
+      });
+      outgoing.once('error', error => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      });
+      outgoing.end(body);
+    });
+  }
+}
+
 class RequestPrefixProjector {
   project(provider: ProviderName, cwd: string, body: unknown): CapturedComponents {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('unsupported provider request schema');
@@ -151,7 +208,7 @@ class RequestPrefixProjector {
 
     const toolIdentities = rawTools.map(tool => this.classifyTool(tool));
     if (!toolIdentities.some(identity => identity.startsWith('function:') && identity.includes('synthetic_probe'))) {
-      throw new Error('synthetic MCP tool missing from request');
+      throw new Error(`synthetic MCP tool missing from request; shape=${ this.toolShapeSummary(rawTools) }`);
     }
 
     const system = JSON.stringify(systemField);
@@ -178,18 +235,12 @@ class RequestPrefixProjector {
   }
 
   private classifyTool(tool: unknown): string {
-    const shapeType = (value: unknown): string => {
-      if (value === undefined) return 'missing';
-      if (value === null) return 'null';
-      if (Array.isArray(value)) return 'array';
-      return typeof value;
-    };
     const reject = (): never => {
       const itemType = tool === null ? 'null' : Array.isArray(tool) ? 'array' : typeof tool;
       const descriptor = tool && typeof tool === 'object' && !Array.isArray(tool)
         ? tool as Record<string, unknown>
         : {};
-      throw new Error(`unsupported provider tool schema; shape=item_${ itemType }_type_${ shapeType(descriptor.type) }_name_${ shapeType(descriptor.name) }`);
+      throw new Error(`unsupported provider tool schema; shape=item_${ itemType }_type_${ this.shapeType(descriptor.type) }_name_${ this.shapeType(descriptor.name) }`);
     };
 
     if (!tool || typeof tool !== 'object' || Array.isArray(tool)) return reject();
@@ -201,6 +252,28 @@ class RequestPrefixProjector {
     if (typeof descriptor.type !== 'string' || descriptor.type.length === 0 ||
       (descriptor.name !== undefined && typeof descriptor.name !== 'string')) return reject();
     return `non_function:${ descriptor.type }`;
+  }
+
+  private shapeType(value: unknown): string {
+    if (value === undefined) return 'missing';
+    if (value === null) return 'null';
+    if (Array.isArray(value)) return 'array';
+    return typeof value;
+  }
+
+  private toolShapeSummary(rawTools: unknown[]): string {
+    const shapes = rawTools.slice(0, 6).map((tool, index) => {
+      if (!tool || typeof tool !== 'object' || Array.isArray(tool)) {
+        return `item_${ index }_${ this.shapeType(tool) }`;
+      }
+      const descriptor = tool as Record<string, unknown>;
+      const nestedFunction = descriptor.function && typeof descriptor.function === 'object' && !Array.isArray(descriptor.function)
+        ? descriptor.function as Record<string, unknown>
+        : {};
+      return `item_${ index }_object_type_${ this.shapeType(descriptor.type) }_name_${ this.shapeType(descriptor.name) }_function_${ this.shapeType(descriptor.function) }_function_name_${ this.shapeType(nestedFunction.name) }_mcp_${ this.shapeType(descriptor.mcp) }`;
+    });
+    if (rawTools.length > shapes.length) shapes.push(`more_${ rawTools.length - shapes.length }`);
+    return `count_${ rawTools.length }_${ shapes.join('__') || 'empty'}`;
   }
 
   compare(first: CapturedComponents, second: CapturedComponents): SafeDiff {
@@ -251,6 +324,7 @@ class LoopbackProviderReceiver {
     timer: NodeJS.Timeout;
   } | null = null;
   private readonly projector = new RequestPrefixProjector();
+  private readonly httpClient = new LoopbackHttpClient();
   private started = false;
   private port = 0;
 
@@ -283,6 +357,10 @@ class LoopbackProviderReceiver {
 
   safeDiff(first: CapturedComponents, second: CapturedComponents): SafeDiff {
     return this.projector.compare(first, second);
+  }
+
+  requestLocal(provider: ProviderName, path: string, method: string, body?: string): Promise<LoopbackHttpResponse> {
+    return this.httpClient.send(new URL(path, this.baseUrl(provider)).toString(), method, body);
   }
 
   async close(): Promise<void> {
@@ -788,6 +866,8 @@ class StartupRequestCaptureSuite {
     if (toolShape) return `unsupported_tool_schema_${ toolShape[1] }`;
     if (message.includes('unsupported provider tool schema')) return 'unsupported_tool_schema';
     if (message.includes('unsupported provider metadata schema')) return 'unsupported_metadata_schema';
+    const missingMcpShape = message.match(/synthetic MCP tool missing from request; shape=([a-z0-9_]+)/);
+    if (missingMcpShape) return `synthetic_mcp_tool_missing_${ missingMcpShape[1] }`;
     if (message.includes('synthetic MCP tool missing')) return 'synthetic_mcp_tool_missing';
     if (message.includes('synthetic agent prompt not present')) return 'synthetic_prompt_missing';
     if (message.includes('unsupported endpoint')) return 'unsupported_provider_endpoint';
@@ -954,37 +1034,28 @@ describe('synthetic provider ancillary routes', () => {
     void pending.catch(() => undefined);
 
     try {
-      const baseUrl = receiver.baseUrl('claude-code');
-      const tokenCount = await fetch(`${ baseUrl }/v1/messages/count_tokens`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: 'synthetic-model', messages: [{ role: 'user', content: 'synthetic-only' }] }),
-      });
-      expect(tokenCount.status).toBe(200);
-      expect(await tokenCount.json()).toEqual({ input_tokens: 1 });
+      const tokenCount = await receiver.requestLocal('claude-code', '/v1/messages/count_tokens', 'POST', JSON.stringify({
+        model: 'synthetic-model', messages: [{ role: 'user', content: 'synthetic-only' }],
+      }));
+      expect(tokenCount.statusCode).toBe(200);
+      expect(JSON.parse(await tokenCount.text())).toEqual({ input_tokens: 1 });
 
-      const apiHeadProbe = await fetch(`${ baseUrl }/api/health`, { method: 'HEAD' });
-      expect(apiHeadProbe.status).toBe(204);
+      const apiHeadProbe = await receiver.requestLocal('claude-code', '/api/health', 'HEAD');
+      expect(apiHeadProbe.statusCode).toBe(204);
+      apiHeadProbe.cancel();
 
-      const oversizedTokenCount = await fetch(`${ baseUrl }/v1/messages/count_tokens`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: 'x'.repeat(64 * 1024 + 1),
-      });
-      expect(oversizedTokenCount.status).toBe(413);
+      const oversizedTokenCount = await receiver.requestLocal('claude-code', '/v1/messages/count_tokens', 'POST', 'x'.repeat(64 * 1024 + 1));
+      expect(oversizedTokenCount.statusCode).toBe(413);
+      oversizedTokenCount.cancel();
 
-      const modelRequest = await fetch(`${ baseUrl }/v1/messages`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model: 'synthetic-model',
-          system: 'SYNTHETIC_AGENT_PROMPT_SENTINEL',
-          messages: [{ role: 'user', content: 'SYNTHETIC_USER_REQUEST_SENTINEL' }],
-          tools: [{ name: 'synthetic_probe' }],
-        }),
-      });
+      const modelRequest = await receiver.requestLocal('claude-code', '/v1/messages', 'POST', JSON.stringify({
+        model: 'synthetic-model',
+        system: 'SYNTHETIC_AGENT_PROMPT_SENTINEL',
+        messages: [{ role: 'user', content: 'SYNTHETIC_USER_REQUEST_SENTINEL' }],
+        tools: [{ name: 'synthetic_probe' }],
+      }));
       const capture = await pending;
-      await modelRequest.body?.cancel();
+      modelRequest.cancel();
 
       expect(capture.provider).toBe('claude-code');
       expect(capture.system).toContain('SYNTHETIC_AGENT_PROMPT_SENTINEL');
@@ -1002,13 +1073,11 @@ describe('synthetic provider ancillary routes', () => {
     void pending.catch(() => undefined);
 
     try {
-      const alias = await fetch(`${ receiver.baseUrl('claude-code') }/api/v1/messages`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: 'synthetic-model', system: 'synthetic', messages: [], tools: [] }),
-      });
+      const alias = await receiver.requestLocal('claude-code', '/api/v1/messages', 'POST',
+        JSON.stringify({ model: 'synthetic-model', system: 'synthetic', messages: [], tools: [] }));
 
-      expect(alias.status).toBe(403);
+      expect(alias.statusCode).toBe(403);
+      alias.cancel();
       await expect(pending).rejects.toThrow('unsupported endpoint; route=api_v1_messages; method=post');
     } finally {
       await receiver.close();
