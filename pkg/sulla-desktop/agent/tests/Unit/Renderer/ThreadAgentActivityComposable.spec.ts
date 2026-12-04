@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { nextTick, ref } from 'vue';
+import { effectScope, nextTick, ref } from 'vue';
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(async() => ({ success: false })) } }));
 import { ThreadAgentActivityPresenter } from '@pkg/services/agentState/ThreadAgentActivityPresenter';
 import { ThreadAgentEventBuffer, ThreadAgentEventProjectionDiff, useThreadAgentActivity } from '@pkg/pages/chat/composables/useThreadAgentActivity';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import type { AgentStateRow, AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { WorkerChartAgent } from '@pkg/pages/chat/components/workerChart/workerChartModel';
 import type { Message } from '@pkg/pages/chat/models/Message';
 import { DetailedTimelineProjection } from '@pkg/pages/chat/components/transcript/DetailedTimelineProjection';
@@ -47,6 +48,42 @@ async function settle(): Promise<void> {
 
 describe('useThreadAgentActivity', () => {
   afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it('projects routed Decide records from its source into lane urgency', async() => {
+    // risk: production wiring — an agent-held decision must not create a human blocker on its lane.
+    const now = Date.parse('2026-11-26T12:00:00.000Z');
+    const row = new RowFactory().create('worker-job:0', 'root', 'agent-tab');
+    row.decisionIds = ['decision-1'];
+    const decision: DecisionRecord = {
+      id: 'decision-1', conversationId: 'agent-tab', channel: 'agent', title: 'Choose?', kind: 'question', status: 'pending',
+      attention: 'active', createdAt: now - 1_000, expiresAt: now + 60_000,
+      route: {
+        authority: 'any', holderIndex: 0, holderSince: now - 500, history: [],
+        chain: [
+          { kind: 'agent', threadId: 'agent-tab', channel: 'agent', agentId: 'agent-worker' },
+          { kind: 'human', threadId: 'root', channel: 'sulla-desktop', agentId: 'human' },
+        ],
+      },
+    };
+    const decisions = ref<DecisionRecord[]>([decision]);
+    const scope = effectScope();
+    let activity!: ReturnType<typeof useThreadAgentActivity>;
+    scope.run(() => {
+      activity = useThreadAgentActivity({
+        snapshot: ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(now), rows: [row] }),
+        threadId: ref<string | undefined>('root'), decisions, now: () => now,
+      });
+    });
+
+    try {
+      expect(activity.projection.value.agents[0]?.urgency).toBe('normal');
+      decisions.value = [{ ...decision, route: { ...decision.route!, holderIndex: 1 } }];
+      await nextTick();
+      expect(activity.projection.value.agents[0]?.urgency).toBe('needs-you');
+    } finally {
+      scope.stop();
+    }
+  });
 
   // risk: burst replay — a source burst replaces the transient handoff value instead of building a backlog.
   it('keeps only the newest event in the mounted handoff buffer', () => {

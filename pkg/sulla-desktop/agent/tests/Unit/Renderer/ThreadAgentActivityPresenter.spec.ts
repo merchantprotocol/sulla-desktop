@@ -533,6 +533,34 @@ describe('ThreadAgentActivityPresenter', () => {
     expect(projection.agents.find(agent => agent.row.key === 'unlinked:0')?.urgency).toBe('normal');
   });
 
+  it('does not mark a lane Needs you while its open question is held by an agent', () => {
+    // risk: a routed agent question must not become a false human blocker.
+    const row = new RowFactory().create('held:0', 'root');
+    row.threadId = 'agent-tab';
+    row.decisionIds = ['agent-held-question'];
+    const question: DecisionRecord = {
+      id: 'agent-held-question', conversationId: 'agent-tab', channel: 'agent', kind: 'question', status: 'pending', attention: 'active',
+      title: 'Choose?', createdAt: at - 1_000, expiresAt: at + 60_000,
+      questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+      route: {
+        authority: 'any', holderIndex: 0, holderSince: at - 500, history: [],
+        chain: [
+          { kind: 'agent', threadId: 'agent-tab', channel: 'agent', agentId: 'worker' },
+          { kind: 'human', threadId: 'root', channel: 'sulla-desktop', agentId: 'human' },
+        ],
+      },
+    };
+    const projection = new ThreadAgentActivityPresenter().project(snapshot(1, [row]), 'root', at, [question]);
+
+    expect(projection.openDecisionIds).toEqual(['agent-held-question']);
+    expect(projection.agents[0].urgency).toBe('normal');
+
+    const humanHeld = new ThreadAgentActivityPresenter().project(snapshot(1, [row]), 'root', at, [{
+      ...question, route: { ...question.route!, holderIndex: 1 },
+    }]);
+    expect(humanHeld.agents[0].urgency).toBe('needs-you');
+  });
+
   it('clears chart attention after human or agent answers and finalized decisions, even after rehydrating a blocked row', () => {
     // risk: status accuracy — a settled decision and an old persisted blocker must not leave an exclamation marker.
     const row = new RowFactory().create('blocked:0', 'root');

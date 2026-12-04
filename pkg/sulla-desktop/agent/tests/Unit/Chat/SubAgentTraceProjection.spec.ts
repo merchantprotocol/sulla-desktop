@@ -129,12 +129,13 @@ describe('Option A Detailed sub-agent row', () => {
     expect(settled.some(row => row.kind === 'result' && row.status === 'returned')).toBe(true);
   });
 
-  it('keeps one row per job that changes in place from starting through parked, no check-in and returned', () => {
-    // risk: a second card per job or a status word outside the approved seven.
+  it('keeps one row per job and does not project a parked task as working', () => {
+    // risk: a parked task or stale progress check-in must not look like an active model turn.
     const base = [launch, reply] as const;
     const ids = new Set<string>();
     const seen: string[] = [];
-    for (const agents of [[], [live('working')], [{ ...live('parked'), waitReason: 'CI running' }], [live('quiet')]]) {
+    const parked = { ...live('parked'), waitReason: 'CI running' };
+    for (const agents of [[], [live('working')], [parked], [live('quiet')]]) {
       const projected = rows(base, agents);
       expect(projected).toHaveLength(1);
       ids.add(projected[0].id);
@@ -145,9 +146,15 @@ describe('Option A Detailed sub-agent row', () => {
     ids.add(settled[0].id);
     seen.push(settled[0].status);
     expect(ids.size).toBe(1);
-    expect(seen).toEqual(['starting', 'working', 'working', 'quiet', 'returned']);
-    // A parked worker's second line is its latest check-in, like any working row.
-    expect(rows(base, [{ ...live('parked'), waitReason: 'CI running' }])[0].note).toBe('Latest update');
+    expect(seen).toEqual(['starting', 'working', 'quiet', 'quiet', 'returned']);
+    expect(rows(base, [parked])[0].note).toBe('CI running');
+
+    const independent = { ...live('working'), key: 'job-2:0', jobId: 'job-2', label: 'Independent worker' };
+    const secondLaunch = { ...launch, id: asMessageId('launch-2'), jobId: 'job-2', conversationId: 'child-2', label: 'Independent worker' };
+    const both = rows([launch, secondLaunch, reply], [parked, independent]);
+    expect(both.map(row => [row.status, row.note])).toEqual([
+      ['quiet', 'CI running'], ['working', 'Latest update'],
+    ]);
   });
 
   it('marks the row with the same initials the worker chart draws for that agent', () => {
