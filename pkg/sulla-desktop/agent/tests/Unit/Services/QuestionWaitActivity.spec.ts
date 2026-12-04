@@ -18,8 +18,6 @@ import { AskUserQuestionWorker } from '@pkg/agent/tools/meta/ask_user_question';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import { MCPServerHost } from '@pkg/main/MCPServerHost';
 import { SubAgentTraceProjection } from '@pkg/pages/chat/components/transcript/SubAgentTraceProjection';
-import { deriveThreadActivity } from '@pkg/pages/chat/messages/threadActivity';
-import type { ToolQuestionMessage } from '@pkg/pages/chat/models/Message';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
@@ -120,7 +118,6 @@ class QuestionWaitFixture {
     routeResolver: new DecisionRouteResolver(this.pendingDecisions),
     askerWaiter: new DecisionAskerWaiter({ park: async(jobId, taskIndex, request) => {
       this.parkCalls.push({ jobId, taskIndex, reason: request.reason });
-      this.taskStatuses.set(jobId, 'parked');
     } } as any),
     parentFyiNotifier: { notify: async() => undefined } as any,
     cardTargets: new DecisionCardTargetResolver(this.pendingDecisions, { warn: () => undefined }),
@@ -143,19 +140,6 @@ class QuestionWaitFixture {
     worker.state = { metadata: { threadId, wsChannel: channel } };
     return worker._validatedCall(QUESTION);
   }
-
-  activityFor(record: DecisionRecord, card: DecisionChatCard) {
-    const toolQuestion = card.card.toolQuestion as { questionId: string; questions: ToolQuestionMessage['questions'] };
-    const message: ToolQuestionMessage = {
-      id: toolQuestion.questionId as any,
-      questionId: toolQuestion.questionId,
-      kind: 'tool_question',
-      status: record.status === 'pending' ? 'pending' : record.status === 'expired' ? 'timed_out' : 'answered',
-      createdAt: record.createdAt,
-      questions: toolQuestion.questions,
-    };
-    return deriveThreadActivity({ running: false, messages: [message], agents: [], heartbeatMinutes: null });
-  }
 }
 
 class ReportProgressHarness extends ReportProgressWorker {
@@ -167,8 +151,8 @@ class ReportProgressHarness extends ReportProgressWorker {
 
 afterEach(() => { live.service = undefined });
 
-describe('question receipts and chat activity projection', () => {
-  it('dispatches a top-level native question to a saved human-owned decision and projects Needs you', async() => {
+describe('question receipts and check-in trace projection', () => {
+  it('dispatches a top-level native question to a saved human-owned decision and returns a receipt', async() => {
     const fixture = new QuestionWaitFixture();
     const reply = await fixture.mcpQuestionTool(ROOT_THREAD).handler(QUESTION, {});
     const record = [...fixture.records.values()][0];
@@ -181,51 +165,74 @@ describe('question receipts and chat activity projection', () => {
     expect(record.route).toBeUndefined();
     expect(card.threadId).toBe(ROOT_THREAD);
     expect(fixture.deliveredCards).toEqual([expect.objectContaining({ decisionId: record.id, threadId: ROOT_THREAD })]);
-    expect(fixture.activityFor(record, card).state).toBe('you');
   });
 
-  it('the in-process ask_user_question worker also returns a receipt, not a synchronous provider answer', async() => {
+  it('the in-process delegated ask_user_question worker returns a receipt without parking', async() => {
     const fixture = new QuestionWaitFixture();
-    const receipt = await fixture.askInProcess(ROOT_THREAD);
+    const receipt = await fixture.askInProcess(CHILD_THREAD, 'fixture-child-channel');
     const record = [...fixture.records.values()][0];
 
     expect(receipt.successBoolean).toBe(true);
     expect(receipt.responseString).toContain(record.id);
     expect(receipt.responseString).toContain('remains open until answered or dismissed');
-    expect(record.status).toBe('pending');
+    expect(record).toMatchObject({ status: 'pending', conversationId: CHILD_THREAD,
+      route: { authority: 'any', holderIndex: 0 } });
     expect(record.answers).toBeUndefined();
     expect(fixture.deliveredCards).toEqual([expect.objectContaining({ decisionId: record.id, threadId: ROOT_THREAD })]);
+    expect(fixture.parkCalls).toEqual([]);
+    expect(fixture.taskStatuses.get('fixture-child-job') ?? 'running').toBe('running');
   });
 
-  it('does not project a parent-held delegated question as a direct human blocker', async() => {
-    // risk: user communication — route-aware Decide gives the parent agent first hold, but the root chat currently says "Needs you".
+  it('returns a delegated question receipt without parking the asker', async() => {
+    // risk: question liveness — a durable card must not park a delegated task or prescribe a wait.
     const fixture = new QuestionWaitFixture();
     const reply = await fixture.mcpQuestionTool(CHILD_THREAD, 'fixture-child-channel').handler(QUESTION, {});
     const record = [...fixture.records.values()][0];
     const card = fixture.cards.get(record.id)!;
     const holder = record.route?.chain[record.route.holderIndex];
-    const activity = fixture.activityFor(record, card);
 
     expect(reply.content[0].text).toContain(record.id);
-    expect(reply.content[0].text).toContain('End this turn and wait');
+    expect(reply.content[0].text).toContain('remains open until answered or dismissed');
+    expect(reply.content[0].text).not.toContain('End this turn and wait');
     expect(record).toMatchObject({ status: 'pending', attention: 'active', conversationId: CHILD_THREAD, route: { authority: 'any', holderIndex: 0 } });
     expect(holder).toMatchObject({ kind: 'agent', threadId: PARENT_THREAD });
     expect(card.threadId).toBe(ROOT_THREAD);
     expect(card.card.toolQuestion).not.toHaveProperty('route');
     expect(fixture.deliveredCards).toEqual([expect.objectContaining({ decisionId: record.id, threadId: ROOT_THREAD })]);
-    expect(fixture.parkCalls).toEqual([expect.objectContaining({ jobId: 'fixture-child-job', taskIndex: 2, reason: expect.stringContaining(record.id) })]);
-    expect(fixture.taskStatuses.get('fixture-child-job')).toBe('parked');
-    // This is a presentation assertion only; the independent task/decision state above records what actually settled.
-    // No model turn is simulated here, so a chat projection cannot be mistaken for a retained provider turn.
-    expect(activity.state).not.toBe('you');
+    expect(fixture.parkCalls).toEqual([]);
+    expect(fixture.taskStatuses.get('fixture-child-job') ?? 'running').toBe('running');
   });
 
-  it('projects a parked question wait instead of a 20-minute-old check-in, without hiding independent work', async() => {
-    // risk: task liveness — a persisted question wait must not keep showing its earlier "check-in progress" status.
+  it('saves concurrent delegated questions without parking the asker', async() => {
+    // risk: question liveness — multiple durable cards must coexist while the delegated task stays runnable.
     const fixture = new QuestionWaitFixture();
+    const handler = fixture.mcpQuestionTool(CHILD_THREAD, 'fixture-child-channel').handler;
+    const [firstReply, secondReply] = await Promise.all([handler(QUESTION, {}), handler(QUESTION, {})]);
+    const records = [...fixture.records.values()];
+    const ids = new Set(records.map(record => record.id));
+
+    expect(records).toHaveLength(2);
+    expect(ids.size).toBe(2);
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 'pending', conversationId: CHILD_THREAD }),
+      expect.objectContaining({ status: 'pending', conversationId: CHILD_THREAD }),
+    ]));
+    const firstReplyIds = records.filter(record => firstReply.content[0].text.includes(record.id)).map(record => record.id);
+    const secondReplyIds = records.filter(record => secondReply.content[0].text.includes(record.id)).map(record => record.id);
+    expect(firstReplyIds).toHaveLength(1);
+    expect(secondReplyIds).toHaveLength(1);
+    expect(firstReplyIds[0]).not.toBe(secondReplyIds[0]);
+    expect(fixture.deliveredCards).toHaveLength(2);
+    expect(fixture.parkCalls).toEqual([]);
+    expect(fixture.taskStatuses.get('fixture-child-job') ?? 'running').toBe('running');
+  });
+
+  it('does not let a 20-minute-old check-in obscure an unrelated wait reason or independent work', async() => {
+    // risk: task liveness — stale progress text obscures a separate task's current wait reason.
     const checkinAt = Date.now() - TWENTY_MINUTES;
-    const target = { jobId: 'fixture-child-job', taskIndex: 2, threadId: CHILD_THREAD,
-      parentChannel: 'fixture-manager-channel', label: 'Fixture worker' };
+    const parkedAt = Date.now();
+    const target = { jobId: 'fixture-progress-job', taskIndex: 0, threadId: 'fixture-progress-thread',
+      parentChannel: 'fixture-parent-channel', label: 'Progress worker' };
     const savedCheckins: AgentTraceHistoryData['checkins'][number][] = [];
     progress.taskForThread.mockResolvedValue(target);
     progress.appendCheckin.mockImplementation(async(threadId: string, input: any) => {
@@ -235,7 +242,7 @@ describe('question receipts and chat activity projection', () => {
     });
     progress.publish.mockResolvedValue(undefined);
 
-    const progressReply = await new ReportProgressHarness().run(CHILD_THREAD, {
+    const progressReply = await new ReportProgressHarness().run(target.threadId, {
       step: 'progress', summary: CHECKIN_PROGRESS, percent: 40,
     });
     const progressReceipt = JSON.parse(progressReply.responseString);
@@ -243,23 +250,16 @@ describe('question receipts and chat activity projection', () => {
     expect(progressReceipt).toMatchObject({ recorded: true, jobId: target.jobId, taskIndex: target.taskIndex,
       checkin: { summary: CHECKIN_PROGRESS, createdAt: checkinAt } });
     expect(savedCheckins).toHaveLength(1);
+    expect(parkedAt - checkinAt).toBeGreaterThanOrEqual(TWENTY_MINUTES);
 
-    const questionReply = await fixture.mcpQuestionTool(CHILD_THREAD, 'fixture-child-channel').handler(QUESTION, {});
-    const record = [...fixture.records.values()][0];
-    expect(questionReply.content[0].text).toContain(record.id);
-    expect(record).toMatchObject({ status: 'pending', conversationId: CHILD_THREAD,
-      route: { authority: 'any', holderIndex: 0 } });
-    expect(fixture.taskStatuses.get(target.jobId)).toBe('parked');
-    expect(record.createdAt - checkinAt).toBeGreaterThanOrEqual(TWENTY_MINUTES);
-
-    const waitReason = `Waiting for question ${ record.id }`;
+    const waitReason = 'Waiting for the synthetic independent process';
     const parkedTask: AgentStateRow = {
       key: `${ target.jobId }:${ target.taskIndex }`, jobId: target.jobId, taskIndex: target.taskIndex,
-      parentJobId: 'fixture-parent-job', parentTaskIndex: 0, rootThreadId: ROOT_THREAD, threadId: CHILD_THREAD,
-      depth: 2, agentId: 'fixture-worker', label: 'Fixture worker', visibility: 'hidden', state: 'parked',
+      parentJobId: 'fixture-parent-job', parentTaskIndex: 0, rootThreadId: ROOT_THREAD, threadId: target.threadId,
+      depth: 2, agentId: 'fixture-progress-worker', label: 'Progress worker', visibility: 'hidden', state: 'parked',
       stateReason: null, waitReason, wakeAt: null, killedByHuman: false, waitingOnChildren: 0,
       startedAt: new Date(checkinAt - 60_000).toISOString(), endedAt: null,
-      lastActivityAt: new Date(record.createdAt).toISOString(), actionCount: 2,
+      lastActivityAt: new Date(parkedAt).toISOString(), actionCount: 2,
       lastCheckinAt: new Date(checkinAt).toISOString(), lastCheckinSummary: progressReceipt.checkin.summary,
       toolInFlight: null, runtimeAlive: null, canMessage: true, canStop: true, canOpen: true,
     };
@@ -275,7 +275,7 @@ describe('question receipts and chat activity projection', () => {
       conversationId: threadId, agentId: label, label, summary: 'Started', detail: '', status: 'running',
     } as any);
     const messages = [
-      launch('fixture-child-launch', target.jobId, target.taskIndex, CHILD_THREAD, 'Fixture worker'),
+      launch('fixture-child-launch', target.jobId, target.taskIndex, target.threadId, 'Progress worker'),
       launch('fixture-independent-launch', 'fixture-independent-job', 0, activeTask.threadId!, 'Independent worker'),
     ];
     const history: AgentTraceHistoryData = { checkins: savedCheckins, messages: [] };
@@ -287,8 +287,8 @@ describe('question receipts and chat activity projection', () => {
       histories: new Map([[`${ target.jobId }:${ target.taskIndex }`, history]]) });
     const priorCheckin = timeline.get('fixture-child-launch')?.find(row => row.verb === 'Check-in');
 
-    // This synthetic event timeline proves the stale projection path; no provider stream is simulated here.
-    // A returned tool receipt and durable task park do not establish whether a later model request ran or settled.
+    // This independent parked task isolates stale check-in projection from question/turn behavior.
+    // No provider stream is simulated, so the fixture does not claim that any model request settled.
     expect(priorCheckin).toMatchObject({ target: 'progress', note: CHECKIN_PROGRESS, at: checkinAt, status: 'ok' });
     expect(parkedRow).toBeDefined();
     expect(parkedRow!.status).not.toBe('working');
