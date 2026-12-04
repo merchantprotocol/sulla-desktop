@@ -8,6 +8,7 @@ import { ref } from 'vue';
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import { BaseLanguageModel, type ChatMessage as ProviderChatMessage, type NormalizedResponse } from '@pkg/agent/languagemodels/BaseLanguageModel';
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '@pkg/agent/languagemodels/ClaudeCodeService';
+import { ModelCliErrorDiagnostics } from '@pkg/agent/languagemodels/ModelCliErrorDiagnostics';
 import { ChannelTagExtractor } from '@pkg/agent/controllers/ChannelTagExtractor';
 import { ClaudeThinkingStream } from '@pkg/agent/languagemodels/ClaudeThinkingStream';
 import { CodexAssistantMessageStream, CodexService } from '@pkg/agent/languagemodels/CodexService';
@@ -857,7 +858,8 @@ it('keeps the paragraph break when the next message starts with a token the extr
 // tool-free consecutive Claude messages are paragraph-spaced, not glued.
 it('persists tool-free consecutive Claude messages with the same paragraph break the live bubble shows', async() => {
   const fixture = new TranscriptFixture();
-  const service = new ClaudeCodeService() as any;
+  const service = Object.create(ClaudeCodeService.prototype) as any;
+  service.diagnostics = new ModelCliErrorDiagnostics(() => {});
   service.getModel = () => 'fixture-model';
   service.recordMeterableTokens = async() => {};
   service.usageEventId = () => 'fixture-usage';
