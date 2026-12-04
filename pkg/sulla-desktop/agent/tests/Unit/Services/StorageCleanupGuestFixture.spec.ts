@@ -13,11 +13,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   claimGuestWorkspace,
-  GUEST_CLAIM_PROTOCOL,
   guestWorkspaceClaimId,
   liveWorkspaceClaimSnapshot,
   WORKSPACE_CLAIM_INSTANCE,
 } from '@pkg/agent/services/GuestWorkspaceClaim';
+import { GUEST_CLAIM_PROTOCOL } from '@pkg/agent/services/GuestWorkspaceClaimProtocol';
 import {
   inspectStorageCleanupFixture,
   removeStorageCleanupFixture,

@@ -11,11 +11,11 @@ import {
   runGuest,
 } from '@pkg/agent/services/GuestRuntimeTransport';
 import {
-  GUEST_CLAIM_PROTOCOL,
   GUEST_WORKSPACE_CLAIM_ROOT,
   liveWorkspaceClaimSnapshot,
   type WorkspaceClaimSnapshot,
 } from '@pkg/agent/services/GuestWorkspaceClaim';
+import { GUEST_CLAIM_PROTOCOL } from '@pkg/agent/services/GuestWorkspaceClaimProtocol';
 
 export interface GuestGitRef {
   name:      string;
