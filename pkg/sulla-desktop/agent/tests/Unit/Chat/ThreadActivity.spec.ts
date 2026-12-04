@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { activityAge, deriveThreadActivity, parkedActivity } from '@pkg/pages/chat/messages/threadActivity';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 
 const row = (state: string, extra: Record<string, unknown> = {}) => ({
   key:                `job:${ state }`,
@@ -76,6 +77,30 @@ describe('a chat thread always says what it is doing', () => {
     const a = deriveThreadActivity({ ...base, running: true, agents: [row('working')], messages: [question] });
     expect(a.state).toBe('you');
     expect(a.parts[0]).toBe('Merge: Merge now?');
+  });
+
+  it('uses the current Decide holder before treating a pending card as Needs you', () => {
+    // risk: an agent-held question must not hide independent work behind a false human blocker.
+    const question = { id: 'card-1', kind: 'tool_question', questionId: 'decision-1', status: 'pending', createdAt: 1,
+      questions: [{ header: 'Scope', question: 'Ship phase 1?' }] } as any;
+    const decision: DecisionRecord = {
+      id: 'decision-1', conversationId: 'agent-tab', channel: 'agent', title: 'Scope', kind: 'question', status: 'pending',
+      attention: 'active', createdAt: Date.now() - 1_000, expiresAt: Date.now() + 60_000,
+      route: {
+        authority: 'any', holderIndex: 0, holderSince: Date.now() - 500, history: [],
+        chain: [
+          { kind: 'agent', threadId: 'agent-tab', channel: 'agent', agentId: 'worker' },
+          { kind: 'human', threadId: 'root', channel: 'sulla-desktop', agentId: 'human' },
+        ],
+      },
+    };
+    const agentHeld = deriveThreadActivity({ ...base, agents: [row('working')], messages: [question], decisions: [decision] });
+    expect(agentHeld.state).toBe('working');
+    expect(agentHeld.items.some(item => item.state === 'you')).toBe(false);
+
+    const humanHeldDecision: DecisionRecord = { ...decision, route: { ...decision.route!, holderIndex: 1 } };
+    const humanHeld = deriveThreadActivity({ ...base, agents: [row('working')], messages: [question], decisions: [humanHeldDecision] });
+    expect(humanHeld.state).toBe('you');
   });
 
   it('ignores answered questions and decided approvals', () => {
