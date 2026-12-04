@@ -1014,7 +1014,7 @@ const browserViewCreation = new BrowserTabViewCreation({
  * Must be called after the viewContainerRef div is in the DOM (browser mode).
  */
 function ensureView(url: string) {
-  void browserViewCreation.ensure(url);
+  return browserViewCreation.ensure(url);
 }
 
 function navigate() {
@@ -1037,9 +1037,9 @@ function navigate() {
   loading.value = true;
 
   if (!viewCreated.value) {
-    ensureView(url);
+    return ensureView(url);
   } else {
-    void ipcRenderer.invoke('browser-tab-view:navigate', props.tabId, url).catch((err: unknown) => {
+    return ipcRenderer.invoke('browser-tab-view:navigate', props.tabId, url).catch((err: unknown) => {
       loading.value = false;
       browserActionError.value = `Couldn't navigate: ${ err instanceof Error ? err.message : String(err) }`;
     });

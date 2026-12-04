@@ -103,25 +103,38 @@ class BrowserAttachmentIntegration {
     assert.equal(registry.get('fresh-user').url, 'https://user.example/');
     assert.equal(registry.get('fresh-user').origin, 'user');
 
+    let releaseAReply!: () => void;
+    const aReplyGate = new Promise<void>(resolve => { releaseAReply = resolve; });
+    let signalAInserted!: () => void;
+    const aInserted = new Promise<void>(resolve => { signalAInserted = resolve; });
     let staleDestroy: Promise<unknown> | undefined;
+    let oldRendererVisible = false;
     const oldAttachment = new BrowserTabViewCreation({
       tabId: 'fresh-user',
       generation: 'old-renderer-generation',
-      invoke: (channel, ...args) => {
+      invoke: async(channel, ...args) => {
         const pending = invoke(channel, ...args);
+        if (channel === 'browser-tab-view:create') {
+          await pending;
+          signalAInserted();
+          await aReplyGate;
+          return;
+        }
         if (channel === 'browser-tab-view:destroy') staleDestroy = pending;
         return pending;
       },
       nextTick: () => Promise.resolve(),
       getBounds: () => ({ x: 10, y: 20, width: 640, height: 500 }),
       onContainerReady: () => undefined,
-      onCreated: () => undefined,
+      onCreated: () => { oldRendererVisible = true; },
       onError: () => undefined,
     });
-    await oldAttachment.ensure('https://user.example/');
+    const oldCreation = oldAttachment.ensure('https://user.example/') as Promise<void>;
+    await aInserted;
     const oldRecord = registry.get('fresh-user');
     assert.ok(oldRecord);
     assert.equal(registry.close('fresh-user'), true);
+    oldAttachment.dispose();
     const replacementRecord = registry.open({
       assetId: 'fresh-user', url: 'https://replacement.example/', origin: 'user', ownerWindow: owner,
     });
@@ -143,11 +156,18 @@ class BrowserAttachmentIntegration {
       onError: () => undefined,
     });
     await replacement.ensure('https://replacement.example/');
-    oldAttachment.dispose();
+    await assert.rejects(
+      handlers.get('browser-tab-view:destroy')!({ sender: wrongOwner }, 'fresh-user', 'replacement-renderer-generation'),
+      /not owned/,
+    );
+    assert.equal(registry.get('fresh-user'), replacementRecord);
+    releaseAReply();
+    await oldCreation;
     assert.ok(staleDestroy);
     await staleDestroy;
-    // risk: a stale component dispose must not close a same-owner replacement with a reused tab ID.
+    // risk: late A cleanup must not close same-owner B after tab restore reuses the ID.
     assert.equal(registry.get('fresh-user'), replacementRecord);
+    assert.equal(oldRendererVisible, false);
     replacement.dispose();
     assert.ok(replacementDestroy);
     await replacementDestroy;
@@ -192,18 +212,40 @@ class BrowserAttachmentIntegration {
     }, 'BrowserTabViewIpc');
     await new Ipc().register({ ipc: { handle: (name: string, handler: any) => handlers.set(name, handler) } });
 
-    let releaseCreate!: () => void;
-    const createGate = new Promise<void>(resolve => { releaseCreate = resolve; });
+    let releaseCreateDispatch!: () => void;
+    const createDispatchGate = new Promise<void>(resolve => { releaseCreateDispatch = resolve; });
+    let releaseCreateReply!: () => void;
+    const createReplyGate = new Promise<void>(resolve => { releaseCreateReply = resolve; });
+    let signalCreateInserted!: () => void;
+    const createInserted = new Promise<void>(resolve => { signalCreateInserted = resolve; });
     const invoke = async(name: string, ...args: unknown[]) => {
-      if (name === 'browser-tab-view:create') await createGate;
-      return handlers.get(name)?.({ sender: owner }, ...args);
+      if (name === 'browser-tab-view:create') await createDispatchGate;
+      const pending = handlers.get(name)?.({ sender: owner }, ...args);
+      if (name === 'browser-tab-view:create') {
+        await pending;
+        signalCreateInserted();
+        await createReplyGate;
+        return;
+      }
+      return pending;
     };
     const scheduledTicks: Array<() => void> = [];
     const scheduledFrames: Array<() => void> = [];
     const observers: Array<{ callback: () => void }> = [];
     const rect = { x: 12, y: 30, width: 0, height: 0 };
+    let ui: any;
+    let viewCreatedValue = false;
+    let watcher: (visible: boolean) => void = () => undefined;
+    const viewCreated = {} as { value: boolean };
+    Object.defineProperty(viewCreated, 'value', {
+      get: () => viewCreatedValue,
+      set: (visible: boolean) => {
+        viewCreatedValue = visible;
+        if (visible && ui?.shouldShowView.value) watcher(ui.shouldShowView.value);
+      },
+    });
     const state: Record<string, any> = {
-      props: { tabId: 'cold-tab', isVisible: true }, viewCreated: { value: false },
+      props: { tabId: 'cold-tab', isVisible: true }, viewCreated,
       showOverlay: { value: false }, loggedIn: { value: true }, tabMode: { value: 'welcome' },
       viewContainerRef: { value: { getBoundingClientRect: () => rect } },
       loading: { value: false }, browserActionError: { value: '' }, vaultPopupOpen: { value: false },
@@ -211,15 +253,23 @@ class BrowserAttachmentIntegration {
       addressInput: { value: { blur() {} } }, MODE_TITLES: { browser: 'Browser' },
       window: { innerHeight: 800, addEventListener() {}, removeEventListener() {} }, ipcRenderer: { invoke },
       updateTab: (_tabId: string, patch: { mode?: string }) => { if (patch.mode) state.tabMode.value = patch.mode; },
-      nextTick: (callback: () => void) => { callback(); return Promise.resolve(); }, sendBounds() {}, onKeydown() {},
+      nextTick: (callback?: () => void) => {
+        if (callback) { callback(); return Promise.resolve(); }
+        return new Promise<void>(resolve => scheduledTicks.push(resolve));
+      },
+      sendBounds() {}, onKeydown() {},
       lastSentBounds: '', resizeObserver: null,
       computed: (callback: () => boolean) => ({ get value() { return callback(); } }),
-      watch: (_value: unknown, callback: (visible: boolean) => void) => { state.watcher = callback; },
-      watcher: (_visible: boolean) => undefined,
+      watch: (value: { value: boolean }, callback: (visible: boolean) => void, options?: { immediate?: boolean }) => {
+        watcher = callback;
+        if (options?.immediate) callback(value.value);
+      },
       requestAnimationFrame: (callback: () => void) => { scheduledFrames.push(callback); return scheduledFrames.length; },
       cancelAnimationFrame: () => undefined,
       isBrowserTabTransferPending: () => false,
       ResizeObserver: class { constructor(callback: () => void) { observers.push({ callback }); } observe() {} disconnect() {} },
+      BrowserTabViewCreation,
+      crypto: { randomUUID: () => 'cold-renderer-generation' },
     };
     const renderer = this.source('pages/BrowserTab.vue');
     const addressFormStart = renderer.lastIndexOf('<form', renderer.indexOf('ref="addressInput"'));
@@ -229,66 +279,71 @@ class BrowserAttachmentIntegration {
     const addressSubmitHandler = renderer.slice(addressFormStart, addressFormEnd).match(/@submit\.prevent="([^"]+)"/)?.[1];
     assert.equal(addressSubmitHandler, 'promote(); navigate()');
     const normalizeUrlCode = renderer.slice(renderer.indexOf('function normalizeUrl('), renderer.indexOf('// Bounds updates are coalesced'));
-    const boundsCode = renderer.slice(renderer.indexOf('function getViewBounds()'), renderer.indexOf('const browserViewCreation'));
+    const boundsCode = renderer.slice(renderer.indexOf('// Bounds updates are coalesced'), renderer.indexOf('const browserViewCreation'));
+    const creationCode = renderer.slice(renderer.indexOf('const browserViewCreation'), renderer.indexOf('/**\n * Create the WebContentsView'));
     const navigationCode = renderer.slice(renderer.indexOf('function ensureView('), renderer.indexOf('// ── Preview tab'));
-    const visibility = renderer.slice(renderer.indexOf('const shouldShowView = computed('), renderer.indexOf('// ── Lifecycle', renderer.indexOf('const shouldShowView = computed(')));
-    const ui = this.evaluate(`${normalizeUrlCode}\n${boundsCode}\n${navigationCode}\n${visibility}`, state, '({ navigate, shouldShowView, sendBounds, getViewBounds })');
+    const visibilityStart = renderer.indexOf('const shouldShowView = computed(');
+    const visibilityWatcherStart = renderer.indexOf('watch(shouldShowView,', visibilityStart);
+    const visibilityEnd = renderer.indexOf('// ── Lifecycle', visibilityWatcherStart);
+    const visibility = renderer.slice(visibilityStart, visibilityWatcherStart);
+    const visibilityWatcher = renderer.slice(visibilityWatcherStart, visibilityEnd);
+    ui = this.evaluate(`${normalizeUrlCode}\n${boundsCode}\n${creationCode}\n${navigationCode}\n${visibility}\n${visibilityWatcher}`, state, '({ navigate, shouldShowView, sendBounds, getViewBounds, browserViewCreation })');
     const submitted: string[] = [];
+    let pendingNavigation: Promise<void> | undefined;
     const submitAddressBar = this.evaluate(
       `function submitAddressBar() { ${ addressSubmitHandler }; }`,
       {
         promote:  () => submitted.push('promote'),
-        navigate: () => { submitted.push('navigate'); ui.navigate(); },
+        navigate: () => { submitted.push('navigate'); pendingNavigation = ui.navigate(); },
       },
       'submitAddressBar',
     );
-    state.browserViewCreation = new BrowserTabViewCreation({
-      tabId: 'cold-tab',
-      generation: 'cold-renderer-generation',
-      invoke: (name, ...args) => invoke(name, ...args),
-      nextTick: () => new Promise<void>(resolve => scheduledTicks.push(resolve)),
-      getBounds: () => ui.getViewBounds(),
-      onContainerReady: () => {
-        state.resizeObserver = new state.ResizeObserver(() => ui.sendBounds());
-        state.resizeObserver.observe(state.viewContainerRef.value);
-      },
-      onCreated: () => {
-        state.viewCreated.value = true;
-        if (ui.shouldShowView.value) state.watcher(ui.shouldShowView.value);
-      },
-      onError: (stage, error) => {
-        state.loading.value = false;
-        state.browserActionError.value = `${ stage }: ${ String(error) }`;
-      },
-    });
 
     // risk: Enter must follow the real form-submit wiring into cold-tab navigation.
     submitAddressBar();
     assert.deepEqual(submitted, ['promote', 'navigate']);
-    const creation = state.browserViewCreation.ensure('https://first.example/');
+    const creation = pendingNavigation;
+    assert.ok(creation);
     assert.equal(state.loading.value, true, 'address-bar Enter preserves the existing loading state');
     scheduledTicks.shift()?.();
-    await Promise.resolve();
     assert.equal(focused.includes('cold-tab'), false, 'an unowned tab cannot be focused');
+    assert.equal(created.some(entry => entry.tabId === 'cold-tab'), false, 'delayed creation has not reached main yet');
 
-    // The first layout is zero-width; resizing while create is delayed sends bounds
-    // before the main process has registered this tab, so that update is dropped.
+    // The first layout is zero-width; bounds sent before main owns the tab are dropped.
     rect.width = 640;
     rect.height = 500;
     observers[0]?.callback();
     while (scheduledFrames.length) scheduledFrames.shift()?.();
+    assert.equal(bounds.length, 0, 'pre-creation resize cannot update a view main does not own yet');
     state.addressBarUrl.value = 'https://latest.example/';
     submitAddressBar();
     assert.deepEqual(submitted, ['promote', 'navigate', 'promote', 'navigate']);
-    releaseCreate();
+
+    // Main inserts the zero-width view while the first renderer reply is still delayed.
+    releaseCreateDispatch();
+    await createInserted;
+    assert.deepEqual(created.find(entry => entry.tabId === 'cold-tab')?.bounds,
+      { x: 12, y: 30, width: 0, height: 748 });
+    assert.equal(focused.includes('cold-tab'), false, 'the renderer still waits for create before focusing');
+
+    // A second resize reaches the owned view during the delayed create reply.
+    rect.width = 650;
+    observers[0]?.callback();
+    while (scheduledFrames.length) scheduledFrames.shift()?.();
+    const boundsBeforeCreateReply = bounds.length;
+    assert.deepEqual(bounds.at(-1), { tabId: 'cold-tab', bounds: { x: 12, y: 30, width: 650, height: 748 } });
+
+    releaseCreateReply();
     await creation;
+    assert.equal(bounds.length, boundsBeforeCreateReply + 1, 'creation completion reapplies the latest usable bounds');
+    assert.deepEqual(bounds.at(-1), { tabId: 'cold-tab', bounds: { x: 12, y: 30, width: 650, height: 748 } });
     while (scheduledFrames.length) scheduledFrames.shift()?.();
 
     // risk: first navigation must recover focus and usable geometry after delayed creation.
     assert.deepEqual(focused, ['cold-tab']);
-    assert.deepEqual(created.find(entry => entry.tabId === 'cold-tab' && entry.bounds !== 'navigate')?.bounds,
+    assert.deepEqual(created.find(entry => entry.tabId === 'cold-tab')?.bounds,
       { x: 12, y: 30, width: 0, height: 748 });
-    assert.deepEqual(bounds.at(-1), { tabId: 'cold-tab', bounds: { x: 12, y: 30, width: 640, height: 748 } });
+    assert.deepEqual(bounds.at(-1), { tabId: 'cold-tab', bounds: { x: 12, y: 30, width: 650, height: 748 } });
     // risk: rapid Enter submissions during first creation must not leave the older URL loaded.
     assert.deepEqual(navigated, ['https://latest.example/']);
 
