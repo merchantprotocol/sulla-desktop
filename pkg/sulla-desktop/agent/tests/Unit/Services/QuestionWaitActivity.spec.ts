@@ -13,6 +13,7 @@ import { DecisionCardTargetResolver } from '@pkg/agent/services/DecisionCardTarg
 import type { DecisionChatCard } from '@pkg/agent/services/DecisionChatCard';
 import { DecisionRouteResolver } from '@pkg/agent/services/DecisionRouteResolver';
 import { DecisionService } from '@pkg/agent/services/DecisionService';
+import type { AgentWaitRequest } from '@pkg/agent/services/AgentWaitRequest';
 import { ReportProgressWorker } from '@pkg/agent/tools/agents/report_progress';
 import { AskUserQuestionWorker } from '@pkg/agent/tools/meta/ask_user_question';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
@@ -128,7 +129,7 @@ class QuestionWaitFixture {
     pendingDecisions: this.pendingDecisions as any,
     authorityPolicy: new DecisionAuthorityPolicy(),
     routeResolver: new DecisionRouteResolver(this.pendingDecisions),
-    askerWaiter: new DecisionAskerWaiter({ park: async(jobId, taskIndex, request) => {
+    askerWaiter: new DecisionAskerWaiter({ park: async(jobId: string, taskIndex: number, request: AgentWaitRequest) => {
       this.parkCalls.push({ jobId, taskIndex, reason: request.reason });
     } } as any),
     parentFyiNotifier: { notify: async() => undefined } as any,
