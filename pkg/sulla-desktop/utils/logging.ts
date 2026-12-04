@@ -33,6 +33,7 @@ import stream from 'stream';
 
 import paths from '@pkg/utils/paths';
 import {
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS,
   APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES,
   ApplicationDiagnosticLogFileWriter,
   DiagnosticLogWriteStream,
@@ -183,8 +184,8 @@ export default new Proxy<Module>({}, {
 });
 
 /**
- * Rotate only known application diagnostic files at startup. Prior segments
- * are retained for the shared retention engine; this function never prunes.
+ * Rotate only known application diagnostic files at startup. The writer-side
+ * fallback retains five closed segments per historically capped topic.
  *
  * Should only be run once we are certain that this is the only instance
  * of Sulla Desktop running on the system.
@@ -193,7 +194,8 @@ export function clearLoggingDirectory(): void {
   if ((process.env.SULLA_TEST ?? '').includes('e2e') || process.type !== 'browser') {
     return;
   }
-  new LogFileRotator(fs, Date.now, undefined, APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES).rotateDirectory(paths.logs);
+  new LogFileRotator(fs, Date.now, undefined, APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES, APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS)
+    .rotateDirectory(paths.logs);
   reopenLogs();
 }
 

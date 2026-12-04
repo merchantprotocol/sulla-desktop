@@ -11,9 +11,11 @@ import {
   CONVERSATION_DIAGNOSTIC_LOG_NAMES,
   DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
 } from '@pkg/utils/DiagnosticLogFileWriter';
+import { DiagnosticLogBackupPolicy, type DiagnosticLogBackupIdentity } from '@pkg/utils/DiagnosticLogBackupPolicy';
+import { DIAGNOSTIC_LOG_SEGMENT_NAME } from '@pkg/utils/DiagnosticLogSegmentBackupRetention';
 import { ConversationDiagnosticLogPath } from '@pkg/agent/services/ConversationDiagnosticLogPath';
 import type { DiagnosticLogRetentionCategory } from './DiagnosticRetentionAdapterPort';
-import { ProcessDiagnosticLogPathSafety, type DiagnosticLogPathSafety } from './DiagnosticLogPathSafety';
+import { ProcessDiagnosticLogPathSafety, type DiagnosticLogPathSafety } from '@pkg/utils/DiagnosticLogPathSafety';
 
 export interface DiagnosticLogConversationOwner {
   id: string;
@@ -32,14 +34,7 @@ export interface DiagnosticLogRetentionPaths {
 }
 
 /** Path-free, exact-inode identity captured in the adapter's private plan store. */
-export interface DiagnosticLogSegmentIdentity {
-  basename: string;
-  segmentId: string;
-  device: number;
-  inode: number;
-  sizeBytes: number;
-  modifiedAtMs: number;
-}
+export type DiagnosticLogSegmentIdentity = DiagnosticLogBackupIdentity;
 
 export interface DiagnosticLogSegmentInventory {
   complete: boolean;
@@ -85,8 +80,11 @@ interface FoundSegment {
  * unknown topic names, symlinks, hard links, mount points, or unowned conversation logs.
  */
 export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwner {
-  private static readonly segmentName = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[A-Za-z0-9-]{8,80}$/;
   private readonly uid = process.getuid?.();
+  private readonly backupPolicy = new DiagnosticLogBackupPolicy(
+    APPLICATION_DIAGNOSTIC_LOG_NAMES,
+    APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS,
+  );
 
   constructor(
     private readonly paths: DiagnosticLogRetentionPaths,
@@ -143,7 +141,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
         }
         if (!this.directoryStat(topicRoot, true, root.dev)) continue;
         for (const segmentId of this.fileSystem.readdirSync(topicRoot)) {
-          if (!DiagnosticLogSegmentOwnerService.segmentName.test(segmentId)) {
+          if (!DIAGNOSTIC_LOG_SEGMENT_NAME.test(segmentId)) {
             complete = false;
             blockers.add('diagnostic-log-segment-name-unknown');
             continue;
@@ -182,7 +180,11 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
         usedBytes,
         candidates: expirableSegments.map(segment => segment.identity),
         segments: allSegments.map(segment => segment.identity),
-        backupOverflowCandidates: this.backupOverflowCandidates(category, allSegments, expirableSegments),
+        backupOverflowCandidates: this.backupPolicy.overflowCandidates(
+          category,
+          allSegments.map(segment => segment.identity),
+          expirableSegments.map(segment => segment.identity),
+        ),
         blockers: [...blockers],
       };
     } catch {
@@ -206,9 +208,9 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
       const inventory = await this.inspect(category);
       if (!isExecutionAllowed()) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-execution-stopped' };
       if (!inventory.complete) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-inventory-incomplete' };
-      const current = inventory.candidates.find(item => this.sameIdentity(item, candidate));
+      const current = inventory.candidates.find(item => this.backupPolicy.sameIdentity(item, candidate));
       if (!current) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-candidate-changed' };
-      if (maxBackupCount !== undefined && !this.isBackupOverflow(category, candidate, inventory, maxBackupCount)) {
+      if (maxBackupCount !== undefined && !this.backupPolicy.isOverflow(category, candidate, inventory.segments ?? [], maxBackupCount)) {
         return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-backup-limit-satisfied' };
       }
 
@@ -241,8 +243,8 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
       if (maxBackupCount !== undefined) {
         const latest = await this.inspect(category);
         if (!isExecutionAllowed()) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-execution-stopped' };
-        if (!latest.complete || !latest.candidates.some(item => this.sameIdentity(item, candidate))
-          || !this.isBackupOverflow(category, candidate, latest, maxBackupCount)) {
+        if (!latest.complete || !latest.candidates.some(item => this.backupPolicy.sameIdentity(item, candidate))
+          || !this.backupPolicy.isOverflow(category, candidate, latest.segments ?? [], maxBackupCount)) {
           return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-backup-limit-changed' };
         }
       }
@@ -379,55 +381,10 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
 
   private validIdentity(candidate: DiagnosticLogSegmentIdentity): boolean {
     return /^([A-Za-z0-9][A-Za-z0-9._-]{0,120})\.log$/.test(candidate.basename)
-      && DiagnosticLogSegmentOwnerService.segmentName.test(candidate.segmentId)
+      && DIAGNOSTIC_LOG_SEGMENT_NAME.test(candidate.segmentId)
       && Number.isSafeInteger(candidate.device) && Number.isSafeInteger(candidate.inode)
       && Number.isSafeInteger(candidate.sizeBytes) && candidate.sizeBytes >= 0
       && Number.isFinite(candidate.modifiedAtMs);
-  }
-
-  private sameIdentity(left: DiagnosticLogSegmentIdentity, right: DiagnosticLogSegmentIdentity): boolean {
-    return left.basename === right.basename && left.segmentId === right.segmentId && left.device === right.device
-      && left.inode === right.inode && left.sizeBytes === right.sizeBytes && left.modifiedAtMs === right.modifiedAtMs;
-  }
-
-  private isBackupOverflow(
-    category: DiagnosticLogRetentionCategory,
-    candidate: DiagnosticLogSegmentIdentity,
-    inventory: DiagnosticLogSegmentInventory,
-    maxBackupCount: number,
-  ): boolean {
-    if (category !== 'application-logs'
-      || !APPLICATION_DIAGNOSTIC_LOG_NAMES.includes(candidate.basename as (typeof APPLICATION_DIAGNOSTIC_LOG_NAMES)[number])) return false;
-    const topicSegments = (inventory.segments ?? [])
-      .filter(segment => segment.basename === candidate.basename)
-      .sort((left, right) => left.segmentId.localeCompare(right.segmentId));
-    const overflowCount = Math.max(0, topicSegments.length - maxBackupCount);
-    return topicSegments.slice(0, overflowCount).some(segment => this.sameIdentity(segment, candidate));
-  }
-
-  private backupOverflowCandidates(
-    category: DiagnosticLogRetentionCategory,
-    allSegments: readonly FoundSegment[],
-    expirableSegments: readonly FoundSegment[],
-  ): DiagnosticLogSegmentIdentity[] {
-    if (category !== 'application-logs') return [];
-    const expirable = new Set(expirableSegments.map(segment => this.identityKey(segment.identity)));
-    const overflow: DiagnosticLogSegmentIdentity[] = [];
-    for (const basename of APPLICATION_DIAGNOSTIC_LOG_NAMES) {
-      const topicSegments = allSegments
-        .map(segment => segment.identity)
-        .filter(segment => segment.basename === basename)
-        .sort((left, right) => left.segmentId.localeCompare(right.segmentId));
-      const overflowCount = Math.max(0, topicSegments.length - APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS);
-      for (const segment of topicSegments.slice(0, overflowCount)) {
-        if (expirable.has(this.identityKey(segment))) overflow.push(segment);
-      }
-    }
-    return overflow;
-  }
-
-  private identityKey(identity: DiagnosticLogSegmentIdentity): string {
-    return `${ identity.basename }\0${ identity.segmentId }\0${ identity.device }\0${ identity.inode }\0${ identity.sizeBytes }\0${ identity.modifiedAtMs }`;
   }
 
   private matchesStat(stat: fs.Stats, candidate: DiagnosticLogSegmentIdentity): boolean {

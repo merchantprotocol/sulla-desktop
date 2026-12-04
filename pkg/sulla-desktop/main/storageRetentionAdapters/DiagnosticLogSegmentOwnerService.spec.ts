@@ -17,7 +17,7 @@ import {
   type DiagnosticLogConversationOwner,
   type DiagnosticLogConversationOwnerRepository,
 } from './DiagnosticLogSegmentOwnerService';
-import type { DiagnosticLogPathSafety } from './DiagnosticLogPathSafety';
+import type { DiagnosticLogPathSafety } from '@pkg/utils/DiagnosticLogPathSafety';
 
 class SyntheticConversationOwners implements DiagnosticLogConversationOwnerRepository {
   constructor(public rows: readonly DiagnosticLogConversationOwner[]) {}

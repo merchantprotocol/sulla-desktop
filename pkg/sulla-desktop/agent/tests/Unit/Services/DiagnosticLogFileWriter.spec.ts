@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES,
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS,
   ApplicationDiagnosticLogFileWriter,
   DIAGNOSTIC_LOG_MAX_BYTES,
   DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
@@ -96,6 +97,79 @@ describe('DiagnosticLogFileWriter', () => {
 
     expect(fs.statSync(file).size).toBeLessThanOrEqual(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES);
     expect(closedSegments(directory).every(segment => fs.statSync(segment).size <= APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES)).toBe(true);
+  });
+
+  it('retains only five closed historical application segments without an engine or scheduler', () => {
+    // risk: a writer-only app keeps unbounded closed history before retention-engine composition
+    const { directory, file } = activeFile();
+    let now = 1_000;
+    let nextId = 0;
+    const writer = new ApplicationDiagnosticLogFileWriter(file, {
+      now: () => now,
+      rotationIntervalMs: 1,
+      segmentId: () => `segment-${ String(++nextId).padStart(8, '0') }`,
+      pathSafety: { hasOpenDescriptor: () => false, isMountedPath: () => false },
+    });
+
+    for (let index = 0; index <= APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS + 1; index += 1) {
+      if (index > 0) now += 1;
+      writer.append(`entry-${ index }\n`);
+    }
+
+    const retained = closedSegments(directory);
+    expect(retained).toHaveLength(APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS);
+    expect(retained.map(segment => fs.readFileSync(segment, 'utf8')).sort())
+      .toEqual(['entry-1\n', 'entry-2\n', 'entry-3\n', 'entry-4\n', 'entry-5\n']);
+    expect(fs.readFileSync(file, 'utf8')).toBe('entry-6\n');
+  });
+
+  it('does not apply the historical byte or backup count to an unlisted application topic', () => {
+    // risk: the application-only exception accidentally tightens unrelated diagnostic topics
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-diagnostic-log-'));
+    directories.push(directory);
+    const file = path.join(directory, 'custom-topic.log');
+    let now = 1_000;
+    let nextId = 0;
+    const writer = new ApplicationDiagnosticLogFileWriter(file, {
+      now: () => now,
+      rotationIntervalMs: 1,
+      segmentId: () => `segment-${ String(++nextId).padStart(8, '0') }`,
+      pathSafety: { hasOpenDescriptor: () => false, isMountedPath: () => false },
+    });
+    writer.append(Buffer.alloc(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES + 64, 0x78));
+    for (let index = 1; index <= APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS + 1; index += 1) {
+      now += 1;
+      writer.append(`entry-${ index }\n`);
+    }
+
+    const retained = closedSegments(directory);
+    expect(retained).toHaveLength(APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS + 1);
+    expect(retained.some(segment => fs.statSync(segment).size > APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES)).toBe(true);
+  });
+
+  it('keeps overflow history when a mount-safety probe is unknown', () => {
+    // risk: retention deletes a segment when the filesystem cannot prove the path is not mounted
+    const { directory, file } = activeFile();
+    let now = 1_000;
+    let nextId = 0;
+    let mountStatus: boolean | undefined = false;
+    const writer = new ApplicationDiagnosticLogFileWriter(file, {
+      now: () => now,
+      rotationIntervalMs: 1,
+      segmentId: () => `segment-${ String(++nextId).padStart(8, '0') }`,
+      pathSafety: { hasOpenDescriptor: () => false, isMountedPath: () => mountStatus },
+    });
+
+    for (let index = 0; index <= APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS; index += 1) {
+      if (index > 0) now += 1;
+      writer.append(`entry-${ index }\n`);
+    }
+    mountStatus = undefined;
+    now += 1;
+    writer.append('overflow\n');
+
+    expect(closedSegments(directory)).toHaveLength(APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS + 1);
+    expect(fs.readFileSync(file, 'utf8')).toBe('overflow\n');
   });
 
   it('preserves the larger cap for non-application diagnostic writers', () => {

@@ -5,7 +5,7 @@
 
 import { app, BrowserWindow } from 'electron';
 import path from 'path';
-import { DiagnosticLogFileWriter } from '@pkg/utils/DiagnosticLogFileWriter';
+import { ApplicationDiagnosticLogFileWriter, DiagnosticLogFileWriter } from '@pkg/utils/DiagnosticLogFileWriter';
 
 export interface DebugError {
   timestamp: string;
@@ -31,7 +31,7 @@ export class DebugErrorService {
 
   constructor(
     private readonly dependencies: DebugErrorServiceDependencies,
-    private readonly writerFactory: (file: string) => DiagnosticLogFileWriter = file => new DiagnosticLogFileWriter(file),
+    private readonly writerFactory: (file: string) => DiagnosticLogFileWriter = file => new ApplicationDiagnosticLogFileWriter(file),
   ) {}
 
   recent(): DebugError[] { return [...this.recentErrors] }

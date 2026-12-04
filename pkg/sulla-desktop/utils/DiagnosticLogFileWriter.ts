@@ -6,7 +6,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { Writable } from 'node:stream';
+import { ProcessDiagnosticLogPathSafety, type DiagnosticLogPathSafety } from './DiagnosticLogPathSafety';
+import { DiagnosticLogSegmentBackupRetention } from './DiagnosticLogSegmentBackupRetention';
 
 export const DIAGNOSTIC_LOG_MAX_BYTES = 16 * 1024 * 1024;
 /** Historical per-segment ceiling for the application log files in paths.logs. */
@@ -42,19 +43,35 @@ export interface DiagnosticLogFileWriterOptions {
   maxBytes?: number;
   rotationIntervalMs?: number;
   segmentId?: () => string;
+  maxBackupCount?: number;
+  pathSafety?: DiagnosticLogPathSafety;
 }
 
 /**
  * Renames one closed active diagnostic file to a unique timestamped segment.
- * It never shifts or deletes older segments; policy-driven retention owns that.
+ * An optional writer-side fallback keeps the historical app-topic count bounded.
  */
 export class LogFileRotator {
+  private readonly backupRetention?: DiagnosticLogSegmentBackupRetention;
+
   constructor(
     private readonly fileSystem: typeof fs = fs,
     private readonly now: () => number = Date.now,
     private readonly segmentId: () => string = randomUUID,
     private readonly maxSegmentBytes = DIAGNOSTIC_LOG_MAX_BYTES,
-  ) {}
+    maxBackupCount?: number,
+    pathSafety?: DiagnosticLogPathSafety,
+  ) {
+    if (maxBackupCount !== undefined) {
+      this.backupRetention = new DiagnosticLogSegmentBackupRetention(
+        fileSystem,
+        pathSafety ?? new ProcessDiagnosticLogPathSafety(fileSystem),
+        DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
+        APPLICATION_DIAGNOSTIC_LOG_NAMES,
+        maxBackupCount,
+      );
+    }
+  }
 
   rotateFile(activePath: string, at = this.now()): string | undefined {
     const resolved = path.resolve(activePath);
@@ -99,6 +116,7 @@ export class LogFileRotator {
         const moved = this.regularFileStat(destination);
         if (!moved || moved.dev !== before.dev || moved.ino !== before.ino) return undefined;
         this.capSegment(destination, moved);
+        this.backupRetention?.retain(path.dirname(resolved), basename);
         return destination;
       } catch {
         this.removeEmptyDirectory(segmentDirectory);
@@ -118,6 +136,7 @@ export class LogFileRotator {
       if (path.basename(name) !== name || !SAFE_LOG_BASENAME.test(name)) continue;
       const segment = this.rotateFile(path.join(resolved, name));
       if (segment) rotated.push(segment);
+      this.backupRetention?.retain(resolved, name);
     }
     return rotated;
   }
@@ -225,7 +244,14 @@ export class DiagnosticLogFileWriter {
     this.now = options.now ?? Date.now;
     this.maxBytes = Math.max(1, Math.floor(options.maxBytes ?? DIAGNOSTIC_LOG_MAX_BYTES));
     this.rotationIntervalMs = Math.max(1, Math.floor(options.rotationIntervalMs ?? DIAGNOSTIC_LOG_ROTATION_INTERVAL_MS));
-    this.rotator = new LogFileRotator(this.fileSystem, this.now, options.segmentId, this.maxBytes);
+    this.rotator = new LogFileRotator(
+      this.fileSystem,
+      this.now,
+      options.segmentId,
+      this.maxBytes,
+      options.maxBackupCount,
+      options.pathSafety,
+    );
     this.segmentStartedAt = this.now();
   }
 
@@ -341,29 +367,17 @@ export class DiagnosticLogFileWriter {
   }
 }
 
-/** Writer with the pre-retention ceiling used only by application topics in paths.logs. */
+/** Applies the historical bound only to explicitly owned application log names. */
 export class ApplicationDiagnosticLogFileWriter extends DiagnosticLogFileWriter {
-  constructor(filePath: string, options: Omit<DiagnosticLogFileWriterOptions, 'maxBytes'> = {}) {
-    super(filePath, { ...options, maxBytes: APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES });
+  constructor(filePath: string, options: Omit<DiagnosticLogFileWriterOptions, 'maxBytes' | 'maxBackupCount'> = {}) {
+    const basename = path.basename(path.resolve(filePath));
+    const historicallyCapped = APPLICATION_DIAGNOSTIC_LOG_NAMES.includes(basename as (typeof APPLICATION_DIAGNOSTIC_LOG_NAMES)[number]);
+    super(filePath, {
+      ...options,
+      maxBytes: historicallyCapped ? APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES : DIAGNOSTIC_LOG_MAX_BYTES,
+      maxBackupCount: historicallyCapped ? APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS : undefined,
+    });
   }
 }
 
-/** Writable facade shared by console loggers and child-process output pipes. */
-export class DiagnosticLogWriteStream extends Writable {
-  constructor(private readonly writer: DiagnosticLogFileWriter) {
-    super({ decodeStrings: true });
-  }
-
-  _write(chunk: Buffer | string, encoding: BufferEncoding, callback: (error?: Error | null) => void): void {
-    try {
-      this.writer.append(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
-    } catch {
-      // Diagnostics must not interrupt the operation being logged.
-    }
-    callback();
-  }
-
-  sync(): void {
-    this.writer.sync();
-  }
-}
+export { DiagnosticLogWriteStream } from './DiagnosticLogWriteStream';
