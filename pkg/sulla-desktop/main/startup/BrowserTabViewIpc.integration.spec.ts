@@ -169,10 +169,25 @@ class BrowserAttachmentIntegration {
       ResizeObserver: class { constructor(callback: () => void) { observers.push({ callback }); } observe() {} disconnect() {} },
     };
     const renderer = this.source('pages/BrowserTab.vue');
+    const addressFormStart = renderer.lastIndexOf('<form', renderer.indexOf('ref="addressInput"'));
+    const addressFormEnd = renderer.indexOf('</form>', addressFormStart);
+    assert.notEqual(addressFormStart, -1);
+    assert.notEqual(addressFormEnd, -1);
+    const addressSubmitHandler = renderer.slice(addressFormStart, addressFormEnd).match(/@submit\.prevent="([^"]+)"/)?.[1];
+    assert.equal(addressSubmitHandler, 'promote(); navigate()');
     const boundsCode = renderer.slice(renderer.indexOf('function getViewBounds()'), renderer.indexOf('const browserViewCreation'));
     const navigationCode = renderer.slice(renderer.indexOf('function normalizeUrl('), renderer.indexOf('// ── Preview tab'));
     const visibility = renderer.slice(renderer.indexOf('const shouldShowView = computed('), renderer.indexOf('// ── Lifecycle', renderer.indexOf('const shouldShowView = computed(')));
     const ui = this.evaluate(`${boundsCode}\n${navigationCode}\n${visibility}`, state, '({ navigate, shouldShowView, sendBounds, getViewBounds })');
+    const submitted: string[] = [];
+    const submitAddressBar = this.evaluate(
+      `function submitAddressBar() { ${ addressSubmitHandler }; }`,
+      {
+        promote:  () => submitted.push('promote'),
+        navigate: () => { submitted.push('navigate'); ui.navigate(); },
+      },
+      'submitAddressBar',
+    );
     state.browserViewCreation = new BrowserTabViewCreation({
       tabId: 'cold-tab',
       invoke: (name, ...args) => invoke(name, ...args),
@@ -192,7 +207,9 @@ class BrowserAttachmentIntegration {
       },
     });
 
-    ui.navigate();
+    // risk: Enter must follow the real form-submit wiring into cold-tab navigation.
+    submitAddressBar();
+    assert.deepEqual(submitted, ['promote', 'navigate']);
     const creation = state.browserViewCreation.ensure('https://first.example/');
     assert.equal(state.loading.value, true, 'address-bar Enter preserves the existing loading state');
     scheduledTicks.shift()?.();
@@ -206,7 +223,8 @@ class BrowserAttachmentIntegration {
     observers[0]?.callback();
     while (scheduledFrames.length) scheduledFrames.shift()?.();
     state.addressBarUrl.value = 'https://latest.example/';
-    ui.navigate();
+    submitAddressBar();
+    assert.deepEqual(submitted, ['promote', 'navigate', 'promote', 'navigate']);
     releaseCreate();
     await creation;
     while (scheduledFrames.length) scheduledFrames.shift()?.();
