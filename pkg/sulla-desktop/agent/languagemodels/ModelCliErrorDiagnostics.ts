@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { CliFaultError, CliHandoffFailure, CliRecoveryExhaustedError, ContainerLifecycleLostError } from './cliFaultRecovery';
 import { QuotaExceeded, RateLimited } from './failures';
 import { InfrastructureFailure } from './providerRecovery';
+import { ProviderBridgeRunCorrelation } from './ProviderBridgeRunCorrelation';
 
 export type ModelCliId = 'codex' | 'claude-code' | 'cursor' | 'opencode' | 'unknown';
 export type ModelCliFailurePhase = 'spawn' | 'transport' | 'protocol' | 'process_exit' | 'stall' | 'provider' | 'unknown' | 'recovery' | 'stop';
@@ -60,24 +61,13 @@ export class ModelCliErrorDiagnostics {
     private readonly createRunId: RunIdFactory = () => randomUUID(),
   ) {}
 
-  start(cli: ModelCliId, bridgeRunId?: unknown): ModelCliDiagnosticRun {
+  start(cli: ModelCliId, state?: unknown): ModelCliDiagnosticRun {
     const safeCli = this.safeCli(cli);
     let candidate: string;
     try { candidate = this.createRunId() } catch { candidate = '' }
     const runId = this.safeRunId(candidate) ?? randomUUID();
-    return new ModelCliDiagnosticRun(safeCli, runId, this.write, this.now, this.safeRunId(bridgeRunId));
-  }
-
-  /**
-   * Resolve the bridge's existing trusted turn correlation. Provider bridges
-   * use turn timing as authoritative and metadata only as a legacy fallback;
-   * keep diagnostics aligned so pod-wide evidence is attributed to its run.
-   */
-  bridgeRunIdForState(state: unknown): string | undefined {
-    if (!state || typeof state !== 'object') return undefined;
-    const value = state as { metadata?: { runId?: unknown }; __turnTiming?: { runId?: unknown } };
-    const candidates = [value.__turnTiming?.runId, value.metadata?.runId];
-    return candidates.map(candidate => this.safeRunId(candidate)).find((candidate): candidate is string => !!candidate);
+    const bridgeCorrelation = new ProviderBridgeRunCorrelation(state, runId);
+    return new ModelCliDiagnosticRun(safeCli, runId, this.write, this.now, bridgeCorrelation);
   }
 
   private safeCli(value: unknown): ModelCliId {
@@ -109,7 +99,7 @@ export class ModelCliDiagnosticRun {
     readonly runId: string,
     private readonly write: DiagnosticWriter,
     private readonly now: Clock,
-    private readonly expectedBridgeRunId?: string,
+    readonly bridgeCorrelation: ProviderBridgeRunCorrelation,
   ) {}
 
   async execute<T>(operation: (run: ModelCliDiagnosticRun) => Promise<T>): Promise<T> {
@@ -135,7 +125,7 @@ export class ModelCliDiagnosticRun {
 
   /** Bridge messages are pod-wide; only accept evidence scoped to this run. */
   observeBridgeProviderEvidence(input: ModelCliProviderEvidence, bridgeRunId: unknown): void {
-    if (!this.expectedBridgeRunId || this.safeBridgeRunId(bridgeRunId) !== this.expectedBridgeRunId) return;
+    if (!this.bridgeCorrelation.matches(bridgeRunId)) return;
     this.observeProviderEvidence(input);
   }
 
@@ -263,10 +253,6 @@ export class ModelCliDiagnosticRun {
       if (cause instanceof QuotaExceeded) return 'quota_usage';
     }
     return 'unknown';
-  }
-
-  private safeBridgeRunId(value: unknown): string | undefined {
-    return typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value) ? value : undefined;
   }
 
   private phaseFor(error: unknown): ModelCliFailurePhase {

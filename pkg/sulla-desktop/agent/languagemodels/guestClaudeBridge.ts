@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 
 import { ProviderCliBridgeService, usesContainerVaultAuthority, type ProviderCliAuthMode, type ProviderCliBridgeLease, configuredVaultBrokerProvider } from '../../vault-broker';
 import { getIntegrationService } from '../services/IntegrationService';
+import { ProviderBridgeRunCorrelation } from './ProviderBridgeRunCorrelation';
 
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { getDesktopDeviceId } from '@pkg/main/deviceIdentity';
@@ -83,6 +84,7 @@ export async function createGuestClaudeAuth(input: {
   state?:         BaseThreadState;
   runId?:         string;
   turnTiming?:    TurnTimingProviderRequestSink;
+  bridgeCorrelation?: ProviderBridgeRunCorrelation;
   getTimingContext?: () => { runId: string; turnTiming?: TurnTimingProviderRequestSink } | undefined;
   logTiming?:     (message: string) => void;
 }): Promise<GuestClaudeAuth | null> {
@@ -100,7 +102,8 @@ export async function createGuestClaudeAuth(input: {
   });
   const context = { ...base, device_id: await getDesktopDeviceId() };
   const turnTiming = input.turnTiming ?? ((input.state as any)?.__turnTiming as TurnTimingProviderRequestSink | undefined);
-  const runId = input.runId || turnTiming?.runId || String((input.state?.metadata as any)?.runId || '') || crypto.randomUUID();
+  const bridgeCorrelation = input.bridgeCorrelation ?? new ProviderBridgeRunCorrelation(input.state, input.runId, turnTiming);
+  const bridgeTiming = bridgeCorrelation.getTimingContext();
   const renewed = () => {
     const now = Math.floor(Date.now() / 1000);
     return { ...context, iat: now, exp: now + CONTEXT_TTL_S };
@@ -111,13 +114,8 @@ export async function createGuestClaudeAuth(input: {
     provider:       'claude-code',
     accountId,
     authMode,
-    runId,
-    turnTiming,
-    getTimingContext: input.getTimingContext ?? (() => {
-      const current = (input.state as any)?.__turnTiming as TurnTimingProviderRequestSink | undefined;
-      const currentRunId = String(current?.runId || (input.state?.metadata as any)?.runId || runId);
-      return { runId: currentRunId, turnTiming: current ?? (currentRunId === runId ? turnTiming : undefined) };
-    }),
+    ...bridgeTiming,
+    getTimingContext: input.bridgeCorrelation?.getTimingContext ?? input.getTimingContext ?? bridgeCorrelation.getTimingContext,
     logTiming:      input.logTiming ?? (message => Logging.perf.log(message)),
     advertisedHost: new URL(getMCPServerHost().getVmReachableUrl()).hostname,
     // Lifecycle is owned by the claude process (see bindLeaseToProcess); the

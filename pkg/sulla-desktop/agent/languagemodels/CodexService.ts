@@ -377,8 +377,7 @@ export class CodexService extends BaseLanguageModel {
 
   /** Non-streaming chat — buffers the whole response and returns it. */
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
-    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state);
-    const diagnostics = this.diagnostics.start('codex', bridgeRunId);
+    const diagnostics = this.diagnostics.start('codex', options.state);
     return diagnostics.execute(run => {
       const runOptions = { ...options, diagnosticRunId: run.runId, diagnosticRun: run };
       return runWithCliFaultRecovery('Codex', attempt => {
@@ -420,8 +419,7 @@ export class CodexService extends BaseLanguageModel {
     } = {},
   ): Promise<NormalizedResponse | null> {
     const startTime = performance.now();
-    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state);
-    const diagnostics = this.diagnostics.start('codex', bridgeRunId);
+    const diagnostics = this.diagnostics.start('codex', options.state);
     const runOptions = { ...options, diagnosticRunId: diagnostics.runId, diagnosticRun: diagnostics };
 
     let toolStarted = false;
@@ -771,7 +769,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // A fresh VM has no codex CLI; install the pinned version before the first turn.
       const { ensureGuestCli } = await import('@pkg/backend/guestClis');
       await ensureGuestCli('codex');
-      executionAuth = await resolveCodexExecutionAuth({ conversationId: convId, state: options.state });
+      executionAuth = await resolveCodexExecutionAuth({
+        conversationId: convId,
+        state: options.state,
+        bridgeCorrelation: options.diagnosticRun?.bridgeCorrelation,
+      });
       firstRunTrace('codex', 'credentials resolved', { source: executionAuth.kind, runtime: initialTransportContext.runtime });
     } else {
       firstRunTrace('codex', 'credentials resolved', { source: 'vault-bridge', runtime: initialTransportContext.runtime });

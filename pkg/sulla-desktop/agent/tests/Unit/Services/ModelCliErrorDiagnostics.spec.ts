@@ -76,7 +76,7 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
     // risk: provider retry causes are collapsed, duplicated, or hostile error payloads reach local logs
     const { sink, diagnostics, records } = harness();
     const bridgeRunId = fixture.bridge ? 'synthetic-turn-1' : undefined;
-    const run = diagnostics.start(fixture.cli, bridgeRunId);
+    const run = diagnostics.start(fixture.cli, bridgeRunId ? { __turnTiming: { runId: bridgeRunId } } : undefined);
     const bridge = fixture.bridge ? new ProviderBridgeActivity() : undefined;
     let unsubscribe = () => {};
 
@@ -138,7 +138,7 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
   it('does not import bridge evidence from another run sharing the same pod', () => {
     // risk: a pod-wide 429 from a sibling run is falsely attributed to this CLI execution
     const { diagnostics, records } = harness();
-    const run = diagnostics.start('codex', 'current-run');
+    const run = diagnostics.start('codex', { __turnTiming: { runId: 'current-run' } });
     const bridge = new ProviderBridgeActivity();
     const unsubscribe = bridge.subscribeRetryDiagnosticEvidence('shared-pod', event => {
       run.observeBridgeProviderEvidence({
@@ -161,8 +161,9 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
     // risk: a same-pod 429/503 is dropped for this run or attributed from a sibling run
     const { diagnostics, records } = harness();
     const state = { metadata: { runId: 'metadata-run' }, __turnTiming: { runId: 'bridge-turn-run' } };
-    const bridgeRunId = diagnostics.bridgeRunIdForState(state);
-    const run = diagnostics.start('codex', bridgeRunId);
+    const run = diagnostics.start('codex', state);
+    // Production Codex auth and the Claude guest bridge pass this exact callback to the request bridge.
+    const requestRunId = run.bridgeCorrelation.getTimingContext().runId;
     const bridge = new ProviderBridgeActivity();
     const unsubscribe = bridge.subscribeRetryDiagnosticEvidence('shared-pod', event => {
       run.observeBridgeProviderEvidence({
@@ -172,10 +173,10 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
       }, event.runId);
     });
 
-    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 429, diagnosticCode: 'rate_limit_error', retryAfterSeconds: 12 }, bridgeRunId);
+    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 429, diagnosticCode: 'rate_limit_error', retryAfterSeconds: 12 }, requestRunId);
     run.retry(new CliFaultError('transport', HOSTILE), 2);
     run.beginAttempt(2);
-    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 503, diagnosticCode: 'service_unavailable', retryAfterSeconds: 20 }, bridgeRunId);
+    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 503, diagnosticCode: 'service_unavailable', retryAfterSeconds: 20 }, requestRunId);
     bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 429, diagnosticCode: 'rate_limit_error', retryAfterSeconds: 30 }, 'sibling-run');
     run.retry(new CliFaultError('transport', HOSTILE), 3);
     run.beginAttempt(3);
@@ -183,7 +184,7 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
     run.failed(new CliFaultError('process_exit', HOSTILE));
     unsubscribe();
 
-    expect(bridgeRunId).toBe('bridge-turn-run');
+    expect(requestRunId).toBe('bridge-turn-run');
     expect(records()).toMatchObject([
       { attempt: 1, outcome: 'retrying', reason: 'request_rate', status: 429, code: 'rate_limit_error', retryAfterSeconds: 12 },
       { attempt: 2, outcome: 'retrying', reason: 'provider_busy', status: 503, code: 'service_unavailable', retryAfterSeconds: 20 },
@@ -192,10 +193,35 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
     expect(records()[2]).not.toHaveProperty('status');
   });
 
+  it('shares a per-run bridge fallback when timing and metadata are absent', () => {
+    // risk: a bridge lease without graph state gets no diagnostic correlation or accepts a sibling pod event
+    const { diagnostics, records } = harness();
+    const run = diagnostics.start('claude-code');
+    const requestRunId = run.bridgeCorrelation.getTimingContext().runId;
+    const bridge = new ProviderBridgeActivity();
+    const unsubscribe = bridge.subscribeRetryDiagnosticEvidence('shared-pod', event => {
+      run.observeBridgeProviderEvidence({ status: event.status, code: event.diagnosticCode }, event.runId);
+    });
+
+    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 503, diagnosticCode: 'service_unavailable' }, requestRunId);
+    run.retry(new CliFaultError('transport', HOSTILE), 2);
+    run.beginAttempt(2);
+    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 429, diagnosticCode: 'rate_limit_error' }, 'another-run');
+    run.failed(new CliFaultError('process_exit', HOSTILE));
+    unsubscribe();
+
+    expect(requestRunId).toBe(run.runId);
+    expect(records()).toMatchObject([
+      { attempt: 1, outcome: 'retrying', reason: 'provider_busy', status: 503, code: 'service_unavailable' },
+      { attempt: 2, outcome: 'failed', reason: 'unknown' },
+    ]);
+    expect(records()[1]).not.toHaveProperty('status');
+  });
+
   it('publishes only allowlisted bridge fields and refuses hostile codes', () => {
     // risk: provider bodies, credentials, or injected log lines are persisted as bridge diagnostics
     const { diagnostics, records, sink } = harness();
-    const run = diagnostics.start('claude-code', 'current-run');
+    const run = diagnostics.start('claude-code', { __turnTiming: { runId: 'current-run' } });
     const bridge = new ProviderBridgeActivity();
     let published: unknown;
     const unsubscribe = bridge.subscribeRetryDiagnosticEvidence('shared-pod', event => {
@@ -226,8 +252,11 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
     expect(sink.lines.join('\n')).not.toContain('fixture-token');
     expect(sink.lines.join('\n')).not.toContain('private-prompt');
     const state = { metadata: { runId: 'metadata-run' }, __turnTiming: { runId: 'turn-run' } };
-    expect(diagnostics.bridgeRunIdForState(state)).toBe('turn-run');
-    expect(diagnostics.bridgeRunIdForState({ metadata: { runId: HOSTILE } })).toBeUndefined();
+    expect(diagnostics.start('claude-code', state).bridgeCorrelation.getTimingContext().runId).toBe('turn-run');
+    expect(diagnostics.start('claude-code', { metadata: { runId: 'metadata-only-run' } }).bridgeCorrelation.getTimingContext().runId)
+      .toBe('metadata-only-run');
+    expect(diagnostics.start('claude-code', { metadata: { runId: HOSTILE } }).bridgeCorrelation.getTimingContext().runId)
+      .toBe('diagnostic-run-1');
   });
 
   it('keeps a bare HTTP 429 unknown without changing its retry policy', async() => {

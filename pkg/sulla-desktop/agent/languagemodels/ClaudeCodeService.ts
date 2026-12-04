@@ -312,8 +312,9 @@ export class ClaudeCodeService extends BaseLanguageModel {
   private async resolveClaudeCreds(
     convId: string,
     state?: BaseThreadState,
+    bridgeCorrelation?: ModelCliDiagnosticRun['bridgeCorrelation'],
   ): Promise<{ oauthToken: string; apiKey: string; baseUrl?: string; lease?: ProviderCliBridgeLease }> {
-    const resolved = await claudeCredentialResolver.resolve({ execution: true, conversationId: convId, state });
+    const resolved = await claudeCredentialResolver.resolve({ execution: true, conversationId: convId, state, bridgeCorrelation });
     try { assertWorkerSubscription(state, 'claude-code', 'claude-code', resolved.accountId ?? '', resolved.kind === 'oauth-capability' ? 'oauth' : 'api-key') } catch (error) { if ('lease' in resolved) { resolved.lease?.revoke(); await resolved.lease?.close().catch(() => {}) } throw error }
     if (resolved.kind === 'none' && resolved.unavailable) {
       throw new VaultLocked('claude-code', { cause: 'Claude credential authority unavailable' });
@@ -500,8 +501,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
   /** Non-streaming chat — buffers the whole response and returns it. */
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
     const turn: ClaudeTurnState = { handedOff: false };
-    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state);
-    const diagnostics = this.diagnostics.start('claude-code', bridgeRunId);
+    const diagnostics = this.diagnostics.start('claude-code', options.state);
     return diagnostics.execute(run => runWithCliFaultRecovery('Claude Code', attempt => {
       run.beginAttempt(attempt);
       return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), {}, { ...options, diagnosticRun: run }, false, turn);
@@ -544,8 +544,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     } = {},
   ): Promise<NormalizedResponse | null> {
     const startTime = performance.now();
-    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state);
-    const diagnostics = this.diagnostics.start('claude-code', bridgeRunId);
+    const diagnostics = this.diagnostics.start('claude-code', options.state);
 
     let toolStarted = false;
     const guardedCallbacks: StreamCallbacks = {
@@ -1003,7 +1002,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     markPhase('toolContext');
     const providerConfig = requireBrokeredContainerAuth(transportContext);
     const { oauthToken, apiKey, baseUrl, lease: authLease } = transportContext.runtime === 'guest'
-      ? await this.resolveClaudeCreds(convId, options.state)
+      ? await this.resolveClaudeCreds(convId, options.state, options.diagnosticRun?.bridgeCorrelation)
       : { oauthToken: '', apiKey: '', baseUrl: undefined, lease: undefined };
     markPhase('auth');
     log.log(`[ClaudeCodeService] runClaude: messages=${ messages.length } promptLen=${ prompt.length } conversationId=${ convId } session=${ existingSession ?? '(new)' } hasOAuth=${ !!oauthToken } hasApiKey=${ !!apiKey }`);
