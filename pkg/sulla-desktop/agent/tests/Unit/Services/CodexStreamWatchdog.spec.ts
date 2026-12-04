@@ -79,47 +79,47 @@ async function launch(runtime: 'container' | 'guest' = 'container', evidenceWrit
   let outcome: any;
   const activities: Array<{ message: string; reportingActivity?: string }> = [];
   const liveness = vi.fn();
+  const tokens: string[] = [];
   const finished = service.runCodex([
     { role: 'system', content: 'A synthetic watchdog test.' }, { role: 'user', content: 'Test only.' },
-  ], { onActivity: (message: string, reportingActivity?: string) => activities.push({ message, reportingActivity }), onLiveness: liveness }, { conversationId: 'watchdog-test', signal: abortController.signal, state: { metadata: { modelDecisionTask: { jobId: 'evidence-job', taskIndex: 2, threadId: 'evidence-thread' } } } })
+  ], { onToken: (token: string) => tokens.push(token), onActivity: (message: string, reportingActivity?: string) => activities.push({ message, reportingActivity }), onLiveness: liveness }, { conversationId: 'watchdog-test', signal: abortController.signal, state: { metadata: { modelDecisionTask: { jobId: 'evidence-job', taskIndex: 2, threadId: 'evidence-thread' } } } })
     .then((value: unknown) => { outcome = value }, (error: Error) => { outcome = error });
   await vi.advanceTimersByTimeAsync(0);
   proc.emit('spawn');
-  return { proc, finished, outcome: () => outcome, activities, liveness, abortController, evidence: evidenceWriter.records };
+  return { proc, finished, outcome: () => outcome, activities, tokens, liveness, abortController, evidence: evidenceWriter.records };
 }
 
 describe('Codex quiet stream watchdog', () => {
-  it('shows retry state but still stalls at three minutes with the last rate-limit reason', async() => {
-    // risk: stalled Codex run hangs indefinitely while provider retry status or unrelated bridge activity masks silence
-    // (Jonathon, 2026-11-24: provider retry status 429/503 never counts as liveness)
+  it('delivers late output after quiet and rate-limit backoff exceed the old cutoff', async() => {
+    // risk: a quiet but live Codex request is killed before the provider returns its delayed response
     const run = await launch();
     const bridgePodId = 'codex-watchdog-test-pod';
-    providerBridgeActivity.mark(bridgePodId);
-    const bridgeHeartbeat = setInterval(() => providerBridgeActivity.mark(bridgePodId), 30_000);
-    try {
-      await vi.advanceTimersByTimeAsync(2 * 60_000 + 30_000);
-      providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 429, retryAfterSeconds: 9 });
-      providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 429, reason: 'request rate limit exceeded', retryAfterSeconds: 9 });
-      providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 503 });
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(providerBridgeActivity.lastActivityAt(bridgePodId)).toBe(Date.now());
-      expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
-      await vi.advanceTimersByTimeAsync(5_000);
-      await run.finished;
-      expect(run.activities).toContainEqual({ message: 'Codex is rate-limited, retrying', reportingActivity: 'status' });
-      expect(run.activities).toContainEqual({ message: 'Codex is busy, retrying', reportingActivity: 'status' });
-      expect(run.outcome()).toMatchObject({ kind: 'stall', retrySafe: true, unsafeToFallback: false });
-      expect(run.outcome().message).toMatch(/^Codex stalled: no output for 3 minutes \(rate-limited by OpenAI: request rate limit exceeded\)/);
-    } finally {
-      clearInterval(bridgeHeartbeat);
-    }
+
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 429, reason: 'request rate limit exceeded', retryAfterSeconds: 30 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    providerBridgeActivity.publishRetryStatus(bridgePodId, { status: 503, retryAfterSeconds: 30 });
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(run.proc.kill).not.toHaveBeenCalled();
+    expect(run.activities).toContainEqual({ message: 'Codex is rate-limited, retrying', reportingActivity: 'status' });
+    expect(run.activities).toContainEqual({ message: 'Codex is busy, retrying', reportingActivity: 'status' });
+
+    emit(run, { type: 'item.completed', item: { id: 'late-message', type: 'agent_message', text: 'Late reply delivered' } });
+    emit(run, { type: 'turn.completed' });
+    run.proc.exitCode = 0;
+    run.proc.emit('close', 0, null);
+    await run.finished;
+
+    expect(run.proc.kill).not.toHaveBeenCalled();
+    expect(run.tokens).toContain('Late reply delivered');
   });
 
   it('keeps stalling on schedule while the provider publishes 429/503 retries every minute', async() => {
     // risk: a long rate-limit window keeps the worker "retrying" forever and it neither retries nor fails.
     const run = await launch();
     const bridgePodId = 'codex-watchdog-test-pod';
-    for (let minute = 1; minute < 3; minute++) {
+    for (let minute = 1; minute < 15; minute++) {
       await vi.advanceTimersByTimeAsync(60_000);
       providerBridgeActivity.publishRetryStatus(bridgePodId, { status: minute % 2 ? 429 : 503, retryAfterSeconds: 30 });
     }
@@ -130,17 +130,17 @@ describe('Codex quiet stream watchdog', () => {
     expect(run.outcome()).toMatchObject({ kind: 'stall', retrySafe: true });
   });
 
-  it('terminates a silent process at three minutes and settles after teardown', async() => {
-    // risk: Codex remains stuck beyond Jonathon's three-minute silence limit
+  it('terminates a truly silent process at 15 minutes and settles after teardown', async() => {
+    // risk: an actually silent Codex process is never bounded
     const run = await launch();
-    await vi.advanceTimersByTimeAsync(3 * 60_000 - 1);
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
     expect(run.proc.kill).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
     await vi.advanceTimersByTimeAsync(5_000);
     await run.finished;
     expect(run.outcome()).toMatchObject({ kind: 'stall', retrySafe: true, unsafeToFallback: false });
-    expect(run.outcome().message).toContain('Codex stalled: no output for 3 minutes');
+    expect(run.outcome().message).toContain('Codex stalled: no output for 15 minutes');
   });
 
   it('persists sanitized stall evidence before teardown and points the parent to the job task record', async() => {
@@ -148,9 +148,9 @@ describe('Codex quiet stream watchdog', () => {
     const run = await launch();
     for (let index = 0; index < 25; index++) run.proc.stdout.write(`${ JSON.stringify({ type: 'item.completed', item: { id: `reasoning-${ index }`, type: 'reasoning' } }) }\n`);
     run.proc.stderr.write('Authorization: Bearer synthetic-secret-do-not-persist');
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(7 * 60_000);
     providerBridgeActivity.publishRetryStatus('codex-watchdog-test-pod', { status: 429 });
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(7 * 60_000);
     providerBridgeActivity.publishRetryStatus('codex-watchdog-test-pod', { status: 503 });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
@@ -185,7 +185,7 @@ describe('Codex quiet stream watchdog', () => {
   it('still kills and settles a stalled run when the evidence write hangs, after a bounded wait', async() => {
     // risk: a wedged job store keeps the stalled CLI alive forever, so the turn never settles and never retries.
     const run = await launch('container', new RecordingEvidenceWriter('hang'));
-    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
     expect(run.proc.kill).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(5_000);
     expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
@@ -198,12 +198,12 @@ describe('Codex quiet stream watchdog', () => {
   it('kills a stalled run straight away when the evidence write fails, without pointing at missing evidence', async() => {
     // risk: an evidence failure blocks teardown, or the parent is sent to read evidence that was never saved.
     const run = await launch('container', new RecordingEvidenceWriter('fail'));
-    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    await vi.advanceTimersByTimeAsync(15 * 60_000);
     expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
     await vi.advanceTimersByTimeAsync(5_000);
     await run.finished;
     expect(run.outcome()).toMatchObject({ kind: 'stall' });
-    expect(run.outcome().message).toContain('Codex stalled: no output for 3 minutes');
+    expect(run.outcome().message).toContain('Codex stalled: no output for 15 minutes');
     expect(run.outcome().message).not.toContain('cliStallEvidence');
   });
 
@@ -218,18 +218,18 @@ describe('Codex quiet stream watchdog', () => {
     expect(run.evidence).toEqual([]);
   });
 
-  it('resets the silence clock when stdout arrives at 2:59', async() => {
+  it('resets the silence clock when stdout arrives at 14:59', async() => {
     // risk: real Codex output is ignored and an active model turn is killed
     const run = await launch();
-    await vi.advanceTimersByTimeAsync(2 * 60_000 + 59_000);
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
     run.proc.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'reasoning' } }) + '\n');
-    await vi.advanceTimersByTimeAsync(2 * 60_000 + 59_000);
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
     expect(run.proc.kill).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(2_000);
     await vi.advanceTimersByTimeAsync(5_000);
     await run.finished;
     expect(run.outcome()).toMatchObject({ kind: 'stall' });
-    expect(run.outcome().message).toContain('Codex stalled: no output for 3 minutes');
+    expect(run.outcome().message).toContain('Codex stalled: no output for 15 minutes');
   });
 
   // Jonathon (2026-11-24): an agent is stalled only when its WHOLE loop is idle.
@@ -241,12 +241,12 @@ describe('Codex quiet stream watchdog', () => {
     for (let call = 0; call < 3; call++) {
       await vi.advanceTimersByTimeAsync(2 * 60_000 + 30_000);
       emit(run, { type: 'item.started', item: { id: `cmd-${ call }`, type: 'command_execution', command: 'npm test' } });
-      // A 10-minute command prints nothing until it ends: more than three times the silence limit.
+      // A 10-minute command prints nothing until it ends; this remains a legitimate active tool.
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       expect(run.proc.kill).not.toHaveBeenCalled();
       emit(run, { type: 'item.completed', item: { id: `cmd-${ call }`, type: 'command_execution', command: 'npm test', exit_code: 0 } });
     }
-    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
     expect(run.proc.kill).not.toHaveBeenCalled();
     expect(run.liveness).toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(60_000);
@@ -268,7 +268,7 @@ describe('Codex quiet stream watchdog', () => {
     expect(run.outcome()).toMatchObject({ kind: 'stall' });
     expect(run.outcome().message).toContain('tool still running for 120m: command_execution');
     expect(run.outcome()).toMatchObject({ retrySafe: false, unsafeToFallback: true });
-    expect(run.outcome().message).not.toContain('no output for 3 minutes');
+    expect(run.outcome().message).not.toContain('no output for 15 minutes');
     expect(run.evidence[0].toolsInFlight).toEqual([{ name: 'command_execution', startedAt: expect.any(String) }]);
   });
 
@@ -295,12 +295,12 @@ describe('Codex quiet stream watchdog', () => {
     }
     expect(run.proc.kill).not.toHaveBeenCalled();
     expect(run.liveness).toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(3 * 60_000 + 30_000);
+    await vi.advanceTimersByTimeAsync(15 * 60_000 + 30_000);
     expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
     await vi.advanceTimersByTimeAsync(5_000);
     await run.finished;
     expect(run.outcome()).toMatchObject({ kind: 'stall' });
-    expect(run.outcome().message).toContain('Codex stalled: no output for 3 minutes');
+    expect(run.outcome().message).toContain('Codex stalled: no output for 15 minutes');
   });
 
   it('keeps a run waiting on the human alive past the tool ceiling', async() => {
@@ -310,14 +310,14 @@ describe('Codex quiet stream watchdog', () => {
     await vi.advanceTimersByTimeAsync(LONG_TOOL_CEILING_MS + 60 * 60_000);
     expect(run.proc.kill).not.toHaveBeenCalled();
     emit(run, { type: 'item.completed', item: { id: 'ask-1', type: 'mcp_tool_call', tool: 'ask_user_question' } });
-    await vi.advanceTimersByTimeAsync(3 * 60_000 + 30_000);
+    await vi.advanceTimersByTimeAsync(15 * 60_000 + 30_000);
     expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
     await vi.advanceTimersByTimeAsync(5_000);
     await run.finished;
   });
 
   it('counts relayed model output for a VM run on a bridge lease, and shows its retry state', async() => {
-    // risk: a VM Codex run reasoning past three minutes is killed because the stall clock reads no pod
+    // risk: a VM Codex run's relayed reasoning is missed and the quiet-only deadline expires early
     const run = await launch('guest');
     for (let minute = 0; minute < 8; minute++) {
       await vi.advanceTimersByTimeAsync(60_000);
@@ -327,11 +327,11 @@ describe('Codex quiet stream watchdog', () => {
     expect(run.liveness).toHaveBeenCalled();
     providerBridgeActivity.publishRetryStatus(VM_LEASE_POD, { status: 429, reason: 'request rate limit exceeded', retryAfterSeconds: 9 });
     expect(run.activities).toContainEqual({ message: 'Codex is rate-limited, retrying', reportingActivity: 'status' });
-    await vi.advanceTimersByTimeAsync(3 * 60_000 + 30_000);
+    await vi.advanceTimersByTimeAsync(15 * 60_000 + 30_000);
     expect(run.proc.kill).toHaveBeenCalledWith('SIGTERM');
     await vi.advanceTimersByTimeAsync(5_000);
     await run.finished;
     expect(run.outcome()).toMatchObject({ kind: 'stall' });
-    expect(run.outcome().message).toContain('Codex stalled: no output for 3 minutes (rate-limited by OpenAI: request rate limit exceeded)');
+    expect(run.outcome().message).toContain('Codex stalled: no output for 15 minutes (rate-limited by OpenAI: request rate limit exceeded)');
   });
 });
