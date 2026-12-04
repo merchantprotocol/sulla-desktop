@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { resultTracking, type ResultActivityRecord } from '../../../shared/agentResults/AgentResultCard';
 
