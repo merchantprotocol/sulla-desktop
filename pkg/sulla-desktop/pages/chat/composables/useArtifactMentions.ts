@@ -94,7 +94,7 @@ export class ArtifactMentionStore {
 
   constructor(private readonly ipc: Pick<typeof ipcRenderer, 'invoke' | 'on'> = ipcRenderer) {}
 
-  private async invokeSafe<T, Channel extends ArtifactMentionInvokeChannel>(channel: Channel): Promise<T[]> {
+  private async invokeSafe<T>(channel: ArtifactMentionInvokeChannel): Promise<T[]> {
     try {
       const result = await this.ipc.invoke(channel);
       return Array.isArray(result) ? (result as T[]) : [];
