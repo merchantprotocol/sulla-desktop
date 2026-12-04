@@ -361,7 +361,20 @@ export class BackendGraphWebSocketService {
   async wakeChatHeartbeat(channel: string, threadId: string, message: string, intervalMinutes: number,
     options: ChatHeartbeatDeliveryOptions): Promise<boolean> {
     if (!options.canDispatch?.()) return false;
-    const receipt = await this.dispatchToAgent(channel, 'sulla-desktop', message, threadId, undefined, undefined, 'system', {
+    // The authenticated thread is the only routing input available for a
+    // targetless heartbeat. If it resolves to a parked delegated task, recover
+    // that exact task identity from the backend before dispatch; a generic chat
+    // wake would be rejected by the parked/terminal-thread guards or use the
+    // default persona. Never accept job/task hints from heartbeat metadata.
+    const parked = await parkedAgentRehydrator.resolve(threadId);
+    if (parked) {
+      return this.wakeParkedAgent(parked.job.parentChannel || channel, threadId, message, parked.agentId, {
+        origin: 'agent_heartbeat', inputSource: 'system', intervalMinutes,
+        heartbeatActor: options.actor, heartbeatChangedAt: options.changedAt,
+        delegatedJobId: parked.job.jobId, delegatedTaskIndex: parked.taskIndex,
+      }, options);
+    }
+    const receipt = await this.dispatchToAgent(channel, 'sulla-desktop', this.orchestratorMessageFormatter.format(message), threadId, undefined, undefined, 'system', {
       source: 'agent_heartbeat', inputSource: 'system', intervalMinutes,
       heartbeatActor: options.actor, heartbeatChangedAt: options.changedAt,
     }, undefined, undefined, options);
