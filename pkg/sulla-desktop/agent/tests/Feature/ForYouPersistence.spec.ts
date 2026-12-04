@@ -84,7 +84,9 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     // Reconstruct the pre-hotfix SQL without changing any other binding or query semantics.
     const originalSql = capturedSql.replace("'id',$16::text,'kind','user','text',$5::text", "'id',$16,'kind','user','text',$5");
     expect(originalSql).not.toBe(capturedSql);
-    await expect(db.query(originalSql, capturedParams)).rejects.toMatchObject({ code: '42P18' });
+    const baselineError = await db.query(originalSql, capturedParams).then(() => undefined, error => error as { code?: string; message?: string });
+    expect(baselineError).toMatchObject({ code: '42P18' });
+    expect(baselineError?.message).toContain('parameter $16');
     expect(await db.query('SELECT status FROM human_decisions WHERE id=$1', [record.id])).toEqual([{ status: 'pending' }]);
 
     const first = await decisions.queueLateAnswer(record, answers, body);
@@ -105,11 +107,13 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
       content: body,
       payload: { id: `user_decision-answer:${ record.id }`, kind: 'user', text: body },
     });
+    expect(await db.query("SELECT count(*)::int AS count FROM conversation_messages WHERE id=$1 OR payload->>'id'=$2", [transcriptId, `user_decision-answer:${ record.id }`])).toEqual([{ count: 1 }]);
     expect(await db.query('SELECT message_count FROM conversation_history WHERE id=$1', ['sql-binding-origin-chat'])).toEqual([{ message_count: 1 }]);
     expect(await db.query('SELECT message_count FROM conversation_history WHERE id=$1', ['sql-binding-other-chat'])).toEqual([{ message_count: 0 }]);
     expect(await db.query('SELECT message_id,receiver_thread_id,body FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([
       { message_id: `decision-answer:${ record.id }`, receiver_thread_id: record.conversationId, body },
     ]);
+    expect(await db.query('SELECT count(*)::int AS count FROM agent_inbox_messages WHERE message_id=$1 AND receiver_thread_id=$2', [`decision-answer:${ record.id }`, record.conversationId])).toEqual([{ count: 1 }]);
     expect(await db.query('SELECT id FROM conversation_messages WHERE conversation_id=$1', ['sql-binding-other-chat'])).toEqual([]);
   });
   it('keeps routed-agent holder authority enforced by the unchanged answer SQL', async() => {
