@@ -17,7 +17,7 @@ describe('CaptureSourceTileReplacer', () => {
     await replacer.replace(tiles[1], 'window:editor', 'Editor');
 
     expect(acquire).toHaveBeenCalledTimes(1);
-    expect(acquire).toHaveBeenCalledWith('custom_screen', 'window:editor');
+    expect(acquire).toHaveBeenCalledWith('custom_screen', 'window:editor', undefined);
     expect(tiles).toHaveLength(2);
     expect(tiles[0]).toEqual(originalOther);
     expect(tiles[1]).toMatchObject({ id: 'custom_screen', name: 'Editor', status: 'Capturing', on: true });

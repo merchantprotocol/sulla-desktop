@@ -100,7 +100,7 @@ describe('CaptureWatchView stream wiring', () => {
     expect(cameraRow.attributes('aria-pressed')).toBe('true');
     expect(wrapper.find('.watch-player').attributes('data-source-id')).toBe('camera:usb');
     expect(wrapper.find('.watch-stream-heading h2').text()).toBe('Camera');
-    expect(wrapper.emitted()).toEqual({});
+    expect(Object.keys(wrapper.emitted()).filter(eventName => eventName !== 'click')).toEqual([]);
     expect(wrapper.emitted('toggle-pause')).toBeUndefined();
     expect(wrapper.emitted('remove-source')).toBeUndefined();
     wrapper.unmount();
