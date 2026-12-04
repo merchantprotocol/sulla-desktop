@@ -5,8 +5,6 @@
 
 import { AgentStallClassification } from '@pkg/shared/agentState/AgentStallClassification';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
-import { DecisionAttention } from '@pkg/shared/decisionAttention';
-import type { DecisionRecord } from '@pkg/shared/decisions';
 
 import type { Message } from '../models/Message';
 
@@ -43,7 +41,6 @@ export interface ThreadActivityInput {
   messages:         readonly Message[];
   agents:           readonly AgentStateRow[];
   heartbeatMinutes: number | null;
-  decisions?:       readonly DecisionRecord[];
 }
 
 const LEAD: Record<ThreadActivityState, string> = {
@@ -124,20 +121,13 @@ function agentItem(row: AgentStateRow): ThreadActivityItem | null {
   }
 }
 
-function humanItems(messages: readonly Message[], decisions: readonly DecisionRecord[] = []): ThreadActivityItem[] {
+function humanItems(messages: readonly Message[]): ThreadActivityItem[] {
   const items: ThreadActivityItem[] = [];
-  const decisionsById = new Map(decisions.map(decision => [decision.id, decision]));
-  const actionable = (id?: string): boolean => {
-    const decision = id ? decisionsById.get(id) : undefined;
-    // Preserve legacy pending cards without a durable record; routed cards use
-    // the same Decide actionability rule as the decision list and controls.
-    return !decision || DecisionAttention.humanActionable(decision);
-  };
   for (const msg of messages) {
-    if (msg.kind === 'tool_question' && msg.status === 'pending' && actionable(msg.questionId)) {
+    if (msg.kind === 'tool_question' && msg.status === 'pending') {
       const first = msg.questions[0];
       items.push({ state: 'you', title: first?.header || 'Question', detail: msg.questions.length > 1 ? `${ msg.questions.length } questions to answer` : first?.question || 'waiting for your answer', at: msg.createdAt, ref: { kind: 'message', id: msg.id } });
-    } else if (msg.kind === 'tool_approval' && msg.decision === 'pending' && actionable(msg.approvalId)) {
+    } else if (msg.kind === 'tool_approval' && msg.decision === 'pending') {
       items.push({ state: 'you', title: 'Approval', detail: msg.reason || msg.command, at: msg.createdAt, ref: { kind: 'message', id: msg.id } });
     }
   }
@@ -146,7 +136,7 @@ function humanItems(messages: readonly Message[], decisions: readonly DecisionRe
 
 export function deriveThreadActivity(input: ThreadActivityInput): ThreadActivity {
   const items = [
-    ...humanItems(input.messages, input.decisions),
+    ...humanItems(input.messages),
     ...input.agents.map(agentItem).filter((item): item is ThreadActivityItem => item !== null),
   ];
   const has = (state: ThreadActivityState) => items.some(item => item.state === state);
