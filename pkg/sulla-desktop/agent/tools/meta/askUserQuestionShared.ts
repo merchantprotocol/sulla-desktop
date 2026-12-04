@@ -130,7 +130,7 @@ export function formatQuestionResolution(
 }
 
 /** A question receipt contains no inferred choice and never asks the model to keep a tool connection open. */
-export function formatQuestionReceipt(id: string, answerSaved = false, parked = false, parentMayAnswer = false): string {
+export function formatQuestionReceipt(id: string, answerSaved = false, parentMayAnswer = false): string {
   const state = answerSaved
     ? `The answer is already saved and queued (request ${ id }).`
     : `The question is saved as a card in this chat and in Decide (request ${ id }); it remains open until answered or dismissed.`;
@@ -139,8 +139,7 @@ export function formatQuestionReceipt(id: string, answerSaved = false, parked = 
     : parentMayAnswer
       ? 'The agent that launched you may answer or pass plain questions; the human can answer anytime. Replies identify who answered.'
       : 'Only the human may answer; the reply identifies who answered.';
-  const destination = parked ? 'It arrives in the job mailbox.' : 'It arrives in this conversation.';
-  return `${ state } ${ answerer } ${ destination } End this turn and wait; don’t re-ask, infer consent, or do dependent work.`;
+  return `${ state } ${ answerer } This request does not park you or keep this tool call open. The answer arrives as ordinary later input in this conversation. You may continue independent work or end the turn naturally; don’t re-ask or infer an answer or consent, and don’t do decision-dependent work until that input arrives.`;
 }
 
 /** Prevents receipts from implying a launch parent exists for top-level agents. */

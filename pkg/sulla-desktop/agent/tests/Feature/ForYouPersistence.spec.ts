@@ -43,6 +43,10 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(await decisions.queueLateAnswer(record, answers, 'Original answer')).toMatchObject({ attention: 'answered', answerDelivery: 'queued', answers });
     expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['B'] }], 'Changed answer')).toBeUndefined();
     expect(await db.query("SELECT body,receiver_agent_id FROM agent_inbox_messages WHERE message_id='decision-answer:late-a'")).toEqual([{ body: 'Original answer', receiver_agent_id: 'codex-luna-worker' }]);
+    const transcript = await db.query("SELECT id,conversation_id,role,content,kind,payload FROM conversation_messages WHERE id='answer-a:user_decision-answer:late-a'");
+    const canonicalHeader = await db.query("SELECT id FROM conversation_history WHERE (thread_id='answer-a' OR id='answer-a') AND deleted_at IS NULL ORDER BY (type='chat') DESC,(source IS DISTINCT FROM 'thread-placeholder') DESC,last_active_at DESC NULLS LAST LIMIT 1");
+    expect(transcript).toMatchObject([{ id: 'answer-a:user_decision-answer:late-a', conversation_id: canonicalHeader[0].id, role: 'user', content: 'Original answer', kind: 'user', payload: { id: 'user_decision-answer:late-a', kind: 'user', text: 'Original answer' } }]);
+    expect(await db.query('SELECT message_count FROM conversation_history WHERE id=$1', [canonicalHeader[0].id])).toEqual([{ message_count: 1 }]);
     expect((await decisions.findById('late-a'))?.answers).toEqual(answers);
     const queued = (await decisions.findById('late-a'))!;
     const inputs = [{ id: 'decision-answer:late-a', attempt: queued.answerAttempt! }];
@@ -54,8 +58,36 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await decisions.finishAnswers(inputs, 'answer-a', true);
     expect((await decisions.findById('late-a'))?.answerDelivery).toBe('delivered');
   });
+  it('atomically retains a closed askers answer in the exact chat transcript without a runnable inbox row', async() => {
+    const record = question('closed-answer', 'stopped-thread'); await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('stopped-chat','stopped-thread','chat')");
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Retained answer', { retainOnly: true });
+    expect(saved).toMatchObject({ answerDelivery: 'unavailable', answers: [{ question: 'Choose?', selected: ['A'] }] });
+    expect(await decisions.startAnswers([{ id: 'decision-answer:closed-answer', attempt: saved!.answerAttempt! }], 'stopped-thread')).toEqual([]);
+    expect(await decisions.pendingAnswerTargets()).not.toContainEqual({ channel: record.channel, threadId: record.conversationId });
+    expect(await db.query("SELECT delivered_at,ids->>'decisionDelivery' AS decision_delivery FROM agent_inbox_messages WHERE message_id='decision-answer:closed-answer'")).toMatchObject([{ decision_delivery: 'retained' }]);
+    expect(await db.query("SELECT id,conversation_id,role,content FROM conversation_messages WHERE id='stopped-thread:user_decision-answer:closed-answer'")).toEqual([
+      expect.objectContaining({ id: 'stopped-thread:user_decision-answer:closed-answer', conversation_id: 'stopped-chat', role: 'user', content: 'Retained answer' }),
+    ]);
+  });
+  it('rechecks delegated-task eligibility at the durable claim boundary when Stop races a queued answer', async() => {
+    const record = question('stop-race-answer', 'stop-race-thread', { payload: { askerJobId: 'stop-race-job', askerTaskIndex: '0' } });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('stop-race-chat','stop-race-thread','chat')");
+    await db.query("INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES('stop-race-job','running',1,'[{\"threadId\":\"stop-race-thread\",\"status\":\"running\"}]'::jsonb)");
+    await db.query("INSERT INTO agent_job_tasks(job_id,task_index,task_status,thread_id) VALUES('stop-race-job',0,'running','stop-race-thread')");
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Saved before stop');
+    await db.query("UPDATE agent_jobs SET status='stopped' WHERE job_id='stop-race-job'");
+    await db.query("UPDATE agent_job_tasks SET task_status='stopped' WHERE job_id='stop-race-job' AND task_index=0");
+
+    const input = { id: 'decision-answer:stop-race-answer', attempt: saved!.answerAttempt! };
+    expect(await decisions.startAnswers([input], 'stop-race-thread')).toEqual([]);
+    expect(await decisions.markQuestionAnswerUnavailable(input.id.slice('decision-answer:'.length), input.attempt, 'stop-race-thread')).toBe(true);
+    expect((await decisions.findById(record.id))?.answerDelivery).toBe('unavailable');
+  });
   it('restores an abandoned answer without replaying it, and fences an explicit retry', async() => {
     const record = question('interrupted', 'interrupted-root'); await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('interrupted-chat','interrupted-root','chat')");
     const first = (await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'saved'))!;
     const old = [{ id: 'decision-answer:interrupted', attempt: first.answerAttempt! }];
     await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'old-owner');
@@ -67,6 +99,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect((await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'new-owner')).entries).toEqual([]);
     const retry = (await decisions.queueLateAnswer(record, first.answers!, 'explicit retry'))!;
     expect(retry.answerAttempt).not.toBe(first.answerAttempt);
+    expect(await db.query("SELECT COUNT(*)::int AS count FROM conversation_messages WHERE id='interrupted-root:user_decision-answer:interrupted'")).toEqual([{ count: 1 }]);
+    expect(await db.query("SELECT message_count FROM conversation_history WHERE id='interrupted-chat'")).toEqual([{ message_count: 1 }]);
     await decisions.startAnswers([{ id: old[0].id, attempt: retry.answerAttempt! }], record.conversationId);
     await decisions.finishAnswers(old, record.conversationId, true);
     expect((await decisions.findById(record.id))?.answerDelivery).toBe('processing');
@@ -86,6 +120,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   });
   it('rolls back the decision if its matching inbox row cannot be stored', async() => {
     const record = question('bad-channel', 'failure-root', { channel: null }); await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('failure-chat','failure-root','chat')");
     await expect(decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Cannot queue')).rejects.toThrow();
     expect((await decisions.findById(record.id))?.attention).toBe('active');
   });
@@ -122,6 +157,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   it('finds only the exact original open question, including one whose answer is queued', async() => {
     const record = question('persistent-identity', 'identity-thread', { status: 'pending', payload: { answerRoute: 'inbox' } });
     await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('identity-chat','identity-thread','chat')");
     expect((await decisions.findOpenQuestion(record))?.id).toBe(record.id);
     expect(await decisions.findOpenQuestion({ ...record, conversationId: 'another-thread' })).toBeUndefined();
     expect(await decisions.findOpenQuestion({ ...record, questions: [{ question: 'Changed context?', options: [{ label: 'A' }] }] })).toBeUndefined();
@@ -137,6 +173,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     const saved = await Promise.all(Array.from({ length: 5 }, () => decisions.queueLateAnswer(record, answers, 'Choose?: A')));
     expect(saved.filter(Boolean)).toHaveLength(1);
     expect((await decisions.findById(record.id))?.answers).toEqual(answers);
+    expect(await db.query("SELECT COUNT(*)::int AS count FROM conversation_messages WHERE id='delivery-thread:user_decision-answer:persistent-delivery'")).toEqual([{ count: 1 }]);
+    expect(await db.query("SELECT message_count FROM conversation_history WHERE id='persistent-delivery-owner'")).toEqual([{ message_count: 1 }]);
     const rows = await db.query("SELECT count(*)::int AS count FROM agent_inbox_messages WHERE message_id='decision-answer:persistent-delivery'");
     expect(rows[0].count).toBe(1);
     let running = true; const seen: string[] = [];
@@ -167,6 +205,22 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(await decisions.hasPendingForConversation(record.conversationId)).toBe(false);
     expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'A')).toBeUndefined();
     expect((await decisions.findById(record.id))?.answers).toBeUndefined();
+  });
+
+  it('admits a normally completed delegated asker as a fresh ordinary turn at the durable claim boundary', async() => {
+    const record = question('completed-answer', 'completed-thread', { payload: { askerJobId: 'completed-job', askerTaskIndex: '0' } });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('completed-chat','completed-thread','chat')");
+    await db.query("INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES('completed-job','running',1,'[{\"threadId\":\"completed-thread\",\"status\":\"running\"}]'::jsonb)");
+    await db.query("INSERT INTO agent_job_tasks(job_id,task_index,task_status,thread_id) VALUES('completed-job',0,'running','completed-thread')");
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Saved answer');
+    await db.query("UPDATE agent_jobs SET status='completed' WHERE job_id='completed-job'");
+    await db.query("UPDATE agent_job_tasks SET task_status='completed' WHERE job_id='completed-job' AND task_index=0");
+
+    const input = { id: 'decision-answer:completed-answer', attempt: saved!.answerAttempt! };
+    expect(await decisions.startAnswers([input], 'completed-thread')).toEqual([input.id]);
+    await decisions.finishAnswers([input], 'completed-thread', true);
+    expect((await decisions.findById(record.id))?.answerDelivery).toBe('delivered');
   });
 
 });

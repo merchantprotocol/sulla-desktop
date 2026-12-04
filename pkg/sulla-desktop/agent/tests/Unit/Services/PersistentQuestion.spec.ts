@@ -144,7 +144,8 @@ describe('persistent questions', () => {
     expect(park.mock.calls[0][1]).toBe(2);
     expect(park.mock.calls[0][2].reason).toContain(receipt.record.id);
   });
-  it('wakes a parked ask_user_question task through its durable job mailbox after an answer', async() => {
+  it('delivers a Decide answer as ordinary input in the parked delegated asking thread', async() => {
+    // risk: delegated task liveness — the human answer must wake the original hidden thread rather than only updating a side mailbox.
     const f = fixture(); let taskStatus = 'running'; let waitReason = '';
     f.pending.taskForThread.mockImplementation(async(threadId: string) => threadId === 'thread-a' ? {
       jobId: 'job-1', taskIndex: 2, jobStatus: taskStatus, taskStatus, threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
@@ -153,15 +154,16 @@ describe('persistent questions', () => {
     const jobMessages = { send: vi.fn(async() => true) };
     const repository = {
       ...f.pending,
-      recordJobAnswer: vi.fn(async(record: any, answers: any[]) => {
+      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string) => {
         const stored = f.records.find(item => item.id === record.id)!;
         Object.assign(stored, { status: 'answered', attention: 'answered', answerDelivery: 'queued', answers, answeredBy: record.answeredBy });
         return stored;
       }),
-      markJobAnswerDelivered: vi.fn(async() => true),
-      markJobAnswerUnavailable: vi.fn(async() => undefined),
+      markQuestionAnswerDelivered: vi.fn(async() => true),
+      markQuestionAnswerUnavailable: vi.fn(async() => undefined),
     };
-    const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
+    const sender = { send: vi.fn(async() => true) };
+    const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn().mockResolvedValue({ id: 'thread-a' }) }, sender, jobMessages);
     const service = new DecisionService(handler, { decisions: f.decisions as any, pendingDecisions: repository as any,
       askerWaiter: new DecisionAskerWaiter({ park: parking } as any) });
     const request = await service.requestQuestion(input);
@@ -169,10 +171,14 @@ describe('persistent questions', () => {
     expect(request.record.route).toBeUndefined();
     expect(waitReason).toContain(request.record.id);
     await expect(service.resolveAs({ kind: 'human' }, { id: request.record.id, conversationId: 'thread-a', action: 'answered', answers: [{ question: 'Which scope?', selected: ['A'] }] }))
-      .resolves.toMatchObject({ settled: true, reason: 'Answer queued in the delegated task mailbox.' });
-    expect(repository.recordJobAnswer).toHaveBeenCalledOnce();
-    expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, '[Decision answered by your human]\nChoose a scope\nWhich scope?: A');
-    expect(repository.markJobAnswerDelivered).toHaveBeenCalledWith(request.record.id);
+      .resolves.toMatchObject({ settled: true, conversationId: 'thread-a' });
+    expect(repository.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(sender.send).toHaveBeenCalledWith('sulla-desktop', expect.objectContaining({
+      type: 'decision_answer_queued', id: `decision-follow-up:${ request.record.id }`,
+      data: { decisionId: request.record.id },
+    }));
+    expect(repository.markQuestionAnswerDelivered).not.toHaveBeenCalled();
+    expect(jobMessages.send).not.toHaveBeenCalled();
   });
   it('keeps a saved question and emits changes when parking fails for new and reused asks', async() => {
     // risk: user communication — a task ending between question persistence and parking must not lose the saved question or its UI update.
