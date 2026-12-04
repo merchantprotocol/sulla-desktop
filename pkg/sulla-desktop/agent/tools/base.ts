@@ -338,10 +338,10 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
   private currentNonToolUserTurnId(): string | undefined {
     const messages = this.state?.messages;
     if (!Array.isArray(messages)) return undefined;
-    return messages.slice().reverse().find((message) => message?.role === 'user'
+    const userTurnId = messages.slice().reverse().find((message) => message?.role === 'user'
       && message.metadata?.kind !== 'tool_result'
-      && !(Array.isArray(message.content) && message.content.some((block: any) => block?.type === 'tool_result'))
-      && typeof message.id === 'string' && !!message.id.trim())?.id?.trim();
+      && !(Array.isArray(message.content) && message.content.some((block: any) => block?.type === 'tool_result')))?.id;
+    return typeof userTurnId === 'string' ? userTurnId.trim() || undefined : undefined;
   }
 
   /** Bind activity to the invocation's trusted originating thread, never a selected chat or tool argument. */

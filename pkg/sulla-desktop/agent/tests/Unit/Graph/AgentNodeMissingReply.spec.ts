@@ -168,6 +168,21 @@ describe('AgentNode missing interactive reply', () => {
     expect(state.metadata.deliveredInlineFileReferenceTurnId).toBeUndefined();
   });
 
+  it('does not stamp an inline file card with an older ID when the latest user message has none', async() => {
+    const state = createState({}, [
+      { id: 'user-turn-old', role: 'user', content: 'Earlier request.' },
+      { role: 'user', content: 'Current request.' },
+      { role: 'user', content: 'tool output', metadata: { kind: 'tool_result' } },
+    ]);
+    const tool = new InlineFileReferenceTestTool();
+    tool.setState(state);
+    tool.sendChatMessage = vi.fn(async() => true);
+
+    await tool.deliver({ fileId: 'file-1' });
+
+    expect(state.metadata.deliveredInlineFileReferenceTurnId).toBeUndefined();
+  });
+
   it('does not let a delayed file card for an older turn suppress a new-turn diagnostic', async() => {
     const state = createState();
     let resolveSend!: (sent: boolean) => void;
@@ -187,8 +202,12 @@ describe('AgentNode missing interactive reply', () => {
     expect(sentMessages.some(([, message]) => message === NO_ANSWER_DIAGNOSTIC)).toBe(true);
   });
 
-  it('does not diagnose a keyboard-like run without a stable current user-turn ID', async() => {
-    const state = createState({}, [{ role: 'user', content: 'Please help.' }]);
+  it('does not borrow an older user-turn ID when the latest non-tool user message has none', async() => {
+    const state = createState({}, [
+      { id: 'user-turn-old', role: 'user', content: 'Earlier request.' },
+      { role: 'user', content: 'Please help.' },
+      { role: 'user', content: 'tool output', metadata: { kind: 'tool_result' } },
+    ]);
     const { node, sentMessages } = createNodeHarness('<AGENT_DONE></AGENT_DONE>');
 
     await node.execute(state);

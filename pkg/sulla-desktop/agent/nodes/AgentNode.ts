@@ -640,8 +640,8 @@ export class AgentNode extends BaseNode {
       const isToolResult = message.metadata?.kind === 'tool_result'
         || (Array.isArray(message.content) && message.content.some((block: any) => block?.type === 'tool_result'));
       if (isToolResult) continue;
-      if (typeof message.id !== 'string' || !message.id.trim()) continue;
-      return index + 1;
+      const userTurnId = typeof message.id === 'string' ? message.id.trim() : '';
+      return userTurnId ? index + 1 : null;
     }
     return null;
   }
