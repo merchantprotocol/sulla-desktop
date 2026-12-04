@@ -467,7 +467,7 @@ const KINDS: Kind[] = [
     answerInChat: async card => { await card.get('button[data-primary]').trigger('click') },
     answerInDecide: (decide, record) => decide.submit(record, 'approved'),
     settled: { status: 'approved', attention: 'answered' },
-    open: card => card.find('button[data-primary]:enabled').exists(),
+    open: card => card.find('button[data-primary][aria-disabled="false"]').exists(),
   },
 ];
 
