@@ -128,7 +128,7 @@ describe.skipIf(!databaseUrl)('VersionWriter and Automerge text store (real Post
     const file = await write('docs/text.md', 'one');
     const document = editTextDocument(newTextDocument('one'), 'one two');
     await transactions.run('spec-automerge', client => texts.save(client, file.id, file.current_version_id, document));
-    expect((await texts.current(pool, file.id, file.current_version_id))?.text).toBe('one two');
+    expect((await texts.current(pool, file.id, file.current_version_id, 'one two'))?.text).toBe('one two');
     const heads = await documents.versionHeads(pool, file.current_version_id, file.id);
     expect(heads?.heads).toEqual(JSON.parse(JSON.stringify((await import('@automerge/automerge')).getHeads(document))));
     expect(await documents.legacyVersionDocument(pool, file.current_version_id, file.id)).toBeUndefined();

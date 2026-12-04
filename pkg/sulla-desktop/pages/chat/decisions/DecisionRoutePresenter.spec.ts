@@ -36,6 +36,11 @@ function record(overrides: Partial<DecisionRecord> = {}): DecisionRecord {
 }
 
 describe('DecisionRoutePresenter', () => {
+  it('falls back to the conversation identity when a requester has no agent id', () => {
+    // risk: robustness — incomplete requester metadata must not crash decision-card rendering.
+    expect(presenter.present(record({ requestedBy: {} })).requesterLabel).toBe('Sulla');
+  });
+
   it('labels the current holder and remaining three-level chain', () => {
     // risk: consent visibility — the human must see which agent has the choice and who receives it next.
     const view = presenter.present(record());
@@ -172,6 +177,7 @@ describe('DecisionRoutePresenter', () => {
     expect(groups.settled.map(item => item.record.id)).toContain('expired-approval');
     expect(groups.yourTurn.map(item => item.record.id)).toEqual(expect.arrayContaining(['inbox-question', 'future-approval']));
     expect(presenter.present(expiredApproval)).toMatchObject({ turn: 'settled', statusLabel: 'Expired', holderLine: 'Expired' });
+    expect(presenter.present(expiredApproval).trail.at(-1)?.actorRole).toBe('you');
     expect(presenter.present(inboxQuestion)).toMatchObject({ turn: 'yours', statusLabel: 'Your turn', secondaryLine: undefined, statusTimeLabel: '' });
     expect(presenter.present(inboxQuestion).trail.at(-1)?.actionLabel).toBe('Your turn');
     expect(railItems).toHaveLength(groups.yourTurn.length);
