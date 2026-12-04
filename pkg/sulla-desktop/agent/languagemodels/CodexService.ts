@@ -377,7 +377,7 @@ export class CodexService extends BaseLanguageModel {
 
   /** Non-streaming chat — buffers the whole response and returns it. */
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
-    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state, currentAgentContainerRuntime() ? 'container' : 'guest');
+    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state);
     const diagnostics = this.diagnostics.start('codex', bridgeRunId);
     return diagnostics.execute(run => {
       const runOptions = { ...options, diagnosticRunId: run.runId, diagnosticRun: run };
@@ -420,7 +420,7 @@ export class CodexService extends BaseLanguageModel {
     } = {},
   ): Promise<NormalizedResponse | null> {
     const startTime = performance.now();
-    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state, currentAgentContainerRuntime() ? 'container' : 'guest');
+    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state);
     const diagnostics = this.diagnostics.start('codex', bridgeRunId);
     const runOptions = { ...options, diagnosticRunId: diagnostics.runId, diagnosticRun: diagnostics };
 

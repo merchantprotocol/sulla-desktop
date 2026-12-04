@@ -500,7 +500,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
   /** Non-streaming chat — buffers the whole response and returns it. */
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
     const turn: ClaudeTurnState = { handedOff: false };
-    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state, currentAgentContainerRuntime() ? 'container' : 'guest');
+    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state);
     const diagnostics = this.diagnostics.start('claude-code', bridgeRunId);
     return diagnostics.execute(run => runWithCliFaultRecovery('Claude Code', attempt => {
       run.beginAttempt(attempt);
@@ -544,7 +544,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     } = {},
   ): Promise<NormalizedResponse | null> {
     const startTime = performance.now();
-    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state, currentAgentContainerRuntime() ? 'container' : 'guest');
+    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state);
     const diagnostics = this.diagnostics.start('claude-code', bridgeRunId);
 
     let toolStarted = false;

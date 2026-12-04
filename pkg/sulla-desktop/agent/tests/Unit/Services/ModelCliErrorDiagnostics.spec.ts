@@ -157,6 +157,41 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
     expect(records()[0]).not.toHaveProperty('status');
   });
 
+  it('uses the bridge turn correlation when metadata differs and rejects sibling-run status', () => {
+    // risk: a same-pod 429/503 is dropped for this run or attributed from a sibling run
+    const { diagnostics, records } = harness();
+    const state = { metadata: { runId: 'metadata-run' }, __turnTiming: { runId: 'bridge-turn-run' } };
+    const bridgeRunId = diagnostics.bridgeRunIdForState(state);
+    const run = diagnostics.start('codex', bridgeRunId);
+    const bridge = new ProviderBridgeActivity();
+    const unsubscribe = bridge.subscribeRetryDiagnosticEvidence('shared-pod', event => {
+      run.observeBridgeProviderEvidence({
+        status: event.status,
+        code: event.diagnosticCode,
+        retryAfterSeconds: event.retryAfterSeconds,
+      }, event.runId);
+    });
+
+    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 429, diagnosticCode: 'rate_limit_error', retryAfterSeconds: 12 }, bridgeRunId);
+    run.retry(new CliFaultError('transport', HOSTILE), 2);
+    run.beginAttempt(2);
+    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 503, diagnosticCode: 'service_unavailable', retryAfterSeconds: 20 }, bridgeRunId);
+    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 429, diagnosticCode: 'rate_limit_error', retryAfterSeconds: 30 }, 'sibling-run');
+    run.retry(new CliFaultError('transport', HOSTILE), 3);
+    run.beginAttempt(3);
+    bridge.publishRetryDiagnosticEvidence('shared-pod', { status: 503, diagnosticCode: 'service_unavailable', retryAfterSeconds: 40 }, 'sibling-run');
+    run.failed(new CliFaultError('process_exit', HOSTILE));
+    unsubscribe();
+
+    expect(bridgeRunId).toBe('bridge-turn-run');
+    expect(records()).toMatchObject([
+      { attempt: 1, outcome: 'retrying', reason: 'request_rate', status: 429, code: 'rate_limit_error', retryAfterSeconds: 12 },
+      { attempt: 2, outcome: 'retrying', reason: 'provider_busy', status: 503, code: 'service_unavailable', retryAfterSeconds: 20 },
+      { attempt: 3, outcome: 'failed', reason: 'unknown' },
+    ]);
+    expect(records()[2]).not.toHaveProperty('status');
+  });
+
   it('publishes only allowlisted bridge fields and refuses hostile codes', () => {
     // risk: provider bodies, credentials, or injected log lines are persisted as bridge diagnostics
     const { diagnostics, records, sink } = harness();
@@ -190,10 +225,9 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
     expect(records()[0]).not.toHaveProperty('code');
     expect(sink.lines.join('\n')).not.toContain('fixture-token');
     expect(sink.lines.join('\n')).not.toContain('private-prompt');
-    const state = { metadata: { runId: 'container-run' }, __turnTiming: { runId: 'turn-run' } };
-    expect(diagnostics.bridgeRunIdForState(state, 'guest')).toBe('turn-run');
-    expect(diagnostics.bridgeRunIdForState(state, 'container')).toBe('container-run');
-    expect(diagnostics.bridgeRunIdForState({ metadata: { runId: HOSTILE } }, 'container')).toBeUndefined();
+    const state = { metadata: { runId: 'metadata-run' }, __turnTiming: { runId: 'turn-run' } };
+    expect(diagnostics.bridgeRunIdForState(state)).toBe('turn-run');
+    expect(diagnostics.bridgeRunIdForState({ metadata: { runId: HOSTILE } })).toBeUndefined();
   });
 
   it('keeps a bare HTTP 429 unknown without changing its retry policy', async() => {

@@ -26,8 +26,6 @@ export interface ModelCliProviderEvidence {
   resetAfterSeconds?: unknown;
 }
 
-type BridgeRunScope = 'guest' | 'container';
-
 type SafeEvidence = {
   status?: number;
   code?: ModelCliProviderCode;
@@ -71,16 +69,14 @@ export class ModelCliErrorDiagnostics {
   }
 
   /**
-   * Resolve the bridge's existing trusted turn correlation for this runtime.
-   * Guest bridge leases prefer turn timing; reusable container leases prefer
-   * the active job's metadata run id. The returned token is never free text.
+   * Resolve the bridge's existing trusted turn correlation. Provider bridges
+   * use turn timing as authoritative and metadata only as a legacy fallback;
+   * keep diagnostics aligned so pod-wide evidence is attributed to its run.
    */
-  bridgeRunIdForState(state: unknown, scope: BridgeRunScope): string | undefined {
+  bridgeRunIdForState(state: unknown): string | undefined {
     if (!state || typeof state !== 'object') return undefined;
     const value = state as { metadata?: { runId?: unknown }; __turnTiming?: { runId?: unknown } };
-    const candidates = scope === 'container'
-      ? [value.metadata?.runId, value.__turnTiming?.runId]
-      : [value.__turnTiming?.runId, value.metadata?.runId];
+    const candidates = [value.__turnTiming?.runId, value.metadata?.runId];
     return candidates.map(candidate => this.safeRunId(candidate)).find((candidate): candidate is string => !!candidate);
   }
 
