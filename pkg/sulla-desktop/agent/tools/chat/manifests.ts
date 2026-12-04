@@ -69,8 +69,16 @@ export const chatToolManifests: ToolManifest[] = [
     loader:         () => import('./list_tab_contracts'),
   },
   {
+    name:        'read_heartbeat',
+    description: 'Read the heartbeat for your current chat or delegated task. Returns ON/OFF, interval, next scheduled wake (Unix milliseconds), paused state, expiry, and the last actor/change time. Read-only; it does not change or restart the schedule. Use set_heartbeat to change it.',
+    category:    'chat',
+    schemaDef:   {},
+    operationTypes: ['read'],
+    loader:         () => import('./read_heartbeat'),
+  },
+  {
     name:        'set_heartbeat',
-    description: 'Read or set the current chat or delegated agent task heartbeat. Omit intervalMinutes (pass {}) to read ON/OFF, interval, next time, pause, and the last actor and change time without changing the schedule. Numeric times are Unix milliseconds. The minimum interval is 1 minute for chats and 5 minutes for delegated tasks. Every beat appends a system notice with its interval, set time, automatic shutoff time, and how to turn it off. It switches off automatically after 6 hours; set intervalMinutes=0 to turn it off sooner. While a graph runs, regular beats wait until it is idle.',
+    description: 'Read or set the current chat or delegated agent task heartbeat. Prefer read_heartbeat for a read-only status query. Omit intervalMinutes (pass {}) to read ON/OFF, interval, next time, pause, and the last actor and change time without changing the schedule; this remains supported for compatibility. Numeric times are Unix milliseconds. The minimum interval is 1 minute for chats and 5 minutes for delegated tasks. Every beat appends a system notice with its interval, set time, automatic shutoff time, and how to turn it off. It switches off automatically after 6 hours; set intervalMinutes=0 to turn it off sooner. While a graph runs, regular beats wait until it is idle.',
     category:    'chat',
     schemaDef:   {
       intervalMinutes: { type: 'number', optional: true, description: 'Omit to read status. Use 0 to turn the heartbeat off or a positive interval (minimum 1 minute for chats, 5 for delegated tasks) to turn it on.' },
