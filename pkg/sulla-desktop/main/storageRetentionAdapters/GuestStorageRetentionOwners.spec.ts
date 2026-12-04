@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { execOptions } from '@pkg/backend/backend';
-import type { StorageRetentionRuntime } from '@pkg/backend/sullaRuntime/StorageRetentionRuntime';
+import type { StorageRetentionRuntime, SullaRuntimeImagePinInventory } from '@pkg/backend/sullaRuntime/StorageRetentionRuntime';
 
 import { SULLA_MANAGED_BUILDKIT_CONTAINER } from './BuildKitCacheRetentionAdapter';
 import {
@@ -61,8 +61,14 @@ class FakeStorageRetentionRuntime implements StorageRetentionRuntime {
     this.invalidContainerInventory = options.invalidContainerInventory ?? false;
   }
 
-  storageRetentionImagePinInventory(): DockerImageRetentionPins {
-    return this.pins;
+  storageRetentionImagePinInventory(): SullaRuntimeImagePinInventory {
+    return {
+      complete: this.pins.complete,
+      references: [...this.pins.references],
+      managedRepositories: [...this.pins.managedRepositories],
+      imageIds: [...(this.pins.imageIds ?? [])],
+      ...(this.pins.blockers ? { blockers: [...this.pins.blockers] } : {}),
+    };
   }
 
   execCommand(...command: string[]): Promise<void>;
