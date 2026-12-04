@@ -228,7 +228,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
       .resolves.toMatchObject({ settled: true });
     const answer = (await messages.pendingMessagesForThread(childThread)).at(-1);
     expect(answer?.messageKind).toBe('decision');
-    expect(answer?.message).toContain('Decision answered by manager');
+    expect(answer?.message).toContain('Decision answered by agent manager');
     expect(await decisions.openBlockerTaskKeys([childJob])).toEqual(new Set());
 
     const answeredRetry = await report([blocker]);
