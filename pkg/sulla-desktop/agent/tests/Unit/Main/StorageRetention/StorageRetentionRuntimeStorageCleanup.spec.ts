@@ -14,9 +14,9 @@ import type {
   StorageRetentionCategoryAdapter,
   StorageRetentionCategoryUsage,
   StorageRetentionCleanupAuthority,
-} from './StorageRetentionContracts';
-import { MemoryStorageRetentionStateRepository } from './StorageRetentionPolicy';
-import { StorageRetentionService } from './StorageRetentionService';
+} from '@pkg/main/storageRetention/StorageRetentionContracts';
+import { MemoryStorageRetentionStateRepository } from '@pkg/main/storageRetention/StorageRetentionPolicy';
+import { StorageRetentionService } from '@pkg/main/storageRetention/StorageRetentionService';
 
 const GiB = 1024 * 1024 * 1024;
 const NOW = new Date('2026-12-04T00:00:00.000Z');

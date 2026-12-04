@@ -18,13 +18,13 @@ import type {
 import {
   StorageCleanupRetentionAdapter,
   StorageCleanupRetentionInventoryReader,
-} from './StorageCleanupRetentionAdapter';
+} from '@pkg/main/storageRetention/StorageCleanupRetentionAdapter';
 import {
   JsonStorageRetentionStateRepository,
   StorageRetentionReceiptValidator,
-} from './StorageRetentionPolicy';
-import type { StorageRetentionCleanupAuthority } from './StorageRetentionContracts';
-import { StorageRetentionService } from './StorageRetentionService';
+} from '@pkg/main/storageRetention/StorageRetentionPolicy';
+import type { StorageRetentionCleanupAuthority } from '@pkg/main/storageRetention/StorageRetentionContracts';
+import { StorageRetentionService } from '@pkg/main/storageRetention/StorageRetentionService';
 
 const GiB = 1024 * 1024 * 1024;
 const NOW = new Date('2026-12-04T00:00:00.000Z');

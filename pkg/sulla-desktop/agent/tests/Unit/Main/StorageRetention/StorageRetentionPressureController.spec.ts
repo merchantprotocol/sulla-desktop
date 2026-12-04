@@ -5,8 +5,8 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { StorageRetentionDiskSnapshot } from './StorageRetentionContracts';
-import { StorageRetentionPressureController } from './StorageRetentionPressureController';
+import type { StorageRetentionDiskSnapshot } from '@pkg/main/storageRetention/StorageRetentionContracts';
+import { StorageRetentionPressureController } from '@pkg/main/storageRetention/StorageRetentionPressureController';
 
 const GiB = 1024 * 1024 * 1024;
 

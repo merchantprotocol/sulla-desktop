@@ -11,17 +11,17 @@ import type {
 } from '@pkg/main/storageCleanup/StorageCleanupService';
 import {
   MemoryStorageRetentionStateRepository,
-} from './StorageRetentionPolicy';
+} from '@pkg/main/storageRetention/StorageRetentionPolicy';
 import type {
   StorageRetentionCategoryAdapter,
   StorageRetentionCategoryUsage,
   StorageRetentionCleanupAuthority,
   StorageRetentionPlan,
-} from './StorageRetentionContracts';
+} from '@pkg/main/storageRetention/StorageRetentionContracts';
 import {
   StorageRetentionService,
   type StorageRetentionTimers,
-} from './StorageRetentionService';
+} from '@pkg/main/storageRetention/StorageRetentionService';
 
 const GiB = 1024 * 1024 * 1024;
 const NOW = new Date('2026-12-04T00:00:00.000Z');

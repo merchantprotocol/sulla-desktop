@@ -7,10 +7,10 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 
 import { State, type VMBackend } from '@pkg/backend/backend';
-import type { StorageRetentionCleanupAuthority } from './StorageRetentionContracts';
-import { MemoryStorageRetentionStateRepository } from './StorageRetentionPolicy';
-import { StorageRetentionLifecycleRegistration } from './StorageRetentionLifecycleRegistration';
-import type { StorageRetentionTimers } from './StorageRetentionService';
+import type { StorageRetentionCleanupAuthority } from '@pkg/main/storageRetention/StorageRetentionContracts';
+import { MemoryStorageRetentionStateRepository } from '@pkg/main/storageRetention/StorageRetentionPolicy';
+import { StorageRetentionLifecycleRegistration } from '@pkg/main/storageRetention/StorageRetentionLifecycleRegistration';
+import type { StorageRetentionTimers } from '@pkg/main/storageRetention/StorageRetentionService';
 
 const NOW = new Date('2026-12-04T00:00:00.000Z');
 
