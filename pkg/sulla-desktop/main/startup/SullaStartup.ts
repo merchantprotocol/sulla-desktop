@@ -15,6 +15,7 @@ import { MainProcessIpcStartup } from './MainProcessIpcContext';
 import { RuntimeIpc } from './RuntimeIpc';
 import { SecurityIpc } from './SecurityIpc';
 import { ServiceLifecycleStartup } from './ServiceLifecycleStartup';
+import { StorageRetentionLifecycleRegistration } from '@pkg/main/storageRetention/StorageRetentionLifecycleRegistration';
 import { SullaShutdown } from './SullaShutdown';
 import { VaultServiceRegistrations } from './VaultServiceRegistrations';
 import { VaultKeyIpc } from './VaultKeyIpc';
@@ -33,10 +34,12 @@ export class SullaStartup {
   readonly windowContext = new WindowContextInitializer();
   readonly shutdown = new SullaShutdown();
   readonly coreServices = new CoreServiceRegistrations();
+  readonly storageRetention = new StorageRetentionLifecycleRegistration();
   // Registration order is load-bearing: it is the order ServiceLifecycleManager sees.
   readonly services = new ServiceLifecycleStartup(new DesktopServiceStartupHooks(), [
     this.coreServices,
     new ApplicationServiceRegistrations(),
+    this.storageRetention,
     new VaultServiceRegistrations(this.vaultState),
   ]);
 
