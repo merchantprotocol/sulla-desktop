@@ -994,13 +994,13 @@ export class BackendGraphWebSocketService {
         const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip;
         const receipt = remote
           ? await this.wakeRemoteA2aEntry(target, entry, context?.runGuardReserved === true)
-          : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry]);
+          : await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry], context);
         if (receipt === 'accepted') await this.agentInbox.acknowledgeEntries(target, [entry.envelope.ids.messageId]);
         if (receipt !== 'accepted') return receipt;
       }
       return 'accepted';
     }
-    return this.wakeInboxBatch(target, batch, entries);
+    return this.wakeInboxBatch(target, batch, entries, context);
   }
 
   /** A direct child state notice supersedes an ordinary timed wait; terminal/paused tasks never reach this path. */
@@ -1062,7 +1062,7 @@ export class BackendGraphWebSocketService {
     );
   }
 
-  private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[]): Promise<AgentInboxDeliveryReceipt> {
+  private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
     const human = entries.every(entry => entry.envelope.kind === 'human');
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
@@ -1093,7 +1093,8 @@ export class BackendGraphWebSocketService {
       // callback owns that transition, while Stop falls back to the durable row.
       return 'deferred';
     }
-    if (this.inboxThread(target) || this.inboxRunGuard.isActive(target)
+    // The inbox drain may pass its own reservation through; independent runs still defer.
+    if (this.inboxThread(target) || (this.inboxRunGuard.isActive(target) && context?.runGuardReserved !== true)
       || (human && target.threadId && this.decisionThreadOwned(target.channel, target.threadId))) return 'deferred';
     if (lifecycleNotice && threadId) await this.cancelLifecycleParentWait(threadId);
     if (human && threadId) this.deliveringDecisionThreads.add(threadId);
