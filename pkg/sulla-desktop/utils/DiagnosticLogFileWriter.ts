@@ -201,6 +201,16 @@ export class DiagnosticLogFileWriter {
     this.firstWrite = false;
   }
 
+  /** Finish a conversation-owned diagnostic file after its lifecycle is closed. */
+  closeSegment(): void {
+    const active = this.safeActiveStat();
+    if (!active || active.size === 0) return;
+    const now = this.now();
+    if (!this.rotator.rotateFile(this.filePath, now)) throw new Error('Failed to close diagnostic log segment');
+    this.segmentStartedAt = now;
+    this.firstWrite = true;
+  }
+
   sync(): void {
     const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW ?? 0);
     let descriptor: number;

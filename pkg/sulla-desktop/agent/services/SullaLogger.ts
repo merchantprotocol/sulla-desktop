@@ -39,6 +39,7 @@ import { ToolCallLogWriter } from './ToolCallLogWriter';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
 import { DiagnosticLogFileWriter, DIAGNOSTIC_LOG_MAX_BYTES } from '@pkg/utils/DiagnosticLogFileWriter';
+import { ConversationDiagnosticLogPath } from './ConversationDiagnosticLogPath';
 
 // ── Types ──
 
@@ -404,14 +405,7 @@ class SullaLogger extends EventEmitter {
   private resolveFilePath(conversationId: string, channel?: string): string {
     const cached = this.filePaths.get(conversationId);
     if (cached) return cached;
-    const safeId = conversationId.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
-    let filename: string;
-    if (channel) {
-      const safeChannel = channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 100);
-      filename = `${ safeChannel }_${ safeId }.log`;
-    } else {
-      filename = `conv_${ safeId }.log`;
-    }
+    const filename = ConversationDiagnosticLogPath.basename(conversationId, channel);
     const filePath = path.join(this.dir, filename);
     this.filePaths.set(conversationId, filePath);
     return filePath;
@@ -535,6 +529,8 @@ class SullaLogger extends EventEmitter {
       ...(error ? { error } : {}),
     });
     this.lastActivityUpdate.delete(conversationId);
+    const diagnosticPath = this.filePaths.get(conversationId);
+    if (diagnosticPath) this.eventAppender.closeDiagnosticLog?.(diagnosticPath);
     this.filePaths.delete(conversationId);
     this.jsonlPaths.delete(conversationId);
   }
@@ -586,6 +582,8 @@ class SullaLogger extends EventEmitter {
       ...data,
     });
     this.lastActivityUpdate.delete(conversationId);
+    const diagnosticPath = this.filePaths.get(conversationId);
+    if (diagnosticPath) this.eventAppender.closeDiagnosticLog?.(diagnosticPath);
     this.filePaths.delete(conversationId);
     this.jsonlPaths.delete(conversationId);
   }

@@ -42,6 +42,13 @@ export interface ConversationHistoryRecord {
   hidden:         boolean;
 }
 
+export interface ConversationDiagnosticLogOwnerRecord {
+  id: string;
+  channel_id: string | null;
+  status: string;
+  closed_at: string | null;
+}
+
 export interface GraphHistoryOrigin { delegated:boolean; builtin?:boolean }
 
 export interface RecordConversationInput {
@@ -571,6 +578,18 @@ export class ConversationHistoryModel {
     } catch (err) {
       console.error('[ConversationHistoryModel] Failed to update pin:', err);
     }
+  }
+
+  /**
+   * Minimal ownership evidence for diagnostic-log retention. A failed or partial query is
+   * intentionally surfaced to the caller so it can refuse expiry instead of guessing closed.
+   */
+  static async listDiagnosticLogOwners(): Promise<ConversationDiagnosticLogOwnerRecord[]> {
+    return postgresClient.queryAll<ConversationDiagnosticLogOwnerRecord>(`
+      SELECT id, channel_id, status, closed_at
+      FROM ${ ConversationHistoryModel.TABLE }
+      WHERE deleted_at IS NULL
+    `);
   }
 
   /**

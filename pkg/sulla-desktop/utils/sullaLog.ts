@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import fs from 'node:fs';
 import path from 'path';
 
 import paths from '@pkg/utils/paths';
@@ -73,6 +74,10 @@ export class SullaTopicLogger {
     } catch (writeError) {
       console.error('[sullaLog] Failed to write log:', writeError);
     }
+  }
+
+  private ensureLogDir(): void {
+    fs.mkdirSync(this.logDir, { recursive: true });
   }
 
   private getLogFile(topic: string): string {
