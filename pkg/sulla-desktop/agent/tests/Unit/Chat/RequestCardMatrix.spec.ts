@@ -98,7 +98,8 @@ class InMemoryDecisionDatabase {
   readonly rows = new Map<string, DecisionRecord>();
   readonly cards = new Map<string, DecisionChatCard & { delivered: boolean }>();
   readonly jobs = new Map<string, JobThread>();
-  /** Answers handed to a delegated asker's job mailbox. */
+  /** Human answers persisted for the exact original chat and legacy agent mailbox calls. */
+  readonly inbox: { decisionId: string; conversationId: string; body: string }[] = [];
   readonly mailbox: { jobId: string; taskIndex: number; body: string }[] = [];
 
   readonly decisions = {
@@ -153,7 +154,12 @@ class InMemoryDecisionDatabase {
       .map(row => structuredClone(row)),
     listDescendantTranscriptHistory: async() => [],
     dismiss: async() => undefined,
-    queueLateAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.answer(record, answers),
+    queueLateAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers'], body: string, options: { retainOnly?: boolean } = {}) => {
+      const saved = this.answer(record, answers);
+      if (!saved || options.retainOnly) return saved;
+      this.inbox.push({ decisionId: saved.id, conversationId: saved.conversationId, body });
+      return saved;
+    },
     recordJobAnswer: async(record: DecisionRecord, answers: DecisionRecord['answers']) => this.answer(record, answers),
     markJobAnswerDelivered: async(id: string) => {
       const row = this.rows.get(id);
@@ -419,7 +425,7 @@ const KINDS: Kind[] = [
   },
   {
     name: 'workflow open-text question', component: ToolQuestion,
-    ask: (_desktop, asker) => new WorkflowHumanInputRequester().ask({ conversationId: asker, channel: DESKTOP, reason: 'user-input', nodeId: 'n1', nodeLabel: 'Collect URL', prompt: 'Which region?' }),
+    ask: (desktop, asker) => new WorkflowHumanInputRequester(desktop.service).ask({ conversationId: asker, channel: DESKTOP, reason: 'user-input', nodeId: 'n1', nodeLabel: 'Collect URL', prompt: 'Which region?' }),
     answerInChat: card => answerFreeText(card, 'EU'),
     answerInDecide: (decide, record) => { decide.setNote(record, 0, 'EU'); return decide.submit(record, 'answered') },
     settled: { status: 'answered', attention: 'answered' },
@@ -545,8 +551,15 @@ describe('every request is an answerable chat card and a Decide row', () => {
         const [after] = chat.cards(row.id);
         expect(chat.cards(row.id)).toHaveLength(1);
         expect(kind.open(after)).toBe(false);
-        // A delegated asker hears the answer through its own job mailbox, once.
-        if (requester.asker !== 'root' && kind.component !== ToolApproval) expect(world.desktop.db.mailbox).toHaveLength(1);
+        // Human replies use the exact-origin chat inbox, not the legacy agent job mailbox.
+        if (row.kind === 'question') {
+          expect(world.desktop.db.inbox).toEqual([{
+            decisionId: row.id,
+            conversationId: requester.asker,
+            body: expect.stringContaining('Answer:'),
+          }]);
+          expect(world.desktop.db.mailbox).toEqual([]);
+        }
       });
 
       it(`${ kind.name } from a ${ requester.name }: settling on Decide settles the chat card live`, async() => {
