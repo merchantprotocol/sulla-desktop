@@ -41,13 +41,22 @@ vi.mock('@pkg/agent/app/Providers/AgentJobServiceProvider', () => ({
   },
 }));
 
-const live = vi.hoisted(() => ({ service: undefined as any }));
+const live = vi.hoisted(() => ({
+  service: undefined as any,
+  requestDispatches: [] as { serviceIdentity: string; question: string }[],
+}));
 // Exercise the real DecisionService behind both production entry points while keeping persistence synthetic.
 vi.mock('@pkg/agent/services/DecisionService', async(importOriginal) => {
   const actual = await importOriginal<typeof import('@pkg/agent/services/DecisionService')>();
   const decisionService = new Proxy({}, { get: (_target, key) => {
-    const value = live.service?.[key];
-    return typeof value === 'function' ? value.bind(live.service) : value;
+    const service = live.service;
+    const value = service?.[key];
+    if (key === 'requestQuestion' && typeof value === 'function') return (...args: any[]) => {
+      live.requestDispatches.push({ serviceIdentity: service?.fixtureIdentity ?? 'unknown',
+        question: args[0]?.questions?.[0]?.question ?? '' });
+      return value.apply(service, args);
+    };
+    return typeof value === 'function' ? value.bind(service) : value;
   } });
   return { ...actual, decisionService };
 });
@@ -64,11 +73,13 @@ interface ParkCall { jobId: string; taskIndex: number; reason: string }
 
 /** In-memory DB/job boundary; all request, routing, receipt, card and activity code remains production code. */
 class QuestionWaitFixture {
+  readonly serviceIdentity: string;
   readonly records = new Map<string, DecisionRecord>();
   readonly cards = new Map<string, DecisionChatCard>();
   readonly taskStatuses = new Map<string, string>();
   readonly parkCalls: ParkCall[] = [];
   readonly deliveredCards: DecisionChatCard[] = [];
+  readonly insertInvocations: Array<{ serviceIdentity: string; recordId: string; title: string }> = [];
   private readonly tasks = new Map<string, any>([
     [CHILD_THREAD, {
       jobId: 'fixture-child-job', taskIndex: 2, jobStatus: 'running', taskStatus: 'running',
@@ -107,6 +118,7 @@ class QuestionWaitFixture {
   readonly service = new DecisionService({ handle: async() => ({ settled: false }) } as any, {
     decisions: {
       insert: async(record: DecisionRecord, _session: string, card: DecisionChatCard) => {
+        this.insertInvocations.push({ serviceIdentity: this.serviceIdentity, recordId: record.id, title: record.title });
         if (this.records.has(record.id)) throw new Error('Duplicate synthetic decision id.');
         this.records.set(record.id, structuredClone(record));
         this.cards.set(record.id, structuredClone(card));
@@ -126,7 +138,9 @@ class QuestionWaitFixture {
     escalation: { start: async() => undefined } as any,
   });
 
-  constructor() {
+  constructor(serviceIdentity = 'question-fixture-service') {
+    this.serviceIdentity = serviceIdentity;
+    (this.service as any).fixtureIdentity = serviceIdentity;
     live.service = this.service;
   }
 
@@ -149,7 +163,7 @@ class ReportProgressHarness extends ReportProgressWorker {
   }
 }
 
-afterEach(() => { live.service = undefined });
+afterEach(() => { live.service = undefined; live.requestDispatches.length = 0 });
 
 describe('question receipts and check-in trace projection', () => {
   it('dispatches a top-level native question to a saved human-owned decision and returns a receipt', async() => {
@@ -205,7 +219,7 @@ describe('question receipts and check-in trace projection', () => {
 
   it('saves concurrent delegated questions without parking the asker', async() => {
     // risk: question liveness — multiple durable cards must coexist while the delegated task stays runnable.
-    const fixture = new QuestionWaitFixture();
+    const fixture = new QuestionWaitFixture('concurrent-cards');
     const handler = fixture.mcpQuestionTool(CHILD_THREAD, 'fixture-child-channel').handler;
     const firstQuestion = QUESTION;
     const secondQuestion = { questions: [{ question: 'Which route?', options: [{ label: 'North' }, { label: 'South' }] }] };
@@ -219,6 +233,14 @@ describe('question receipts and check-in trace projection', () => {
     expect(firstReceiptId).toBeTruthy();
     expect(secondReceiptId).toBeTruthy();
     expect(firstReceiptId).not.toBe(secondReceiptId);
+    expect(live.requestDispatches).toEqual(expect.arrayContaining([
+      expect.objectContaining({ serviceIdentity: 'concurrent-cards', question: 'Which option?' }),
+      expect.objectContaining({ serviceIdentity: 'concurrent-cards', question: 'Which route?' }),
+    ]));
+    expect(fixture.insertInvocations).toEqual(expect.arrayContaining([
+      expect.objectContaining({ serviceIdentity: 'concurrent-cards', recordId: firstReceiptId }),
+      expect.objectContaining({ serviceIdentity: 'concurrent-cards', recordId: secondReceiptId }),
+    ]));
 
     const records = [...fixture.records.values()];
     const ids = new Set(records.map(record => record.id));
