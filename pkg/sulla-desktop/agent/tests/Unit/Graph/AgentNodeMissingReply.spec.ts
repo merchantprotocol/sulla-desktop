@@ -11,18 +11,20 @@ vi.mock('../../../middleware/SubconsciousMiddleware', () => ({
 
 import { AgentGraphRouter } from '../../../nodes/AgentGraphRouter';
 import { AgentNode } from '../../../nodes/AgentNode';
+import { BaseTool, type ToolResponse } from '../../../tools/base';
 
 const NO_ANSWER_DIAGNOSTIC = "I couldn't produce a reply for this turn.";
 
 function createState(metadataOverrides: Record<string, unknown> = {}, messages?: any[]): any {
   return {
-    messages: messages || [{ role: 'user', content: 'Please help.' }],
+    messages: messages || [{ id: 'user-turn-1', role: 'user', content: 'Please help.' }],
     metadata: {
       action: 'direct_answer',
       threadId: 'thread-1',
       wsChannel: 'sulla-desktop',
       inputSource: 'keyboard',
       isSubAgent: false,
+      desktopChatVisible: true,
       consecutiveSameNode: 0,
       cycleComplete: false,
       waitingForUser: false,
@@ -30,6 +32,19 @@ function createState(metadataOverrides: Record<string, unknown> = {}, messages?:
       ...metadataOverrides,
     },
   };
+}
+
+class InlineFileReferenceTestTool extends BaseTool {
+  name = 'inline_file_reference_test';
+  description = 'Exercises inline file-reference delivery.';
+
+  async deliver(record: unknown): Promise<void> {
+    await this.emitInlineFileReference(record);
+  }
+
+  protected override async _validatedCall(_input: Record<string, unknown>): Promise<ToolResponse> {
+    return { successBoolean: true, responseString: 'ok' };
+  }
 }
 
 function createNodeHarness(resultText: string | null, afterAgent?: (state: any) => void) {
@@ -93,7 +108,10 @@ describe('AgentNode missing interactive reply', () => {
     ['awaiting user input', { waitingForUser: true }],
     ['system turns', { inputSource: 'system' }],
     ['secretary analysis', { inputSource: 'secretary-analysis' }],
+    ['secretary chat', { inputSource: 'secretary-chat' }],
+    ['secretary wake', { inputSource: 'secretary-wake' }],
     ['voice turns', { inputSource: 'voice' }],
+    ['unidentified or non-visible chat turns', { desktopChatVisible: false }],
     ['intentionally muted turns', { _muteWsChat: true }],
     ['subconscious turns', { subconsciousSilent: true }],
     ['sub-agent turns', { isSubAgent: true }],
@@ -107,34 +125,75 @@ describe('AgentNode missing interactive reply', () => {
     expect(sentMessages.some(([, content]) => content === NO_ANSWER_DIAGNOSTIC)).toBe(false);
   });
 
-  it('does not report a missing reply after a successful durable Files output', async() => {
+  it.each([
+    ['successful background Files write', 'files_put', 'tool: files_put\nresult:\n{"fileId":"file-1"}'],
+    ['successful background job check', 'agents_check_agent_jobs', 'tool: agents_check_agent_jobs\nresult:\n{"jobId":"job-1","status":"running"}'],
+  ])('still reports a missing reply after a %s', async(_name, toolName, content) => {
     const state = createState();
     const { node, sentMessages } = createNodeHarness('<AGENT_DONE></AGENT_DONE>', currentState => {
       currentState.messages.push({
         role: 'user',
-        content: [{ type: 'tool_result', content: 'tool: files_open\nresult:\n{"fileId":"file-1"}' }],
-        metadata: { kind: 'tool_result', toolName: 'files_open', success: true },
+        content,
+        metadata: { kind: 'tool_result', toolName, success: true },
       });
     });
 
     await node.execute(state);
 
-    expect(sentMessages.some(([, content]) => content === NO_ANSWER_DIAGNOSTIC)).toBe(false);
+    expect(sentMessages.some(([, message]) => message === NO_ANSWER_DIAGNOSTIC)).toBe(true);
   });
 
-  it('does not report a missing reply after a successful durable agent-job output', async() => {
+  it('accepts a delivered inline file card for the exact current keyboard turn', async() => {
     const state = createState();
-    const { node, sentMessages } = createNodeHarness('<AGENT_DONE></AGENT_DONE>', currentState => {
-      currentState.messages.push({
-        role: 'user',
-        content: 'tool: agents_spawn_agent\nresult:\n{"jobId":"job-1","status":"running"}',
-        metadata: { kind: 'tool_result', toolName: 'agents_spawn_agent', success: true },
-      });
-    });
+    const tool = new InlineFileReferenceTestTool();
+    tool.setState(state);
+    tool.sendChatMessage = vi.fn(async() => true);
+
+    await tool.deliver({ fileId: 'file-1' });
+
+    expect(state.metadata.deliveredInlineFileReferenceTurnId).toBe('user-turn-1');
+    const { node, sentMessages } = createNodeHarness('<AGENT_DONE></AGENT_DONE>');
+    await node.execute(state);
+
+    expect(sentMessages.some(([, message]) => message === NO_ANSWER_DIAGNOSTIC)).toBe(false);
+  });
+
+  it('does not count an inline file reference that was not delivered', async() => {
+    const state = createState();
+    const tool = new InlineFileReferenceTestTool();
+    tool.setState(state);
+    tool.sendChatMessage = vi.fn(async() => false);
+
+    await expect(tool.deliver({ fileId: 'file-1' })).rejects.toThrow('Inline file reference was not delivered');
+    expect(state.metadata.deliveredInlineFileReferenceTurnId).toBeUndefined();
+  });
+
+  it('does not let a delayed file card for an older turn suppress a new-turn diagnostic', async() => {
+    const state = createState();
+    let resolveSend!: (sent: boolean) => void;
+    const tool = new InlineFileReferenceTestTool();
+    tool.setState(state);
+    tool.sendChatMessage = vi.fn(() => new Promise<boolean>((resolve) => { resolveSend = resolve; }));
+
+    const delivery = tool.deliver({ fileId: 'file-1' });
+    state.messages.push({ id: 'user-turn-2', role: 'user', content: 'One more thing.' });
+    resolveSend(true);
+    await delivery;
+
+    expect(state.metadata.deliveredInlineFileReferenceTurnId).toBe('user-turn-1');
+    const { node, sentMessages } = createNodeHarness('<AGENT_DONE></AGENT_DONE>');
+    await node.execute(state);
+
+    expect(sentMessages.some(([, message]) => message === NO_ANSWER_DIAGNOSTIC)).toBe(true);
+  });
+
+  it('does not diagnose a keyboard-like run without a stable current user-turn ID', async() => {
+    const state = createState({}, [{ role: 'user', content: 'Please help.' }]);
+    const { node, sentMessages } = createNodeHarness('<AGENT_DONE></AGENT_DONE>');
 
     await node.execute(state);
 
-    expect(sentMessages.some(([, content]) => content === NO_ANSWER_DIAGNOSTIC)).toBe(false);
+    expect(sentMessages.some(([, message]) => message === NO_ANSWER_DIAGNOSTIC)).toBe(false);
   });
 
   it('does not replace an explicit await disposition with a no-answer notice', async() => {

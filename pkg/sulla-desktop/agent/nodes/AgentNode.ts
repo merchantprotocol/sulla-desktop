@@ -187,13 +187,18 @@ export class AgentNode extends BaseNode {
     const agentOutcome = this.extractAgentOutcome(agentResultText);
     let userVisibleResultText = this.toUserVisibleAgentMessage(agentResultText, agentOutcome);
     const replyTurnStartIndex = this.getReplyTurnStartIndex(state);
+    const replyTurnMessage = replyTurnStartIndex === null ? null : state.messages[replyTurnStartIndex - 1] as any;
+    const replyTurnId = typeof replyTurnMessage?.id === 'string' && replyTurnMessage.id.trim()
+      ? replyTurnMessage.id.trim()
+      : null;
     const isTerminalWithoutReply = agentOutcome.status === 'done'
       || (agentOutcome.status === 'in_progress' && !state.metadata.hadToolCalls);
     const missingInteractiveReply = isTerminalWithoutReply
       && !userVisibleResultText.trim()
-      && this.requiresVisibleInteractiveReply(state)
+      && this.requiresVisibleInteractiveReply(state, replyTurnId)
       && !this.hasCurrentTurnAssistantReply(state, replyTurnStartIndex)
-      && !this.hasExplicitAlternateDisposition(state, agentResultText, replyTurnStartIndex);
+      && !this.hasDeliveredInlineFileReferenceForCurrentTurn(state, replyTurnId)
+      && !this.hasExplicitAlternateDisposition(state, agentResultText);
 
     if (missingInteractiveReply) {
       userVisibleResultText = NO_ANSWER_DIAGNOSTIC;
@@ -635,12 +640,13 @@ export class AgentNode extends BaseNode {
       const isToolResult = message.metadata?.kind === 'tool_result'
         || (Array.isArray(message.content) && message.content.some((block: any) => block?.type === 'tool_result'));
       if (isToolResult) continue;
+      if (typeof message.id !== 'string' || !message.id.trim()) continue;
       return index + 1;
     }
     return null;
   }
 
-  private requiresVisibleInteractiveReply(state: BaseThreadState): boolean {
+  private requiresVisibleInteractiveReply(state: BaseThreadState, currentTurnId: string | null): boolean {
     const metadata = state.metadata as any;
     const inputSource = String(metadata.inputSource || '').trim().toLowerCase();
     const activeWorkflow = metadata.activeWorkflow;
@@ -652,9 +658,11 @@ export class AgentNode extends BaseNode {
       || ['waiting', 'waiting_for_input', 'waiting_for_user', 'awaiting_input', 'awaiting_user'].includes(workflowStatus);
 
     return metadata.isSubAgent === false
+      && !!currentTurnId
+      && metadata.desktopChatVisible === true
       && !!String(metadata.threadId || '').trim()
       && !!String(metadata.wsChannel || '').trim()
-      && ['keyboard', 'secretary-chat', 'secretary-wake'].includes(inputSource)
+      && inputSource === 'keyboard'
       && !metadata.workflowNodeId
       && !metadata.scopedWorkflowId
       && !metadata.workflowExecutionId
@@ -665,6 +673,11 @@ export class AgentNode extends BaseNode {
       && metadata.delegatedContractReturned !== true
       && metadata._muteWsChat !== true
       && metadata.subconsciousSilent !== true;
+  }
+
+  private hasDeliveredInlineFileReferenceForCurrentTurn(state: BaseThreadState, currentTurnId: string | null): boolean {
+    if (!currentTurnId) return false;
+    return (state.metadata as any).deliveredInlineFileReferenceTurnId === currentTurnId;
   }
 
   private hasCurrentTurnAssistantReply(state: BaseThreadState, startIndex: number | null): boolean {
@@ -689,7 +702,6 @@ export class AgentNode extends BaseNode {
   private hasExplicitAlternateDisposition(
     state: BaseThreadState,
     resultText: string,
-    startIndex: number | null,
   ): boolean {
     const metadata = state.metadata as any;
     const doneBlock = AGENT_DONE_XML_REGEX.exec(resultText)?.[1] || resultText;
@@ -697,35 +709,7 @@ export class AgentNode extends BaseNode {
     if (needsUserInput || isOverheardProtocolTurn(resultText)) return true;
     if (metadata.waitingForUser === true || metadata.delegatedContractReturned === true || metadata.delegatedJobId) return true;
     if (metadata.activeWorkflow?.humanInputWait || metadata.activeWorkflow?.status === 'running') return true;
-    if (startIndex === null) return true;
-
-    return state.messages.slice(startIndex).some((message: any) => {
-      const messageMetadata = message?.metadata || {};
-      if (messageMetadata.kind !== 'tool_result' || messageMetadata.success !== true) return false;
-
-      const toolName = String(messageMetadata.toolName || message?.name || '').toLowerCase();
-      const normalizedToolName = toolName.replace(/[^a-z0-9]+/g, ' ');
-      const isDurableFileOutput = /\bfiles?\b/.test(normalizedToolName)
-        && /\b(open|create|put|write|append|save|publish|request|update|link|restore|share)\b/.test(normalizedToolName);
-      const isDurableJobOutput = /\b(agent|agents|job|jobs)\b/.test(normalizedToolName)
-        && /\b(spawn|launch|start|dispatch|return|deliver|check|wait)\b/.test(normalizedToolName)
-        && /\bjobId\b/i.test(this.toolResultText(message.content));
-      const isChatArtifactOutput = /\bartifact\b/.test(normalizedToolName)
-        && /\b(create|update|open|append)\b/.test(normalizedToolName);
-
-      return isDurableFileOutput || isDurableJobOutput || isChatArtifactOutput;
-    });
-  }
-
-  private toolResultText(content: unknown): string {
-    if (typeof content === 'string') return content;
-    if (!Array.isArray(content)) return '';
-
-    return content.map((block: any) => {
-      if (typeof block?.text === 'string') return block.text;
-      if (typeof block?.content === 'string') return block.content;
-      return '';
-    }).filter(Boolean).join('\n');
+    return false;
   }
 
   private isNoResponseRequestedText(content: string): boolean {
