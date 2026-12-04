@@ -34,6 +34,7 @@ export interface AgentMessageEnvelope {
     remoteA2a?: A2aInboundEnvelope;
     remoteA2aStop?: RemoteA2aStopNoticeMetadata;
     remoteA2aSkip?: RemoteA2aSkipNotice;
+    parentLifecycleNotice?: boolean;
   };
 }
 export interface AgentInboxTarget { channel: string; threadId?: string; agentId?: string; jobId?: string; label?: string }
@@ -52,6 +53,8 @@ export interface AgentInboxRepository {
 export interface AgentInboxDeliveryPolicy {
   isRunning(target: AgentInboxTarget): boolean;
   wake(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt>;
+  /** Lifecycle notices remain durably unread while their exact parent is paused or terminal. */
+  canWake?(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<boolean> | boolean;
 }
 export interface AgentInboxScheduler { schedule(callback: () => void): void }
 export interface AgentInboxReceiveOptions { returnAfterDurableEnqueue?: boolean }
@@ -74,26 +77,87 @@ export class AgentInbox {
 
   async receive(entry: AgentInboxEntry, options: AgentInboxReceiveOptions = {}): Promise<'duplicate' | 'queued' | 'delivered'> {
     const queuedEntry = entry.queuedAtMs === undefined ? { ...entry, queuedAtMs: Date.now() } : entry;
-    const inserted = await this.repository.enqueue(queuedEntry);
+    const inserted = await this.queue(queuedEntry);
     if (!inserted) return 'duplicate';
     if (options.returnAfterDurableEnqueue) {
       this.scheduler.schedule(() => { void this.deliverEnqueued(queuedEntry); });
       return 'queued';
     }
-    if (this.delivery.isRunning(queuedEntry.target)) {
-      // Human and decision answers retain their existing queued/ownership
-      // policy. Eligible system messages may steer the existing graph, but
-      // stay durable until that graph confirms the provider boundary.
-      if (queuedEntry.envelope.kind !== 'human' && queuedEntry.envelope.kind !== 'decision' && queuedEntry.target.threadId) {
-        const receipt = await this.delivery.wake(queuedEntry.target, this.render([queuedEntry]), [queuedEntry], { runGuardReserved: false }).catch(() => 'failed' as const);
-        if (receipt === 'accepted') {
-          await this.acknowledgeEntries(queuedEntry.target, [queuedEntry.envelope.ids.messageId]);
-          return 'delivered';
-        }
+    try { return await this.dispatchQueued(queuedEntry) }
+    catch (error) {
+      if (this.delivery.isRunning(queuedEntry.target)) return 'queued';
+      throw error;
+    }
+  }
+
+  /** Persist without waking; callers can safely defer paused or terminal parents. */
+  async queue(entry: AgentInboxEntry): Promise<boolean> {
+    const queuedEntry = entry.queuedAtMs === undefined ? { ...entry, queuedAtMs: Date.now() } : entry;
+    return this.repository.enqueue(queuedEntry);
+  }
+
+  /** Wake one already-persisted entry, including an idempotent retry after enqueue-before-wake interruption. */
+  async dispatchQueued(entry: AgentInboxEntry): Promise<'queued' | 'delivered'> {
+    return this.dispatchQueuedBatch([entry]);
+  }
+
+  /** Batch sibling lifecycle notices into a single parent input turn. */
+  async dispatchQueuedBatch(entries: AgentInboxEntry[]): Promise<'queued' | 'delivered'> {
+    if (!entries.length) return 'queued';
+    const target = entries[0].target;
+    if (entries.some(entry => !this.isSameTarget(entry.target, target))) throw new Error('A queued inbox batch must target one receiver.');
+    const hasParentLifecycleNotice = entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
+    if (!await this.canWake(target, entries)) return 'queued';
+    if (this.delivery.isRunning(target)) {
+      const wakeEntries = entries.filter(entry => entry.envelope.kind !== 'human' && entry.envelope.kind !== 'decision' && target.threadId);
+      if (!wakeEntries.length) return 'queued';
+      // Recheck at the delivery boundary: the receiver can become explicitly
+      // paused or stopped after the durable row was queued.
+      if (!await this.canWake(target, wakeEntries)) return 'queued';
+      const receipt = await this.delivery.wake(target, this.render(wakeEntries), wakeEntries, { runGuardReserved: false });
+      if (receipt === 'accepted') {
+        await this.acknowledgeEntries(target, wakeEntries.map(entry => entry.envelope.ids.messageId));
+        return 'delivered';
       }
+      if (receipt === 'failed' && hasParentLifecycleNotice) throw new Error('Agent inbox delivery failed for an active receiver.');
       return 'queued';
     }
-    return await this.flush(queuedEntry.target) > 0 ? 'delivered' : 'queued';
+    return await this.flush(target, hasParentLifecycleNotice) > 0 ? 'delivered' : 'queued';
+  }
+
+  /** Steer pending system messages into an already-running receiver after a parked parent resumes. */
+  async wakePending(target: AgentInboxTarget): Promise<number> {
+    if (!this.delivery.isRunning(target)) return this.flush(target, true);
+    const claim = await this.repository.claim(target, randomUUID());
+    if (!claim.entries.length) return 0;
+    const wakeEntries: AgentInboxEntry[] = [];
+    const deferredEntries: AgentInboxEntry[] = [];
+    try {
+      for (const entry of claim.entries) {
+        if (entry.envelope.kind === 'human' || entry.envelope.kind === 'decision' || !target.threadId
+          || !await this.canWake(entry.target, [entry])) deferredEntries.push(entry);
+        else wakeEntries.push(entry);
+      }
+      if (deferredEntries.length) await this.repository.release({ ...claim, entries: deferredEntries });
+      if (!wakeEntries.length || !await this.canWake(target, wakeEntries)) {
+        if (wakeEntries.length) await this.repository.release({ ...claim, entries: wakeEntries });
+        return 0;
+      }
+      const wakeClaim = { ...claim, entries: wakeEntries };
+      const receipt = await this.delivery.wake(target, this.render(wakeEntries), wakeEntries, { runGuardReserved: false });
+      if (receipt === 'accepted') {
+        await this.repository.acknowledge(wakeClaim);
+        return wakeEntries.length;
+      }
+      if (receipt === 'failed') throw new Error('Agent inbox delivery failed while waking a resumed receiver.');
+      await this.repository.release(wakeClaim);
+      return 0;
+    } catch (error) {
+      // Include every row in the original lease; any subset already released
+      // or acknowledged is unaffected by this idempotent cleanup.
+      await this.repository.release(claim);
+      throw error;
+    }
   }
 
   /** Acknowledge only IDs whose active-run steer reached a provider boundary. */
@@ -103,7 +167,7 @@ export class AgentInbox {
   }
 
   /** Claims across processes and rechecks after each accepted turn so late arrivals cannot strand. */
-  async flush(target: AgentInboxTarget): Promise<number> {
+  async flush(target: AgentInboxTarget, throwOnFailedDelivery = false): Promise<number> {
     if (this.delivery.isRunning(target)) return 0;
     // This synchronous reservation closes the gap before the first repository
     // await: replay, recovery and live arrivals cannot start competing turns.
@@ -114,8 +178,29 @@ export class AgentInbox {
     const deferredTargets: AgentInboxTarget[] = [];
     try {
       for (let turn = 0; turn < this.maxDrainTurns; turn++) {
-        const claim = await this.repository.claim(target, randomUUID());
+        let claim = await this.repository.claim(target, randomUUID());
         if (!claim.entries.length) break;
+        let deferredLifecycle = false;
+        if (this.delivery.canWake) {
+          const allowed: AgentInboxEntry[] = [];
+          const deferred: AgentInboxEntry[] = [];
+          const fullClaim = claim;
+          try {
+            for (const entry of claim.entries) {
+              if (await this.canWake(entry.target, [entry])) allowed.push(entry);
+              else deferred.push(entry);
+            }
+            if (deferred.length) {
+              await this.repository.release({ ...claim, entries: deferred });
+              deferredLifecycle = true;
+            }
+            if (!allowed.length) break;
+            if (deferredLifecycle) claim = { ...claim, entries: allowed };
+          } catch (error) {
+            await this.repository.release(fullClaim);
+            throw error;
+          }
+        }
         const preparedEntries = claim.entries.map(entry => {
           const normalizedTarget = this.legacyRemoteA2aTargetNormalizer.normalize(entry.target, entry);
           return normalizedTarget === entry.target ? entry : { ...entry, target: normalizedTarget };
@@ -144,6 +229,14 @@ export class AgentInbox {
               await this.repository.acknowledge({ ...claim, entries: group.entries });
             }
           } else {
+            // Close the status-check-to-wake gap after the inbox claim and any
+            // target normalization awaits have completed.
+            if (!await this.canWake(target, claim.entries)) {
+              clearInterval(renewalTimer);
+              await renewal;
+              await this.repository.release(claim);
+              break;
+            }
             receipt = await this.delivery.wake(target, this.render(claim.entries), claim.entries, { runGuardReserved: true });
           }
           clearInterval(renewalTimer);
@@ -153,7 +246,10 @@ export class AgentInbox {
             await this.repository.acknowledge(claim);
             delivered += claim.entries.length;
             hitCap = turn + 1 === this.maxDrainTurns;
-          } else await this.repository.release(claim);
+          } else {
+            await this.repository.release(claim);
+            if (receipt === 'failed' && throwOnFailedDelivery) throw new Error('Agent inbox delivery failed while flushing a queued receiver.');
+          }
         } catch (error) {
           clearInterval(renewalTimer);
           await renewal.catch(() => undefined);
@@ -161,6 +257,7 @@ export class AgentInbox {
           throw error;
         }
         if (receipt !== 'accepted') break;
+        if (deferredLifecycle) break;
       }
       return delivered;
     } finally {
@@ -217,17 +314,14 @@ export class AgentInbox {
 
   private async deliverEnqueued(entry: AgentInboxEntry): Promise<void> {
     try {
-      if (this.delivery.isRunning(entry.target)) {
-        if (entry.envelope.kind !== 'human' && entry.envelope.kind !== 'decision' && entry.target.threadId) {
-          const receipt = await this.delivery.wake(entry.target, this.render([entry]), [entry], { runGuardReserved: false });
-          if (receipt === 'accepted') await this.acknowledgeEntries(entry.target, [entry.envelope.ids.messageId]);
-        }
-        return;
-      }
-      await this.flush(entry.target);
+      await this.dispatchQueued(entry);
     } catch {
       // The durable inbox row remains available to normal retry/replay.
     }
+  }
+
+  private async canWake(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<boolean> {
+    return this.delivery.canWake ? this.delivery.canWake(target, entries) : true;
   }
 
   async replayPending(): Promise<number> {

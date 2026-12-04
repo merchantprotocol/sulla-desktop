@@ -73,6 +73,19 @@ export interface AgentCliStallEvidence {
   appStartedAt: string;
 }
 
+export interface AgentParentLifecycleNotice {
+  id: string;
+  channel: string;
+  threadId: string;
+  state: 'parked' | 'blocked' | 'failed' | 'stopped' | 'paused' | 'lost' | 'unknown';
+  reason: 'scheduled-wait' | 'waiting-on-children' | 'blocked' | 'failed' | 'stopped' | 'paused' | 'lost' | 'unknown';
+  dependency?: { kind: 'live-children'; count: number };
+  generation: number;
+  createdAt: number;
+  /** A short settlement grace lets the existing completion path replace a duplicate lifecycle wake. */
+  deliverAfter?: number;
+}
+
 export interface AgentJobTask extends ResultTracking {
   /** Fingerprint of source supplied by Sulla for an independent inline review. */
   inlineReviewDigest?: string;
@@ -130,6 +143,8 @@ export interface AgentJobTask extends ResultTracking {
   stopReason?: string;
   /** Durable leaf-worker wait details while status is parked. */
   waitReason?: string;
+  /** Atomic, per-transition outbox; cleared only after the durable parent inbox accepts the notice. */
+  parentLifecycleNotices?: AgentParentLifecycleNotice[];
   /** Consecutive delegated wake turns that produced no assistant output. */
   emptyWakeCount?: number;
   wakeAt?: number;

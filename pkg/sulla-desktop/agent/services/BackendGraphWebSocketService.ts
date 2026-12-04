@@ -61,6 +61,8 @@ import { DelegatedTurnPreparer } from './DelegatedTurnPreparer';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
 import { CompletionConsumptionRecorder } from './CompletionConsumptionRecorder';
 import { ParentInputWaitRecorder, type ParentInputWaitKind, type ParentInputWaitRecord } from './ParentInputWaitRecorder';
+import { AgentParentLifecycleNoticeService } from '../app/Services/AgentParentLifecycleNoticeService';
+import { AgentParentLifecycleWakePolicy } from '../app/Services/AgentParentLifecycleWakePolicy';
 import { SupportSessionPolicy } from './SupportSessionPolicy';
 import { DecisionAnswerDelivery, type DecisionAnswerDeliveryInput } from './DecisionAnswerDelivery';
 import { workerModelRouting, installWorkerRoute, detachTerminalWorkerChat, isWorkerMappingHumanTurn } from './WorkerModelRouting';
@@ -220,6 +222,8 @@ export class BackendGraphWebSocketService {
   private recoveryStarted = false;
   private readonly recoveryCutoff = Date.now();
   private readonly agentInbox: AgentInbox;
+  private readonly parentLifecycleNotices: AgentParentLifecycleNoticeService;
+  private readonly parentLifecycleWakePolicy: AgentParentLifecycleWakePolicy;
   private readonly parentInputWaitRecorder = new ParentInputWaitRecorder();
   private readonly activeCompletionConsumptions = new Map<string, CompletionConsumptionRecorder>();
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
@@ -647,6 +651,8 @@ export class BackendGraphWebSocketService {
 
   constructor(private readonly turnPreparer = new DelegatedTurnPreparer(), dependencies: { inboxRepository?: AgentInboxRepository; inboxReceiverResolver?: AgentInboxReceiverResolver; inboxRunGuard?: ReceiverRunGuard } = {}) {
     const repository = dependencies.inboxRepository ?? new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient));
+    this.parentLifecycleWakePolicy = new AgentParentLifecycleWakePolicy(agentJobProvider.jobs,
+      threadId => agentJobLifecycle.hasLiveWaiter(threadId));
     this.inboxRunGuard = dependencies.inboxRunGuard ?? new ReceiverRunGuard();
     this.inboxReceiverResolver = dependencies.inboxReceiverResolver ?? new DurableAgentInboxReceiverResolver(
       agentJobProvider.jobs,
@@ -655,7 +661,9 @@ export class BackendGraphWebSocketService {
     this.agentInbox = new AgentInbox(repository, {
       isRunning: target => this.inboxRunGuard.isActive(target) || this.inboxThread(target) !== undefined,
       wake: async(target, batch, entries, context) => this.wakeInbox(target, batch, entries, context),
+      canWake: (target, entries) => this.canWakeParentLifecycleNotice(target, entries),
     }, this.inboxRunGuard);
+    this.parentLifecycleNotices = new AgentParentLifecycleNoticeService(agentJobProvider.states, this.agentInbox);
     const orgSession = new DesktopOrgCloudSession();
     this.orgMessengerFleet = new OrgMessengerFleet(
       new OrgMembershipDirectory(),
@@ -979,6 +987,9 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeInbox(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
+    // Revalidate after the inbox claim and immediately before graph delivery;
+    // the parent may have been explicitly stopped while the row was queued.
+    if (!await this.canWakeParentLifecycleNotice(target, entries)) return 'deferred';
     if (entries.some(entry => entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip)) {
       for (const entry of entries) {
         const remote = entry.envelope.ids.remoteA2a || entry.envelope.ids.remoteA2aStop || entry.envelope.ids.remoteA2aSkip;
@@ -991,6 +1002,13 @@ export class BackendGraphWebSocketService {
       return 'accepted';
     }
     return this.wakeInboxBatch(target, batch, entries);
+  }
+
+  /** Respect an explicitly paused/stopped direct parent while keeping its durable inbox unread. */
+  private async canWakeParentLifecycleNotice(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<boolean> {
+    if (!entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true)) return true;
+    if (!target.threadId) return false;
+    return this.parentLifecycleWakePolicy.canWake(target.threadId);
   }
 
   private async wakeRemoteA2aEntry(target: AgentInboxTarget, entry: AgentInboxEntry, runGuardReserved: boolean): Promise<AgentInboxDeliveryReceipt> {
@@ -1185,6 +1203,7 @@ export class BackendGraphWebSocketService {
   }
 
   dispose(): void {
+    this.parentLifecycleNotices.stop();
     this.orgMessagingAbort?.abort();
     this.orgMessagingAbort = undefined;
     this.decisionAnswerGeneration++;
@@ -1408,6 +1427,7 @@ export class BackendGraphWebSocketService {
   }
 
   private initialize(recover = true): void {
+    this.parentLifecycleNotices.start();
     const subscriptionGeneration = this.decisionAnswerGeneration;
     import('./DecisionService').then(({ decisionService }) => {
       if (subscriptionGeneration !== this.decisionAnswerGeneration) return;
@@ -1510,6 +1530,7 @@ export class BackendGraphWebSocketService {
       .then(({ chatHeartbeatProvider }) => chatHeartbeatProvider.rehydrateJobHeartbeats())
       .catch(error => console.warn('[BackendGraphWS] Job heartbeat recovery failed:', error));
     await recoverPendingAgentCompletions();
+    await this.parentLifecycleNotices.recover();
     await this.agentInbox.replayPending();
     await this.retryDecisionAnswers();
     type Job = import('../tools/agents/jobRegistry').AgentJob;
