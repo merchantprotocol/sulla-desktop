@@ -90,6 +90,7 @@ describe('Desktop heartbeat composition', () => {
     }
 
     await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await vi.dynamicImportSettled();
 
     expect(mocks.wakeChat).toHaveBeenCalledTimes(callerThreads.length);
     for (const threadId of callerThreads) {
