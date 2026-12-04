@@ -51,14 +51,21 @@
       <CaptureCanvas
         ref="captureCanvasRef"
         :screen-stream="primaryStream"
-        :camera-stream="pipStream"
         :current-layout="currentLayout"
         :primary-source="primarySource"
-        :pip-source="pipSource"
         :audio-only-sources="audioOnlySources"
         :audio-only-source-id="audioOnlySourceId"
         :paused-sources="pausedSources"
         :channels="splitChannels"
+        @show-screen-menu="showScreenContextMenu"
+        @show-camera-menu="showCameraContextMenu"
+        @show-audio-menu="showAudioContextMenu"
+        @toggle-pause="toggleSourcePause"
+        @remove-source="removeSource"
+      />
+
+      <CaptureWatchView
+        v-if="currentLayout === 'sidebyside'"
         :watch-sources="watchSources"
         :screen-source-options="watchScreenSourceOptions"
         :camera-device-options="watchCameraDeviceOptions"
@@ -82,9 +89,9 @@
         @camera-effect-change="changeWatchCameraEffect"
         @mic-quality-change="setMicQualityMode"
         @system-audio-toggle="toggleWatchSystemAudio"
-        @refresh-screen-sources="refreshWatchScreenSources"
-        @refresh-camera-devices="refreshWatchCameraDevices"
-        @refresh-audio-devices="refreshWatchAudioDevices"
+        @refresh-screen-sources="watchDeviceCatalog.refreshScreenSources()"
+        @refresh-camera-devices="watchDeviceCatalog.refreshCameraDevices()"
+        @refresh-audio-devices="watchDeviceCatalog.refreshAudioDevices()"
       />
 
       <TeleprompterLayout
@@ -442,6 +449,7 @@ import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from
 import AddSourceDialog from './capture-studio/AddSourceDialog.vue';
 import CameraBubble from './capture-studio/CameraBubble.vue';
 import CaptureCanvas from './capture-studio/CaptureCanvas.vue';
+import CaptureWatchView from './capture-studio/CaptureWatchView.vue';
 import ContextMenu from './capture-studio/ContextMenu.vue';
 import { CameraEffectsMenu } from './capture-studio/effects/CameraEffectsMenu';
 import FloatingControls from './capture-studio/FloatingControls.vue';
@@ -458,6 +466,8 @@ import { listAudioDevices } from './capture-studio/composables/useMicCapture';
 import { useMicRecording, type MicQualityMode } from './capture-studio/composables/useMicRecording';
 import { CaptureSessionLifecycle } from './capture-studio/effects/CaptureSessionLifecycle';
 import { CaptureSourceTileReplacer } from './capture-studio/services/CaptureSourceTileReplacer';
+import { CaptureWatchDeviceCatalog } from './capture-studio/services/CaptureWatchDeviceCatalog';
+import { CaptureWatchSourceProjector, type CaptureWatchDeviceOption } from './capture-studio/services/CaptureWatchSourceProjector';
 import { CaptureSourceStartup } from './capture-studio/services/CaptureSourceStartup';
 import { CaptureContextMenuRouter } from './capture-studio/services/CaptureContextMenuRouter';
 import { PlaybackTileController } from './capture-studio/services/PlaybackTileController';
@@ -503,8 +513,9 @@ let windowCloseRequestIds: string[] = [];
 const sourceStartup = new CaptureSourceStartup(captureLifecycle);
 sourceStartup.protectMediaSources(mediaSources);
 const screenTileReplacer = new CaptureSourceTileReplacer(
-  (tileId, deviceId) => mediaSources.acquireScreenForSource(tileId, deviceId),
+  (tileId, deviceId, crop) => mediaSources.acquireScreenForSource(tileId, deviceId, crop),
   () => { if (!captureLifecycle.isClosing) updateStreamAssignments(); },
+  () => recording.value || captureLifecycle.hasPendingAcquisitions || captureLifecycle.isClosing,
 );
 // Mic, BlackHole and native loopback starts go through the same barrier.
 const audioOwnership = sourceStartup.protectAudio(audioDriver, speakerCapture);
@@ -632,11 +643,21 @@ const deviceOptions: Record<string, string[]> = {
 
 // Map device labels → real browser deviceIds (populated during enumeration)
 const deviceIdMap = reactive<Record<string, string>>({});
-interface WatchDeviceOption { id: string; label: string }
-const watchScreenSourceOptions = ref<WatchDeviceOption[]>([]);
-const watchCameraDeviceOptions = ref<WatchDeviceOption[]>([]);
-const watchAudioInputOptions = ref<WatchDeviceOption[]>([]);
+const watchScreenSourceOptions = ref<CaptureWatchDeviceOption[]>([]);
+const watchCameraDeviceOptions = ref<CaptureWatchDeviceOption[]>([]);
+const watchAudioInputOptions = ref<CaptureWatchDeviceOption[]>([]);
 const watchTrackFiles = ref<Record<string, string>>({});
+const effectsMenuRevision = ref(0);
+const watchDeviceCatalog = new CaptureWatchDeviceCatalog({
+  listScreenSources: mediaSources.listScreenSources,
+  listVideoDevices: mediaSources.listVideoDevices,
+  listAudioDevices,
+  setupSources,
+  screenOptions: watchScreenSourceOptions,
+  cameraOptions: watchCameraDeviceOptions,
+  audioOptions: watchAudioInputOptions,
+  deviceIdMap,
+});
 
 const layouts = [
   { id: 'pip', tip: 'PiP', icon: '<rect x="2" y="2" width="20" height="20" rx="2"/><circle cx="7" cy="17" r="3"/>' },
@@ -1006,6 +1027,10 @@ async function setSetupSource(type:'mic'|'camera', enabled:boolean) {
 
 async function startSetupRecording() {
   if (!setupSourceId.value || setupStarting.value) return;
+  if (watchAreaTargetSourceId.value && recording.value) {
+    statusMessage.value = 'Stop recording before changing the selected screen area';
+    return;
+  }
   setupStarting.value = true;
   try {
     const crop = setupMode.value === 'area' ? { ...areaRegion } : undefined;
@@ -1015,13 +1040,8 @@ async function startSetupRecording() {
       const source = sources.find(candidate => candidate.id === sourceId && candidate.type === 'screen');
       const selectedDisplay = setupSources.value.find(candidate => candidate.id === setupSourceId.value);
       if (!source || !selectedDisplay || !crop) throw new Error('Choose a display and drag to select an area first');
-      await sourceStartup.startSource(async() => { await mediaSources.acquireScreenForSource(sourceId, setupSourceId.value, crop); });
+      await selectScreenSource(source, selectedDisplay, crop, true);
       if (captureLifecycle.isClosing) return;
-      source.name = `${selectedDisplay.name} (selected area)`;
-      source.on = true;
-      selectedScreenSourceIds[sourceId] = setupSourceId.value;
-      selectedScreenAreas[sourceId] = true;
-      updateStreamAssignments();
       setupOpen.value = false;
       watchAreaTargetSourceId.value = '';
       return;
@@ -1544,7 +1564,8 @@ async function applyQualityPreset(setFn: (preset: any) => Promise<void>, preset:
   }
 }
 
-function setFocusTracking(active: boolean): void {
+function setFocusTracking(active: boolean, sourceId: string): void {
+  if (!sources.some(source => source.id === sourceId && source.type === 'screen')) return;
   activeWindowTracking.value = active;
 }
 
@@ -1555,13 +1576,15 @@ function setMicQualityMode(mode: string): void {
   audioDriver.setMicPcmMode(pcmMode).catch(() => {});
 }
 
-async function selectScreenSource(source: Source, screenSource: ScreenSource): Promise<void> {
-  await screenTileReplacer.replace(source, screenSource.id, screenSource.name);
+async function selectScreenSource(source: Source, screenSource: ScreenSource, crop?: CropRegion, selectedArea = false): Promise<void> {
+  await screenTileReplacer.replace(source, screenSource.id, `${screenSource.name}${selectedArea ? ' (selected area)' : ''}`, crop);
+  const stream = mediaSources.screenStreams[source.id] || (source.id === 'screen' ? mediaSources.screenStream.value : null);
+  stream?.getTracks().forEach(track => { track.enabled = !pausedSources[source.id]; });
   selectedScreenSourceIds[source.id] = screenSource.id;
-  selectedScreenAreas[source.id] = false;
+  selectedScreenAreas[source.id] = selectedArea;
 }
 
-async function selectCameraDevice(sourceId: string, device: WatchDeviceOption): Promise<void> {
+async function selectCameraDevice(sourceId: string, device: CaptureWatchDeviceOption): Promise<void> {
   try {
     deviceIdMap[device.label] = device.id;
     await mediaSources.switchCameraForSource(sourceId, device.id);
@@ -1574,7 +1597,7 @@ async function selectCameraDevice(sourceId: string, device: WatchDeviceOption): 
   }
 }
 
-async function selectMicDevice(sourceId: string, device: WatchDeviceOption): Promise<void> {
+async function selectMicDevice(sourceId: string, device: CaptureWatchDeviceOption): Promise<void> {
   try {
     deviceIdMap[device.label] = device.id;
     await audioDriver.setMicDevice(device.label);
@@ -1631,13 +1654,13 @@ async function showScreenContextMenu(e: MouseEvent, sourceId = 'screen') {
         id:     'track-off',
         label:  'Full Screen (no tracking)',
         active: !activeWindowTracking.value,
-        action: () => setFocusTracking(false),
+        action: () => setFocusTracking(false, sourceId),
       },
       {
         id:     'track-active',
         label:  'Active Window (auto-zoom in editor)',
         active: activeWindowTracking.value,
-        action: () => setFocusTracking(true),
+        action: () => setFocusTracking(true, sourceId),
       },
     ];
 
@@ -1657,73 +1680,40 @@ async function showScreenContextMenu(e: MouseEvent, sourceId = 'screen') {
   }
 }
 
-const effectsMenuRevision = ref(0);
-
-const watchSources = computed(() => sources.map(source => {
-  void effectsMenuRevision.value;
-  void mediaSources.cameraEffectsRevision.value;
-  const stream = source.type === 'screen'
-    ? mediaSources.screenStreams[source.id] || (source.id === 'screen' ? mediaSources.screenStream.value : null)
-    : source.type === 'camera'
-      ? mediaSources.cameraStreams[source.id] || (source.id === 'cam' ? mediaSources.cameraStream.value : null)
-      : null;
-  const videoTrack = stream?.getVideoTracks()[0];
-  const videoSettings = videoTrack?.getSettings() || {};
-  const qualityPreset = source.type === 'screen'
-    ? mediaSources.screenQuality.value
-    : source.type === 'camera'
-      ? mediaSources.cameraQualities[source.id] || mediaSources.cameraQuality.value
-      : '';
-  const qualityLabel = qualityPreset === 'auto' ? 'Auto' : qualityPreset === '4k' ? '4K' : qualityPreset;
-  const resolution = videoSettings.width && videoSettings.height ? `${videoSettings.width}×${videoSettings.height}` : '';
-  const fps = videoSettings.frameRate ? `${Math.round(videoSettings.frameRate)} fps` : '';
-  const screenSourceId = selectedScreenSourceIds[source.id]
-    || (source.id === 'screen' ? mediaSources.activeScreenSourceId.value : deviceIdMap[source.name])
-    || '';
-  const cameraDeviceId = mediaSources.cameraDeviceIds[source.id] || deviceIdMap[source.name] || '';
-  const cameraDeviceName = watchCameraDeviceOptions.value.find(option => option.id === cameraDeviceId)?.label || source.name;
-  const screenDeviceName = `${watchScreenSourceOptions.value.find(option => option.id === screenSourceId)?.label || source.name}${selectedScreenAreas[source.id] ? ' · Selected area' : ''}`;
-  const audioDeviceLabel = source.type === 'mic' && source.name !== 'Microphone' ? source.name : '';
-  const qualityMode = MIC_QUALITY_MODES.find(mode => mode.id === micQualityMode.value)?.label || 'Studio Quality — Raw (ASMR)';
-  const details = source.type === 'screen'
-    ? [screenDeviceName, qualityLabel, resolution, fps].filter(Boolean).join(' · ')
-    : source.type === 'camera'
-      ? [cameraDeviceName, qualityLabel, resolution, fps].filter(Boolean).join(' · ')
-      : source.type === 'mic'
-        ? [audioDeviceLabel || source.name, qualityMode].filter(Boolean).join(' · ')
-        : [systemAudioMode.value === 'native' ? 'Native system audio' : systemAudioMode.value === 'blackhole' ? 'Audio driver fallback' : 'System audio stopped', 'System audio'].join(' · ');
-  const state: 'off' | 'paused' | 'recording' = !source.on
-    ? 'off'
-    : pausedSources[source.id] ? 'paused' : recording.value ? 'recording' : 'off';
-  const trackFile = watchTrackFiles.value[source.id]
-    || (source.type === 'system' ? watchTrackFiles.value.speaker : undefined);
-  return {
-    id: source.id,
-    type: source.type,
-    name: source.name,
-    on: source.on,
-    isVideo: source.isVideo,
-    stream,
-    level: source.type === 'mic'
-      ? (pausedSources[source.id] ? 0 : audioDriver.micLevel.value)
-      : source.type === 'system'
-        ? (pausedSources[source.id] ? 0 : speakerCapture.level.value || audioDriver.speakerLevel.value)
-        : 0,
-    state,
-    details,
-    quality: qualityPreset,
-    screenSourceId,
-    cameraDeviceId,
-    audioDeviceLabel,
-    trackFile,
-    effects: source.type === 'camera' ? { ...mediaSources.cameraForSource(source.id).effectOptions } : undefined,
-  };
-}));
+const watchSourceProjector = new CaptureWatchSourceProjector({
+  sources,
+  screenStreams: mediaSources.screenStreams,
+  primaryScreenStream: mediaSources.screenStream,
+  cameraStreams: mediaSources.cameraStreams,
+  primaryCameraStream: mediaSources.cameraStream,
+  screenQuality: mediaSources.screenQuality,
+  cameraQuality: mediaSources.cameraQuality,
+  cameraQualities: mediaSources.cameraQualities,
+  cameraDeviceIds: mediaSources.cameraDeviceIds,
+  cameraEffectsRevision: mediaSources.cameraEffectsRevision,
+  effectsMenuRevision,
+  activeScreenSourceId: mediaSources.activeScreenSourceId,
+  selectedScreenSourceIds,
+  selectedScreenAreas,
+  deviceIdMap,
+  screenSourceOptions: watchScreenSourceOptions,
+  cameraDeviceOptions: watchCameraDeviceOptions,
+  micQualityMode,
+  micQualityModes: MIC_QUALITY_MODES,
+  pausedSources,
+  recording,
+  micLevel: () => audioDriver.micLevel.value,
+  speakerLevel: () => speakerCapture.level.value || audioDriver.speakerLevel.value,
+  systemAudioMode,
+  trackFiles: watchTrackFiles,
+  cameraEffects: sourceId => mediaSources.cameraForSource(sourceId).effectOptions,
+});
+const watchSources = computed(() => watchSourceProjector.project());
 
 watch(currentLayout, layout => {
   if (layout === 'sidebyside') {
-    void refreshWatchScreenSources();
-    void refreshWatchCameraDevices();
+    void watchDeviceCatalog.refreshScreenSources();
+    void watchDeviceCatalog.refreshCameraDevices();
   }
 });
 const activeCameraMenuSourceId = ref('cam');
@@ -1841,36 +1831,8 @@ async function showAudioContextMenu(e: MouseEvent, sourceId = 'mic') {
   }
 }
 
-async function refreshWatchScreenSources(): Promise<void> {
-  try {
-    const available = await mediaSources.listScreenSources();
-    setupSources.value = available;
-    watchScreenSourceOptions.value = available.map(source => ({ id: source.id, label: source.name }));
-  } catch (error: any) {
-    console.error('[CaptureStudio] Failed to list Watch screen sources:', error.message);
-  }
-}
-
-async function refreshWatchCameraDevices(): Promise<void> {
-  try {
-    const cameras = await mediaSources.listVideoDevices();
-    watchCameraDeviceOptions.value = cameras.map(camera => ({ id: camera.deviceId, label: camera.label }));
-  } catch (error: any) {
-    console.error('[CaptureStudio] Failed to list Watch camera devices:', error.message);
-  }
-}
-
-async function refreshWatchAudioDevices(): Promise<void> {
-  try {
-    const { inputs } = await listAudioDevices();
-    watchAudioInputOptions.value = inputs.map(device => ({ id: device.deviceId, label: device.label }));
-    for (const device of inputs) deviceIdMap[device.label] = device.deviceId;
-  } catch (error: any) {
-    console.error('[CaptureStudio] Failed to list Watch microphone devices:', error.message);
-  }
-}
-
 async function changeWatchScreenSource(sourceId: string, screenSourceId: string): Promise<void> {
+  if (recording.value) return;
   if (screenSourceId === '__selected-area__') {
     await openWatchAreaSelector(sourceId);
     return;
@@ -1887,9 +1849,10 @@ async function changeWatchScreenSource(sourceId: string, screenSourceId: string)
 }
 
 async function openWatchAreaSelector(sourceId: string): Promise<void> {
+  if (recording.value) return;
   const source = sources.find(candidate => candidate.id === sourceId && candidate.type === 'screen');
   if (!source) return;
-  await refreshWatchScreenSources();
+  await watchDeviceCatalog.refreshScreenSources();
   const displays = setupSources.value.filter(screen => screen.id.startsWith('screen:'));
   if (displays.length === 0) {
     statusMessage.value = 'No display is available for area capture';
@@ -2582,18 +2545,6 @@ html, body {
 .screen-preview .placeholder { color: var(--text-dim); font-size: 13px; text-align: center; }
 .screen-preview .placeholder svg { display: block; margin: 0 auto 10px; opacity: 0.2; }
 
-.sbs-camera {
-  width: 0; aspect-ratio: 16/9; max-height: 88%;
-  background: var(--bg-surface); border-radius: 12px; border: 1px solid var(--border-default);
-  display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 8px 40px rgba(0,0,0,0.4); overflow: hidden;
-  opacity: 0; transform: scale(0.9);
-  transition: width 0.4s ease, opacity 0.35s ease, transform 0.4s ease;
-  pointer-events: none;
-}
-.sbs-camera .placeholder { color: var(--text-dim); font-size: 13px; text-align: center; }
-.sbs-camera .placeholder svg { display: block; margin: 0 auto 10px; opacity: 0.2; }
-
 .fullscreen-camera {
   width: 0; aspect-ratio: 16/9; max-height: 88%;
   background: var(--bg-surface); border-radius: 12px; border: 1px solid var(--border-default);
@@ -2606,10 +2557,7 @@ html, body {
 .fullscreen-camera .placeholder { color: var(--text-dim); font-size: 13px; text-align: center; }
 .fullscreen-camera .placeholder svg { display: block; margin: 0 auto 10px; opacity: 0.2; }
 
-/* Layout: Watch replaces the old side-by-side grid. */
-.canvas.layout-sidebyside { gap: 12px; }
-.canvas.layout-sidebyside .screen-preview,
-.canvas.layout-sidebyside .sbs-camera { display: none; }
+/* Keep the independent camera bubble clear of the Watch player. */
 .canvas.layout-sidebyside .cam-container { opacity: 0; pointer-events: none; }
 
 /* Layout: screen only */
@@ -3352,7 +3300,6 @@ html, body {
 }
 
 .capture-studio-app .screen-preview,
-.capture-studio-app .sbs-camera,
 .capture-studio-app .fullscreen-camera {
   border-color: color-mix(in srgb, var(--nx-hair-strong) 62.5%, transparent);
   border-radius: 18px;

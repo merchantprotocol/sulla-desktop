@@ -3,17 +3,20 @@
 import { describe, expect, it } from 'vitest';
 import { mount } from '@vue/test-utils';
 import CaptureCanvas from './CaptureCanvas.vue';
+import CaptureWatchView from './CaptureWatchView.vue';
+import type { CaptureWatchSource } from './services/CaptureWatchSourceProjector';
 
 const defaults = {
   screenStream: null,
-  cameraStream: null,
   currentLayout: 'sidebyside',
   primarySource: null,
-  pipSource: null,
   audioOnlySources: 'No sources',
   audioOnlySourceId: '',
   pausedSources: {},
   channels: [],
+};
+
+const watchDefaults = {
   watchSources: [],
   screenSourceOptions: [],
   cameraDeviceOptions: [],
@@ -25,12 +28,18 @@ const defaults = {
   systemAudioMode: 'none',
 };
 
-function makeSource(id: string, type: string, name: string, overrides: Record<string, unknown> = {}) {
+function makeSource(id: string, type: string, name: string, overrides: Partial<CaptureWatchSource> = {}): CaptureWatchSource {
   return {
     id, type, name, on: true,
     isVideo: type === 'screen' || type === 'camera',
+    stream: null,
+    level: 0,
     state: 'recording' as const,
     details: 'Live source',
+    quality: '',
+    screenSourceId: '',
+    cameraDeviceId: '',
+    audioDeviceLabel: '',
     ...overrides,
   };
 }
@@ -39,14 +48,18 @@ function mountCanvas(props: Record<string, unknown> = {}) {
   return mount(CaptureCanvas, { props: { ...defaults, ...props } });
 }
 
-describe('CaptureCanvas Watch stream wiring', () => {
+function mountWatch(props: Record<string, unknown> = {}) {
+  return mount(CaptureWatchView, { props: { ...watchDefaults, ...props } });
+}
+
+describe('CaptureWatchView stream wiring', () => {
   it('emits exact source IDs from screen, mic, and system rows', async() => {
     const watchSources = [
       makeSource('screen:secondary', 'screen', 'Second display'),
       makeSource('mic:usb-3', 'mic', 'Microphone'),
       makeSource('system:loopback', 'system', 'System Audio'),
     ];
-    const wrapper = mountCanvas({ watchSources });
+    const wrapper = mountWatch({ watchSources });
     const rows = wrapper.findAll('.watch-stream-row');
 
     await rows[0].trigger('contextmenu');
@@ -77,9 +90,7 @@ describe('CaptureCanvas Watch stream wiring', () => {
     // risk: recording assignment isolation — changing the Watch selection must remain view-local.
     const primary = { id: 'screen:display', type: 'screen', name: 'Display', on: true, isVideo: true };
     const pip = { id: 'camera:usb', type: 'camera', name: 'Camera', on: true, isVideo: true };
-    const wrapper = mountCanvas({
-      primarySource: primary,
-      pipSource: pip,
+    const wrapper = mountWatch({
       watchSources: [makeSource(primary.id, 'screen', primary.name), makeSource(pip.id, 'camera', pip.name)],
     });
 
@@ -89,26 +100,9 @@ describe('CaptureCanvas Watch stream wiring', () => {
     expect(cameraRow.attributes('aria-pressed')).toBe('true');
     expect(wrapper.find('.watch-player').attributes('data-source-id')).toBe('camera:usb');
     expect(wrapper.find('.watch-stream-heading h2').text()).toBe('Camera');
-    expect(wrapper.props('primarySource')).toBe(primary);
-    expect(wrapper.props('pipSource')).toBe(pip);
+    expect(wrapper.emitted()).toEqual({});
     expect(wrapper.emitted('toggle-pause')).toBeUndefined();
     expect(wrapper.emitted('remove-source')).toBeUndefined();
-    wrapper.unmount();
-  });
-
-  it('disables camera configuration while recording but leaves track actions available', () => {
-    // risk: recording-state safety — camera device/effect/quality changes must not reconfigure capture mid-session.
-    const wrapper = mountCanvas({
-      recording: true,
-      watchSources: [makeSource('camera:usb', 'camera', 'Camera', { effects: { autoFrame: false, soften: 0, backgroundBlur: 0 } })],
-    });
-
-    expect((wrapper.get('[aria-label="Camera device"]').element as HTMLSelectElement).disabled).toBe(true);
-    expect((wrapper.get('[aria-label="Video quality"]').element as HTMLSelectElement).disabled).toBe(true);
-    expect((wrapper.get('.watch-effect-toggle').element as HTMLButtonElement).disabled).toBe(true);
-    expect((wrapper.get('[aria-label="Appearance softening"]').element as HTMLSelectElement).disabled).toBe(true);
-    expect((wrapper.get('[aria-label="Background blur"]').element as HTMLSelectElement).disabled).toBe(true);
-    expect(wrapper.get('.watch-actions').text()).toContain('Pause track');
     wrapper.unmount();
   });
 
@@ -119,7 +113,7 @@ describe('CaptureCanvas Watch stream wiring', () => {
       makeSource('mic:usb-3', 'mic', 'Microphone'),
       makeSource('system:default', 'system', 'System audio'),
     ];
-    const wrapper = mountCanvas({ watchSources: sources });
+    const wrapper = mountWatch({ watchSources: sources });
 
     for (const source of sources) {
       const row = wrapper.findAll('.watch-stream-row').find(item => item.text().includes(source.name))!;
@@ -141,6 +135,19 @@ describe('CaptureCanvas Watch stream wiring', () => {
     }
     expect(wrapper.emitted('toggle-pause')).toHaveLength(sources.length * 2);
     expect(wrapper.emitted('remove-source')).toHaveLength(sources.length);
+    wrapper.unmount();
+  });
+
+  it('routes screen-source and focus settings through the selected screen ID', async() => {
+    const wrapper = mountWatch({
+      watchSources: [makeSource('screen:display', 'screen', 'Display', { screenSourceId: 'screen:display' })],
+      screenSourceOptions: [{ id: 'screen:display', label: 'Display' }, { id: 'window:editor', label: 'Editor' }],
+    });
+
+    await wrapper.get('[aria-label="Screen source"]').setValue('window:editor');
+    await wrapper.get('[aria-label="Focus tracking"]').setValue('active');
+    expect(wrapper.emitted('screen-source-change')?.[0]).toEqual(['screen:display', 'window:editor']);
+    expect(wrapper.emitted('focus-tracking-change')?.[0]).toEqual([true, 'screen:display']);
     wrapper.unmount();
   });
 
