@@ -111,8 +111,8 @@ const CODEX_PID_MARKER = 'SULLA_CODEX_PID=';
 
 /** After SIGINT for a steer, how long codex gets to save its thread and exit before SIGTERM. */
 const STEER_INTERRUPT_GRACE_MS = 10_000;
-/** Jonathon's rule (2026-11-23): Codex must not sit idle longer than this. Idle = the whole agent loop, not chat. */
-export const CODEX_STALL_TIMEOUT_MS = 3 * 60 * 1_000;
+/** Quiet-only Codex runs are hard-stalled only after 15 minutes without real progress. */
+export const CODEX_STALL_TIMEOUT_MS = 15 * 60 * 1_000;
 
 /** Opening line of the resume prompt that delivers a steer to an interrupted codex turn. */
 const STEER_RESUME_NOTE = '[Steering message] The user sent the message below while you were working. Your turn was paused to deliver it. Take it into account and carry on with the task. Do not start over or repeat work that is already done.';
@@ -1043,12 +1043,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       };
 
       // ── Stall watchdog ──────────────────────────────────────────────
-      // Jonathon's rules: Codex must not sit silent for more than three
-      // minutes (2026-11-23), and silence means the WHOLE loop is idle
-      // (2026-11-24): no stream byte, no JSONL event, no provider stream chunk
-      // and no tool call still running. Provider retry status (429/503) never
-      // counts (it is recorded as stall evidence only). A tool running past
-      // LONG_TOOL_CEILING_MS is reported as a hung tool, not a dead agent.
+      // Quiet-only runs get a 15-minute hard-stall window measured by whole-loop progress:
+      // no stream byte, JSONL event, or provider stream chunk. Retry status (429/503)
+      // is evidence only, not progress. Active tools and human waits keep their existing
+      // RunLivenessClock exceptions; an expired tool remains a non-replayable tool_hung stall.
       const STALL_CHECK_MS = 30 * 1_000;
       let stalled = false;
       let stallTimer: NodeJS.Timeout | null = null;
@@ -1060,11 +1058,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         unsubscribeProviderBridgeRetryStatus();
         unsubscribeProviderBridgeRetryStatus = () => {};
       };
+      const quietTimeoutMinutes = Math.round(CODEX_STALL_TIMEOUT_MS / 60_000);
       const stallErrorMessage = () => stallEvidence.withEvidencePointer(hungTool
         ? `Codex ${ liveness.describeHungTool(hungTool) }, with no other activity. Recovery was not attempted because replay could duplicate side effects.`
         : latestRateLimitReason
-          ? `Codex stalled: no output for 3 minutes (rate-limited by OpenAI: ${ latestRateLimitReason })`
-          : 'Codex stalled: no output for 3 minutes');
+          ? `Codex stalled: no output for ${ quietTimeoutMinutes } minutes (rate-limited by OpenAI: ${ latestRateLimitReason })`
+          : `Codex stalled: no output for ${ quietTimeoutMinutes } minutes`);
       const startStallWatchdog = () => {
         liveness.start();
         stallEvidence.event('spawn');
