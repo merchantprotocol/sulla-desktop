@@ -8,6 +8,8 @@ import { DesktopPostgresConnection } from '../Database/DesktopPostgresConnection
 import { AgentJobMessagingRepository } from '../Repositories/AgentJobMessagingRepository';
 import { AgentJobReviewItemRepository } from '../Repositories/AgentJobReviewItemRepository';
 import { AgentJobRepository } from '../Repositories/AgentJobRepository';
+import { SullaSettingsModel } from '../../database/models/SullaSettingsModel';
+import { ProviderCliCacheLease, ProviderCliCacheOwnerResolver, ProviderCliCacheOwnerSourceAdapter, ProviderCliCacheOwnership } from '../../services/ProviderCliCacheOwnership';
 import { AgentJobChildrenQuery } from '../Repositories/AgentJobChildrenQuery';
 import { ConversationTitleRepository } from '../Repositories/ConversationTitleRepository';
 import { StrandedEpisodeRepository } from '../Repositories/StrandedEpisodeRepository';
@@ -49,6 +51,7 @@ import { SettledAgentWorkCleanup, type SettledRunActivity } from '../Services/Se
 
 export class AgentJobServiceProvider {
   readonly jobs: AgentJobRepository;
+  readonly providerCliCacheOwnership: ProviderCliCacheOwnership;
   readonly children: AgentJobChildrenQuery;
   readonly messaging: AgentJobMessagingRepository;
   readonly reviewItems: AgentJobReviewItemRepository;
@@ -72,6 +75,13 @@ export class AgentJobServiceProvider {
   constructor(runActivity: RunActivityReader & SettledRunActivity = RunActivity, powerHold: AgentWorkPowerHold = new LazySleepPreventionHold()) {
     const connection = new DesktopPostgresConnection(postgresClient);
     this.jobs = new AgentJobRepository(connection);
+    this.providerCliCacheOwnership = new ProviderCliCacheOwnership(
+      new ProviderCliCacheLease(),
+      new ProviderCliCacheOwnerResolver(new ProviderCliCacheOwnerSourceAdapter(
+        async() => await SullaSettingsModel.get('approvedProviderCliVersions', {}) as Record<string, unknown>,
+        () => this.jobs.jobsForStorageAuthority(),
+      )),
+    );
     this.children = new AgentJobChildrenQuery(connection);
     this.messaging = new AgentJobMessagingRepository(connection);
     this.reviewItems = new AgentJobReviewItemRepository(connection);
