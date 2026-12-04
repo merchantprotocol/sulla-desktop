@@ -84,7 +84,7 @@ jobs:
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
       - name: Agent shard telemetry regression specs
         if: env.WRITE_BASELINE == 'false'
-        run: node --test scripts/pr-shard-telemetry.test.mjs
+        run: node --test scripts/pr-shard-telemetry.test.mjs scripts/agent-related-plan.test.mjs
       - name: Type-check agent runtime graph
         id: typecheck-agent
         if: env.WRITE_BASELINE == 'false'
@@ -241,10 +241,43 @@ jobs:
       - name: Classify changed paths
         id: classify
         env:
-          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD^' }}
         run: node scripts/agent-test-ci-gate.mjs
       - name: Selection unit tests
         run: node --test scripts/agent-test-selection.test.mjs
+
+  agent-related-plan:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      route: ${{ steps.plan.outputs.route }}
+      manifest: ${{ steps.plan.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Restore exact dependency tree
+        id: dependency-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies on cache miss
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Resolve same-SHA related inventory
+        id: plan
+        env:
+          TEST_PR_BASE_REF: HEAD^1
+        run: timeout --kill-after=5s 60s node scripts/agent-related-ci.mjs plan
 
   # Each PR shard has its own hard 60-second test budget (enforced inside
   # scripts/test-pr.mjs itself, which exits 124 on overrun). The final
@@ -252,7 +285,7 @@ jobs:
   # check name while making any failed shard fail the aggregate.
   agent-tests-shards:
     name: agent-tests shard ${{ matrix.shard }}
-    needs: changes
+    needs: [changes, agent-related-plan]
     if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
     strategy:
       fail-fast: false
@@ -297,29 +330,47 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y busybox
       - name: Per-PR agent runtime specs (hard 60-second test budget)
         env:
-          TEST_PR_BASE_REF: origin/${{ github.base_ref }}
+          TEST_PR_BASE_REF: HEAD^1
           SULLA_PR_SHARD_TELEMETRY: '1'
-        run: yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
+          SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
+          SULLA_AGENT_TEST_LANE: direct
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -n "$SULLA_AGENT_TEST_PLAN"
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
 
   # Keep the exact required status-check name despite the shard matrix above.
   agent-tests:
     name: agent-tests
-    needs: [changes, agent-tests-shards]
+    needs: [changes, agent-related-plan, agent-tests-shards, agent-tests-full]
     if: >-
       always() && github.event_name == 'pull_request' &&
       needs.changes.result == 'success' &&
       needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Require every PR test shard to pass
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+      - name: Require all PR shards and any declared overflow
         env:
+          PLAN_RESULT: ${{ needs.agent-related-plan.result }}
           SHARDS_RESULT: ${{ needs.agent-tests-shards.result }}
+          FULL_RESULT: ${{ needs.agent-tests-full.result }}
+          SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
+          OVERFLOW_COVERED: ${{ needs.agent-tests-full.outputs.covered }}
         run: |
-          if [[ "$SHARDS_RESULT" != "success" ]]; then
-            echo "::error title=Agent test shards::result=$SHARDS_RESULT"
-            exit 1
-          fi
-          echo "::notice title=Agent test shards::all four 60-second shards passed"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --input-type=module -e '
+            import { AgentRelatedPlan } from "./scripts/agent-related-plan.mjs";
+            const env = process.env;
+            const plan = AgentRelatedPlan.parse(env.SULLA_AGENT_TEST_PLAN, env.GITHUB_SHA);
+            AgentRelatedPlan.requireSuccess({
+              plan, planResult: env.PLAN_RESULT, shardsResult: env.SHARDS_RESULT,
+              fullResult: env.FULL_RESULT, covered: env.OVERFLOW_COVERED,
+            });
+          '
 
   # Full run on push to main (and manual dispatch): yarn test:agent runs the
   # whole agent-runtime suite, plus the same guaranteed cache-miss install and
@@ -334,8 +385,15 @@ jobs:
   # The guest-disk characterization spec always runs here, so BusyBox is
   # always installed, independent of the changed-file classification.
   agent-tests-full:
-    needs: changes
-    if: github.event_name != 'pull_request'
+    needs: [changes, agent-related-plan]
+    if: >-
+      always() && !cancelled() && needs.changes.result == 'success' &&
+      (github.event_name != 'pull_request' || (
+        needs.agent-related-plan.result == 'success' &&
+        needs.agent-related-plan.outputs.route == 'overflow'
+      ))
+    outputs:
+      covered: ${{ steps.overflow.outputs.covered }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -379,5 +437,12 @@ jobs:
             if [ "$attempt" -lt 3 ]; then sleep $((attempt * 5)); fi
           done
           exit 1
-      - name: Full agent runtime specs on main
+      - name: Full agent runtime specs on main or dispatch
+        if: github.event_name != 'pull_request'
         run: yarn test:agent --reporter=default --reporter=github-actions
+      - name: Require full related selection on this PR revision
+        id: overflow
+        if: github.event_name == 'pull_request'
+        env:
+          SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
+        run: node scripts/agent-related-ci.mjs full
