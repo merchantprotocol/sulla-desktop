@@ -149,9 +149,10 @@ describe('PendingDecisionRepository', () => {
     const client = new DecisionQueryFixture(async() => []);
     await new PendingDecisionRepository(client).queueLateAnswer({ id: 'd', conversationId: 'c', status: 'answered', answeredBy: { kind: 'human' } } as any,
       [{ question: 'Q', selected: ['A'] }], 'retry');
-    const [sql] = client.spy.mock.calls[0];
+    const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'");
-    expect(sql).toContain("jsonb_build_object('attention','answered','answerDelivery','queued'");
+    expect(sql).toContain("jsonb_build_object('status','answered','attention','answered','answerDelivery',$14::text");
+    expect(params?.[13]).toBe('queued');
   });
 
   it('marks a successfully sent delegated answer delivered only while queued', async() => {

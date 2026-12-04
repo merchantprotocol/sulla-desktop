@@ -5,8 +5,9 @@
 
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
 import { DecisionAnswererLabel } from './DecisionAnswererLabel';
-import { DecisionFollowUpSender } from './DecisionFollowUpSender';
+import { DecisionAnswerDelivery } from './DecisionAnswerDelivery';
 
 export interface LateAnswerConversationRepository {
   find(conversationId: string): Promise<{ id: string } | null>;
@@ -21,10 +22,10 @@ export interface LateAnswerJobMessageSender {
 }
 
 interface LateAnswerDecisionRepository {
-  queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string): Promise<DecisionRecord | undefined>;
+  queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string, options?: { retainOnly?: boolean }): Promise<DecisionRecord | undefined>;
   findById(id: string): Promise<DecisionRecord | undefined>;
   taskForThread?(threadId: string): Promise<AgentJobTaskTarget | null>;
-  markQuestionAnswerUnavailable?(id: string): Promise<void>;
+  markQuestionAnswerUnavailable?(id: string, attempt?: string, conversationId?: string): Promise<boolean | void>;
   markQuestionAnswerDelivered?(id: string): Promise<boolean>;
   recordJobAnswer?(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined>;
   markJobAnswerUnavailable?(id: string): Promise<void>;
@@ -42,14 +43,14 @@ export interface LateAnswerReceipt {
 /** Persist an answer once, then deliver it as ordinary input to the original chat. */
 export class LateDecisionAnswerHandler {
   private readonly answererLabels = new DecisionAnswererLabel();
-  private readonly followUps: DecisionFollowUpSender;
+  private readonly taskStatusPolicy = new AgentJobTaskStatusPolicy();
 
   constructor(
     private readonly decisions: LateAnswerDecisionRepository,
     private readonly conversations: LateAnswerConversationRepository,
     private readonly sender: LateAnswerMessageSender,
     private readonly jobMessages: LateAnswerJobMessageSender = new SullaLateAnswerJobMessageSender(),
-  ) { this.followUps = new DecisionFollowUpSender(sender) }
+  ) {}
 
   async handle(record: DecisionRecord, response: DecisionResponse): Promise<LateAnswerReceipt> {
     if (response.action !== 'answered' || response.conversationId !== record.conversationId) throw new Error('Answer is not for this conversation');
@@ -66,12 +67,12 @@ export class LateDecisionAnswerHandler {
       return { settled: true, conversationId: record.conversationId, late: true, closed: true, reason: 'The original chat is no longer available. Your request is still here; dismiss it when you no longer need it.' };
     }
     if (actor.kind === 'human') {
-      if (jobId && asker && (asker.jobId !== jobId || asker.taskIndex !== taskIndex || !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus))) {
-        await this.decisions.queueLateAnswer(record, answers, this.humanMessage(record, answers));
-        await this.decisions.markQuestionAnswerUnavailable?.(record.id);
-        return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but its delegated asker has finished or stopped.' };
-      }
-      return this.handleHumanChatAnswer(record, answers);
+      const askerJobId = jobId || asker?.jobId;
+      const expectedTaskIndex = Number.isInteger(taskIndex) ? taskIndex : asker?.taskIndex;
+      const retainOnly = Boolean(askerJobId) && (!asker || asker.jobId !== askerJobId
+        || (Number.isInteger(expectedTaskIndex) && asker.taskIndex !== expectedTaskIndex)
+        || !this.taskStatusPolicy.admitsOrdinaryHumanInput(asker.jobStatus, asker.taskStatus));
+      return this.handleHumanChatAnswer(record, answers, retainOnly);
     }
     if (jobId && Number.isInteger(taskIndex) && taskIndex >= 0) return this.handleJobAnswer(record, answers, envelope, jobId, taskIndex, asker);
     const body = envelope;
@@ -86,22 +87,33 @@ export class LateDecisionAnswerHandler {
     return { settled: true, conversationId: record.conversationId, late: true, reason: 'Answer queued in the original chat.' };
   }
 
-  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): Promise<LateAnswerReceipt> {
+  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>, retainOnly: boolean): Promise<LateAnswerReceipt> {
     const message = this.humanMessage(record, answers);
-    const saved = await this.decisions.queueLateAnswer(record, answers, message);
+    const saved = await this.decisions.queueLateAnswer(record, answers, message, { retainOnly });
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
-      if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, { kind: 'human' }, answers)) return receipt;
+      if (existing && ['queued', 'processing', 'delivered', 'unavailable', 'interrupted'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, { kind: 'human' }, answers)) {
+        if (retainOnly && existing.answerDelivery === 'queued') {
+          await this.decisions.markQuestionAnswerUnavailable?.(record.id, existing.answerAttempt, record.conversationId);
+        } else if (!retainOnly && ['queued', 'interrupted'].includes(existing.answerDelivery ?? '')) {
+          await this.wakeAnswer(record);
+        }
+        return retainOnly
+          ? { ...receipt, reason: 'The answer is retained in the original chat; its delegated asker cannot be restarted.' }
+          : receipt;
+      }
       return { ...receipt, settled: false, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
-    const sent = await this.followUps.send(record.channel, record.conversationId, record.id, message).catch(() => false);
-    if (!sent) {
-      await this.sender.send(record.channel, { type: 'decision_answer_queued', data: { decisionId: record.id } }).catch(() => false);
-      return { ...receipt, reason: 'The answer is recorded and queued for the original chat.' };
-    }
-    await this.decisions.markQuestionAnswerDelivered?.(record.id);
+    if (retainOnly) return { ...receipt, reason: 'The answer is retained in the original chat; its delegated asker cannot be restarted.' };
+    if (!await this.wakeAnswer(record)) return { ...receipt, reason: 'The answer is recorded and queued for the original chat.' };
     return receipt;
+  }
+
+  private async wakeAnswer(record: DecisionRecord): Promise<boolean> {
+    return this.sender.send(record.channel, {
+      type: 'decision_answer_queued', id: DecisionAnswerDelivery.messageId(record.id), data: { decisionId: record.id },
+    }).catch(() => false);
   }
 
   private humanMessage(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): string {

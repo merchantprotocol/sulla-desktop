@@ -174,10 +174,10 @@ describe('persistent questions', () => {
       .resolves.toMatchObject({ settled: true, conversationId: 'thread-a' });
     expect(repository.queueLateAnswer).toHaveBeenCalledOnce();
     expect(sender.send).toHaveBeenCalledWith('sulla-desktop', expect.objectContaining({
-      type: 'user_message', id: `decision-follow-up:${ request.record.id }`,
-      data: expect.objectContaining({ threadId: 'thread-a', humanSend: { sendId: `decision-answer:${ request.record.id }` } }),
+      type: 'decision_answer_queued', id: `decision-follow-up:${ request.record.id }`,
+      data: { decisionId: request.record.id },
     }));
-    expect(repository.markQuestionAnswerDelivered).toHaveBeenCalledWith(request.record.id);
+    expect(repository.markQuestionAnswerDelivered).not.toHaveBeenCalled();
     expect(jobMessages.send).not.toHaveBeenCalled();
   });
   it('keeps a saved question and emits changes when parking fails for new and reused asks', async() => {

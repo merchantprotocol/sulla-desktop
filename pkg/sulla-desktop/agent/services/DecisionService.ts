@@ -410,6 +410,10 @@ export class DecisionService {
     for (const record of await this.pendingDecisions.finishAnswers(inputs, conversationId, completed)) this.changed(record);
   }
 
+  async markQuestionAnswerUnavailable(id: string, attempt: string, conversationId: string): Promise<boolean> {
+    return this.pendingDecisions.markQuestionAnswerUnavailable(id, attempt, conversationId);
+  }
+
   async find(id: string): Promise<DecisionRecord | undefined> { return this.pendingDecisions.findById(id) }
 
   async pendingApprovalForPayload(key: string, value: string): Promise<DecisionRecord | undefined> {
@@ -602,6 +606,32 @@ export class DecisionService {
           if (!Array.isArray(selected) || !selected.length || (!q.multiSelect && selected.length !== 1) || selected.some(s => typeof s !== 'string' || !s.trim() || s.length > 10000)) throw new Error('Answer could not be recorded.');
           return { question: q.question, selected: selected.map(s => s.trim()) };
         });
+      }
+      if (entry.record.kind === 'question' && entry.record.payload?.answerRoute === 'inbox' &&
+          action === 'answered' && actor.kind === 'human') {
+        // Persist the decision, exact-origin transcript row, and durable inbox claim before
+        // completing the live waiter. A crash after a normal settle would lose the user turn.
+        const receipt = await this.lateAnswerHandler.handle(entry.record, {
+          id: response.id, conversationId: response.conversationId, action: 'answered', answers,
+        });
+        if (!receipt.settled) return { settled: false, conversationId: record.conversationId, reason: receipt.reason };
+        const persisted = await this.pendingDecisions.findById?.(record.id);
+        if (!persisted || persisted.status !== 'answered' || persisted.answeredBy?.kind !== 'human' ||
+            JSON.stringify(persisted.answers) !== JSON.stringify(answers) ||
+            !['queued', 'processing', 'delivered', 'unavailable', 'interrupted'].includes(persisted.answerDelivery ?? '')) {
+          return { settled: false, conversationId: record.conversationId,
+            reason: receipt.reason ?? 'The answer could not be confirmed in the original conversation.' };
+        }
+        entry.record = persisted;
+        this.changed(persisted);
+        entry.cleanup();
+        clearTimeout(entry.timer);
+        this.waiting.delete(response.id);
+        // A stopped/cancelled origin retains the transcript but cannot resume its old waiter.
+        if (persisted.answerDelivery !== 'unavailable') {
+          entry.settle({ status: 'answered', answers: persisted.answers ?? answers, answeredBy: persisted.answeredBy ?? actor });
+        }
+        return { settled: true, conversationId: record.conversationId, ...(receipt.reason ? { reason: receipt.reason } : {}) };
       }
       const routeHistory = action === 'deferred' || !entry.record.route ? []
         : this.escalation.historyForAction(entry.record, actor, action, response.note);
