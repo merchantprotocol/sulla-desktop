@@ -2,23 +2,19 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { randomUUID } from 'node:crypto';
-
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionAnswerRepository, type DecisionQueryClient } from './DecisionAnswerRepository';
 import { DecisionExpiryRepository, type DecisionExpiryScope } from './DecisionExpiryRepository';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
-
-interface DecisionQueryClient {
-  query<T>(sql: string, params?: unknown[]): Promise<T[]>;
-}
 
 export class PendingDecisionRepository {
   constructor(
     private readonly client: DecisionQueryClient,
     private readonly transitions = new DecisionRouteTransitionSqlBuilder(),
     private readonly expiry = new DecisionExpiryRepository(client),
+    private readonly answerPersistence = new DecisionAnswerRepository(client),
   ) {}
 
   async claimHolder(id: string, expectedHolderIndex: number, actor: DecisionTransitionActor, routePatch: DecisionRoutePatch): Promise<boolean> {
@@ -321,121 +317,27 @@ export class PendingDecisionRepository {
 
   /** The answer, exact-thread transcript entry, and durable inbox message commit together. */
   async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string, options: { retainOnly?: boolean } = {}): Promise<DecisionRecord | undefined> {
-    const messageId = `decision-answer:${ record.id }`;
-    const transcriptMessageId = `user_${ messageId }`;
-    const transcriptRowId = `${ record.conversationId }:${ transcriptMessageId }`;
-    const attempt = randomUUID();
-    const actor = record.answeredBy ?? { kind: 'human' as const };
-    const humanAnswer = actor.kind === 'human';
-    const delivery = humanAnswer && options.retainOnly ? 'unavailable' : 'queued';
-    const decisionDelivery = delivery === 'unavailable' ? 'retained' : 'queued';
-    const history = [{
-      threadId: actor.kind === 'agent' ? actor.threadId : record.route?.chain.at(-1)?.threadId ?? record.conversationId,
-      agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human',
-      action: 'answered', at: Date.now(),
-      ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}),
-    }];
-    const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
-    const rows = await this.client.query<{ record: DecisionRecord }>(`WITH chosen AS (
-      UPDATE human_decisions SET status='answered',record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery',$14::text,'answers',$3::jsonb,'answerAttempt',$7::text,'answeredBy',$8::jsonb) ||
-        CASE WHEN record ? 'route' THEN jsonb_build_object('route', CASE WHEN status='answered' THEN record->'route' ELSE
-          COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
-      WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
-        AND ($10::text<>'human' OR EXISTS (SELECT 1 FROM conversation_history origin
-          WHERE origin.type='chat' AND (origin.id=$2 OR origin.thread_id=$2) AND origin.deleted_at IS NULL))
-        AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
-          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
-          -- One human retry of an answered row whose delivery was recovered as interrupted; this update moves
-          -- attention to answered and delivery to queued, so a concurrent second retry no longer matches.
-          OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'))
-        AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
-        AND ($8::jsonb->>'kind'='human' OR ($11::integer IS NOT NULL AND record#>>'{route,authority}'='any'
-          AND (record#>>'{route,holderIndex}')::integer=$11 AND record#>>ARRAY['route','chain',$11::text,'threadId']=$13))
-        AND COALESCE(record#>>'{payload,lateAnswerDelivered}','false') <> 'true'
-      RETURNING record
-    ), queued AS (
-      INSERT INTO agent_inbox_messages(message_id,receiver_channel,receiver_thread_id,sender,kind,body,ids,receiver_agent_id,delivered_at)
-      SELECT $4,record->>'channel',record->>'conversationId',$9,$10,$5,$6::jsonb,
-        (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
-          ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1),
-        CASE WHEN $14='unavailable' THEN NOW() ELSE NULL END
-      FROM chosen
-      ON CONFLICT(message_id) DO UPDATE SET sender=EXCLUDED.sender,kind=EXCLUDED.kind,body=EXCLUDED.body,ids=EXCLUDED.ids,receiver_agent_id=EXCLUDED.receiver_agent_id,delivered_at=EXCLUDED.delivered_at,lease_owner=NULL,lease_expires_at=NULL RETURNING message_id
-    ), transcript AS (
-      INSERT INTO conversation_messages(id,conversation_id,role,content,kind,position,payload,created_at,updated_at)
-      SELECT $15,origin.id,'user',$5,'user',
-        COALESCE((SELECT MAX(position)+1 FROM conversation_messages WHERE conversation_id=origin.id),0),
-        jsonb_build_object('id',$16,'kind','user','text',$5,'createdAt',(EXTRACT(EPOCH FROM NOW())*1000)::bigint),NOW(),NOW()
-      FROM chosen
-      JOIN LATERAL (SELECT h.id FROM conversation_history h WHERE h.type='chat' AND (h.id=$2 OR h.thread_id=$2) AND h.deleted_at IS NULL
-        ORDER BY (h.type='chat') DESC,(h.source IS DISTINCT FROM 'thread-placeholder') DESC,h.last_active_at DESC NULLS LAST LIMIT 1) origin ON TRUE
-      WHERE $10='human'
-      ON CONFLICT(id) DO NOTHING
-      RETURNING id,conversation_id
-    ), refreshed AS (
-      UPDATE conversation_history h SET
-        message_count=h.message_count + 1,
-        last_message_preview=COALESCE(NULLIF(LEFT($5,200),''),h.last_message_preview),last_active_at=GREATEST(h.last_active_at,NOW())
-      FROM transcript WHERE h.id=transcript.conversation_id RETURNING h.id
-    ) SELECT chosen.record FROM chosen
-      CROSS JOIN (SELECT count(*) FROM queued) queuedReceipt
-      LEFT JOIN (SELECT count(*) FROM transcript) transcriptReceipt ON TRUE
-      LEFT JOIN (SELECT count(*) FROM refreshed) headerReceipt ON TRUE`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', delivery, transcriptRowId, transcriptMessageId]);
-    return rows[0]?.record;
+    return this.answerPersistence.queueLateAnswer(record, answers, body, options);
   }
 
   async markQuestionAnswerUnavailable(id: string, attempt?: string, conversationId?: string): Promise<boolean> {
-    const rows = await this.client.query<{ id: string }>(`WITH unavailable AS (
-      UPDATE agent_inbox_messages SET delivered_at=COALESCE(delivered_at,NOW()),ids=jsonb_set(ids,'{decisionDelivery}','"retained"'),lease_owner=NULL,lease_expires_at=NULL
-      WHERE message_id='decision-answer:' || $1 AND kind='human' AND delivered_at IS NULL
-        AND COALESCE(ids->>'decisionDelivery','queued')='queued'
-        AND ($2::text IS NULL OR ids->>'answerAttempt'=$2)
-        AND ($3::text IS NULL OR receiver_thread_id=$3) RETURNING message_id
-    ) UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','"unavailable"'),updated_at=NOW()
-      WHERE id=$1 AND status='answered' AND record->>'answerDelivery'='queued'
-        AND ('decision-answer:' || id) IN (SELECT message_id FROM unavailable) RETURNING id`, [id, attempt ?? null, conversationId ?? null]);
-    return rows.length > 0;
+    return this.answerPersistence.markQuestionAnswerUnavailable(id, attempt, conversationId);
   }
 
   async markQuestionAnswerDelivered(id: string): Promise<boolean> {
-    const rows = await this.client.query<{ id: string }>(`WITH delivered AS (
-      UPDATE agent_inbox_messages SET delivered_at=COALESCE(delivered_at,NOW()),lease_owner=NULL,lease_expires_at=NULL
-      WHERE message_id='decision-answer:' || $1 AND kind IN ('human','decision') RETURNING message_id
-    ) UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','"delivered"'),updated_at=NOW()
-      WHERE id=$1 AND status='answered' AND record->>'answerDelivery'='queued' RETURNING id`, [id]);
-    return rows.length > 0;
+    return this.answerPersistence.markQuestionAnswerDelivered(id);
   }
 
-  /** A job answer is saved before the mailbox is touched, so a stopped asker never loses the decision. */
   async recordJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined> {
-    const actor = record.answeredBy ?? { kind: 'human' as const };
-    const history = [{ threadId: actor.kind === 'agent' ? actor.threadId : record.route?.chain.at(-1)?.threadId ?? record.conversationId,
-      agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human', action: 'answered', at: Date.now(),
-      ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}) }];
-    const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
-    const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions SET status='answered',
-      record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery','queued','answers',$2::jsonb,'answeredBy',$3::jsonb) ||
-        CASE WHEN record ? 'route' AND status <> 'answered' THEN jsonb_build_object('route',
-          COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $6::jsonb)) ELSE '{}'::jsonb END,updated_at=NOW()
-      WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$4
-        AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
-          OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$3::jsonb AND record->'answers'=$2::jsonb))
-        AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
-        AND ($3::jsonb->>'kind'='human' OR ($5::integer IS NOT NULL AND record#>>'{route,authority}'='any'
-          AND (record#>>'{route,holderIndex}')::integer=$5 AND record#>>ARRAY['route','chain',$5::text,'threadId']=$7)) RETURNING record`,
-    [record.id, JSON.stringify(answers), JSON.stringify(actor), record.conversationId, expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '']);
-    return rows[0]?.record;
+    return this.answerPersistence.recordJobAnswer(record, answers);
   }
 
   async markJobAnswerUnavailable(id: string): Promise<void> {
-    await this.client.query(`UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','"unavailable"'),updated_at=NOW()
-      WHERE id=$1 AND status='answered' AND record->>'answerDelivery'='queued'`, [id]);
+    return this.answerPersistence.markJobAnswerUnavailable(id);
   }
 
   async markJobAnswerDelivered(id: string): Promise<boolean> {
-    const rows = await this.client.query<{ id: string }>(`UPDATE human_decisions SET record=jsonb_set(record,'{answerDelivery}','"delivered"'),updated_at=NOW()
-      WHERE id=$1 AND status='answered' AND record->>'answerDelivery'='queued' RETURNING id`, [id]);
-    return rows.length > 0;
+    return this.answerPersistence.markJobAnswerDelivered(id);
   }
 
   /** Files publish approvals outlive the app session that created them; every other approval is session-bound. */
