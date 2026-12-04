@@ -19,7 +19,7 @@ import {
   StorageRetentionSettingsIpc,
   type StorageRetentionEnginePolicy,
   type StorageRetentionSettingsPort,
-} from './StorageRetentionSettingsIpc';
+} from '@pkg/main/storageRetention/StorageRetentionSettingsIpc';
 
 type RetentionState = { version: 1; policy: StorageRetentionEnginePolicy; lastRun: unknown | null };
 type IpcHandler = (...args: any[]) => any;
