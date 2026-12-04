@@ -15,6 +15,7 @@ class BrowserAttachmentIntegration {
     const script = stripTypeScriptTypes(source.replace(/^import[\s\S]*?;\n/gm, '').replace(/^export /gm, ''), { mode: 'transform' });
     return vm.runInNewContext(`${script}\n;${result}`, globals);
   }
+  private snapshot<T>(value: T): T { return JSON.parse(JSON.stringify(value) ?? 'null') as T; }
 
   async verify(): Promise<void> {
     const owner = { id: 1, isDestroyed: () => false };
@@ -186,11 +187,11 @@ class BrowserAttachmentIntegration {
     const manager = {
       createView: (tabId: string, url: string, rect: unknown, window: unknown) => {
         owners.set(tabId, window ?? owner);
-        created.push({ tabId, url, bounds: rect });
+        created.push({ tabId, url, bounds: this.snapshot(rect) });
       },
       ownsTab: (tabId: string, window: unknown) => owners.get(tabId) === window,
       getOwnerWindow: (tabId: string) => owners.get(tabId) ?? null,
-      setBounds: (tabId: string, rect: unknown) => { bounds.push({ tabId, bounds: rect }); return true; },
+      setBounds: (tabId: string, rect: unknown) => { bounds.push({ tabId, bounds: this.snapshot(rect) }); return true; },
       setFocusedTab: (tabId: string | null) => { if (tabId) focused.push(tabId); },
       navigateTo: (tabId: string, url: string) => {
         if (!owners.has(tabId)) throw new Error(`Browser tab "${ tabId }" is not owned by this window`);
@@ -223,7 +224,7 @@ class BrowserAttachmentIntegration {
     const createInserted = new Promise<void>(resolve => { signalCreateInserted = resolve; });
     const invoke = async(name: string, ...args: unknown[]) => {
       if (name === 'browser-tab-view:create') {
-        createRequestBounds = args[2];
+        createRequestBounds = this.snapshot(args[2]);
         signalCreateDispatchStarted();
         await createDispatchGate;
       }
