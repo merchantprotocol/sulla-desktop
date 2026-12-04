@@ -23,7 +23,7 @@ import { decideFilesFuseRecovery, hashFilesFuseServiceDefinition, toFilesFuseCon
 import { Architecture, BackendError, BackendEvents, BackendProgress, BackendSettings, execOptions, FailureDetails, RestartReasons, State, VMBackend, VMExecutor } from './backend';
 import { ContainerEngineClient, MobyClient } from './containerClient';
 import {
-  bundledImageLockError, bundledImagesDir, BundledImagesDiskSpaceGuard, currentBundledImageLock, ensureBundledImages, pinComposeImages, sullaRuntimeGuestDocker, useBundledImages,
+  bundledImageLockError, bundledImagesDir, BundledImagesDiskSpaceGuard, currentBundledImageLock, ensureBundledImages, imageRepositoryKey, pinComposeImages, sullaRuntimeGuestDocker, useBundledImages,
 } from './bundledImages';
 import ProgressTracker, { getProgressErrorDescription } from './progressTracker';
 import { composeImageFields, resolveSullaServiceImage, shouldRefreshSullaServiceImage } from './sullaServiceImages';
@@ -56,6 +56,7 @@ import { FilesCloudIdentityProjection } from './sullaRuntime/FilesCloudIdentityP
 import { GuestTlsIdentityProvisioner } from './sullaRuntime/GuestTlsIdentityProvisioner';
 import { HostServiceIdentityStore } from './sullaRuntime/HostServiceIdentityStore';
 import { ManagedContainerHealthWatcher } from './sullaRuntime/ManagedContainerHealthWatcher';
+import type { StorageRetentionRuntime, SullaRuntimeImagePinInventory } from './sullaRuntime/StorageRetentionRuntime';
 import { SullaServiceImageFreshness } from './sullaRuntime/SullaServiceImageFreshness';
 import { SullaAccountsDatabaseRepository } from './Repositories/SullaAccountsDatabaseRepository';
 import { sullaRuntimeShareList } from './sullaRuntime/shares';
@@ -179,7 +180,7 @@ function bootFailure(error: unknown): SullaRuntimeBootError {
 /** Bundled image names (packaging/bundled-images.yaml) that Postgres and Redis run from; loaded and started first. */
 const DATABASE_IMAGE_NAMES: readonly string[] = ['sulla-postgres', 'redis'];
 
-export default class SullaRuntimeBackend extends events.EventEmitter implements VMBackend, VMExecutor {
+export default class SullaRuntimeBackend extends events.EventEmitter implements VMBackend, VMExecutor, StorageRetentionRuntime {
   constructor(arch: Architecture) {
     super();
     this.arch = arch;
@@ -224,8 +225,6 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
   #hostPreparationDeferred = false;
   #backendStartSettled?: Promise<void>;
   #managedServicesGeneration = 0;
-  /** One opportunistic cache/image trim per successful managed-services start. */
-  #startupBuildCacheGcGeneration?: number;
   /** FUSE adapter services whose dead mount was drained; restart the process in-place. */
   #staleFilesAdapters = new Set<string>();
   /** Warns once per VM session when the Files anchor still shares the /mnt peer group. */
@@ -866,7 +865,6 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       await this.reconcileManagedServicesWithRetries(generation, config);
       console.log(`[startup-perf] sulla-runtime managed services ready: ${ Date.now() - t }ms`);
       logStartupPhase('sulla-services', t, 'status=ready runtime=sulla');
-      this.runStartupBuildCacheGc(generation);
       await SullaSettingsModel.set('firstKubernetesIsInstalled', true, 'boolean');
     })().catch((error) => {
       if (!(error instanceof ManagedServicesReconciliationCancelled)) {
@@ -874,41 +872,6 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
       }
     });
     logStartupPhase('backend-ready', backendStartTotal, 'scope=docker-api services=streaming runtime=sulla');
-  }
-
-  /** Run low-priority, best-effort Docker cleanup after readiness; never gates startup. */
-  private runStartupBuildCacheGc(generation: number): void {
-    if (this.#startupBuildCacheGcGeneration === generation) return;
-    this.#startupBuildCacheGcGeneration = generation;
-    void (async() => {
-      const startedAt = Date.now();
-      try {
-        // Agent builds use the guest Docker CLI. Avoid pruning while one is active.
-        const building = await this.execCommand({ capture: true, root: true }, 'sh', '-c',
-          'needle="docker"" build"; for p in /proc/[0-9]*/cmdline; do cmd=$(tr "\\000" " " < "$p" 2>/dev/null) || continue; case "$cmd" in *"$needle"*) echo active; exit 0;; esac; done; exit 0');
-        if (building.trim()) {
-          console.log('[startup-perf] build-cache-gc skipped: agent container build active');
-          return;
-        }
-        let reclaimedBytes = 0;
-        for (const args of [
-          // buildx 0.30 (Docker 29 guest) takes --reserved-space; --keep-storage is gone.
-          ['builder', 'prune', '-f', '--reserved-space', '1GB', '--filter', 'until=168h'],
-          ['image', 'prune', '-f'],
-        ]) {
-          const output = await this.execCommand({ capture: true, root: true }, 'sh', '-c',
-            'if command -v ionice >/dev/null 2>&1; then nice -n 19 ionice -c3 docker \"$@\"; else nice -n 19 docker \"$@\"; fi', 'sh', ...args);
-          const matches = [...output.matchAll(/Total(?: reclaimed space)?:\s*([0-9.]+)\s*(B|kB|KB|MB|GB)/gi)];
-          for (const [, amount, unit] of matches) {
-            const factor = ({ B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3 } as Record<string, number>)[unit.toUpperCase()];
-            reclaimedBytes += Math.round(Number(amount) * factor);
-          }
-        }
-        console.log(`[startup-perf] build-cache-gc elapsed=${ Date.now() - startedAt }ms bytes-reclaimed=${ reclaimedBytes }`);
-      } catch (error) {
-        console.warn(`[startup-perf] build-cache-gc failed non-fatally after ${ Date.now() - startedAt }ms`, error);
-      }
-    })();
   }
 
   /**
@@ -1141,6 +1104,64 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
     this.assertManagedServicesGeneration(generation);
   }
 
+
+  /**
+   * Exact image pins and managed repositories known to this runtime generation.
+   * A missing or invalid bundled lock makes the whole inventory incomplete.
+   * The current lock's immutable refs, manifest digests and config IDs cover the
+   * digest-pinned app-bundled images; runtime maps add selected overrides and rollback fallbacks.
+   */
+  storageRetentionImagePinInventory(): SullaRuntimeImagePinInventory {
+    const lock = currentBundledImageLock();
+    const lockError = bundledImageLockError();
+    if (!lock || lockError) {
+      return {
+        complete: false,
+        references: [],
+        managedRepositories: [],
+        imageIds: [],
+        blockers: [lockError ? 'docker-image-bundled-pin-inventory-invalid' : 'docker-image-bundled-pin-inventory-missing'],
+      };
+    }
+
+    const references = new Set<string>();
+    const managedRepositories = new Set<string>();
+    const imageIds = new Set<string>();
+    let complete = true;
+    const addReference = (reference: unknown): void => {
+      if (typeof reference !== 'string' || !reference.trim()) {
+        complete = false;
+        return;
+      }
+      const exact = reference.trim();
+      try {
+        references.add(exact);
+        managedRepositories.add(imageRepositoryKey(exact));
+      } catch {
+        complete = false;
+      }
+    };
+
+    for (const image of lock.images) {
+      const repository = imageRepositoryKey(image.ref);
+      addReference(image.ref);
+      addReference(image.source);
+      addReference(`${ repository }@${ image.manifestDigest }`);
+      addReference(`${ repository }@${ image.sourceDigest }`);
+      imageIds.add(image.configDigest);
+    }
+    for (const image of this.#pinnedSullaImages.values()) addReference(image);
+    for (const image of this.#managedSullaRefreshImages.values()) addReference(image);
+    for (const fallback of this.#optionalSullaFallbackImages.values()) addReference(fallback.image);
+
+    return {
+      complete,
+      references: [...references],
+      managedRepositories: [...managedRepositories],
+      imageIds: [...imageIds],
+      ...(complete ? {} : { blockers: ['docker-image-runtime-pin-reference-invalid'] }),
+    };
+  }
 
   /**
    * Load the app's bundled images the guest does not have yet (first boot, or
