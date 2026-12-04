@@ -210,6 +210,16 @@ describe('question receipts and check-in trace projection', () => {
     const firstQuestion = QUESTION;
     const secondQuestion = { questions: [{ question: 'Which route?', options: [{ label: 'North' }, { label: 'South' }] }] };
     const [firstReply, secondReply] = await Promise.all([handler(firstQuestion, {}), handler(secondQuestion, {})]);
+    const receiptId = (reply: any) => reply.content?.[0]?.text?.match(/\(request ([^)]+)\)/)?.[1];
+    const firstReceiptId = receiptId(firstReply);
+    const secondReceiptId = receiptId(secondReply);
+
+    expect(firstReply.isError).toBeFalsy();
+    expect(secondReply.isError).toBeFalsy();
+    expect(firstReceiptId).toBeTruthy();
+    expect(secondReceiptId).toBeTruthy();
+    expect(firstReceiptId).not.toBe(secondReceiptId);
+
     const records = [...fixture.records.values()];
     const ids = new Set(records.map(record => record.id));
 
