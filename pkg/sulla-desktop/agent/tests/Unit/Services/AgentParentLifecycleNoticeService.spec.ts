@@ -111,6 +111,12 @@ class MemoryAgentInboxRepository implements AgentInboxRepository {
       && !targets.some(target => target.channel === row.entry.target.channel && target.threadId === row.entry.target.threadId)) targets.push(row.entry.target);
     return targets;
   }
+  async pendingLifecycleTargets(): Promise<AgentInboxTarget[]> {
+    const targets: AgentInboxTarget[] = [];
+    for (const row of this.rows.values()) if (!row.delivered && !row.owner && row.entry.envelope.ids.parentLifecycleNotice === true
+      && !targets.some(target => target.channel === row.entry.target.channel && target.threadId === row.entry.target.threadId)) targets.push(row.entry.target);
+    return targets;
+  }
 }
 
 class RecordingDelivery implements AgentInboxDeliveryPolicy {
@@ -223,6 +229,27 @@ describe('direct-parent lifecycle notices', () => {
     service.stop();
   });
 
+  it('gives a stopped task an immediate lifecycle wake that owns any late completion handoff', async() => {
+    // risk: a slow abort settlement must not delay the stop notice or race it with a second completion wake.
+    const { states } = stateHarness([job('child-job', [task()])]);
+    const repository = new MemoryAgentInboxRepository();
+    const delivery = new RecordingDelivery();
+    const service = new AgentParentLifecycleNoticeService(states, makeInbox(repository, delivery));
+    service.start();
+    const delivered = repository.watchNextDelivered();
+
+    await states.transition('child-job', 0, { status: 'stopped', stoppedBy: 'human', stopReason: 'requested stop' });
+    const entry = await delivered;
+    const stopped = (await states.job('child-job'))!.tasks[0];
+
+    expect(stopped.parentLifecycleWakeOwner).toBe('lifecycle');
+    expect(stopped.parentLifecycleNotices?.[0]).not.toHaveProperty('deliverAfter');
+    expect(entry.envelope.ids.parentLifecycleNotice).toBe(true);
+    expect(delivery.wakes).toHaveLength(1);
+    expect(repository.rows.get(entry.envelope.ids.messageId)?.delivered).toBe(true);
+    service.stop();
+  });
+
   it('batches sibling transitions into one parent wake while preserving a separate message per task', async() => {
     // risk: sibling fan-in must not drop a task notice or start one disconnected parent turn per sibling.
     const { states } = stateHarness([job('child-job', [task({ threadId: 'child-0' }), task({ threadId: 'child-1' })])]);
@@ -249,7 +276,7 @@ describe('direct-parent lifecycle notices', () => {
     let parentStatus = 'parked';
     const parentPolicy = new AgentParentLifecycleWakePolicy({
       findByTaskThread: async threadId => threadId === 'parent-thread' ? { ...parent, status: parentStatus as AgentJob['status'], tasks: [task({ threadId, status: parentStatus as AgentJobTask['status'] })] } : undefined,
-    });
+    }, { hasPendingDecision: async() => false });
     const repository = new MemoryAgentInboxRepository();
     const delivery = new RecordingDelivery((target, entries) => entries.some(entry => entry.envelope.ids.parentLifecycleNotice)
       ? parentPolicy.canWake(target.threadId!) : true);
@@ -283,7 +310,7 @@ describe('direct-parent lifecycle notices', () => {
       ? new AgentParentLifecycleWakePolicy({
         findByTaskThread: async threadId => threadId === 'parent-thread'
           ? { ...parent, tasks: [task({ threadId, status: parentStatus as AgentJobTask['status'] })] } : undefined,
-      }).canWake(target.threadId!) : true);
+      }, { hasPendingDecision: async() => false }).canWake(target.threadId!) : true);
     const service = new AgentParentLifecycleNoticeService(states, makeInbox(repository, delivery));
     service.start();
 
@@ -423,6 +450,43 @@ describe('direct-parent lifecycle notices', () => {
     expect([...repository.rows.values()][0].delivered).toBe(true);
   });
 
+  it('recovers lifecycle inbox rows after resume without waking or claiming unrelated messages', async() => {
+    // risk: system resume must recover a queued lifecycle wake while leaving unrelated inbox work untouched.
+    const { states } = stateHarness([job('resume-child', [task()])]);
+    const repository = new MemoryAgentInboxRepository();
+    const delivery = new RecordingDelivery();
+    const inbox = makeInbox(repository, delivery);
+    const service = new AgentParentLifecycleNoticeService(states, inbox);
+    const target = { channel: 'sulla-desktop', threadId: 'parent-thread' };
+    await states.transition('resume-child', 0, { status: 'blocked' });
+    const notice = (await states.job('resume-child'))!.tasks[0].parentLifecycleNotices![0];
+    await inbox.queue({
+      target,
+      envelope: { from: 'sulla-desktop', kind: 'parent', body: 'already queued lifecycle', ids: { messageId: 'resume-inbox-only', parentLifecycleNotice: true } },
+    });
+    await inbox.queue({
+      target,
+      envelope: { from: 'sulla-desktop', kind: 'parent', body: 'outbox lifecycle', ids: { messageId: `parent-lifecycle:${ notice.id }`, parentLifecycleNotice: true } },
+    });
+    await inbox.queue({
+      target,
+      envelope: { from: 'human', kind: 'human', body: 'unrelated message', ids: { messageId: 'resume-unrelated' } },
+    });
+
+    service.start();
+    service.stop(); // Mirrors dispose() cancelling the old timers/listener.
+    service.start();
+    await service.recover();
+
+    expect(delivery.wakes).toHaveLength(1);
+    expect(delivery.wakes[0].entries.map(entry => entry.envelope.ids.messageId)).toEqual(['resume-inbox-only', `parent-lifecycle:${ notice.id }`]);
+    expect(repository.rows.get('resume-inbox-only')?.delivered).toBe(true);
+    expect(repository.rows.get(`parent-lifecycle:${ notice.id }`)?.delivered).toBe(true);
+    expect(repository.rows.get('resume-unrelated')?.delivered).toBe(false);
+    expect(repository.rows.get('resume-unrelated')?.owner).toBeUndefined();
+    service.stop();
+  });
+
   it('retries a transient wake failure without waiting for restart or another child transition', async() => {
     // risk: a durable unread row must not remain stranded after one transient wake exception.
     const { states } = stateHarness([job('child-job', [task()])]);
@@ -459,7 +523,7 @@ describe('parent lifecycle wake policy', () => {
   it('wakes a dormant timed-park parent while preserving explicit pause/stop states', async() => {
     // risk: a future scheduled wake is still an ordinary park; child notices must be immediate while explicit stop/pause states stay terminal.
     const owner = job('parent', [task({ threadId: 'parent', status: 'parked', wakeAt: Date.now() + 60_000 })], { status: 'parked' });
-    const policy = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner });
+    const policy = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner }, { hasPendingDecision: async() => false });
 
     expect(await policy.canWake('parent')).toBe(true);
   });
@@ -467,7 +531,7 @@ describe('parent lifecycle wake policy', () => {
   it('wakes running and parked parents but preserves paused and stopped parents', async() => {
     // risk: automated child notices must never resurrect an explicitly stopped/paused parent task.
     let owner: AgentJob | undefined;
-    const policy = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner });
+    const policy = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner }, { hasPendingDecision: async() => false });
     expect(await policy.canWake('top-level-parent')).toBe(true);
 
     owner = job('parent', [task({ threadId: 'parent', status: 'running' })]);
@@ -480,7 +544,13 @@ describe('parent lifecycle wake policy', () => {
     expect(await policy.canWake('parent')).toBe(false);
     owner = job('parent', [task({ threadId: 'parent', status: 'running' })], { status: 'failed' });
     expect(await policy.canWake('parent')).toBe(false);
-    const unavailable = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => { throw new Error('storage unavailable') } });
+    const unavailable = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => { throw new Error('storage unavailable') } }, { hasPendingDecision: async() => false });
     expect(await unavailable.canWake('unavailable-parent')).toBe(false);
+    const decisionUnavailable = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner }, {
+      hasPendingDecision: async() => { throw new Error('decision storage unavailable'); },
+    });
+    expect(await decisionUnavailable.canWake('parent')).toBe(false);
+    const pendingDecision = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner }, { hasPendingDecision: async() => true });
+    expect(await pendingDecision.canWake('parent')).toBe(false);
   });
 });

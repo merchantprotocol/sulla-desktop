@@ -145,6 +145,8 @@ export interface AgentJobTask extends ResultTracking {
   waitReason?: string;
   /** Atomic, per-transition outbox; cleared only after the durable parent inbox accepts the notice. */
   parentLifecycleNotices?: AgentParentLifecycleNotice[];
+  /** A stopped-task lifecycle notice owns the parent wake; late results remain persisted but do not notify twice. */
+  parentLifecycleWakeOwner?: 'lifecycle';
   /** Consecutive delegated wake turns that produced no assistant output. */
   emptyWakeCount?: number;
   wakeAt?: number;

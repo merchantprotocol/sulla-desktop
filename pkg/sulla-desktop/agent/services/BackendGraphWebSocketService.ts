@@ -651,7 +651,9 @@ export class BackendGraphWebSocketService {
 
   constructor(private readonly turnPreparer = new DelegatedTurnPreparer(), dependencies: { inboxRepository?: AgentInboxRepository; inboxReceiverResolver?: AgentInboxReceiverResolver; inboxRunGuard?: ReceiverRunGuard } = {}) {
     const repository = dependencies.inboxRepository ?? new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient));
-    this.parentLifecycleWakePolicy = new AgentParentLifecycleWakePolicy(agentJobProvider.jobs);
+    this.parentLifecycleWakePolicy = new AgentParentLifecycleWakePolicy(agentJobProvider.jobs, {
+      hasPendingDecision: threadId => this.hasPendingDecision(threadId),
+    });
     this.inboxRunGuard = dependencies.inboxRunGuard ?? new ReceiverRunGuard();
     this.inboxReceiverResolver = dependencies.inboxReceiverResolver ?? new DurableAgentInboxReceiverResolver(
       agentJobProvider.jobs,
@@ -1523,6 +1525,9 @@ export class BackendGraphWebSocketService {
   private async subscribeWhenReady(): Promise<void> {
     await agentExecutionReadiness.wait(this.recoveryAbort.signal);
     await this.subscribeToAgentChannels();
+    // Resume re-arms lifecycle outbox timers and replays only lifecycle inbox
+    // rows; the full inbox replay belongs to initial runtime recovery only.
+    await this.parentLifecycleNotices.recover();
   }
 
   private async recoverWhenReady(): Promise<void> {

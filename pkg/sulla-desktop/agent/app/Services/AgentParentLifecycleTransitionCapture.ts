@@ -23,7 +23,11 @@ export class AgentParentLifecycleTransitionCapture {
       const notice = this.parentLifecycleNotice(task, channel, threadId);
       if (!notice) return task;
       captured = true;
-      return { ...task, parentLifecycleNotices: [...(task.parentLifecycleNotices ?? []), notice] };
+      return {
+        ...task,
+        ...(notice.state === 'stopped' ? { parentLifecycleWakeOwner: 'lifecycle' as const } : {}),
+        parentLifecycleNotices: [...(task.parentLifecycleNotices ?? []), notice],
+      };
     });
     return captured ? { ...next, tasks } : next;
   }
@@ -39,13 +43,14 @@ export class AgentParentLifecycleTransitionCapture {
     const status = String(task.status);
     const state = this.safeLifecycleState(status);
     const reason = this.lifecycleReason(state, task);
-    const settledHandoff = state === 'failed' || state === 'stopped';
+    const deliverAfter = state === 'stopped' ? undefined
+      : state === 'failed' || task.returnedAt ? this.clock() + 250 : undefined;
     return {
       id: this.idGenerator(), channel, threadId, state, reason: reason.code,
       ...(reason.dependency ? { dependency: reason.dependency } : {}),
       generation: task.generation ?? 1,
       createdAt: this.clock(),
-      ...(settledHandoff || task.returnedAt ? { deliverAfter: this.clock() + 250 } : {}),
+      ...(deliverAfter !== undefined ? { deliverAfter } : {}),
     };
   }
 

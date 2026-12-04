@@ -6,7 +6,7 @@ import type { AgentJob, AgentParentLifecycleNotice } from '../../tools/agents/jo
 import type { AgentInbox, AgentInboxEntry, AgentInboxTarget } from '../../services/AgentInbox';
 import type { AgentStateService } from './AgentStateService';
 
-type Inbox = Pick<AgentInbox, 'queue' | 'wakePending'>;
+type Inbox = Pick<AgentInbox, 'queue' | 'wakePending'> & Partial<Pick<AgentInbox, 'replayLifecyclePending'>>;
 
 /** Drains task-JSON outbox notices into the durable, deduplicated parent inbox. */
 export class AgentParentLifecycleNoticeService {
@@ -32,6 +32,7 @@ export class AgentParentLifecycleNoticeService {
 
   async recover(): Promise<void> {
     await Promise.all((await this.states.pendingParentLifecycleNoticeJobIds()).map(jobId => this.requestDrain(jobId)));
+    await this.recoverLifecycleInbox();
   }
 
   stop(): void {
@@ -107,7 +108,7 @@ export class AgentParentLifecycleNoticeService {
       // A failed wake leaves the durable parent inbox row unread; retry,
       // startup replay, and subsequent parent-resume events can deliver it.
       try {
-        const delivered = await this.inbox.wakePending(target);
+        const delivered = await this.inbox.wakePending(target, { lifecycleOnly: true });
         if (delivered > 0) this.clearTargetRetry(target);
       } catch (error) {
         this.scheduleTargetRetry(target);
@@ -118,10 +119,37 @@ export class AgentParentLifecycleNoticeService {
     else this.scheduleDelivery(jobId, earliestFutureNotice);
   }
 
+  private async recoverLifecycleInbox(): Promise<void> {
+    try {
+      await this.inbox.replayLifecyclePending?.();
+      const timer = this.retryTimers.get('@lifecycle-inbox');
+      if (timer) clearTimeout(timer);
+      this.retryTimers.delete('@lifecycle-inbox');
+      this.retryCounts.delete('@lifecycle-inbox');
+    } catch {
+      this.scheduleLifecycleInboxRetry();
+    }
+  }
+
+  private scheduleLifecycleInboxRetry(): void {
+    const key = '@lifecycle-inbox';
+    if (this.stopped || this.retryTimers.has(key)) return;
+    const attempt = (this.retryCounts.get(key) ?? 0) + 1;
+    this.retryCounts.set(key, attempt);
+    const delay = Math.min(60_000, 1_000 * 2 ** Math.min(attempt - 1, 6));
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(key);
+      void this.recoverLifecycleInbox();
+    }, delay);
+    timer.unref?.();
+    this.retryTimers.set(key, timer);
+  }
+
   private completionOwnsTerminalNotice(job: AgentJob, taskIndex: number, notice: AgentParentLifecycleNotice): boolean {
     if (!['failed', 'stopped', 'blocked'].includes(notice.state)) return false;
     const task = job.tasks[taskIndex];
     if ((task.generation ?? 1) !== notice.generation) return false;
+    if (notice.state === 'stopped' && task.parentLifecycleWakeOwner === 'lifecycle') return false;
     // A completion of any result kind owns its own parent handoff. The
     // job-level marker is not task-specific (and stopCascade also sets it), so
     // it must never suppress a sibling's lifecycle notice.

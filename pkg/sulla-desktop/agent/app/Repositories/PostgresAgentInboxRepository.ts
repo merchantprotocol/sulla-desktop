@@ -68,6 +68,12 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
       WHERE delivered_at IS NULL AND (lease_expires_at IS NULL OR lease_expires_at<now())`);
     return rows.map(row => ({ channel: row.receiver_channel, threadId: row.receiver_thread_id ?? undefined, agentId: row.receiver_agent_id ?? undefined }));
   }
+  async pendingLifecycleTargets(): Promise<AgentInboxTarget[]> {
+    const rows = await this.connection.select<any>(`SELECT DISTINCT receiver_channel,receiver_thread_id,receiver_agent_id FROM agent_inbox_messages
+      WHERE delivered_at IS NULL AND ids->>'parentLifecycleNotice'='true'
+        AND (lease_expires_at IS NULL OR lease_expires_at<now())`);
+    return rows.map(row => ({ channel: row.receiver_channel, threadId: row.receiver_thread_id ?? undefined, agentId: row.receiver_agent_id ?? undefined }));
+  }
   private map(row: any, fallback: AgentInboxTarget): AgentInboxEntry {
     const createdAt = row.created_at instanceof Date ? row.created_at.getTime() : Date.parse(String(row.created_at ?? ''));
     return { target: { channel: row.receiver_channel, threadId: row.receiver_thread_id ?? fallback.threadId, agentId: row.receiver_agent_id ?? (row.kind === 'human' ? undefined : fallback.agentId) },

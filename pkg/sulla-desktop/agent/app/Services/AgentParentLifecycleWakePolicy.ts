@@ -5,13 +5,17 @@
 import type { AgentJob } from '../../tools/agents/jobRegistry';
 
 interface ParentTaskLookup { findByTaskThread(threadId: string): Promise<AgentJob | undefined> }
+interface PendingDecisionLookup { hasPendingDecision(threadId: string): Promise<boolean> }
 
 /** Keeps explicit parent pauses/stops intact while allowing parked managers to resume. */
 export class AgentParentLifecycleWakePolicy {
-  constructor(private readonly tasks: ParentTaskLookup) {}
+  constructor(private readonly tasks: ParentTaskLookup, private readonly decisions: PendingDecisionLookup) {}
 
   async canWake(threadId: string): Promise<boolean> {
     try {
+      // A lifecycle notice is not a human answer. Never interrupt a durable
+      // decision wait, even when this task is otherwise ordinarily wakeable.
+      if (await this.decisions.hasPendingDecision(threadId)) return false;
       const job = await this.tasks.findByTaskThread(threadId);
       if (!job) return true; // A top-level chat has no delegated task status to preserve.
       const taskIndex = job.tasks.findIndex(candidate => candidate.threadId === threadId);

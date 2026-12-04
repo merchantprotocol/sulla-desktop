@@ -49,6 +49,8 @@ export interface AgentInboxRepository {
   acknowledgeIds(target: AgentInboxTarget, messageIds: string[]): Promise<void>;
   release(claim: AgentInboxClaim): Promise<void>;
   pendingTargets(): Promise<AgentInboxTarget[]>;
+  /** Unread lifecycle rows only; used on system resume without replaying unrelated messages. */
+  pendingLifecycleTargets?(): Promise<AgentInboxTarget[]>;
   retargetClaimEntries?(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void>;
 }
 export interface AgentInboxDeliveryPolicy {
@@ -128,15 +130,16 @@ export class AgentInbox {
   }
 
   /** Steer pending system messages into an already-running receiver after a parked parent resumes. */
-  async wakePending(target: AgentInboxTarget): Promise<number> {
-    if (!this.delivery.isRunning(target)) return this.flush(target, true);
+  async wakePending(target: AgentInboxTarget, options: { lifecycleOnly?: boolean } = {}): Promise<number> {
+    if (!this.delivery.isRunning(target)) return this.flush(target, true, options);
     const claim = await this.repository.claim(target, randomUUID());
     if (!claim.entries.length) return 0;
     const wakeEntries: AgentInboxEntry[] = [];
     const deferredEntries: AgentInboxEntry[] = [];
     try {
       for (const entry of claim.entries) {
-        if (entry.envelope.kind === 'human' || entry.envelope.kind === 'decision' || !target.threadId
+        if ((options.lifecycleOnly && entry.envelope.ids.parentLifecycleNotice !== true)
+          || entry.envelope.kind === 'human' || entry.envelope.kind === 'decision' || !target.threadId
           || !await this.canWake(entry.target, [entry])) deferredEntries.push(entry);
         else wakeEntries.push(entry);
       }
@@ -169,7 +172,7 @@ export class AgentInbox {
   }
 
   /** Claims across processes and rechecks after each accepted turn so late arrivals cannot strand. */
-  async flush(target: AgentInboxTarget, throwOnFailedDelivery = false): Promise<number> {
+  async flush(target: AgentInboxTarget, throwOnFailedDelivery = false, options: { lifecycleOnly?: boolean } = {}): Promise<number> {
     if (this.delivery.isRunning(target)) return 0;
     // This synchronous reservation closes the gap before the first repository
     // await: replay, recovery and live arrivals cannot start competing turns.
@@ -183,6 +186,16 @@ export class AgentInbox {
         let claim = await this.repository.claim(target, randomUUID());
         if (!claim.entries.length) break;
         let deferredLifecycle = false;
+        if (options.lifecycleOnly) {
+          const lifecycleEntries = claim.entries.filter(entry => entry.envelope.ids.parentLifecycleNotice === true);
+          const unrelatedEntries = claim.entries.filter(entry => entry.envelope.ids.parentLifecycleNotice !== true);
+          if (unrelatedEntries.length) {
+            await this.repository.release({ ...claim, entries: unrelatedEntries });
+            deferredLifecycle = true;
+          }
+          if (!lifecycleEntries.length) break;
+          claim = { ...claim, entries: lifecycleEntries };
+        }
         if (this.delivery.canWake) {
           const allowed: AgentInboxEntry[] = [];
           const deferred: AgentInboxEntry[] = [];
@@ -271,7 +284,7 @@ export class AgentInbox {
         try {
           const pendingTargets = await this.repository.pendingTargets();
           if (pendingTargets.some(pending => this.isSameTarget(pending, target))) {
-            this.scheduler.schedule(() => { void this.flush(target); });
+            this.scheduler.schedule(() => { void this.flush(target, false, options); });
           }
         } catch {
           // Preserve the original delivery or repository error.
@@ -329,6 +342,14 @@ export class AgentInbox {
   async replayPending(): Promise<number> {
     let delivered = 0;
     for (const target of await this.repository.pendingTargets()) if (!this.delivery.isRunning(target)) delivered += await this.flush(target);
+    return delivered;
+  }
+
+  /** Resume only lifecycle-notice inbox rows, leaving unrelated mail unread. */
+  async replayLifecyclePending(): Promise<number> {
+    let delivered = 0;
+    const targets = await (this.repository.pendingLifecycleTargets?.() ?? this.repository.pendingTargets());
+    for (const target of targets) delivered += await this.wakePending(target, { lifecycleOnly: true });
     return delivered;
   }
 
