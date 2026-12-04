@@ -80,6 +80,9 @@ export class AgentJobServiceProvider {
       new ProviderCliCacheOwnerResolver(new ProviderCliCacheOwnerSourceAdapter(
         async() => await SullaSettingsModel.get('approvedProviderCliVersions', {}) as Record<string, unknown>,
         () => this.jobs.jobsForStorageAuthority(),
+        // Root-chat snapshots live in BackendGraphWebSocketService memory. No durable cross-restart
+        // owner inventory exists, and stale agent containers are not swept at startup.
+        async() => ({ available: false }),
       )),
     );
     this.children = new AgentJobChildrenQuery(connection);

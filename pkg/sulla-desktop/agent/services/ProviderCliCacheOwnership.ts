@@ -8,21 +8,31 @@ export interface ProviderCliCacheJob { status?: string; taskCount: number; tasks
 export interface ProviderCliCacheOwnerSource {
   selectedCliVersions(): Promise<Record<string, unknown>>;
   durableJobs(): Promise<readonly ProviderCliCacheJob[]>;
+  nonDelegatedResumeSnapshots(): Promise<ProviderCliCacheResumeEvidence>;
 }
+
+/** Durable evidence for provider-CLI snapshots held outside delegated job rows. */
+export type ProviderCliCacheResumeEvidence =
+  | { available: true; snapshots: readonly unknown[] }
+  | { available: false };
+
 export class ProviderCliCacheOwnerSourceAdapter implements ProviderCliCacheOwnerSource {
   constructor(
     private readonly readSelections: () => Promise<Record<string, unknown>>,
     private readonly readJobs: () => Promise<readonly ProviderCliCacheJob[]>,
+    private readonly readNonDelegatedResumeSnapshots: () => Promise<ProviderCliCacheResumeEvidence>,
   ) {}
 
   selectedCliVersions(): Promise<Record<string, unknown>> { return this.readSelections() }
   durableJobs(): Promise<readonly ProviderCliCacheJob[]> { return this.readJobs() }
+  nonDelegatedResumeSnapshots(): Promise<ProviderCliCacheResumeEvidence> { return this.readNonDelegatedResumeSnapshots() }
 }
 
 export type ProviderCliCacheBlockReason =
   | 'settings-unavailable'
   | 'invalid-settings'
   | 'jobs-unavailable'
+  | 'non-delegated-resume-owners-unavailable'
   | 'incomplete-job-record'
   | 'missing-task-snapshot'
   | 'invalid-task-snapshot';
@@ -126,6 +136,18 @@ export class ProviderCliCacheOwnerResolver {
           for (const row of providerCliPinnedPrefixes(task.providerCliSnapshot)) pinned.add(row.prefix);
         } catch { return { ready: false, reason: 'invalid-task-snapshot' } }
       }
+    }
+    let resumes: ProviderCliCacheResumeEvidence;
+    try { resumes = await this.source.nonDelegatedResumeSnapshots() }
+    catch { return { ready: false, reason: 'non-delegated-resume-owners-unavailable' } }
+    if (!resumes || resumes.available !== true || !Array.isArray(resumes.snapshots)) {
+      return { ready: false, reason: 'non-delegated-resume-owners-unavailable' };
+    }
+    for (const snapshot of resumes.snapshots) {
+      if (snapshot === undefined || snapshot === null) return { ready: false, reason: 'invalid-task-snapshot' };
+      try {
+        for (const row of providerCliPinnedPrefixes(snapshot)) pinned.add(row.prefix);
+      } catch { return { ready: false, reason: 'invalid-task-snapshot' } }
     }
     return { ready: true, pinnedPrefixes: [...pinned].sort() };
   }
