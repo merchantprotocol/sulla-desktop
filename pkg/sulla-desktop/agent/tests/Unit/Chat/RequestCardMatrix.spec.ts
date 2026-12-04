@@ -244,6 +244,14 @@ class Desktop {
     if (channel === 'decisions:resolve') return clone(await this.service.resolve(args[0] as DecisionResponse, { kind: 'human' }));
     if (channel === 'decisions:dismiss') return clone(await this.service.dismiss(args[0], args[1]));
     if (channel === 'decisions:list') return clone(await this.service.list());
+    // The dedicated publish card verifies the exact draft through renderer Files IPC.
+    if (args[0]?.fileId === 'file-1') {
+      if (channel === 'sulla-files:metadata') return { id: 'file-1', path: 'Use Cases/skills/matrix/SKILL.md' };
+      if (channel === 'sulla-files:history') return [{ id: 'version-1' }];
+      if (channel === 'files-ui:reference-content' && args[0]?.versionId === 'version-1') {
+        return { mime: 'text/markdown', data: new TextEncoder().encode('# Synthetic matrix draft') };
+      }
+    }
     return undefined;
   }
 
@@ -456,10 +464,10 @@ const KINDS: Kind[] = [
   {
     name: 'Files publish approval', component: ToolApproval,
     ask: (desktop, asker) => new PublishHarness(desktop.service, { threadId: asker, wsChannel: DESKTOP }).run(),
-    answerInChat: async card => { await card.get('button.approve').trigger('click') },
+    answerInChat: async card => { await card.get('button[data-primary]').trigger('click') },
     answerInDecide: (decide, record) => decide.submit(record, 'approved'),
     settled: { status: 'approved', attention: 'answered' },
-    open: card => card.find('button.approve').exists(),
+    open: card => card.find('button[data-primary]:enabled').exists(),
   },
 ];
 
@@ -530,7 +538,7 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
   const cards = chat.cards(row.id);
   expect(cards).toHaveLength(1);
   expect(chat.wrapper!.findAllComponents(kind.component as any).some(card => card.element === cards[0].element)).toBe(true);
-  expect(kind.open(cards[0])).toBe(true);
+  await vi.waitFor(() => expect(kind.open(cards[0])).toBe(true));
   expect(other.cards(row.id)).toHaveLength(0);
   return { chat, other, row, card: cards[0], asked };
 }
