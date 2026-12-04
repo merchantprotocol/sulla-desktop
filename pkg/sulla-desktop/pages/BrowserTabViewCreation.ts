@@ -13,6 +13,7 @@ export type BrowserTabViewCreationFailure = 'create' | 'bounds' | 'navigate';
 
 export interface BrowserTabViewCreationPorts {
   tabId: string;
+  generation: string;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
   nextTick: () => Promise<unknown>;
   getBounds: () => BrowserTabViewBounds;
@@ -45,7 +46,7 @@ export class BrowserTabViewCreation {
     this.disposed = true;
     if (!this.created) return;
     this.created = false;
-    void this.ports.invoke('browser-tab-view:destroy', this.ports.tabId).catch(() => undefined);
+    void this.ports.invoke('browser-tab-view:destroy', this.ports.tabId, this.ports.generation).catch(() => undefined);
   }
 
   private async createView(): Promise<void> {
@@ -61,7 +62,7 @@ export class BrowserTabViewCreation {
         if (!url) return;
         this.ports.onContainerReady();
         this.createRequested = true;
-        await this.ports.invoke('browser-tab-view:create', this.ports.tabId, url, this.ports.getBounds());
+        await this.ports.invoke('browser-tab-view:create', this.ports.tabId, url, this.ports.getBounds(), this.ports.generation);
         if (this.disposed) return;
       } catch (error) {
         if (!this.disposed) this.ports.onError('create', error);
@@ -98,7 +99,7 @@ export class BrowserTabViewCreation {
       this.creation = null;
       if (this.disposed && this.createRequested) {
         this.createRequested = false;
-        await this.ports.invoke('browser-tab-view:destroy', this.ports.tabId).catch(() => undefined);
+        await this.ports.invoke('browser-tab-view:destroy', this.ports.tabId, this.ports.generation).catch(() => undefined);
       } else {
         this.createRequested = false;
       }

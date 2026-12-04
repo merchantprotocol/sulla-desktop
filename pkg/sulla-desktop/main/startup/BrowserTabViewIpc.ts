@@ -16,6 +16,9 @@ export function focusTabForOwner(setFocused: () => void, tabId: string | null, o
 /** WebContentsView-backed browser tabs: create, navigate, bounds, focus and script execution. */
 export class BrowserTabViewIpc implements MainProcessIpcStep {
   readonly name = 'browser-tab-views';
+  // A WeakMap keyed by the actual registry record distinguishes a fresh record
+  // that reuses the same public tab ID from an earlier renderer attachment.
+  private readonly rendererGenerations = new WeakMap<object, string>();
 
   async register(ctx: MainProcessIpcContext): Promise<void> {
     const { ipc } = ctx;
@@ -49,21 +52,29 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
     // ResizeObserver updates continue through 'browser-tab-view:set-bounds'.
     // This is the single entry point into the TabRegistry from the UI; agent
     // tools call tabRegistry.open() directly.
-    ipc.handle('browser-tab-view:create', async(event: Electron.IpcMainInvokeEvent, tabId: string, url: string, bounds: Electron.Rectangle) => {
+    ipc.handle('browser-tab-view:create', async(event: Electron.IpcMainInvokeEvent, tabId: string, url: string, bounds: Electron.Rectangle, generation: string) => {
       const owner = ownerWindow(event);
-      if (tabRegistry.get(tabId)) {
+      const existing = tabRegistry.get(tabId);
+      if (existing) {
         // Window custody authorizes attachment, not graph-session navigation.
         // Do not reopen as an unbound caller or change URL/owner/activation.
         assertOwner(event, tabId);
+        if (generation) this.rendererGenerations.set(existing, generation);
         tabViewManager.setBounds(tabId, bounds, owner);
         return;
       }
-      tabRegistry.open({ assetId: tabId, url, origin: 'user', ownerWindow: owner, bounds });
+      const record = tabRegistry.open({ assetId: tabId, url, origin: 'user', ownerWindow: owner, bounds });
+      if (generation) this.rendererGenerations.set(record, generation);
     });
 
-    ipc.handle('browser-tab-view:destroy', async(event: Electron.IpcMainInvokeEvent, tabId: string) => {
+    ipc.handle('browser-tab-view:destroy', async(event: Electron.IpcMainInvokeEvent, tabId: string, generation: string) => {
       assertOwner(event, tabId);
       if (tabViewManager.isTransferring(tabId)) return;
+      const record = tabRegistry.get(tabId);
+      if (!generation || !record || this.rendererGenerations.get(record) !== generation) {
+        console.debug(`[BrowserTabViewIpc] ignored stale renderer dispose tabId=${ tabId }`);
+        return;
+      }
       tabRegistry.close(tabId);
     });
 

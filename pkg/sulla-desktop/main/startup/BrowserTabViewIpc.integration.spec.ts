@@ -24,10 +24,12 @@ class BrowserAttachmentIntegration {
     const focus: unknown[] = [];
     const manager = {
       createView: () => undefined,
+      destroyView: () => undefined,
       ownsTab: (_id: string, window: unknown) => window === owner,
       getOwnerWindow: () => owner,
       setBounds: () => true,
       setFocusedTab: (id: unknown) => focus.push(id),
+      isTransferring: () => false,
       wakeView: () => undefined,
       overlays: { add: () => () => undefined },
       getWebContents: () => ({ loadURL: (url: string) => { navigations.push(url); return Promise.resolve(); } }),
@@ -63,6 +65,7 @@ class BrowserAttachmentIntegration {
     const ui = this.evaluate(visibility, state, '({ shouldShowView })');
     const creation = new BrowserTabViewCreation({
       tabId: 'graph-tab',
+      generation: 'graph-generation',
       invoke: (name, ...args) => invoke(name, ...args),
       nextTick: () => Promise.resolve(),
       getBounds: () => ({ x: 10, y: 20, width: 640, height: 500 }),
@@ -99,6 +102,56 @@ class BrowserAttachmentIntegration {
     await invoke('browser-tab-view:create', 'fresh-user', 'https://user.example/', {});
     assert.equal(registry.get('fresh-user').url, 'https://user.example/');
     assert.equal(registry.get('fresh-user').origin, 'user');
+
+    let staleDestroy: Promise<unknown> | undefined;
+    const oldAttachment = new BrowserTabViewCreation({
+      tabId: 'fresh-user',
+      generation: 'old-renderer-generation',
+      invoke: (channel, ...args) => {
+        const pending = invoke(channel, ...args);
+        if (channel === 'browser-tab-view:destroy') staleDestroy = pending;
+        return pending;
+      },
+      nextTick: () => Promise.resolve(),
+      getBounds: () => ({ x: 10, y: 20, width: 640, height: 500 }),
+      onContainerReady: () => undefined,
+      onCreated: () => undefined,
+      onError: () => undefined,
+    });
+    await oldAttachment.ensure('https://user.example/');
+    const oldRecord = registry.get('fresh-user');
+    assert.ok(oldRecord);
+    assert.equal(registry.close('fresh-user'), true);
+    const replacementRecord = registry.open({
+      assetId: 'fresh-user', url: 'https://replacement.example/', origin: 'user', ownerWindow: owner,
+    });
+    assert.notEqual(replacementRecord, oldRecord);
+
+    let replacementDestroy: Promise<unknown> | undefined;
+    const replacement = new BrowserTabViewCreation({
+      tabId: 'fresh-user',
+      generation: 'replacement-renderer-generation',
+      invoke: (channel, ...args) => {
+        const pending = invoke(channel, ...args);
+        if (channel === 'browser-tab-view:destroy') replacementDestroy = pending;
+        return pending;
+      },
+      nextTick: () => Promise.resolve(),
+      getBounds: () => ({ x: 10, y: 20, width: 640, height: 500 }),
+      onContainerReady: () => undefined,
+      onCreated: () => undefined,
+      onError: () => undefined,
+    });
+    await replacement.ensure('https://replacement.example/');
+    oldAttachment.dispose();
+    assert.ok(staleDestroy);
+    await staleDestroy;
+    // risk: a stale component dispose must not close a same-owner replacement with a reused tab ID.
+    assert.equal(registry.get('fresh-user'), replacementRecord);
+    replacement.dispose();
+    assert.ok(replacementDestroy);
+    await replacementDestroy;
+    assert.equal(registry.get('fresh-user'), null);
     assert.throws(() => registry.open({ assetId: 'graph-tab', url: 'https://attack.example/' }), /Browser tab is not available to this caller\./);
   }
 
@@ -175,10 +228,11 @@ class BrowserAttachmentIntegration {
     assert.notEqual(addressFormEnd, -1);
     const addressSubmitHandler = renderer.slice(addressFormStart, addressFormEnd).match(/@submit\.prevent="([^"]+)"/)?.[1];
     assert.equal(addressSubmitHandler, 'promote(); navigate()');
+    const normalizeUrlCode = renderer.slice(renderer.indexOf('function normalizeUrl('), renderer.indexOf('// Bounds updates are coalesced'));
     const boundsCode = renderer.slice(renderer.indexOf('function getViewBounds()'), renderer.indexOf('const browserViewCreation'));
-    const navigationCode = renderer.slice(renderer.indexOf('function normalizeUrl('), renderer.indexOf('// ── Preview tab'));
+    const navigationCode = renderer.slice(renderer.indexOf('function ensureView('), renderer.indexOf('// ── Preview tab'));
     const visibility = renderer.slice(renderer.indexOf('const shouldShowView = computed('), renderer.indexOf('// ── Lifecycle', renderer.indexOf('const shouldShowView = computed(')));
-    const ui = this.evaluate(`${boundsCode}\n${navigationCode}\n${visibility}`, state, '({ navigate, shouldShowView, sendBounds, getViewBounds })');
+    const ui = this.evaluate(`${normalizeUrlCode}\n${boundsCode}\n${navigationCode}\n${visibility}`, state, '({ navigate, shouldShowView, sendBounds, getViewBounds })');
     const submitted: string[] = [];
     const submitAddressBar = this.evaluate(
       `function submitAddressBar() { ${ addressSubmitHandler }; }`,
@@ -190,6 +244,7 @@ class BrowserAttachmentIntegration {
     );
     state.browserViewCreation = new BrowserTabViewCreation({
       tabId: 'cold-tab',
+      generation: 'cold-renderer-generation',
       invoke: (name, ...args) => invoke(name, ...args),
       nextTick: () => new Promise<void>(resolve => scheduledTicks.push(resolve)),
       getBounds: () => ui.getViewBounds(),
@@ -249,6 +304,7 @@ class BrowserAttachmentIntegration {
     let created = 0;
     const retry = new BrowserTabViewCreation({
       tabId: 'retry-tab',
+      generation: 'retry-renderer-generation',
       invoke: async channel => {
         if (channel === 'browser-tab-view:create' && attempts++ === 0) throw new Error('temporary create failure');
       },
@@ -274,6 +330,7 @@ class BrowserAttachmentIntegration {
     let mainOwnsView = false;
     const closing = new BrowserTabViewCreation({
       tabId: 'closing-tab',
+      generation: 'closing-renderer-generation',
       invoke: async channel => {
         if (channel === 'browser-tab-view:create') {
           events.push('create-start');
