@@ -157,8 +157,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     const record = question('stop-race-answer', 'stop-race-thread', { payload: { askerJobId: 'stop-race-job', askerTaskIndex: '0' } });
     await insert(record);
     await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('stop-race-chat','stop-race-thread','chat')");
+    // Migration 0155 projects this tasks payload into agent_job_tasks automatically.
     await db.query("INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES('stop-race-job','running',1,'[{\"threadId\":\"stop-race-thread\",\"status\":\"running\"}]'::jsonb)");
-    await db.query("INSERT INTO agent_job_tasks(job_id,task_index,task_status,thread_id) VALUES('stop-race-job',0,'running','stop-race-thread')");
     const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Saved before stop');
     await db.query("UPDATE agent_jobs SET status='stopped' WHERE job_id='stop-race-job'");
     await db.query("UPDATE agent_job_tasks SET task_status='stopped' WHERE job_id='stop-race-job' AND task_index=0");
@@ -294,8 +294,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     const record = question('completed-answer', 'completed-thread', { payload: { askerJobId: 'completed-job', askerTaskIndex: '0' } });
     await insert(record);
     await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('completed-chat','completed-thread','chat')");
+    // Migration 0155 projects this tasks payload into agent_job_tasks automatically.
     await db.query("INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES('completed-job','running',1,'[{\"threadId\":\"completed-thread\",\"status\":\"running\"}]'::jsonb)");
-    await db.query("INSERT INTO agent_job_tasks(job_id,task_index,task_status,thread_id) VALUES('completed-job',0,'running','completed-thread')");
     const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Saved answer');
     await db.query("UPDATE agent_jobs SET status='completed' WHERE job_id='completed-job'");
     await db.query("UPDATE agent_job_tasks SET task_status='completed' WHERE job_id='completed-job' AND task_index=0");
