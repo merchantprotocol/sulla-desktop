@@ -20,7 +20,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const PLAN_TTL_MS = 5 * 60 * 1000;
 const SAFE_IDENTIFIER = /^[a-z0-9][a-z0-9._:-]{0,127}$/i;
 
-type StorageCleanupRetentionCategory = 'agent-workspaces' | 'conversation-runtime';
+type StorageCleanupRetentionCategory = 'agent-workspaces';
 
 /** Shares one path-bearing inventory in memory across cleanup categories in the same pass. */
 export class StorageCleanupRetentionInventoryReader {
@@ -172,8 +172,7 @@ export class StorageCleanupRetentionAdapter implements StorageRetentionCategoryA
   }
 
   private categoryTargets(inventory: StorageCleanupInventory): StorageCleanupTarget[] {
-    const source = this.category === 'agent-workspaces' ? 'agent' : 'conversation-child';
-    return inventory.targets.filter(target => target.source === source);
+    return inventory.targets.filter(target => target.source === 'agent');
   }
 
   private isCompleteInventory(inventory: StorageCleanupInventory): boolean {

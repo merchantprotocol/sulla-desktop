@@ -105,7 +105,10 @@ export class StorageRetentionLifecycleRegistration implements LifecycleRegistrat
   private createService(): StorageRetentionService {
     const now = this.dependencies.now ?? (() => new Date());
     const cleanup = this.dependencies.cleanup ?? getStorageCleanupService();
-    const adapters = this.dependencies.adapters ?? this.createCleanupAdapters(cleanup, now);
+    // StorageCleanup owns proven agent worktrees; runtime owns conversation-runtime.
+    // Injected typed owners (including diagnostic-log-writer) join this closed set here,
+    // before StorageRetentionService starts and seals registration.
+    const adapters = [...this.createCleanupAdapters(cleanup, now), ...(this.dependencies.adapters ?? [])];
     return new StorageRetentionService({
       readDiskHealth: () => this.readDiskHealth(),
       repository: this.dependencies.repository ?? new JsonStorageRetentionStateRepository(),
@@ -124,7 +127,6 @@ export class StorageRetentionLifecycleRegistration implements LifecycleRegistrat
     const inventoryReader = new StorageCleanupRetentionInventoryReader(cleanup, now);
     return [
       new StorageCleanupRetentionAdapter('agent-workspaces', cleanup, inventoryReader, now),
-      new StorageCleanupRetentionAdapter('conversation-runtime', cleanup, inventoryReader, now),
     ];
   }
 }

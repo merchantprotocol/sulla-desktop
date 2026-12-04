@@ -84,6 +84,9 @@ export interface StorageRetentionCleanupSummary {
 
 export interface StorageRetentionCategoryRunReceipt {
   status: 'measured' | 'partial' | 'unknown' | 'failed' | 'skipped';
+  /** Typed measurement/execution source; omitted only when the category has no registered owner. */
+  adapterId?: string;
+  operation?: StorageRetentionOperation;
   usage?: StorageRetentionCategoryUsage;
   blockerCode?: string;
   cleanupStatus?: 'not-requested' | 'skipped' | 'completed' | 'partial' | 'failed';

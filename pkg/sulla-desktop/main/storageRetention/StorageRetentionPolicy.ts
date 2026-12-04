@@ -184,6 +184,9 @@ export class StorageRetentionReceiptValidator {
   private validateCategoryRun(value: unknown): StorageRetentionCategoryRunReceipt {
     if (!isRecord(value)
       || !['measured', 'partial', 'unknown', 'failed', 'skipped'].includes(String(value.status))
+      || (value.adapterId !== undefined && (typeof value.adapterId !== 'string' || !/^[a-z0-9][a-z0-9.-]{0,63}$/i.test(value.adapterId)))
+      || (value.operation !== undefined && !this.isOperation(value.operation))
+      || ((value.adapterId === undefined) !== (value.operation === undefined))
       || (value.blockerCode !== undefined && !isReasonCode(value.blockerCode))
       || (value.cleanupStatus !== undefined && !['not-requested', 'skipped', 'completed', 'partial', 'failed'].includes(String(value.cleanupStatus)))) {
       throw new Error('Invalid storage-retention category receipt');
@@ -193,6 +196,8 @@ export class StorageRetentionReceiptValidator {
     if (status === 'measured' && usage?.status !== 'measured') throw new Error('Invalid measured storage-retention usage');
     return {
       status,
+      ...(typeof value.adapterId === 'string' ? { adapterId: value.adapterId } : {}),
+      ...(value.operation ? { operation: value.operation as StorageRetentionOperation } : {}),
       ...(usage ? { usage } : {}),
       ...(value.blockerCode ? { blockerCode: value.blockerCode as string } : {}),
       ...(value.cleanupStatus ? { cleanupStatus: value.cleanupStatus as StorageRetentionCategoryRunReceipt['cleanupStatus'] } : {}),

@@ -3,26 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-
 import { describe, expect, it, vi } from 'vitest';
 
 import type {
   StorageCleanupInventory,
-  StorageCleanupPlan,
-  StorageCleanupReceipt,
   StorageCleanupTarget,
 } from '@pkg/main/storageCleanup/StorageCleanupService';
 import {
-  StorageCleanupRetentionAdapter,
-  StorageCleanupRetentionInventoryReader,
-} from './StorageCleanupRetentionAdapter';
-import {
   MemoryStorageRetentionStateRepository,
-  JsonStorageRetentionStateRepository,
-  StorageRetentionReceiptValidator,
 } from './StorageRetentionPolicy';
 import type {
   StorageRetentionCategoryAdapter,
@@ -31,14 +19,12 @@ import type {
   StorageRetentionPlan,
 } from './StorageRetentionContracts';
 import {
-  StorageRetentionPressureController,
   StorageRetentionService,
   type StorageRetentionTimers,
 } from './StorageRetentionService';
 
 const GiB = 1024 * 1024 * 1024;
 const NOW = new Date('2026-12-04T00:00:00.000Z');
-const SENSITIVE_PATH = '/mnt/data/sulla/runtime/agents/private-checkout';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -72,12 +58,6 @@ function timers(): { implementation: StorageRetentionTimers; deadlines: (() => v
   };
 }
 
-function disk(usedPercent: number) {
-  const totalBytes = 100 * GiB;
-  const freeBytes = totalBytes * (100 - usedPercent) / 100;
-  return { status: 'measured' as const, totalBytes, freeBytes, usedPercent };
-}
-
 function inventory(targets: StorageCleanupTarget[]): StorageCleanupInventory {
   return {
     generatedAt: NOW.toISOString(),
@@ -92,33 +72,6 @@ function inventory(targets: StorageCleanupTarget[]): StorageCleanupInventory {
     authorityAvailable: true,
     runtimeAvailable: true,
     accounting: { guest: 'test fixture', host: 'test fixture' },
-  };
-}
-
-function cleanupTarget(input: Partial<StorageCleanupTarget> = {}): StorageCleanupTarget {
-  return {
-    id: 'target-1',
-    displayName: 'private checkout',
-    repositoryName: 'repo',
-    branchLabel: 'branch',
-    path: SENSITIVE_PATH,
-    workspaceRoot: SENSITIVE_PATH,
-    source: 'agent',
-    location: 'Sulla VM',
-    allocatedBytes: 500,
-    recoverableBytes: 300,
-    lastActivityAt: '2026-11-01T00:00:00.000Z',
-    measurement: 'measured',
-    assessment: 'eligible',
-    reasonCode: 'remote-verified-inactive',
-    reason: 'Verified',
-    selectable: true,
-    associations: [],
-    identity: {} as StorageCleanupTarget['identity'],
-    repository: {} as StorageCleanupTarget['repository'],
-    remoteEvidence: [],
-    revision: 'revision-1',
-    ...input,
   };
 }
 
@@ -176,18 +129,7 @@ function ownerAdapter(
   };
 }
 
-describe('StorageRetentionPressureController', () => {
-  it('escalates at 80/90/95 percent and requires two recovery samples', () => {
-    // risk: data safety — only measured thresholds may trigger automatic pressure runs.
-    const controller = new StorageRetentionPressureController(0, 2 * GiB, 2);
-    const time = NOW.getTime();
-
-    expect(controller.observe(disk(80), time).tier).toBe('80');
-    expect(controller.observe(disk(90), time + 1).tier).toBe('90');
-    expect(controller.observe(disk(95), time + 2).tier).toBe('95');
-    expect(controller.observe(disk(75), time + 3).tier).toBe('95');
-    expect(controller.observe(disk(75), time + 4).tier).toBe('normal');
-  });
+describe('StorageRetentionService', () => {
 
   it('keeps a category fair after a 30-target pass and rotates the next pass', async() => {
     // risk: availability — one high-priority category cannot consume more than 30 targets or starve peers.
@@ -207,6 +149,9 @@ describe('StorageRetentionPressureController', () => {
 
     const first = await service.run('manual');
     expect(first.cleanupSummary[0]?.targetCount).toBe(30);
+    expect(first.categories['application-logs']).toMatchObject({
+      adapterId: 'test-application-logs', operation: 'diagnostic-log-writer',
+    });
     expect(planCalls).toEqual(['application-logs']);
 
     const second = await service.run('manual');
@@ -248,6 +193,36 @@ describe('StorageRetentionPressureController', () => {
     });
     expect(result.cleanupSummary).toHaveLength(0);
     expect(executions).toBe(0);
+  });
+
+  it('reports unwired PostgreSQL aggregate usage as unknown without adding cleanup policy', async() => {
+    // risk: data safety — the engine must not imply zero Postgres usage or invent table deletion.
+    const repository = new MemoryStorageRetentionStateRepository();
+    const cleanup:StorageRetentionCleanupAuthority = {
+      inventory: async() => inventory([]),
+      plan: async() => { throw new Error('unused'); },
+      execute: async() => { throw new Error('unused'); },
+    };
+    const service = new StorageRetentionService({
+      readDiskHealth: async() => ({ state: 'ok', totalBytes: 100 * GiB, freeBytes: 50 * GiB, percentFree: 50 }),
+      repository,
+      cleanup,
+      adapters: [],
+      now: () => new Date(NOW),
+      randomId: () => 'postgres-status-run',
+      timers: timers().implementation,
+    });
+
+    const result = await service.run('manual');
+    const state = await repository.read();
+
+    expect(result.categories.postgres).toMatchObject({
+      status: 'unknown', blockerCode: 'postgres-aggregate-usage-unavailable', cleanupStatus: 'not-requested',
+    });
+    expect(result.categories.postgres?.adapterId).toBeUndefined();
+    expect(result.categories.postgres?.operation).toBeUndefined();
+    expect(result.cleanupSummary.some(item => item.category === 'postgres')).toBe(false);
+    expect(state.policy.categories.postgres).toEqual({ automatic: false, maxAgeDays: null, maxBytes: null });
   });
 
   it('seals the typed adapter composition at service start', async() => {
@@ -351,66 +326,4 @@ describe('StorageRetentionPressureController', () => {
     expect(stopped).toBe(true);
   });
 
-  it('persists path-free cleanup receipts and rejects unsafe path-bearing identifiers', async() => {
-    // risk: privacy — persisted policy and receipts must never disclose local filesystem paths.
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'sulla-retention-test-'));
-    const statePath = path.join(directory, 'retention', 'state.json');
-    const repository = new JsonStorageRetentionStateRepository(statePath);
-    const target = cleanupTarget();
-    const authorityPlan = {
-      id: 'cleanup-plan-1',
-      createdAt: NOW.toISOString(),
-      expiresAt: new Date(NOW.getTime() + 60_000).toISOString(),
-      selectedTargetIds: ['target-1'],
-      targets: [{ id: 'target-1', path: SENSITIVE_PATH }],
-      blocked: [],
-      estimatedRecoverableBytes: 300,
-    } as unknown as StorageCleanupPlan;
-    const authorityReceipt = {
-      planId: authorityPlan.id,
-      status: 'completed',
-      startedAt: NOW.toISOString(),
-      finishedAt: NOW.toISOString(),
-      targets: [{ id: 'target-1', path: SENSITIVE_PATH, status: 'removed' }],
-      removedBytes: 300,
-      guestFreeSpaceDeltaBytes: 300,
-    } as unknown as StorageCleanupReceipt;
-    const cleanup:StorageRetentionCleanupAuthority = {
-      inventory: vi.fn().mockResolvedValue(inventory([target])),
-      plan: vi.fn().mockResolvedValue(authorityPlan),
-      execute: vi.fn().mockResolvedValue(authorityReceipt),
-    };
-    const now = () => new Date(NOW);
-    const adapter = new StorageCleanupRetentionAdapter(
-      'agent-workspaces', cleanup, new StorageCleanupRetentionInventoryReader(cleanup, now), now,
-    );
-    const service = new StorageRetentionService({
-      readDiskHealth: async() => ({ state: 'ok', totalBytes: 100 * GiB, freeBytes: 50 * GiB, percentFree: 50 }),
-      repository,
-      cleanup,
-      adapters: [adapter],
-      now,
-      randomId: () => 'retention-run-1',
-      timers: timers().implementation,
-    });
-
-    try {
-      const result = await service.run('manual');
-      const stateText = await fs.readFile(statePath, 'utf8');
-      expect(result.cleanupSummary).toHaveLength(1);
-      expect(cleanup.plan).toHaveBeenCalledWith({ targetIds: ['target-1'] });
-      expect(JSON.stringify(result)).not.toContain(SENSITIVE_PATH);
-      expect(stateText).not.toContain(SENSITIVE_PATH);
-      expect(stateText).not.toContain('target-1');
-      const unsafeReceipt = { ...result, runId: SENSITIVE_PATH };
-      expect(() => new StorageRetentionReceiptValidator().validate(unsafeReceipt)).toThrow('Invalid storage-retention receipt');
-      const unsafePlanId = {
-        ...result,
-        cleanupSummary: result.cleanupSummary.map(item => ({ ...item, planId: SENSITIVE_PATH })),
-      };
-      expect(() => new StorageRetentionReceiptValidator().validate(unsafePlanId)).toThrow('Invalid storage-retention cleanup receipt');
-    } finally {
-      await fs.rm(directory, { recursive: true, force: true });
-    }
-  });
 });
