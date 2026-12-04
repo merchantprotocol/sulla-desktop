@@ -60,7 +60,7 @@ export class DecisionAnswerRepository {
       INSERT INTO conversation_messages(id,conversation_id,role,content,kind,position,payload,created_at,updated_at)
       SELECT $15,origin.id,'user',$5,'user',
         COALESCE((SELECT MAX(position)+1 FROM conversation_messages WHERE conversation_id=origin.id),0),
-        jsonb_build_object('id',$16,'kind','user','text',$5,'createdAt',(EXTRACT(EPOCH FROM NOW())*1000)::bigint),NOW(),NOW()
+        jsonb_build_object('id',$16::text,'kind','user','text',$5::text,'createdAt',(EXTRACT(EPOCH FROM NOW())*1000)::bigint),NOW(),NOW()
       FROM chosen
       JOIN LATERAL (SELECT h.id FROM conversation_history h WHERE h.type='chat' AND (h.id=$2 OR h.thread_id=$2) AND h.deleted_at IS NULL
         ORDER BY (h.type='chat') DESC,(h.source IS DISTINCT FROM 'thread-placeholder') DESC,h.last_active_at DESC NULLS LAST LIMIT 1) origin ON TRUE
