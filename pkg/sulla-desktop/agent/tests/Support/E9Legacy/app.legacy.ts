@@ -485,7 +485,10 @@ export function createApp(db: Database, config: VaultConfig, options: { localAut
     await localAuthority.executeStream(request.body, identity.serviceId, identity.token, {
       start: (status, headers) => { response.status(status); for (const [name, value] of Object.entries(headers)) response.setHeader(name, value); response.flushHeaders(); },
       write: chunk => response.write(chunk),
-      onceDrain: callback => response.once('drain', callback),
+      onceDrain: callback => {
+        response.once('drain', callback);
+        return () => { response.removeListener('drain', callback) };
+      },
       end: () => response.end(),
       destroy: error => response.destroy(error),
       onAbort: callback => response.once('close', callback),

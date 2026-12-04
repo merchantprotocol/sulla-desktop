@@ -17,6 +17,7 @@ async function fixture() {
   service.deliveringDecisionThreads = new Set();
   service.retryDecisionAnswers = vi.fn(() => Promise.resolve());
   service.restartResumeCheckin = vi.fn(() => Promise.resolve(null));
+  service.parentLifecycleNotices = { recover: vi.fn(() => Promise.resolve()) };
   service.emitMessage = vi.fn();
   service.executeReadyTurn = vi.fn(() => Promise.resolve('accepted'));
   return service;

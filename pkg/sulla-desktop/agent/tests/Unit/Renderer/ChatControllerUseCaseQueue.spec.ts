@@ -75,7 +75,7 @@ describe('ChatController human queue routing', () => {
     const controller = new ChatController();
     controller.setSendHandler((_text, _attachments, options) => controller.markHumanSendQueued(options!.sendId!));
 
-    controller.send('ask analyst', [], { agentId: 'analyst', useCaseIntent: { type: 'agent', slug: 'analyst' } });
+    controller.send('ask analyst', [], { agentId: 'analyst', useCaseIntent: { type: 'agent', slug: 'analyst', title: 'Ask analyst' } });
 
     expect(controller.visibleQueue.value).toMatchObject([
       { text: 'ask analyst', route: 'new_turn', deliveryStatus: 'pending', agentId: 'analyst' },

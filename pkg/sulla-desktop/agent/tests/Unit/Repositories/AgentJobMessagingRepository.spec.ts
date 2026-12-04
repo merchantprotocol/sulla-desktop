@@ -138,7 +138,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const holderDeliveries: Array<{ jobId?: string; taskIndex?: number; message: string }> = [];
     const parkQuestionAsker = vi.fn(async() => false);
     const holderDelivery: DecisionHolderDelivery = {
-      sendJob: async(input) => {
+      sendJob: async(input: Parameters<DecisionHolderDelivery['sendJob']>[0]) => {
         holderDeliveries.push({ jobId: input.jobId, taskIndex: input.taskIndex, message: input.message });
         return { successBoolean: true, responseString: JSON.stringify({ queuedForNextBoundary: 1 }) };
       },

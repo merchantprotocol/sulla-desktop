@@ -36,7 +36,7 @@ async function harness() {
   vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue({ neverUse: [] } as any);
   const service = Object.create(BackendGraphWebSocketService.prototype) as any;
   const sent: any[] = [];
-  Object.assign(service, { runLocationResolver: { resolve: () => 'container' }, activeAborts: new Map(), resumeContexts: new Map(), conversationContainers: new Map(), wsService: { send: (_channel: string, msg: any) => { sent.push(msg); return true } } });
+  Object.assign(service, { runLocationResolver: { resolve: () => 'container' }, activeAborts: new Map(), activeCompletionConsumptions: new Map(), resumeContexts: new Map(), conversationContainers: new Map(), wsService: { send: (_channel: string, msg: any) => { sent.push(msg); return true } } });
   return { service, state, graph, sent, providerInfo };
 }
 

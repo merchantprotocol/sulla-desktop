@@ -53,7 +53,7 @@ vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() =>
 
 const binding = { podId: 'sulla-agent-clock-0', subject: 'owner', agentId: 'agent', threadId: 'thread', jobId: 'clock',
   taskIndex: 0, deviceId: 'device', workspacePath: '/fixture/work' };
-const state = { metadata: { agentId: 'agent', threadId: 'thread', deviceId: 'device', userId: 'owner',
+const state = { messages: [], metadata: { agentId: 'agent', threadId: 'thread', deviceId: 'device', userId: 'owner',
   allowedToolNames: ['meta/ping', 'clerk_get_user'] } } as BaseThreadState;
 const key = deriveCapabilitySigningKey('fixture-desktop');
 const host = getMCPServerHost();

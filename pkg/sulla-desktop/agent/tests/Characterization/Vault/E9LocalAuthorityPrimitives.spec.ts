@@ -264,7 +264,7 @@ describe('E9 localAuthority gates that need no database (legacy == current)', ()
     await E9DualRun.same(E9DualRun.script([
       ...cases.map(([name, input]) => [`execute ${ name }`, (authority: Authority) => authority.execute(input as never, 'broker', E9_TOKENS.broker)] as [string, (authority: Authority) => unknown]),
       ['execute wrong broker token', authority => authority.execute(request as never, 'broker', E9_TOKENS.files)],
-      ['stream locked', authority => authority.executeStream(request as never, 'broker', E9_TOKENS.broker, { start() {}, write: () => true, onceDrain() {}, end() {}, destroy() {}, onAbort() {} })],
+      ['stream locked', authority => authority.executeStream(request as never, 'broker', E9_TOKENS.broker, { start() {}, write: () => true, onceDrain() {}, reserveResponseBytes: () => true, end() {}, destroy() {}, onAbort() {} })],
       ['list items bad claims', authority => authority.listBrokerItems({ sub: 'x' } as never, 'broker', E9_TOKENS.broker)],
       ['list items locked', authority => authority.listBrokerItems(claims as never, 'broker', E9_TOKENS.broker)],
       ['list items wrong token', authority => authority.listBrokerItems(claims as never, 'files', E9_TOKENS.broker)],

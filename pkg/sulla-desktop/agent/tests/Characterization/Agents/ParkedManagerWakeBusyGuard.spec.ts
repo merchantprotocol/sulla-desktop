@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 
 import { TestDatabase } from '../../Support/TestDatabase';
 import { AbortService } from '../../../services/AbortService';
+import { AgentOrchestratorMessageFormatter } from '../../../services/AgentOrchestratorMessageFormatter';
 
 // dispatchToAgent bails out before any of this if the model provider looks
 // uninitialized (it waits up to 60s on the real service). Neither test below
@@ -76,6 +77,8 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     instance.readinessWaits = new Map();
     instance.dispatchedRuns = new Set();
     (instance as any).activeAborts = new Map();
+    (instance as any).activeCompletionConsumptions = new Map();
+    (instance as any).orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
     (instance as any).resumeContexts = new Map();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;

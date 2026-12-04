@@ -96,9 +96,9 @@ describe('VaultAvailabilityGate', () => {
     health.record('unreachable', 0);
     vi.useFakeTimers();
     const start = Date.now();
-    const pending = gate.waitUntilAvailable();
+    const unavailable = expect(gate.waitUntilAvailable()).rejects.toMatchObject({ name: 'VaultUnavailableError' });
     await vi.runAllTimersAsync();
-    await expect(pending).rejects.toMatchObject({ name: 'VaultUnavailableError' });
+    await unavailable;
     expect(Date.now() - start).toBeLessThanOrEqual(50);
     expect(health.failureSince(0)).toBe('unreachable');
   });
@@ -141,9 +141,9 @@ describe('VaultAvailabilityGate', () => {
       probe as unknown as NonNullable<ConstructorParameters<typeof VaultAvailabilityGate>[3]>);
 
     vi.useFakeTimers();
-    const unavailable = gate.waitUntilAvailable();
+    const unavailable = expect(gate.waitUntilAvailable()).rejects.toMatchObject({ name: 'VaultUnavailableError' });
     await vi.runAllTimersAsync();
-    await expect(unavailable).rejects.toMatchObject({ name: 'VaultUnavailableError' });
+    await unavailable;
     available = true;
     await expect(gate.waitUntilAvailable()).resolves.toBe(true);
     expect(health.failureSince(0)).toBeUndefined();

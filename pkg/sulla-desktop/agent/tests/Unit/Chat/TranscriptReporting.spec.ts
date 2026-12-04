@@ -244,6 +244,7 @@ it('ignores an old page if the active thread changes while loading', async() => 
   let finishPage!: (data: unknown) => void;
   vi.mocked(ipcRenderer.invoke).mockImplementation((...args) => {
     const [channel] = args;
+    if (channel === 'decisions:list') return Promise.resolve([]);
     if (channel === 'chat-messages:message-count') return Promise.resolve({ success: true, count: 5 });
     if (channel === 'chat-messages:load-before') return new Promise(resolve => { finishPage = resolve; });
     return Promise.resolve(undefined);

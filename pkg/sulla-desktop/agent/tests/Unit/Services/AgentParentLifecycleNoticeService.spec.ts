@@ -160,8 +160,8 @@ function stateHarness(jobs: AgentJob[], now = 5_000) {
 }
 function makeInbox(repository: MemoryAgentInboxRepository, delivery: RecordingDelivery): AgentInbox {
   return new AgentInbox(repository, {
-    isRunning: target => delivery.isRunning(target),
-    wake: (target, batch, entries, context) => delivery.wake(target, batch, entries, context),
+    isRunning: () => delivery.isRunning(),
+    wake: (target, batch, entries) => delivery.wake(target, batch, entries),
     canWake: (target, entries) => delivery.canWake(target, entries),
   }, undefined, 8, 30_000);
 }
