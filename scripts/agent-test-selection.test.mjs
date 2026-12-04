@@ -5,8 +5,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AgentTestChangeClassifier } from './agent-test-selection.mjs';
+import { PerPrTestRunner } from './test-pr.mjs';
 
 const classifier = new AgentTestChangeClassifier();
+
+test('shared test infrastructure keeps only changed agent unit specs in the 60-second PR lane', () => { // risk: CI budget and regression coverage
+  const runner = new PerPrTestRunner({ processRunner: {}, selector: {}, clock: { now: () => 0 }, output: {}, vitestArgs: [] });
+  const unitSpec = 'pkg/sulla-desktop/agent/tests/Unit/Services/Example.spec.ts';
+  const selection = runner.createSelection([
+    'pkg/sulla-desktop/agent/tests/Support/Example.ts',
+    unitSpec,
+    'pkg/sulla-desktop/agent/tests/Characterization/Example.spec.ts',
+    'pkg/sulla-desktop/agent/tests/Feature/Example.spec.ts',
+    'pkg/sulla-desktop/main/Example.spec.ts',
+  ]);
+
+  assert.equal(selection.mode, 'smoke');
+  assert.deepEqual(selection.testFiles, [...PerPrTestRunner.smokeSpecs, unitSpec]);
+  assert.deepEqual(selection.args, ['run', '--config', 'vitest.agent.config.mts', ...selection.testFiles]);
+});
+
+test('ordinary spec changes continue through Vitest related-file selection', () => { // risk: changed-file test coverage
+  const runner = new PerPrTestRunner({ processRunner: {}, selector: {}, clock: { now: () => 0 }, output: {}, vitestArgs: [] });
+  const files = ['pkg/sulla-desktop/agent/services/Example.ts', 'pkg/sulla-desktop/agent/tests/Unit/Example.spec.ts'];
+  const selection = runner.createSelection(files);
+
+  assert.equal(selection.mode, 'related');
+  assert.deepEqual(selection.testFiles, [files[1]]);
+  assert.deepEqual(selection.args, ['related', ...files, '--run', '--config', 'vitest.agent.config.mts']);
+});
 
 test('renderer and documentation changes avoid the expensive agent job', () => { // risk: CI budget
   assert.deepEqual(classifier.classify(['docs/testing.md', 'pkg/rancher-desktop/pages/Home.vue']), {
