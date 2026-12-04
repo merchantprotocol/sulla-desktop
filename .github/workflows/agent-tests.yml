@@ -84,7 +84,7 @@ jobs:
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
       - name: Agent shard telemetry regression specs
         if: env.WRITE_BASELINE == 'false'
-        run: node --test scripts/pr-shard-telemetry.test.mjs
+        run: node --test scripts/pr-shard-telemetry.test.mjs scripts/agent-related-plan.test.mjs
       - name: Type-check agent runtime graph
         id: typecheck-agent
         if: env.WRITE_BASELINE == 'false'
@@ -273,8 +273,6 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
-      - name: Regression specs for related routing
-        run: node --test scripts/agent-related-plan.test.mjs
       - name: Resolve same-SHA related inventory
         id: plan
         env:

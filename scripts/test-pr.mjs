@@ -194,6 +194,9 @@ export class PerPrTestRunner {
       this.output.log(`::notice title=PR-test-selection::shard=${ this.shard } testFileCount=${ selection.testFiles.length } testFileListSizeBytes=${ Buffer.byteLength(selection.testFiles.join('\n')) } changedFileCount=${ files.length } changedFileListSizeBytes=${ Buffer.byteLength(files.join('\n')) } selectionMode=${ selection.mode } selectionSource=${ selection.source ?? 'related-files' }`);
       const proofDelay = Number.parseInt(process.env.TEST_PR_BUDGET_PROOF_DELAY_MS ?? '0', 10);
       if (proofDelay > 0) await this.runPhase('budget-proof-delay', () => this.processRunner.run(process.execPath, ['-e', `setTimeout(() => {}, ${ proofDelay })`], deadline), started, deadline);
+      if (selection.mode === 'direct' && selection.testFiles.length === 0) {
+        this.output.log(`::notice title=PR-test-overflow-empty-direct::shard=${this.shard} capped=0 fullRequired=true`);
+      }
       if (files.length > 0 && (selection.mode !== 'direct' || selection.testFiles.length > 0)) {
         this.output.log(selection.mode === 'direct' ? 'Running changed and depth-one direct-importer specs.'
           : selection.mode === 'smoke'

@@ -41,8 +41,9 @@ class RelatedAgentCi {
     if (plan.route === 'overflow') {
       console.log(`::notice title=PR-test-overflow::related=${plan.related.length} changedSpecs=${plan.eligibleChangedCount} capped=${plan.direct.length} overflow=${plan.related.length - plan.direct.length}`);
     }
+    const manifest = AgentRelatedPlan.serialize(plan);
     AgentRelatedPlan.output('route', plan.route);
-    AgentRelatedPlan.output('manifest', JSON.stringify(plan));
+    AgentRelatedPlan.output('manifest', manifest);
   }
 
   runFull() {

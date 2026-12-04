@@ -4,12 +4,15 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { createVitest } from 'vitest/node';
 import { AgentRelatedPlan } from './agent-related-plan.mjs';
+import { PerPrTestRunner } from './test-pr.mjs';
 
 class InventoryFixture {
   constructor() {
@@ -90,4 +93,76 @@ test('required aggregate rejects missing, failed, stale or different overflow re
   assert.throws(() => AgentRelatedPlan.parse(JSON.stringify(plan), 'f'.repeat(40)), /different commit/);
   const small = await AgentRelatedPlan.create(fixture.make(18, 3));
   AgentRelatedPlan.requireSuccess({ ...good, plan: small, fullResult: 'skipped', covered: '' });
+});
+
+test('pinned Vitest executable cannot succeed on a direct-lane reporter mismatch', async() => {
+  // risk: an ignored reporter exception would greenlight a different suite inventory
+  const root = await mkdtemp(join(tmpdir(), 'sulla-overflow-cli-'));
+  const marker = join(root, 'executed.txt');
+  const sha = 'c'.repeat(40);
+  try {
+    await writeFile(join(root, 'vitest.config.mjs'), 'export default {test:{globals:true}};');
+    await writeFile(join(root, 'good.spec.ts'),
+      'import { writeFileSync } from "node:fs"; test("runs", () => { writeFileSync("executed.txt", "ran"); });');
+    const related = ['good.spec.ts', ...Array.from({ length: 120 }, (_, i) => `missing${i}.spec.ts`)];
+    const vitest = fileURLToPath(new URL('../node_modules/vitest/vitest.mjs', import.meta.url));
+    const reporter = fileURLToPath(new URL('./pr-shard-telemetry.mjs', import.meta.url));
+    const run = direct => spawnSync(process.execPath, [vitest, 'run', '--config', 'vitest.config.mjs',
+      `--reporter=${reporter}`, 'good.spec.ts'], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: { ...process.env, GITHUB_SHA: sha, SULLA_AGENT_TEST_LANE: 'direct',
+        SULLA_AGENT_TEST_PLAN: AgentRelatedPlan.serialize({ sha, route: 'overflow', related, direct }) },
+    });
+    const mismatch = run(['missing0.spec.ts']);
+    assert.equal(mismatch.status, 1, mismatch.error?.message ?? mismatch.stderr);
+    assert.match(mismatch.stderr + mismatch.stdout, /evaluated a different agent-test selection/);
+    await assert.rejects(readFile(marker), { code: 'ENOENT' });
+    const matched = run(['good.spec.ts']);
+    assert.equal(matched.status, 0, matched.error?.message ?? matched.stderr);
+    assert.equal(await readFile(marker, 'utf8'), 'ran');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('empty direct lane reports that full coverage is required without invoking Vitest', async() => {
+  // risk: an empty explicit filter would cause an unfiltered run
+  const fixture = new InventoryFixture();
+  const input = fixture.make(121, 0);
+  const plan = await AgentRelatedPlan.create({ ...input, imports: { read: async() => [] } });
+  assert.deepEqual(plan.direct, []);
+  const beforePlan = process.env.SULLA_AGENT_TEST_PLAN;
+  const beforeSha = process.env.GITHUB_SHA;
+  const beforeExit = process.exitCode;
+  const calls = [];
+  const notices = [];
+  try {
+    process.env.SULLA_AGENT_TEST_PLAN = AgentRelatedPlan.serialize(plan);
+    process.env.GITHUB_SHA = fixture.sha;
+    await new PerPrTestRunner({
+      selector: { select: async() => input.changed },
+      vitestArgs: ['--shard=1/4'],
+      processRunner: { run: async(command) => { calls.push(command) } },
+      output: { log: value => notices.push(value), error: value => { throw new Error(value) } },
+    }).run();
+    assert.deepEqual(calls, ['node']);
+    assert(notices.some(line => line.includes('capped=0 fullRequired=true')));
+  } finally {
+    if (beforePlan === undefined) delete process.env.SULLA_AGENT_TEST_PLAN;
+    else process.env.SULLA_AGENT_TEST_PLAN = beforePlan;
+    if (beforeSha === undefined) delete process.env.GITHUB_SHA;
+    else process.env.GITHUB_SHA = beforeSha;
+    process.exitCode = beforeExit;
+  }
+});
+
+test('oversize transport fails rather than shortening test inventory', () => {
+  // risk: truncated cross-job transport can silently omit related tests
+  const fixture = new InventoryFixture();
+  const large = { sha: fixture.sha, route: 'overflow',
+    related: Array.from({ length: 700 }, (_, i) => `${'a'.repeat(100)}${i}.spec.ts`), direct: [] };
+  assert.throws(() => AgentRelatedPlan.serialize(large), /transport limit; no tests were truncated/);
+  assert.equal(large.related.length, 700);
 });

@@ -25,6 +25,9 @@ export class DirectTestImports {
 
 export class AgentRelatedPlan {
   static limit = 120;
+  // Linux permits 128 KiB per argv/env string on 4 KiB-page runners;
+  // GitHub permits 1 MiB (UTF-16) per job's total outputs.
+  static manifestByteLimit = 64 * 1024;
 
   static repositoryPath(root, moduleId) {
     const path = relative(root, moduleId).replace(/\\/g, '/');
@@ -56,6 +59,14 @@ export class AgentRelatedPlan {
       }
     }));
     return { sha, route: 'overflow', related, direct: direct.sort(), eligibleChangedCount: eligibleChanged.length };
+  }
+
+  static serialize(plan) {
+    const serialized = JSON.stringify(plan);
+    if (Buffer.byteLength(serialized) > this.manifestByteLimit) {
+      throw new Error('Agent-test inventory exceeds the CI transport limit; no tests were truncated');
+    }
+    return serialized;
   }
 
   static parse(serialized, expectedSha) {
