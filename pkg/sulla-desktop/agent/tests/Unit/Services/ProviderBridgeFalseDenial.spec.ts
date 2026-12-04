@@ -117,7 +117,7 @@ describe('provider bridge request correlation', () => {
       accountId: 'acct-1',
       authorize,
       broker,
-      logTiming: message => timings.push(message),
+      logTiming: (message: string) => timings.push(message),
     } as unknown as ProviderCliBridgeOptions);
     leases.push(lease);
 
