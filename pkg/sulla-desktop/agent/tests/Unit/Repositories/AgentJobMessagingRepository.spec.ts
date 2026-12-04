@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import '../../Support/TestHomeEnv';
+
 import { randomUUID } from 'node:crypto';
 
 import { PostgresConnection } from '@sulla/foundation/postgres';
@@ -16,6 +18,11 @@ import { DecisionHolderNotifier, type DecisionHolderDelivery } from '../../../se
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import { BlockerDecisionPublisher } from '../../../services/BlockerDecisionPublisher';
 import { TestDatabase } from '../../Support/TestDatabase';
+
+vi.mock('electron', () => {
+  const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
+  return { default: { app }, app, safeStorage: {} };
+});
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
