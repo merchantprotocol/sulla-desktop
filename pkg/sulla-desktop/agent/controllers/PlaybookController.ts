@@ -62,7 +62,7 @@ const ORCHESTRATOR_REENTRY_MAX_MS = parseInt(
   process.env.SULLA_ORCHESTRATOR_REENTRY_MAX_MS || '300000', 10, // 5 min hard cap
 );
 
-import { throwIfAborted } from '../services/AbortService';
+import { isAbortSignal, throwIfAborted } from '../services/AbortService';
 import { LiveWriterRegistry } from '../services/LiveWriterRegistry';
 import { RunActivity } from '../services/RunActivity';
 import { isSingletonWorkflow, workflowConcurrencyLimit } from '../workflow/workflowConcurrency';
@@ -280,18 +280,21 @@ export class PlaybookController<TState = any> {
    */
   resumeFromHumanDecision(state: TState, executionId: string, decisionId: string): boolean {
     if (!this.waitsOnHumanDecision(state, executionId, decisionId)) return false;
+    const runAbort = this.captureRunAbort(state);
+    if (runAbort.signal?.aborted) return false;
     if (this.isProcessingPlaybook) {
       this.humanDecisionResumeQueued = true;
       this._continuationQueued = true;
       return true;
     }
     setImmediate(() => {
+      if (runAbort.signal?.aborted) return;
       if (this.isProcessingPlaybook) {
         this.humanDecisionResumeQueued = true;
         this._continuationQueued = true;
         return;
       }
-      this.processWorkflowPlaybook(state).catch(error => console.error('[PlaybookController] Resume from human decision failed:', error));
+      this.processWorkflowPlaybook(state, runAbort).catch(error => console.error('[PlaybookController] Resume from human decision failed:', error));
     });
     return true;
   }
@@ -301,7 +304,7 @@ export class PlaybookController<TState = any> {
    * on. 'waiting' keeps the workflow paused (another chat message is not the
    * answer); 'resumed' means the answer was applied exactly once.
    */
-  private async consumeHumanInputWait(state: TState): Promise<'none' | 'waiting' | 'resumed'> {
+  private async consumeHumanInputWait(state: TState, signal: AbortSignal | undefined): Promise<'none' | 'waiting' | 'resumed'> {
     const active: WorkflowPlaybookState | undefined = (state as any).metadata?.activeWorkflow;
     const wait = active?.humanInputWait;
     if (!active || !wait) return 'none';
@@ -309,6 +312,7 @@ export class PlaybookController<TState = any> {
     this.consumingDecisions.add(wait.decisionId);
     let answer: string | undefined;
     try { answer = await this.humanInput.answer(wait.decisionId) } finally { this.consumingDecisions.delete(wait.decisionId) }
+    throwIfAborted(signal);
     if (answer === undefined) return 'waiting';
     if (active.humanInputWait?.decisionId !== wait.decisionId) return 'waiting';
     // Clear before acting, so a second re-entry can never apply the same answer again.
@@ -406,7 +410,14 @@ export class PlaybookController<TState = any> {
 
   // ─── Public API ─────────────────────────────────────────────────
 
-  async processWorkflowPlaybook(state: TState): Promise<TState> {
+  private captureRunAbort(state: TState): { readonly signal: AbortSignal | undefined } {
+    const abort = (state as any).metadata?.options?.abort;
+    return { signal: isAbortSignal(abort) ? abort : abort?.signal };
+  }
+
+  async processWorkflowPlaybook(state: TState, runAbort = this.captureRunAbort(state)): Promise<TState> {
+    const { signal } = runAbort;
+    throwIfAborted(signal);
     this.isProcessingPlaybook = true;
 
     // Scope the workflow routing metadata for the entire playbook walk.
@@ -421,8 +432,11 @@ export class PlaybookController<TState = any> {
     (state as any).metadata.workflowParentChannel = (state as any).metadata?.wsChannel || 'sulla-desktop';
 
     try {
-      return await this._processWorkflowPlaybookInner(state);
+      const result = await this._processWorkflowPlaybookInner(state, signal);
+      throwIfAborted(signal);
+      return result;
     } catch (error) {
+      throwIfAborted(signal);
       if (!(error instanceof WorkflowLeaseLostError)) throw error;
       const active = (state as any).metadata?.activeWorkflow;
       if (active?.status === 'running') {
@@ -445,11 +459,12 @@ export class PlaybookController<TState = any> {
         const resumeQueued = this.humanDecisionResumeQueued;
         this.humanDecisionResumeQueued = false;
         const hasUndrained = resumeQueued || this.pendingCompletions.length > 0 || this.pendingFailures.length > 0 || this.pendingEscalations.length > 0;
-        if (hasUndrained) {
+        if (hasUndrained && !signal?.aborted) {
           console.log('[PlaybookController] Draining queued continuation after processWorkflowPlaybook unlock');
           setImmediate(async() => {
+            if (signal?.aborted) return;
             try {
-              await this.processWorkflowPlaybook(state);
+              await this.processWorkflowPlaybook(state, runAbort);
             } catch (err) {
               console.error('[PlaybookController] Queued continuation failed:', err);
             }
@@ -461,7 +476,16 @@ export class PlaybookController<TState = any> {
 
   // ─── Inner Walker ───────────────────────────────────────────────
 
-  private async _processWorkflowPlaybookInner(state: TState): Promise<TState> {
+  private async _processWorkflowPlaybookInner(state: TState, signal: AbortSignal | undefined): Promise<TState> {
+    // Reentry belongs to this walk even if a new graph turn has replaced metadata.options.abort.
+    const reenterGraph = () => {
+      throwIfAborted(signal);
+      return this.graph.execute(state, this.graph.getEntryPoint() || undefined, {
+        maxIterations: 1000000,
+        _isPlaybookReentry: true,
+        runAbort: { signal },
+      });
+    };
     const meta = (state as any).metadata;
     const playbook: WorkflowPlaybookState | undefined = meta?.activeWorkflow;
 
@@ -475,6 +499,7 @@ export class PlaybookController<TState = any> {
     // Renew independently of frontier progress: a single node may take minutes.
     // Ownership is local to this controller, never inherited from a checkpoint.
     await this.ensureWorkflowLease(state, playbook);
+    throwIfAborted(signal);
 
     // External stop/pause request via `sulla meta/stop_workflow` or
     // `sulla meta/pause_workflow`. Cooperative — we read Redis flags
@@ -486,6 +511,7 @@ export class PlaybookController<TState = any> {
         const { pauseKey } = await import('../tools/workflow/pause_workflow');
 
         const stopReason = await redisClient.get(stopKey(playbook.executionId));
+        throwIfAborted(signal);
         if (stopReason) {
           console.log(`[PlaybookController] External stop requested for ${ playbook.executionId }: ${ stopReason }`);
           playbookLog('external_stop', { reason: stopReason, workflowId: playbook.workflowId, executionId: playbook.executionId });
@@ -497,6 +523,7 @@ export class PlaybookController<TState = any> {
         }
 
         const pauseReason = await redisClient.get(pauseKey(playbook.executionId));
+        throwIfAborted(signal);
         if (pauseReason) {
           console.log(`[PlaybookController] External pause requested for ${ playbook.executionId }: ${ pauseReason }`);
           playbookLog('external_pause', { reason: pauseReason, workflowId: playbook.workflowId, executionId: playbook.executionId });
@@ -507,6 +534,7 @@ export class PlaybookController<TState = any> {
           return state;
         }
       } catch (err) {
+        throwIfAborted(signal);
         // Redis flakiness shouldn't crash the workflow — just log and continue.
         console.warn('[PlaybookController] external stop/pause check failed:', err);
       }
@@ -514,7 +542,9 @@ export class PlaybookController<TState = any> {
 
     // ── A hand-back or blocked sub-agent waits on its own decision ──
     // Only that decision's saved answer resumes the workflow; any other chat turn leaves it paused.
-    if (await this.consumeHumanInputWait(state) === 'waiting') {
+    const inputWait = await this.consumeHumanInputWait(state, signal);
+    throwIfAborted(signal);
+    if (inputWait === 'waiting') {
       (state as any).metadata.waitingForUser = true;
       return state;
     }
@@ -523,6 +553,7 @@ export class PlaybookController<TState = any> {
     try {
       const { WorkflowPendingCompletionModel } = await import('../database/models/WorkflowPendingCompletionModel');
       const persistedRecords = await WorkflowPendingCompletionModel.findPending(playbook.executionId);
+      throwIfAborted(signal);
 
       for (const record of persistedRecords) {
         const attrs = record.attributes;
@@ -563,6 +594,8 @@ export class PlaybookController<TState = any> {
       console.warn('[PlaybookController] Failed to drain persisted completions from DB:', err);
     }
 
+    throwIfAborted(signal);
+
     // ── Reset canvas and replay completed nodes ──
     if (!(playbook as any)._workflowStartedEmitted) {
       this.emitPlaybookEvent(state, 'workflow_started', { workflowId: playbook.workflowId });
@@ -591,6 +624,7 @@ export class PlaybookController<TState = any> {
         if (this.consumingDecisions.has(inputDecisionId)) return state;
         this.consumingDecisions.add(inputDecisionId);
         try { resolveContent = await this.humanInput.answer(inputDecisionId) } finally { this.consumingDecisions.delete(inputDecisionId) }
+        throwIfAborted(signal);
         if (meta.activeWorkflow?.pendingDecision?.humanDecisionId !== inputDecisionId) return state;
       } else if (pendingSubtype === 'user-input') {
         // Checkpoints saved before user-input nodes asked through a decision.
@@ -629,6 +663,7 @@ export class PlaybookController<TState = any> {
 
     // ── Drain pending sub-agent completions ──
     while (this.pendingCompletions.length > 0) {
+      throwIfAborted(signal);
       const completion = this.pendingCompletions.shift()!;
       const pendingEntry = this.pendingSubAgents.get(completion.nodeId);
       this.pendingSubAgents.delete(completion.nodeId);
@@ -654,7 +689,7 @@ export class PlaybookController<TState = any> {
           `If it fails any criteria, respond with NEEDS_REVISION and explain what fell short.`;
 
         this.injectWorkflowMessage(state, evalMsg);
-        state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+        state = await reenterGraph();
 
         const evalResponse = (state as any).messages?.[(state as any).messages.length - 1];
         const evalText = typeof evalResponse?.content === 'string' ? evalResponse.content : '';
@@ -695,6 +730,7 @@ export class PlaybookController<TState = any> {
         }
 
         const handBackDecisionId = await this.askHuman(state, 'needs-user-input', completion.nodeId, completionLabel, handBack.summary);
+        throwIfAborted(signal);
         this.awaitHuman(state, { decisionId: handBackDecisionId, reason: 'needs-user-input', nodeId: completion.nodeId, nodeLabel: completionLabel });
         const pauseMsg = `[Workflow Paused: "${ completionLabel }" needs user input]\n` +
           `${ handBack.summary }\n\n` +
@@ -714,6 +750,7 @@ export class PlaybookController<TState = any> {
 
     // ── Drain pending sub-agent failures ──
     while (this.pendingFailures.length > 0) {
+      throwIfAborted(signal);
       const failure = this.pendingFailures.shift()!;
       this.pendingSubAgents.delete(failure.nodeId);
 
@@ -788,7 +825,7 @@ export class PlaybookController<TState = any> {
 
         this.injectWorkflowMessage(state, orchestratorPrompt);
         (state as any).metadata._muteWsChat = true;
-        state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+        state = await reenterGraph();
         (state as any).metadata._muteWsChat = false;
 
         const lastAssistant = [...msgs].reverse().find((m: any) => m.role === 'assistant');
@@ -823,7 +860,7 @@ export class PlaybookController<TState = any> {
             `I answered: ${ orchestratorAnswer.slice(0, 300) }\n\n` +
             `The sub-agent has been re-launched and is continuing its work.`;
           this.injectWorkflowMessage(state, narrateMsg);
-          state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+          state = await reenterGraph();
           return state;
         }
 
@@ -842,6 +879,7 @@ export class PlaybookController<TState = any> {
       });
 
       const blockedDecisionId = await this.askHuman(state, 'agent-blocked', esc.nodeId, esc.nodeLabel, esc.question);
+      throwIfAborted(signal);
       this.pendingEscalations.shift();
       this.awaitHuman(state, {
         decisionId: blockedDecisionId, reason: 'agent-blocked', nodeId: esc.nodeId, nodeLabel: esc.nodeLabel,
@@ -886,6 +924,7 @@ export class PlaybookController<TState = any> {
     const continueProcessing = true;
     try {
       while (continueProcessing) {
+        throwIfAborted(signal);
         const currentPlaybook: WorkflowPlaybookState = meta.activeWorkflow;
         if (currentPlaybook?.status !== 'running') {
           playbookLog('walker_loop_break', { reason: 'playbook_not_running', status: currentPlaybook?.status });
@@ -893,6 +932,7 @@ export class PlaybookController<TState = any> {
         }
 
         await this.ensureWorkflowLease(state, currentPlaybook);
+        throwIfAborted(signal);
         const step: PlaybookStepResult = processNextStep(currentPlaybook);
         meta.activeWorkflow = step.updatedPlaybook;
 
@@ -934,7 +974,7 @@ export class PlaybookController<TState = any> {
           this.injectWorkflowMessage(state, step.prompt);
           // workflowNodeId/workflowParentChannel are already scoped at the
           // top of processWorkflowPlaybook + stamped per loop iteration.
-          state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+          state = await reenterGraph();
 
           let opMsgs = (state as any).messages;
           let opLastAssistant = [...opMsgs].reverse().find((m: any) => m.role === 'assistant');
@@ -980,7 +1020,7 @@ export class PlaybookController<TState = any> {
             `passed to the next step in the workflow. Do not end your turn until you have provided it.`);
 
             // Scoping already set at the playbook level + per loop iteration.
-            state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+            state = await reenterGraph();
 
             opMsgs = (state as any).messages;
             opLastAssistant = [...opMsgs].reverse().find((m: any) => m.role === 'assistant');
@@ -1058,7 +1098,7 @@ export class PlaybookController<TState = any> {
             });
           }
           this.injectWorkflowMessage(state, step.prompt);
-          state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+          state = await reenterGraph();
 
           const pendingPlaybook: WorkflowPlaybookState | undefined = meta.activeWorkflow;
           if (pendingPlaybook?.pendingDecision) {
@@ -1141,11 +1181,12 @@ export class PlaybookController<TState = any> {
             this.injectWorkflowMessage(state, validatePrompt);
             state = await this.raceWithParentTurnTimeout(
               `Integration call "${ subNodeLabel }" — parameter validation`,
-              () => this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true }),
+              reenterGraph,
             );
 
             try {
               const result = await this.executeSubAgent(state, step.nodeId, step.agentId, step.prompt, step.config);
+              throwIfAborted(signal);
               const resultText = typeof result.output === 'string' ? result.output : JSON.stringify(result.output);
 
               this.injectWorkflowMessage(state, `[Tool Call Result: ${ subNodeLabel }]\n${ resultText }`, true);
@@ -1163,6 +1204,8 @@ export class PlaybookController<TState = any> {
                 return state;
               }
             } catch (err: any) {
+              if (err?.name === 'AbortError') throw err;
+              throwIfAborted(signal);
               console.error(`[PlaybookController] Tool call failed:`, err);
               this.emitPlaybookEvent(state, 'node_failed', { nodeId: step.nodeId, nodeLabel: subNodeLabel, error: err.message || String(err) });
               const failedPlaybook = { ...meta.activeWorkflow, status: 'failed', error: err.message || String(err) };
@@ -1183,6 +1226,7 @@ export class PlaybookController<TState = any> {
             // through another LLM turn can silently replace the task (including
             // with a refusal). Execute that configured task verbatim instead.
             const isLockedCoreRoutine = await this.isLockedCoreRoutine(currentPlaybook.workflowId);
+            throwIfAborted(signal);
             let orchestratorResponse = '';
 
             if (!isLockedCoreRoutine) {
@@ -1218,7 +1262,7 @@ export class PlaybookController<TState = any> {
               (state as any).metadata._muteWsChat = true;
               state = await this.raceWithParentTurnTimeout(
                 `Agent dispatch "${ subNodeLabel }" — formulate sub-agent task`,
-                () => this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true }),
+                reenterGraph,
               );
               (state as any).metadata._muteWsChat = false;
 
@@ -1268,7 +1312,7 @@ export class PlaybookController<TState = any> {
               this.injectWorkflowMessage(state, `[Workflow: Agent Delegation — ${ subNodeLabel }]\nSpawning ${ cappedPrompts.length } agents in parallel:\n${ delegationSummary }\n\nAll agents are launching now.`);
               state = await this.raceWithParentTurnTimeout(
                 `Agent dispatch "${ subNodeLabel }" — delegation announcement`,
-                () => this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true }),
+                reenterGraph,
               );
 
               const parallelPromises = cappedPrompts.map((pp, i) => {
@@ -1286,6 +1330,7 @@ export class PlaybookController<TState = any> {
               });
 
               const results = await Promise.allSettled(parallelPromises);
+              throwIfAborted(signal);
 
               const successes: { index: number; label: string; resultText: string; threadId?: string }[] = [];
               const failures: { index: number; label: string; error: string }[] = [];
@@ -1323,7 +1368,7 @@ export class PlaybookController<TState = any> {
                 this.injectWorkflowMessage(state, escalationMsg);
                 state = await this.raceWithParentTurnTimeout(
                   `Agent dispatch "${ subNodeLabel }" — all-delegates-failed escalation`,
-                  () => this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true }),
+                  reenterGraph,
                 );
                 return state;
               }
@@ -1358,7 +1403,7 @@ export class PlaybookController<TState = any> {
                 this.injectWorkflowMessage(state, evalMsg);
                 state = await this.raceWithParentTurnTimeout(
                   `Agent dispatch "${ subNodeLabel }" — evaluate delegated results`,
-                  () => this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true }),
+                  reenterGraph,
                 );
               } else {
                 const resultMsg = `[Workflow Node Complete: ${ subNodeLabel } — ${ successes.length }/${ cappedPrompts.length } agents]\n${ batchSummaryText }${ failureNote }`;
@@ -1416,7 +1461,7 @@ export class PlaybookController<TState = any> {
               `and what it will do. You can continue helping the user while it works.`;
 
               this.injectWorkflowMessage(state, narrateMsg);
-              state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+              state = await reenterGraph();
 
               return state;
             }
@@ -1442,7 +1487,7 @@ export class PlaybookController<TState = any> {
             return `  ${ i + 1 }. [${ nodeLabels[i] }] (${ isIntegrationCall ? 'integration-call' : `agent: ${ pn.config.agentName || pn.agentId || 'default' }` })`;
           }).join('\n');
           this.injectWorkflowMessage(state, `[Workflow: Parallel Execution]\nThe following ${ parallelNodes.length } nodes will execute concurrently:\n${ batchSummary }\n\nAll branches are launching now.`);
-          state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+          state = await reenterGraph();
 
           const parallelPromises = parallelNodes.map(async(pn, i) => {
             const result = await this.executeSubAgent(state, pn.nodeId, pn.agentId, pn.prompt, pn.config);
@@ -1450,6 +1495,7 @@ export class PlaybookController<TState = any> {
           });
 
           const settled = await Promise.allSettled(parallelPromises);
+          throwIfAborted(signal);
 
           const successes: { nodeId: string; label: string; resultText: string; threadId?: string }[] = [];
           const failures: { nodeId: string; label: string; error: string }[] = [];
@@ -1516,7 +1562,7 @@ export class PlaybookController<TState = any> {
           ].join('\n');
           this.injectWorkflowMessage(state, `[Workflow: Parallel Execution Complete]\n${ successes.length }/${ parallelNodes.length } branches succeeded.\n${ resultsSummary }\n\nReview and continue.`, failures.length === 0);
           if (failures.length > 0) {
-            state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+            state = await reenterGraph();
           }
 
           if (meta.activeWorkflow?.status === 'completed') {
@@ -1536,12 +1582,14 @@ export class PlaybookController<TState = any> {
           try {
             const { toolRegistry } = await import('../tools/registry');
             const tool = await toolRegistry.createTool(step.toolName);
+            throwIfAborted(signal);
             const toolActionId = randomUUID();
             RunActivity.recordActionForMetadata((state as any).metadata, 'tool_start', step.toolName, toolActionId);
             const toolResult = await Promise.resolve().then(() => tool.invoke(step.params, state)).finally(() => {
               RunActivity.recordActionForMetadata((state as any).metadata, 'tool_end', step.toolName, toolActionId);
             });
 
+            throwIfAborted(signal);
             const resultText = toolResult.success
               ? (toolResult.result || 'Tool completed successfully')
               : `Tool error: ${ toolResult.error || toolResult.result || 'Unknown error' }`;
@@ -1565,6 +1613,8 @@ export class PlaybookController<TState = any> {
               return state;
             }
           } catch (err: any) {
+            if (err?.name === 'AbortError') throw err;
+            throwIfAborted(signal);
             console.error(`[PlaybookController] Native tool call failed:`, err);
             const errMsg = err.message || String(err);
 
@@ -1580,7 +1630,7 @@ export class PlaybookController<TState = any> {
             `Error: ${ errMsg }\n\n` +
             `The workflow will continue — review the error and decide how to proceed.`;
             this.injectWorkflowMessage(state, errorMsg);
-            state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+            state = await reenterGraph();
           }
 
           break;
@@ -1734,7 +1784,7 @@ export class PlaybookController<TState = any> {
                   // Attempt 1
                   this.injectWorkflowMessage(state, buildPickPrompt(false));
                   (state as any).metadata._muteWsChat = true;
-                  state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+                  state = await reenterGraph();
                   (state as any).metadata._muteWsChat = false;
 
                   let picked = readAccountPick();
@@ -1743,7 +1793,7 @@ export class PlaybookController<TState = any> {
                   if (!picked) {
                     this.injectWorkflowMessage(state, buildPickPrompt(true));
                     (state as any).metadata._muteWsChat = true;
-                    state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+                    state = await reenterGraph();
                     (state as any).metadata._muteWsChat = false;
                     picked = readAccountPick();
                   }
@@ -1866,6 +1916,7 @@ export class PlaybookController<TState = any> {
             }
 
             const payload: any = await resp.json();
+            throwIfAborted(signal);
             const outputs = payload?.outputs ?? {};
             const durationMs = Number(payload?.duration_ms) || 0;
 
@@ -1894,6 +1945,7 @@ export class PlaybookController<TState = any> {
               return state;
             }
           } catch (err: any) {
+            throwIfAborted(signal);
             const errMsg = err?.name === 'AbortError'
               ? `Function call timed out`
               : (err?.message || String(err));
@@ -1914,7 +1966,7 @@ export class PlaybookController<TState = any> {
               `Error: ${ errMsg }\n\n` +
               `The workflow will continue — review the error and decide how to proceed.`;
             this.injectWorkflowMessage(state, errorMsg);
-            state = await this.graph.execute(state, this.graph.getEntryPoint() || undefined, { maxIterations: 1000000, _isPlaybookReentry: true });
+            state = await reenterGraph();
           } finally {
             if (browserInvocation) {
               try { await browserInvocation.close() } catch { /* expiry sweep is the fallback */ }
@@ -2142,16 +2194,19 @@ export class PlaybookController<TState = any> {
           this.emitEdgeActivations(state, currentPlaybook.definition, step.nodeId, 'incoming');
           this.emitPlaybookEvent(state, 'node_started', { nodeId: step.nodeId, nodeLabel: waitLabel });
 
-          const abortService = meta.options?.abort;
           await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(resolve, step.durationMs);
-            if (abortService?.signal) {
-              const onAbort = () => { clearTimeout(timer); reject(new Error('AbortError')) };
-              if (abortService.signal.aborted) { clearTimeout(timer); reject(new Error('AbortError')); return }
-              abortService.signal.addEventListener('abort', onAbort, { once: true });
-            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(new DOMException('Workflow wait aborted', 'AbortError'));
+            };
+            const timer = setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, step.durationMs);
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
           });
-          throwIfAborted(abortService);
+          throwIfAborted(signal);
 
           const waitNode = meta.activeWorkflow.definition.nodes.find((n: any) => n.id === step.nodeId);
           if (waitNode) {
@@ -2174,6 +2229,7 @@ export class PlaybookController<TState = any> {
 
           // The prompt becomes one open-text decision (Decide row + chat card); its answer resumes this node.
           const inputDecisionId = await this.askHuman(state, 'user-input', step.nodeId, uiNodeLabel, String(step.promptText ?? ''));
+          throwIfAborted(signal);
           const waitingPlaybook = meta.activeWorkflow;
           if (waitingPlaybook?.pendingDecision?.nodeId === step.nodeId) {
             meta.activeWorkflow = { ...waitingPlaybook, pendingDecision: { ...waitingPlaybook.pendingDecision, humanDecisionId: inputDecisionId } };
@@ -2263,7 +2319,8 @@ export class PlaybookController<TState = any> {
         }
       }
     } catch (err: any) {
-      if (err instanceof WorkflowLeaseLostError) throw err;
+      if (err?.name === 'AbortError' || err instanceof WorkflowLeaseLostError) throw err;
+      throwIfAborted(signal);
       console.error(`[PlaybookController] Walker crashed:`, err);
       const error = err.message || String(err);
       let failedPlaybook = { ...meta.activeWorkflow, status: 'failed' as const, error };
@@ -3012,7 +3069,10 @@ export class PlaybookController<TState = any> {
   // ─── Continuation Trigger ───────────────────────────────────────
 
   private triggerPlaybookContinuation(state: TState): void {
-    const executionId = (state as any).metadata?.activeWorkflow?.executionId;
+    const meta = (state as any).metadata;
+    if (meta?.options?.abort?.explicitlyStopped) return;
+    const runAbort = this.captureRunAbort(state);
+    const executionId = meta?.activeWorkflow?.executionId;
     if (!executionId || !this.isWorkflowLive(state, executionId)) return;
     if (this.isProcessingPlaybook) {
       this._continuationQueued = true;
@@ -3020,7 +3080,6 @@ export class PlaybookController<TState = any> {
       return;
     }
 
-    const meta = (state as any).metadata;
     // Workflow continuations must re-enter the playbook while an active
     // workflow is still running. These flags can be inherited from the
     // surrounding chat state (and are intentionally used for normal chat
@@ -3050,13 +3109,14 @@ export class PlaybookController<TState = any> {
     }
 
     setImmediate(async() => {
+      if (runAbort.signal?.aborted) return;
       if (this.isProcessingPlaybook) {
         this._continuationQueued = true;
         return;
       }
       try {
         console.log('[PlaybookController] Triggering playbook continuation after sub-agent completion');
-        await this.processWorkflowPlaybook(state);
+        await this.processWorkflowPlaybook(state, runAbort);
       } catch (err) {
         console.error('[PlaybookController] Post-completion playbook processing failed:', err);
       }

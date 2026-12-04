@@ -7,6 +7,7 @@ export type AbortCallback = () => void | Promise<void>;
 
 export class AbortService {
   private controller: AbortController;
+  private stopRequested = false;
   private callbacks:  AbortCallback[] = [];
 
   constructor() {
@@ -19,6 +20,16 @@ export class AbortService {
 
   get aborted(): boolean {
     return this.controller.signal.aborted;
+  }
+
+  get explicitlyStopped(): boolean {
+    return this.stopRequested;
+  }
+
+  /** A matched user Stop, not a provider, shutdown or supersession abort. */
+  stop(): void {
+    this.stopRequested = true;
+    this.abort();
   }
 
   /**

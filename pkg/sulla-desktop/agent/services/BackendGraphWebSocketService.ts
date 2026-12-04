@@ -32,7 +32,7 @@ import { getSchedulerService } from './SchedulerService';
 import { getWebSocketClientService, type WebSocketMessage } from './WebSocketClientService';
 import { ThreadModelOverridePolicy } from './ThreadModelOverridePolicy';
 import { settleHiddenAgentRuns } from './HiddenAgentRuns';
-import { AbortService } from './AbortService';
+import { AbortService, throwIfAborted } from './AbortService';
 import { completionInboxStore, enqueueAgentCompletion, formatCompletionBatch, registerCompletionIdleDispatcher, releaseAgentCompletionClaim, requeueAgentCompletionAfterFailure, requeueAgentCompletionQuietly, setCompletionInboxStopped, takeAgentCompletions, type PendingCompletion } from './AgentCompletionInbox';
 import { recoverPendingAgentCompletions } from './AgentCompletionRecoveryService';
 import { agentDefinitionService } from './AgentDefinitionService';
@@ -209,6 +209,7 @@ export class BackendGraphWebSocketService {
   private readonly humanSendInFlight = new Set<string>();
   private readonly humanSendWaitRecorder = new HumanSendWaitRecorder(line => Logging.perf.log(line));
   private suspendedRuns = new Set<string>();
+  private readonly pendingSleepResumes = new Map<string, object>();
   private readonly relayRuns = new Map<string, { id: string; controller: AbortController }>();
   private readonly readinessWaits = new Map<string, Set<AbortController>>();
   private heartbeatTurnGates?: Map<string, ChatHeartbeatTurnGate>;
@@ -637,7 +638,11 @@ export class BackendGraphWebSocketService {
     const provider = String(routed?.provider || state.metadata.agent?.provider || '').trim();
     return executeWithContainerLifecycleRecovery(
       () => acquireWhenReady(() => { assertOwner(); return this.conversationContainer(channelId, threadId, provider, state) }, message => onProgress?.(message), signal),
-      lost => { assertOwner(); return this.recoverConversationContainer(channelId, threadId, provider, state, lost) },
+      lost => {
+        assertOwner();
+        throwIfAborted(signal);
+        return this.recoverConversationContainer(channelId, threadId, provider, state, lost);
+      },
       action,
     );
   }
@@ -1304,6 +1309,7 @@ export class BackendGraphWebSocketService {
     for (const key of this.activeAborts.keys()) { releaseChatActivity(`graph:${ key }`); agentJobProvider.workSleepPrevention.chatRunEnded(key); }
     this.activeAborts.clear();
     this.suspendedRuns.clear();
+    this.pendingSleepResumes.clear();
     this.resumeContexts.clear();
     for (const [, record] of this.conversationContainers) {
       clearTimeout(record.idleTimer);
@@ -1334,8 +1340,12 @@ export class BackendGraphWebSocketService {
     this.reinitialize(); void this.hiddenWorkerWakeRecovery.resume().catch(err => console.error('[BackendGraphWS] Failed to continue hidden workers after resume:', err));
     if (interrupted.length) console.log(`[BackendGraphWS] Continuing ${ interrupted.length } chat thread(s) interrupted by system sleep`);
     for (const context of interrupted) {
+      const key = this.abortKey(context.channelId, context.threadId);
+      this.pendingSleepResumes.set(key, context);
       // Give the aborted runs a moment to unwind their finally blocks first.
       setTimeout(() => {
+        if (this.pendingSleepResumes.get(key) !== context) return;
+        this.pendingSleepResumes.delete(key);
         void this.dispatchToAgent(
           context.channelId, context.triggerType,
           'Continue from where you stopped after the computer resumed. Preserve and process any queued messages.',
@@ -1865,13 +1875,14 @@ export class BackendGraphWebSocketService {
         console.warn(`[BackendGraphWS:stop_run] ignored unscoped stop for channelId=${ channelId }, tabId=${ stopTabId || '(none)' }`);
         return;
       }
-      if (channelId === MOBILE_RELAY_CHANNEL_ID) {
-        const run = this.relayRuns.get(stopThreadId);
-        if (!run || run.id !== data?.relayRunId) return;
-        run.controller.abort();
-      }
-      for (const wait of this.readinessWaits?.get(this.abortKey(channelId, stopThreadId)) ?? []) wait.abort();
-      this.activeAborts.get(this.abortKey(channelId, stopThreadId))?.abort();
+      const stopKey = this.abortKey(channelId, stopThreadId);
+      const relayRun = channelId === MOBILE_RELAY_CHANNEL_ID ? this.relayRuns.get(stopThreadId) : undefined;
+      if (channelId === MOBILE_RELAY_CHANNEL_ID && (!relayRun || relayRun.id !== data?.relayRunId)) return;
+      this.suspendedRuns?.delete(stopKey);
+      this.pendingSleepResumes?.delete(stopKey);
+      this.activeAborts.get(stopKey)?.stop();
+      relayRun?.controller.abort();
+      for (const wait of this.readinessWaits?.get(stopKey) ?? []) wait.abort();
       setCompletionInboxStopped(channelId, stopThreadId, true);
       return;
     }
@@ -2679,8 +2690,8 @@ export class BackendGraphWebSocketService {
         if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
       }
 
-      // Resume from current node if the agent was waiting for user input
-      const resumeNodeId = state.metadata.waitingForUser === true
+      // A runtime interruption can resume without masquerading as human input.
+      const resumeNodeId = state.metadata.waitingForUser === true || state.metadata.graphAbort === 'interrupted'
         ? String(state.metadata.currentNodeId || '').trim()
         : '';
       const shouldResumeFromCurrentNode = !!resumeNodeId &&
@@ -2689,6 +2700,7 @@ export class BackendGraphWebSocketService {
 
       // Reset execution counters for this run (but NOT messages — those accumulate)
       this.prepareFreshTurn(state);
+      delete state.metadata.graphAbort;
 
       const startNode = shouldResumeFromCurrentNode ? resumeNodeId : 'input_handler';
       const newHumanSelection = !parkedIdentity && metadata?.workerMappingNewHumanTurn && !wasActiveForWorkerMapping && !shouldResumeFromCurrentNode;
@@ -2775,14 +2787,19 @@ export class BackendGraphWebSocketService {
     } catch (err: any) {
       turnOutcome = err?.name === 'AbortError' ? 'aborted' : 'error';
       turnTimingLifecycle?.setOutcome(turnOutcome);
-      if (err?.name === 'AbortError' && state) {
-        // Cleanly aborted by user. If a newer run superseded this one, leave
-        // the shared thread state alone so the new run is not poisoned.
+      if (err?.name === 'AbortError') {
         if (isCurrentRun()) {
-          state.metadata.cycleComplete = true;
-          state.metadata.waitingForUser = true;
+          const reason = runAbort?.explicitlyStopped ? 'stopped' : 'interrupted';
+          if (state) {
+            state.metadata.cycleComplete = true;
+            state.metadata.waitingForUser = false;
+            state.metadata.graphAbort = reason;
+          }
+          this.emitMessage(channelId, 'transfer_data', {
+            role: 'system', content: 'graph_execution_aborted', stopReason: reason, thread_id: threadId,
+          });
         }
-      } else if (err?.name !== 'AbortError') {
+      } else {
         console.error(`[BackendGraphWS] Agent execution FAILED on ${ channelId }:`, err);
         // The turn is over even though it failed. Keep the graph's lifecycle
         // state accurate independently of execution ownership.
@@ -2868,7 +2885,10 @@ export class BackendGraphWebSocketService {
               chatHeartbeatProvider.scheduler().activity(threadId, false);
               agentJobProvider.workSleepPrevention.chatRunEnded(abortKey);
               if (this.activeCompletionConsumptions.get(abortKey) === completionConsumption) this.activeCompletionConsumptions.delete(abortKey);
-              this.resumeContexts.delete(abortKey);
+              // A suspend-time abort can unwind before handleResume reads its context.
+              if (turnOutcome !== 'aborted' || runAbort?.explicitlyStopped || !this.suspendedRuns?.has(abortKey)) {
+                this.resumeContexts.delete(abortKey);
+              }
               releaseChatActivity(`graph:${ abortKey }`);
               inboundWakeHold.release(abortKey);
               released = true;
@@ -2883,7 +2903,7 @@ export class BackendGraphWebSocketService {
             message?.metadata?.steerPending === true
               && Array.isArray(message?.metadata?.parentInputWait)
               && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === 'agent_inbox'));
-          if (!inboxSteerPending) {
+          if (!inboxSteerPending && !runAbort?.explicitlyStopped) {
             const flushing = this.agentInbox?.flush({ channel: channelId, threadId, agentId })
               .catch(err => console.error('[BackendGraphWS] Failed to flush agent inbox:', err));
             // Flush can await a new dispatch for this thread, which itself

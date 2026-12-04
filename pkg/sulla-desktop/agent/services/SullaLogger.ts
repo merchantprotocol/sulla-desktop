@@ -115,6 +115,7 @@ function formatEvent(event: ConversationEvent): string {
   case 'workflow_started':
   case 'workflow_completed':
   case 'graph_started':
+  case 'graph_aborted':
   case 'graph_completed':
     return formatLifecycleEvent(ts, type, rest);
   default:
@@ -603,11 +604,19 @@ class SullaLogger extends EventEmitter {
   }
 
   logGraphCompleted(conversationId: string, status: string, data?: Record<string, unknown>): void {
+    this.settleGraph(conversationId, 'graph_completed', status, data);
+  }
+
+  logGraphAborted(conversationId: string, status: 'stopped' | 'interrupted'): void {
+    this.settleGraph(conversationId, 'graph_aborted', status);
+  }
+
+  private settleGraph(conversationId: string, type: 'graph_completed' | 'graph_aborted', status: string, data?: Record<string, unknown>): void {
     const now = new Date().toISOString();
     this.update({ id: conversationId, completedAt: now, status });
     this.log(conversationId, {
       ts:   now,
-      type: 'graph_completed',
+      type,
       status,
       ...data,
     });
