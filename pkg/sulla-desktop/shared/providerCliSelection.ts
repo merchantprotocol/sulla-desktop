@@ -34,18 +34,34 @@ export function providerCliSnapshotForSelection(selected: Record<string, unknown
   })) as ProviderCliSnapshot;
 }
 
-export function providerCliContainerSettings(snapshot?: ProviderCliSnapshot): { binds: string[]; env: Record<string, string>; pinned: { provider: VersionedProviderCliId; version: string; prefix: string }[] } {
-  if (!snapshot) return { binds: [], env: {}, pinned: [] };
+export interface ProviderCliPinnedPrefix { provider: VersionedProviderCliId; version: string; prefix: string }
+
+/** Strictly resolve versioned package-store references; invalid evidence never degrades to image defaults. */
+export function providerCliPinnedPrefixes(value: unknown): ProviderCliPinnedPrefix[] {
+  if (value === undefined) return [];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Provider CLI snapshot is invalid');
+  const snapshot = value as Record<string, unknown>;
   if (Object.keys(snapshot).some(provider => !(PROVIDER_CLI_IDS as readonly string[]).includes(provider)) ||
       PROVIDER_CLI_IDS.some(provider => !Object.prototype.hasOwnProperty.call(snapshot, provider))) {
-    throw new Error('Saved provider CLI snapshot is incomplete; refusing to use a newer image default.');
+    throw new Error('Provider CLI snapshot is incomplete');
   }
-  const pinned = VERSIONED_PROVIDER_CLI_IDS.flatMap(provider => {
+  const pinned: ProviderCliPinnedPrefix[] = [];
+  for (const provider of PROVIDER_CLI_IDS) {
     const selection = snapshot[provider];
-    if (!selection || selection.mode === 'image-default') return [];
-    if (selection.mode !== 'versioned') throw new Error(`Invalid saved ${ provider } CLI selection`);
-    return [{ provider, version: selection.version, prefix: providerCliPrefix(provider, selection.version) }];
-  });
+    if (!selection || typeof selection !== 'object' || Array.isArray(selection)) throw new Error('Provider CLI selection is invalid');
+    const choice = selection as Record<string, unknown>;
+    if (choice.mode === 'image-default') continue;
+    if (choice.mode !== 'versioned' || !(VERSIONED_PROVIDER_CLI_IDS as readonly string[]).includes(provider) ||
+        typeof choice.version !== 'string') {
+      throw new Error('Provider CLI selection is unsupported');
+    }
+    pinned.push({ provider: provider as VersionedProviderCliId, version: choice.version, prefix: providerCliPrefix(provider, choice.version) });
+  }
+  return pinned;
+}
+
+export function providerCliContainerSettings(snapshot?: ProviderCliSnapshot): { binds: string[]; env: Record<string, string>; pinned: { provider: VersionedProviderCliId; version: string; prefix: string }[] } {
+  const pinned = providerCliPinnedPrefixes(snapshot);
   if (!pinned.length) return { binds: [], env: {}, pinned: [] };
   return {
     binds: pinned.map(row => `${ row.prefix }:/opt/sulla-provider-clis/${ row.provider }/${ row.version }:ro`),

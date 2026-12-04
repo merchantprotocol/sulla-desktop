@@ -220,44 +220,47 @@ export async function captureProviderCliSnapshot(): Promise<ProviderCliSnapshot>
 }
 
 export async function checkProviderCliVersions(providers: string[]): Promise<ProviderCliVersion[]> {
-  const selected = await SullaSettingsModel.get(SETTING, {}) as Record<string, unknown>;
-  const unique = [...new Set(providers)].filter(provider => CLI_PROVIDERS[provider]);
-  return Promise.all(unique.map(async provider => {
-    const errors: string[] = [];
-    const packageName = supportedPackage(provider);
-    const updateSupported = Boolean(packageName);
-    let vmInstalled: string | undefined;
-    let imageInstalled: string | undefined;
-    let installed: string | undefined;
-    let latest: string | undefined;
-    const selectedVersion = selected?.[provider];
-    try { vmInstalled = (await getCliStatus(provider)).version } catch { errors.push('VM CLI version is unavailable.') }
-    if (workerImageProvider(provider)) {
-      try { imageInstalled = await workerImageVersion(provider) } catch { errors.push('Worker image CLI version is unavailable.') }
-      if (typeof selectedVersion === 'string' && VERSION.test(selectedVersion)) {
-        try { installed = await selectedCliVersion(provider, selectedVersion) } catch { errors.push('Selected versioned CLI could not be checked in the worker image.') }
-        if (!installed) errors.push('Selected versioned CLI is missing or failed its read-only version check.');
-      } else {
-        installed = imageInstalled;
+  const { agentJobProvider } = await import('@pkg/agent/app/Providers/AgentJobServiceProvider');
+  return await agentJobProvider.providerCliCacheOwnership.withShared(async() => {
+    const selected = await SullaSettingsModel.get(SETTING, {}) as Record<string, unknown>;
+    const unique = [...new Set(providers)].filter(provider => CLI_PROVIDERS[provider]);
+    return await Promise.all(unique.map(async provider => {
+      const errors: string[] = [];
+      const packageName = supportedPackage(provider);
+      const updateSupported = Boolean(packageName);
+      let vmInstalled: string | undefined;
+      let imageInstalled: string | undefined;
+      let installed: string | undefined;
+      let latest: string | undefined;
+      const selectedVersion = selected?.[provider];
+      try { vmInstalled = (await getCliStatus(provider)).version } catch { errors.push('VM CLI version is unavailable.') }
+      if (workerImageProvider(provider)) {
+        try { imageInstalled = await workerImageVersion(provider) } catch { errors.push('Worker image CLI version is unavailable.') }
+        if (typeof selectedVersion === 'string' && VERSION.test(selectedVersion)) {
+          try { installed = await selectedCliVersion(provider, selectedVersion) } catch { errors.push('Selected versioned CLI could not be checked in the worker image.') }
+          if (!installed) errors.push('Selected versioned CLI is missing or failed its read-only version check.');
+        } else {
+          installed = imageInstalled;
+        }
       }
-    }
-    if (packageName) {
-      try { latest = await latestVersion(provider) } catch (error) { errors.push(error instanceof Error ? error.message : 'Publisher version check failed.') }
-    } else {
-      errors.push('This provider is VM-managed and has no safe versioned worker package update path.');
-    }
-    return {
-      provider,
-      installed,
-      installedVersion: normalizedCliVersion(installed),
-      imageInstalled,
-      vmInstalled,
-      latest,
-      updateSupported,
-      updateAvailable: updateSupported && Boolean(latest) && newerCliRelease(installed, latest!),
-      ...(errors.length ? { error: errors.join(' ') } : {}),
-    };
-  }));
+      if (packageName) {
+        try { latest = await latestVersion(provider) } catch (error) { errors.push(error instanceof Error ? error.message : 'Publisher version check failed.') }
+      } else {
+        errors.push('This provider is VM-managed and has no safe versioned worker package update path.');
+      }
+      return {
+        provider,
+        installed,
+        installedVersion: normalizedCliVersion(installed),
+        imageInstalled,
+        vmInstalled,
+        latest,
+        updateSupported,
+        updateAvailable: updateSupported && Boolean(latest) && newerCliRelease(installed, latest!),
+        ...(errors.length ? { error: errors.join(' ') } : {}),
+      };
+    }));
+  });
 }
 
 function shellQuote(value: string): string { return `'${ value.replace(/'/g, `'"'"'`) }'` }
@@ -330,7 +333,10 @@ export async function installConfirmedProviderCli(provider: string, version: str
   const packageName = supportedPackage(provider);
   if (!packageName || !VERSION.test(version) || !CLI_PROVIDERS[provider]) throw new Error('Unsupported provider CLI update.');
   assertConfirmedCliUpdate();
-  await providerCliUpdateGate.runExclusive(() => installCheckedProviderCli(provider as keyof typeof PACKAGES, version));
+  const { agentJobProvider } = await import('@pkg/agent/app/Providers/AgentJobServiceProvider');
+  await providerCliUpdateGate.runExclusive(() => agentJobProvider.providerCliCacheOwnership.withShared(
+    () => installCheckedProviderCli(provider as keyof typeof PACKAGES, version),
+  ));
 }
 
 async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, version: string): Promise<void> {
