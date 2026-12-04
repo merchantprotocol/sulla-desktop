@@ -108,7 +108,7 @@ export class FrontendGraphWebSocketService {
         console.warn(`[FrontendGraph:stop_run] ignored unscoped stop for channelId=${ this.channelId }, tabId=${ tabId || '(none)' }`);
         return;
       }
-      this.activeAborts.get(threadId)?.abort();
+      this.activeAborts.get(threadId)?.stop();
       return;
     }
 
@@ -235,7 +235,7 @@ export class FrontendGraphWebSocketService {
       state.messages.push(newMsg as any);
 
       // Reset pause flags when real user input comes in
-      const resumeNodeId = state.metadata.waitingForUser === true
+      const resumeNodeId = state.metadata.waitingForUser === true || state.metadata.graphAbort === 'interrupted'
         ? String(state.metadata.currentNodeId || '').trim()
         : '';
       const shouldResumeFromCurrentNode = !!resumeNodeId &&
@@ -249,14 +249,13 @@ export class FrontendGraphWebSocketService {
       state.metadata.waitingForUser = false;
 
       // Execute on the persistent AgentGraph starting from input_handler
+      delete state.metadata.graphAbort;
       const startNode = shouldResumeFromCurrentNode ? resumeNodeId : 'input_handler';
       await graph.execute(state, startNode);
     } catch (err: any) {
       if (err.name === 'AbortError') {
         if (isCurrentRun()) {
-          state.metadata.cycleComplete = true;
-          state.metadata.waitingForUser = true;
-          this.emitSystemMessage('Execution stopped.', threadId);
+          this.settleAbort(state, abort, threadId);
         }
       } else {
         console.error('[FrontendGraphWS] Error:', err?.message);
@@ -295,6 +294,8 @@ export class FrontendGraphWebSocketService {
 
     const { graph, state } = existing as { graph: any; state: AgentGraphState };
 
+    if (state.metadata.graphAbort === 'stopped') return;
+
     // Create a fresh AbortService for this run.
     // Set state first so stop_run can't race between activeAborts and state.
     const prior = this.activeAborts.get(threadId);
@@ -318,14 +319,13 @@ export class FrontendGraphWebSocketService {
       state.metadata.cycleComplete = false;
       state.metadata.waitingForUser = false;
 
+      delete state.metadata.graphAbort;
       // Resume from the agent node directly
       await graph.execute(state, 'agent');
     } catch (err: any) {
       if (err.name === 'AbortError') {
         if (isCurrentRun()) {
-          state.metadata.cycleComplete = true;
-          state.metadata.waitingForUser = true;
-          this.emitSystemMessage('Execution stopped.', threadId ?? undefined);
+          this.settleAbort(state, abort, threadId);
         }
       } else {
         console.error('[FrontendGraphWS] Continue error:', err?.message);
@@ -342,6 +342,17 @@ export class FrontendGraphWebSocketService {
       // Persist thread state so it survives page reloads
       saveThreadState(state).catch(err => console.warn('[FrontendGraphWS] Failed to save thread state:', err));
     }
+  }
+
+  private settleAbort(state: AgentGraphState, abort: AbortService, threadId: string): void {
+    const reason = abort.explicitlyStopped ? 'stopped' : 'interrupted';
+    state.metadata.cycleComplete = true;
+    state.metadata.waitingForUser = false;
+    state.metadata.graphAbort = reason;
+    this.wsService.send(this.channelId, {
+      type: 'transfer_data',
+      data: { role: 'system', content: 'graph_execution_aborted', stopReason: reason, thread_id: threadId },
+    });
   }
 
   private emitAssistantMessage(content: string, threadId?: string): void {
