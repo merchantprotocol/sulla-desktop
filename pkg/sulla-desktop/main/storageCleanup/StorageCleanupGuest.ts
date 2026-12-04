@@ -6,6 +6,8 @@
 import {
   GUEST_AGENT_WORKSPACES_ROOT,
   GUEST_CONVERSATIONS_ROOT,
+  GUEST_SCRATCH_ROOT,
+  GUEST_WORKTREES_ROOT,
   runGuest,
 } from '@pkg/agent/services/GuestRuntimeTransport';
 import {
@@ -32,6 +34,8 @@ export interface GuestRepositoryState {
   unsupportedRefs:    string[];
   /** Non-sample hooks, modified samples, core.hooksPath or shell aliases: unpublished local scripts. */
   localScripts:       string[];
+  /** Active or stale Git lock files make repository state unsafe to prove. */
+  lockedFiles?:       string[];
   refsDigest:         string;
   reflogCommits:      string[];
   reflogOnlyCommits:  string[];
@@ -53,7 +57,8 @@ export interface GuestCandidateRef {
   path:                string;
   workspaceRoot:       string;
   persistenceKeyHash?: string;
-  source:              'agent' | 'conversation-child';
+  ownerJobId?:         string;
+  source:              'agent' | 'conversation-child' | 'conversation-runtime' | 'worktree' | 'scratch';
 }
 
 export interface GuestStorageCandidate extends GuestCandidateRef {
@@ -61,6 +66,10 @@ export interface GuestStorageCandidate extends GuestCandidateRef {
   /** Allocated bytes whose every hard link lies inside the target; what removal can actually free. */
   recoverableBytes: number | null;
   lastActivityAt:   string | null;
+  /** Newest recursive mtime in a conversation's entire parent workspace, including siblings. */
+  workspaceLastActivityAt?: string | null;
+  /** Per-repository proofs for a whole managed runtime/scratch tree. */
+  repositories?: Array<{ path: string; repository: GuestRepositoryState }>;
   identity: {
     realPath:            string;
     device:              number;
@@ -90,6 +99,9 @@ export interface GuestDeleteRequest {
   source:         GuestStorageCandidate['source'];
   identity:       GuestStorageCandidate['identity'];
   gitFingerprint: string;
+  /** Main-process proof that the exact worktree, runtime, or scratch owner was released. */
+  ownerReleased?: boolean;
+  ownerJobId?: string;
 }
 
 export interface GuestDeleteResult {
@@ -116,7 +128,14 @@ import subprocess, sys
 
 AGENTS = "/mnt/data/sulla/runtime/agents"
 CONVERSATIONS = "/mnt/data/sulla/runtime/conversations"
+WORKTREES = ${ JSON.stringify(GUEST_WORKTREES_ROOT) }
+SCRATCH = ${ JSON.stringify(GUEST_SCRATCH_ROOT) }
 CLAIMS = "/mnt/data/sulla/runtime/.storage-cleanup-claims"
+MAX_WORKTREE_ENTRIES = 1000
+MAX_CONVERSATION_ENTRIES = 10000
+MAX_SCRATCH_ENTRIES = 1000
+MAX_CONTAINER_INVENTORY = 10000
+CONVERSATION_ACTIVITY_WINDOW_SECONDS = 24 * 60 * 60
 MAX_SCAN_FILES = 100000
 MAX_HASH_BYTES = 268435456
 MAX_MEASURE_ENTRIES = 5000000
@@ -176,11 +195,11 @@ def resolve_commit(root, ref):
 def digest_lines(values):
     return hashlib.sha256("\0".join(values).encode("utf-8", "replace")).hexdigest()
 
-LIST_KEYS = ["localBranches", "localTags", "extraRefs", "unsupportedRefs", "localScripts", "reflogCommits", "reflogOnlyCommits",
+LIST_KEYS = ["localBranches", "localTags", "extraRefs", "unsupportedRefs", "localScripts", "lockedFiles", "reflogCommits", "reflogOnlyCommits",
     "unreachableObjects", "stashCommits", "dirtyEntries", "ignoredEntries", "remoteUrls", "worktreeMetadata",
     "submodules", "nestedRepositories"]
 PROOF_KEYS = ["localBranches", "localTags", "extraRefs", "reflogOnlyCommits", "remoteUrls"]
-BLOCKING_KEYS = ["unsupportedRefs", "localScripts", "unreachableObjects", "stashCommits", "dirtyEntries", "ignoredEntries",
+BLOCKING_KEYS = ["unsupportedRefs", "localScripts", "lockedFiles", "unreachableObjects", "stashCommits", "dirtyEntries", "ignoredEntries",
     "worktreeMetadata", "submodules", "nestedRepositories"]
 
 TEMPLATE_HOOKS = None
@@ -246,10 +265,44 @@ def local_git_scripts(root):
                 found.append("config " + parts[0])
     return sorted(value[:500] for value in found)
 
+def git_lock_files(root):
+    git_dir = os.path.join(root, ".git")
+    found = []
+    fixed = ("index.lock", "HEAD.lock", "packed-refs.lock", "shallow.lock", "config.lock",
+        "objects/pack/multi-pack-index.lock", "objects/info/commit-graph.lock")
+    for relative in fixed:
+        if os.path.lexists(os.path.join(git_dir, relative)):
+            found.append(".git/" + relative)
+    refs = os.path.join(git_dir, "refs")
+    if os.path.lexists(refs):
+        if os.path.islink(refs) or not os.path.isdir(refs):
+            found.append(".git/refs (unsafe metadata)")
+        else:
+            stack = [refs]
+            inspected = 0
+            while stack:
+                current = stack.pop()
+                try:
+                    with os.scandir(current) as entries:
+                        for entry in entries:
+                            inspected += 1
+                            if inspected > 100000:
+                                return found + [".git/refs (inspection budget exceeded)"]
+                            info = entry.stat(follow_symlinks=False)
+                            if stat.S_ISLNK(info.st_mode):
+                                found.append(".git/refs (symlink)")
+                            elif stat.S_ISDIR(info.st_mode):
+                                stack.append(entry.path)
+                            elif entry.name.endswith(".lock"):
+                                found.append(".git/refs/" + os.path.relpath(entry.path, refs)[:400])
+                except OSError:
+                    found.append(".git/refs (inspection failed)")
+    return sorted(set(found))
+
 def repository_state(root, nested):
     state = {
         "headSha": None, "detached": False, "currentBranch": None, "localBranches": [], "localTags": [],
-        "extraRefs": [], "unsupportedRefs": [], "localScripts": [], "refsDigest": "", "reflogCommits": [], "reflogOnlyCommits": [],
+        "extraRefs": [], "unsupportedRefs": [], "localScripts": [], "lockedFiles": [], "refsDigest": "", "reflogCommits": [], "reflogOnlyCommits": [],
         "unreachableObjects": [], "stashCommits": [], "dirtyEntries": [], "ignoredEntries": [], "remoteUrls": [],
         "worktreeMetadata": [], "submodules": [], "nestedRepositories": sorted(nested),
     }
@@ -257,6 +310,9 @@ def repository_state(root, nested):
         git_entry = os.lstat(os.path.join(root, ".git"))
         if not stat.S_ISDIR(git_entry.st_mode):
             raise RuntimeError("Linked worktrees and non-directory Git metadata are retained in this release")
+        state["lockedFiles"] = git_lock_files(root)
+        if state["lockedFiles"]:
+            raise RuntimeError("Git metadata has lock files and is retained until its state is clear")
         common_dir = os.path.join(root, ".git", "commondir")
         if os.path.lexists(common_dir):
             state["worktreeMetadata"] = [".git/commondir"]
@@ -407,23 +463,40 @@ def measure_allocated(root, deadline):
             recoverable += blocks
     return allocated, recoverable, last_ns, cross_device, None
 
-def mounts_beneath(path):
-    found = []
+def read_mount_points(mountinfo_path):
     try:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as source:
+        with open(mountinfo_path, encoding="utf-8", errors="strict") as source:
             lines = source.read().splitlines()
-    except OSError:
-        return found
+    except (OSError, UnicodeError) as exc:
+        return None, "Could not read mount inventory: " + str(exc)
+    if not lines:
+        return None, "Mount inventory is empty"
+    points = []
     for line in lines:
-        fields = line.split(" ")
-        if len(fields) < 5:
-            continue
+        fields = line.split()
+        separator = fields.index("-") if "-" in fields else -1
+        if len(fields) < 10 or separator < 6 or separator + 2 >= len(fields):
+            return None, "Mount inventory contains an incomplete entry"
         point = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), fields[4])
-        if bounded(point, path):
+        if not point.startswith("/"):
+            return None, "Mount inventory contains an invalid mount path"
+        points.append(os.path.normpath(point))
+    if not points:
+        return None, "Mount inventory contains no mount paths"
+    return sorted(set(points)), None
+
+def overlapping_mounts(path, points, worktrees_root):
+    found = []
+    for point in points:
+        # Every mount within the worktree root is a broad writable boundary: defer
+        # removal of a target above or below it. Elsewhere, only mounts inside a
+        # candidate are relevant; ordinary parent filesystems are not blockers.
+        overlaps = bounded(point, path) or (bounded(point, worktrees_root) and bounded(path, point))
+        if overlaps:
             found.append(os.path.relpath(point, path)[:500])
     return found
 
-def scan_content(root, root_dev):
+def scan_content(root, root_dev, hash_contents=True):
     digest = hashlib.sha256()
     hashed = 0
     file_count = 0
@@ -449,7 +522,8 @@ def scan_content(root, root_dev):
             if file_count > MAX_SCAN_FILES:
                 error = "Workspace content exceeded the 100,000-entry verification budget"
                 break
-            digest.update((rel + "\0" + str(info.st_mode) + "\0" + str(info.st_size) + "\0" + str(info.st_mtime_ns) + "\0" + str(info.st_ino) + "\0").encode())
+            digest.update((rel + "\0" + str(info.st_mode) + "\0" + str(info.st_size) + "\0" + str(info.st_mtime_ns)
+                + "\0" + str(info.st_ctime_ns) + "\0" + str(info.st_ino) + "\0").encode())
             if info.st_dev != root_dev:
                 special.append(rel[:500])
                 continue
@@ -463,6 +537,8 @@ def scan_content(root, root_dev):
                 continue
             if not stat.S_ISREG(info.st_mode):
                 special.append(rel[:500])
+                continue
+            if not hash_contents:
                 continue
             if hashed + info.st_size > MAX_HASH_BYTES:
                 error = "Workspace content exceeded the 256 MiB verification budget"
@@ -504,6 +580,36 @@ def discover_repositories(root):
                 continue
     return sorted(set(found))
 
+def repository_states_under(root):
+    values = []
+    for candidate in discover_repositories(root):
+        values.append({"path": os.path.relpath(candidate, root),
+            "repository": repository_state(candidate, nested_repositories(candidate))})
+    return values
+
+def aggregate_repositories(values):
+    state = {"headSha": None, "detached": False, "currentBranch": None, "localBranches": [], "localTags": [],
+        "extraRefs": [], "unsupportedRefs": [], "localScripts": [], "lockedFiles": [], "refsDigest": "", "reflogCommits": [],
+        "reflogOnlyCommits": [], "unreachableObjects": [], "stashCommits": [], "dirtyEntries": [], "ignoredEntries": [],
+        "remoteUrls": [], "worktreeMetadata": [], "submodules": [], "nestedRepositories": [], "counts": {}, "fingerprint": ""}
+    for key in LIST_KEYS:
+        state["counts"][key] = sum(item["repository"].get("counts", {}).get(key, 0) for item in values)
+        if key == "remoteUrls":
+            state[key] = sorted(set(value for item in values for value in item["repository"].get(key, [])))[:SAMPLE]
+        elif key in ("localBranches", "localTags", "extraRefs"):
+            state[key] = sorted(({"name": (item["path"] + "/" + str(value.get("name", ""))).strip("./"),
+                "commitSha": value.get("commitSha", "")} for item in values for value in item["repository"].get(key, [])),
+                key=lambda value: (value["name"], value["commitSha"]))[:SAMPLE]
+        else:
+            state[key] = sorted(set((item["path"] + ": " + str(value)).strip("./: ")
+                for item in values for value in item["repository"].get(key, [])))[:SAMPLE]
+    state["refsDigest"] = digest_lines(item["path"] + "\0" + item["repository"].get("refsDigest", "") for item in values)
+    state["fingerprint"] = digest_lines(item["path"] + "\0" + item["repository"].get("fingerprint", "") for item in values)
+    errors = [item["repository"].get("error") for item in values if item["repository"].get("error")]
+    if errors:
+        state["error"] = "; ".join(errors)[:1000]
+    return state
+
 def nested_repositories(root):
     return [os.path.relpath(candidate, root) for candidate in discover_repositories(root)
         if os.path.normpath(candidate) != os.path.normpath(root)]
@@ -522,6 +628,20 @@ def validated(request, ctx):
         ok = (bounded(workspace, ctx["conversations"]) and len(parts) == 2 and re.fullmatch(r"[0-9a-f]{32}", parts[0]) is not None
             and parts[1] == "workspace" and bounded(path, workspace) and path != workspace)
         stable = parts[0] if ok else None
+    elif source == "conversation-runtime":
+        relative = os.path.relpath(path, ctx["conversations"])
+        ok = (bounded(path, ctx["conversations"]) and re.fullmatch(r"[0-9a-f]{32}", relative) is not None
+            and workspace == path)
+        stable = relative if ok else None
+    elif source == "worktree":
+        relative = os.path.relpath(path, ctx["worktrees"])
+        ok = (bounded(path, ctx["worktrees"]) and relative not in (".", "..") and os.sep not in relative
+            and not relative.startswith("_") and workspace == path)
+    elif source == "scratch":
+        relative = os.path.relpath(path, ctx["scratch"])
+        ok = (bounded(path, ctx["scratch"]) and re.fullmatch(r"agent-job-[0-9]+-[0-9]+", relative) is not None
+            and workspace == path and request.get("ownerJobId") == relative)
+        stable = relative if ok else None
     else:
         ok = False
     return path, workspace, source, stable, ok
@@ -529,20 +649,33 @@ def validated(request, ctx):
 def capped(values):
     return sorted(set(values))[:SAMPLE]
 
-def inspect_candidate(path, workspace, source, stable):
+def inspect_candidate(path, workspace, source, stable, mountinfo_path, worktrees_root):
     info = os.lstat(path)
     real = os.path.realpath(path)
     allocated, recoverable, last_ns, cross_device, measurement_error = measure_allocated(path, time.monotonic() + MEASURE_SECONDS)
-    repository = repository_state(path, nested_repositories(path))
+    workspace_last_ns = None
+    workspace_cross_device = []
+    workspace_error = None
+    activity_root = os.path.dirname(workspace) if source == "conversation-child" else workspace
+    if source == "conversation-child":
+        _, _, workspace_last_ns, workspace_cross_device, workspace_error = measure_allocated(
+            activity_root, time.monotonic() + MEASURE_SECONDS)
+    repositories = repository_states_under(path) if source in ("conversation-runtime", "scratch") else None
+    repository = aggregate_repositories(repositories) if repositories is not None else repository_state(path, nested_repositories(path))
     unsafe = ["."] if stat.S_ISLNK(info.st_mode) or real != path else []
-    mounts = sorted(set(cross_device + mounts_beneath(path)))
+    mount_paths, mount_error = read_mount_points(mountinfo_path)
+    mounts = sorted(set(cross_device + workspace_cross_device + (
+        overlapping_mounts(path, mount_paths, worktrees_root)
+        + (overlapping_mounts(activity_root, mount_paths, worktrees_root) if source == "conversation-child" else [])
+        if mount_paths is not None else [])))
     special = []
     content = ""
     scan_error = None
     verified = False
     # Content is verified only for checkouts that could still qualify; retained ones need no hash.
-    if not retains(repository) and not unsafe and not mounts:
-        content, unsafe_entries, special, scan_error = scan_content(path, info.st_dev)
+    if not retains(repository) and not unsafe and not mounts and mount_error is None:
+        content, unsafe_entries, special, scan_error = scan_content(path, info.st_dev,
+            hash_contents=source not in ("conversation-runtime", "scratch"))
         unsafe += unsafe_entries
         verified = scan_error is None
     result = {
@@ -550,14 +683,24 @@ def inspect_candidate(path, workspace, source, stable):
         "allocatedBytes": allocated if measurement_error is None else None,
         "recoverableBytes": recoverable if measurement_error is None else None,
         "lastActivityAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last_ns / 1000000000)) if last_ns else None,
+        "workspaceLastActivityAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(workspace_last_ns / 1000000000))
+            if workspace_last_ns else None,
         "identity": {"realPath": real, "device": info.st_dev, "inode": info.st_ino, "mode": info.st_mode,
             "size": info.st_size, "modifiedNanoseconds": str(info.st_mtime_ns), "contentFingerprint": content},
         "contentVerified": verified, "repository": repository,
         "unsafeSymlinks": capped(unsafe), "specialFiles": capped(special), "mountPoints": capped(mounts),
     }
-    errors = [value for value in (measurement_error, scan_error) if value]
+    errors = [value for value in (measurement_error, workspace_error, mount_error, scan_error) if value]
     if errors:
         result["scanError"] = "; ".join(errors)[:1000]
+    if source != "conversation-child":
+        result.pop("workspaceLastActivityAt")
+    if repositories is not None:
+        result["repositories"] = repositories
+    if source != "scratch":
+        result.pop("ownerJobId", None)
+    else:
+        result["ownerJobId"] = stable
     if stable is None:
         result.pop("persistenceKeyHash")
     return result
@@ -567,6 +710,8 @@ def list_candidates(ctx):
     errors = []
     agents = ctx["agents"]
     conversations = ctx["conversations"]
+    worktrees = ctx["worktrees"]
+    scratch = ctx["scratch"]
     try:
         agent_repositories = discover_repositories(agents) if os.path.isdir(agents) else []
         for candidate in agent_repositories:
@@ -577,29 +722,50 @@ def list_candidates(ctx):
         errors.append("Agent workspace inventory failed: " + str(exc))
     try:
         if os.path.isdir(conversations):
-            for stable in sorted(os.scandir(conversations), key=lambda item: item.name):
+            for index, stable in enumerate(sorted(os.scandir(conversations), key=lambda item: item.name)):
+                if index >= MAX_CONVERSATION_ENTRIES:
+                    errors.append("Conversation runtime inventory exceeded its bounded entry limit")
+                    break
                 if not re.fullmatch(r"[0-9a-f]{32}", stable.name) or stable.is_symlink() or not stable.is_dir(follow_symlinks=False):
                     continue
-                workspace = os.path.join(stable.path, "workspace")
-                if not os.path.isdir(workspace) or os.path.islink(workspace):
-                    continue
-                repositories = discover_repositories(workspace)
-                for candidate in repositories:
-                    if candidate == workspace:
-                        continue
-                    if any(other not in {candidate, workspace} and bounded(candidate, other) for other in repositories):
-                        continue
-                    candidates.append({"path": candidate, "workspaceRoot": workspace, "source": "conversation-child",
-                        "persistenceKeyHash": stable.name})
+                candidates.append({"path": stable.path, "workspaceRoot": stable.path, "source": "conversation-runtime",
+                    "persistenceKeyHash": stable.name})
     except Exception as exc:
         errors.append("Conversation workspace inventory failed: " + str(exc))
+    try:
+        if os.path.isdir(worktrees) and not os.path.islink(worktrees):
+            with os.scandir(worktrees) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= MAX_WORKTREE_ENTRIES:
+                        errors.append("Worktree inventory exceeded its bounded entry limit")
+                        break
+                    if entry.name.startswith("_") or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    metadata = os.path.join(entry.path, ".git")
+                    if not os.path.lexists(metadata):
+                        continue
+                    candidates.append({"path": entry.path, "workspaceRoot": entry.path, "source": "worktree"})
+    except Exception as exc:
+        errors.append("Worktree inventory failed: " + str(exc))
+    try:
+        if os.path.isdir(scratch) and not os.path.islink(scratch):
+            with os.scandir(scratch) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= MAX_SCRATCH_ENTRIES:
+                        errors.append("Managed scratch inventory exceeded its bounded entry limit")
+                        break
+                    if not re.fullmatch(r"agent-job-[0-9]+-[0-9]+", entry.name) or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    candidates.append({"path": entry.path, "workspaceRoot": entry.path, "source": "scratch", "ownerJobId": entry.name})
+    except Exception as exc:
+        errors.append("Managed scratch inventory failed: " + str(exc))
     return {"candidates": candidates, "errors": errors}
 
 def inspect(request, ctx):
     path, workspace, source, stable, ok = validated(request, ctx)
     if not ok:
         raise SystemExit(73)
-    return inspect_candidate(path, workspace, source, stable)
+    return inspect_candidate(path, workspace, source, stable, ctx["mountinfo"], ctx["worktrees"])
 
 def container_inventory(docker):
     # Names and mount sources of every guest container; None when unknown (fail closed).
@@ -608,22 +774,44 @@ def container_inventory(docker):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
         if listed.returncode != 0:
             return None
-        ids = [value for value in listed.stdout.decode("utf-8", "replace").split() if re.fullmatch(r"[0-9a-f]{12,64}", value)]
+        ids = listed.stdout.decode("utf-8", "strict").split()
+        if len(ids) > MAX_CONTAINER_INVENTORY or len(set(ids)) != len(ids) or any(not re.fullmatch(r"[0-9a-f]{12,64}", value) for value in ids):
+            return None
         if not ids:
             return set(), []
-        inspected = subprocess.run([docker, "inspect", "--format", "{{.Name}}{{range .Mounts}}\t{{.Source}}{{end}}"] + ids,
+        inspected = subprocess.run([docker, "inspect", "--format", "{{.Id}}\t{{.Name}}{{range .Mounts}}\t{{.Type}}:{{.Source}}{{end}}"] + ids,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
         if inspected.returncode != 0:
             return None
         names = set()
         mounts = []
-        for line in inspected.stdout.decode("utf-8", "replace").splitlines():
+        seen = set()
+        lines = inspected.stdout.decode("utf-8", "strict").splitlines()
+        if len(lines) != len(ids):
+            return None
+        for line in lines:
             parts = line.split("\t")
-            if parts[0].strip():
-                names.add(parts[0].strip().lstrip("/"))
-            mounts.extend(os.path.normpath(value) for value in parts[1:] if value.startswith("/"))
+            if len(parts) < 2:
+                return None
+            identifier = parts[0].strip()
+            name = parts[1].strip().lstrip("/")
+            if identifier not in ids or identifier in seen or not name:
+                return None
+            seen.add(identifier)
+            names.add(name)
+            for item in parts[2:]:
+                kind, separator, source = item.partition(":")
+                if not separator:
+                    return None
+                if kind == "tmpfs":
+                    continue
+                if kind not in ("bind", "volume") or not source.startswith("/"):
+                    return None
+                mounts.append(os.path.normpath(source))
+        if seen != set(ids) or len(names) != len(ids):
+            return None
         return names, mounts
-    except Exception:
+    except (OSError, UnicodeError, subprocess.SubprocessError, ValueError):
         return None
 
 def entry_key(info):
@@ -723,28 +911,57 @@ def delete(request, ctx):
     path, workspace, source, stable, ok = validated(request, ctx)
     if not ok:
         return blocked("Target is outside its approved guest code-workspace boundary")
+    if source in ("worktree", "scratch", "conversation-runtime") and request.get("ownerReleased") is not True:
+        return blocked("An explicit, current owner release is required")
+    claim_workspace = os.path.dirname(workspace) if source == "conversation-child" else workspace
+    mount_paths, mount_error = read_mount_points(ctx["mountinfo"])
+    if mount_error or mount_paths is None:
+        return blocked("Mount inventory is unavailable; cleanup retained the workspace")
+    if overlapping_mounts(path, mount_paths, ctx["worktrees"]) or overlapping_mounts(claim_workspace, mount_paths, ctx["worktrees"]):
+        return blocked("A mount overlaps this workspace; cleanup retained it")
     containers = container_inventory(ctx["docker"])
     if containers is None:
         return blocked("Container inventory is unavailable; cleanup retained the workspace")
     names, mount_sources = containers
     for mounted in mount_sources:
-        in_runtime = any(bounded(mounted, root) and mounted != root for root in (ctx["agents"], ctx["conversations"]))
-        if in_runtime and (bounded(mounted, path) or bounded(path, mounted)):
+        if paths_overlap(mounted, path) or paths_overlap(mounted, claim_workspace):
             return blocked("An agent container still mounts this workspace")
     snapshot = request.get("claims") or {}
-    lock_fd, reason = acquire_cleanup(ctx["claims"], workspace, str(snapshot.get("instance", "")),
-        set(snapshot.get("liveTokens", [])), int(snapshot.get("sequence", 0)), names)
+    lock_fd, reason = acquire_cleanup(ctx["claims"], claim_workspace, str(snapshot.get("instance", "")),
+        set(snapshot.get("liveTokens", [])), int(snapshot.get("sequence", 0)), snapshot.get("claims", []), names)
     if lock_fd is None:
         return blocked(reason)
     removal_started = False
     progress = {"bytes": 0, "entries": 0, "links": {}, "touched": set()}
     boundary_fd = parent_fd = measurement_fd = before = None
     try:
-        boundary = ctx["agents"] if source == "agent" else ctx["conversations"]
+        boundary = (ctx["agents"] if source == "agent" else ctx["worktrees"] if source == "worktree"
+            else ctx["scratch"] if source == "scratch" else ctx["conversations"])
         boundary_fd = os.open(boundary, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         name = os.path.basename(path)
         parent_fd = open_beneath(boundary_fd, os.path.relpath(os.path.dirname(path), boundary))
-        measurement_fd = os.dup(boundary_fd) if source == "agent" else open_beneath(boundary_fd, os.path.relpath(workspace, boundary))
+        measurement_root = claim_workspace
+        measurement_fd = os.dup(boundary_fd) if source == "agent" else open_beneath(boundary_fd, os.path.relpath(measurement_root, boundary))
+        # Re-sample mounts while the exclusive path claim is held; a plan-time view never authorizes removal.
+        current_containers = container_inventory(ctx["docker"])
+        if current_containers is None:
+            return blocked("Container inventory became unavailable under the cleanup claim")
+        _, current_mounts = current_containers
+        if any(paths_overlap(mounted, path) or paths_overlap(mounted, claim_workspace) for mounted in current_mounts):
+            return blocked("An agent container still mounts this workspace")
+        mount_paths, mount_error = read_mount_points(ctx["mountinfo"])
+        if mount_error or mount_paths is None:
+            return blocked("Mount inventory became unavailable under the cleanup claim")
+        if overlapping_mounts(path, mount_paths, ctx["worktrees"]) or overlapping_mounts(claim_workspace, mount_paths, ctx["worktrees"]):
+            return blocked("A mount began overlapping this workspace under the cleanup claim")
+        if source in ("conversation-child", "conversation-runtime"):
+            activity_root = claim_workspace
+            _, _, workspace_last_ns, workspace_cross_device, workspace_error = measure_allocated(
+                activity_root, time.monotonic() + MEASURE_SECONDS)
+            if workspace_error or workspace_cross_device:
+                raise RuntimeError(workspace_error or "Conversation workspace contains a cross-device entry")
+            if workspace_last_ns / 1000000000 >= time.time() - CONVERSATION_ACTIVITY_WINDOW_SECONDS:
+                return blocked("Conversation workspace has a descendant write within the protected 24-hour window")
         root_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
         try:
             info = os.fstat(root_fd)
@@ -758,9 +975,11 @@ def delete(request, ctx):
             if os.getcwd() != path:
                 raise RuntimeError("Workspace path no longer resolves to the reviewed directory")
             _, _, _, cross_device, measurement_error = measure_allocated(".", time.monotonic() + MEASURE_SECONDS)
-            content, unsafe, special, scan_error = scan_content(".", info.st_dev)
-            repository = repository_state(".", nested_repositories("."))
-            if cross_device or mounts_beneath(path):
+            content, unsafe, special, scan_error = scan_content(".", info.st_dev,
+                hash_contents=source not in ("conversation-runtime", "scratch"))
+            repositories = repository_states_under(".") if source in ("conversation-runtime", "scratch") else None
+            repository = aggregate_repositories(repositories) if repositories is not None else repository_state(".", nested_repositories("."))
+            if cross_device or overlapping_mounts(path, mount_paths, ctx["worktrees"]):
                 raise RuntimeError("Workspace contains a mounted or cross-device entry")
             if measurement_error or scan_error or unsafe or special or repository.get("error"):
                 raise RuntimeError(measurement_error or scan_error or repository.get("error") or "Workspace became unsafe after review")
@@ -772,6 +991,11 @@ def delete(request, ctx):
             current = os.stat(path, follow_symlinks=False)
             if snapshot_tree(root_fd, info.st_dev) != pinned or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
                 raise RuntimeError("Workspace changed during verification")
+            mount_paths, mount_error = read_mount_points(ctx["mountinfo"])
+            if mount_error or mount_paths is None:
+                return blocked("Mount inventory became unavailable before removal")
+            if overlapping_mounts(path, mount_paths, ctx["worktrees"]) or overlapping_mounts(claim_workspace, mount_paths, ctx["worktrees"]):
+                return blocked("A mount began overlapping this workspace before removal")
             if time.monotonic() - started > VERIFY_SECONDS:
                 raise RuntimeError("Verification exceeded its time budget")
             before = os.fstatvfs(measurement_fd)
@@ -802,16 +1026,19 @@ def delete(request, ctx):
         for fd in (measurement_fd, parent_fd, boundary_fd):
             if fd is not None:
                 os.close(fd)
-        release_cleanup(ctx["claims"], workspace, lock_fd)
+        release_cleanup(ctx["claims"], claim_workspace, lock_fd)
 
 def context(fixture):
     if fixture is None:
-        return {"agents": AGENTS, "conversations": CONVERSATIONS, "claims": CLAIMS, "docker": "docker"}
+        return {"agents": AGENTS, "conversations": CONVERSATIONS, "worktrees": WORKTREES,
+            "scratch": SCRATCH, "claims": CLAIMS, "docker": "docker", "mountinfo": "/proc/self/mountinfo"}
     fixture = os.path.realpath(fixture)
     if not fixture.startswith(("/tmp/sulla-storage-cleanup-tests/", "/private/tmp/sulla-storage-cleanup-tests/")):
         raise SystemExit(73)
     return {"agents": os.path.join(fixture, "agents"), "conversations": os.path.join(fixture, "conversations"),
-        "claims": os.path.join(fixture, "claims"), "docker": os.path.join(fixture, "bin", "docker")}
+        "worktrees": os.path.join(fixture, "worktrees"), "scratch": os.path.join(fixture, "worktrees", "_scratch"),
+        "claims": os.path.join(fixture, "claims"), "docker": os.path.join(fixture, "bin", "docker"),
+        "mountinfo": os.path.join(fixture, "mountinfo")}
 
 mode = sys.argv[1]
 request = json.loads(sys.argv[2])
@@ -870,6 +1097,7 @@ function failedCandidate(ref:GuestCandidateRef, reason:string):GuestStorageCandi
       extraRefs:          [],
       unsupportedRefs:    [],
       localScripts:       [],
+      lockedFiles:        [],
       refsDigest:         '',
       reflogCommits:      [],
       reflogOnlyCommits:  [],
@@ -964,5 +1192,7 @@ export async function removeStorageCleanupFixture(
 export const STORAGE_GUEST_ROOTS = {
   agents:        GUEST_AGENT_WORKSPACES_ROOT,
   conversations: GUEST_CONVERSATIONS_ROOT,
+  worktrees:     GUEST_WORKTREES_ROOT,
+  scratch:       GUEST_SCRATCH_ROOT,
   claims:        GUEST_WORKSPACE_CLAIM_ROOT,
 } as const;

@@ -91,8 +91,29 @@ async function newFixture():Promise<string> {
   await fs.mkdir(FIXTURE_PARENT, { recursive: true });
   const fixture = await fs.mkdtemp(`${ FIXTURE_PARENT }/run-`);
   created.push(fixture);
+  await fs.mkdir(path.join(fixture, 'agents'), { recursive: true });
+  await fs.mkdir(path.join(fixture, 'conversations'), { recursive: true });
+  await fs.mkdir(path.join(fixture, 'worktrees', '_scratch'), { recursive: true });
   await dockerContainers(fixture, []);
+  await writeMountInfo(fixture, []);
   return fixture;
+}
+
+async function writeMountInfo(fixture:string, mountPoints:string[]):Promise<void> {
+  const canonicalMountPoints = await Promise.all(mountPoints.map(mountPoint => fs.realpath(mountPoint)));
+  const rows = [
+    '1 0 8:1 / / rw - ext4 /dev/root rw',
+    ...canonicalMountPoints.map((mountPoint, index) => `${ index + 2 } 1 0:${ index + 42 } / ${ mountPoint } rw - fuse.fixture fixture rw`),
+  ];
+  await fs.writeFile(path.join(fixture, 'mountinfo'), `${ rows.join('\n') }\n`);
+}
+
+async function setTreeMtime(root:string, time = new Date(Date.now() - 30 * 60 * 60 * 1000)):Promise<void> {
+  const info = await fs.lstat(root);
+  if (info.isDirectory() && !info.isSymbolicLink()) {
+    for (const name of await fs.readdir(root)) await setTreeMtime(path.join(root, name), time);
+  }
+  await fs.utimes(root, time, time);
 }
 
 /** Test double for the guest container runtime: lists the given containers and their mount sources. */
@@ -101,12 +122,26 @@ async function dockerContainers(fixture:string, containers:{ name: string; mount
   await fs.mkdir(bin, { recursive: true });
   const list = containers === 'unavailable' ? [] : containers;
   await fs.writeFile(path.join(bin, 'ids'), list.map((_, index) => `${ String(index + 1).padStart(12, 'a') }\n`).join(''));
-  await fs.writeFile(path.join(bin, 'inspect'), list.map(item => [`/${ item.name }`, ...(item.mounts ?? [])].join('\t')).join('\n'));
+  await fs.writeFile(path.join(bin, 'inspect'), list.map((item, index) => [String(index + 1).padStart(12, 'a'), `/${ item.name }`, ...(item.mounts ?? []).map(mount => `bind:${ mount }`)].join('\t')).join('\n'));
   await fs.writeFile(path.join(bin, 'docker'), [
     '#!/bin/sh',
     'dir=$(dirname "$0")',
     containers === 'unavailable' ? 'exit 1' : '',
     'case "$1" in ps) cat "$dir/ids";; inspect) cat "$dir/inspect";; *) exit 2;; esac',
+  ].join('\n'), { mode: 0o755 });
+}
+
+async function dockerMountAppearsOnSecondInventory(fixture:string, mount:string):Promise<void> {
+  const bin = path.join(fixture, 'bin');
+  await fs.writeFile(path.join(bin, 'inspect'), `aaaaaaaaaaaa\t/late-container\tbind:${ mount }\n`);
+  await fs.writeFile(path.join(bin, 'docker'), [
+    '#!/bin/sh',
+    'dir=$(dirname "$0")',
+    'case "$1" in',
+    '  ps) n=$(cat "$dir/ps-count" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$dir/ps-count"; if [ "$n" -ge 2 ]; then echo aaaaaaaaaaaa; fi;;',
+    '  inspect) cat "$dir/inspect";;',
+    '  *) exit 2;;',
+    'esac',
   ].join('\n'), { mode: 0o755 });
 }
 
@@ -124,7 +159,7 @@ function claimOptions(fixture:string) {
   return {
     runner,
     claimsRoot: path.join(fixture, 'claims'),
-    roots:      [path.join(fixture, 'agents'), path.join(fixture, 'conversations')],
+    roots:      [path.join(fixture, 'agents'), path.join(fixture, 'conversations'), path.join(fixture, 'worktrees')],
   };
 }
 
@@ -157,7 +192,7 @@ afterEach(async() => {
 });
 
 describe('Storage cleanup guest scanner with real Git fixtures', () => {
-  it('accounts for refs, stashes, ignored files, nested repositories and conversation child repositories', async() => {
+  it('accounts for refs, stashes, ignored files, nested repositories and complete conversation runtimes', async() => {
     const fixture = await newFixture();
     const agent = await repository(path.join(fixture, 'agents', 'agent-repo'));
     await fs.mkdir(path.join(agent, 'node_modules', 'fixture'), { recursive: true });
@@ -175,9 +210,12 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
 
     const persistenceHash = 'a'.repeat(32);
     const conversationRepository = await repository(path.join(fixture, 'conversations', persistenceHash, 'workspace', 'repo'));
+    await fs.mkdir(path.join(fixture, 'conversations', persistenceHash, 'home', 'codex'), { recursive: true });
+    await fs.writeFile(path.join(fixture, 'conversations', persistenceHash, 'home', 'codex', 'state.json'), '{}\n');
     const scan = await scanStorageCleanupFixture(fixture, runner);
     const agentCandidate = scan.candidates.find(item => item.path === agent)!;
-    const conversationCandidate = scan.candidates.find(item => item.path === conversationRepository)!;
+    const conversationRoot = path.join(fixture, 'conversations', persistenceHash);
+    const conversationCandidate = scan.candidates.find(item => item.path === conversationRoot)!;
     const symlinkGitCandidate = scan.candidates.find(item => item.path === symlinkGit)!;
     const linkedGitCandidate = scan.candidates.find(item => item.path === linkedGit)!;
 
@@ -194,11 +232,17 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
     expect(symlinkGitCandidate.repository.error).toContain('non-directory Git metadata');
     expect(linkedGitCandidate.repository.error).toContain('Linked worktrees');
     expect(conversationCandidate).toMatchObject({
-      source:             'conversation-child',
+      source:             'conversation-runtime',
       persistenceKeyHash: persistenceHash,
-      workspaceRoot:      path.join(fixture, 'conversations', persistenceHash, 'workspace'),
+      workspaceRoot:      conversationRoot,
       contentVerified:    true,
     });
+    expect(conversationCandidate.repositories).toEqual([expect.objectContaining({
+      path: 'workspace/repo', repository: expect.objectContaining({ headSha: expect.any(String) }),
+    })]);
+    expect(conversationCandidate.allocatedBytes).toBe(await allocatedBytes(conversationRoot));
+    expect(conversationCandidate.lastActivityAt).toBeTruthy();
+    expect(conversationCandidate.path).not.toBe(conversationRepository);
   });
 
   it('bounds large dirty listings to counted samples and keeps measuring when content is not verified', async() => {
@@ -315,9 +359,9 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
     await git(primary, 'worktree', 'add', '-b', 'linked-fixture', linked, 'HEAD');
 
     const sharedScan = await scanStorageCleanupFixture(fixture, runner);
-    const primaryCandidate = sharedScan.candidates.find(item => item.path === primary)!;
-    const linkedCandidate = sharedScan.candidates.find(item => item.path === linked)!;
-    expect(primaryCandidate.repository.worktreeMetadata).toEqual([expect.stringContaining('.git/worktrees/')]);
+    const primaryCandidate = sharedScan.candidates.find(item => item.path === path.join(fixture, 'conversations', primaryHash))!;
+    const linkedCandidate = sharedScan.candidates.find(item => item.path === path.join(fixture, 'conversations', linkedHash))!;
+    expect(primaryCandidate.repository.worktreeMetadata).toEqual([expect.stringContaining('workspace/primary: .git/worktrees/')]);
     expect(primaryCandidate.repository.error).toContain('shared Git primary');
     expect(linkedCandidate.repository.error).toContain('Linked worktrees');
 
@@ -335,7 +379,7 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
     await expect(fs.stat(racedLink)).resolves.toBeTruthy();
   });
 
-  it('keeps the conversation container on cancel and removes only a confirmed inactive child repository', async() => {
+  it('keeps a conversation runtime on cancel and removes the confirmed inactive runtime as one owner boundary', async() => {
     const fixture = await newFixture();
     const persistenceKey = 'storage-cleanup-fixture-conversation';
     const persistenceHash = crypto.createHash('sha256').update(persistenceKey).digest('hex').slice(0, 32);
@@ -346,6 +390,7 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
     await fs.mkdir(path.dirname(retainedCheckpoint), { recursive: true });
     await fs.writeFile(retainedCheckpoint, '{"retained":true}\n');
     await fs.writeFile(path.join(workspaceRoot, 'retained-workspace-metadata.json'), '{}\n');
+    await setTreeMtime(conversationRoot, new Date('2026-11-01T00:00:00.000Z'));
 
     let sequence = 0;
     let fullScans = 0;
@@ -385,8 +430,8 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
     };
     const service = new StorageCleanupService(dependencies);
     const inventory = await service.inventory();
-    const target = inventory.targets.find(item => item.path === childRepository)!;
-    expect(target).toMatchObject({ assessment: 'eligible', selectable: true, source: 'conversation-child' });
+    const target = inventory.targets.find(item => item.path === conversationRoot)!;
+    expect(target).toMatchObject({ assessment: 'eligible', selectable: true, source: 'conversation-runtime' });
 
     const cancelledPlan = await service.plan({ targetIds: [target.id] });
     expect(await service.cancel(cancelledPlan.id)).toMatchObject({ status: 'cancelled', removedBytes: 0 });
@@ -397,18 +442,106 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
     const receipt = await service.execute(confirmedPlan.id);
     expect(receipt).toMatchObject({ status: 'completed' });
     expect(fullScans).toBe(scansBeforeExecute);
+    await expect(fs.stat(conversationRoot)).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(fs.stat(childRepository)).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(fs.readFile(retainedCheckpoint, 'utf8')).resolves.toContain('retained');
-    await expect(fs.stat(workspaceRoot)).resolves.toBeTruthy();
-    await expect(fs.readFile(path.join(workspaceRoot, 'retained-workspace-metadata.json'), 'utf8')).resolves.toBe('{}\n');
+    await expect(fs.stat(retainedCheckpoint)).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(fs.readdir(path.join(fixture, 'claims'))).resolves.toEqual(['.mutex']);
+  });
+
+  it('protects a conversation parent when any descendant was written in the last 24 hours', async() => {
+    // risk: irreversible deletion of resumable chat state; activity anywhere in the runtime parent protects it.
+    const fixture = await newFixture();
+    const hash = 'f'.repeat(32);
+    const root = path.join(fixture, 'conversations', hash);
+    const session = path.join(root, 'home', 'codex', 'session.json');
+    await fs.mkdir(path.dirname(session), { recursive: true });
+    await fs.writeFile(session, '{"resume":true}\n');
+    await fs.mkdir(path.join(root, 'workspace'), { recursive: true });
+    await setTreeMtime(root);
+    const candidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === root)!;
+    expect(candidate.source).toBe('conversation-runtime');
+    await fs.writeFile(session, '{"resume":false}\n');
+
+    await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({
+      status: 'blocked', reason: expect.stringContaining('protected 24-hour window'),
+    });
+    await expect(fs.readFile(session, 'utf8')).resolves.toContain('resume');
+  });
+
+  it('defers every worktree overlapped by the broad writable worktrees mount', async() => {
+    // risk: irreversible deletion through a shared writable mount; ancestor and descendant mount points both retain the checkout.
+    const fixture = await newFixture();
+    const worktree = await repository(path.join(fixture, 'worktrees', 'broad-mount'));
+    await writeMountInfo(fixture, [path.join(fixture, 'worktrees')]);
+    const candidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === worktree)!;
+    expect(candidate.mountPoints).toContain('..');
+    await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({
+      status: 'blocked', reason: expect.stringContaining('mount'),
+    });
+    await expect(fs.stat(worktree)).resolves.toBeTruthy();
+  });
+
+  it('fails closed when the mount inventory is incomplete', async() => {
+    // risk: irreversible deletion when mount ownership cannot be proven; unreadable mount state must retain the target.
+    const fixture = await newFixture();
+    const worktree = await repository(path.join(fixture, 'worktrees', 'unknown-mounts'));
+    const candidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === worktree)!;
+    await fs.unlink(path.join(fixture, 'mountinfo'));
+    await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({
+      status: 'blocked', reason: expect.stringContaining('Mount inventory is unavailable'),
+    });
+    await expect(fs.stat(worktree)).resolves.toBeTruthy();
+  });
+
+  it('requires an explicit release, retains linked worktrees, and removes a clean released worktree', async() => {
+    // risk: irreversible loss of local Git state; linked metadata and missing owner release are never removable.
+    const fixture = await newFixture();
+    const cleanPath = path.join(fixture, 'worktrees', 'finished-clean');
+    await repository(cleanPath);
+    const cleanCandidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === cleanPath)!;
+    expect(cleanCandidate.source).toBe('worktree');
+    await expect(removeStorageCleanupFixture(deleteRequest(cleanCandidate), fixture, runner)).resolves.toMatchObject({
+      status: 'blocked', reason: expect.stringContaining('owner release'),
+    });
+    await expect(removeStorageCleanupFixture({ ...deleteRequest(cleanCandidate), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({
+      status: 'removed',
+    });
+    await expect(fs.stat(cleanPath)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const primaryPath = path.join(fixture, 'worktrees', 'linked-primary');
+    const linkedPath = path.join(fixture, 'worktrees', 'linked-child');
+    await repository(primaryPath);
+    await git(primaryPath, 'worktree', 'add', '-b', 'linked-fixture', linkedPath, 'HEAD');
+    const scan = await scanStorageCleanupFixture(fixture, runner);
+    const primary = scan.candidates.find(item => item.path === primaryPath)!;
+    const linked = scan.candidates.find(item => item.path === linkedPath)!;
+    expect(primary.repository.error).toContain('shared Git primary');
+    expect(linked.repository.error).toContain('Linked worktrees');
+    await expect(removeStorageCleanupFixture({ ...deleteRequest(linked), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({
+      status: 'failed', reason: expect.stringContaining('Linked worktrees'),
+    });
+    await expect(fs.stat(linkedPath)).resolves.toBeTruthy();
+  });
+
+  it('rechecks mounts under the cleanup claim when a worktree mount appears after planning', async() => {
+    // risk: irreversible file deletion; a launch/mount racing a stale plan must win over removal.
+    const fixture = await newFixture();
+    const worktree = await repository(path.join(fixture, 'worktrees', 'mount-race'));
+    const candidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === worktree)!;
+    await dockerMountAppearsOnSecondInventory(fixture, worktree);
+    await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({
+      status: 'blocked', reason: expect.stringContaining('still mounts'),
+    });
+    await expect(fs.stat(worktree)).resolves.toBeTruthy();
   });
 
   it('never removes outside the exact conversation workspace boundary', async() => {
     const fixture = await newFixture();
     const stable = path.join(fixture, 'conversations', 'e'.repeat(32));
     const child = await repository(path.join(stable, 'workspace', 'repo'));
-    const candidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === child)!;
+    const candidate = await inspectStorageCleanupFixture({
+      path: child, workspaceRoot: path.join(stable, 'workspace'), persistenceKeyHash: 'e'.repeat(32), source: 'conversation-child',
+    }, fixture, runner);
     await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), workspaceRoot: stable }, fixture, runner))
       .resolves.toMatchObject({ status: 'blocked', reason: expect.stringContaining('boundary') });
     await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), path: path.join(stable, 'workspace') }, fixture, runner))
@@ -431,6 +564,58 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
     await expect(removeStorageCleanupFixture(deleteRequest(candidate), fixture, runner)).resolves.toMatchObject({ status: 'removed' });
   });
 
+  it('keeps a stale conversation runtime when a launch claims it before initializing descendants', async() => {
+    // risk: a resumed conversation loses provider state if cleanup wins between mkdir and workspace claim.
+    const fixture = await newFixture();
+    const persistenceHash = 'd'.repeat(32);
+    const runtime = await repository(path.join(fixture, 'conversations', persistenceHash));
+    const candidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === runtime)!;
+    const claim = await claimGuestWorkspace(runtime, 'sulla-agent-resumed-chat', claimOptions(fixture));
+    try {
+      const session = path.join(runtime, 'home', 'codex', 'session.json');
+      await fs.mkdir(path.dirname(session), { recursive: true });
+      await fs.writeFile(session, '{"resume":true}\n');
+      await fs.mkdir(path.join(runtime, 'workspace'), { recursive: true });
+
+      await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({
+        status: 'blocked', reason: expect.stringContaining('agent launch owns'),
+      });
+      await expect(fs.readFile(session, 'utf8')).resolves.toContain('resume');
+    } finally {
+      await claim.release();
+    }
+  });
+
+  it('serializes ancestor and descendant claims across worktree cleanup and launch', async() => {
+    // risk: irreversible file deletion; a claim on any nested workspace must exclude its ancestors.
+    const fixture = await newFixture();
+    const worktree = await repository(path.join(fixture, 'worktrees', 'claim-overlap'));
+    const candidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === worktree)!;
+    const childClaim = await claimGuestWorkspace(path.join(worktree, 'nested'), 'sulla-agent-nested', claimOptions(fixture));
+    await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({
+      status: 'blocked', reason: expect.stringContaining('overlapping path'),
+    });
+    await childClaim.release();
+
+    const claims = path.join(fixture, 'claims');
+    const cleanup = protocolProcess([
+      `lock, reason = acquire_cleanup(${ JSON.stringify(claims) }, ${ JSON.stringify(path.join(worktree, 'nested')) }, "cleanup-instance", set(), 0, [], set())`,
+      'assert lock is not None, reason',
+      'print("ready", flush=True)',
+      'time.sleep(60)',
+    ].join('\n'));
+    try {
+      await cleanup.ready;
+      await expect(claimGuestWorkspace(worktree, 'sulla-agent-parent', { ...claimOptions(fixture), waitMs: 0 }))
+        .rejects.toThrow('Workspace cleanup is still in progress');
+    } finally {
+      await cleanup.kill();
+    }
+    const parentClaim = await claimGuestWorkspace(worktree, 'sulla-agent-parent', claimOptions(fixture));
+    await parentClaim.release();
+    await expect(removeStorageCleanupFixture({ ...deleteRequest(candidate), ownerReleased: true }, fixture, runner)).resolves.toMatchObject({ status: 'removed' });
+  }, 30_000);
+
   it('protects a workspace still mounted by a running container and fails closed when containers cannot be listed', async() => {
     const fixture = await newFixture();
     const agent = await repository(path.join(fixture, 'agents', 'mounted'));
@@ -440,6 +625,19 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
       status: 'blocked', reason: expect.stringContaining('still mounts'),
     });
     await dockerContainers(fixture, 'unavailable');
+    await expect(removeStorageCleanupFixture(deleteRequest(candidate), fixture, runner)).resolves.toMatchObject({
+      status: 'blocked', reason: expect.stringContaining('Container inventory is unavailable'),
+    });
+    await expect(fs.stat(agent)).resolves.toBeTruthy();
+  });
+
+  it('fails closed when Docker inspection omits a container from the mount inventory', async() => {
+    // risk: irreversible deletion while a mounted container is absent from an incomplete inventory.
+    const fixture = await newFixture();
+    const agent = await repository(path.join(fixture, 'agents', 'partial-container-inventory'));
+    const candidate = (await scanStorageCleanupFixture(fixture, runner)).candidates.find(item => item.path === agent)!;
+    await dockerContainers(fixture, [{ name: 'listed-worker' }, { name: 'missing-worker' }]);
+    await fs.writeFile(path.join(fixture, 'bin', 'inspect'), 'aaaaaaaaaaa1\t/listed-worker\n');
     await expect(removeStorageCleanupFixture(deleteRequest(candidate), fixture, runner)).resolves.toMatchObject({
       status: 'blocked', reason: expect.stringContaining('Container inventory is unavailable'),
     });
@@ -510,7 +708,7 @@ describe('Storage cleanup guest scanner with real Git fixtures', () => {
     const agent = await repository(path.join(fixture, 'agents', 'cleanup-killed'));
     const claims = path.join(fixture, 'claims');
     const cleanup = protocolProcess([
-      `lock, reason = acquire_cleanup(${ JSON.stringify(claims) }, ${ JSON.stringify(agent) }, "cleanup-instance", set(), 0, set())`,
+      `lock, reason = acquire_cleanup(${ JSON.stringify(claims) }, ${ JSON.stringify(agent) }, "cleanup-instance", set(), 0, [], set())`,
       'assert lock is not None, reason',
       'print("ready", flush=True)',
       'time.sleep(60)',

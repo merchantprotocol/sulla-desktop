@@ -74,8 +74,10 @@ function jobFor(workspacePath:string, status:AgentJob['status'] = 'completed', t
     taskCount:      1,
     results:        [],
     parentThreadId: 'chat-1',
+    completionDeliveredAt: status === 'completed' ? 2 : null,
     projectTaskIds: ['task-1'],
-    tasks:          [{ agentId: 'agent', label: 'work', prompt: 'work', status: taskStatus, workspacePath, taskId: 'task-1', threadId: 'child-1' }],
+    tasks:          [{ agentId: 'agent', label: 'work', prompt: 'work', status: taskStatus, workspacePath, taskId: 'task-1',
+      threadId: 'child-1', ...(status === 'completed' && taskStatus === 'completed' ? { completionDeliveredAt: 2 } : {}) }],
   };
 }
 
@@ -185,6 +187,60 @@ describe('StorageCleanupService eligibility', () => {
     const inventory = await service.inventory();
     expect(inventory.targets.find(item => item.path === recoverable.path)).toMatchObject({ assessment: 'protected', reasonCode: 'recovery-owner' });
     expect(inventory.targets.find(item => item.path === open.path)).toMatchObject({ assessment: 'protected', reasonCode: 'active-owner' });
+  });
+
+  it('protects parked, retryable, paused, and undelivered owners from runtime and worktree expiry', async() => {
+    // risk: irreversible file deletion; durable resume state and incomplete job delivery must remain owned.
+    const path = '/mnt/data/worktrees/finished-checkout';
+    const item = candidate('finished-checkout', {}, {
+      path, workspaceRoot: path, source: 'worktree',
+      identity: { realPath: path, device: 1, inode: 71, mode: 16832, size: 128, modifiedNanoseconds: '10', contentFingerprint: 'clean-worktree' },
+    });
+    for (const taskStatus of ['queued', 'running', 'parked', 'blocked', 'lost', 'error'] as const) {
+      const job = jobFor(path, 'running', taskStatus);
+      const { service } = harness([item], { jobs: [job] });
+      expect((await service.inventory()).targets[0]).toMatchObject({ assessment: 'protected', reasonCode: 'active-owner' });
+    }
+    const undelivered = jobFor(path);
+    undelivered.completionDeliveredAt = null;
+    undelivered.tasks[0].completionDeliveredAt = undefined;
+    const { service } = harness([item], { jobs: [undelivered] });
+    expect((await service.inventory()).targets[0]).toMatchObject({ assessment: 'protected', reasonCode: 'active-owner' });
+  });
+
+  it('requires an exact, delivered scratch owner and retains stale ownerless scratch', async() => {
+    // risk: irreversible file deletion; a job-shaped directory is not proof that its owner released it.
+    const ownerJobId = 'agent-job-1796367905392-105';
+    const path = `/mnt/data/worktrees/_scratch/${ ownerJobId }`;
+    const item = candidate(ownerJobId, {}, {
+      path, workspaceRoot: path, source: 'scratch', ownerJobId, repositories: [],
+      identity: { realPath: path, device: 1, inode: 72, mode: 16832, size: 128, modifiedNanoseconds: '10', contentFingerprint: 'scratch-tree' },
+    });
+    const released = jobFor(path);
+    released.jobId = ownerJobId;
+    const owned = harness([item], { jobs: [released] });
+    expect((await owned.service.inventory()).targets[0]).toMatchObject({ assessment: 'eligible', selectable: true, ownerJobId });
+    const stale = harness([item], { jobs: [] });
+    expect((await stale.service.inventory()).targets[0]).toMatchObject({ assessment: 'unknown', reasonCode: 'unmanaged-scratch' });
+  });
+
+  it('revalidates the whole conversation activity boundary and job release after a plan', async() => {
+    // risk: irreversible file deletion; new descendant writes or resumed owners invalidate a scheduled plan.
+    const hash = 'a'.repeat(32);
+    const runtimeRoot = `/mnt/data/sulla/runtime/conversations/${ hash }`;
+    const item = candidate(hash, {}, {
+      path: runtimeRoot, workspaceRoot: runtimeRoot, source: 'conversation-runtime', persistenceKeyHash: hash,
+      lastActivityAt: '2026-10-01T00:00:00.000Z', repositories: [],
+      identity: { realPath: runtimeRoot, device: 1, inode: 73, mode: 16832, size: 128, modifiedNanoseconds: '10', contentFingerprint: 'runtime-tree' },
+    });
+    const { service, dependencies, setJobs, setCandidates, removeGuest } = harness([item]);
+    const plan = await service.plan({ targetIds: [(await service.inventory()).targets[0].id] });
+    setCandidates([{ ...item, workspaceLastActivityAt: '2026-11-17T11:59:59.000Z' }]);
+    setJobs([jobFor(runtimeRoot, 'parked', 'parked')]);
+    const receipt = await service.execute(plan.id);
+    expect(receipt.targets[0]).toMatchObject({ status: 'blocked', reason: expect.stringContaining('descendant activity changed') });
+    expect(removeGuest).not.toHaveBeenCalled();
+    expect(dependencies.inspectGuest).toHaveBeenCalledTimes(1);
   });
 
   it('shows an unlinked pre-existing workspace as unknown instead of guessing from its title', async() => {

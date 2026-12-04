@@ -23,6 +23,10 @@ export const GUEST_RUNTIME_ROOT = '/mnt/data/sulla/runtime';
 export const GUEST_AGENT_WORKSPACES_ROOT = `${ GUEST_RUNTIME_ROOT }/agents`;
 export const GUEST_PROVIDER_FILES_ROOT = `${ GUEST_RUNTIME_ROOT }/provider-transport`;
 export const GUEST_CONVERSATIONS_ROOT = `${ GUEST_RUNTIME_ROOT }/conversations`;
+/** Shared VM worktree mount used by agents and bounded storage-retention inspection. */
+export const GUEST_WORKTREES_ROOT = '/mnt/data/worktrees';
+/** Managed scratch is retained separately from checkouts and is never inferred from its contents. */
+export const GUEST_SCRATCH_ROOT = `${ GUEST_WORKTREES_ROOT }/_scratch`;
 
 const GUEST_PATH_ROOTS = [GUEST_RUNTIME_ROOT, '/dev/shm/sulla-agent-secrets'];
 const CAPTURE_LIMIT = 64 * 1024;

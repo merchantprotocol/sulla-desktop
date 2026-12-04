@@ -32,6 +32,8 @@ const PLAN_TTL_MS = 5 * 60_000;
 const MAX_PLAN_TARGETS = 100;
 const MAX_REMOTE_REFS = 500;
 const MAX_REMOTE_COMPARISONS = 250;
+const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'stopped']);
+const TERMINAL_TASK_STATUSES = new Set(['completed', 'stopped']);
 
 export type StorageCleanupAssessment = 'eligible' | 'protected' | 'blocked' | 'unknown';
 
@@ -64,6 +66,7 @@ export interface StorageCleanupTarget {
   path:                      string;
   workspaceRoot:             string;
   source:                    GuestStorageCandidate['source'];
+  ownerJobId?:               string;
   location:                  'Sulla VM';
   allocatedBytes:            number | null;
   recoverableBytes:          number | null;
@@ -106,8 +109,10 @@ export interface StorageCleanupPlanTarget {
   path:           string;
   workspaceRoot:  string;
   source:         GuestStorageCandidate['source'];
+  ownerJobId?:    string;
   allocatedBytes: number;
   recoverableBytes: number;
+  lastActivityAt: string | null;
   revision:       string;
   identity:       GuestStorageCandidate['identity'];
   gitFingerprint: string;
@@ -234,8 +239,18 @@ function asRecord(value:unknown):Record<string, unknown> {
 }
 
 function boundedGuestPath(candidate:string):boolean {
-  return [STORAGE_GUEST_ROOTS.agents, STORAGE_GUEST_ROOTS.conversations]
-    .some(root => candidate === root || candidate.startsWith(`${ root }/`));
+  const normalized = path.posix.normalize(candidate);
+  if (candidate !== normalized) return false;
+  if ([STORAGE_GUEST_ROOTS.agents, STORAGE_GUEST_ROOTS.conversations]
+    .some(root => normalized === root || normalized.startsWith(`${ root }/`))) return true;
+  const worktrees = STORAGE_GUEST_ROOTS.worktrees;
+  if (normalized === worktrees) return true;
+  if (normalized.startsWith(`${ worktrees }/`)) {
+    const first = path.posix.relative(worktrees, normalized).split('/')[0];
+    if (first && !first.startsWith('_')) return true;
+  }
+  const scratch = STORAGE_GUEST_ROOTS.scratch;
+  return normalized === scratch || normalized.startsWith(`${ scratch }/`);
 }
 
 function sameOrChild(candidate:string, root:string):boolean {
@@ -531,14 +546,59 @@ function cleanupReceipts(job:AgentJob, task:AgentJobTask) {
   return [task.completion?.cleanupReceipt, ...job.results.map(result => result?.cleanupReceipt)];
 }
 
+/** A terminal label alone is not release: delivery, reopen leases, and wake notices remain recoverable. */
+function taskOwnerReleased(job:AgentJob, task:AgentJobTask):boolean {
+  if (!TERMINAL_JOB_STATUSES.has(String(job.status)) || !TERMINAL_TASK_STATUSES.has(String(task.status)) || typeof job.finishedAt !== 'number' || !Number.isFinite(job.finishedAt)) return false;
+  if (task.reopenLeaseId || task.waitReason || (task.parentLifecycleNotices?.length ?? 0) > 0 || (job.waitingOnChildren ?? 0) > 0) return false;
+  if (task.status === 'stopped' && (task.stoppedBy === 'human' || job.stoppedBy === 'human')) return true;
+  return task.completionDeliveredAt != null || job.completionDeliveredAt != null || job.dismissedAt != null;
+}
+
+function jobOwnerReleased(job:AgentJob, jobsById:Map<string, AgentJob>):boolean {
+  let current = job;
+  const visited = new Set<string>();
+  while (true) {
+    if (visited.has(current.jobId)) return false;
+    visited.add(current.jobId);
+    if (current.tasks.length === 0 || !current.tasks.every(task => taskOwnerReleased(current, task))) return false;
+    if (!current.parentJobId) return true;
+    const parent = jobsById.get(current.parentJobId);
+    // A missing ancestor or lifecycle cycle leaves durable ownership unresolved.
+    if (!parent) return false;
+    current = parent;
+  }
+}
+
+function jobThreadLineage(job:AgentJob, jobsById:Map<string, AgentJob>):Set<string> {
+  const threads = new Set<string>([
+    ...(job.parentThreadId ? [job.parentThreadId] : []),
+    ...job.tasks.map(task => task.threadId).filter((value):value is string => Boolean(value)),
+  ]);
+  let current = job;
+  const visited = new Set<string>([job.jobId]);
+  while (current.parentJobId) {
+    const parent = jobsById.get(current.parentJobId);
+    if (!parent || visited.has(parent.jobId)) break;
+    visited.add(parent.jobId);
+    if (parent.parentThreadId) threads.add(parent.parentThreadId);
+    const parentTask = Number.isSafeInteger(current.parentTaskIndex) && (current.parentTaskIndex ?? -1) >= 0
+      ? parent.tasks[current.parentTaskIndex!]
+      : undefined;
+    if (parentTask?.threadId) threads.add(parentTask.threadId);
+    current = parent;
+  }
+  return threads;
+}
+
 function explicitWorkspacePaths(job:AgentJob, task:AgentJobTask):string[] {
   const paths = [task.workspacePath];
   for (const receipt of cleanupReceipts(job, task)) paths.push(receipt?.recoveryWorkspacePath, ...(receipt?.retainedGuestPaths ?? []));
   return Array.from(new Set(paths.filter((value):value is string => typeof value === 'string' && boundedGuestPath(value))));
 }
 
-function activeTask(job:AgentJob, task:AgentJobTask):boolean {
-  return ['running', 'parked'].includes(job.status) && ['queued', 'running', 'parked', 'blocked'].includes(task.status);
+function activeTask(job:AgentJob, _task:AgentJobTask, jobsById:Map<string, AgentJob>):boolean {
+  // Unknown, paused, lost, retryable, or partially delivered states remain owners.
+  return !jobOwnerReleased(job, jobsById);
 }
 
 /** Recovery paths come from the same receipts that establish ownership: the task's and the job's. */
@@ -560,6 +620,14 @@ function targetId(candidate:GuestCandidateRef):string {
 }
 
 function targetIdentity(candidate:GuestStorageCandidate):{ displayName: string; repositoryName: string; branchLabel: string } {
+  if (candidate.source === 'conversation-runtime') {
+    return { repositoryName: 'Conversation runtime', branchLabel: 'retention candidate',
+      displayName: `Conversation runtime · ${ candidate.persistenceKeyHash?.slice(0, 8) ?? 'unknown' }` };
+  }
+  if (candidate.source === 'scratch') {
+    return { repositoryName: 'Managed scratch', branchLabel: candidate.ownerJobId ?? 'unknown owner',
+      displayName: `Managed scratch · ${ candidate.ownerJobId ?? 'unknown owner' }` };
+  }
   const remote = candidate.repository.remoteUrls.map(parseGitHubRemote).find(Boolean);
   const repositoryName = remote ? `${ remote.owner }/${ remote.repo }` : path.posix.basename(candidate.path);
   const branchCount = candidate.repository.counts?.localBranches ?? candidate.repository.localBranches.length;
@@ -575,6 +643,8 @@ interface AssessmentContext {
   authority?:      AuthoritySnapshot;
   authorityError?: string;
   taskProjects:    Map<string, AuthorityProjectTask>;
+  jobsById:        Map<string, AgentJob>;
+  releasedPaths:   Set<string>;
   conversationsByHash: Map<string, AuthorityConversation>;
   filesProjects:   StorageCleanupProject[];
   fileProjectIdsByConversation: Map<string, Set<string>>;
@@ -601,6 +671,8 @@ function assessmentContext(authority:AuthoritySnapshot | undefined, authorityErr
     authority,
     authorityError,
     taskProjects:        new Map((authority?.projectTasks ?? []).map(item => [item.taskId, item])),
+    jobsById:            new Map((authority?.jobs ?? []).map(item => [item.jobId, item])),
+    releasedPaths:       new Set<string>(),
     conversationsByHash: new Map((authority?.conversations ?? []).map(item => [persistenceHash(item), item])),
     filesProjects,
     fileProjectIdsByConversation,
@@ -612,18 +684,20 @@ function assessmentContext(authority:AuthoritySnapshot | undefined, authorityErr
   };
   for (const job of authority?.jobs ?? []) {
     const jobProjects = new Set(job.projectTaskIds ?? []);
+    const lineage = jobThreadLineage(job, context.jobsById);
     for (const task of job.tasks) {
       const projects = new Set([...jobProjects, ...(task.taskId ? [task.taskId] : [])]);
-      const threads = new Set([job.parentThreadId, task.threadId].filter((value):value is string => Boolean(value)));
+      const threads = new Set(lineage);
       for (const workspace of explicitWorkspacePaths(job, task)) {
         const owner = context.ownership.get(workspace) ?? { projectTaskIds: new Set<string>(), threadIds: new Set<string>() };
         projects.forEach(value => owner.projectTaskIds.add(value));
         threads.forEach(value => owner.threadIds.add(value));
         context.ownership.set(workspace, owner);
-        if (activeTask(job, task)) context.activePaths.add(workspace);
+        if (activeTask(job, task, context.jobsById)) context.activePaths.add(workspace);
+        else context.releasedPaths.add(workspace);
       }
       recoveryPaths(job, task).forEach(workspace => context.recoverablePaths.add(workspace));
-      if (activeTask(job, task)) threads.forEach(value => context.activeThreads.add(value));
+      if (activeTask(job, task, context.jobsById)) threads.forEach(value => context.activeThreads.add(value));
     }
   }
   return context;
@@ -667,6 +741,22 @@ export class StorageCleanupService {
       ownerKnown = true;
       threadIds.add(conversation.threadId);
     }
+    const scratchOwner = candidate.source === 'scratch' && candidate.ownerJobId
+      ? context.jobsById.get(candidate.ownerJobId)
+      : undefined;
+    if (scratchOwner) {
+      ownerKnown = true;
+      for (const value of scratchOwner.projectTaskIds ?? []) projectIds.add(value);
+      scratchOwner.tasks.forEach(task => { if (task.taskId) projectIds.add(task.taskId); });
+      jobThreadLineage(scratchOwner, context.jobsById).forEach(value => threadIds.add(value));
+    }
+    const activityTimes = [candidate.lastActivityAt, candidate.workspaceLastActivityAt, conversation?.lastActiveAt]
+      .map(value => value ? Date.parse(value) : Number.NaN)
+      .filter(Number.isFinite);
+    const lastActivityMs = activityTimes.length ? Math.max(...activityTimes) : null;
+    const lastActivityAt = lastActivityMs === null ? null : new Date(lastActivityMs).toISOString();
+    const recentConversationActivity = ['conversation-child', 'conversation-runtime'].includes(candidate.source)
+      && (lastActivityMs === null || lastActivityMs >= this.dependencies.now().getTime() - 24 * 60 * 60_000);
     for (const taskId of projectIds) {
       const project = context.taskProjects.get(taskId);
       if (project && !associations.some(item => item.kind === 'project' && item.id === project.projectId)) {
@@ -690,13 +780,16 @@ export class StorageCleanupService {
 
     const repository = candidate.repository;
     const count = (key:keyof GuestRepositoryState) => repository.counts?.[key] ?? (repository[key] as unknown as unknown[] | undefined)?.length ?? 0;
+    const scratchOwnerReleased = Boolean(scratchOwner && jobOwnerReleased(scratchOwner, context.jobsById));
     let assessment:StorageCleanupAssessment = 'eligible';
     let reasonCode = 'remote-verified-inactive';
     let reason = 'Inactive code is fully represented by current GitHub branch or tag refs.';
     let remoteEvidence:StorageCleanupRemoteEvidence[] = [];
-    const pathActive = [...context.activePaths, ...context.runtimePaths].some(workspace => sameOrChild(candidate.path, workspace) || sameOrChild(workspace, candidate.workspaceRoot));
+    const pathActive = [...context.activePaths, ...context.runtimePaths].some(workspace => sameOrChild(candidate.path, workspace) || sameOrChild(workspace, candidate.workspaceRoot))
+      || (candidate.source === 'scratch' && Boolean(scratchOwner) && !scratchOwnerReleased);
     const pathRecoverable = [...context.recoverablePaths].some(workspace => sameOrChild(candidate.path, workspace) || sameOrChild(workspace, candidate.workspaceRoot));
-    const descendantActive = candidate.source === 'conversation-child' && [...threadIds].some(thread => context.activeThreads.has(thread));
+    const descendantActive = ['conversation-child', 'conversation-runtime'].includes(candidate.source)
+      && [...threadIds].some(thread => context.activeThreads.has(thread));
     if (!authority) {
       assessment = 'unknown'; reasonCode = 'authority-unavailable'; reason = context.authorityError!;
     } else if (!authority.runtimeReady) {
@@ -705,14 +798,23 @@ export class StorageCleanupService {
       assessment = 'protected'; reasonCode = 'active-owner'; reason = 'An active, queued, paused, parked, descendant, or open runtime owns this workspace subtree.';
     } else if (pathRecoverable) {
       assessment = 'protected'; reasonCode = 'recovery-owner'; reason = 'A retained recovery receipt still owns this workspace subtree.';
+    } else if (recentConversationActivity) {
+      assessment = 'protected'; reasonCode = 'recent-descendant-activity'; reason = 'The conversation or one of its descendants was written within the protected 24-hour window.';
     } else if (!ownerKnown) {
-      assessment = 'unknown'; reasonCode = 'unlinked'; reason = 'No authoritative project or chat linkage exists; unlinked work is retained.';
+      assessment = 'unknown'; reasonCode = candidate.source === 'scratch' ? 'unmanaged-scratch' : 'unlinked';
+      reason = candidate.source === 'scratch'
+        ? 'No durable job record proves ownership of this scratch directory; unowned scratch is retained.'
+        : 'No authoritative project or chat linkage exists; unlinked work is retained.';
+    } else if (candidate.source === 'worktree' && !context.releasedPaths.has(candidate.path)) {
+      assessment = 'protected'; reasonCode = 'owner-not-released'; reason = 'This worktree has no explicit, fully delivered owner release.';
     } else if (count('worktreeMetadata')) {
       assessment = 'blocked'; reasonCode = 'shared-git-metadata'; reason = 'This repository owns or depends on shared Git worktree metadata and is retained in this release.';
     } else if (candidate.unsafeSymlinks.length || candidate.specialFiles.length || candidate.mountPoints?.length || candidate.identity.realPath !== candidate.path) {
       assessment = 'blocked'; reasonCode = 'unsafe-filesystem'; reason = 'Symlinks, special files, mounted or cross-device entries, or a non-canonical path prevent safe removal.';
     } else if (count('nestedRepositories') || count('submodules')) {
       assessment = 'blocked'; reasonCode = 'nested-repository'; reason = 'Nested repositories or submodules are retained because their ownership is independent.';
+    } else if (count('lockedFiles')) {
+      assessment = 'blocked'; reasonCode = 'repository-locked'; reason = 'Git metadata is locked and its state cannot be proven safe for removal.';
     } else if (count('localScripts')) {
       assessment = 'blocked'; reasonCode = 'local-git-scripts'; reason = 'Local Git hooks or script configuration exist only in this checkout and are retained.';
     } else if (count('dirtyEntries')) {
@@ -728,15 +830,27 @@ export class StorageCleanupService {
     } else if (candidate.scanError || repository.error || candidate.contentVerified === false) {
       assessment = 'unknown'; reasonCode = 'scan-error'; reason = candidate.scanError ?? repository.error ?? 'Workspace content was not verified.';
     } else {
-      const proof = await this.dependencies.prove(repository);
-      if (proof.status !== 'verified') {
-        assessment = 'unknown'; reasonCode = 'remote-proof-unavailable'; reason = proof.reason ?? 'Current remote refs could not be verified.';
-      } else {
-        remoteEvidence = proof.evidence;
+      const proofRepositories = candidate.repositories ?? [{ path: candidate.path, repository }];
+      for (const item of proofRepositories) {
+        const proof = await this.dependencies.prove(item.repository);
+        if (proof.status !== 'verified') {
+          assessment = 'unknown'; reasonCode = 'remote-proof-unavailable';
+          reason = proof.reason ?? 'Current remote refs could not be verified.';
+          break;
+        }
+        remoteEvidence.push(...proof.evidence);
+      }
+      if (assessment === 'eligible' && candidate.source === 'scratch' && !scratchOwnerReleased) {
+        assessment = scratchOwner ? 'protected' : 'unknown';
+        reasonCode = scratchOwner ? 'active-owner' : 'unmanaged-scratch';
+        reason = scratchOwner
+          ? 'A running, queued, paused, parked, retryable, or recoverable job still owns this scratch directory.'
+          : 'No durable job record proves ownership of this scratch directory; unowned scratch is retained.';
       }
     }
     reason = sanitizeSensitiveText(reason);
-    const revision = digest({ identity: candidate.identity, git: repository.fingerprint, allocatedBytes: candidate.allocatedBytes, remoteEvidence, associations });
+    const revision = digest({ identity: candidate.identity, git: repository.fingerprint, allocatedBytes: candidate.allocatedBytes,
+      lastActivityAt, ownerJobId: candidate.ownerJobId, remoteEvidence, associations });
     const recoverableBytes = candidate.recoverableBytes ?? null;
     return {
       id:                        targetId(candidate),
@@ -744,11 +858,12 @@ export class StorageCleanupService {
       path:                      candidate.path,
       workspaceRoot:             candidate.workspaceRoot,
       source:                    candidate.source,
+      ownerJobId:                candidate.ownerJobId,
       location:                  'Sulla VM',
       allocatedBytes:            candidate.allocatedBytes,
       recoverableBytes,
       estimatedRecoverableBytes: assessment === 'eligible' ? recoverableBytes : 0,
-      lastActivityAt:            conversation?.lastActiveAt ?? candidate.lastActivityAt,
+      lastActivityAt,
       measurement:               candidate.allocatedBytes === null ? 'scan-error' : 'measured',
       assessment,
       reasonCode,
@@ -835,8 +950,10 @@ export class StorageCleanupService {
         path:             target.path,
         workspaceRoot:    target.workspaceRoot,
         source:           target.source,
+        ...(target.ownerJobId ? { ownerJobId: target.ownerJobId } : {}),
         allocatedBytes:   target.allocatedBytes,
         recoverableBytes: target.recoverableBytes,
+        lastActivityAt:   target.lastActivityAt,
         revision:         target.revision,
         identity:         structuredClone(target.identity),
         gitFingerprint:   target.repository.fingerprint,
@@ -930,10 +1047,14 @@ export class StorageCleanupService {
       workspaceRoot: planned.workspaceRoot,
       source:        planned.source,
       ...(planned.source === 'conversation-child' ? { persistenceKeyHash: planned.workspaceRoot.split('/').at(-2) } : {}),
+      ...(planned.source === 'conversation-runtime' ? { persistenceKeyHash: path.posix.basename(planned.workspaceRoot) } : {}),
+      ...(planned.source === 'scratch' && planned.ownerJobId ? { ownerJobId: planned.ownerJobId } : {}),
     });
     const target = await this.assess(candidate, await this.context());
     if (target.id !== planned.id || target.path !== planned.path) return `${ REVISION_NOTE }: the reviewed path no longer matches`;
     if (digest(target.identity) !== digest(planned.identity)) return `${ REVISION_NOTE }: its files or directory identity changed`;
+    if (target.lastActivityAt !== planned.lastActivityAt) return `${ REVISION_NOTE }: its own or descendant activity changed`;
+    if (target.ownerJobId !== planned.ownerJobId) return `${ REVISION_NOTE }: its explicit owner changed`;
     if (target.repository.fingerprint !== planned.gitFingerprint) return `${ REVISION_NOTE }: its Git refs, history or working tree changed`;
     if (!target.selectable) return `No longer eligible: ${ target.reason }`;
     if (digest(target.associations) !== planned.ownership) return `${ REVISION_NOTE }: its project or chat ownership changed`;
@@ -989,6 +1110,8 @@ export class StorageCleanupService {
             source:         planned.source,
             identity:       planned.identity,
             gitFingerprint: planned.gitFingerprint,
+            ...(['worktree', 'scratch', 'conversation-runtime'].includes(planned.source) ? { ownerReleased: true } : {}),
+            ...(planned.ownerJobId ? { ownerJobId: planned.ownerJobId } : {}),
           });
           item.status = result.status;
           item.reason = result.reason === undefined ? undefined : sanitizedReason(result.reason);
