@@ -9,6 +9,10 @@ import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 
 export const DIAGNOSTIC_LOG_MAX_BYTES = 16 * 1024 * 1024;
+/** Historical per-segment ceiling for the application log files in paths.logs. */
+export const APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES = 500 * 1024;
+/** Historical number of closed application-log files retained per topic. */
+export const APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS = 5;
 export const DIAGNOSTIC_LOG_ROTATION_INTERVAL_MS = 60 * 60 * 1000;
 export const DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY = '.sulla-diagnostic-segments';
 
@@ -49,6 +53,7 @@ export class LogFileRotator {
     private readonly fileSystem: typeof fs = fs,
     private readonly now: () => number = Date.now,
     private readonly segmentId: () => string = randomUUID,
+    private readonly maxSegmentBytes = DIAGNOSTIC_LOG_MAX_BYTES,
   ) {}
 
   rotateFile(activePath: string, at = this.now()): string | undefined {
@@ -93,6 +98,7 @@ export class LogFileRotator {
         this.fileSystem.renameSync(resolved, destination);
         const moved = this.regularFileStat(destination);
         if (!moved || moved.dev !== before.dev || moved.ino !== before.ino) return undefined;
+        this.capSegment(destination, moved);
         return destination;
       } catch {
         this.removeEmptyDirectory(segmentDirectory);
@@ -147,6 +153,50 @@ export class LogFileRotator {
   private removeEmptyDirectory(directory: string): void {
     try { this.fileSystem.rmdirSync(directory) } catch { /* leave unexpected files untouched */ }
   }
+
+  /** Keep oversized prior active files within the same per-segment byte ceiling as new writes. */
+  private capSegment(filePath: string, expected: fs.Stats): void {
+    if (!Number.isSafeInteger(this.maxSegmentBytes) || this.maxSegmentBytes < 1) return;
+    let descriptor: number | undefined;
+    try {
+      const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+      descriptor = this.fileSystem.openSync(filePath, fs.constants.O_RDWR | noFollow);
+      const opened = this.fileSystem.fstatSync(descriptor);
+      if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino
+        || opened.nlink !== 1 || opened.size !== expected.size) return;
+
+      const pathStat = this.regularFileStat(filePath);
+      if (!pathStat || pathStat.dev !== expected.dev || pathStat.ino !== expected.ino) return;
+      if ((opened.mode & 0o077) !== 0) this.fileSystem.fchmodSync(descriptor, 0o600);
+      if (opened.size <= this.maxSegmentBytes) return;
+
+      const buffer = Buffer.alloc(this.maxSegmentBytes);
+      const bytesRead = this.fileSystem.readSync(descriptor, buffer, 0, buffer.length, opened.size - buffer.length);
+      if (bytesRead !== buffer.length) return;
+      const newline = buffer.indexOf('\n');
+      const retained = newline >= 0 ? buffer.subarray(newline + 1) : buffer;
+
+      const current = this.fileSystem.fstatSync(descriptor);
+      const currentPath = this.regularFileStat(filePath);
+      if (!current.isFile() || current.dev !== expected.dev || current.ino !== expected.ino
+        || current.nlink !== 1 || current.size !== expected.size || !currentPath
+        || currentPath.dev !== expected.dev || currentPath.ino !== expected.ino) return;
+      this.fileSystem.ftruncateSync(descriptor, 0);
+      let offset = 0;
+      while (offset < retained.length) {
+        const written = this.fileSystem.writeSync(descriptor, retained, offset, retained.length - offset, offset);
+        if (written <= 0) return;
+        offset += written;
+      }
+      this.fileSystem.ftruncateSync(descriptor, retained.length);
+    } catch {
+      // A segment that cannot be safely bounded remains available; never fail its writer after rotation.
+    } finally {
+      if (descriptor !== undefined) {
+        try { this.fileSystem.closeSync(descriptor) } catch { /* the segment remains safely named */ }
+      }
+    }
+  }
 }
 
 /**
@@ -175,7 +225,7 @@ export class DiagnosticLogFileWriter {
     this.now = options.now ?? Date.now;
     this.maxBytes = Math.max(1, Math.floor(options.maxBytes ?? DIAGNOSTIC_LOG_MAX_BYTES));
     this.rotationIntervalMs = Math.max(1, Math.floor(options.rotationIntervalMs ?? DIAGNOSTIC_LOG_ROTATION_INTERVAL_MS));
-    this.rotator = new LogFileRotator(this.fileSystem, this.now, options.segmentId);
+    this.rotator = new LogFileRotator(this.fileSystem, this.now, options.segmentId, this.maxBytes);
     this.segmentStartedAt = this.now();
   }
 
@@ -288,6 +338,13 @@ export class DiagnosticLogFileWriter {
     if (payload.length <= this.maxBytes) return payload;
     if (TRUNCATION_SUFFIX.length >= this.maxBytes) return TRUNCATION_SUFFIX.subarray(0, this.maxBytes);
     return Buffer.concat([payload.subarray(0, this.maxBytes - TRUNCATION_SUFFIX.length), TRUNCATION_SUFFIX]);
+  }
+}
+
+/** Writer with the pre-retention ceiling used only by application topics in paths.logs. */
+export class ApplicationDiagnosticLogFileWriter extends DiagnosticLogFileWriter {
+  constructor(filePath: string, options: Omit<DiagnosticLogFileWriterOptions, 'maxBytes'> = {}) {
+    super(filePath, { ...options, maxBytes: APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES });
   }
 }
 

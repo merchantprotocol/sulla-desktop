@@ -9,7 +9,10 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { LogFileRotator } from '../../../../utils/LogFileRotator';
-import { DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY } from '../../../../utils/DiagnosticLogFileWriter';
+import {
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES,
+  DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
+} from '../../../../utils/DiagnosticLogFileWriter';
 
 describe('LogFileRotator', () => {
   const directories: string[] = [];
@@ -48,6 +51,20 @@ describe('LogFileRotator', () => {
     expect(fs.existsSync(active)).toBe(false);
     expect(fs.readFileSync(protectedConversation, 'utf8')).toBe('durable transcript\n');
     expect(fs.readFileSync(unknown, 'utf8')).toBe('unknown file\n');
+  });
+
+  it('caps an oversized prior application log when creating its closed segment', () => {
+    // risk: a pre-upgrade application log bypasses the historical 500 KiB backup ceiling after restart
+    const directory = tempDirectory();
+    const active = path.join(directory, 'background.log');
+    fs.writeFileSync(active, Buffer.alloc(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES + 128, 0x78));
+
+    const [segment] = new LogFileRotator(fs, () => now, () => 'segment-00000007', APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES)
+      .rotateDirectory(directory, ['background.log']);
+
+    expect(segment).toBeDefined();
+    expect(fs.statSync(segment!).size).toBeLessThanOrEqual(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES);
+    expect(fs.existsSync(active)).toBe(false);
   });
 
   it('does not rotate a symlink or follow it to its target', () => {

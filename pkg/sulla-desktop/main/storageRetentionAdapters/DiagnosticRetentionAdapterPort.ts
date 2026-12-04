@@ -129,18 +129,24 @@ export interface DiagnosticRetentionAdapterPort extends StorageRetentionCategory
 export class RetentionAdapterPolicyGate {
   constructor(private readonly now: () => number = Date.now) {}
 
-  mayPlan(context: RetentionAdapterContext, usage: RetentionAdapterUsage): boolean {
-    if (!context.policy.automatic || context.signal.aborted || !Number.isFinite(context.deadlineAt) || this.now() >= context.deadlineAt
+  mayPlan(
+    context: RetentionAdapterContext,
+    usage: RetentionAdapterUsage,
+    allowUnconfiguredBounds = false,
+    allowAutomaticDisabled = false,
+  ): boolean {
+    if ((!context.policy.automatic && !allowAutomaticDisabled) || context.signal.aborted || !Number.isFinite(context.deadlineAt) || this.now() >= context.deadlineAt
       || !Number.isSafeInteger(context.maxCandidates) || context.maxCandidates < 1) return false;
     if (usage.status !== 'measured' || usage.usedBytes === null || usage.safelyReclaimableBytes === null) return false;
     const age = context.policy.maxAgeDays;
     const size = context.policy.maxBytes;
     const ageConfigured = age !== null;
     const sizeConfigured = size !== null;
-    if (!ageConfigured && !sizeConfigured) return false;
+    if (!ageConfigured && !sizeConfigured && !allowUnconfiguredBounds) return false;
     if (ageConfigured && (!Number.isFinite(age) || age! < 0)) return false;
     if (sizeConfigured && (!Number.isSafeInteger(size) || size! < 0)) return false;
-    return (!sizeConfigured || usage.usedBytes > size!) && usage.safelyReclaimableBytes > 0;
+    return usage.safelyReclaimableBytes > 0
+      && (allowUnconfiguredBounds || ageConfigured || (sizeConfigured && usage.usedBytes > size!));
   }
 
   executionState(context: RetentionAdapterContext): 'cancelled' | 'expired' | undefined {

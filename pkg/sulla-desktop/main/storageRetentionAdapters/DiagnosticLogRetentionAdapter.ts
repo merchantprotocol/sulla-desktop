@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { randomUUID } from 'node:crypto';
+import { APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS } from '@pkg/utils/DiagnosticLogFileWriter';
 import {
   RetentionAdapterPolicyGate,
   type RetentionAdapterContext,
@@ -24,9 +25,12 @@ interface StoredDiagnosticLogPlan {
   createdAtMs: number;
   maxAgeDays: number | null;
   maxBytes: number | null;
+  automatic: boolean;
+  hardCapOnly: boolean;
   cutoffMs: number | null;
   expiresAtMs: number;
   candidates: DiagnosticLogSegmentIdentity[];
+  backupOverflowCandidates: DiagnosticLogSegmentIdentity[];
   estimatedBytes: number;
   sizePressure: boolean;
 }
@@ -63,10 +67,12 @@ export class DiagnosticLogRetentionAdapter implements DiagnosticRetentionAdapter
       });
       const policyValid = this.validPolicy(context);
       const sizePressure = policyValid && context.policy.maxBytes !== null && inventory.usedBytes > context.policy.maxBytes;
+      const backupOverflowCandidates = inventory.backupOverflowCandidates ?? [];
       const candidates = policyValid
-        ? inventory.candidates.filter(candidate => sizePressure
+        ? inventory.candidates.filter(candidate => backupOverflowCandidates.some(item => this.sameIdentity(item, candidate))
+          || sizePressure
           || (context.policy.maxAgeDays !== null && this.policyGate.oldEnough(candidate.modifiedAtMs, context.policy.maxAgeDays)))
-        : [];
+        : inventory.candidates.filter(candidate => backupOverflowCandidates.some(item => this.sameIdentity(item, candidate)));
       const reclaimableBytes = this.sumBytes(candidates);
       return this.policyGate.usage({
         status: inventory.complete ? 'measured' : 'partial',
@@ -84,16 +90,29 @@ export class DiagnosticLogRetentionAdapter implements DiagnosticRetentionAdapter
   }
 
   async plan(context: RetentionAdapterContext, usage: RetentionAdapterUsage): Promise<RetentionAdapterPlan | undefined> {
-    if (!this.policyGate.mayPlan(context, usage) || !this.validPolicy(context)) return undefined;
+    const hardCapCategory = this.category === 'application-logs';
+    if (!this.policyGate.mayPlan(context, usage, true, hardCapCategory)) return undefined;
     try {
       const inventory = await this.owner.inspect(this.category);
       if (!inventory.complete) return undefined;
-      const sizePressure = context.policy.maxBytes !== null && inventory.usedBytes > context.policy.maxBytes;
-      const cutoffMs = context.policy.maxAgeDays === null ? null : this.now() - context.policy.maxAgeDays * 86_400_000;
+      const backupOverflowCandidates = inventory.backupOverflowCandidates ?? [];
+      const hardCapOnly = !context.policy.automatic;
+      if (hardCapOnly && backupOverflowCandidates.length === 0) return undefined;
+      if (!this.validPolicy(context) && backupOverflowCandidates.length === 0) return undefined;
+      const sizePressure = !hardCapOnly && context.policy.maxBytes !== null && inventory.usedBytes > context.policy.maxBytes;
+      const cutoffMs = hardCapOnly || context.policy.maxAgeDays === null
+        ? null
+        : this.now() - context.policy.maxAgeDays * 86_400_000;
       if ((cutoffMs !== null && !Number.isFinite(cutoffMs)) || this.policyGate.executionState(context)) return undefined;
       const eligible = inventory.candidates
-        .filter(candidate => candidate.sizeBytes > 0 && (sizePressure || (cutoffMs !== null && candidate.modifiedAtMs <= cutoffMs)))
-        .sort((a, b) => a.modifiedAtMs - b.modifiedAtMs || a.basename.localeCompare(b.basename) || a.segmentId.localeCompare(b.segmentId));
+        .filter(candidate => candidate.sizeBytes > 0 && (backupOverflowCandidates.some(item => this.sameIdentity(item, candidate))
+          || (!hardCapOnly && (sizePressure || (cutoffMs !== null && candidate.modifiedAtMs <= cutoffMs)))))
+        .sort((a, b) => {
+          const aOverflow = backupOverflowCandidates.some(item => this.sameIdentity(item, a));
+          const bOverflow = backupOverflowCandidates.some(item => this.sameIdentity(item, b));
+          if (aOverflow && bOverflow) return a.segmentId.localeCompare(b.segmentId);
+          return a.modifiedAtMs - b.modifiedAtMs || a.basename.localeCompare(b.basename) || a.segmentId.localeCompare(b.segmentId);
+        });
       if (!eligible.length) return undefined;
 
       const candidates: DiagnosticLogSegmentIdentity[] = [];
@@ -121,9 +140,12 @@ export class DiagnosticLogRetentionAdapter implements DiagnosticRetentionAdapter
         createdAtMs,
         maxAgeDays: context.policy.maxAgeDays!,
         maxBytes: context.policy.maxBytes!,
+        automatic: context.policy.automatic,
+        hardCapOnly,
         cutoffMs: sizePressure ? null : cutoffMs,
         expiresAtMs,
         candidates,
+        backupOverflowCandidates: candidates.filter(candidate => backupOverflowCandidates.some(item => this.sameIdentity(item, candidate))),
         estimatedBytes,
         sizePressure,
       };
@@ -150,7 +172,9 @@ export class DiagnosticLogRetentionAdapter implements DiagnosticRetentionAdapter
     if (!stored || !this.ownsPlan(plan, stored)) return this.policyGate.receipt('blocked', ['diagnostic-log-plan-not-owned']);
     this.plans.delete(plan.planId);
     if (this.now() >= stored.expiresAtMs) return this.policyGate.receipt('expired', ['diagnostic-log-plan-expired']);
-    if (!this.validPolicy(context) || !context.policy.automatic || context.policy.maxAgeDays !== stored.maxAgeDays
+    if ((!this.validPolicy(context) && stored.backupOverflowCandidates.length === 0)
+      || context.policy.automatic !== stored.automatic || (!context.policy.automatic && !stored.hardCapOnly)
+      || context.policy.maxAgeDays !== stored.maxAgeDays
       || context.policy.maxBytes !== stored.maxBytes || stored.candidates.length > context.maxCandidates) return this.policyGate.receipt('blocked', ['diagnostic-log-policy-changed']);
 
     let removedBytes = 0;
@@ -168,9 +192,13 @@ export class DiagnosticLogRetentionAdapter implements DiagnosticRetentionAdapter
           blockerCodes.add('diagnostic-log-inventory-incomplete');
           continue;
         }
-        if (stored.sizePressure && stored.maxBytes !== null && current.usedBytes <= stored.maxBytes) break;
+        const stillOverflow = stored.backupOverflowCandidates.some(item => this.sameIdentity(item, candidate))
+          && (current.backupOverflowCandidates ?? []).some(item => this.sameIdentity(item, candidate));
+        const policyEligible = !stored.hardCapOnly && (stored.sizePressure
+          || (stored.cutoffMs !== null && candidate.modifiedAtMs <= stored.cutoffMs));
+        if (stored.sizePressure && stored.maxBytes !== null && current.usedBytes <= stored.maxBytes && !stillOverflow) break;
         const unchanged = current.candidates.find(item => this.sameIdentity(item, candidate));
-        if (!unchanged || (stored.cutoffMs !== null && candidate.modifiedAtMs > stored.cutoffMs)) {
+        if (!unchanged || (!policyEligible && !stillOverflow)) {
           skippedCount += 1;
           blockerCodes.add('diagnostic-log-candidate-changed');
           continue;
@@ -178,8 +206,9 @@ export class DiagnosticLogRetentionAdapter implements DiagnosticRetentionAdapter
         const result = await this.owner.expireClosedDiagnosticSegment(
           this.category,
           candidate,
-          stored.cutoffMs,
+          policyEligible ? stored.cutoffMs : null,
           () => this.policyGate.executionState(context) === undefined,
+          stillOverflow && !policyEligible ? APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS : undefined,
         );
         if (result.removed && Number.isSafeInteger(result.removedBytes) && result.removedBytes === candidate.sizeBytes) {
           removedBytes += result.removedBytes;

@@ -8,7 +8,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ConversationDiagnosticLogPath } from '@pkg/agent/services/ConversationDiagnosticLogPath';
-import { DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY } from '@pkg/utils/DiagnosticLogFileWriter';
+import {
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS,
+  DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
+} from '@pkg/utils/DiagnosticLogFileWriter';
 import {
   DiagnosticLogSegmentOwnerService,
   type DiagnosticLogConversationOwner,
@@ -194,5 +197,50 @@ describe('DiagnosticLogSegmentOwnerService', () => {
     expect(result.removed).toBe(false);
     expect(result.blockerCode).toBe('diagnostic-log-execution-stopped');
     expect(fs.existsSync(logFile)).toBe(true);
+  });
+
+  // risk: data retention — only safe, writer-owned application segments beyond the historical five-backup bound may expire.
+  it('expires only the oldest safe application segment when a topic exceeds five closed backups', async() => {
+    const applicationLogsDir = path.join(tempRoot, 'application-logs');
+    fs.mkdirSync(applicationLogsDir, { mode: 0o700 });
+    const topicRoot = path.join(applicationLogsDir, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, 'background');
+    const backupPaths: string[] = [];
+    for (let index = 1; index <= APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS + 1; index += 1) {
+      const segmentId = `2026-11-0${ index }T00-00-00-000Z-segment-${ String(index).padStart(8, '0') }`;
+      const directory = path.join(topicRoot, segmentId);
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const file = path.join(directory, 'background.log');
+      fs.writeFileSync(file, `synthetic application segment ${ index }\n`, { mode: 0o600 });
+      backupPaths.push(file);
+    }
+    service = new DiagnosticLogSegmentOwnerService(
+      { applicationLogsDir: () => applicationLogsDir, conversationLogsDir: () => logsDir },
+      owners,
+      safety,
+    );
+
+    const inventory = await service.inspect('application-logs');
+    expect(inventory.complete).toBe(true);
+    expect(inventory.segments).toHaveLength(APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS + 1);
+    expect(inventory.backupOverflowCandidates?.map(candidate => candidate.segmentId)).toEqual([
+      '2026-11-01T00-00-00-000Z-segment-00000001',
+    ]);
+
+    const oldest = inventory.backupOverflowCandidates![0]!;
+    safety.open = true;
+    const openResult = await service.expireClosedDiagnosticSegment(
+      'application-logs', oldest, null, undefined, APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS,
+    );
+    expect(openResult.removed).toBe(false);
+    expect(fs.existsSync(backupPaths[0]!)).toBe(true);
+
+    safety.open = false;
+    const result = await service.expireClosedDiagnosticSegment(
+      'application-logs', oldest, null, undefined, APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS,
+    );
+
+    expect(result.removed).toBe(true);
+    expect(fs.existsSync(backupPaths[0]!)).toBe(false);
+    expect((await service.inspect('application-logs')).segments).toHaveLength(APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS);
   });
 });

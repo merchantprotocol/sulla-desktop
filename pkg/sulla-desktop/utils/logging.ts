@@ -32,7 +32,12 @@ import path from 'path';
 import stream from 'stream';
 
 import paths from '@pkg/utils/paths';
-import { DiagnosticLogFileWriter, DiagnosticLogWriteStream, LogFileRotator } from './DiagnosticLogFileWriter';
+import {
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES,
+  ApplicationDiagnosticLogFileWriter,
+  DiagnosticLogWriteStream,
+  LogFileRotator,
+} from './DiagnosticLogFileWriter';
 
 type consoleKey = 'log' | 'error' | 'info' | 'warn';
 type logLevel = 'debug' | 'info';
@@ -79,7 +84,7 @@ export class Log {
     // The writable is path-based, not fd-based. Keep it alive when a directory
     // is rotated/reset so child-process pipes already targeting it stay valid.
     if (!this.realStream) {
-      this.realStream = new DiagnosticLogWriteStream(new DiagnosticLogFileWriter(this.path));
+      this.realStream = new DiagnosticLogWriteStream(new ApplicationDiagnosticLogFileWriter(this.path));
       // If we're running unit tests, output to the console rather than file.
       // However, _don't_ do so for end-to-end tests in Playwright.
       // We detect Playwright via an environment variable we set in scripts/e2e.ts
@@ -188,7 +193,7 @@ export function clearLoggingDirectory(): void {
   if ((process.env.SULLA_TEST ?? '').includes('e2e') || process.type !== 'browser') {
     return;
   }
-  new LogFileRotator().rotateDirectory(paths.logs);
+  new LogFileRotator(fs, Date.now, undefined, APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES).rotateDirectory(paths.logs);
   reopenLogs();
 }
 

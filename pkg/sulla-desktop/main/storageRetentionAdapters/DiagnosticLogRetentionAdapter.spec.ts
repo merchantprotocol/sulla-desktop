@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { describe, expect, it } from 'vitest';
+import { APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS } from '@pkg/utils/DiagnosticLogFileWriter';
 import { DiagnosticLogRetentionAdapter } from './DiagnosticLogRetentionAdapter';
 import type {
   DiagnosticLogSegmentExpiryResult,
@@ -18,6 +19,7 @@ const now = Date.parse('2026-12-04T00:00:00.000Z');
 
 class SyntheticDiagnosticLogOwner implements DiagnosticLogSegmentOwner {
   expiries: DiagnosticLogSegmentIdentity[] = [];
+  maxBackupCounts: Array<number | undefined> = [];
   onInspect?: () => void;
 
   constructor(public inventory: DiagnosticLogSegmentInventory) {}
@@ -33,9 +35,11 @@ class SyntheticDiagnosticLogOwner implements DiagnosticLogSegmentOwner {
     candidate: DiagnosticLogSegmentIdentity,
     _cutoffMs: number | null,
     isExecutionAllowed: () => boolean = () => true,
+    maxBackupCount?: number,
   ): Promise<DiagnosticLogSegmentExpiryResult> {
     if (!isExecutionAllowed()) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-execution-stopped' };
     this.expiries.push(candidate);
+    this.maxBackupCounts.push(maxBackupCount);
     return { removed: true, removedBytes: candidate.sizeBytes };
   }
 }
@@ -101,6 +105,36 @@ describe('DiagnosticLogRetentionAdapter', () => {
     const receipt = await adapter.execute(plan!, run);
     expect(receipt.status).toBe('completed');
     expect(owner.expiries).toEqual([young]);
+  });
+
+  // risk: data retention — the historical writer cap remains active even when user-configurable cleanup is disabled.
+  it('plans the historical five-backup limit through the diagnostic owner without user retention settings', async() => {
+    const history = Array.from({ length: APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS + 1 }, (_, index) => ({
+      ...segment(`2026-11-0${ index + 1 }T00-00-00-000Z-segment-${ String(index + 1).padStart(8, '0') }`, now - index * 1_000, index + 1, 64),
+      basename: 'background.log',
+    }));
+    const oldest = history[0]!;
+    const owner = new SyntheticDiagnosticLogOwner({
+      complete: true,
+      usedBytes: history.reduce((total, item) => total + item.sizeBytes, 0),
+      candidates: history,
+      segments: history,
+      backupOverflowCandidates: [oldest],
+      blockers: [],
+    });
+    const adapter = new DiagnosticLogRetentionAdapter('application-logs', owner, undefined, () => now, () => 'plan-five-backups-001');
+    const run = context('application-logs', null, null);
+    run.policy.automatic = false;
+    const usage = await adapter.inspect(run);
+    const plan = await adapter.plan(run, usage);
+
+    expect(usage.safelyReclaimableBytes).toBe(oldest.sizeBytes);
+    expect(plan?.candidateCount).toBe(1);
+    const receipt = await adapter.execute(plan!, run);
+
+    expect(receipt.status).toBe('completed');
+    expect(owner.expiries).toEqual([oldest]);
+    expect(owner.maxBackupCounts).toEqual([APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS]);
   });
 
   // risk: data retention — a path/inode replacement between planning and expiry must never delete the replacement.

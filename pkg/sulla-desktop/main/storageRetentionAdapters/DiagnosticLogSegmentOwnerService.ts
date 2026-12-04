@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS,
   APPLICATION_DIAGNOSTIC_LOG_NAMES,
   CONVERSATION_DIAGNOSTIC_LOG_NAMES,
   DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
@@ -44,6 +45,10 @@ export interface DiagnosticLogSegmentInventory {
   complete: boolean;
   usedBytes: number;
   candidates: DiagnosticLogSegmentIdentity[];
+  /** All structurally valid writer segments, including ones that are open or mounted and not expirable. */
+  segments?: DiagnosticLogSegmentIdentity[];
+  /** Oldest safe application segments beyond the historical per-topic backup count. */
+  backupOverflowCandidates?: DiagnosticLogSegmentIdentity[];
   blockers: string[];
 }
 
@@ -60,6 +65,7 @@ export interface DiagnosticLogSegmentOwner {
     candidate: DiagnosticLogSegmentIdentity,
     cutoffMs: number | null,
     isExecutionAllowed?: () => boolean,
+    maxBackupCount?: number,
   ): Promise<DiagnosticLogSegmentExpiryResult>;
 }
 
@@ -117,9 +123,10 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
       const segmentsRoot = path.join(rootPath, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY);
       const segmentRoot = this.directoryStat(segmentsRoot, true, root.dev);
       if (segmentRoot === 'unsafe') return this.unknown('diagnostic-log-segment-root-unsafe');
-      if (!segmentRoot) return { complete, usedBytes, candidates: [], blockers: [...blockers] };
+      if (!segmentRoot) return { complete, usedBytes, candidates: [], segments: [], blockers: [...blockers] };
 
-      const segments: FoundSegment[] = [];
+      const allSegments: FoundSegment[] = [];
+      const expirableSegments: FoundSegment[] = [];
       for (const topicName of this.fileSystem.readdirSync(segmentsRoot)) {
         const basename = `${ topicName }.log`;
         const owner = provenance.get(basename);
@@ -149,6 +156,7 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
           }
           usedBytes = this.addBytes(usedBytes, found.identity.sizeBytes);
           if (usedBytes < 0) return this.unknown('diagnostic-log-size-overflow');
+          allSegments.push(found);
           const ownerState = provenance.get(basename)?.state;
           if (category === 'conversation-logs' && owner && ownerState !== 'closed') {
             blockers.add(ownerState === 'active' ? 'diagnostic-log-owner-active' : 'diagnostic-log-owner-protected');
@@ -165,14 +173,16 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
             blockers.add(open ? 'diagnostic-log-segment-open' : 'diagnostic-log-segment-mounted');
             continue;
           }
-          segments.push(found);
+          expirableSegments.push(found);
         }
       }
 
       return {
         complete,
         usedBytes,
-        candidates: segments.map(segment => segment.identity),
+        candidates: expirableSegments.map(segment => segment.identity),
+        segments: allSegments.map(segment => segment.identity),
+        backupOverflowCandidates: this.backupOverflowCandidates(category, allSegments, expirableSegments),
         blockers: [...blockers],
       };
     } catch {
@@ -185,15 +195,22 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
     candidate: DiagnosticLogSegmentIdentity,
     cutoffMs: number | null,
     isExecutionAllowed: () => boolean = () => true,
+    maxBackupCount?: number,
   ): Promise<DiagnosticLogSegmentExpiryResult> {
     try {
       if (!isExecutionAllowed()) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-execution-stopped' };
-      if (!this.validIdentity(candidate) || (cutoffMs !== null && candidate.modifiedAtMs > cutoffMs)) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-candidate-ineligible' };
+      if (!this.validIdentity(candidate) || (cutoffMs !== null && candidate.modifiedAtMs > cutoffMs)
+        || (maxBackupCount !== undefined && (!Number.isSafeInteger(maxBackupCount) || maxBackupCount < 1))) {
+        return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-candidate-ineligible' };
+      }
       const inventory = await this.inspect(category);
       if (!isExecutionAllowed()) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-execution-stopped' };
       if (!inventory.complete) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-inventory-incomplete' };
       const current = inventory.candidates.find(item => this.sameIdentity(item, candidate));
       if (!current) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-candidate-changed' };
+      if (maxBackupCount !== undefined && !this.isBackupOverflow(category, candidate, inventory, maxBackupCount)) {
+        return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-backup-limit-satisfied' };
+      }
 
       const rootPath = this.rootPath(category);
       const root = this.directoryStat(rootPath, false);
@@ -219,6 +236,15 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
       // check so a replacement during a probe is rejected, not unlinked by the stale path.
       if (this.safety.isMountedPath(rootPath, filePath) !== false || this.safety.hasOpenDescriptor(filePath, true) !== false) {
         return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-liveness-changed' };
+      }
+
+      if (maxBackupCount !== undefined) {
+        const latest = await this.inspect(category);
+        if (!isExecutionAllowed()) return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-execution-stopped' };
+        if (!latest.complete || !latest.candidates.some(item => this.sameIdentity(item, candidate))
+          || !this.isBackupOverflow(category, candidate, latest, maxBackupCount)) {
+          return { removed: false, removedBytes: 0, blockerCode: 'diagnostic-log-backup-limit-changed' };
+        }
       }
 
       // Final exact-inode check follows all awaits and liveness probes; no path substitution is
@@ -362,6 +388,46 @@ export class DiagnosticLogSegmentOwnerService implements DiagnosticLogSegmentOwn
   private sameIdentity(left: DiagnosticLogSegmentIdentity, right: DiagnosticLogSegmentIdentity): boolean {
     return left.basename === right.basename && left.segmentId === right.segmentId && left.device === right.device
       && left.inode === right.inode && left.sizeBytes === right.sizeBytes && left.modifiedAtMs === right.modifiedAtMs;
+  }
+
+  private isBackupOverflow(
+    category: DiagnosticLogRetentionCategory,
+    candidate: DiagnosticLogSegmentIdentity,
+    inventory: DiagnosticLogSegmentInventory,
+    maxBackupCount: number,
+  ): boolean {
+    if (category !== 'application-logs'
+      || !APPLICATION_DIAGNOSTIC_LOG_NAMES.includes(candidate.basename as (typeof APPLICATION_DIAGNOSTIC_LOG_NAMES)[number])) return false;
+    const topicSegments = (inventory.segments ?? [])
+      .filter(segment => segment.basename === candidate.basename)
+      .sort((left, right) => left.segmentId.localeCompare(right.segmentId));
+    const overflowCount = Math.max(0, topicSegments.length - maxBackupCount);
+    return topicSegments.slice(0, overflowCount).some(segment => this.sameIdentity(segment, candidate));
+  }
+
+  private backupOverflowCandidates(
+    category: DiagnosticLogRetentionCategory,
+    allSegments: readonly FoundSegment[],
+    expirableSegments: readonly FoundSegment[],
+  ): DiagnosticLogSegmentIdentity[] {
+    if (category !== 'application-logs') return [];
+    const expirable = new Set(expirableSegments.map(segment => this.identityKey(segment.identity)));
+    const overflow: DiagnosticLogSegmentIdentity[] = [];
+    for (const basename of APPLICATION_DIAGNOSTIC_LOG_NAMES) {
+      const topicSegments = allSegments
+        .map(segment => segment.identity)
+        .filter(segment => segment.basename === basename)
+        .sort((left, right) => left.segmentId.localeCompare(right.segmentId));
+      const overflowCount = Math.max(0, topicSegments.length - APPLICATION_DIAGNOSTIC_LOG_MAX_BACKUPS);
+      for (const segment of topicSegments.slice(0, overflowCount)) {
+        if (expirable.has(this.identityKey(segment))) overflow.push(segment);
+      }
+    }
+    return overflow;
+  }
+
+  private identityKey(identity: DiagnosticLogSegmentIdentity): string {
+    return `${ identity.basename }\0${ identity.segmentId }\0${ identity.device }\0${ identity.inode }\0${ identity.sizeBytes }\0${ identity.modifiedAtMs }`;
   }
 
   private matchesStat(stat: fs.Stats, candidate: DiagnosticLogSegmentIdentity): boolean {

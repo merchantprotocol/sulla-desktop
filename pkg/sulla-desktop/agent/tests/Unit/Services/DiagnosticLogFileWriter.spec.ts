@@ -8,7 +8,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, DiagnosticLogFileWriter } from '../../../../utils/DiagnosticLogFileWriter';
+import {
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES,
+  ApplicationDiagnosticLogFileWriter,
+  DIAGNOSTIC_LOG_MAX_BYTES,
+  DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
+  DiagnosticLogFileWriter,
+} from '../../../../utils/DiagnosticLogFileWriter';
 
 describe('DiagnosticLogFileWriter', () => {
   const directories: string[] = [];
@@ -76,6 +82,30 @@ describe('DiagnosticLogFileWriter', () => {
     expect(fs.readFileSync(closed!, 'utf8')).toBe('1234567890\n');
     expect(fs.readFileSync(file, 'utf8')).toBe('next line\n');
     expect(fs.statSync(file).size).toBeLessThanOrEqual(16);
+  });
+
+  it('keeps historically capped application-topic writes and their closed segments at 500 KiB', () => {
+    // risk: application diagnostic history grows beyond its historical per-topic bound
+    const { directory, file } = activeFile();
+    const writer = new ApplicationDiagnosticLogFileWriter(file, {
+      now: () => 1_000,
+      segmentId: () => 'segment-00000008',
+    });
+    writer.append(Buffer.alloc(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES + 64, 0x78));
+    writer.append('next application entry\n');
+
+    expect(fs.statSync(file).size).toBeLessThanOrEqual(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES);
+    expect(closedSegments(directory).every(segment => fs.statSync(segment).size <= APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES)).toBe(true);
+  });
+
+  it('preserves the larger cap for non-application diagnostic writers', () => {
+    // risk: restoring the app-topic cap accidentally truncates conversation diagnostics
+    const { directory, file } = activeFile();
+    new DiagnosticLogFileWriter(file, { now: () => 1_000 }).append(Buffer.alloc(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES + 64, 0x78));
+
+    expect(fs.statSync(file).size).toBeGreaterThan(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES);
+    expect(fs.statSync(file).size).toBeLessThanOrEqual(DIAGNOSTIC_LOG_MAX_BYTES);
+    expect(closedSegments(directory)).toHaveLength(0);
   });
 
   it('fails closed instead of growing an active segment when rotation cannot reserve a unique name', () => {
