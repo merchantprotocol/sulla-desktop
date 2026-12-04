@@ -7,7 +7,8 @@
  * ask_user_question — save one or more persistent decision questions. The
  * question shows as an answerable card in this chat and in Decide. Plain questions
  * from delegated agents route to their parent first; the tool returns a
- * receipt immediately and the answer arrives later through the durable inbox.
+ * receipt immediately without parking the asking agent. The answer arrives later
+ * as ordinary input in the original conversation.
  *
  * This is the single logical question tool exposed both as an in-process
  * graph tool and through the Sulla CLI catalog. Its caller identity is the
@@ -25,7 +26,7 @@ import {
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Save persistent questions as answerable cards in this chat and in Decide and return a receipt. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. End this turn and wait; do not re-ask, infer consent, or continue dependent work.';
+  description = 'Save persistent questions as answerable cards in this chat and in Decide and return a receipt immediately without parking the asker or holding this tool call open. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. Continue independent work or end the turn naturally; do not re-ask or infer an answer, and do not do decision-dependent work until the answer arrives as ordinary later chat input.';
 
   schemaDef: InputSchemaDef = {
     questions: {
@@ -67,12 +68,12 @@ export class AskUserQuestionWorker extends BaseTool {
       return { successBoolean: false, responseString: error };
     }
 
-    const { record, parked } = await decisionService.requestQuestion({
+    const { record } = await decisionService.requestQuestion({
       title: questions[0].question, questions,
       conversationId: this.state?.metadata?.threadId || '',
       channel: this.state?.metadata?.wsChannel || '',
-    }, this.state?.metadata?.options?.abort?.signal);
+    }, this.state?.metadata?.options?.abort?.signal, { parkAsker: false });
     // DecisionService saved and delivered this decision's one chat card; the tool returns a receipt only.
-    return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), parked, new QuestionReceiptPolicy().parentMayAnswer(record)) };
+    return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), new QuestionReceiptPolicy().parentMayAnswer(record)) };
   }
 }

@@ -22,7 +22,12 @@ export class UsageWriteQueue extends Service {
     this.queues.set(key, tracked);
     return tracked;
   }
-  async drain(): Promise<void> {
+  async drain(key?: string): Promise<void> {
+    if (key !== undefined) {
+      const pending = this.queues.get(key);
+      if (pending) await Promise.allSettled([pending]);
+      return;
+    }
     await Promise.allSettled([...this.queues.values()]);
   }
   async stop(): Promise<void> {

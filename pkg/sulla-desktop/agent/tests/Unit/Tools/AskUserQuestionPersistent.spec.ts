@@ -23,11 +23,12 @@ describe('the in-process question tool', () => {
   });
 
   it('saves a persistent question without waiting on the old timeout', async() => {
+    // risk: liveness — a saved question must not park the asking agent while the user decides.
     const result = await worker()._validatedCall({ questions, timeoutMs: 1 });
     expect(result.successBoolean).toBe(true);
     expect(result.responseString).toContain('tool-question');
     expect(result.responseString).toContain('remains open until answered or dismissed');
-    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'tool-thread', questions: [expect.objectContaining({ question: 'Choose?', options: questions[0].options })] }), undefined);
+    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'tool-thread', questions: [expect.objectContaining({ question: 'Choose?', options: questions[0].options })] }), undefined, { parkAsker: false });
   });
   it('does not emit a second card for an exact repeat', async() => {
     f.requestQuestion.mockResolvedValue({ record: { id: 'tool-question' }, reused: true });

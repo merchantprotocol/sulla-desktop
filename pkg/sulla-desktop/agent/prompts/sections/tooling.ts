@@ -72,10 +72,10 @@ function questionGuidance(isSubAgent: boolean): string {
     : 'In a top-level chat there is no agent parent, so a plain question is routed to the human as a persistent card.';
 
   return `**Questions and decisions:**
-- Use the Sulla \`ask_user_question\` tool for a genuine choice or missing detail. It saves a durable card and returns a receipt immediately; it does not block.
+- Use the Sulla \`ask_user_question\` tool for a genuine choice or missing detail. It saves a durable card and returns a receipt immediately without parking the caller or creating a provider, graph, tool, or job wait.
 - \`ask_user_question\` is the one logical tool name. Under Claude Code its MCP name is \`mcp__sulla-native__ask_user_question\`; the same action is listed in \`browse_tools\` as \`sulla meta/ask_user_question\`.
 - ${ recipient }
-- Wait for the saved answer before decision-dependent work; continue independent work. Never guess an answer or assume consent.
+- The answer is not part of this tool call. Continue independent work or end the turn naturally; do not do decision-dependent work until the saved answer arrives as ordinary later chat input. Never guess an answer or assume consent.
 - For an action only the human can perform (run a command on their Mac, set a secret, sign in) or for human-only approval/consent, use \`task: true\` with a short \`header\`, one-sentence \`question\`, and exact \`command\` when there is one. Do not route these to an agent parent.
 - Never use Claude's built-in \`AskUserQuestion\` or ask in plain text as if the card were saved.`;
 }

@@ -25,6 +25,7 @@ import { InterruptedAgentRecoveryService } from './InterruptedAgentRecoveryServi
 import { agentWaitProvider } from './AgentWaitServices';
 import { RunActivity } from './RunActivity';
 import { agentJobLifecycle, returnedTaskSettlement } from './AgentJobLifecycleService';
+import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
 import { parkedAgentRehydrator, type RuntimeWakeRecoveryClaim } from './ParkedAgentRehydrator';
 import { ChatErrorDiagnostics } from './ChatErrorDiagnostics';
 import { getSchedulerService } from './SchedulerService';
@@ -224,6 +225,7 @@ export class BackendGraphWebSocketService {
   private readonly agentInbox: AgentInbox;
   private readonly parentLifecycleNotices: AgentParentLifecycleNoticeService;
   private readonly parentLifecycleWakePolicy: AgentParentLifecycleWakePolicy;
+  private readonly decisionAnswerTaskPolicy = new AgentJobTaskStatusPolicy();
   private readonly parentInputWaitRecorder = new ParentInputWaitRecorder();
   private readonly activeCompletionConsumptions = new Map<string, CompletionConsumptionRecorder>();
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
@@ -365,7 +367,20 @@ export class BackendGraphWebSocketService {
   async wakeChatHeartbeat(channel: string, threadId: string, message: string, intervalMinutes: number,
     options: ChatHeartbeatDeliveryOptions): Promise<boolean> {
     if (!options.canDispatch?.()) return false;
-    const receipt = await this.dispatchToAgent(channel, 'sulla-desktop', message, threadId, undefined, undefined, 'system', {
+    // The authenticated thread is the only routing input available for a
+    // targetless heartbeat. If it resolves to a parked delegated task, recover
+    // that exact task identity from the backend before dispatch; a generic chat
+    // wake would be rejected by the parked/terminal-thread guards or use the
+    // default persona. Never accept job/task hints from heartbeat metadata.
+    const parked = await parkedAgentRehydrator.resolve(threadId);
+    if (parked) {
+      return this.wakeParkedAgent(parked.job.parentChannel || channel, threadId, message, parked.agentId, {
+        origin: 'agent_heartbeat', inputSource: 'system', intervalMinutes,
+        heartbeatActor: options.actor, heartbeatChangedAt: options.changedAt,
+        delegatedJobId: parked.job.jobId, delegatedTaskIndex: parked.taskIndex,
+      }, options);
+    }
+    const receipt = await this.dispatchToAgent(channel, 'sulla-desktop', this.orchestratorMessageFormatter.format(message), threadId, undefined, undefined, 'system', {
       source: 'agent_heartbeat', inputSource: 'system', intervalMinutes,
       heartbeatActor: options.actor, heartbeatChangedAt: options.changedAt,
     }, undefined, undefined, options);
@@ -1066,6 +1081,17 @@ export class BackendGraphWebSocketService {
 
   private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
     const human = entries.every(entry => entry.envelope.kind === 'human');
+    const decisionAnswers = entries.filter(entry => entry.envelope.kind === 'human'
+      && DecisionAnswerDelivery.decisionIdFromOutboxId(entry.envelope.ids?.messageId));
+    if (decisionAnswers.length && entries.length > 1) {
+      // One answer owns one ordinary user turn and one deterministic transcript id. Do not
+      // merge several decision claims into one message keyed only to the first answer.
+      for (const entry of entries) {
+        const receipt = await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry]);
+        if (receipt !== 'accepted') return receipt;
+      }
+      return 'accepted';
+    }
     const threadId = target.threadId || this.inboxThread(target);
     const targetState = target.threadId ? GraphRegistry.get(target.threadId)?.state : undefined;
     const activeThreadRun = !!target.threadId && (this.hasActiveRun(target.channel, target.threadId)
@@ -1095,10 +1121,27 @@ export class BackendGraphWebSocketService {
       // callback owns that transition, while Stop falls back to the durable row.
       return 'deferred';
     }
-    // The inbox drain may pass its own reservation through; independent runs still defer.
-    if (this.inboxThread(target) || (this.inboxRunGuard.isActive(target) && context?.runGuardReserved !== true)
+    // AgentInbox.flush may pass its synchronous reservation through; a different active
+    // reservation still defers non-human delivery, while direct human input keeps main's path.
+    if (this.inboxThread(target) || (!human && this.inboxRunGuard?.isActive(target) && context?.runGuardReserved !== true)
       || (human && target.threadId && this.decisionThreadOwned(target.channel, target.threadId))) return 'deferred';
     if (lifecycleNotice && threadId) await this.cancelLifecycleParentWait(threadId);
+    const decisionId = entries.length === 1
+      ? DecisionAnswerDelivery.decisionIdFromOutboxId(entries[0].envelope.ids?.messageId)
+      : undefined;
+    const humanDecisionId = human ? decisionId : undefined;
+    const decisionInput = decisionId ? entries[0] : undefined;
+    const decisionInputs = entries.flatMap(entry => DecisionAnswerDelivery.decisionIdFromOutboxId(entry.envelope.ids?.messageId)
+      ? [{ id: entry.envelope.ids.messageId, attempt: String((entry.envelope.ids as any).answerAttempt ?? ''), body: entry.envelope.body }]
+      : []);
+    if (humanDecisionId && decisionInput && threadId) {
+      const allowed = await this.decisionAnswerAdmitsOrdinaryInput(target.channel, threadId, humanDecisionId);
+      if (!allowed) {
+        const attempt = String((decisionInput.envelope.ids as any).answerAttempt ?? '');
+        const { decisionService } = await import('./DecisionService');
+        return await decisionService.markQuestionAnswerUnavailable(humanDecisionId, attempt, threadId) ? 'accepted' : 'deferred';
+      }
+    }
     if (human && threadId) this.deliveringDecisionThreads.add(threadId);
     try {
       let receiverAgentId = target.agentId;
@@ -1125,10 +1168,34 @@ export class BackendGraphWebSocketService {
         undefined,
         receiverAgentId,
         human ? 'keyboard' : 'system',
-        { source: 'agent_inbox', workerMappingNewHumanTurn: human, inboxMessageIds: entries.map(entry => entry.envelope.ids.messageId), relayed: entries.some(entry => entry.envelope.ids.relayed === true) },
-        entries.filter(entry => entry.envelope.ids.messageId.startsWith('decision-answer:')).map(entry => ({ id: entry.envelope.ids.messageId, attempt: String((entry.envelope.ids as any).answerAttempt ?? ''), body: entry.envelope.body })),
+        {
+          source: 'agent_inbox', workerMappingNewHumanTurn: human,
+          inboxMessageIds: entries.map(entry => entry.envelope.ids.messageId),
+          relayed: entries.some(entry => entry.envelope.ids.relayed === true),
+          ...(humanDecisionId ? { humanSend: {
+            sendId: DecisionAnswerDelivery.sendId(humanDecisionId), route: 'idle', path: 'sent_fresh',
+            enqueuedAtMs: entries[0].queuedAtMs ?? Date.now(),
+          } satisfies HumanSendDispatch } : {}),
+        },
+        decisionInputs,
       );
     } finally { if (human && threadId) this.deliveringDecisionThreads.delete(threadId); }
+  }
+
+  private async decisionAnswerAdmitsOrdinaryInput(channel: string, threadId: string, decisionId: string): Promise<boolean> {
+    const { decisionService } = await import('./DecisionService');
+    const decision = await decisionService.find(decisionId);
+    if (!decision || decision.kind !== 'question' || decision.channel !== channel || decision.conversationId !== threadId
+      || decision.answeredBy?.kind !== 'human' || decision.answerDelivery !== 'queued') return false;
+    const expectedJobId = typeof decision.payload?.askerJobId === 'string' ? decision.payload.askerJobId : undefined;
+    const expectedTaskIndex = Number(decision.payload?.askerTaskIndex);
+    const job = await agentJobProvider.jobs.findByTaskThread(threadId);
+    if (!job) return !expectedJobId;
+    if (expectedJobId && job.jobId !== expectedJobId) return false;
+    const taskIndex = job.tasks.findIndex(task => task.threadId === threadId);
+    const task = job.tasks[taskIndex];
+    if (!task || (Number.isInteger(expectedTaskIndex) && taskIndex !== expectedTaskIndex)) return false;
+    return this.decisionAnswerTaskPolicy.admitsOrdinaryHumanInput(job.status, task.status);
   }
 
   /**

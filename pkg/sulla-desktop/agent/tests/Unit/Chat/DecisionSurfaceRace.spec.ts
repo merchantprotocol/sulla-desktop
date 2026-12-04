@@ -16,7 +16,10 @@ import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 // bridge are replaced: persistence by an in-memory repository with the same conditional-update
 // semantics as HumanDecisionRepository.settle (UPDATE … WHERE status IN ('pending','deferred')).
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: vi.fn(async() => []) } }));
-vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: vi.fn() }) }));
+const followUps = vi.hoisted(() => ({ events: [] as { channel: string; message: any }[] }));
+vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({
+  send: async(channel: string, message: any) => { if (message?.type === 'decision_answer_queued') followUps.events.push({ channel, message }); return true },
+}) }));
 vi.mock('@pkg/pages/chat/components/transcript/TurnSulla.vue', () => ({ default: {} }));
 const nav = vi.hoisted(() => ({ push: vi.fn(async() => undefined), openChat: vi.fn(async() => ({ ok: true as const })), restored: [] as string[] }));
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: nav.push }) }));
@@ -91,7 +94,21 @@ class InMemoryDecisionTable {
   async listForConversation(conversationId: string): Promise<DecisionRecord[]> { return [...this.rows.values()].filter(row => row.conversationId === conversationId) }
   async listTranscriptDecisions(conversationId: string, ids: string[]): Promise<DecisionRecord[]> { return (await this.listForConversation(conversationId)).filter(row => ids.includes(row.id)) }
   async findById(id: string): Promise<DecisionRecord | undefined> { return this.rows.get(id) }
+  async findConversation(conversationId: string): Promise<{ id: string } | null> { return { id: conversationId } }
   async taskForThread(): Promise<null> { return null }
+  async queueLateAnswer(record: DecisionRecord, answers: DecisionRecord['answers'], _body: string, options: { retainOnly?: boolean } = {}): Promise<DecisionRecord | undefined> {
+    const row = this.rows.get(record.id);
+    if (!row || row.answerDelivery) return undefined;
+    const next = { ...row, status: 'answered' as const, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: options.retainOnly ? 'unavailable' as const : 'queued' as const };
+    this.rows.set(record.id, next);
+    return next;
+  }
+  async markQuestionAnswerDelivered(id: string): Promise<boolean> {
+    const row = this.rows.get(id);
+    if (!row || row.answerDelivery !== 'queued') return false;
+    this.rows.set(id, { ...row, answerDelivery: 'delivered' });
+    return true;
+  }
 }
 
 /** Main-process side: the real DecisionService wired to the renderer bridge the way sullaApprovalEvents.ts does it. */
@@ -186,6 +203,7 @@ describe('one answer when the inline card and the Decide answer panel submit the
   let desk: DecisionDesk;
   beforeEach(() => {
     bridge.handlers.clear();
+    followUps.events.length = 0;
     nav.push.mockClear();
     nav.openChat.mockClear();
     nav.restored.length = 0;
@@ -221,12 +239,40 @@ describe('one answer when the inline card and the Decide answer panel submit the
     await expect(result).resolves.toMatchObject({ status: 'answered', answers: [{ question: 'Where should it deploy?', selected: ['Staging'] }] });
     expect(delivered).toHaveBeenCalledTimes(1);
     expect(desk.changes.filter(change => change.id === record.id && change.status === 'answered')).toHaveLength(1);
+    expect(followUps.events).toHaveLength(1);
+    expect(followUps.events[0]).toMatchObject({ channel: 'sulla-desktop', message: {
+      type: 'decision_answer_queued', id: `decision-follow-up:${ record.id }`, data: { decisionId: record.id },
+    } });
     expect(card.props('msg')).toMatchObject({ status: 'answered', answers: [{ question: 'Where should it deploy?', selected: ['Staging'] }] });
     expect(decide.get('[role=alert]').text()).not.toBe('');
     expect(nav.push).not.toHaveBeenCalled();
     expect(nav.openChat).not.toHaveBeenCalled();
     expect(inline.controller.answerQuestion).not.toHaveBeenCalled();
     expect(inline.controller.send).not.toHaveBeenCalled();
+  });
+
+  it('delivers exactly once when Decide answers before the inline chat card', async() => {
+    // risk: duplicate communication — the Decide surface and chat card must share the same answer delivery claim whichever one wins.
+    const questions = [{ question: 'Where should it deploy?', options: [{ label: 'Staging' }, { label: 'Production' }] }];
+    const { record } = await desk.service.request({ kind: 'question', conversationId: owner, channel: 'sulla-desktop', title: 'Where should it deploy?', questions } as any);
+    const inline = mountInlineCard({ id: asMessageId('decide-first-question'), kind: 'tool_question', createdAt: record.createdAt, status: 'pending', questions, questionId: record.id });
+    const decide = await mountDecidePanel(record.id);
+    await flushPromises();
+
+    const card = inline.wrapper.getComponent(ToolQuestion);
+    await card.get('[role=radio]').trigger('click');
+    const production = decide.findAll('label.option').find(option => option.text().includes('Production'))!;
+    await production.get('input[type=radio]').trigger('change');
+
+    const release = desk.table.hold();
+    await decide.findAll('button').find(button => button.text() === 'Send answer')!.trigger('click');
+    await card.get('button.qc-submit').trigger('click');
+    release();
+    await flushPromises();
+
+    expect(desk.table.rows.get(record.id)).toMatchObject({ status: 'answered', answers: [{ question: 'Where should it deploy?', selected: ['Production'] }] });
+    expect(followUps.events).toHaveLength(1);
+    expect(followUps.events[0].message).toMatchObject({ type: 'decision_answer_queued', data: { decisionId: record.id } });
   });
 
   it('accepts only the first of opposing approval actions; the operation is never both approved and denied', async() => {
@@ -258,6 +304,7 @@ describe('For You and the chat card resolve through one decision store', () => {
   let desk: DecisionDesk;
   beforeEach(() => {
     bridge.handlers.clear();
+    followUps.events.length = 0;
     desk = new DecisionDesk();
   });
   afterEach(() => { for (const wrapper of mounted.splice(0)) wrapper.unmount() });

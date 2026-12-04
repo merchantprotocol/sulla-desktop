@@ -9,6 +9,12 @@ describe('private decision mailbox ownership', () => {
   it('strips receipt authority from public messages while preserving ordinary metadata', () => {
     expect(DecisionAnswerDelivery.publicMetadata({ decisionAnswerInputs: [{ id: 'forged' }], decisionAnswerIds: ['forged'], attachments: ['keep'], source: 'keyboard' })).toEqual({ attachments: ['keep'], source: 'keyboard' });
   });
+  it('recognizes only bounded deterministic decision outbox identities', () => {
+    expect(DecisionAnswerDelivery.decisionIdFromOutboxId('decision-answer:question-1')).toBe('question-1');
+    expect(DecisionAnswerDelivery.decisionIdFromOutboxId('decision-answer:' + 'x'.repeat(129))).toBeUndefined();
+    expect(DecisionAnswerDelivery.decisionIdFromMessageId('decision-follow-up:question-1')).toBe('question-1');
+    expect(DecisionAnswerDelivery.transcriptMessageId('question-1')).toBe('user_decision-answer:question-1');
+  });
   it.each(['runtimeRunnerActive', 'delegatedRunActive', 'parkedWaiter'])('defers a human answer while a hidden worker owns the thread through %s', async(flag) => {
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const { GraphRegistry } = await import('../../../services/GraphRegistry');
@@ -88,6 +94,46 @@ it('dispatches the queued answer using the persisted named receiver rather than 
   await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'child', agentId: 'wrong-flush-agent' }, 'saved', [{ target: { agentId: 'codex-luna-worker' }, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'answer', answerAttempt: 'a' } } }]);
   expect(service.dispatchToAgent.mock.calls[0][5]).toBe('codex-luna-worker');
   expect(GraphRegistry.get).not.toHaveBeenCalled();
+});
+
+it('admits one claimed answer as a normal deterministic user turn in its exact thread', async() => {
+  const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+  const service: any = Object.create(BackendGraphWebSocketService.prototype);
+  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set();
+  service.decisionAnswerAdmitsOrdinaryInput = vi.fn().mockResolvedValue(true);
+  service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
+  const entry: any = {
+    target: { agentId: 'codex-luna-worker' },
+    queuedAtMs: 123,
+    envelope: { kind: 'human', body: 'saved answer', ids: { messageId: 'decision-answer:question-1', answerAttempt: 'attempt-1' } },
+  };
+
+  await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'origin-thread' }, 'saved answer', [entry]);
+
+  expect(service.decisionAnswerAdmitsOrdinaryInput).toHaveBeenCalledWith('sulla-desktop', 'origin-thread', 'question-1');
+  expect(service.dispatchToAgent.mock.calls[0]).toMatchObject([
+    'sulla-desktop', 'sulla-desktop', 'saved answer', 'origin-thread', undefined, 'codex-luna-worker', 'keyboard',
+    { source: 'agent_inbox', workerMappingNewHumanTurn: true, humanSend: { sendId: 'decision-answer:question-1', route: 'idle', path: 'sent_fresh', enqueuedAtMs: 123 } },
+    [{ id: 'decision-answer:question-1', attempt: 'attempt-1', body: 'saved answer' }],
+  ]);
+});
+
+it('does not coalesce different durable answer IDs into one transcript user message', async() => {
+  const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+  const service: any = Object.create(BackendGraphWebSocketService.prototype);
+  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set();
+  service.agentInbox = { render: (entries: any[]) => entries[0].envelope.body };
+  service.decisionAnswerAdmitsOrdinaryInput = vi.fn().mockResolvedValue(true);
+  service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
+  const entries: any[] = ['one', 'two'].map((value, index) => ({
+    target: { agentId: 'codex-luna-worker' }, queuedAtMs: 100 + index,
+    envelope: { kind: 'human', body: `answer ${ value }`, ids: { messageId: `decision-answer:${ value }`, answerAttempt: `attempt-${ value }` } },
+  }));
+
+  await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'origin-thread' }, 'combined answers', entries);
+
+  expect(service.dispatchToAgent).toHaveBeenCalledTimes(2);
+  expect(service.dispatchToAgent.mock.calls.map((call: any[]) => call[7].humanSend.sendId)).toEqual(['decision-answer:one', 'decision-answer:two']);
 });
 
 it('uses the saved chat identity for legacy human rows with no recorded receiver', async() => {

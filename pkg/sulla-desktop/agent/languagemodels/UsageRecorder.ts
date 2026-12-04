@@ -3,12 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { AgentTokenUsageSample } from '@pkg/shared/agentThreadTokenUsage';
+
 export type UsageSessionMode = 'new' | 'resume' | 'reseed';
 
 export interface ProviderUsageContext {
   runId: string | null | undefined;
   convId: string;
+  /** The graph thread shown by the worker chart, not the provider CLI session id. */
   threadId: string | null | undefined;
+  sessionId?: string | null | undefined;
   model: string | null | undefined;
   effort: string | null | undefined;
   sessionMode: UsageSessionMode;
@@ -18,6 +22,7 @@ export interface CodexUsageSample {
   runId: string | null;
   convId: string;
   threadId: string | null;
+  sessionId: string | null;
   turnSeq: number;
   inputTokens: number | null;
   cachedInputTokens: number | null;
@@ -32,6 +37,7 @@ export interface ClaudeUsageSample {
   runId: string | null;
   convId: string;
   threadId: string | null;
+  sessionId: string | null;
   turnSeq: number;
   input: number | null;
   cacheRead: number | null;
@@ -48,7 +54,10 @@ type Usage = Record<string, unknown>;
 export class UsageRecorder {
   private readonly turnSequences = new Map<string, number>();
 
-  constructor(private readonly writePerfLine: (line: string) => void) {}
+  constructor(
+    private readonly writePerfLine: (line: string) => void,
+    private readonly writeUsage?: (sample: AgentTokenUsageSample) => Promise<void> | void,
+  ) {}
 
   recordCodex(usage: unknown, context: ProviderUsageContext): CodexUsageSample {
     const values = this.asUsage(usage);
@@ -63,7 +72,18 @@ export class UsageRecorder {
       sessionMode:        context.sessionMode,
     };
 
-    this.writePerfLine(`[CodexUsage] runId=${ sample.runId ?? 'null' } convId=${ sample.convId } threadId=${ sample.threadId ?? 'null' } turnSeq=${ sample.turnSeq } inputTokens=${ sample.inputTokens ?? 'null' } cachedInputTokens=${ sample.cachedInputTokens ?? 'null' } outputTokens=${ sample.outputTokens ?? 'null' } reasoningTokens=${ sample.reasoningTokens ?? 'null' } model=${ sample.model } effort=${ sample.effort ?? 'null' } sessionMode=${ sample.sessionMode }`);
+    this.writePerfLine(`[CodexUsage] runId=${ sample.runId ?? 'null' } convId=${ sample.convId } threadId=${ sample.threadId ?? 'null' } sessionId=${ sample.sessionId ?? 'null' } turnSeq=${ sample.turnSeq } inputTokens=${ sample.inputTokens ?? 'null' } cachedInputTokens=${ sample.cachedInputTokens ?? 'null' } outputTokens=${ sample.outputTokens ?? 'null' } reasoningTokens=${ sample.reasoningTokens ?? 'null' } model=${ sample.model } effort=${ sample.effort ?? 'null' } sessionMode=${ sample.sessionMode }`);
+    this.persist({
+      provider: 'codex',
+      threadId: sample.threadId ?? '',
+      model: sample.model,
+      sessionMode: sample.sessionMode,
+      inputTokens: sample.inputTokens,
+      cachedInputTokens: sample.cachedInputTokens,
+      cacheWriteInputTokens: 0,
+      outputTokens: sample.outputTokens,
+      reasoningTokens: sample.reasoningTokens,
+    });
     return sample;
   }
 
@@ -80,22 +100,46 @@ export class UsageRecorder {
       sessionMode:  context.sessionMode,
     };
 
-    this.writePerfLine(`[ClaudeUsage] runId=${ sample.runId ?? 'null' } convId=${ sample.convId } threadId=${ sample.threadId ?? 'null' } turnSeq=${ sample.turnSeq } input=${ sample.input ?? 'null' } cache_read=${ sample.cacheRead ?? 'null' } cache_creation=${ sample.cacheCreation ?? 'null' } output=${ sample.output ?? 'null' } model=${ sample.model } effort=${ sample.effort ?? 'null' } sessionMode=${ sample.sessionMode }`);
+    this.writePerfLine(`[ClaudeUsage] runId=${ sample.runId ?? 'null' } convId=${ sample.convId } threadId=${ sample.threadId ?? 'null' } sessionId=${ sample.sessionId ?? 'null' } turnSeq=${ sample.turnSeq } input=${ sample.input ?? 'null' } cache_read=${ sample.cacheRead ?? 'null' } cache_creation=${ sample.cacheCreation ?? 'null' } output=${ sample.output ?? 'null' } model=${ sample.model } effort=${ sample.effort ?? 'null' } sessionMode=${ sample.sessionMode }`);
+    this.persist({
+      provider: 'claude-code',
+      threadId: sample.threadId ?? '',
+      model: sample.model,
+      sessionMode: sample.sessionMode,
+      inputTokens: sample.input,
+      cachedInputTokens: sample.cacheRead,
+      cacheWriteInputTokens: sample.cacheCreation,
+      outputTokens: sample.output,
+      reasoningTokens: 0,
+    });
     return sample;
   }
 
-  private identifiers(provider: string, context: ProviderUsageContext): Pick<CodexUsageSample, 'runId' | 'convId' | 'threadId' | 'turnSeq'> {
+  private identifiers(provider: string, context: ProviderUsageContext): Pick<CodexUsageSample, 'runId' | 'convId' | 'threadId' | 'sessionId' | 'turnSeq'> {
     const convId = this.safeId(context.convId) ?? 'unknown';
     const threadId = this.safeId(context.threadId);
-    const sessionKey = `${ provider }:${ threadId ?? convId }`;
+    const sessionId = this.safeId(context.sessionId);
+    const sessionKey = `${ provider }:${ sessionId ?? threadId ?? convId }`;
     const turnSeq = (this.turnSequences.get(sessionKey) ?? 0) + 1;
     this.turnSequences.set(sessionKey, turnSeq);
     return {
       runId: this.safeId(context.runId),
       convId,
       threadId,
+      sessionId,
       turnSeq,
     };
+  }
+
+  private persist(sample: AgentTokenUsageSample): void {
+    if (!this.writeUsage || !sample.threadId) return;
+    try {
+      void Promise.resolve(this.writeUsage(sample)).catch(() => {
+        this.writePerfLine(`[AgentTokenUsage] status=persist-failed provider=${ sample.provider } threadId=${ sample.threadId }`);
+      });
+    } catch {
+      this.writePerfLine(`[AgentTokenUsage] status=persist-failed provider=${ sample.provider } threadId=${ sample.threadId }`);
+    }
   }
 
   private asUsage(value: unknown): Usage {
