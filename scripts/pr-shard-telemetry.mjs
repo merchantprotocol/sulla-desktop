@@ -3,15 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { writeSync } from 'node:fs';
+import { writeFileSync, writeSync } from 'node:fs';
 import { relative } from 'node:path';
 import { BaseSequencer } from 'vitest/node';
+import { AgentRelatedPlan } from './agent-related-plan.mjs';
 
 class ShardAnnotation {
   static emit(title, message) {
     // Commit the line to the inherited job stream before the test process can
     // be killed. Telemetry failure must not affect the test outcome.
-    try { writeSync(1, `::notice title=${title}::${message}\n`) } catch {}
+    try { writeSync(1, `::notice title=${title}::processElapsedMs=${Math.floor(process.uptime() * 1000)} ${message}\n`) } catch {}
   }
 
   static moduleId(moduleId) {
@@ -35,6 +36,16 @@ export default class AgentShardProgressReporter {
   #completed = 0;
   #lastStarted = 'none';
   #lastCompleted = 'none';
+
+  onTestRunStart(specs) {
+    const serialized = process.env.SULLA_AGENT_TEST_PLAN;
+    if (!serialized) return;
+    const plan = AgentRelatedPlan.parse(serialized, process.env.GITHUB_SHA);
+    if (plan.route !== 'overflow') return;
+    const lane = process.env.SULLA_AGENT_TEST_LANE;
+    AgentRelatedPlan.verifyInventory(plan, lane, process.cwd(), specs);
+    if (lane === 'full') writeFileSync(process.env.SULLA_AGENT_TEST_RECEIPT, AgentRelatedPlan.digest(plan), { flag: 'wx' });
+  }
 
   onTestModuleStart(testModule) {
     this.#lastStarted = ShardAnnotation.moduleId(testModule.moduleId);
