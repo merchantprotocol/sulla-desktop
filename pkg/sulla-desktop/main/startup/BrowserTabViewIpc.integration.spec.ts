@@ -216,12 +216,14 @@ class BrowserAttachmentIntegration {
     const createDispatchGate = new Promise<void>(resolve => { releaseCreateDispatch = resolve; });
     let signalCreateDispatchStarted!: () => void;
     const createDispatchStarted = new Promise<void>(resolve => { signalCreateDispatchStarted = resolve; });
+    let createRequestBounds: unknown;
     let releaseCreateReply!: () => void;
     const createReplyGate = new Promise<void>(resolve => { releaseCreateReply = resolve; });
     let signalCreateInserted!: () => void;
     const createInserted = new Promise<void>(resolve => { signalCreateInserted = resolve; });
     const invoke = async(name: string, ...args: unknown[]) => {
       if (name === 'browser-tab-view:create') {
+        createRequestBounds = args[2];
         signalCreateDispatchStarted();
         await createDispatchGate;
       }
@@ -313,6 +315,7 @@ class BrowserAttachmentIntegration {
     assert.equal(state.loading.value, true, 'address-bar Enter preserves the existing loading state');
     scheduledTicks.shift()?.();
     await createDispatchStarted;
+    assert.deepEqual(createRequestBounds, { x: 12, y: 30, width: 0, height: 748 }, 'the actual create IPC captures the initial zero-width layout');
     assert.equal(focused.includes('cold-tab'), false, 'an unowned tab cannot be focused');
     assert.equal(created.some(entry => entry.tabId === 'cold-tab'), false, 'delayed creation has not reached main yet');
 
