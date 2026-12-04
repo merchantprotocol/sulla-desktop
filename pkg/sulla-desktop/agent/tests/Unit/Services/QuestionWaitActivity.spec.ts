@@ -13,10 +13,14 @@ import { DecisionCardTargetResolver } from '@pkg/agent/services/DecisionCardTarg
 import type { DecisionChatCard } from '@pkg/agent/services/DecisionChatCard';
 import { DecisionRouteResolver } from '@pkg/agent/services/DecisionRouteResolver';
 import { DecisionService } from '@pkg/agent/services/DecisionService';
+import { ReportProgressWorker } from '@pkg/agent/tools/agents/report_progress';
 import { AskUserQuestionWorker } from '@pkg/agent/tools/meta/ask_user_question';
+import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import { MCPServerHost } from '@pkg/main/MCPServerHost';
+import { SubAgentTraceProjection } from '@pkg/pages/chat/components/transcript/SubAgentTraceProjection';
 import { deriveThreadActivity } from '@pkg/pages/chat/messages/threadActivity';
 import type { ToolQuestionMessage } from '@pkg/pages/chat/models/Message';
+import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
 vi.mock('electron', () => {
@@ -24,6 +28,20 @@ vi.mock('electron', () => {
   return { default: { app }, app, ipcMain: { handle: vi.fn(), on: vi.fn() }, safeStorage: {} };
 });
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: vi.fn(() => Promise.resolve([])) } }));
+
+const progress = vi.hoisted(() => ({
+  taskForThread: vi.fn(), appendCheckin: vi.fn(), publish: vi.fn(), touch: vi.fn(), itemsForTask: vi.fn(),
+}));
+vi.mock('@pkg/agent/database/models/AgentJobMessagingModel', () => ({
+  AgentJobMessagingModel: { taskForThread: progress.taskForThread, appendCheckin: progress.appendCheckin },
+}));
+vi.mock('@pkg/agent/app/Providers/AgentJobServiceProvider', () => ({
+  agentJobProvider: {
+    blockerDecisions: { publish: progress.publish },
+    states: { touch: progress.touch },
+    reviewItems: { itemsForTask: progress.itemsForTask },
+  },
+}));
 
 const live = vi.hoisted(() => ({ service: undefined as any }));
 // Exercise the real DecisionService behind both production entry points while keeping persistence synthetic.
@@ -41,6 +59,8 @@ const PARENT_THREAD = 'fixture-parent-agent';
 const CHILD_THREAD = 'fixture-child-agent';
 const DESKTOP = 'sulla-desktop';
 const QUESTION = { questions: [{ question: 'Which option?', options: [{ label: 'A' }, { label: 'B' }] }] };
+const CHECKIN_PROGRESS = 'check-in progress';
+const TWENTY_MINUTES = 20 * 60 * 1000;
 
 interface ParkCall { jobId: string; taskIndex: number; reason: string }
 
@@ -138,6 +158,13 @@ class QuestionWaitFixture {
   }
 }
 
+class ReportProgressHarness extends ReportProgressWorker {
+  run(threadId: string, input: unknown) {
+    this.setState({ metadata: { threadId, wsChannel: 'fixture-child-channel' } } as any);
+    return this._validatedCall(input);
+  }
+}
+
 afterEach(() => { live.service = undefined });
 
 describe('question receipts and chat activity projection', () => {
@@ -191,5 +218,81 @@ describe('question receipts and chat activity projection', () => {
     // This is a presentation assertion only; the independent task/decision state above records what actually settled.
     // No model turn is simulated here, so a chat projection cannot be mistaken for a retained provider turn.
     expect(activity.state).not.toBe('you');
+  });
+
+  it('projects a parked question wait instead of a 20-minute-old check-in, without hiding independent work', async() => {
+    // risk: task liveness — a persisted question wait must not keep showing its earlier "check-in progress" status.
+    const fixture = new QuestionWaitFixture();
+    const checkinAt = Date.now() - TWENTY_MINUTES;
+    const target = { jobId: 'fixture-child-job', taskIndex: 2, threadId: CHILD_THREAD,
+      parentChannel: 'fixture-manager-channel', label: 'Fixture worker' };
+    const savedCheckins: AgentTraceHistoryData['checkins'][number][] = [];
+    progress.taskForThread.mockResolvedValue(target);
+    progress.appendCheckin.mockImplementation(async(threadId: string, input: any) => {
+      const checkin = { ...input, blockers: input.blockers ?? [], filesTouched: input.filesTouched ?? [], createdAt: checkinAt };
+      savedCheckins.push(checkin);
+      return { target, checkin, blockersChanged: true };
+    });
+    progress.publish.mockResolvedValue(undefined);
+
+    const progressReply = await new ReportProgressHarness().run(CHILD_THREAD, {
+      step: 'progress', summary: CHECKIN_PROGRESS, percent: 40,
+    });
+    const progressReceipt = JSON.parse(progressReply.responseString);
+    expect(progressReply.successBoolean).toBe(true);
+    expect(progressReceipt).toMatchObject({ recorded: true, jobId: target.jobId, taskIndex: target.taskIndex,
+      checkin: { summary: CHECKIN_PROGRESS, createdAt: checkinAt } });
+    expect(savedCheckins).toHaveLength(1);
+
+    const questionReply = await fixture.mcpQuestionTool(CHILD_THREAD, 'fixture-child-channel').handler(QUESTION, {});
+    const record = [...fixture.records.values()][0];
+    expect(questionReply.content[0].text).toContain(record.id);
+    expect(record).toMatchObject({ status: 'pending', conversationId: CHILD_THREAD,
+      route: { authority: 'any', holderIndex: 0 } });
+    expect(fixture.taskStatuses.get(target.jobId)).toBe('parked');
+    expect(record.createdAt - checkinAt).toBeGreaterThanOrEqual(TWENTY_MINUTES);
+
+    const waitReason = `Waiting for question ${ record.id }`;
+    const parkedTask: AgentStateRow = {
+      key: `${ target.jobId }:${ target.taskIndex }`, jobId: target.jobId, taskIndex: target.taskIndex,
+      parentJobId: 'fixture-parent-job', parentTaskIndex: 0, rootThreadId: ROOT_THREAD, threadId: CHILD_THREAD,
+      depth: 2, agentId: 'fixture-worker', label: 'Fixture worker', visibility: 'hidden', state: 'parked',
+      stateReason: null, waitReason, wakeAt: null, killedByHuman: false, waitingOnChildren: 0,
+      startedAt: new Date(checkinAt - 60_000).toISOString(), endedAt: null,
+      lastActivityAt: new Date(record.createdAt).toISOString(), actionCount: 2,
+      lastCheckinAt: new Date(checkinAt).toISOString(), lastCheckinSummary: progressReceipt.checkin.summary,
+      toolInFlight: null, runtimeAlive: null, canMessage: true, canStop: true, canOpen: true,
+    };
+    const activeTask: AgentStateRow = {
+      ...parkedTask, key: 'fixture-independent-job:0', jobId: 'fixture-independent-job', taskIndex: 0,
+      threadId: 'fixture-independent-thread', agentId: 'fixture-independent-worker', label: 'Independent worker',
+      state: 'working', waitReason: null, lastActivityAt: new Date(checkinAt + 1_000).toISOString(),
+      lastCheckinAt: new Date(checkinAt + 1_000).toISOString(), lastCheckinSummary: 'Independent work continues',
+      toolInFlight: { name: 'synthetic command', since: new Date(checkinAt + 1_000).toISOString() },
+    };
+    const launch = (id: string, jobId: string, taskIndex: number, threadId: string, label: string) => ({
+      kind: 'subagent_exchange', id, createdAt: checkinAt - 30_000, direction: 'to_agent', jobId, taskIndex,
+      conversationId: threadId, agentId: label, label, summary: 'Started', detail: '', status: 'running',
+    } as any);
+    const messages = [
+      launch('fixture-child-launch', target.jobId, target.taskIndex, CHILD_THREAD, 'Fixture worker'),
+      launch('fixture-independent-launch', 'fixture-independent-job', 0, activeTask.threadId!, 'Independent worker'),
+    ];
+    const history: AgentTraceHistoryData = { checkins: savedCheckins, messages: [] };
+    const trace = new SubAgentTraceProjection();
+    const current = trace.statusRowsByMessage(messages, { agents: [parkedTask, activeTask] });
+    const [parkedRow] = current.get('fixture-child-launch') ?? [];
+    const [activeRow] = current.get('fixture-independent-launch') ?? [];
+    const timeline = trace.eventRowsByMessage(messages, { agents: [parkedTask, activeTask],
+      histories: new Map([[`${ target.jobId }:${ target.taskIndex }`, history]]) });
+    const priorCheckin = timeline.get('fixture-child-launch')?.find(row => row.verb === 'Check-in');
+
+    // This synthetic event timeline proves the stale projection path; no provider stream is simulated here.
+    // A returned tool receipt and durable task park do not establish whether a later model request ran or settled.
+    expect(priorCheckin).toMatchObject({ target: 'progress', note: CHECKIN_PROGRESS, at: checkinAt, status: 'ok' });
+    expect(parkedRow).toBeDefined();
+    expect(parkedRow!.status).not.toBe('working');
+    expect(parkedRow!.note).toBe(waitReason);
+    expect(activeRow).toMatchObject({ status: 'working', note: 'Independent work continues' });
   });
 });
