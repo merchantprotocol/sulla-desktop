@@ -397,13 +397,14 @@ export class Graph<TState = BaseThreadState> {
   async execute(
     initialState: TState,
     entryPointNodeId?: string,
-    options?: { maxIterations: number; _isPlaybookReentry?: boolean },
+    options?: { maxIterations: number; _isPlaybookReentry?: boolean; runAbort?: { readonly signal: AbortSignal | undefined } },
   ): Promise<TState> {
     if (!this.entryPoint) throw new Error('No entry point');
 
     const abort = (initialState as any).metadata.options?.abort as AbortService | AbortSignal | undefined;
-    const signal = isAbortSignal(abort) ? abort : abort?.signal;
+    const signal = options?.runAbort ? options.runAbort.signal : (isAbortSignal(abort) ? abort : abort?.signal);
     await this.initialize();
+    if (options?.runAbort) throwIfAborted(signal, 'Graph execution aborted');
 
     let state = initialState;
     (state as any).metadata.currentNodeId = entryPointNodeId || this.entryPoint;
@@ -534,7 +535,7 @@ export class Graph<TState = BaseThreadState> {
     if (!isReentry) {
       try {
         throwIfAborted(signal, 'Graph execution aborted');
-        state = await this.playbookController.processWorkflowPlaybook(state);
+        state = await this.playbookController.processWorkflowPlaybook(state, { signal });
         throwIfAborted(signal, 'Graph execution aborted');
       } catch (error) {
         (state as any).metadata._isPlaybookReentry = prevReentryFlag;
