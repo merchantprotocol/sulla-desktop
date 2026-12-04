@@ -8,24 +8,27 @@ export interface ProviderCliCacheJob { status?: string; taskCount: number; tasks
 export interface ProviderCliCacheOwnerSource {
   selectedCliVersions(): Promise<Record<string, unknown>>;
   durableJobs(): Promise<readonly ProviderCliCacheJob[]>;
-  nonDelegatedResumeSnapshots(): Promise<ProviderCliCacheResumeEvidence>;
+  nonDelegatedResumeSnapshots(): Promise<ProviderCliCacheConsumerInventory>;
+  crashRecoverableRootContainers(): Promise<ProviderCliCacheConsumerInventory>;
 }
 
-/** Durable evidence for provider-CLI snapshots held outside delegated job rows. */
-export type ProviderCliCacheResumeEvidence =
-  | { available: true; snapshots: readonly unknown[] }
-  | { available: false };
+/** Complete, authoritative inventory evidence for one non-job consumer class. */
+export type ProviderCliCacheConsumerInventory =
+  | { authoritative: true; snapshots: readonly unknown[] }
+  | { authoritative: false };
 
 export class ProviderCliCacheOwnerSourceAdapter implements ProviderCliCacheOwnerSource {
   constructor(
     private readonly readSelections: () => Promise<Record<string, unknown>>,
     private readonly readJobs: () => Promise<readonly ProviderCliCacheJob[]>,
-    private readonly readNonDelegatedResumeSnapshots: () => Promise<ProviderCliCacheResumeEvidence>,
+    private readonly readNonDelegatedResumeSnapshots: () => Promise<ProviderCliCacheConsumerInventory>,
+    private readonly readCrashRecoverableRootContainers: () => Promise<ProviderCliCacheConsumerInventory>,
   ) {}
 
   selectedCliVersions(): Promise<Record<string, unknown>> { return this.readSelections() }
   durableJobs(): Promise<readonly ProviderCliCacheJob[]> { return this.readJobs() }
-  nonDelegatedResumeSnapshots(): Promise<ProviderCliCacheResumeEvidence> { return this.readNonDelegatedResumeSnapshots() }
+  nonDelegatedResumeSnapshots(): Promise<ProviderCliCacheConsumerInventory> { return this.readNonDelegatedResumeSnapshots() }
+  crashRecoverableRootContainers(): Promise<ProviderCliCacheConsumerInventory> { return this.readCrashRecoverableRootContainers() }
 }
 
 export type ProviderCliCacheBlockReason =
@@ -33,6 +36,7 @@ export type ProviderCliCacheBlockReason =
   | 'invalid-settings'
   | 'jobs-unavailable'
   | 'non-delegated-resume-owners-unavailable'
+  | 'crash-recoverable-root-containers-unavailable'
   | 'incomplete-job-record'
   | 'missing-task-snapshot'
   | 'invalid-task-snapshot';
@@ -137,13 +141,25 @@ export class ProviderCliCacheOwnerResolver {
         } catch { return { ready: false, reason: 'invalid-task-snapshot' } }
       }
     }
-    let resumes: ProviderCliCacheResumeEvidence;
+    let resumes: ProviderCliCacheConsumerInventory;
     try { resumes = await this.source.nonDelegatedResumeSnapshots() }
     catch { return { ready: false, reason: 'non-delegated-resume-owners-unavailable' } }
-    if (!resumes || resumes.available !== true || !Array.isArray(resumes.snapshots)) {
+    if (!resumes || resumes.authoritative !== true || !Array.isArray(resumes.snapshots)) {
       return { ready: false, reason: 'non-delegated-resume-owners-unavailable' };
     }
     for (const snapshot of resumes.snapshots) {
+      if (snapshot === undefined || snapshot === null) return { ready: false, reason: 'invalid-task-snapshot' };
+      try {
+        for (const row of providerCliPinnedPrefixes(snapshot)) pinned.add(row.prefix);
+      } catch { return { ready: false, reason: 'invalid-task-snapshot' } }
+    }
+    let crashRecoverableRoots: ProviderCliCacheConsumerInventory;
+    try { crashRecoverableRoots = await this.source.crashRecoverableRootContainers() }
+    catch { return { ready: false, reason: 'crash-recoverable-root-containers-unavailable' } }
+    if (!crashRecoverableRoots || crashRecoverableRoots.authoritative !== true || !Array.isArray(crashRecoverableRoots.snapshots)) {
+      return { ready: false, reason: 'crash-recoverable-root-containers-unavailable' };
+    }
+    for (const snapshot of crashRecoverableRoots.snapshots) {
       if (snapshot === undefined || snapshot === null) return { ready: false, reason: 'invalid-task-snapshot' };
       try {
         for (const row of providerCliPinnedPrefixes(snapshot)) pinned.add(row.prefix);
