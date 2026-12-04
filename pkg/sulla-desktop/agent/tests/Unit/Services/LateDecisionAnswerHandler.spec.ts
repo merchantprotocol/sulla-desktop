@@ -23,7 +23,7 @@ describe('durable late answers', () => {
   });
   it('includes a free-text response in the ordinary user message', async() => {
     // risk: user communication — typed answers must reach the asker without being mistaken for an option label.
-    const freeTextRecord: DecisionRecord = { ...record, title: 'Add context', questions: [{ question: 'What should I know?', freeText: true }] };
+    const freeTextRecord: DecisionRecord = { ...record, title: 'Add context', questions: [{ question: 'What should I know?', freeText: true, options: [] }] };
     const freeTextResponse = { ...response, id: freeTextRecord.id, conversationId: freeTextRecord.conversationId,
       answers: [{ question: 'What should I know?', selected: ['Keep the legacy route'] }] };
     const f = fixture();
