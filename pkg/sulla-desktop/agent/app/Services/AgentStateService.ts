@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { EventEmitter } from 'node:events';
-
 import { resultTracking, type ResultActivityRecord } from '../../../shared/agentResults/AgentResultCard';
 
-import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
+import type { AgentJob, AgentJobTask, AgentParentLifecycleNotice } from '../../tools/agents/jobRegistry';
 import type { AgentJobFailureObserver } from './AgentJobFailureLogger';
+import { AgentParentLifecycleTransitionCapture } from './AgentParentLifecycleTransitionCapture';
 import { AgentLineageReadCache } from './AgentLineageReadCache';
 import { AgentStateReadSnapshots } from './AgentStateReadSnapshots';
 
@@ -24,8 +24,10 @@ export interface AgentStateStore {
   jobsForParentThread?(parentThreadId: string): Promise<AgentJob[]>;
   lineageForParentThread?(parentThreadId: string, limit?: number, includeReports?: boolean): Promise<AgentJob[]>;
   job(jobId: string): Promise<AgentJob | undefined>;
+  allJobs?(): Promise<AgentJob[]>;
   jobsForList(limit: number, includeFinished: boolean, includeReports?: boolean): Promise<AgentJob[]>;
   jobsForProjection?(recentMs: number, options?: { liveChildren?: boolean }): Promise<AgentJob[]>;
+  pendingParentLifecycleNoticeJobIds?(): Promise<string[]>;
   insertJob(job: AgentJob): Promise<void>;
   replaceState(job: AgentJob): Promise<void>;
   cascadeJobs(jobId: string): Promise<AgentJob[]>;
@@ -70,11 +72,14 @@ export class AgentStateService {
   private readonly pendingTerminalPromises = new Map<string, Promise<void>>();
   private readonly readSnapshots: AgentStateReadSnapshots;
   private readonly lineageReads: AgentLineageReadCache;
+  private readonly parentLifecycleTransitions: AgentParentLifecycleTransitionCapture;
 
   constructor(private readonly store: AgentStateStore, private readonly cache: AgentStateCache, now: () => number = Date.now,
-    private readonly mutations = new AgentJobMutationQueue(), private readonly failures?: AgentJobFailureObserver) {
+    private readonly mutations = new AgentJobMutationQueue(), private readonly failures?: AgentJobFailureObserver,
+    private readonly idGenerator: () => string = randomUUID) {
     this.versionValue = now();
     this.clock = now;
+    this.parentLifecycleTransitions = new AgentParentLifecycleTransitionCapture(this.clock, this.idGenerator);
     this.readSnapshots = new AgentStateReadSnapshots(store, this.clock, () => this.writeVersion, job => this.withDerivedStatus(job));
     this.lineageReads = new AgentLineageReadCache(store, this.clock, () => this.writeVersion,
       job => this.withDerivedStatus(job), jobs => {
@@ -172,6 +177,14 @@ export class AgentStateService {
       status:   task.status === 'error' && task.completion?.status === 'completed' ? 'completed' : task.status,
       ...resultTracking(task),
     })));
+  }
+
+  /** Bounded recovery index for outbox rows; production storage avoids hydrating unrelated job history. */
+  async pendingParentLifecycleNoticeJobIds(): Promise<string[]> {
+    await this.ready();
+    if (this.store.pendingParentLifecycleNoticeJobIds) return this.store.pendingParentLifecycleNoticeJobIds();
+    if (!this.store.allJobs) return [];
+    return (await this.store.allJobs()).filter(job => job.tasks.some(task => (task.parentLifecycleNotices?.length ?? 0) > 0)).map(job => job.jobId);
   }
 
   /**
@@ -278,8 +291,9 @@ export class AgentStateService {
       if (!current) return undefined;
       const candidate = mutate(structuredClone(current));
       if (!candidate) return undefined;
-      const next = deriveStatus ? this.withDerivedStatus(candidate) : candidate;
+      let next = deriveStatus ? this.withDerivedStatus(candidate) : candidate;
       if (precondition && !await precondition(current, next)) return undefined;
+      next = this.parentLifecycleTransitions.capture(current, next);
       if (persist && !await persist(next)) return undefined;
       // A reconcile pass that changes nothing must not rewrite the row (tasks jsonb) or invalidate read caches.
       const changed = JSON.stringify(current) !== JSON.stringify(next);
@@ -331,7 +345,6 @@ export class AgentStateService {
   async commit(job: AgentJob): Promise<void> {
     await this.mutateJob(job.jobId, () => job);
   }
-
 
   private withDerivedStatus(job: AgentJob): AgentJob {
     if (job.status === 'stopped' || job.tasks.length === 0) return job;

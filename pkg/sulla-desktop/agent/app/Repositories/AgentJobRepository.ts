@@ -206,6 +206,17 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     return rows.map(row => this.map(row));
   }
 
+  /** Recover only jobs with durable direct-parent lifecycle outbox entries. */
+  async pendingParentLifecycleNoticeJobIds(): Promise<string[]> {
+    const rows = await this.connection.select<{ job_id: string }>(`SELECT j.job_id FROM agent_jobs j
+      WHERE EXISTS (
+        SELECT 1 FROM jsonb_array_elements(j.tasks) AS task(value)
+        WHERE jsonb_typeof(task.value->'parentLifecycleNotices') = 'array'
+          AND jsonb_array_length(task.value->'parentLifecycleNotices') > 0
+      ) ORDER BY j.created_at ASC`);
+    return rows.map(row => String(row.job_id));
+  }
+
   /** Small display-only projection; never loads prompts, reports or tool arguments. */
   async resultTrackingForParentThread(owner: string): Promise<ResultActivityRecord[]> {
     const rows = await this.connection.select(`SELECT j.job_id, (t.ordinality - 1)::int AS task_index,

@@ -189,6 +189,10 @@ export class JobCompletionDelivery {
   }
 
   async deliver(job: AgentJob, results: AgentJobResult[], taskIndex = 0, failureReason?: string): Promise<boolean> {
+    // A task stop captured a durable lifecycle outbox entry before aborting.
+    // Keep any late result in agent_jobs, but let that stop notice own the
+    // parent wake instead of racing the ordinary completion handoff.
+    if (job.tasks[taskIndex]?.parentLifecycleWakeOwner === 'lifecycle') return true;
     const terminal = this.terminalNotice(job, taskIndex, failureReason);
     // Intentional stops are audit state, not completions. Never notify or wake
     // the parent; the repository marks them consumed before runtime abort.
