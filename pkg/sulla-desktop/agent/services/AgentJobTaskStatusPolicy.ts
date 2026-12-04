@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { AGENT_JOB_TASK_STATUSES, type AgentJobTaskStatus } from '../tools/agents/jobRegistry';
+import { AGENT_JOB_TASK_STATUSES, type AgentJobTaskStatus } from '../tools/agents/AgentJobTaskStatus';
 
 /** Central classification for durable delegated-task lifecycle states. */
 export class AgentJobTaskStatusPolicy {

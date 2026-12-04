@@ -29,13 +29,13 @@
 
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 
+import type { AgentJobTaskStatus } from './AgentJobTaskStatus';
 import type { AgentContractSpec } from './contract';
 import type { ResultTracking } from '../../../shared/agentResults/AgentResultCard';
 
-export type AgentJobVisibility = 'hidden' | 'tab';
+export { AGENT_JOB_TASK_STATUSES, type AgentJobTaskStatus } from './AgentJobTaskStatus';
 
-export const AGENT_JOB_TASK_STATUSES = ['queued', 'running', 'parked', 'lost', 'completed', 'blocked', 'error', 'stopped'] as const;
-export type AgentJobTaskStatus = typeof AGENT_JOB_TASK_STATUSES[number];
+export type AgentJobVisibility = 'hidden' | 'tab';
 
 export interface AgentJobResult {
   label:    string;
