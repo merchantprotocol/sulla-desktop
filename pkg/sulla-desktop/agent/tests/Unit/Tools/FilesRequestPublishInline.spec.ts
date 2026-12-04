@@ -3,9 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import '../../Support/TestHomeEnv';
+
 import { describe, expect, it, vi } from 'vitest';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { DecisionChatCard } from '@pkg/agent/services/DecisionChatCard';
+
+vi.mock('electron', () => {
+  const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
+  return { default: { app }, app, safeStorage: {} };
+});
 
 vi.mock('../../../tools/files/common', () => ({
   FilesTool: class {

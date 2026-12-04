@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+import '../../Support/TestHomeEnv';
+
 import { describe, expect, it, vi } from 'vitest';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import type { DecisionRecord } from '@pkg/shared/decisions';
+vi.mock('electron', () => {
+  const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
+  return { default: { app }, app, safeStorage: {} };
+});
+
 const record: DecisionRecord = { id: 'question-1', conversationId: 'thread-1', channel: 'sulla-desktop', title: 'Pick a color', kind: 'question', status: 'expired', attention: 'active', createdAt: 1, expiresAt: 2, questions: [{ question: 'Color?', options: [{ label: 'Blue' }] }] };
 const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const, answers: [{ question: 'Color?', selected: ['Blue'] }] };
 function fixture() {
@@ -31,7 +38,7 @@ describe('durable late answers', () => {
     await f.handler.handle(freeTextRecord, freeTextResponse);
 
     expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(freeTextRecord, freeTextResponse.answers,
-      expect.stringContaining('What should I know?\nOptions: Free text\nAnswer: Keep the legacy route'));
+      expect.stringContaining('What should I know?\nOptions: Free text\nAnswer: Keep the legacy route'), { retainOnly: false });
     expect(f.decisions.queueLateAnswer.mock.calls[0][2]).toContain('Answer: Keep the legacy route');
   });
   it('uses a named decision envelope for an agent answering a chat asker', async() => {
@@ -94,7 +101,7 @@ describe('durable late answers', () => {
     };
     const jobMessages = { send: vi.fn(async() => true) };
     const sender = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn() }, sender, jobMessages);
+    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn().mockResolvedValue({ id: delegated.conversationId }) }, sender, jobMessages);
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true, reason: 'Answer queued in the delegated task mailbox.' });
     expect(decisions.recordJobAnswer).toHaveBeenCalledWith(delegated, response.answers);

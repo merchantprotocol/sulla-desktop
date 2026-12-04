@@ -21,6 +21,7 @@ import { ClerkWorker } from '../../../tools/clerk/ClerkWorker';
 import { clerkToolManifests } from '../../../tools/clerk/manifests';
 import { toolRegistry } from '../../../tools/registry';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
+import { GUEST_AGENT_WORKSPACES_ROOT } from '../../../services/GuestRuntimeTransport';
 import * as runner from '../../../tools/util/CommandRunner';
 
 import { ClerkToolSessionResolver } from '@pkg/main/ClerkToolSessionResolver';
@@ -39,7 +40,7 @@ vi.mock('@pkg/main/sullaFilesMountManager', () => ({ getSullaFilesMountManager: 
 vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, applyCurrentEgressPolicy: async() => {} }));
 vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<object>(), resolveMemorySeedDir: () => '/fixture/seed' }));
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
-  getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }), createGuestRuntimeDirectory: async() => '/fixture/work',
+  getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }), createGuestRuntimeDirectory: async() => fixtureWorkspace(),
   seedContentAddressedDirectoryIntoGuest: async() => '/fixture/memory', seedDirectoryIntoGuest: async() => '/fixture/memory',
   chownGuestPaths: async() => {}, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
@@ -51,8 +52,10 @@ vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), u
 vi.mock('../../../database/models/WorkFileClaimModel', () => ({ WorkFileClaimModel: { listActive: async() => [] } }));
 vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {} } }));
 
+function fixtureWorkspace(): string { return `${ GUEST_AGENT_WORKSPACES_ROOT }/fixture`; }
+
 const binding = { podId: 'sulla-agent-clock-0', subject: 'owner', agentId: 'agent', threadId: 'thread', jobId: 'clock',
-  taskIndex: 0, deviceId: 'device', workspacePath: '/fixture/work' };
+  taskIndex: 0, deviceId: 'device', workspacePath: fixtureWorkspace() };
 type ContainerTransportThreadState = BaseThreadState & {
   metadata: BaseThreadState['metadata'] & { deviceId: string; userId: string };
 };
@@ -375,7 +378,10 @@ async function inventory(scoped: boolean) {
   const lifecycle = 'a6d55df4-acbf-412d-baea-b91ee1f24a2a';
   const directory = '/dev/shm/sulla-agent-secrets/' + binding.podId + '-' + lifecycle;
   const runtime = { list: async() => [{ ID: 'a'.repeat(64) }], inspect: async() => ({ Name: '/' + binding.podId,
-    State: { Running: true }, Mounts: [{ Type: 'bind', Destination: '/run/secrets/sulla-agent', Source: directory }],
+    State: { Running: true }, Mounts: [
+      { Type: 'bind', Destination: '/run/secrets/sulla-agent', Source: directory },
+      { Type: 'bind', Destination: binding.workspacePath, Source: binding.workspacePath, RW: true },
+    ],
     Config: { WorkingDir: binding.workspacePath, User: '1000:1000', Labels: {
       ...(scoped ? { 'com.sulla.capability-scopes': JSON.stringify(['meta/ping', 'clerk_get_user']) } : {}),
       'com.sulla.agent.transport-version': '2', 'com.sulla.workload': 'agent', 'com.sulla.capability-jti': lifecycle,

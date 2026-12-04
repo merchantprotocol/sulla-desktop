@@ -243,7 +243,7 @@ describe('direct-parent lifecycle notices', () => {
     const stopped = (await states.job('child-job'))!.tasks[0];
 
     expect(stopped.parentLifecycleWakeOwner).toBe('lifecycle');
-    expect(stopped.parentLifecycleNotices?.[0]).not.toHaveProperty('deliverAfter');
+    expect(stopped.parentLifecycleNotices).toBeUndefined(); // The durable inbox now owns the notice.
     expect(entry.envelope.ids.parentLifecycleNotice).toBe(true);
     expect(delivery.wakes).toHaveLength(1);
     expect(repository.rows.get(entry.envelope.ids.messageId)?.delivered).toBe(true);

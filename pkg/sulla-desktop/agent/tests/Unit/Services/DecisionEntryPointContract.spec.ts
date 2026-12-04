@@ -12,7 +12,7 @@
  *       insert and tool_question/tool_approval card emitter, and compares them
  *       with the explicit registry below. A new path that bypasses
  *       DecisionService (or a stale registry entry) fails this spec.
- *   (b) Real adapters: each entry point runs through its real producer and a
+ *   (b) Real chat-linked adapters: each entry point runs through its real producer and a
  *       real DecisionService and must leave exactly one Decide row and one chat
  *       card outbox entry with the same id, in the expected chat thread.
  *   (c) Settlement: answering in chat or Decide settles that one record once;
@@ -23,28 +23,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import ts from 'typescript';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('electron', () => {
   const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
   return { default: { app }, app, ipcMain: { handle: vi.fn(), on: vi.fn() }, safeStorage: {} };
-});
-const live = vi.hoisted(() => ({ service: undefined as any }));
-// Production adapters import the process-wide DecisionService; route them to this spec's real instance.
-vi.mock('../../../services/DecisionService', async(importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../services/DecisionService')>();
-  const decisionService = new Proxy({}, { get: (_target, key) => {
-    const value = live.service?.[key];
-    return typeof value === 'function' ? value.bind(live.service) : value;
-  } });
-  return { ...actual, decisionService };
 });
 vi.mock('../../../tools/toolRuntime', () => ({ toolRuntime: {
   publishApprovalCoordinator: { start: () => undefined },
   publishApprovalRouter:      { requester: async() => undefined },
 } }));
 
-import { DecisionService } from '../../../services/DecisionService';
+import { DecisionService, decisionService } from '../../../services/DecisionService';
 import { DecisionChatCardWriter, type DecisionCardOutbox } from '../../../services/DecisionChatCardWriter';
 import { BlockerDecisionPublisher } from '../../../services/BlockerDecisionPublisher';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
@@ -79,6 +69,7 @@ interface RegisteredSite { file: string; scope: string; signal: Signal; why: str
 const REGISTRY: RegisteredSite[] = [
   // The funnel itself.
   { file: 'agent/app/Repositories/HumanDecisionRepository.ts', scope: 'HumanDecisionRepository.insert', signal: 'insert', why: 'Only DecisionService calls it; writes row + card outbox in one statement.' },
+  { file: 'agent/app/Repositories/HumanDecisionRepository.ts', scope: 'HumanDecisionRepository.insertPublishBatch', signal: 'insert', why: 'DecisionService.requestPublishBatch writes a Decide-only Teams approval with no chat thread.' },
   { file: 'agent/services/DecisionChatCard.ts', scope: 'DecisionChatCardComposer.compose', signal: 'card:tool_question', why: 'The one card builder used by DecisionService.' },
   { file: 'agent/services/DecisionChatCard.ts', scope: 'DecisionChatCardComposer.compose', signal: 'card:tool_approval', why: 'The one card builder used by DecisionService.' },
   { file: 'agent/repositories/DecisionChatCardOutboxRepository.ts', scope: 'DecisionChatCardOutboxRepository.addMissing', signal: 'insert', why: 'DecisionCardBackfill: the one card of a LIVE decision saved before the outbox existed; ON CONFLICT DO NOTHING.' },
@@ -348,6 +339,16 @@ class DecisionStore {
     cardBackfillStore: this.backfillStore,
   });
 
+  bindRuntime(): void {
+    // Lazy runtime imports and static adapters must use the same real service fixture.
+    const spies = [
+      vi.spyOn(decisionService, 'requestQuestion').mockImplementation(this.service.requestQuestion.bind(this.service)),
+      vi.spyOn(decisionService, 'request').mockImplementation(this.service.request.bind(this.service)),
+      vi.spyOn(decisionService, 'find').mockImplementation(this.service.find.bind(this.service)),
+    ];
+    onTestFinished(() => { for (const spy of spies) spy.mockRestore(); });
+  }
+
   private transition(id: string, next: DecisionRecord): boolean {
     const row = this.rows.get(id);
     if (!row || !['pending', 'deferred'].includes(row.status)) return false;
@@ -527,12 +528,11 @@ describe('decision entry-point contract — (b) one row and one card per decisio
 
   beforeEach(() => {
     store = new DecisionStore();
-    live.service = store.service;
+    store.bindRuntime();
   });
 
   afterEach(() => {
     toolDecisionPort.register(new UnavailableToolDecisionPort());
-    live.service = undefined;
   });
 
   it.each(ENTRY_POINTS.map(entry => [entry.name, entry] as const))('%s', async(_name, entry) => {
@@ -623,7 +623,7 @@ describe('decision entry-point contract — (c) answering a workflow decision re
   it('resumes the paused workflow once whether the human answers in chat or on Decide', async() => {
     // risk: data accuracy — chat and Decide settle the same record; the workflow must resume once, with no second resume on a duplicate.
     const store = new DecisionStore();
-    live.service = store.service;
+    store.bindRuntime();
     let waitingOn: string | undefined;
     let resumes = 0;
     const thread = {
@@ -648,7 +648,6 @@ describe('decision entry-point contract — (c) answering a workflow decision re
     expect(fromChat.settled).toBe(true);
     expect(fromDecide.settled).toBe(false);
     expect(resumes).toBe(1);
-    live.service = undefined;
   });
 });
 
@@ -657,10 +656,9 @@ describe('decision entry-point contract — (c) answering in either place settle
 
   beforeEach(() => {
     store = new DecisionStore();
-    live.service = store.service;
+    store.bindRuntime();
   });
 
-  afterEach(() => { live.service = undefined });
 
   it('refuses the duplicate when chat and Decide answer the same question', async() => {
     // risk: data accuracy — the chat card (question:resolve) and Decide (decisions:resolve) share one record; a second answer is impossible.
