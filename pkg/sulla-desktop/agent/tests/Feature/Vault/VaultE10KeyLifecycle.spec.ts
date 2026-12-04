@@ -77,7 +77,7 @@ class AuthorityFixture {
   readonly state: AuthorityState;
 
   constructor(db: Database, options: { syncState?: unknown; keyReader?: unknown } = {}) {
-    const config = {
+    const config: ConstructorParameters<typeof LocalVaultAuthority>[1] = {
       mode: 'desktop', port: 0, databaseUrl: 'postgresql://synthetic/unused', extensionOrigins: [],
       auditSpoolDir: mkdtempSync(join(tmpdir(), 'e10-key-lifecycle-')),
       bootstrapServiceId: 'bootstrap', bootstrapServiceToken: TOKENS.bootstrap,

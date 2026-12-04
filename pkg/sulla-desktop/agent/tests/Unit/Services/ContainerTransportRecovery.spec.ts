@@ -53,8 +53,21 @@ vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() =>
 
 const binding = { podId: 'sulla-agent-clock-0', subject: 'owner', agentId: 'agent', threadId: 'thread', jobId: 'clock',
   taskIndex: 0, deviceId: 'device', workspacePath: '/fixture/work' };
-const state = { messages: [], metadata: { agentId: 'agent', threadId: 'thread', deviceId: 'device', userId: 'owner',
-  allowedToolNames: ['meta/ping', 'clerk_get_user'] } } as BaseThreadState;
+type ContainerTransportThreadState = BaseThreadState & {
+  metadata: BaseThreadState['metadata'] & { deviceId: string; userId: string };
+};
+const state: ContainerTransportThreadState = {
+  messages: [],
+  metadata: {
+    action: 'use_tools', threadId: 'thread', wsChannel: 'sulla-desktop', agentId: 'agent', deviceId: 'device', userId: 'owner',
+    llmModel: '', llmLocal: false, cycleComplete: false, waitingForUser: false, isSubAgent: false, subAgentDepth: 0,
+    options: {}, currentNodeId: '', consecutiveSameNode: 0, iterations: 0, revisionCount: 0, maxIterationsReached: false,
+    memory: { knowledgeBaseContext: '', chatSummariesContext: '' },
+    subGraph: { state: 'completed', name: 'hierarchical', prompt: '', response: '' },
+    finalSummary: '', finalState: 'running', returnTo: null,
+    allowedToolNames: ['meta/ping', 'clerk_get_user'],
+  },
+};
 const key = deriveCapabilitySigningKey('fixture-desktop');
 const host = getMCPServerHost();
 const worker = () => { const w = new ClerkWorker(); w.name = 'clerk_get_user'; return w; };

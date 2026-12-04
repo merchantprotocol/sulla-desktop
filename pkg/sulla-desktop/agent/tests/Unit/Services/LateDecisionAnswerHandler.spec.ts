@@ -5,7 +5,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 const record: DecisionRecord = { id: 'question-1', conversationId: 'thread-1', channel: 'sulla-desktop', title: 'Pick a color', kind: 'question', status: 'expired', attention: 'active', createdAt: 1, expiresAt: 2, questions: [{ question: 'Color?', options: [{ label: 'Blue' }] }] };
 const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const, answers: [{ question: 'Color?', selected: ['Blue'] }] };
 function fixture() {
-  const decisions = { queueLateAnswer: vi.fn().mockResolvedValue({ ...record, status: 'answered', attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers }), findById: vi.fn(),
+  const decisions = { queueLateAnswer: vi.fn().mockResolvedValue({ ...record, status: 'answered', attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers }), findById: vi.fn(), taskForThread: vi.fn(),
     markQuestionAnswerUnavailable: vi.fn(), markQuestionAnswerDelivered: vi.fn().mockResolvedValue(true), markJobAnswerDelivered: vi.fn().mockResolvedValue(true) };
   const send = vi.fn().mockResolvedValue(true); const conversations = { find: vi.fn().mockResolvedValue({ id: 'thread-1' }) };
   return { decisions, send, conversations, handler: new LateDecisionAnswerHandler(decisions, conversations, { send }) };
@@ -127,7 +127,7 @@ describe('durable late answers', () => {
     const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'human' as const } };
     const f = fixture();
     f.decisions.queueLateAnswer.mockResolvedValue({ ...delegated, status: 'answered', attention: 'answered', answerDelivery: 'queued', answers: response.answers });
-    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' })) as any;
+    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' }));
     const handler = new LateDecisionAnswerHandler(f.decisions as any, f.conversations, { send: f.send });
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true });
@@ -140,7 +140,7 @@ describe('durable late answers', () => {
     const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'human' as const } };
     const f = fixture();
     f.decisions.queueLateAnswer.mockResolvedValue({ ...delegated, status: 'answered', attention: 'answered', answerDelivery: 'queued', answers: response.answers });
-    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'completed', taskStatus: 'completed' })) as any;
+    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'completed', taskStatus: 'completed' }));
     const handler = new LateDecisionAnswerHandler(f.decisions as any, f.conversations, { send: f.send });
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true });
