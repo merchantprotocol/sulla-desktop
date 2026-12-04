@@ -115,7 +115,7 @@ class PerPrTestRunner {
     const elapsedMs = Math.max(0, Math.floor(now - started));
     const phaseElapsedMs = Math.max(0, Math.floor(now - phaseStarted));
     const remainingMs = Math.max(0, Math.floor(deadline - now));
-    this.output.log(`[test-pr] phase=${ phase } status=${ status } phaseElapsedMs=${ phaseElapsedMs } elapsedMs=${ elapsedMs } remainingMs=${ remainingMs }`);
+    this.output.log(`::notice title=PR-test-phase::phase=${ phase } status=${ status } phaseElapsedMs=${ phaseElapsedMs } elapsedMs=${ elapsedMs } remainingMs=${ remainingMs }`);
   }
 
   async runPhase(phase, operation, started, deadline) {
@@ -149,14 +149,19 @@ class PerPrTestRunner {
       await this.runPhase('architecture-guard', () => this.processRunner.run('node', ['scripts/architecture-guard/guard.mjs'], deadline), started, deadline);
       const files = await this.runPhase('changed-file-selection', () => this.selector.select(deadline), started, deadline);
       this.output.log(`Changed files (${ files.length }): ${ files.join(', ') || '(none)' }`);
+      const changedSpecs = files.filter(file => file.endsWith('.spec.ts'));
+      const usesSmokeSet = this.requiresSmoke(files);
+      const testFiles = usesSmokeSet
+        ? [...new Set([...PerPrTestRunner.smokeSpecs, ...changedSpecs])]
+        : changedSpecs;
+      this.output.log(`::notice title=PR-test-selection::testFileCount=${ testFiles.length } testFileListSizeBytes=${ Buffer.byteLength(testFiles.join('\n')) } changedFileCount=${ files.length } changedFileListSizeBytes=${ Buffer.byteLength(files.join('\n')) } selectionMode=${ usesSmokeSet ? 'smoke' : 'related' }`);
       const proofDelay = Number.parseInt(process.env.TEST_PR_BUDGET_PROOF_DELAY_MS ?? '0', 10);
       if (proofDelay > 0) await this.runPhase('budget-proof-delay', () => this.processRunner.run(process.execPath, ['-e', `setTimeout(() => {}, ${ proofDelay })`], deadline), started, deadline);
       if (files.length > 0) {
-        const changedSpecs = files.filter(file => file.endsWith('.spec.ts'));
-        const selection = this.requiresSmoke(files)
+        const selection = usesSmokeSet
           ? ['run', '--config', 'vitest.agent.config.mts', ...new Set([...PerPrTestRunner.smokeSpecs, ...changedSpecs])]
           : ['related', ...files, '--run', '--config', 'vitest.agent.config.mts'];
-        this.output.log(this.requiresSmoke(files) ? 'Sensitive test infrastructure changed; running the fast smoke set.' : 'Running related specs only.');
+        this.output.log(usesSmokeSet ? 'Sensitive test infrastructure changed; running the fast smoke set.' : 'Running related specs only.');
         await this.runPhase('vitest', () => this.processRunner.run('yarn', ['vitest', ...selection, ...this.vitestArgs], deadline), started, deadline);
       }
       this.output.log(`Per-PR tests completed in ${ ((this.clock.now() - started) / 1_000).toFixed(2) }s (budget: 60s).`);
@@ -164,7 +169,7 @@ class PerPrTestRunner {
       if (error instanceof Error && error.message === 'TEST_BUDGET_EXCEEDED') {
         const elapsedMs = Math.max(0, Math.floor(this.clock.now() - started));
         const remainingMs = Math.max(0, Math.floor(deadline - this.clock.now()));
-        this.output.error(`TEST BUDGET EXCEEDED during phase=${ this.currentPhase } (elapsedMs=${ elapsedMs }, remainingMs=${ remainingMs }): per-PR tests took >60s — make them faster, don't raise the budget (see ARCHITECTURE-GUARD.md)`);
+        this.output.error(`::error title=PR-test-budget-exceeded::timeout phase=${ this.currentPhase } elapsedMs=${ elapsedMs } remainingMs=${ remainingMs } budgetMs=${ PerPrTestRunner.budgetMs }`);
       } else this.output.error(error);
       process.exitCode = error instanceof Error && error.message === 'TEST_BUDGET_EXCEEDED' ? 124 : 1;
     }
