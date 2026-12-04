@@ -5,6 +5,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import path from 'node:path';
 import vm from 'node:vm';
 import { describe, it } from 'vitest';
+import { BrowserTabViewCreation } from '../../pages/BrowserTabViewCreation';
 
 /** Executes actual main/renderer sources with only native and Vue scheduling ports stubbed. */
 class BrowserAttachmentIntegration {
@@ -47,7 +48,6 @@ class BrowserAttachmentIntegration {
     await new Ipc().register({ ipc: { handle: (name: string, handler: any) => handlers.set(name, handler) } });
     const invoke = (name: string, ...args: unknown[]) => handlers.get(name)?.({ sender: owner }, ...args) ?? Promise.resolve();
     const renderer = this.source('pages/BrowserTab.vue');
-    const ensure = renderer.slice(renderer.indexOf('function ensureView('), renderer.indexOf('\nfunction navigate()'));
     const visibility = renderer.slice(renderer.indexOf('const shouldShowView = computed('), renderer.indexOf('// ── Lifecycle', renderer.indexOf('const shouldShowView = computed(')));
     const state = {
       props: { tabId: 'graph-tab', isVisible: true }, viewCreated: { value: false },
@@ -60,10 +60,17 @@ class BrowserAttachmentIntegration {
       watch: (_value: unknown, callback: (visible: boolean) => void) => { watcher = callback; },
     };
     let watcher: (visible: boolean) => void = () => undefined;
-    const ui = this.evaluate(`${ensure}\n${visibility}`, state, '({ ensureView, shouldShowView })');
-    ui.ensureView('https://stale-renderer.example/');
-    // Drain the actual IPC/renderer promise chain, including the failure catch.
-    for (let i = 0; i < 8; i++) await Promise.resolve();
+    const ui = this.evaluate(visibility, state, '({ shouldShowView })');
+    const creation = new BrowserTabViewCreation({
+      tabId: 'graph-tab',
+      invoke: (name, ...args) => invoke(name, ...args),
+      nextTick: () => Promise.resolve(),
+      getBounds: () => ({ x: 10, y: 20, width: 640, height: 500 }),
+      onContainerReady: () => undefined,
+      onCreated: () => { state.viewCreated.value = true; },
+      onError: (_stage, error) => { state.browserActionError.value = String(error); },
+    });
+    await creation.ensure('https://stale-renderer.example/');
     // risk: graph attachment failure silently disables all subsequent renderer visibility.
     assert.equal(state.viewCreated.value, true);
     assert.equal(state.browserActionError.value, '');
@@ -101,6 +108,7 @@ class BrowserAttachmentIntegration {
     const focused: string[] = [];
     const created: Array<{ tabId: string; url: string; bounds: unknown }> = [];
     const bounds: Array<{ tabId: string; bounds: unknown }> = [];
+    const navigated: string[] = [];
     const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
     const manager = {
       createView: (tabId: string, url: string, rect: unknown, window: unknown) => {
@@ -113,7 +121,7 @@ class BrowserAttachmentIntegration {
       setFocusedTab: (tabId: string | null) => { if (tabId) focused.push(tabId); },
       navigateTo: (tabId: string, url: string) => {
         if (!owners.has(tabId)) throw new Error(`Browser tab "${ tabId }" is not owned by this window`);
-        created.push({ tabId, url, bounds: 'navigate' });
+        navigated.push(url);
       },
       wakeView: () => undefined,
       overlays: { add: () => () => undefined },
@@ -143,14 +151,14 @@ class BrowserAttachmentIntegration {
     const rect = { x: 12, y: 30, width: 0, height: 0 };
     const state: Record<string, any> = {
       props: { tabId: 'cold-tab', isVisible: true }, viewCreated: { value: false },
-      showOverlay: { value: false }, loggedIn: { value: true }, tabMode: { value: 'browser' },
+      showOverlay: { value: false }, loggedIn: { value: true }, tabMode: { value: 'welcome' },
       viewContainerRef: { value: { getBoundingClientRect: () => rect } },
-      loading: { value: true }, browserActionError: { value: '' }, vaultPopupOpen: { value: false },
+      loading: { value: false }, browserActionError: { value: '' }, vaultPopupOpen: { value: false },
       sidePanelOpen: { value: false }, addressBarUrl: { value: 'https://first.example/' },
       addressInput: { value: { blur() {} } }, MODE_TITLES: { browser: 'Browser' },
       window: { innerHeight: 800, addEventListener() {}, removeEventListener() {} }, ipcRenderer: { invoke },
       updateTab: (_tabId: string, patch: { mode?: string }) => { if (patch.mode) state.tabMode.value = patch.mode; },
-      nextTick: (callback: () => void) => scheduledTicks.push(callback), sendBounds() {}, onKeydown() {},
+      nextTick: (callback: () => void) => { callback(); return Promise.resolve(); }, sendBounds() {}, onKeydown() {},
       lastSentBounds: '', resizeObserver: null,
       computed: (callback: () => boolean) => ({ get value() { return callback(); } }),
       watch: (_value: unknown, callback: (visible: boolean) => void) => { state.watcher = callback; },
@@ -161,29 +169,47 @@ class BrowserAttachmentIntegration {
       ResizeObserver: class { constructor(callback: () => void) { observers.push({ callback }); } observe() {} disconnect() {} },
     };
     const renderer = this.source('pages/BrowserTab.vue');
-    const boundsCode = renderer.slice(renderer.indexOf('function sendBounds()'), renderer.indexOf('/**\n * Create the WebContentsView'));
+    const boundsCode = renderer.slice(renderer.indexOf('function getViewBounds()'), renderer.indexOf('const browserViewCreation'));
     const navigationCode = renderer.slice(renderer.indexOf('function normalizeUrl('), renderer.indexOf('// ── Preview tab'));
     const visibility = renderer.slice(renderer.indexOf('const shouldShowView = computed('), renderer.indexOf('// ── Lifecycle', renderer.indexOf('const shouldShowView = computed(')));
-    const ui = this.evaluate(`${boundsCode}\n${navigationCode}\n${visibility}`, state, '({ navigate, shouldShowView, sendBounds })');
+    const ui = this.evaluate(`${boundsCode}\n${navigationCode}\n${visibility}`, state, '({ navigate, shouldShowView, sendBounds, getViewBounds })');
+    state.browserViewCreation = new BrowserTabViewCreation({
+      tabId: 'cold-tab',
+      invoke: (name, ...args) => invoke(name, ...args),
+      nextTick: () => new Promise<void>(resolve => scheduledTicks.push(resolve)),
+      getBounds: () => ui.getViewBounds(),
+      onContainerReady: () => {
+        state.resizeObserver = new state.ResizeObserver(() => ui.sendBounds());
+        state.resizeObserver.observe(state.viewContainerRef.value);
+      },
+      onCreated: () => {
+        state.viewCreated.value = true;
+        if (ui.shouldShowView.value) state.watcher(ui.shouldShowView.value);
+      },
+      onError: (stage, error) => {
+        state.loading.value = false;
+        state.browserActionError.value = `${ stage }: ${ String(error) }`;
+      },
+    });
 
     ui.navigate();
-    // Vue flushes the shouldShowView watcher before the nextTick DOM-creation callback.
-    if (ui.shouldShowView.value) state.watcher(ui.shouldShowView.value);
-    await Promise.resolve();
-    assert.equal(focused.includes('cold-tab'), false, 'an unowned tab cannot be focused');
+    const creation = state.browserViewCreation.ensure('https://first.example/');
+    assert.equal(state.loading.value, true, 'address-bar Enter preserves the existing loading state');
     scheduledTicks.shift()?.();
     await Promise.resolve();
+    assert.equal(focused.includes('cold-tab'), false, 'an unowned tab cannot be focused');
 
     // The first layout is zero-width; resizing while create is delayed sends bounds
     // before the main process has registered this tab, so that update is dropped.
     rect.width = 640;
     rect.height = 500;
     observers[0]?.callback();
-    scheduledFrames.shift()?.();
+    while (scheduledFrames.length) scheduledFrames.shift()?.();
     state.addressBarUrl.value = 'https://latest.example/';
     ui.navigate();
     releaseCreate();
-    for (let i = 0; i < 12; i++) await Promise.resolve();
+    await creation;
+    while (scheduledFrames.length) scheduledFrames.shift()?.();
 
     // risk: first navigation must recover focus and usable geometry after delayed creation.
     assert.deepEqual(focused, ['cold-tab']);
@@ -191,7 +217,71 @@ class BrowserAttachmentIntegration {
       { x: 12, y: 30, width: 0, height: 748 });
     assert.deepEqual(bounds.at(-1), { tabId: 'cold-tab', bounds: { x: 12, y: 30, width: 640, height: 748 } });
     // risk: rapid Enter submissions during first creation must not leave the older URL loaded.
-    assert.deepEqual(created.filter(entry => entry.bounds === 'navigate').map(entry => entry.url), ['https://latest.example/']);
+    assert.deepEqual(navigated, ['https://latest.example/']);
+
+    rect.width = 700;
+    observers[0]?.callback();
+    while (scheduledFrames.length) scheduledFrames.shift()?.();
+    assert.deepEqual(bounds.at(-1), { tabId: 'cold-tab', bounds: { x: 12, y: 30, width: 700, height: 748 } });
+  }
+
+  async verifyRetryAndClose(): Promise<void> {
+    const errors: string[] = [];
+    let attempts = 0;
+    let created = 0;
+    const retry = new BrowserTabViewCreation({
+      tabId: 'retry-tab',
+      invoke: async channel => {
+        if (channel === 'browser-tab-view:create' && attempts++ === 0) throw new Error('temporary create failure');
+      },
+      nextTick: () => Promise.resolve(),
+      getBounds: () => ({ x: 0, y: 0, width: 0, height: 0 }),
+      onContainerReady: () => undefined,
+      onCreated: () => { created++; },
+      onError: stage => { errors.push(stage); },
+    });
+
+    await retry.ensure('https://first.example/');
+    // risk: a rejected first create must leave the address bar able to retry.
+    assert.deepEqual(errors, ['create']);
+    assert.equal(created, 0);
+    await retry.ensure('https://retry.example/');
+    assert.equal(created, 1);
+
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>(resolve => { releaseCreate = resolve; });
+    let signalCreateStarted!: () => void;
+    const createStarted = new Promise<void>(resolve => { signalCreateStarted = resolve; });
+    const events: string[] = [];
+    let mainOwnsView = false;
+    const closing = new BrowserTabViewCreation({
+      tabId: 'closing-tab',
+      invoke: async channel => {
+        if (channel === 'browser-tab-view:create') {
+          events.push('create-start');
+          signalCreateStarted();
+          await createGate;
+          mainOwnsView = true;
+          events.push('create-finished');
+        } else if (channel === 'browser-tab-view:destroy') {
+          events.push('destroy');
+          if (mainOwnsView) mainOwnsView = false;
+        }
+      },
+      nextTick: () => Promise.resolve(),
+      getBounds: () => ({ x: 0, y: 0, width: 0, height: 0 }),
+      onContainerReady: () => undefined,
+      onCreated: () => { events.push('visible'); },
+      onError: () => undefined,
+    });
+    const pendingClose = closing.ensure('https://closing.example/');
+    await createStarted;
+    closing.dispose();
+    releaseCreate();
+    await pendingClose;
+    // risk: closing during delayed creation must remove its view after create, not orphan it.
+    assert.deepEqual(events, ['create-start', 'create-finished', 'destroy']);
+    assert.equal(mainOwnsView, false);
   }
 }
 
@@ -202,5 +292,9 @@ describe('create IPC to renderer visibility integration', () => {
 
   it('waits for delayed cold-tab creation before focus, then reapplies resized bounds and the latest URL', async() => {
     await new BrowserAttachmentIntegration().verifyColdCreationRace();
+  });
+
+  it('allows retry after create failure and destroys a view closed during delayed creation', async() => {
+    await new BrowserAttachmentIntegration().verifyRetryAndClose();
   });
 });

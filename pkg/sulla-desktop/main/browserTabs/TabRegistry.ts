@@ -166,7 +166,7 @@ export class TabRegistry {
    * behaviour for user-opened tabs). `caller` remembers the tab as that
    * caller's own, so its later tool calls without an assetId land here.
    */
-  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; active?: boolean; caller?: TabCaller }): TabRecord {
+  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller }): TabRecord {
     const activate = input.active !== false;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
@@ -205,10 +205,15 @@ export class TabRegistry {
     const evictions = (input.origin ?? 'agent') === 'agent' ? this.planAgentTabEvictions(input.caller) : [];
 
     // Create a new WebContentsView keyed by the SAME assetId as the map.
-    // No human-pane layout exists yet: pass an empty rectangle and let the
-    // manager fall back to this tab's agent viewport. Until focused, the
-    // native view is parked at that viewport, including during navigation.
-    BrowserTabViewManager.getInstance().createView(input.assetId, input.url, { x: 0, y: 0, width: 0, height: 0 }, input.ownerWindow, input.viewport);
+    // Human renderer callers can supply their current pane bounds; agent opens
+    // still omit them and remain parked at their own viewport until activation.
+    BrowserTabViewManager.getInstance().createView(
+      input.assetId,
+      input.url,
+      input.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
+      input.ownerWindow,
+      input.viewport,
+    );
 
     const record: TabRecord = {
       assetId:        input.assetId,
