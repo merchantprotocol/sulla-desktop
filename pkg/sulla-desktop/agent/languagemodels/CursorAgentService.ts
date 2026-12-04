@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext, writeCursorMcpPlugin } from './CliAgentService';
+import type { ModelCliErrorDiagnostics } from './ModelCliErrorDiagnostics';
 
 function cursorArgs(context: CliAgentRunContext): string[] {
   const args = ['cursor-agent', '-p', '--output-format', 'stream-json', '--stream-partial-output', '--force', '--approve-mcps', '--trust'];
@@ -96,7 +97,7 @@ export function parseCursorEvent(event: any): CliAgentEventResult {
 }
 
 export class CursorAgentService extends CliAgentService {
-  constructor() {
+  constructor(diagnostics?: ModelCliErrorDiagnostics) {
     super({
       id:                        'cursor',
       name:                      'Cursor Agent',
@@ -108,7 +109,7 @@ export class CursorAgentService extends CliAgentService {
       parseEvent:                parseCursorEvent,
       writeMcpConfig:            session => writeCursorMcpPlugin(session),
       isResumeFailure:           message => /(?:failed|unable) to (?:load|resume|find).*(?:session|chat)|(?:session|chat).*(?:not found|does not exist|invalid|expired)/i.test(message),
-    });
+    }, diagnostics);
   }
 }
 

@@ -1,9 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import * as childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { providerUsageProvider } from '../../../app/Providers/ProviderUsageServiceProvider';
+import { redisClient } from '../../../database/RedisClient';
+import { ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
+import { CodexService } from '../../../languagemodels/CodexService';
+import { CursorAgentService } from '../../../languagemodels/CursorAgentService';
+import { OpenCodeService } from '../../../languagemodels/OpenCodeService';
+import type { ChatMessage, NormalizedResponse } from '../../../languagemodels/BaseLanguageModel';
 import { CliFaultError, isPermanentCliFailure } from '../../../languagemodels/cliFaultRecovery';
 import { ModelCliErrorDiagnostics, type ModelCliId, type ModelCliProviderEvidence } from '../../../languagemodels/ModelCliErrorDiagnostics';
+import {
+  withProviderExecutionTransport,
+  type ProviderExecutionTransport,
+  type ProviderFileTransport,
+  type ProviderTransportContext,
+} from '../../../languagemodels/ProviderExecutionTransport';
+import { providerSessionStore } from '../../../languagemodels/providerSessionStore';
 import { RateLimited, providerFailureFromHttp } from '../../../languagemodels/failures';
 import { InfrastructureFailure } from '../../../languagemodels/providerRecovery';
 import { parseCursorEvent } from '../../../languagemodels/CursorAgentService';
@@ -37,6 +55,110 @@ function harness() {
 const expectedRecordKeys = [
   'attempt', 'cli', 'code', 'outcome', 'phase', 'reason', 'resetAfterSeconds', 'retryAfterSeconds', 'runId', 'status', 'timestamp',
 ].sort();
+
+interface SyntheticProcessPlan {
+  exitCode: number;
+  stdout?:  readonly string[];
+  stderr?:  string;
+}
+
+/** Small event-driven process fixture: production adapters still own parsing, retries and settlement. */
+class SyntheticCliProcess extends EventEmitter {
+  readonly stdin = new PassThrough();
+  readonly stdout = new PassThrough();
+  readonly stderr = new PassThrough();
+  readonly pid = 4242;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  killed = false;
+
+  constructor(private readonly plan: SyntheticProcessPlan) {
+    super();
+    let openStreams = 2;
+    const onStreamEnd = () => {
+      openStreams--;
+      if (openStreams !== 0) return;
+      this.exitCode = this.plan.exitCode;
+      this.emit('exit', this.plan.exitCode, null);
+      this.emit('close', this.plan.exitCode, null);
+    };
+    this.stdout.once('end', onStreamEnd);
+    this.stderr.once('end', onStreamEnd);
+    queueMicrotask(() => {
+      this.emit('spawn');
+      for (const line of this.plan.stdout ?? []) this.stdout.write(`${ line }\n`);
+      if (this.plan.stderr) this.stderr.write(this.plan.stderr);
+      this.stdout.end();
+      this.stderr.end();
+    });
+  }
+
+  kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
+    this.killed = true;
+    this.signalCode = signal;
+    return true;
+  }
+
+  unref(): this {
+    return this;
+  }
+}
+
+class SyntheticProcessSequence {
+  readonly processes: SyntheticCliProcess[] = [];
+  private nextIndex = 0;
+
+  constructor(private readonly plans: readonly SyntheticProcessPlan[]) {}
+
+  next = (): SyntheticCliProcess => {
+    const plan = this.plans[this.nextIndex++];
+    if (!plan) throw new Error('Synthetic CLI process plan was exhausted');
+    const process = new SyntheticCliProcess(plan);
+    this.processes.push(process);
+    return process;
+  };
+}
+
+class SyntheticProviderExecutionTransport implements ProviderExecutionTransport {
+  readonly runtime = 'container' as const;
+  readonly files: ProviderFileTransport = {
+    write: async request => ({ path: `/synthetic/${ request.suggestedName }`, dispose: () => {} }),
+  };
+
+  constructor(private readonly processes: SyntheticProcessSequence) {}
+
+  context(input: Parameters<ProviderExecutionTransport['context']>[0]): ProviderTransportContext {
+    const opaqueConfigRef = `synthetic-${ input.provider }-config`;
+    const baseUrl = input.provider === 'codex' ? 'https://fixture.invalid/v1' : 'https://fixture.invalid';
+    const environment = input.provider === 'codex'
+      ? { SULLA_PROVIDER_BRIDGE_TOKEN: 'synthetic-capability' }
+      : { ANTHROPIC_API_KEY: 'synthetic-capability', ANTHROPIC_BASE_URL: baseUrl };
+    return {
+      runtime: 'container',
+      provider: input.provider,
+      conversationId: input.conversationId,
+      auth: { kind: 'broker', opaqueConfigRef },
+      session: {
+        providerSessionId: input.providerSessionId,
+        opaqueProviderConfigRef: opaqueConfigRef,
+        providerConfig: {
+          opaqueConfigRef,
+          baseUrl,
+          environment,
+          ...(input.provider === 'codex' ? { codexConfigOverrides: ['model_provider="sulla"'] } : {}),
+        },
+      },
+    };
+  }
+
+  spawn(_request: Parameters<ProviderExecutionTransport['spawn']>[0]): ReturnType<ProviderExecutionTransport['spawn']> {
+    return this.processes.next() as unknown as ReturnType<ProviderExecutionTransport['spawn']>;
+  }
+
+  terminate(request: Parameters<ProviderExecutionTransport['terminate']>[0]): void {
+    request.process.kill('SIGTERM');
+  }
+}
 
 describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
   const fixtures: Array<{
@@ -303,5 +425,110 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
     expect(unsafe.records()).toMatchObject([{ phase: 'transport', outcome: 'stopped', reason: 'unsafe_recovery' }]);
     expect(unsafe.sink.lines.join('\n')).not.toContain('fixture-token');
     expect(unsafe.sink.lines.join('\n')).not.toContain('private-prompt');
+  });
+});
+
+describe('public model CLI lifecycle diagnostics', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(['claude-code', 'codex', 'cursor', 'opencode'] as const)('%s records process retry and recovery from synthetic execution', async(cli) => {
+    // risk: an adapter's public process loop can retry/recover without recording a safe correlated lifecycle, or persist prompt/stderr data
+    const sink = new CapturedDiagnosticSink();
+    const diagnostics = new ModelCliErrorDiagnostics(sink.write, () => 1_700_000_000_000, () => `lifecycle-${ cli }`);
+    const failurePlan: SyntheticProcessPlan = cli === 'cursor'
+      ? { exitCode: 1, stdout: [JSON.stringify({ type: 'error', status: 429, code: 'rate_limit_error', message: HOSTILE })] }
+      : cli === 'opencode'
+        ? { exitCode: 1, stdout: [JSON.stringify({ type: 'error', error: { message: HOSTILE, data: { status: 429, code: 'rate_limit_error' } } })] }
+        : cli === 'claude-code'
+          ? { exitCode: 1, stdout: [JSON.stringify({ type: 'system', subtype: 'init' })] }
+          : { exitCode: 1 };
+    const successEvents = cli === 'claude-code'
+      ? [
+        JSON.stringify({ type: 'user', isReplay: true, message: { content: 'synthetic test request' } }),
+        JSON.stringify({ type: 'result', result: 'Synthetic CLI reply' }),
+      ]
+      : cli === 'codex'
+        ? [
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Synthetic CLI reply' } }),
+          JSON.stringify({ type: 'turn.completed' }),
+        ]
+        : cli === 'cursor'
+          ? [
+            JSON.stringify({ type: 'assistant', timestamp_ms: 1, message: { content: [{ type: 'text', text: 'Synthetic CLI reply' }] } }),
+            JSON.stringify({ type: 'result' }),
+          ]
+          : [
+            JSON.stringify({ type: 'text', part: { text: 'Synthetic CLI reply' } }),
+            JSON.stringify({ type: 'step_finish', part: { tokens: {} } }),
+          ];
+    const processes = new SyntheticProcessSequence([
+      failurePlan,
+      { exitCode: 0, stdout: successEvents },
+    ]);
+    const sessionCache = new Map<string, string>();
+
+    // These adapters normally share Redis/session and usage services; use an
+    // in-memory fixture so this lifecycle never reaches persistence, network, or credentials.
+    vi.spyOn(providerSessionStore, 'get').mockImplementation(async key => sessionCache.get(key));
+    vi.spyOn(providerSessionStore, 'set').mockImplementation(async(key, value) => { sessionCache.set(key, value) });
+    vi.spyOn(providerSessionStore, 'delete').mockImplementation(async key => { sessionCache.delete(key) });
+    vi.spyOn(redisClient, 'get').mockResolvedValue(null);
+    vi.spyOn(redisClient, 'set').mockResolvedValue('OK');
+    vi.spyOn(providerUsageProvider.usage, 'record').mockResolvedValue(undefined);
+    vi.spyOn(providerUsageProvider.agentThreadUsage, 'record').mockResolvedValue(undefined);
+
+    const messages: ChatMessage[] = [
+      { role: 'system', content: 'Synthetic test system instructions' },
+      { role: 'user', content: 'Synthetic test request' },
+    ];
+    const callbacks = { onToken: (_token: string) => {} };
+    const options = { conversationId: `synthetic-${ cli }` };
+    let response: NormalizedResponse | null;
+
+    if (cli === 'cursor' || cli === 'opencode') {
+      vi.spyOn(childProcess, 'spawn').mockImplementation(() => processes.next() as any);
+      response = cli === 'cursor'
+        ? await new CursorAgentService(diagnostics).chatStream(messages, callbacks, options)
+        : await new OpenCodeService(diagnostics).chatStream(messages, callbacks, options);
+    } else {
+      const transport = new SyntheticProviderExecutionTransport(processes);
+      if (cli === 'claude-code') {
+        const service = new ClaudeCodeService(undefined, undefined, undefined, undefined, diagnostics);
+        response = await withProviderExecutionTransport(transport, () => service.chatStream(messages, callbacks, options));
+      } else {
+        const service = new CodexService(undefined, undefined, undefined, undefined, diagnostics);
+        response = await withProviderExecutionTransport(transport, () => service.chatStream(messages, callbacks, options));
+      }
+    }
+
+    const records = sink.lines.map(line => {
+      expect(line.startsWith(PREFIX)).toBe(true);
+      return JSON.parse(line.slice(PREFIX.length));
+    });
+    expect(processes.processes).toHaveLength(2);
+    expect(response?.content).toBe('Synthetic CLI reply');
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({
+      cli,
+      runId: `lifecycle-${ cli }`,
+      attempt: 1,
+      outcome: 'retrying',
+    });
+    expect(records[1]).toMatchObject({
+      cli,
+      runId: `lifecycle-${ cli }`,
+      attempt: 2,
+      phase: 'recovery',
+      outcome: 'recovered',
+    });
+    if (cli === 'cursor' || cli === 'opencode') {
+      expect(records[0]).toMatchObject({ reason: 'request_rate', status: 429, code: 'rate_limit_error' });
+    } else {
+      expect(records[0]).toMatchObject({ reason: 'unknown' });
+      expect(records[0]).not.toHaveProperty('status');
+    }
+    expect(sink.lines.join('\n')).not.toContain('fixture-token');
+    expect(sink.lines.join('\n')).not.toContain('private-prompt');
+    expect(sink.lines.join('\n')).not.toContain('Synthetic test request');
   });
 });

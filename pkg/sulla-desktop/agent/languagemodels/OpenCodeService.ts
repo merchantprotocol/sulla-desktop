@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext } from './CliAgentService';
+import type { ModelCliErrorDiagnostics } from './ModelCliErrorDiagnostics';
 
 function opencodeArgs(context: CliAgentRunContext): string[] {
   const args = ['opencode', 'run', '--format', 'json', '--auto', '--agent', 'sulla'];
@@ -95,7 +96,7 @@ export function parseOpenCodeEvent(event: any): CliAgentEventResult {
 }
 
 export class OpenCodeService extends CliAgentService {
-  constructor() {
+  constructor(diagnostics?: ModelCliErrorDiagnostics) {
     super({
       id:              'opencode',
       name:            'OpenCode',
@@ -107,7 +108,7 @@ export class OpenCodeService extends CliAgentService {
       buildEnv:        opencodeEnv,
       parseEvent:      parseOpenCodeEvent,
       isResumeFailure: message => /(?:failed|unable) to (?:load|resume|find).*session|session.*(?:not found|does not exist|invalid|expired)/i.test(message),
-    });
+    }, diagnostics);
   }
 }
 
