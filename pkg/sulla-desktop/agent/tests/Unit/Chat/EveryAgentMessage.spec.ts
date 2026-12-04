@@ -8,6 +8,7 @@ import { ref } from 'vue';
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import { BaseLanguageModel, type ChatMessage as ProviderChatMessage, type NormalizedResponse } from '@pkg/agent/languagemodels/BaseLanguageModel';
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '@pkg/agent/languagemodels/ClaudeCodeService';
+import { ModelCliErrorDiagnostics } from '@pkg/agent/languagemodels/ModelCliErrorDiagnostics';
 import { ChannelTagExtractor } from '@pkg/agent/controllers/ChannelTagExtractor';
 import { ClaudeThinkingStream } from '@pkg/agent/languagemodels/ClaudeThinkingStream';
 import { CodexAssistantMessageStream, CodexService } from '@pkg/agent/languagemodels/CodexService';
@@ -858,6 +859,7 @@ it('keeps the paragraph break when the next message starts with a token the extr
 it('persists tool-free consecutive Claude messages with the same paragraph break the live bubble shows', async() => {
   const fixture = new TranscriptFixture();
   const service = Object.create(ClaudeCodeService.prototype) as any;
+  service.diagnostics = new ModelCliErrorDiagnostics(() => {});
   service.getModel = () => 'fixture-model';
   service.recordMeterableTokens = async() => {};
   service.usageEventId = () => 'fixture-usage';
@@ -1154,7 +1156,7 @@ it('does not repeat Codex delta text when a stream resumes after tool activity a
 
 // risk: data accuracy — the completed Codex transcript must retain all message separators when deltas were streamed.
 it('returns every Codex message exactly once, in order, with separators after streaming deltas', async() => {
-  const service = Object.create(CodexService.prototype) as any;
+  const service = new CodexService() as any;
   service.getModel = () => 'fixture-model';
   service.recordMeterableTokens = async() => {};
   service.usageEventId = () => 'fixture-usage';
