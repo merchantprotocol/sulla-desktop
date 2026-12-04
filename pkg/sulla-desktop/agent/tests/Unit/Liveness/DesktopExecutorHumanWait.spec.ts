@@ -45,7 +45,7 @@ class DelayedHumanDecisionPort implements ToolDecisionPort {
 class ApprovedWriteTool extends BaseTool {
   name = 'approved_write';
   description = 'A write that needs the human\'s approval.';
-  metadata = { category: 'test', operationTypes: ['execute'] as const };
+  metadata: BaseTool['metadata'] = { category: 'test', operationTypes: ['execute'] };
   executions = 0;
   constructor(private readonly workMs: number) { super() }
   protected async _validatedCall(): Promise<ToolResponse> {

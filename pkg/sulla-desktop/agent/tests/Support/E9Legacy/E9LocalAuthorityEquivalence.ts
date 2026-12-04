@@ -26,6 +26,7 @@ import {
 } from '../../../../../../services/sulla-vault/src/contracts';
 import type { BrokerRelaySendRequest } from '../../../../../../services/sulla-vault/src/contracts';
 import type { LocalVaultAuthority } from '../../../../../../services/sulla-vault/src/localAuthority';
+import type { BrokerStreamSink } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityTypes.js';
 import { LocalVaultCrypto } from '../../../../../../services/sulla-vault/src/localCrypto/LocalVaultCrypto';
 import { LocalVaultCryptoProvider } from '../../../../../../services/sulla-vault/src/localCrypto/LocalVaultCryptoProvider';
 import type { VaultRelayEvent, VaultRelayHandle, VaultRelayManager, VaultRelayOpenRequest } from '../../../../../../services/sulla-vault/src/relays';
@@ -63,13 +64,14 @@ export class E9RelayManagerDouble implements VaultRelayManager {
 }
 
 /** Streaming sink double for executeStream. */
-export class E9StreamSink {
+export class E9StreamSink implements BrokerStreamSink {
   readonly events: unknown[] = [];
   private abort: (() => void) | undefined;
 
   start(status: number, headers: Record<string, string>): void { this.events.push({ start: { status, headers } }) }
   write(chunk: Buffer): boolean { this.events.push({ write: chunk.toString('utf8') }); return true }
   onceDrain(callback: () => void): void { callback() }
+  reserveResponseBytes(_bytes: number): boolean { return true }
   end(): void { this.events.push('end') }
   destroy(error: Error): void { this.events.push({ destroy: E9Normalizer.error(error) }) }
   onAbort(callback: () => void): void { this.abort = callback }

@@ -12,7 +12,6 @@ const job = (jobId: string, tasks: AgentJobTask[], overrides: Partial<AgentJob> 
 function stateHarness(jobs: AgentJob[]) {
   const durable = new Map(jobs.map(item => [item.jobId, structuredClone(item)]));
   const store = {
-    allJobs: async() => [...durable.values()].map(item => structuredClone(item)),
     job: async(id: string) => { const found = durable.get(id); return found ? structuredClone(found) : undefined; },
     jobsForList: async() => [],
     insertJob: vi.fn(async(item: AgentJob) => { durable.set(item.jobId, structuredClone(item)); }),
