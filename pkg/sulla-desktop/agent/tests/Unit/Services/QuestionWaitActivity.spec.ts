@@ -207,12 +207,15 @@ describe('question receipts and check-in trace projection', () => {
     // risk: question liveness — multiple durable cards must coexist while the delegated task stays runnable.
     const fixture = new QuestionWaitFixture();
     const handler = fixture.mcpQuestionTool(CHILD_THREAD, 'fixture-child-channel').handler;
-    const [firstReply, secondReply] = await Promise.all([handler(QUESTION, {}), handler(QUESTION, {})]);
+    const firstQuestion = QUESTION;
+    const secondQuestion = { questions: [{ question: 'Which route?', options: [{ label: 'North' }, { label: 'South' }] }] };
+    const [firstReply, secondReply] = await Promise.all([handler(firstQuestion, {}), handler(secondQuestion, {})]);
     const records = [...fixture.records.values()];
     const ids = new Set(records.map(record => record.id));
 
     expect(records).toHaveLength(2);
     expect(ids.size).toBe(2);
+    expect(records.map(record => record.title)).toEqual(expect.arrayContaining(['Which option?', 'Which route?']));
     expect(records).toEqual(expect.arrayContaining([
       expect.objectContaining({ status: 'pending', conversationId: CHILD_THREAD }),
       expect.objectContaining({ status: 'pending', conversationId: CHILD_THREAD }),
