@@ -13,7 +13,7 @@ function cursorArgs(context: CliAgentRunContext): string[] {
   return args;
 }
 
-function parseCursorEvent(event: any): CliAgentEventResult {
+export function parseCursorEvent(event: any): CliAgentEventResult {
   const sessionId = event?.session_id ?? event?.sessionId ?? event?.chat_id ?? event?.chatId;
   if (event?.type === 'system' && event?.subtype === 'init') {
     return { sessionId, activity: 'Cursor Agent session started' };
@@ -60,6 +60,8 @@ function parseCursorEvent(event: any): CliAgentEventResult {
     };
   }
   if (event?.type === 'result') {
+    const failed = event.is_error || event.subtype === 'error';
+    const detail = event.error && typeof event.error === 'object' ? event.error : {};
     return {
       sessionId,
       terminal: true,
@@ -68,10 +70,28 @@ function parseCursorEvent(event: any): CliAgentEventResult {
         duration_ms: event.duration_ms,
         cost_usd:    event.total_cost_usd,
       },
-      error: event.is_error || event.subtype === 'error' ? String(event.error ?? event.result ?? 'Cursor Agent failed.') : undefined,
+      error: failed ? String(event.error ?? event.result ?? 'Cursor Agent failed.') : undefined,
+      failureEvidence: failed ? {
+        status: event.status ?? event.status_code ?? event.statusCode ?? detail.status ?? detail.statusCode,
+        code: event.code ?? event.error_code ?? detail.code ?? detail.type,
+        retryAfterSeconds: event.retry_after_seconds ?? event.retryAfterSeconds ?? detail.retry_after_seconds ?? detail.retryAfterSeconds,
+        resetAfterSeconds: event.reset_after_seconds ?? event.resetAfterSeconds ?? detail.resets_in_seconds ?? detail.resetAfterSeconds,
+      } : undefined,
     };
   }
-  if (event?.type === 'error') return { sessionId, error: String(event.message ?? event.error ?? 'Cursor Agent failed.') };
+  if (event?.type === 'error') {
+    const detail = event.error && typeof event.error === 'object' ? event.error : {};
+    return {
+      sessionId,
+      error: String(event.message ?? event.error ?? 'Cursor Agent failed.'),
+      failureEvidence: {
+        status: event.status ?? event.status_code ?? event.statusCode ?? detail.status ?? detail.statusCode,
+        code: event.code ?? event.error_code ?? detail.code ?? detail.type,
+        retryAfterSeconds: event.retry_after_seconds ?? event.retryAfterSeconds ?? detail.retry_after_seconds ?? detail.retryAfterSeconds,
+        resetAfterSeconds: event.reset_after_seconds ?? event.resetAfterSeconds ?? detail.resets_in_seconds ?? detail.resetAfterSeconds,
+      },
+    };
+  }
   return { sessionId };
 }
 

@@ -11,6 +11,14 @@ export interface ProviderLimitError {
   resetsInSeconds?: number;
 }
 
+export type ProviderDiagnosticCode =
+  | 'rate_limit_exceeded'
+  | 'rate_limit_error'
+  | 'usage_limit_reached'
+  | 'usage_not_included'
+  | 'overloaded_error'
+  | 'service_unavailable';
+
 /** What a 429 actually means, reduced to log-safe values. */
 export interface ProviderLimitMatch {
   /** The provider's error code (or type) as a short safe token; never free text. */
@@ -56,6 +64,15 @@ export class ProviderLimitSignal {
     if (typeof value !== 'string') return undefined;
     const token = value.trim();
     return this.SAFE_CODE.test(token) ? token : undefined;
+  }
+
+  /** Only these provider codes are useful and safe to persist in local diagnostics. */
+  static diagnosticCode(error: ProviderLimitError | undefined): ProviderDiagnosticCode | undefined {
+    if (!error) return undefined;
+    const tokens = [this.safeCode(error.code), this.safeCode(error.type)].map(token => token?.toLowerCase());
+    return tokens.find((token): token is ProviderDiagnosticCode => token === 'rate_limit_exceeded' ||
+      token === 'rate_limit_error' || token === 'usage_limit_reached' || token === 'usage_not_included' ||
+      token === 'overloaded_error' || token === 'service_unavailable');
   }
 
   /** Seconds until reset from `resets_in_seconds`, else the `resets_at` epoch (seconds or ms). */

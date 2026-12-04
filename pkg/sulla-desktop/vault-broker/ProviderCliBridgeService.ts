@@ -115,9 +115,12 @@ export class ProviderCliBridgeService {
    * token (e.g. `rate_limit_exceeded`, `usage_limit_reached`) and reset time,
    * never its message text.
    */
-  private limitNote(limit: ReturnType<typeof ProviderLimitSignal.fromProviderError>): string {
+  private limitNote(
+    limit: ReturnType<typeof ProviderLimitSignal.fromProviderError>,
+    diagnosticCode: ReturnType<typeof ProviderLimitSignal.diagnosticCode>,
+  ): string {
     if (!limit) return '';
-    return `${ limit.code ? ` openai_code=${ limit.code }` : '' }` +
+    return `${ diagnosticCode ? ` openai_code=${ diagnosticCode }` : '' }` +
       `${ limit.usageLimit ? ' failure=usage_limit' : '' }` +
       `${ limit.resetsInSeconds !== undefined ? ` resets_in=${ limit.resetsInSeconds }s` : '' }`;
   }
@@ -368,16 +371,29 @@ export class ProviderCliBridgeService {
         if (captureProviderReason) {
           const providerError = this.openAIError(providerErrorChunks, providerErrorBytes);
           const limit = ProviderLimitSignal.fromProviderError(providerError);
-          const limitNote = this.limitNote(limit);
+          const diagnosticCode = ProviderLimitSignal.diagnosticCode(providerError);
+          const limitNote = this.limitNote(limit, diagnosticCode);
           failureNote += limitNote;
           console.warn(`[ProviderCliBridge] upstream ${ definition.integration } ${ upstreamPath } returned ${ status }` +
             `${ limitNote || ' openai_code=unknown' }${ retryAfterSeconds !== undefined ? ` retry_after=${ retryAfterSeconds }s` : '' }` +
             `${ limit?.usageLimit ? ' (the connected ChatGPT account hit its plan usage limit)' : '' }`);
           openAIReason = providerError?.message ? this.safeOpenAIReason(providerError.message) : undefined;
-          if (openAIReason) providerBridgeActivity.publishRetryStatus(identity.context.pod_id, {
+          // Keep the existing user-facing retry enrichment separate from the
+          // diagnostic-only, run-correlated allowlist channel. A pod can have
+          // multiple active listeners; diagnostics must not accept another
+          // run's provider response.
+          providerBridgeActivity.publishRetryDiagnosticEvidence(identity.context.pod_id, {
             status: status as 429 | 503,
-            reason: openAIReason,
+            ...(diagnosticCode !== undefined ? { diagnosticCode } : {}),
             ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+            ...(limit?.resetsInSeconds !== undefined ? { resetAfterSeconds: limit.resetsInSeconds } : {}),
+          }, requestRunId);
+          if (openAIReason || diagnosticCode || limit?.resetsInSeconds !== undefined) providerBridgeActivity.publishRetryStatus(identity.context.pod_id, {
+            status: status as 429 | 503,
+            ...(openAIReason ? { reason: openAIReason } : {}),
+            ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+            ...(diagnosticCode !== undefined ? { diagnosticCode } : {}),
+            ...(limit?.resetsInSeconds !== undefined ? { resetAfterSeconds: limit.resetsInSeconds } : {}),
           });
         }
       }

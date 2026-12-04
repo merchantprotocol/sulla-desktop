@@ -15,7 +15,7 @@ import {
   type ProviderTransportContext,
 } from './ProviderExecutionTransport';
 import { buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
-import { CliFaultError, isCliFault, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild } from './cliFaultRecovery';
+import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild } from './cliFaultRecovery';
 import { legacyProviderFailure } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
@@ -28,7 +28,7 @@ import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '..
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
 import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
-import { CodexFailureDiagnostics } from './codexFailureDiagnostics';
+import { ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
 import { CODEX_SAFE_DEFAULT_MODEL, CodexModelResolver } from './CodexModelResolver';
 import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
@@ -50,7 +50,6 @@ import paths from '@pkg/utils/paths';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 
 const log = Logging.background;
-const failureDiagnostics = new CodexFailureDiagnostics(line => log.warn(line));
 const perf = Logging.perf;
 
 /** Bridges Codex's deltas and completed agent_message items into provider message boundaries within one reply. */
@@ -370,6 +369,7 @@ export class CodexService extends BaseLanguageModel {
     private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
     private readonly modelResolver: CodexModelResolver = new CodexModelResolver(CODEX_SAFE_DEFAULT_MODEL, line => log.info(line)),
+    private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line)),
   ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
@@ -377,11 +377,18 @@ export class CodexService extends BaseLanguageModel {
 
   /** Non-streaming chat — buffers the whole response and returns it. */
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
-    const runOptions = { ...options, diagnosticRunId: crypto.randomUUID() };
-    return runWithCliFaultRecovery('Codex', attempt => this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), {}, runOptions), {
-      signal:   options.signal,
-      canRetry: () => true,
-      onRetry:  (error, attempt) => failureDiagnostics.retry(error, attempt, options.conversationId ?? '__default__', runOptions.diagnosticRunId),
+    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state, currentAgentContainerRuntime() ? 'container' : 'guest');
+    const diagnostics = this.diagnostics.start('codex', bridgeRunId);
+    return diagnostics.execute(run => {
+      const runOptions = { ...options, diagnosticRunId: run.runId, diagnosticRun: run };
+      return runWithCliFaultRecovery('Codex', attempt => {
+        run.beginAttempt(attempt);
+        return this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), {}, runOptions);
+      }, {
+        signal:   options.signal,
+        canRetry: () => true,
+        onRetry:  (error, attempt) => run.retry(error, attempt),
+      });
     });
   }
 
@@ -413,50 +420,50 @@ export class CodexService extends BaseLanguageModel {
     } = {},
   ): Promise<NormalizedResponse | null> {
     const startTime = performance.now();
-    const runOptions = { ...options, diagnosticRunId: crypto.randomUUID() };
+    const bridgeRunId = this.diagnostics.bridgeRunIdForState(options.state, currentAgentContainerRuntime() ? 'container' : 'guest');
+    const diagnostics = this.diagnostics.start('codex', bridgeRunId);
+    const runOptions = { ...options, diagnosticRunId: diagnostics.runId, diagnosticRun: diagnostics };
 
-    try {
-      let toolStarted = false;
-      const guardedCallbacks: StreamCallbacks = {
-        ...callbacks,
-        onToken: (token: string) => {
-          callbacks.onToken?.(token);
-        },
-        onToolEvent: (event) => {
-          toolStarted = true;
-          callbacks.onToolEvent?.(event);
-        },
-        onToolStarted: (event) => { toolStarted = true; callbacks.onToolStarted?.(event) },
-      };
-      let streamedText = '';
-      guardedCallbacks.onToken = (token: string) => {
-        streamedText += token;
+    let toolStarted = false;
+    const guardedCallbacks: StreamCallbacks = {
+      ...callbacks,
+      onToken: (token: string) => {
         callbacks.onToken?.(token);
-      };
-      const result = await runWithCliFaultRecovery('Codex', attempt => this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, runOptions), {
-        signal:   options.signal,
-        canRetry: () => !toolStarted,
-        onRetry:  (error, attempt) => failureDiagnostics.retry(error, attempt, options.conversationId ?? '__default__', runOptions.diagnosticRunId),
-      });
-      if (streamedText && !result.text) result.text = streamedText;
-      const response: NormalizedResponse = {
-        content:  result.text,
-        metadata: {
-          tokens_used:       usageTokenTotal(result.usage),
-          time_spent:        Math.round(performance.now() - startTime),
-          prompt_tokens:     Number(result.usage?.input_tokens ?? 0),
-          completion_tokens: Number(result.usage?.output_tokens ?? 0),
-          model:             this.getModel(),
-          finish_reason:     FinishReason.Stop,
-        },
-      };
-      await this.recordMeterableTokens(response, options.profileId, options.usageEventId, this.usageEventId(messages, options, this.getModel()));
+      },
+      onToolEvent: (event) => {
+        toolStarted = true;
+        callbacks.onToolEvent?.(event);
+      },
+      onToolStarted: (event) => { toolStarted = true; callbacks.onToolStarted?.(event) },
+    };
+    let streamedText = '';
+    guardedCallbacks.onToken = (token: string) => {
+      streamedText += token;
+      callbacks.onToken?.(token);
+    };
+    const result = await diagnostics.execute(run => runWithCliFaultRecovery('Codex', attempt => {
+      run.beginAttempt(attempt);
+      return this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, runOptions);
+    }, {
+      signal:   options.signal,
+      canRetry: () => !toolStarted,
+      onRetry:  (error, attempt) => run.retry(error, attempt),
+    }));
+    if (streamedText && !result.text) result.text = streamedText;
+    const response: NormalizedResponse = {
+      content:  result.text,
+      metadata: {
+        tokens_used:       usageTokenTotal(result.usage),
+        time_spent:        Math.round(performance.now() - startTime),
+        prompt_tokens:     Number(result.usage?.input_tokens ?? 0),
+        completion_tokens: Number(result.usage?.output_tokens ?? 0),
+        model:             this.getModel(),
+        finish_reason:     FinishReason.Stop,
+      },
+    };
+    await this.recordMeterableTokens(response, options.profileId, options.usageEventId, this.usageEventId(messages, options, this.getModel()));
 
       return response;
-    } catch (err) {
-      failureDiagnostics.failure({ error: err, fault: isCliFault(err) ? err.kind : 'process_exit', conversationId: options.conversationId ?? '__default__', runId: runOptions.diagnosticRunId });
-      throw err;
-    }
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -722,7 +729,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
   private async runCodex(
     messages: ChatMessage[],
     callbacks: Partial<StreamCallbacks>,
-    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState; diagnosticRunId?: string },
+    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState; diagnosticRunId?: string; diagnosticRun?: ModelCliDiagnosticRun },
     retryWithoutSession = false,
   ): Promise<{ text: string; usage?: any }> {
     if (options.state?.metadata?.supportSessionId) {
@@ -960,6 +967,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       let errorMessage = '';
       let latestRateLimitReason: string | undefined;
       let unsubscribeProviderBridgeRetryStatus = () => {};
+      let unsubscribeProviderBridgeDiagnosticEvidence = () => {};
       let lastUsage: any = null;
       let sawTerminalResult = false;
       // Whole-loop liveness: stdout/stderr, every JSONL event, tool start and
@@ -986,6 +994,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           if (event.status === 503) stallEvidence.providerRetry(503);
           emitActivity('Codex is busy, retrying', 'status');
         }
+      });
+      unsubscribeProviderBridgeDiagnosticEvidence = providerBridgeActivity.subscribeRetryDiagnosticEvidence(providerBridgePodId, event => {
+        if (settled) return;
+        options.diagnosticRun?.observeBridgeProviderEvidence({
+          status: event.status,
+          code: event.diagnosticCode,
+          retryAfterSeconds: event.retryAfterSeconds,
+          resetAfterSeconds: event.resetAfterSeconds,
+        }, event.runId);
       });
       let terminationPromise: Promise<void> | null = null;
       const persistSession = async(): Promise<Error | null> => {
@@ -1059,6 +1076,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         }
         unsubscribeProviderBridgeRetryStatus();
         unsubscribeProviderBridgeRetryStatus = () => {};
+        unsubscribeProviderBridgeDiagnosticEvidence();
+        unsubscribeProviderBridgeDiagnosticEvidence = () => {};
       };
       const stallErrorMessage = () => stallEvidence.withEvidencePointer(hungTool
         ? `Codex ${ liveness.describeHungTool(hungTool) }, with no other activity. Recovery was not attempted because replay could duplicate side effects.`
@@ -1381,7 +1400,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         closeSteering(true);
         options.signal?.removeEventListener('abort', onAbort);
         cleanupMcp();
-        failureDiagnostics.failure({ error: err, fault: 'spawn', conversationId: convId, runId: diagnosticRunId });
         if (capturedSessionId) this.setSession(convId, capturedSessionId).catch(() => {});
         const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool;
         const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
@@ -1456,7 +1474,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // falling through to the generic no-output message.
         if (stalled) {
           const stallError = stallRecoveryPolicy.createFault(stallErrorMessage(), liveness.toolsInFlight, unresolvedTool);
-          failureDiagnostics.failure({ error: stallError, fault: 'stall', conversationId: convId, runId: diagnosticRunId, exitCode: code, signal });
           reject(stallError);
           return;
         }
@@ -1466,7 +1483,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // session must survive so the conversation resumes once codex is
         // re-provisioned).
         if (code === 127) {
-          failureDiagnostics.failure({ error: new Error('Codex spawn failed because CLI is not installed'), fault: 'process_exit', conversationId: convId, runId: diagnosticRunId, exitCode: code, signal });
           import('./providerRecovery').then(({ InfrastructureFailure }) => reject(new InfrastructureFailure('codex CLI is not installed in the VM yet. Restart Sulla Desktop to re-provision, or run: npm install --prefix /mnt/data/npm-global -g @openai/codex')));
           return;
         }
@@ -1483,7 +1499,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         if (resumeFailed) {
           const typedFailure = legacyProviderFailure('codex', errorMessage || stderrBuffer.trim().slice(-200) || 'Codex resume failed', { exitCode: code });
           if (signal) Object.assign(typedFailure, { signal });
-          failureDiagnostics.retry(new CliFaultError('process_exit', 'Codex resume failed', typedFailure), 2, convId, diagnosticRunId);
+          options.diagnosticRun?.retry(new CliFaultError('process_exit', 'Codex resume failed', typedFailure));
           this.deleteSession(convId).then(() => this.runCodex(messages, callbacks, options, true)).then(
             r => resolve(r),
             reject,
@@ -1499,7 +1515,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           const msg = errorMessage || stderrBuffer.trim().slice(-200) || `codex exited with code ${ code }`;
           const typedFailure = legacyProviderFailure('codex', msg, { exitCode: code });
           if (signal) Object.assign(typedFailure, { signal });
-          failureDiagnostics.failure({ error: typedFailure, fault: 'process_exit', conversationId: convId, runId: diagnosticRunId, exitCode: code, signal });
           reject(isPermanentCliFailure(typedFailure) && !(liveness.toolsInFlight > 0 || unresolvedTool)
             ? typedFailure
             : new CliFaultError('process_exit', `Codex: ${ msg }`, typedFailure, !(liveness.toolsInFlight > 0 || unresolvedTool), Boolean(liveness.toolsInFlight > 0 || unresolvedTool)));
@@ -1510,7 +1525,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           const msg = errorMessage || stderrBuffer.trim().slice(-200) || `codex exited with code ${ code }`;
           const typedFailure = legacyProviderFailure('codex', msg, { exitCode: code });
           if (signal) Object.assign(typedFailure, { signal });
-          failureDiagnostics.failure({ error: typedFailure, fault: 'process_exit', conversationId: convId, runId: diagnosticRunId, exitCode: code, signal });
           const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool && !isPermanentCliFailure(typedFailure);
           const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
           reject(!retrySafe && !(liveness.toolsInFlight > 0 || unresolvedTool)
@@ -1522,7 +1536,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         if (!sawTerminalResult) {
           const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool;
           const protocolError = new CliFaultError('protocol', 'Codex exited before emitting a terminal completion event.', undefined, retrySafe, !retrySafe);
-          failureDiagnostics.failure({ error: protocolError, fault: 'protocol', conversationId: convId, runId: diagnosticRunId, exitCode: code, signal });
           reject(protocolError);
           return;
         }
@@ -1531,7 +1544,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           const stderrTail = stderrBuffer.trim().slice(-200);
           const typedFailure = legacyProviderFailure('codex', stderrTail || 'Codex returned no output', { exitCode: code });
           if (signal) Object.assign(typedFailure, { signal });
-          failureDiagnostics.failure({ error: typedFailure, fault: 'protocol', conversationId: convId, runId: diagnosticRunId, exitCode: code, signal });
           const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool && !isPermanentCliFailure(typedFailure);
           const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
           reject(!retrySafe && !(liveness.toolsInFlight > 0 || unresolvedTool)

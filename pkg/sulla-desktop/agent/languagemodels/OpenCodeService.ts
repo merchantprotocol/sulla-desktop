@@ -34,7 +34,7 @@ function opencodeEnv(context: CliAgentRunContext): Record<string, string> {
   return { OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
 }
 
-function parseOpenCodeEvent(event: any): CliAgentEventResult {
+export function parseOpenCodeEvent(event: any): CliAgentEventResult {
   const part = event?.part ?? {};
   const sessionId = event?.sessionID ?? part?.sessionID;
   if (event?.type === 'text' && typeof part.text === 'string') {
@@ -78,7 +78,17 @@ function parseOpenCodeEvent(event: any): CliAgentEventResult {
     };
   }
   if (event?.type === 'error') {
-    return { sessionId, error: event.error?.data?.message ?? event.error?.message ?? 'OpenCode failed.' };
+    const detail = event.error?.data && typeof event.error.data === 'object' ? event.error.data : event.error ?? {};
+    return {
+      sessionId,
+      error: event.error?.data?.message ?? event.error?.message ?? 'OpenCode failed.',
+      failureEvidence: {
+        status: detail.status ?? detail.statusCode ?? event.status,
+        code: detail.code ?? detail.type ?? event.error?.type,
+        retryAfterSeconds: detail.retryAfterSeconds ?? detail.retry_after_seconds,
+        resetAfterSeconds: detail.resetAfterSeconds ?? detail.reset_after_seconds ?? detail.resets_in_seconds,
+      },
+    };
   }
   if (event?.type === 'step_start') return { sessionId, activity: 'OpenCode is working…' };
   return { sessionId };
