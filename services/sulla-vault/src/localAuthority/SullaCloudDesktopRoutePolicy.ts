@@ -18,7 +18,7 @@ export class SullaCloudDesktopRoutePolicy {
     [/^\/devices$/, ['GET']],
     [/^\/cloud-dashboard\/v1\/organizations\/[A-Za-z0-9._~-]{1,200}\/memberships$/, ['GET']],
     [/^\/teams\/[A-Za-z0-9._~-]{1,200}\/invitations$/, ['GET']],
-    [/^\/devices\/[A-Za-z0-9._~-]{1,200}$/, ['GET', 'PATCH', 'DELETE']],
+    [/^\/devices\/(?!(?:register|heartbeat)$)[A-Za-z0-9._~-]{1,200}$/, ['GET', 'PATCH', 'DELETE']],
     [/^\/memory-sync\/v1\/key-slot$/, ['GET', 'PUT']],
     [/^\/memory-sync\/v1\/changes$/, ['GET']],
     [/^\/memory-sync\/v1\/commit$/, ['POST']],

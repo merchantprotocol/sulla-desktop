@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 
 import { TestDatabase } from '../../Support/TestDatabase';
 import { AbortService } from '../../../services/AbortService';
+import { AgentOrchestratorMessageFormatter } from '../../../services/AgentOrchestratorMessageFormatter';
 
 // dispatchToAgent bails out before any of this if the model provider looks
 // uninitialized (it waits up to 60s on the real service). Neither test below
@@ -76,6 +77,8 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     instance.readinessWaits = new Map();
     instance.dispatchedRuns = new Set();
     (instance as any).activeAborts = new Map();
+    (instance as any).activeCompletionConsumptions = new Map();
+    (instance as any).orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
     (instance as any).resumeContexts = new Map();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
@@ -193,6 +196,7 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     // treated as a new human turn and replaces the active run, destroying the agent's work in progress.
     // The beat goes through the real ChatHeartbeatDeliveryService and the real wakeParkedAgent.
     const { ChatHeartbeatDeliveryService } = await import('../../../services/ChatHeartbeatDeliveryService');
+    const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
     const channelId = 'sulla-desktop';
     const threadId = 'busy-guard-heartbeat-thread';
     const manager = await registry.createJob(
@@ -217,6 +221,8 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
       state: { metadata: { threadId, wsChannel: channelId, options: {}, agent: {} }, messages: [] },
     } as any));
 
+    const parkedSnapshot = await parkedAgentRehydrator.resolve(threadId);
+    expect(parkedSnapshot).not.toBeNull();
     const instance = bareInstance();
     (instance as any).recoveryAbort = new AbortController();
     const dispatchSpy = vi.spyOn(instance as any, 'dispatchToAgent');
@@ -229,18 +235,21 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     const liveAbort = (instance as any).activeAborts.get(abortKey);
     expect(liveAbort).toBeDefined();
 
-    // The race: the beat read the task as parked and passed wakeParkedAgent's own busy check just
-    // before the turn above took the thread, so only dispatchToAgent's guard stands in its way.
-    vi.spyOn(instance, 'hasActiveRun').mockReturnValueOnce(false);
+    // Model a wake that saw a parked task and no owner until it crossed the dispatch boundary.
+    // From dispatch onward, let the real ownership check see the running turn.
+    vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValueOnce(parkedSnapshot);
+    const hasActiveRun = instance.hasActiveRun.bind(instance);
+    vi.spyOn(instance, 'hasActiveRun').mockImplementation((channel, thread) =>
+      dispatchSpy.mock.calls.length > 1 && hasActiveRun(channel, thread));
     const delivery = new ChatHeartbeatDeliveryService({
       getJob: async() => ({ status: 'parked', parentChannel: channelId, tasks: [{ threadId, agentId: 'coding-manager', status: 'parked' }] }),
       hasRunningChildren: async() => false,
-      wakeParkedAgent: (channel, thread, message, agentId, metadata) => instance.wakeParkedAgent(channel, thread, message, agentId, metadata),
+      wakeParkedAgent: (channel, thread, message, agentId, metadata, options) => instance.wakeParkedAgent(channel, thread, message, agentId, metadata, options),
       send: async() => true,
       now: () => Date.now(),
     });
 
-    const result = await delivery.deliver(channelId, threadId, 'Heartbeat: report progress.', 5, { jobId: manager.jobId, taskIndex: 0 });
+    const result = await delivery.deliver(channelId, threadId, 'Heartbeat: report progress.', 5, { jobId: manager.jobId, taskIndex: 0 }, { canDispatch: () => true });
 
     expect(result).toEqual({ delivered: false, skipped: true });
     expect(dispatchSpy).toHaveBeenCalledTimes(2); // the first wake + the heartbeat's own dispatch

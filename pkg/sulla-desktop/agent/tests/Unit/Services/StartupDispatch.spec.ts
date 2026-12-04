@@ -17,6 +17,7 @@ async function fixture() {
   service.deliveringDecisionThreads = new Set();
   service.retryDecisionAnswers = vi.fn(() => Promise.resolve());
   service.restartResumeCheckin = vi.fn(() => Promise.resolve(null));
+  service.parentLifecycleNotices = { recover: vi.fn(() => Promise.resolve()) };
   service.emitMessage = vi.fn();
   service.executeReadyTurn = vi.fn(() => Promise.resolve('accepted'));
   return service;
@@ -34,7 +35,7 @@ describe('startup-only dispatch guard', () => {
     runtime.ready = true;
     await vi.advanceTimersByTimeAsync(10);
     await expect(request).resolves.toBe('accepted');
-    expect(service.executeReadyTurn.mock.calls[0]).toEqual(['desktop', 'sulla-desktop', 'work', 'thread', undefined, 'chosen-agent', 'keyboard', metadata, undefined, undefined]);
+    expect(service.executeReadyTurn.mock.calls[0]).toEqual(['desktop', 'sulla-desktop', 'work', 'thread', undefined, 'chosen-agent', 'keyboard', metadata, undefined, undefined, undefined]);
   });
   it('does not serialize running chat turns after readiness', async() => {
     const service = await fixture(); runtime.ready = true;
@@ -88,7 +89,9 @@ describe('startup-only dispatch guard', () => {
     const service = await fixture(); service.recoveryAbort = new AbortController();
     let finish!: () => void;
     service.executeReadyTurn.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve('accepted') }));
-    const job = { jobId: 'old', parentChannel: 'desktop', tasks: [{ threadId: 'one', agentId: 'luna' }, { threadId: 'two', agentId: 'luna' }] };
+    const job = { jobId: 'old', status: 'running', parentChannel: 'desktop', tasks: [{ status: 'running', threadId: 'one', agentId: 'luna' }, { status: 'running', threadId: 'two', agentId: 'luna' }] };
+    const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
+    vi.spyOn(agentJobProvider.jobs, 'job').mockResolvedValue(job as never);
     service.resumeInterruptedTask(job, 0); service.resumeInterruptedTask(job, 1);
     await vi.waitFor(() => expect(service.executeReadyTurn).toHaveBeenCalledTimes(2));
     expect(service.executeReadyTurn.mock.calls.map((args: any[]) => args[3])).toEqual(['one', 'two']);

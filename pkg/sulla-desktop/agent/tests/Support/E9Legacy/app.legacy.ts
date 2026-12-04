@@ -485,7 +485,14 @@ export function createApp(db: Database, config: VaultConfig, options: { localAut
     await localAuthority.executeStream(request.body, identity.serviceId, identity.token, {
       start: (status, headers) => { response.status(status); for (const [name, value] of Object.entries(headers)) response.setHeader(name, value); response.flushHeaders(); },
       write: chunk => response.write(chunk),
-      onceDrain: callback => response.once('drain', callback),
+      onceDrain: callback => {
+        response.once('drain', callback);
+        return () => { response.removeListener('drain', callback) };
+      },
+      reserveResponseBytes: bytes => {
+        const reserve = response.locals.reserveBrokerResponseBytes as ((bytes: number) => boolean) | undefined;
+        return reserve?.(bytes) ?? false;
+      },
       end: () => response.end(),
       destroy: error => response.destroy(error),
       onAbort: callback => response.once('close', callback),

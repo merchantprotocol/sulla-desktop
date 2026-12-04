@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesktopExecutorRoute, type DesktopExecutorCall } from '../../../../main/DesktopExecutorRoute';
 
 import { HumanWaitAwareDeadline } from '../../../services/HumanWaitAwareDeadline';
-import { BaseTool, type ToolResponse } from '../../../tools/base';
+import { BaseTool, type ToolMetadata, type ToolResponse } from '../../../tools/base';
 import { toolDecisionPort, UnavailableToolDecisionPort, type ToolDecisionHandle, type ToolDecisionPort } from '../../../tools/toolDecisionPort';
 
 const MINUTE = 60_000;
@@ -41,7 +41,7 @@ class HumanDecisionPort implements ToolDecisionPort {
 class RelayedWriteTool extends BaseTool {
   name = 'relayed_write';
   description = 'A relayed write that needs approval.';
-  metadata = { category: 'test', operationTypes: ['execute'] as const };
+  metadata: ToolMetadata = { category: 'test', operationTypes: ['execute'] };
   readonly executions: number[] = [];
   constructor(private readonly workMs = 0) { super() }
   protected async _validatedCall(): Promise<ToolResponse> {

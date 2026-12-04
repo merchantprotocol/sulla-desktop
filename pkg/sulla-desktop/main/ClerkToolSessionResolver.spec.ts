@@ -20,6 +20,8 @@ import { VaultApprovalRequiredError } from '../vault-broker';
 
 import type { ClerkCaller } from '@pkg/agent/integrations/clerk/ClerkClient';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
+import type { ToolDecisionHandle, ToolDecisionPort, ToolDecisionRequest } from '@pkg/agent/tools/toolDecisionPort';
+import type { DecisionOutcome, DecisionRecord } from '@pkg/shared/decisions';
 import type { ToolSession } from './mcpToolSessions';
 
 const now = Date.now();
@@ -183,23 +185,26 @@ describe('Clerk tool-session authorization', () => {
     const f = fixture(first);
     const operationId = 'B'.repeat(43);
     const saved: any = {};
-    const approval = () => ({
+    const approval = (): DecisionRecord => ({
       id:             'decision-id',
       kind:           'approval',
+      title:          'Clerk approval',
       toolName:       'clerk',
       conversationId: 'thread-a',
       channel:        'sulla-desktop',
       payload:        { clerkOperationId: operationId, callerIdentity: saved.callerIdentity, requestHash: saved.requestHash },
-      status:         'pending',
+      status:         saved.status ?? 'pending',
+      createdAt:      now,
       expiresAt:      Date.now() + 60_000,
     });
-    const decisions = {
-      request:                vi.fn((input: any) => {
+    const decisions: Pick<ToolDecisionPort, 'request' | 'findApprovalForPayload'> = {
+      request: vi.fn(async(input: ToolDecisionRequest): Promise<ToolDecisionHandle> => {
         Object.assign(saved, input.payload);
-        return Promise.resolve({ record: approval() });
+        const result: Promise<DecisionOutcome> = new Promise(() => undefined);
+        return { record: approval(), result };
       }),
       findApprovalForPayload: vi.fn((key: string, value: string) => Promise.resolve(key === 'clerkOperationId' && value === operationId
-        ? { ...approval(), status: saved.status ?? 'pending' } as any
+        ? approval()
         : undefined)),
     };
     const broker = {
@@ -452,7 +457,7 @@ describe('forwarded Clerk session binding', () => {
     const f = await fixture({ allowed: names, scopes: names });
     const hostLocal = f.host.registerSession(f.state, 60_000);
     const requestContexts: ToolExecutionContext[] = [];
-    const upstream = vi.fn(async() => ({ status: 200, headers: {}, body: { data: [], total_count: 0 } }));
+    const upstream = vi.fn(async(_request: unknown) => ({ status: 200, headers: {}, body: { data: [], total_count: 0 } }));
     const broker = {
       requestFor: vi.fn((execution: ToolExecutionContext, input: Record<string, unknown>) => {
         requestContexts.push(execution);
@@ -554,11 +559,13 @@ describe('forwarded Clerk session binding', () => {
     const deleteTool = 'clerk_delete_user';
     const f = await fixture({ allowed: [name, deleteTool], scopes: [name, deleteTool] });
     const operationId = 'A'.repeat(43);
-    let decision: any;
-    const decisions = {
-      request: vi.fn(async(input: any) => {
-        decision = { ...input, id: 'decision-id', status: 'pending', expiresAt: Date.now() + 60_000 };
-        return { record: decision, result: Promise.resolve({ status: 'approved', answers: [] }) };
+    let decision: DecisionRecord | undefined;
+    const decisions: Pick<ToolDecisionPort, 'request' | 'findApprovalForPayload'> = {
+      request: vi.fn(async(input: ToolDecisionRequest): Promise<ToolDecisionHandle> => {
+        const pending: DecisionRecord = { ...input, id: 'decision-id', status: 'pending', createdAt: now, expiresAt: Date.now() + 60_000 };
+        decision = pending;
+        const result: Promise<DecisionOutcome> = new Promise(() => undefined);
+        return { record: pending, result };
       }),
       findApprovalForPayload: vi.fn(async(key: string, value: string) => decision?.payload?.[key] === value ? decision : undefined),
     };
@@ -602,6 +609,7 @@ describe('forwarded Clerk session binding', () => {
       expect(decisions.request).toHaveBeenCalledTimes(1);
       expect(broker.execute).toHaveBeenCalledTimes(1);
 
+      if (!decision) throw new Error('Clerk approval was not recorded');
       decision = { ...decision, status: 'approved' };
       f.session.revoke();
       await expect(client.named('delete_user', { ...args, operationId }, caller))

@@ -47,7 +47,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const readiness = vi.spyOn(await import('../../../services/AgentExecutionReadiness'), 'waitForAutomaticAgentExecution').mockResolvedValue(undefined);
   vi.spyOn(agentExecutionReadiness, 'wait').mockResolvedValue(undefined);
   vi.spyOn((await import('../../../services/WorkerModelRouting')).workerModelRouting, 'newRoute').mockResolvedValue(undefined);
-  const firstDelivered = vi.spyOn(agentJobProvider.jobs, 'markTaskCompletionFirstDelivered').mockResolvedValue(undefined);
+  const firstDelivered = vi.spyOn(agentJobProvider.jobs, 'markTaskCompletionFirstDelivered').mockResolvedValue(true);
   const delivered = vi.spyOn(agentJobProvider.service, 'markTaskCompletionDelivered').mockResolvedValue(undefined);
 
   // Run the real transport admission, graph registry and inbox. Stop at the

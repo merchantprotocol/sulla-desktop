@@ -183,7 +183,11 @@ function parsePromptTags(text: string): ParsedPrompt[] {
  * Avoids circular imports by not importing Graph directly.
  */
 export interface PlaybookGraphInterface<TState> {
-  execute(state: TState, entryPointNodeId?: string, options?: { maxIterations: number; _isPlaybookReentry?: boolean }): Promise<TState>;
+  execute(state: TState, entryPointNodeId?: string, options?: {
+    maxIterations: number;
+    _isPlaybookReentry?: boolean;
+    runAbort?: { readonly signal: AbortSignal | undefined };
+  }): Promise<TState>;
   getEntryPoint(): string | null;
   getNode(nodeId: string): any;
 }

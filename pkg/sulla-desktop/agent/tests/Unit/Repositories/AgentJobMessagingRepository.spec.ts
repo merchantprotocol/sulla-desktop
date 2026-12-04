@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import '../../Support/TestHomeEnv';
+
 import { randomUUID } from 'node:crypto';
 
 import { PostgresConnection } from '@sulla/foundation/postgres';
@@ -16,6 +18,11 @@ import { DecisionHolderNotifier, type DecisionHolderDelivery } from '../../../se
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import { BlockerDecisionPublisher } from '../../../services/BlockerDecisionPublisher';
 import { TestDatabase } from '../../Support/TestDatabase';
+
+vi.mock('electron', () => {
+  const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
+  return { default: { app }, app, safeStorage: {} };
+});
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
@@ -138,7 +145,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const holderDeliveries: Array<{ jobId?: string; taskIndex?: number; message: string }> = [];
     const parkQuestionAsker = vi.fn(async() => false);
     const holderDelivery: DecisionHolderDelivery = {
-      sendJob: async(input) => {
+      sendJob: async(input: Parameters<DecisionHolderDelivery['sendJob']>[0]) => {
         holderDeliveries.push({ jobId: input.jobId, taskIndex: input.taskIndex, message: input.message });
         return { successBoolean: true, responseString: JSON.stringify({ queuedForNextBoundary: 1 }) };
       },
@@ -221,7 +228,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
       .resolves.toMatchObject({ settled: true });
     const answer = (await messages.pendingMessagesForThread(childThread)).at(-1);
     expect(answer?.messageKind).toBe('decision');
-    expect(answer?.message).toContain('Decision answered by manager');
+    expect(answer?.message).toContain('Decision answered by agent manager');
     expect(await decisions.openBlockerTaskKeys([childJob])).toEqual(new Set());
 
     const answeredRetry = await report([blocker]);
@@ -343,7 +350,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const pending = new PendingDecisionRepository(queryClient as any);
     expect(await pending.taskForThread(childThread)).toMatchObject({ jobId: childJob, taskIndex: 2 });
     const holder = new DecisionHolderNotifier({
-      sendJob: async(input) => {
+      sendJob: async(input: Parameters<DecisionHolderDelivery['sendJob']>[0]) => {
         const target = (await messages.targetsForJob(input.jobId, input.taskIndex))[0];
         if (!target) return { successBoolean: false, responseString: 'no live task' };
         await messages.queueMessage(target, input.message, 'decision');

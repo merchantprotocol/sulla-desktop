@@ -243,16 +243,18 @@ jobs:
       - name: Selection unit tests
         run: node --test scripts/agent-test-selection.test.mjs
 
-  # Per-PR run: a hard 60-second test budget (enforced inside scripts/test-pr.mjs
-  # itself, which exits 124 on overrun). timeout-minutes here is deliberately
-  # larger than that budget — it only has to cover checkout, Node setup and the
-  # dependency install, which is a guaranteed cache miss on every run because
-  # Actions caches are disabled for this repo, plus Postgres container startup.
-  # Named "agent-tests" (not "agent-tests-pr") deliberately: branch protection's
-  # required status check targets this exact job name on pull_request events.
-  agent-tests:
+  # Each PR shard has its own hard 60-second test budget (enforced inside
+  # scripts/test-pr.mjs itself, which exits 124 on overrun). The final
+  # `agent-tests` aggregator below preserves the required branch-protection
+  # check name while making any failed shard fail the aggregate.
+  agent-tests-shards:
+    name: agent-tests shard ${{ matrix.shard }}
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     services:
@@ -293,7 +295,27 @@ jobs:
       - name: Per-PR agent runtime specs (hard 60-second test budget)
         env:
           TEST_PR_BASE_REF: origin/${{ github.base_ref }}
-        run: yarn test:pr --reporter=default --reporter=github-actions
+        run: yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions
+
+  # Keep the exact required status-check name despite the shard matrix above.
+  agent-tests:
+    name: agent-tests
+    needs: [changes, agent-tests-shards]
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every PR test shard to pass
+        env:
+          SHARDS_RESULT: ${{ needs.agent-tests-shards.result }}
+        run: |
+          if [[ "$SHARDS_RESULT" != "success" ]]; then
+            echo "::error title=Agent test shards::result=$SHARDS_RESULT"
+            exit 1
+          fi
+          echo "::notice title=Agent test shards::all four 60-second shards passed"
 
   # Full run on push to main (and manual dispatch): yarn test:agent runs the
   # whole agent-runtime suite, plus the same guaranteed cache-miss install and

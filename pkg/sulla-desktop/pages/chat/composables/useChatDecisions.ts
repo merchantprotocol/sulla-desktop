@@ -33,7 +33,7 @@ export interface ChatDecisionStore {
   show(id?: string): void;
   draft(record: DraftSource): DecisionDraft;
   /** `note` is the human's optional reason (e.g. a publish decline), passed to DecisionService unchanged. */
-  resolve(record: DecisionRecord, action: DecisionResponse['action'], answers?: DecisionResponse['answers'], note?: string): Promise<void>;
+  resolve(record: DecisionRecord, action: Exclude<DecisionResponse['action'], 'passed'>, answers?: DecisionResponse['answers'], note?: string): Promise<void>;
   dismiss(record: DecisionRecord): Promise<void>;
 }
 const KEY: InjectionKey<ChatDecisionStore> = Symbol('ChatDecisionStore');

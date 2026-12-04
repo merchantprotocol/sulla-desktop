@@ -160,8 +160,8 @@ function stateHarness(jobs: AgentJob[], now = 5_000) {
 }
 function makeInbox(repository: MemoryAgentInboxRepository, delivery: RecordingDelivery): AgentInbox {
   return new AgentInbox(repository, {
-    isRunning: target => delivery.isRunning(target),
-    wake: (target, batch, entries, context) => delivery.wake(target, batch, entries, context),
+    isRunning: () => delivery.isRunning(),
+    wake: (target, batch, entries) => delivery.wake(target, batch, entries),
     canWake: (target, entries) => delivery.canWake(target, entries),
   }, undefined, 8, 30_000);
 }
@@ -243,7 +243,7 @@ describe('direct-parent lifecycle notices', () => {
     const stopped = (await states.job('child-job'))!.tasks[0];
 
     expect(stopped.parentLifecycleWakeOwner).toBe('lifecycle');
-    expect(stopped.parentLifecycleNotices?.[0]).not.toHaveProperty('deliverAfter');
+    expect(stopped.parentLifecycleNotices).toBeUndefined(); // The durable inbox now owns the notice.
     expect(entry.envelope.ids.parentLifecycleNotice).toBe(true);
     expect(delivery.wakes).toHaveLength(1);
     expect(repository.rows.get(entry.envelope.ids.messageId)?.delivered).toBe(true);
