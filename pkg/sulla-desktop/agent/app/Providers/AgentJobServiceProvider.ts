@@ -46,6 +46,7 @@ import { NoopCustodyChangeNotifier } from '../Services/JobCustodyTypes';
 import { AgentWorkSleepPrevention, type AgentWorkPowerHold } from '../Services/AgentWorkSleepPrevention';
 import { LazySleepPreventionHold } from '../Services/LazySleepPreventionHold';
 import { SettledAgentWorkCleanup, type SettledRunActivity } from '../Services/SettledAgentWorkCleanup';
+import { BlockerParentNotifier } from '../Services/BlockerParentNotifier';
 
 export class AgentJobServiceProvider {
   readonly jobs: AgentJobRepository;
@@ -65,6 +66,7 @@ export class AgentJobServiceProvider {
   readonly delivery: JobCompletionDelivery;
   readonly wrapUp: JobWrapUpService;
   readonly blockerDecisions: BlockerDecisionPublisher;
+  readonly blockerParents: BlockerParentNotifier;
   readonly custody: JobCustodyService;
   readonly custodyCallerVerifier: CustodyCallerVerifier;
   readonly custodyLineage: JobTaskCustodyLineage;
@@ -74,6 +76,12 @@ export class AgentJobServiceProvider {
     this.jobs = new AgentJobRepository(connection);
     this.children = new AgentJobChildrenQuery(connection);
     this.messaging = new AgentJobMessagingRepository(connection);
+    this.blockerParents = new BlockerParentNotifier(this.messaging, {
+      send: async(input) => {
+        const { sendJobMessage } = await import('../../tools/agents/send_job_message');
+        return sendJobMessage(input);
+      },
+    });
     this.reviewItems = new AgentJobReviewItemRepository(connection);
     this.reviewGate = new ReviewObligationGate(this.reviewItems);
     this.blockerDecisions = new BlockerDecisionPublisher(new RuntimeBlockerDecisionAccess());

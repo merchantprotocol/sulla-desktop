@@ -56,13 +56,13 @@ export class ReportProgressWorker extends BaseTool {
     }
 
     try {
-      await agentJobProvider.blockerDecisions.publish(result, threadId, String((this.state as any)?.metadata?.wsChannel ?? 'sulla-desktop'));
+      await agentJobProvider.blockerParents.notify(result);
     } catch {
       agentJobProvider.states.touch();
       return {
         successBoolean: false,
-        responseString: 'Check-in recorded, but its blocker decision could not be published. Retry report_progress.',
-        errorCode: 'decision_publish_failed',
+        responseString: 'Check-in recorded, but its blocker could not be delivered to the parent. Retry report_progress.',
+        errorCode: 'blocker_notification_failed',
       };
     }
 
