@@ -3,12 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
-
 import { resultTracking, type ResultActivityRecord } from '../../../shared/agentResults/AgentResultCard';
 
 import type { AgentJob, AgentJobTask, AgentParentLifecycleNotice } from '../../tools/agents/jobRegistry';
 import type { AgentJobFailureObserver } from './AgentJobFailureLogger';
+import { AgentParentLifecycleTransitionCapture } from './AgentParentLifecycleTransitionCapture';
 import { AgentLineageReadCache } from './AgentLineageReadCache';
 import { AgentStateReadSnapshots } from './AgentStateReadSnapshots';
 
@@ -73,12 +72,14 @@ export class AgentStateService {
   private readonly pendingTerminalPromises = new Map<string, Promise<void>>();
   private readonly readSnapshots: AgentStateReadSnapshots;
   private readonly lineageReads: AgentLineageReadCache;
+  private readonly parentLifecycleTransitions: AgentParentLifecycleTransitionCapture;
 
   constructor(private readonly store: AgentStateStore, private readonly cache: AgentStateCache, now: () => number = Date.now,
     private readonly mutations = new AgentJobMutationQueue(), private readonly failures?: AgentJobFailureObserver,
     private readonly idGenerator: () => string = randomUUID) {
     this.versionValue = now();
     this.clock = now;
+    this.parentLifecycleTransitions = new AgentParentLifecycleTransitionCapture(this.clock, this.idGenerator);
     this.readSnapshots = new AgentStateReadSnapshots(store, this.clock, () => this.writeVersion, job => this.withDerivedStatus(job));
     this.lineageReads = new AgentLineageReadCache(store, this.clock, () => this.writeVersion,
       job => this.withDerivedStatus(job), jobs => {
@@ -292,7 +293,7 @@ export class AgentStateService {
       if (!candidate) return undefined;
       let next = deriveStatus ? this.withDerivedStatus(candidate) : candidate;
       if (precondition && !await precondition(current, next)) return undefined;
-      next = this.captureParentLifecycleTransitions(current, next);
+      next = this.parentLifecycleTransitions.capture(current, next);
       if (persist && !await persist(next)) return undefined;
       // A reconcile pass that changes nothing must not rewrite the row (tasks jsonb) or invalidate read caches.
       const changed = JSON.stringify(current) !== JSON.stringify(next);
@@ -344,65 +345,6 @@ export class AgentStateService {
   async commit(job: AgentJob): Promise<void> {
     await this.mutateJob(job.jobId, () => job);
   }
-
-  private captureParentLifecycleTransitions(current: AgentJob, next: AgentJob): AgentJob {
-    const channel = next.parentChannel?.trim();
-    const threadId = next.parentThreadId?.trim();
-    if (!channel || !threadId) return next;
-
-    let captured = false;
-    const tasks = next.tasks.map((task, taskIndex) => {
-      const previous = current.tasks[taskIndex];
-      if (!previous || previous.status === task.status || !this.isNonprogressingTaskState(task)
-        || task.completion || task.completionDeliveredAt || next.results[taskIndex]) return task;
-
-      const notice = this.parentLifecycleNotice(task, channel, threadId);
-      if (!notice) return task;
-      captured = true;
-      return { ...task, parentLifecycleNotices: [...(task.parentLifecycleNotices ?? []), notice] };
-    });
-    return captured ? { ...next, tasks } : next;
-  }
-
-  private isNonprogressingTaskState(task: AgentJobTask): boolean {
-    // Completed returns (including legacy error-shaped completed results) have their own durable
-    // completion handoff and must never create a second lifecycle wake.
-    if (task.status === 'completed' || (task.status === 'error' && task.completion?.status === 'completed')) return false;
-    return !['queued', 'running'].includes(task.status);
-  }
-
-  private parentLifecycleNotice(task: AgentJobTask, channel: string, threadId: string): AgentParentLifecycleNotice {
-    const status = String(task.status);
-    const state = this.safeLifecycleState(status);
-    const reason = this.lifecycleReason(state, task);
-    const settledHandoff = state === 'failed' || state === 'stopped';
-    return {
-      id: this.idGenerator(), channel, threadId, state, reason: reason.code,
-      ...(reason.dependency ? { dependency: reason.dependency } : {}),
-      generation: task.generation ?? 1,
-      createdAt: this.clock(),
-      ...(settledHandoff || task.returnedAt ? { deliverAfter: this.clock() + 250 } : {}),
-    };
-  }
-
-  private safeLifecycleState(status: string): AgentParentLifecycleNotice['state'] {
-    if (status === 'parked' || status === 'blocked' || status === 'stopped' || status === 'paused' || status === 'lost') return status;
-    if (status === 'error' || status === 'failed') return 'failed';
-    return 'unknown';
-  }
-
-  private lifecycleReason(state: AgentParentLifecycleNotice['state'], task: AgentJobTask): {
-    code: AgentParentLifecycleNotice['reason']; dependency?: AgentParentLifecycleNotice['dependency'];
-  } {
-    if (state === 'parked') {
-      const childWait = /^empty wake turn; parked with (\d+) live children$/.exec(task.waitReason ?? '');
-      if (childWait) return { code: 'waiting-on-children', dependency: { kind: 'live-children', count: Number(childWait[1]) } };
-      if (typeof task.wakeAt === 'number' && Number.isFinite(task.wakeAt)) return { code: 'scheduled-wait' };
-      return { code: 'unknown' };
-    }
-    return { code: state === 'unknown' ? 'unknown' : state };
-  }
-
 
   private withDerivedStatus(job: AgentJob): AgentJob {
     if (job.status === 'stopped' || job.tasks.length === 0) return job;

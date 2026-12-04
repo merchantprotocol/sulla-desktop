@@ -249,7 +249,7 @@ describe('direct-parent lifecycle notices', () => {
     let parentStatus = 'parked';
     const parentPolicy = new AgentParentLifecycleWakePolicy({
       findByTaskThread: async threadId => threadId === 'parent-thread' ? { ...parent, status: parentStatus as AgentJob['status'], tasks: [task({ threadId, status: parentStatus as AgentJobTask['status'] })] } : undefined,
-    }, () => false);
+    });
     const repository = new MemoryAgentInboxRepository();
     const delivery = new RecordingDelivery((target, entries) => entries.some(entry => entry.envelope.ids.parentLifecycleNotice)
       ? parentPolicy.canWake(target.threadId!) : true);
@@ -283,7 +283,7 @@ describe('direct-parent lifecycle notices', () => {
       ? new AgentParentLifecycleWakePolicy({
         findByTaskThread: async threadId => threadId === 'parent-thread'
           ? { ...parent, tasks: [task({ threadId, status: parentStatus as AgentJobTask['status'] })] } : undefined,
-      }, () => false).canWake(target.threadId!) : true);
+      }).canWake(target.threadId!) : true);
     const service = new AgentParentLifecycleNoticeService(states, makeInbox(repository, delivery));
     service.start();
 
@@ -456,18 +456,23 @@ describe('direct-parent lifecycle notices', () => {
 });
 
 describe('parent lifecycle wake policy', () => {
-  it('wakes running parents and runner-owned parked managers, but preserves paused and stopped parents', async() => {
+  it('wakes a dormant timed-park parent while preserving explicit pause/stop states', async() => {
+    // risk: a future scheduled wake is still an ordinary park; child notices must be immediate while explicit stop/pause states stay terminal.
+    const owner = job('parent', [task({ threadId: 'parent', status: 'parked', wakeAt: Date.now() + 60_000 })], { status: 'parked' });
+    const policy = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner });
+
+    expect(await policy.canWake('parent')).toBe(true);
+  });
+
+  it('wakes running and parked parents but preserves paused and stopped parents', async() => {
     // risk: automated child notices must never resurrect an explicitly stopped/paused parent task.
     let owner: AgentJob | undefined;
-    let waiter = false;
-    const policy = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner }, () => waiter);
+    const policy = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => owner });
     expect(await policy.canWake('top-level-parent')).toBe(true);
 
     owner = job('parent', [task({ threadId: 'parent', status: 'running' })]);
     expect(await policy.canWake('parent')).toBe(true);
     owner = job('parent', [task({ threadId: 'parent', status: 'parked' })], { status: 'parked' });
-    expect(await policy.canWake('parent')).toBe(false);
-    waiter = true;
     expect(await policy.canWake('parent')).toBe(true);
     owner = job('parent', [task({ threadId: 'parent', status: 'stopped' })], { status: 'stopped' });
     expect(await policy.canWake('parent')).toBe(false);
@@ -475,7 +480,7 @@ describe('parent lifecycle wake policy', () => {
     expect(await policy.canWake('parent')).toBe(false);
     owner = job('parent', [task({ threadId: 'parent', status: 'running' })], { status: 'failed' });
     expect(await policy.canWake('parent')).toBe(false);
-    const unavailable = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => { throw new Error('storage unavailable') } }, () => true);
+    const unavailable = new AgentParentLifecycleWakePolicy({ findByTaskThread: async() => { throw new Error('storage unavailable') } });
     expect(await unavailable.canWake('unavailable-parent')).toBe(false);
   });
 });

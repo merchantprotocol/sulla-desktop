@@ -651,8 +651,7 @@ export class BackendGraphWebSocketService {
 
   constructor(private readonly turnPreparer = new DelegatedTurnPreparer(), dependencies: { inboxRepository?: AgentInboxRepository; inboxReceiverResolver?: AgentInboxReceiverResolver; inboxRunGuard?: ReceiverRunGuard } = {}) {
     const repository = dependencies.inboxRepository ?? new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient));
-    this.parentLifecycleWakePolicy = new AgentParentLifecycleWakePolicy(agentJobProvider.jobs,
-      threadId => agentJobLifecycle.hasLiveWaiter(threadId));
+    this.parentLifecycleWakePolicy = new AgentParentLifecycleWakePolicy(agentJobProvider.jobs);
     this.inboxRunGuard = dependencies.inboxRunGuard ?? new ReceiverRunGuard();
     this.inboxReceiverResolver = dependencies.inboxReceiverResolver ?? new DurableAgentInboxReceiverResolver(
       agentJobProvider.jobs,
@@ -1004,6 +1003,14 @@ export class BackendGraphWebSocketService {
     return this.wakeInboxBatch(target, batch, entries);
   }
 
+  /** A direct child state notice supersedes an ordinary timed wait; terminal/paused tasks never reach this path. */
+  private async cancelLifecycleParentWait(threadId: string): Promise<void> {
+    const job = await agentJobProvider.jobs.findByTaskThread(threadId);
+    const taskIndex = job?.tasks.findIndex(task => task.threadId === threadId) ?? -1;
+    if (!job || taskIndex < 0 || job.tasks[taskIndex]?.status !== 'parked') return;
+    await agentWaitProvider.cancel(job.jobId, taskIndex);
+  }
+
   /** Respect an explicitly paused/stopped direct parent while keeping its durable inbox unread. */
   private async canWakeParentLifecycleNotice(target: AgentInboxTarget, entries: AgentInboxEntry[]): Promise<boolean> {
     if (!entries.some(entry => entry.envelope.ids.parentLifecycleNotice === true)) return true;
@@ -1063,21 +1070,32 @@ export class BackendGraphWebSocketService {
       || Boolean((targetState?.metadata as any)?.delegatedRunActive)
       || agentJobLifecycle.hasLiveWaiter(target.threadId));
     const steerEntries = entries.filter(entry => entry.envelope.kind !== 'human' && entry.envelope.kind !== 'decision');
+    const lifecycleNotice = steerEntries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
     if (activeThreadRun && steerEntries.length) {
+      if (lifecycleNotice && target.threadId) await this.cancelLifecycleParentWait(target.threadId);
       const inboxMessageIds = steerEntries.map(entry => entry.envelope.ids.messageId);
       const queuedAtById = new Map(steerEntries.map(entry => [entry.envelope.ids.messageId, entry.queuedAtMs ?? Date.now()] as [string, number]));
-      await this.injectActiveParentInput(target.channel, target.threadId!, 'agent_inbox', this.agentInbox.render(steerEntries), {
+      const injected = await this.injectActiveParentInput(target.channel, target.threadId!, 'agent_inbox', this.agentInbox.render(steerEntries), {
         source: 'agent_inbox',
         inputSource: 'system',
         inboxMessageIds,
         relayed: steerEntries.some(entry => entry.envelope.ids.relayed === true),
       }, inboxMessageIds, [], queuedAtById);
+      const hasLiveWaiter = target.threadId ? agentJobLifecycle.hasLiveWaiter(target.threadId) : false;
+      if (lifecycleNotice && target.threadId && (hasLiveWaiter
+        || (injected && Boolean((targetState?.metadata as any)?.delegatedRunActive)))) {
+        // A nested manager can be parked inside spawn_agent while its outer
+        // dispatch remains active. The injected system steer must release that
+        // runner's waiter; starting a second graph would orphan its own loop.
+        agentJobLifecycle.wake(target.threadId);
+      }
       // Deferred is intentionally not acknowledged: the provider-boundary
       // callback owns that transition, while Stop falls back to the durable row.
       return 'deferred';
     }
     if (this.inboxThread(target) || this.inboxRunGuard.isActive(target)
       || (human && target.threadId && this.decisionThreadOwned(target.channel, target.threadId))) return 'deferred';
+    if (lifecycleNotice && threadId) await this.cancelLifecycleParentWait(threadId);
     if (human && threadId) this.deliveringDecisionThreads.add(threadId);
     try {
       let receiverAgentId = target.agentId;

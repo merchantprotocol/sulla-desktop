@@ -1,0 +1,69 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { randomUUID } from 'node:crypto';
+import type { AgentJob, AgentJobTask, AgentParentLifecycleNotice } from '../../tools/agents/jobRegistry';
+
+/** Atomically turns a real child-state transition into a content-safe parent outbox notice. */
+export class AgentParentLifecycleTransitionCapture {
+  constructor(private readonly clock: () => number = Date.now, private readonly idGenerator: () => string = randomUUID) {}
+
+  capture(current: AgentJob, next: AgentJob): AgentJob {
+    const channel = next.parentChannel?.trim();
+    const threadId = next.parentThreadId?.trim();
+    if (!channel || !threadId) return next;
+
+    let captured = false;
+    const tasks = next.tasks.map((task, taskIndex) => {
+      const previous = current.tasks[taskIndex];
+      if (!previous || previous.status === task.status || !this.isNonprogressingTaskState(task)
+        || task.completion || task.completionDeliveredAt || next.results[taskIndex]) return task;
+
+      const notice = this.parentLifecycleNotice(task, channel, threadId);
+      if (!notice) return task;
+      captured = true;
+      return { ...task, parentLifecycleNotices: [...(task.parentLifecycleNotices ?? []), notice] };
+    });
+    return captured ? { ...next, tasks } : next;
+  }
+
+  private isNonprogressingTaskState(task: AgentJobTask): boolean {
+    // Completed returns (including legacy error-shaped completed results) have their own durable
+    // completion handoff and must never create a second lifecycle wake.
+    if (task.status === 'completed' || (task.status === 'error' && task.completion?.status === 'completed')) return false;
+    return !['queued', 'running'].includes(task.status);
+  }
+
+  private parentLifecycleNotice(task: AgentJobTask, channel: string, threadId: string): AgentParentLifecycleNotice {
+    const status = String(task.status);
+    const state = this.safeLifecycleState(status);
+    const reason = this.lifecycleReason(state, task);
+    const settledHandoff = state === 'failed' || state === 'stopped';
+    return {
+      id: this.idGenerator(), channel, threadId, state, reason: reason.code,
+      ...(reason.dependency ? { dependency: reason.dependency } : {}),
+      generation: task.generation ?? 1,
+      createdAt: this.clock(),
+      ...(settledHandoff || task.returnedAt ? { deliverAfter: this.clock() + 250 } : {}),
+    };
+  }
+
+  private safeLifecycleState(status: string): AgentParentLifecycleNotice['state'] {
+    if (status === 'parked' || status === 'blocked' || status === 'stopped' || status === 'paused' || status === 'lost') return status;
+    if (status === 'error' || status === 'failed') return 'failed';
+    return 'unknown';
+  }
+
+  private lifecycleReason(state: AgentParentLifecycleNotice['state'], task: AgentJobTask): {
+    code: AgentParentLifecycleNotice['reason']; dependency?: AgentParentLifecycleNotice['dependency'];
+  } {
+    if (state === 'parked') {
+      const childWait = /^empty wake turn; parked with (\d+) live children$/.exec(task.waitReason ?? '');
+      if (childWait) return { code: 'waiting-on-children', dependency: { kind: 'live-children', count: Number(childWait[1]) } };
+      if (typeof task.wakeAt === 'number' && Number.isFinite(task.wakeAt)) return { code: 'scheduled-wait' };
+      return { code: 'unknown' };
+    }
+    return { code: state === 'unknown' ? 'unknown' : state };
+  }
+}
