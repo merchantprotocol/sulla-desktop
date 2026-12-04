@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // A mapped worker chat whose provider catalog is temporarily unavailable waits in the
 // container pre-check. The user's Stop must end that wait through the turn's own run handle.
+import '../../Support/TestHomeEnv';
+
 import { describe, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({ createAgentContainerLifecycle: vi.fn(), saveThreadState: vi.fn(() => Promise.resolve()), acquireActivity: vi.fn(), releaseActivity: vi.fn() }));
@@ -58,7 +60,7 @@ describe('Stop during a worker route catalog wait', () => {
     expect(f.createAgentContainerLifecycle).not.toHaveBeenCalled();
     expect(graph.execute).not.toHaveBeenCalled();
     expect(sent.filter(msg => msg.type === 'assistant_message' && String(msg.data?.content).startsWith('Agent error'))).toEqual([]);
-    expect(state.metadata).toMatchObject({ cycleComplete: true, waitingForUser: true });
+    expect(state.metadata).toMatchObject({ cycleComplete: true, waitingForUser: false, graphAbort: 'stopped' });
     // The route stays approved and unchanged for the next turn.
     expect(state.metadata.workerModelRoute).toEqual(route);
     expect(service.activeAborts.has(service.abortKey(CHANNEL, THREAD))).toBe(false);

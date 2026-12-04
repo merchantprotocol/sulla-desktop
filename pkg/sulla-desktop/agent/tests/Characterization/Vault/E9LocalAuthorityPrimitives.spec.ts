@@ -86,6 +86,7 @@ describe('E9 localAuthority pure helpers (legacy == current)', () => {
     // risk: permissions — a widened allowlist lets Desktop reach Cloud endpoints with the owner token.
     const cases: Array<[string, string]> = [
       ['POST', '/usage/byo-events'], ['GET', '/usage/byo-events'], ['POST', '/devices/register'], ['POST', '/devices/heartbeat'], ['GET', '/devices/register'],
+      ['GET', '/devices/heartbeat'], ['PATCH', '/devices/register'], ['PATCH', '/devices/heartbeat'], ['DELETE', '/devices/register'], ['DELETE', '/devices/heartbeat'],
       ['POST', '/desktop-channel/tickets'], ['PUT', '/desktop-sync/abc/vault'], ['DELETE', '/desktop-sync/abc/conversations'], ['GET', '/desktop-sync/abc/vault'],
       ['PUT', '/cloud-runtime/v1/device/workflows'], ['DELETE', '/cloud-runtime/v1/device/use-cases'], ['PUT', '/cloud-runtime/v1/device/use-cases'], ['DELETE', '/cloud-runtime/v1/device'],
       ['GET', '/cloud-chat-links'], ['POST', '/cloud-chat-links'], ['DELETE', '/cloud-chat-links/abc'], ['POST', '/cloud-chat-links/abc/deltas'],
@@ -174,7 +175,7 @@ describe('broker credential string redaction', () => {
   it('redacts sensitive credential variants after buffered response chunks are assembled', () => {
     // risk: secret disclosure — buffered provider responses must redact raw and encoded credential variants.
     const secrets = ['s3cr3t-token', 'a b+c', ''];
-    const inputs = [['hello s3cr3t-token world'], ['Bearer s3cr', 't-token tail'], ['xx s3cr3t-tok', 'en yy a%20b%2Bc', ' zz'], ['Token s3cr3t-token'], ['', 'plain'], ['a b+c|Bot s3cr3t-token']];
+    const inputs = [['hello s3cr3t-token world'], ['Bearer s3cr', '3t-token tail'], ['xx s3cr3t-tok', 'en yy a%20b%2Bc', ' zz'], ['Token s3cr3t-token'], ['', 'plain'], ['a b+c|Bot s3cr3t-token']];
     const result = inputs.map(chunks => BrokerCredentialFields.redact(chunks.join(''), secrets));
     expect(result).toEqual([
       'hello [REDACTED] world', '[REDACTED] tail', 'xx [REDACTED] yy [REDACTED] zz', '[REDACTED]', 'plain', '[REDACTED]|[REDACTED]',

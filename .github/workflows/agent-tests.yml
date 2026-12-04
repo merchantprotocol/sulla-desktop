@@ -254,7 +254,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     services:
@@ -295,7 +295,7 @@ jobs:
       - name: Per-PR agent runtime specs (hard 60-second test budget)
         env:
           TEST_PR_BASE_REF: origin/${{ github.base_ref }}
-        run: yarn test:pr --shard=${{ matrix.shard }}/3 --reporter=default --reporter=github-actions
+        run: yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions
 
   # Keep the exact required status-check name despite the shard matrix above.
   agent-tests:
@@ -315,7 +315,7 @@ jobs:
             echo "::error title=Agent test shards::result=$SHARDS_RESULT"
             exit 1
           fi
-          echo "::notice title=Agent test shards::all three 60-second shards passed"
+          echo "::notice title=Agent test shards::all four 60-second shards passed"
 
   # Full run on push to main (and manual dispatch): yarn test:agent runs the
   # whole agent-runtime suite, plus the same guaranteed cache-miss install and

@@ -22,7 +22,7 @@ import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { asMessageId, asThreadId } from '@pkg/pages/chat/types/chat';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send: vi.fn(), sendSync: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn((channel: string) => Promise.resolve(channel === 'decisions:list' ? [] : undefined)), send: vi.fn(), sendSync: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
 
 class ReportingFixture {
