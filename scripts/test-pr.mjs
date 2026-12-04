@@ -100,6 +100,7 @@ export class PerPrTestRunner {
   constructor({ processRunner = new ProcessRunner(), selector, clock = performance, output = console, vitestArgs = process.argv.slice(2) } = {}) {
     this.processRunner = processRunner;
     this.vitestArgs = vitestArgs;
+    this.shard = vitestArgs.find(argument => argument.startsWith('--shard='))?.slice('--shard='.length) ?? '1/1';
     this.selector = selector ?? new ChangedFileSelector(processRunner);
     this.clock = clock;
     this.output = output;
@@ -113,14 +114,16 @@ export class PerPrTestRunner {
 
   createSelection(files) {
     if (this.requiresSmoke(files)) {
-      // The PR lane stays fast on shared test infrastructure changes. All
-      // changed characterization, feature, and non-agent specs still run in
-      // the full suite (`yarn test:agent`); only changed agent unit specs join
-      // the fixed smoke set here.
-      const changedUnitSpecs = files.filter(file => file.startsWith('pkg/sulla-desktop/agent/tests/Unit/') && file.endsWith('.spec.ts'));
-      const testFiles = [...new Set([...PerPrTestRunner.smokeSpecs, ...changedUnitSpecs])];
+      const changedSpecs = files.filter(file => file.endsWith('.spec.ts'));
+      // Every changed spec remains in the merge-gating PR lane. The fixed
+      // smoke specs are unrelated extras, so add them only when this diff has
+      // no changed test file to exercise the shared test infrastructure.
+      const testFiles = changedSpecs.length > 0
+        ? [...new Set(changedSpecs)]
+        : PerPrTestRunner.smokeSpecs;
       return {
         mode: 'smoke',
+        source: changedSpecs.length > 0 ? 'changed-specs' : 'fixed-smoke',
         testFiles,
         args: ['run', '--config', 'vitest.agent.config.mts', ...testFiles],
       };
@@ -139,7 +142,7 @@ export class PerPrTestRunner {
     const elapsedMs = Math.max(0, Math.floor(now - started));
     const phaseElapsedMs = Math.max(0, Math.floor(now - phaseStarted));
     const remainingMs = Math.max(0, Math.floor(deadline - now));
-    this.output.log(`::notice title=PR-test-phase::phase=${ phase } status=${ status } phaseElapsedMs=${ phaseElapsedMs } elapsedMs=${ elapsedMs } remainingMs=${ remainingMs }`);
+    this.output.log(`::notice title=PR-test-phase::shard=${ this.shard } phase=${ phase } status=${ status } phaseElapsedMs=${ phaseElapsedMs } elapsedMs=${ elapsedMs } remainingMs=${ remainingMs }`);
   }
 
   async runPhase(phase, operation, started, deadline) {
@@ -174,11 +177,15 @@ export class PerPrTestRunner {
       const files = await this.runPhase('changed-file-selection', () => this.selector.select(deadline), started, deadline);
       this.output.log(`Changed files (${ files.length }): ${ files.join(', ') || '(none)' }`);
       const selection = this.createSelection(files);
-      this.output.log(`::notice title=PR-test-selection::testFileCount=${ selection.testFiles.length } testFileListSizeBytes=${ Buffer.byteLength(selection.testFiles.join('\n')) } changedFileCount=${ files.length } changedFileListSizeBytes=${ Buffer.byteLength(files.join('\n')) } selectionMode=${ selection.mode }`);
+      this.output.log(`::notice title=PR-test-selection::shard=${ this.shard } testFileCount=${ selection.testFiles.length } testFileListSizeBytes=${ Buffer.byteLength(selection.testFiles.join('\n')) } changedFileCount=${ files.length } changedFileListSizeBytes=${ Buffer.byteLength(files.join('\n')) } selectionMode=${ selection.mode } selectionSource=${ selection.source ?? 'related-files' }`);
       const proofDelay = Number.parseInt(process.env.TEST_PR_BUDGET_PROOF_DELAY_MS ?? '0', 10);
       if (proofDelay > 0) await this.runPhase('budget-proof-delay', () => this.processRunner.run(process.execPath, ['-e', `setTimeout(() => {}, ${ proofDelay })`], deadline), started, deadline);
       if (files.length > 0) {
-        this.output.log(selection.mode === 'smoke' ? 'Sensitive test infrastructure changed; running the fast smoke set and changed agent unit specs.' : 'Running related specs only.');
+        this.output.log(selection.mode === 'smoke'
+          ? selection.source === 'changed-specs'
+            ? 'Sensitive test infrastructure changed; running every changed spec.'
+            : 'Sensitive test infrastructure changed; no spec changed, running the fixed smoke set.'
+          : 'Running related specs only.');
         await this.runPhase('vitest', () => this.processRunner.run('yarn', ['vitest', ...selection.args, ...this.vitestArgs], deadline), started, deadline);
       }
       this.output.log(`Per-PR tests completed in ${ ((this.clock.now() - started) / 1_000).toFixed(2) }s (budget: 60s).`);
