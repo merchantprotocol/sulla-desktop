@@ -214,12 +214,17 @@ class BrowserAttachmentIntegration {
 
     let releaseCreateDispatch!: () => void;
     const createDispatchGate = new Promise<void>(resolve => { releaseCreateDispatch = resolve; });
+    let signalCreateDispatchStarted!: () => void;
+    const createDispatchStarted = new Promise<void>(resolve => { signalCreateDispatchStarted = resolve; });
     let releaseCreateReply!: () => void;
     const createReplyGate = new Promise<void>(resolve => { releaseCreateReply = resolve; });
     let signalCreateInserted!: () => void;
     const createInserted = new Promise<void>(resolve => { signalCreateInserted = resolve; });
     const invoke = async(name: string, ...args: unknown[]) => {
-      if (name === 'browser-tab-view:create') await createDispatchGate;
+      if (name === 'browser-tab-view:create') {
+        signalCreateDispatchStarted();
+        await createDispatchGate;
+      }
       const pending = handlers.get(name)?.({ sender: owner }, ...args);
       if (name === 'browser-tab-view:create') {
         await pending;
@@ -250,6 +255,7 @@ class BrowserAttachmentIntegration {
       viewContainerRef: { value: { getBoundingClientRect: () => rect } },
       loading: { value: false }, browserActionError: { value: '' }, vaultPopupOpen: { value: false },
       sidePanelOpen: { value: false }, addressBarUrl: { value: 'https://first.example/' },
+      pageUrlWhileEditing: '',
       addressInput: { value: { blur() {} } }, MODE_TITLES: { browser: 'Browser' },
       window: { innerHeight: 800, addEventListener() {}, removeEventListener() {} }, ipcRenderer: { invoke },
       updateTab: (_tabId: string, patch: { mode?: string }) => { if (patch.mode) state.tabMode.value = patch.mode; },
@@ -306,6 +312,7 @@ class BrowserAttachmentIntegration {
     assert.ok(creation);
     assert.equal(state.loading.value, true, 'address-bar Enter preserves the existing loading state');
     scheduledTicks.shift()?.();
+    await createDispatchStarted;
     assert.equal(focused.includes('cold-tab'), false, 'an unowned tab cannot be focused');
     assert.equal(created.some(entry => entry.tabId === 'cold-tab'), false, 'delayed creation has not reached main yet');
 
