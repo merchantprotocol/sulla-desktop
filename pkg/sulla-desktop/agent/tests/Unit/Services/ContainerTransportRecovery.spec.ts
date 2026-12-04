@@ -31,7 +31,7 @@ import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
-const edges = vi.hoisted(() => ({ spawn: vi.fn() }));
+const edges = vi.hoisted(() => ({ spawn: vi.fn(), workspaceEvents: [] as string[] }));
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
 vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: () => 'fixture-desktop' }) }));
@@ -41,10 +41,17 @@ vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, app
 vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<object>(), resolveMemorySeedDir: () => '/fixture/seed' }));
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
   getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }), createGuestRuntimeDirectory: async() => fixtureWorkspace(),
+  ensureGuestRuntimeDirectories: async(parent: string, names: string[]) => {
+    edges.workspaceEvents.push('directories');
+    return names.map(name => `${ parent }/${ name }`);
+  },
   seedContentAddressedDirectoryIntoGuest: async() => '/fixture/memory', seedDirectoryIntoGuest: async() => '/fixture/memory',
   chownGuestPaths: async() => {}, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
-vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
+vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async(workspace: string) => {
+  edges.workspaceEvents.push(`claim:${ workspace }`);
+  return { release: async() => { edges.workspaceEvents.push(`release:${ workspace }`); } };
+} }));
 vi.mock('../../../services/ContainerProviderFileTransport', () => ({
   ContainerProviderFileTransport: { create: async() => ({ bindMount: 'fixture', dispose: async() => {} }) },
 }));
@@ -289,6 +296,30 @@ describe('launcher compatibility', () => {
           { ...proof, request_id: 'fixture' }, new AbortController().signal)).rejects.toThrow('clerk_container_isolation_unavailable');
       } finally { host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution(); }
     });
+});
+
+describe('persistent workspace claim ordering', () => {
+  it('claims the conversation root before creating any persistent directories', async() => {
+    // risk: a cleanup holding a stale plan could remove a resumed chat between mkdir and claim acquisition.
+    const guest = guestLauncher('2');
+    const port = host['port']; host['port'] = 1;
+    edges.workspaceEvents.length = 0;
+    let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
+    try {
+      lifecycle = await createAgentContainerLifecycle({
+        kind: 'chat', jobId: 'claim-order', taskIndex: 0, state, provider: 'codex', instructions: 'fixture',
+        persistenceKey: 'claim-order-stable-thread',
+      } as never);
+      expect(guest.created()).toBe(true);
+      expect(edges.workspaceEvents[0]).toMatch(/^claim:\/mnt\/data\/sulla\/runtime\/conversations\/[0-9a-f]{32}$/);
+      expect(edges.workspaceEvents[1]).toBe('directories');
+    } finally {
+      try { await lifecycle?.close(); } finally {
+        guest.detach();
+        host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+      }
+    }
+  });
 });
 
 describe('launcher default transport ownership', () => {
