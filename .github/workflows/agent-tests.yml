@@ -82,6 +82,9 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Agent shard telemetry regression specs
+        if: env.WRITE_BASELINE == 'false'
+        run: node --test scripts/pr-shard-telemetry.test.mjs
       - name: Type-check agent runtime graph
         id: typecheck-agent
         if: env.WRITE_BASELINE == 'false'
@@ -295,7 +298,8 @@ jobs:
       - name: Per-PR agent runtime specs (hard 60-second test budget)
         env:
           TEST_PR_BASE_REF: origin/${{ github.base_ref }}
-        run: yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions
+          SULLA_PR_SHARD_TELEMETRY: '1'
+        run: yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
 
   # Keep the exact required status-check name despite the shard matrix above.
   agent-tests:
