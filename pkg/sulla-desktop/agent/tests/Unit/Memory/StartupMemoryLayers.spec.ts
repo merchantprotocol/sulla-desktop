@@ -61,6 +61,27 @@ class InMemoryStartupSnapshotStore implements StartupMemorySnapshotStore {
     return this.clone(copy)!;
   }
 
+  async replaceObservedInvalid(
+    observedInvalid: StartupMemorySnapshot,
+    replacement: StartupMemorySnapshot,
+  ): Promise<StartupMemorySnapshot | null> {
+    const key = this.key(observedInvalid.key);
+    if (key !== this.key(replacement.key)) throw new TypeError('Snapshot repair must keep the observed key');
+    const incumbent = this.snapshots.get(key);
+    if (!incumbent) return null;
+    if (!this.sameSnapshot(incumbent, observedInvalid)) return this.clone(incumbent);
+
+    const repaired = this.clone(replacement)!;
+    this.snapshots.set(key, repaired);
+    const latestKey = JSON.stringify([repaired.key.layer, repaired.key.ownerId, repaired.key.agentId]);
+    const latest = this.latest.get(latestKey);
+    if (!latest || repaired.key.period > latest.key.period
+      || (repaired.key.period === latest.key.period && this.key(latest.key) === key)) {
+      this.latest.set(latestKey, repaired);
+    }
+    return this.clone(repaired);
+  }
+
   seed(value: StartupMemorySnapshot): void {
     const copy = this.clone(value)!;
     this.snapshots.set(this.key(copy.key), copy);
@@ -69,6 +90,16 @@ class InMemoryStartupSnapshotStore implements StartupMemorySnapshotStore {
 
   private key(key: StartupMemorySnapshotKey): string {
     return JSON.stringify([key.layer, key.ownerId, key.agentId, key.period]);
+  }
+
+  private sameSnapshot(left: StartupMemorySnapshot, right: StartupMemorySnapshot): boolean {
+    return this.key(left.key) === this.key(right.key)
+      && left.text === right.text
+      && left.rules.length === right.rules.length
+      && left.rules.every((rule, index) => {
+        const expected = right.rules[index];
+        return rule.id === expected.id && rule.revision === expected.revision && rule.text === expected.text;
+      });
   }
 
   private clone(value: StartupMemorySnapshot | null): StartupMemorySnapshot | null {
@@ -305,6 +336,7 @@ describe('Stage 2 startup memory layers', () => {
       read: async () => foreign,
       readLastGood: async () => foreign,
       insertOrReadCanonicalWinner: async value => value,
+      replaceObservedInvalid: async () => null,
     };
     const source = new StubStartupMemorySource();
     source.daily = async () => { throw new Error('generation failed'); };

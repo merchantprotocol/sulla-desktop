@@ -14,6 +14,7 @@ import {
   type StartupMemorySnapshotKey,
   type StartupMemorySnapshotLayer,
   type StartupMemorySnapshotStore,
+  type StartupMemoryRule,
   type StartupMemorySource,
 } from '../../../memory/StartupMemoryLayers';
 
@@ -25,10 +26,15 @@ const mapData = (value: string): StartupMemoryMapData => ({
   rules: [],
 });
 const digestData = (): StartupMemoryDigestData => ({ updates: [], rules: [] });
-const snapshot = (layer: StartupMemorySnapshotLayer, period: string, text: string): StartupMemorySnapshot => ({
+const snapshot = (
+  layer: StartupMemorySnapshotLayer,
+  period: string,
+  text: string,
+  rules: readonly StartupMemoryRule[] = [],
+): StartupMemorySnapshot => ({
   key: { ...scope, layer, period },
   text,
-  rules: [],
+  rules: rules.map(rule => ({ ...rule })),
 });
 
 class AtomicInMemoryStartupMemoryRepository implements StartupMemorySnapshotStore {
@@ -59,12 +65,49 @@ class AtomicInMemoryStartupMemoryRepository implements StartupMemorySnapshotStor
     return this.copy(saved)!;
   }
 
+  async replaceObservedInvalid(
+    observedInvalid: StartupMemorySnapshot,
+    replacement: StartupMemorySnapshot,
+  ): Promise<StartupMemorySnapshot | null> {
+    const id = this.key(observedInvalid.key);
+    if (id !== this.key(replacement.key)) throw new TypeError('Snapshot repair must keep the observed key');
+    const incumbent = this.snapshots.get(id);
+    if (!incumbent) return null;
+    if (!this.sameSnapshot(incumbent, observedInvalid)) return this.copy(incumbent);
+
+    const saved = this.copy(replacement)!;
+    this.snapshots.set(id, saved);
+    const scopeId = JSON.stringify([saved.key.layer, saved.key.ownerId, saved.key.agentId]);
+    const latest = this.latest.get(scopeId);
+    if (!latest || saved.key.period > latest.key.period
+      || (saved.key.period === latest.key.period && this.key(latest.key) === id)) {
+      this.latest.set(scopeId, saved);
+    }
+    return this.copy(saved);
+  }
+
+  seed(value: StartupMemorySnapshot): void {
+    const saved = this.copy(value)!;
+    this.snapshots.set(this.key(saved.key), saved);
+    this.seedLastGood(saved);
+  }
+
   seedLastGood(value: StartupMemorySnapshot): void {
     this.latest.set(JSON.stringify([value.key.layer, value.key.ownerId, value.key.agentId]), this.copy(value)!);
   }
 
   private key(key: StartupMemorySnapshotKey): string {
     return JSON.stringify([key.layer, key.ownerId, key.agentId, key.period]);
+  }
+
+  private sameSnapshot(left: StartupMemorySnapshot, right: StartupMemorySnapshot): boolean {
+    return this.key(left.key) === this.key(right.key)
+      && left.text === right.text
+      && left.rules.length === right.rules.length
+      && left.rules.every((rule, index) => {
+        const expected = right.rules[index];
+        return rule.id === expected.id && rule.revision === expected.revision && rule.text === expected.text;
+      });
   }
 
   private copy(value: StartupMemorySnapshot | null): StartupMemorySnapshot | null {
@@ -107,6 +150,78 @@ class StartupMemoryTestBuilder {
 }
 
 describe('startup memory snapshot repository guarantees', () => {
+  it('repairs an observed same-key poison row and refreshes its last-good copy', async () => {
+    // risk: a malformed exact-key cache hit can otherwise poison every later startup forever
+    const store = new AtomicInMemoryStartupMemoryRepository();
+    const poison = snapshot('daily-map', '2026-12-03', 'poison', [
+      { id: 'conflict', revision: 1, text: 'first conflicting value' },
+      { id: 'conflict', revision: 1, text: 'second conflicting value' },
+    ]);
+    store.seed(poison);
+    const source = new TestStartupMemorySource(async () => mapData('healed row'));
+    const builder = new StartupMemoryTestBuilder(source, store).build();
+
+    const context = await builder.buildTurn('repair poison');
+    const key = { ...scope, layer: 'daily-map' as const, period: '2026-12-03' };
+    const cached = await store.read(key);
+    const lastGood = await store.readLastGood(scope, 'daily-map');
+
+    expect(context.layers[0].text).toContain('Runtime for healed row');
+    expect(cached?.text).toBe(context.layers[0].text);
+    expect(cached?.rules).toEqual([]);
+    expect(lastGood?.text).toBe(context.layers[0].text);
+  });
+
+  it('does not let a late poison repair overwrite a concurrent valid repair winner', async () => {
+    // risk: two cache-repair builders can race and a late generated snapshot must not replace the first valid winner
+    const store = new AtomicInMemoryStartupMemoryRepository();
+    store.seed(snapshot('daily-map', '2026-12-03', 'poison', [
+      { id: 'conflict', revision: 1, text: 'first conflicting value' },
+      { id: 'conflict', revision: 1, text: 'second conflicting value' },
+    ]));
+    let releaseSlow: ((data: StartupMemoryMapData) => void) | undefined;
+    let signalSlow: (() => void) | undefined;
+    const slowStarted = new Promise<void>(resolve => { signalSlow = resolve; });
+    const slowSource = new TestStartupMemorySource(() => {
+      signalSlow?.();
+      return new Promise(resolve => { releaseSlow = resolve; });
+    });
+    const slowBuilder = new StartupMemoryTestBuilder(slowSource, store).build();
+    const slowResult = slowBuilder.buildTurn('slow repair');
+    await slowStarted;
+
+    const fastSource = new TestStartupMemorySource(async () => mapData('fast repair winner'));
+    const fastBuilder = new StartupMemoryTestBuilder(fastSource, store).build();
+    const fastResult = await fastBuilder.buildTurn('fast repair');
+    if (!releaseSlow) throw new Error('Slow repair did not expose its release gate');
+    releaseSlow(mapData('late repair loser'));
+    const slowResultValue = await slowResult;
+    const stored = await store.read({ ...scope, layer: 'daily-map', period: '2026-12-03' });
+
+    expect(fastResult.layers[0].text).toContain('Runtime for fast repair winner');
+    expect(slowResultValue.layers[0].text).toBe(fastResult.layers[0].text);
+    expect(stored?.text).toBe(fastResult.layers[0].text);
+  });
+
+  it('keeps the scoped last-good pointer monotonic when repairing an older poisoned period', async () => {
+    // risk: repairing a stale period must not move the fallback pointer behind a newer successful snapshot
+    const store = new AtomicInMemoryStartupMemoryRepository();
+    const poison = snapshot('daily-map', '2026-12-02', 'poison', [
+      { id: 'conflict', revision: 1, text: 'first conflicting value' },
+      { id: 'conflict', revision: 1, text: 'second conflicting value' },
+    ]);
+    store.seed(poison);
+    const newer = snapshot('daily-map', '2026-12-03', 'newer last-good');
+    store.seedLastGood(newer);
+
+    const repaired = await store.replaceObservedInvalid(poison, snapshot('daily-map', '2026-12-02', 'repaired older row'));
+    const lastGood = await store.readLastGood(scope, 'daily-map');
+
+    expect(repaired?.text).toBe('repaired older row');
+    expect(lastGood?.key.period).toBe('2026-12-03');
+    expect(lastGood?.text).toBe('newer last-good');
+  });
+
   it('returns one canonical winner across two builders when the earlier generation completes last', async () => {
     // risk: cross-instance races can let a late stale generation overwrite the snapshot used for the period
     const store = new AtomicInMemoryStartupMemoryRepository();

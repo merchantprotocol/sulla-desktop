@@ -46,17 +46,24 @@ export class StartupMemorySnapshotService {
   }
 
   private async loadOrGenerate(key: StartupMemorySnapshotKey, generate: () => Promise<Omit<StartupMemorySnapshot, 'key'>>): Promise<StartupMemorySnapshot> {
+    let observedInvalid: StartupMemorySnapshot | null = null;
+    let stored: StartupMemorySnapshot | null = null;
     try {
-      const stored = await this.store.read(key);
-      if (stored) {
-        if (this.isValid(stored, key)) {
-          this.writeLog({ layer: key.layer, outcome: 'snapshot_hit' });
-          return this.copy(stored);
-        }
-        this.writeLog({ layer: key.layer, outcome: 'snapshot_rejected' });
-      }
+      stored = await this.store.read(key);
     } catch {
       this.writeLog({ layer: key.layer, outcome: 'snapshot_read_failed' });
+    }
+    if (stored) {
+      let valid = false;
+      try { valid = this.isValid(stored, key) } catch { /* malformed persisted content is invalid */ }
+      if (valid) {
+        this.writeLog({ layer: key.layer, outcome: 'snapshot_hit' });
+        return this.copy(stored);
+      }
+      this.writeLog({ layer: key.layer, outcome: 'snapshot_rejected' });
+      try {
+        if (this.sameKey(stored.key, key)) observedInvalid = this.copy(stored);
+      } catch { /* malformed rows cannot be safely used as a compare-and-swap token */ }
     }
 
     let candidate: StartupMemorySnapshot;
@@ -75,7 +82,10 @@ export class StartupMemorySnapshotService {
     }
 
     try {
-      const winner = await this.store.insertOrReadCanonicalWinner(this.copy(candidate));
+      let winner = observedInvalid
+        ? await this.store.replaceObservedInvalid(this.copy(observedInvalid), this.copy(candidate))
+        : null;
+      if (!winner) winner = await this.store.insertOrReadCanonicalWinner(this.copy(candidate));
       if (!this.isValid(winner, key)) {
         this.writeLog({ layer: key.layer, outcome: 'snapshot_rejected' });
         return await this.lastGoodOrEmpty(key);

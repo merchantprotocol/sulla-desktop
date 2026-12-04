@@ -45,6 +45,16 @@ export interface StartupMemorySnapshotStore {
    * than its current value; fixed-width ISO UTC periods are lexically sortable.
    */
   insertOrReadCanonicalWinner(snapshot: StartupMemorySnapshot): Promise<StartupMemorySnapshot>;
+  /**
+   * Atomically replace the previously observed invalid row only if its exact-key
+   * contents are unchanged. On a concurrent write, return the current winner
+   * untouched; return null if the row disappeared. The replacement must have
+   * the same key and advance the scoped last-good pointer only monotonically.
+   */
+  replaceObservedInvalid(
+    observedInvalid: StartupMemorySnapshot,
+    replacement: StartupMemorySnapshot,
+  ): Promise<StartupMemorySnapshot | null>;
 }
 
 export interface StartupMemorySubject {
