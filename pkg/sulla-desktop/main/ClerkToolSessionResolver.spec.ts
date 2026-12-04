@@ -200,7 +200,7 @@ describe('Clerk tool-session authorization', () => {
     const decisions: Pick<ToolDecisionPort, 'request' | 'findApprovalForPayload'> = {
       request: vi.fn(async(input: ToolDecisionRequest): Promise<ToolDecisionHandle> => {
         Object.assign(saved, input.payload);
-        const result: Promise<DecisionOutcome> = Promise.resolve({ status: 'approved', answers: [] });
+        const result: Promise<DecisionOutcome> = new Promise(() => undefined);
         return { record: approval(), result };
       }),
       findApprovalForPayload: vi.fn((key: string, value: string) => Promise.resolve(key === 'clerkOperationId' && value === operationId
@@ -564,7 +564,7 @@ describe('forwarded Clerk session binding', () => {
       request: vi.fn(async(input: ToolDecisionRequest): Promise<ToolDecisionHandle> => {
         const pending: DecisionRecord = { ...input, id: 'decision-id', status: 'pending', createdAt: now, expiresAt: Date.now() + 60_000 };
         decision = pending;
-        const result: Promise<DecisionOutcome> = Promise.resolve({ status: 'approved', answers: [] });
+        const result: Promise<DecisionOutcome> = new Promise(() => undefined);
         return { record: pending, result };
       }),
       findApprovalForPayload: vi.fn(async(key: string, value: string) => decision?.payload?.[key] === value ? decision : undefined),

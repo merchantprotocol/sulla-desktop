@@ -34,13 +34,38 @@ class ProcessRunner {
     });
   }
 
-  capture(command, args) {
+  capture(command, args, deadline) {
+    const remaining = deadline - this.clock.now();
+    if (remaining <= 0) return Promise.reject(new Error('TEST_BUDGET_EXCEEDED'));
     return new Promise((resolve, reject) => {
       let stdout = '';
+      let finished = false;
+      let killTimer;
       const child = this.spawnProcess(command, args, { stdio: ['ignore', 'pipe', 'inherit'] });
+      const timer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        try { child.kill('SIGTERM') } catch {}
+        killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 250);
+        killTimer.unref();
+        reject(new Error('TEST_BUDGET_EXCEEDED'));
+      }, remaining);
       child.stdout.on('data', chunk => { stdout += chunk });
-      child.once('error', reject);
-      child.once('exit', code => code === 0 ? resolve(stdout.trim()) : reject(new Error(`${ command } exited ${ code }`)));
+      child.once('error', error => {
+        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        if (finished) return;
+        finished = true;
+        reject(error);
+      });
+      child.once('exit', code => {
+        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        if (finished) return;
+        finished = true;
+        if (code === 0) resolve(stdout.trim());
+        else reject(new Error(`${ command } exited ${ code }`));
+      });
     });
   }
 }
@@ -51,12 +76,12 @@ class ChangedFileSelector {
     this.baseRef = baseRef;
   }
 
-  async select() {
-    const mergeBase = await this.processRunner.capture('git', ['merge-base', this.baseRef, 'HEAD']);
+  async select(deadline) {
+    const mergeBase = await this.processRunner.capture('git', ['merge-base', this.baseRef, 'HEAD'], deadline);
     const outputs = await Promise.all([
-      this.processRunner.capture('git', ['diff', '--name-only', '--diff-filter=ACMR', mergeBase, '--']),
-      this.processRunner.capture('git', ['diff', '--name-only', '--diff-filter=ACMR', '--']),
-      this.processRunner.capture('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR', '--']),
+      this.processRunner.capture('git', ['diff', '--name-only', '--diff-filter=ACMR', mergeBase, '--'], deadline),
+      this.processRunner.capture('git', ['diff', '--name-only', '--diff-filter=ACMR', '--'], deadline),
+      this.processRunner.capture('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMR', '--'], deadline),
     ]);
     return [...new Set(outputs.flatMap(value => value.split('\n')).filter(Boolean))].sort();
   }
@@ -77,6 +102,7 @@ class PerPrTestRunner {
     this.selector = selector ?? new ChangedFileSelector(processRunner);
     this.clock = clock;
     this.output = output;
+    this.currentPhase = 'initialization';
   }
 
   requiresSmoke(files) {
@@ -84,27 +110,61 @@ class PerPrTestRunner {
       || file.includes('/tests/Support/') || file.includes('/test-kit/') || file.includes('/test-utils/'));
   }
 
+  reportPhase(phase, status, started, phaseStarted, deadline) {
+    const now = this.clock.now();
+    const elapsedMs = Math.max(0, Math.floor(now - started));
+    const phaseElapsedMs = Math.max(0, Math.floor(now - phaseStarted));
+    const remainingMs = Math.max(0, Math.floor(deadline - now));
+    this.output.log(`[test-pr] phase=${ phase } status=${ status } phaseElapsedMs=${ phaseElapsedMs } elapsedMs=${ elapsedMs } remainingMs=${ remainingMs }`);
+  }
+
+  async runPhase(phase, operation, started, deadline) {
+    const phaseStarted = this.clock.now();
+    this.currentPhase = phase;
+    this.reportPhase(phase, 'start', started, phaseStarted, deadline);
+    let reported = false;
+    try {
+      const result = await operation();
+      if (this.clock.now() >= deadline) {
+        this.reportPhase(phase, 'timeout', started, phaseStarted, deadline);
+        reported = true;
+        throw new Error('TEST_BUDGET_EXCEEDED');
+      }
+      this.reportPhase(phase, 'complete', started, phaseStarted, deadline);
+      reported = true;
+      return result;
+    } catch (error) {
+      if (!reported) {
+        const status = error instanceof Error && error.message === 'TEST_BUDGET_EXCEEDED' ? 'timeout' : 'failed';
+        this.reportPhase(phase, status, started, phaseStarted, deadline);
+      }
+      throw error;
+    }
+  }
+
   async run() {
     const started = this.clock.now();
     const deadline = started + PerPrTestRunner.budgetMs;
     try {
-      await this.processRunner.run('node', ['scripts/architecture-guard/guard.mjs'], deadline);
-      const files = await this.selector.select();
+      await this.runPhase('architecture-guard', () => this.processRunner.run('node', ['scripts/architecture-guard/guard.mjs'], deadline), started, deadline);
+      const files = await this.runPhase('changed-file-selection', () => this.selector.select(deadline), started, deadline);
       this.output.log(`Changed files (${ files.length }): ${ files.join(', ') || '(none)' }`);
       const proofDelay = Number.parseInt(process.env.TEST_PR_BUDGET_PROOF_DELAY_MS ?? '0', 10);
-      if (proofDelay > 0) await this.processRunner.run(process.execPath, ['-e', `setTimeout(() => {}, ${ proofDelay })`], deadline);
+      if (proofDelay > 0) await this.runPhase('budget-proof-delay', () => this.processRunner.run(process.execPath, ['-e', `setTimeout(() => {}, ${ proofDelay })`], deadline), started, deadline);
       if (files.length > 0) {
         const changedSpecs = files.filter(file => file.endsWith('.spec.ts'));
         const selection = this.requiresSmoke(files)
           ? ['run', '--config', 'vitest.agent.config.mts', ...new Set([...PerPrTestRunner.smokeSpecs, ...changedSpecs])]
           : ['related', ...files, '--run', '--config', 'vitest.agent.config.mts'];
         this.output.log(this.requiresSmoke(files) ? 'Sensitive test infrastructure changed; running the fast smoke set.' : 'Running related specs only.');
-        await this.processRunner.run('yarn', ['vitest', ...selection, ...this.vitestArgs], deadline);
+        await this.runPhase('vitest', () => this.processRunner.run('yarn', ['vitest', ...selection, ...this.vitestArgs], deadline), started, deadline);
       }
       this.output.log(`Per-PR tests completed in ${ ((this.clock.now() - started) / 1_000).toFixed(2) }s (budget: 60s).`);
     } catch (error) {
       if (error instanceof Error && error.message === 'TEST_BUDGET_EXCEEDED') {
-        this.output.error("TEST BUDGET EXCEEDED: per-PR tests took >60s — make them faster, don't raise the budget (see ARCHITECTURE-GUARD.md)");
+        const elapsedMs = Math.max(0, Math.floor(this.clock.now() - started));
+        const remainingMs = Math.max(0, Math.floor(deadline - this.clock.now()));
+        this.output.error(`TEST BUDGET EXCEEDED during phase=${ this.currentPhase } (elapsedMs=${ elapsedMs }, remainingMs=${ remainingMs }): per-PR tests took >60s — make them faster, don't raise the budget (see ARCHITECTURE-GUARD.md)`);
       } else this.output.error(error);
       process.exitCode = error instanceof Error && error.message === 'TEST_BUDGET_EXCEEDED' ? 124 : 1;
     }
