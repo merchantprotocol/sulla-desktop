@@ -21,4 +21,11 @@ export class AgentJobTaskStatusPolicy {
   isTerminal(status: AgentJobTaskStatus): boolean {
     return this.terminalStatuses.has(status);
   }
+
+  /** A normally completed worker chat may admit ordinary human follow-up input; closed/failed tasks may not. */
+  admitsOrdinaryHumanInput(jobStatus: string, taskStatus: string): boolean {
+    if (jobStatus === 'stopped' || jobStatus === 'failed') return false;
+    if (taskStatus === 'running' || taskStatus === 'parked') return jobStatus === 'running' || jobStatus === 'parked';
+    return taskStatus === 'completed' && (jobStatus === 'running' || jobStatus === 'parked' || jobStatus === 'completed');
+  }
 }
