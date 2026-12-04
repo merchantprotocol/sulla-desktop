@@ -407,6 +407,7 @@ export class PlaybookController<TState = any> {
   // ─── Public API ─────────────────────────────────────────────────
 
   async processWorkflowPlaybook(state: TState): Promise<TState> {
+    throwIfAborted(state);
     this.isProcessingPlaybook = true;
 
     // Scope the workflow routing metadata for the entire playbook walk.
@@ -445,7 +446,7 @@ export class PlaybookController<TState = any> {
         const resumeQueued = this.humanDecisionResumeQueued;
         this.humanDecisionResumeQueued = false;
         const hasUndrained = resumeQueued || this.pendingCompletions.length > 0 || this.pendingFailures.length > 0 || this.pendingEscalations.length > 0;
-        if (hasUndrained) {
+        if (hasUndrained && !(state as any).metadata?.options?.abort?.signal?.aborted) {
           console.log('[PlaybookController] Draining queued continuation after processWorkflowPlaybook unlock');
           setImmediate(async() => {
             try {
@@ -886,6 +887,7 @@ export class PlaybookController<TState = any> {
     const continueProcessing = true;
     try {
       while (continueProcessing) {
+        throwIfAborted(state);
         const currentPlaybook: WorkflowPlaybookState = meta.activeWorkflow;
         if (currentPlaybook?.status !== 'running') {
           playbookLog('walker_loop_break', { reason: 'playbook_not_running', status: currentPlaybook?.status });
@@ -1163,6 +1165,7 @@ export class PlaybookController<TState = any> {
                 return state;
               }
             } catch (err: any) {
+              if (err?.name === 'AbortError') throw err;
               console.error(`[PlaybookController] Tool call failed:`, err);
               this.emitPlaybookEvent(state, 'node_failed', { nodeId: step.nodeId, nodeLabel: subNodeLabel, error: err.message || String(err) });
               const failedPlaybook = { ...meta.activeWorkflow, status: 'failed', error: err.message || String(err) };
@@ -2144,14 +2147,19 @@ export class PlaybookController<TState = any> {
 
           const abortService = meta.options?.abort;
           await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(resolve, step.durationMs);
-            if (abortService?.signal) {
-              const onAbort = () => { clearTimeout(timer); reject(new Error('AbortError')) };
-              if (abortService.signal.aborted) { clearTimeout(timer); reject(new Error('AbortError')); return }
-              abortService.signal.addEventListener('abort', onAbort, { once: true });
-            }
+            const signal = abortService?.signal;
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(new DOMException('Workflow wait aborted', 'AbortError'));
+            };
+            const timer = setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, step.durationMs);
+            if (signal?.aborted) onAbort();
+            else signal?.addEventListener('abort', onAbort, { once: true });
           });
-          throwIfAborted(abortService);
+          throwIfAborted(state);
 
           const waitNode = meta.activeWorkflow.definition.nodes.find((n: any) => n.id === step.nodeId);
           if (waitNode) {
@@ -2263,7 +2271,7 @@ export class PlaybookController<TState = any> {
         }
       }
     } catch (err: any) {
-      if (err instanceof WorkflowLeaseLostError) throw err;
+      if (err?.name === 'AbortError' || err instanceof WorkflowLeaseLostError) throw err;
       console.error(`[PlaybookController] Walker crashed:`, err);
       const error = err.message || String(err);
       let failedPlaybook = { ...meta.activeWorkflow, status: 'failed' as const, error };
@@ -3012,7 +3020,9 @@ export class PlaybookController<TState = any> {
   // ─── Continuation Trigger ───────────────────────────────────────
 
   private triggerPlaybookContinuation(state: TState): void {
-    const executionId = (state as any).metadata?.activeWorkflow?.executionId;
+    const meta = (state as any).metadata;
+    if (meta?.options?.abort?.explicitlyStopped) return;
+    const executionId = meta?.activeWorkflow?.executionId;
     if (!executionId || !this.isWorkflowLive(state, executionId)) return;
     if (this.isProcessingPlaybook) {
       this._continuationQueued = true;
@@ -3020,7 +3030,6 @@ export class PlaybookController<TState = any> {
       return;
     }
 
-    const meta = (state as any).metadata;
     // Workflow continuations must re-enter the playbook while an active
     // workflow is still running. These flags can be inherited from the
     // surrounding chat state (and are intentionally used for normal chat

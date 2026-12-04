@@ -13,7 +13,7 @@ import { InputHandlerNode } from './InputHandlerNode';
 import { SubconsciousAgentNode } from './SubconsciousAgentNode';
 import { PlaybookController } from '../controllers/PlaybookController';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
-import { throwIfAborted } from '../services/AbortService';
+import { isAbortSignal, throwIfAborted } from '../services/AbortService';
 import { getConversationLogger } from '../services/ConversationLogger';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
@@ -124,6 +124,7 @@ export interface BaseThreadState {
 
     cycleComplete:  boolean;
     waitingForUser: boolean;
+    graphAbort?: 'stopped' | 'interrupted';
 
     /** True when this graph was spawned as a sub-agent (heartbeat, workflow, etc.) */
     isSubAgent: boolean;
@@ -400,6 +401,8 @@ export class Graph<TState = BaseThreadState> {
   ): Promise<TState> {
     if (!this.entryPoint) throw new Error('No entry point');
 
+    const abort = (initialState as any).metadata.options?.abort as AbortService | AbortSignal | undefined;
+    const signal = isAbortSignal(abort) ? abort : abort?.signal;
     await this.initialize();
 
     let state = initialState;
@@ -457,7 +460,7 @@ export class Graph<TState = BaseThreadState> {
       while ((state as any).metadata.iterations < maxIterations) {
         (state as any).metadata.iterations++;
 
-        throwIfAborted(state, 'Graph execution aborted');
+        throwIfAborted(signal, 'Graph execution aborted');
 
         if ((state as any).metadata.cycleComplete) {
           // Debug: cycle complete break
@@ -477,10 +480,11 @@ export class Graph<TState = BaseThreadState> {
         state = result.state;
 
         // Check abort immediately after node execution
-        throwIfAborted(state, 'Graph execution aborted');
+        throwIfAborted(signal, 'Graph execution aborted');
 
         // yield to event loop
         await new Promise(r => setTimeout(r, 0));
+        throwIfAborted(signal, 'Graph execution aborted');
 
         const currentNodeId = String((state as any).metadata.currentNodeId || '');
         const nextId = this.resolveNext(currentNodeId, result.decision, state);
@@ -501,24 +505,17 @@ export class Graph<TState = BaseThreadState> {
       // Restore reentry flag on error path
       (state as any).metadata._isPlaybookReentry = prevReentryFlag;
 
-      if (error?.name === 'AbortError') {
-        (state as any).metadata.waitingForUser = true;
-        (state as any).metadata.cycleComplete = true;
-        if (convId) {
-          getConversationLogger().logGraphCompleted(convId, 'aborted');
-        }
-      } else {
-        if (convId) {
-          getConversationLogger().logGraphCompleted(convId, 'failed', { error: error?.message || String(error) });
-        }
-        // A failed turn is still a finished turn. Mark it complete and tell
-        // the chat, or the thread looks "running" forever and its heartbeat
-        // never fires to wake it back up.
-        // Container loss is retried on the same state by the caller, so it
-        // must not be marked finished here.
-        if (!isReentry && !isContainerLifecycleLost(error)) this.finishFailedRun(state);
-        throw error;
+      if (this.recordAbort(error, convId, isReentry, abort)) throw error;
+      if (convId) {
+        getConversationLogger().logGraphCompleted(convId, 'failed', { error: error?.message || String(error) });
       }
+      // A failed turn is still a finished turn. Mark it complete and tell
+      // the chat, or the thread looks "running" forever and its heartbeat
+      // never fires to wake it back up.
+      // Container loss is retried on the same state by the caller, so it
+      // must not be marked finished here.
+      if (!isReentry && !isContainerLifecycleLost(error)) this.finishFailedRun(state);
+      throw error;
     }
 
     const hasActiveWorkflowPostLoop = !!(state as any).metadata?.activeWorkflow?.status &&
@@ -536,9 +533,12 @@ export class Graph<TState = BaseThreadState> {
     // re-enter the agent loop with new messages.
     if (!isReentry) {
       try {
+        throwIfAborted(signal, 'Graph execution aborted');
         state = await this.playbookController.processWorkflowPlaybook(state);
+        throwIfAborted(signal, 'Graph execution aborted');
       } catch (error) {
         (state as any).metadata._isPlaybookReentry = prevReentryFlag;
+        if (this.recordAbort(error, convId, isReentry, abort)) throw error;
         if (!isContainerLifecycleLost(error)) this.finishFailedRun(state);
         throw error;
       }
@@ -574,6 +574,15 @@ export class Graph<TState = BaseThreadState> {
     (state as any).metadata._isPlaybookReentry = prevReentryFlag;
 
     return state;
+  }
+
+  private recordAbort(error: unknown, convId: string | undefined, isReentry: boolean, abort: AbortService | AbortSignal | undefined): boolean {
+    if ((error as { name?: string } | null)?.name !== 'AbortError') return false;
+    if (convId && !isReentry) {
+      const stopped = !isAbortSignal(abort) && abort?.explicitlyStopped;
+      getConversationLogger().logGraphAborted(convId, stopped ? 'stopped' : 'interrupted');
+    }
+    return true;
   }
 
   /**

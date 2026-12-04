@@ -1161,20 +1161,22 @@ function handleChatImage(ctx: DispatchContext, agentId: string, msgThreadId: str
 
 function handleTransferData(ctx: DispatchContext, agentId: string, _threadId: string, msg: WebSocketMessage): void {
   const data = (msg.data && typeof msg.data === 'object') ? (msg.data as any) : null;
-  if (data === 'graph_execution_complete' || data?.content === 'graph_execution_complete') {
+  const event = data?.content;
+  const aborted = event === 'graph_execution_aborted';
+  if (aborted || event === 'graph_execution_complete') {
     // Only reject completion events when we're SURE they're from a different
     // thread (both IDs present and mismatched). If either ID is missing, accept
     // the completion to avoid leaving the UI stuck in "running" state.
     const eventThreadId = data?.thread_id || data?.threadId;
     const activeThreadId = ctx.getThreadId();
     if (activeThreadId && eventThreadId && eventThreadId !== activeThreadId) {
-      console.log('[MessageDispatcher] Ignoring graph_execution_complete: thread mismatch (event:', eventThreadId, ', active:', activeThreadId, ')');
+      console.log('[MessageDispatcher] Ignoring', event, 'due to thread mismatch (event:', eventThreadId, ', active:', activeThreadId, ')');
       return;
     }
 
     const reason = data?.stopReason || null;
-    const waiting = !!(data?.waitingForUser);
-    console.log('[MessageDispatcher] Graph execution complete, stopReason:', reason, 'waitingForUser:', waiting);
+    const waiting = !aborted && !!data?.waitingForUser;
+    console.log('[MessageDispatcher]', event, 'stopReason:', reason, 'waitingForUser:', waiting);
     ctx.graphRunning.value = false;
     ctx.waitingForUser.value = waiting;
     ctx.stopReason.value = reason;
@@ -1184,7 +1186,7 @@ function handleTransferData(ctx: DispatchContext, agentId: string, _threadId: st
     for (let i = ctx.messages.length - 1; i >= 0; i--) {
       const m = ctx.messages[i];
       if (m.kind === 'thinking' && m.role === 'assistant' && !(m as any)._completed) {
-        console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=graph_execution_complete (channel=${ agentId }, bubbleThreadId=${ m.threadId })`);
+        console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=${ event } (channel=${ agentId }, bubbleThreadId=${ m.threadId })`);
         (ctx.messages[i] as any)._completed = true;
       }
     }
