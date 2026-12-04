@@ -63,7 +63,8 @@ async function mountShell(count = 1, toggleTheme: () => void = () => {}, useReal
     routes:  [{ path: '/Browser/:id', component: { render: () => null } }],
   });
 
-  await router.push(`/Browser/${ store.tabs[0].id }`);
+  const tab = store.tabs[0] ?? store.createTab('about:blank', { mode: 'welcome' });
+  await router.push(`/Browser/${ tab.id }`);
   const generation = ref(0);
   const tabProps = new Map<string, InstanceType<typeof TabStripTab>['$props']>();
   const state = new WindowTabStripState(window, ipc.events!);
