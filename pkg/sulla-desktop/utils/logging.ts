@@ -30,10 +30,9 @@ import { Console } from 'console';
 import fs from 'fs';
 import path from 'path';
 import stream from 'stream';
-import util from 'util';
 
 import paths from '@pkg/utils/paths';
-import { LogFileRotator } from './LogFileRotator';
+import { DiagnosticLogFileWriter, DiagnosticLogWriteStream, LogFileRotator } from './DiagnosticLogFileWriter';
 
 type consoleKey = 'log' | 'error' | 'info' | 'warn';
 type logLevel = 'debug' | 'info';
@@ -49,27 +48,25 @@ export class Log {
     if (process.type === 'renderer') {
       topic = `${ topic }-renderer`;
     }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(topic)) {
+      throw new Error('Invalid diagnostic log topic');
+    }
     this.path = path.join(directory, `${ topic }.log`);
     this.reopen();
-    // The following lines only exist because TypeScript can't reason about
-    // the call to this.reopen() correctly.  They are unused.
-    this.realStream ??= fs.createWriteStream(this.path, { flags: 'ERROR' });
-    this.console ??= globalThis.console;
-    this.fdPromise ??= Promise.reject();
   }
 
   /** The path to the log file. */
   readonly path: string;
 
   /** A stream to write to the log file. */
-  get stream(): fs.WriteStream {
+  get stream(): stream.Writable {
     return this.realStream;
   }
 
   /** The underlying console stream. */
-  protected console: Console;
+  protected console!: Console;
 
-  protected realStream: fs.WriteStream;
+  protected realStream!: DiagnosticLogWriteStream;
 
   /**
    * Reopen the logs; this is necessary after a factory reset because the files
@@ -78,53 +75,32 @@ export class Log {
    * @note This is only used during E2E tests where we do a factory reset.
    */
   protected reopen(mode = 'a') {
-    if ((process.env.SULLA_TEST ?? '').includes('e2e')) {
-      // If we're running E2E tests, we may need to create the log directory.
-      // We don't do this normally because it's synchronous and slow.
-      fs.mkdirSync(path.dirname(this.path), { recursive: true });
+    void mode;
+    // The writable is path-based, not fd-based. Keep it alive when a directory
+    // is rotated/reset so child-process pipes already targeting it stay valid.
+    if (!this.realStream) {
+      this.realStream = new DiagnosticLogWriteStream(new DiagnosticLogFileWriter(this.path));
+      // If we're running unit tests, output to the console rather than file.
+      // However, _don't_ do so for end-to-end tests in Playwright.
+      // We detect Playwright via an environment variable we set in scripts/e2e.ts
+      if (process.env.NODE_ENV === 'test' && (process.env.SULLA_TEST ?? '').includes('e2e')) {
+        this.console = globalThis.console;
+      } else {
+        this.console = new Console(this.stream);
+      }
     }
-    this.realStream?.close();
-    this.realStream = fs.createWriteStream(this.path, { flags: mode, mode: 0o600 });
-    this.fdPromise = new Promise((resolve) => {
-      this.stream.on('open', resolve);
-    });
-    delete this._fdStream;
 
     // Write a session separator so log sessions are distinguishable
     this.realStream.write(`\n${ '='.repeat(80) }\n=== SESSION START: ${ new Date().toISOString() } (PID ${ process.pid }) ===\n${ '='.repeat(80) }\n`);
-
-    // If we're running unit tests, output to the console rather than file.
-    // However, _don't_ do so for end-to-end tests in Playwright.
-    // We detect Playwright via an environment variable we set in scripts/e2e.ts
-    if (process.env.NODE_ENV === 'test' && (process.env.SULLA_TEST ?? '').includes('e2e')) {
-      this.console = globalThis.console;
-    } else {
-      this.console = new Console(this.stream);
-    }
   }
 
-  protected fdPromise: Promise<number>;
-
-  _fdStream: Promise<stream.Writable> | undefined;
-
   /**
-   * A stream to write to the log file, with the guarantee that it has a
-   * valid fd; this is useful for passing to child_process.spawn().
+   * A writable stream for child-process output. The child-process wrapper
+   * pipes output through this writer so rotation never leaves a child writing
+   * to an old inode.
    */
   get fdStream(): Promise<stream.Writable> {
-    if (!this._fdStream) {
-      this._fdStream = (new Promise<stream.Writable>((resolve, reject) => {
-        this.stream.write('', (error) => {
-          if (error) {
-            reject(error);
-          } else {
-            resolve(this.stream);
-          }
-        });
-      }));
-    }
-
-    return this._fdStream;
+    return Promise.resolve(this.stream);
   }
 
   /** Print a log message to the log file; appends a new line as appropriate. */
@@ -174,7 +150,8 @@ export class Log {
   }
 
   async sync() {
-    await util.promisify(fs.fsync)(await this.fdPromise);
+    await new Promise<void>(resolve => this.stream.write('', () => resolve()));
+    this.realStream.sync();
   }
 }
 
@@ -201,12 +178,8 @@ export default new Proxy<Module>({}, {
 });
 
 /**
- * Maximum size of a retained previous-run log file (500KB).
- */
-const MAX_LOG_SIZE = 500 * 1024;
-
-/**
- * Rotate logs at startup, keeping a bounded five-run history for each topic.
+ * Rotate only known application diagnostic files at startup. Prior segments
+ * are retained for the shared retention engine; this function never prunes.
  *
  * Should only be run once we are certain that this is the only instance
  * of Sulla Desktop running on the system.
@@ -215,7 +188,7 @@ export function clearLoggingDirectory(): void {
   if ((process.env.SULLA_TEST ?? '').includes('e2e') || process.type !== 'browser') {
     return;
   }
-  new LogFileRotator(fs, 5, MAX_LOG_SIZE).rotateDirectory(paths.logs);
+  new LogFileRotator().rotateDirectory(paths.logs);
   reopenLogs();
 }
 

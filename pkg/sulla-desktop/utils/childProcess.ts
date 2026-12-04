@@ -205,6 +205,7 @@ export async function spawnFile(
     (typeof options.encoding === 'string') ? options.encoding : options.encoding?.stderr,
   ];
   const stdStreams: [stream.Readable | undefined, stream.Writable | undefined, stream.Writable | undefined] = [undefined, undefined, undefined];
+  const logTargets: [Log | undefined, Log | undefined, Log | undefined] = [undefined, undefined, undefined];
   let mungedStdio: StdioOptions = 'pipe';
 
   // If we're piping to a stream, and we need to override the encoding, then
@@ -216,7 +217,10 @@ export async function spawnFile(
       let munged: StdioNull | StdioPipe | number;
 
       if (isLog(original)) {
-        munged = await original.fdStream;
+        // A child must not hold the active log inode across rotation. Pipe its
+        // output through the Log's rotating writer instead of handing it an fd.
+        munged = 'pipe';
+        logTargets[i] = original;
       } else if (i === 0 && original instanceof stream.Readable) {
         munged = 'pipe';
         stdStreams[i] = original;
@@ -232,7 +236,9 @@ export async function spawnFile(
   } else if (typeof stdio === 'string') {
     mungedStdio = [stdio, stdio, stdio];
   } else if (stdio instanceof Log) {
-    mungedStdio = ['ignore', await stdio.fdStream, await stdio.fdStream];
+    mungedStdio = ['ignore', 'pipe', 'pipe'];
+    logTargets[1] = stdio;
+    logTargets[2] = stdio;
   }
 
   // Spawn the child, overriding options.stdio.  This is necessary to support
@@ -254,21 +260,24 @@ export async function spawnFile(
       if (mungedStdio[i] === 'pipe') {
         const encoding = encodings[i];
         const childStream = child[resultMap[i]];
+        const logTarget = logTargets[i];
 
-        if (!stdStreams[i]) {
+        if (!stdStreams[i] && !logTarget) {
           result[resultMap[i]] = '';
         }
         if (childStream) {
-          if (encoding) {
-            childStream.setEncoding(encoding);
+          if (logTarget) {
+            childStream.pipe(logTarget.stream, { end: false });
+          } else {
+            if (encoding) childStream.setEncoding(encoding);
+            childStream.on('data', (chunk) => {
+              if (stdStreams[i]) {
+                (stdStreams[i]).write(chunk);
+              } else {
+                result[resultMap[i]] += chunk;
+              }
+            });
           }
-          childStream.on('data', (chunk) => {
-            if (stdStreams[i]) {
-              (stdStreams[i]).write(chunk);
-            } else {
-              result[resultMap[i]] += chunk;
-            }
-          });
           promises.push(new Promise<void>(resolve => childStream.on('end', resolve)));
         }
       }

@@ -19,9 +19,9 @@ import { SubAgentToolHold } from '../services/SubAgentToolHold';
  * (e.g. for decision prompts, workflow completion summaries).
  */
 
-import * as fsSync from 'fs';
-import * as osUtil from 'os';
 import * as pathUtil from 'path';
+import { resolveSullaLogsDir } from '../utils/sullaPaths';
+import { DiagnosticLogFileWriter } from '@pkg/utils/DiagnosticLogFileWriter';
 import { randomUUID } from 'node:crypto';
 
 // Sub-agent durability. The legacy `SULLA_SUB_AGENT_TIMEOUT_MS` was a flat
@@ -93,13 +93,14 @@ import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
 // PLAYBOOK DEBUG LOGGER
 // ============================================================================
 
-const PLAYBOOK_LOG_PATH = pathUtil.join(osUtil.homedir(), 'sulla', 'logs', 'playbook-debug.log');
+const PLAYBOOK_LOG_PATH = pathUtil.join(resolveSullaLogsDir(), 'playbook-debug.log');
+const playbookLogWriter = new DiagnosticLogFileWriter(PLAYBOOK_LOG_PATH);
 
 function playbookLog(tag: string, data: Record<string, unknown> = {}): void {
   try {
     const ts = new Date().toISOString();
     const line = JSON.stringify({ ts, tag, ...data });
-    fsSync.appendFileSync(PLAYBOOK_LOG_PATH, line + '\n');
+    playbookLogWriter.append(line + '\n');
   } catch {
     // swallow — logging must never break execution
   }

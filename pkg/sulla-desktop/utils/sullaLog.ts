@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import fs from 'fs';
 import path from 'path';
 
 import paths from '@pkg/utils/paths';
+import { DiagnosticLogFileWriter } from './DiagnosticLogFileWriter';
 
 export interface SullaLogEvent {
   topic:   string;
@@ -19,6 +19,7 @@ export interface SullaLogEvent {
 /** Appends structured per-topic entries to ~/sulla/logs/<topic>.log and echoes them to the console. */
 export class SullaTopicLogger {
   private static sharedInstance: SullaTopicLogger | undefined;
+  private readonly writers = new Map<string, DiagnosticLogFileWriter>();
 
   static get shared(): SullaTopicLogger {
     SullaTopicLogger.sharedInstance ??= new SullaTopicLogger();
@@ -54,7 +55,13 @@ export class SullaTopicLogger {
         '',
       ].join('\n') + '\n';
 
-      fs.appendFileSync(this.getLogFile(event.topic), entry, { encoding: 'utf-8' });
+      const file = this.getLogFile(event.topic);
+      let writer = this.writers.get(file);
+      if (!writer) {
+        writer = new DiagnosticLogFileWriter(file);
+        this.writers.set(file, writer);
+      }
+      writer.append(entry);
 
       const prefix = `[${ event.topic }]`;
 
@@ -68,11 +75,8 @@ export class SullaTopicLogger {
     }
   }
 
-  private ensureLogDir(): void {
-    fs.mkdirSync(this.logDir, { recursive: true });
-  }
-
   private getLogFile(topic: string): string {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(topic)) throw new Error('Invalid diagnostic log topic');
     return path.join(this.logDir, `${ topic }.log`);
   }
 
