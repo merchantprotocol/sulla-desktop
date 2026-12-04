@@ -9,7 +9,7 @@ import { isTerminalAgentTurn } from './agentTurnEnd';
 import { throwIfAborted } from '../services/AbortService';
 import { AGENT_ERROR_MESSAGE_PREFIX } from '../workflow/agentNodeError';
 import { isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
-import { stripProtocolTags, unwrapFormattedDoneReply } from '../utils/stripProtocolTags';
+import { isOverheardProtocolTurn, stripProtocolTags, unwrapFormattedDoneReply } from '../utils/stripProtocolTags';
 import { requeuePendingSteers } from '../utils/steerChannel';
 import { logVoiceSpan } from '../utils/voiceTurn';
 import { TurnHopTiming } from '../utils/turnHopTiming';
@@ -35,6 +35,7 @@ const UNBLOCK_REQUIREMENTS_XML_REGEX = /<UNBLOCK_REQUIREMENTS>([\s\S]*?)<\/UNBLO
 const AGENT_CONTINUE_XML_REGEX = /<AGENT_CONTINUE>([\s\S]*?)<\/AGENT_CONTINUE>/i;
 const STATUS_REPORT_XML_REGEX = /<STATUS_REPORT>([\s\S]*?)<\/STATUS_REPORT>/i;
 const NEEDS_USER_INPUT_REGEX = /Needs user input:\s*(yes|no)/i;
+const NO_ANSWER_DIAGNOSTIC = "I couldn't produce a reply for this turn.";
 
 // ============================================================================
 // AGENT NODE
@@ -184,7 +185,32 @@ export class AgentNode extends BaseNode {
 
     const agentResultText = typeof agentResult === 'string' ? agentResult : '';
     const agentOutcome = this.extractAgentOutcome(agentResultText);
-    const userVisibleResultText = this.toUserVisibleAgentMessage(agentResultText, agentOutcome);
+    let userVisibleResultText = this.toUserVisibleAgentMessage(agentResultText, agentOutcome);
+    const replyTurnStartIndex = this.getReplyTurnStartIndex(state);
+    const replyTurnMessage = replyTurnStartIndex === null ? null : state.messages[replyTurnStartIndex - 1] as any;
+    const replyTurnId = typeof replyTurnMessage?.id === 'string' && replyTurnMessage.id.trim()
+      ? replyTurnMessage.id.trim()
+      : null;
+    const isTerminalWithoutReply = agentOutcome.status === 'done'
+      || (agentOutcome.status === 'in_progress' && !state.metadata.hadToolCalls);
+    const missingInteractiveReply = isTerminalWithoutReply
+      && !userVisibleResultText.trim()
+      && this.requiresVisibleInteractiveReply(state, replyTurnId)
+      && !this.hasCurrentTurnAssistantReply(state, replyTurnStartIndex)
+      && !this.hasDeliveredInlineFileReferenceForCurrentTurn(state, replyTurnId)
+      && !this.hasExplicitAlternateDisposition(state, agentResultText);
+
+    if (missingInteractiveReply) {
+      userVisibleResultText = NO_ANSWER_DIAGNOSTIC;
+      // The model response may have completed without a streamable final text.
+      // Surface the diagnostic, but keep the terminal outcome so tools aren't
+      // re-run in an attempt to manufacture another answer.
+      try {
+        await this.wsChatMessage(state, userVisibleResultText, 'assistant', 'text', { standaloneReply: true });
+      } catch (error) {
+        console.warn('[AgentNode] Failed to emit missing-reply diagnostic:', error);
+      }
+    }
 
     // Store outcome on metadata
     const statusNote = this.toOneLineStatusNote(
@@ -201,7 +227,9 @@ export class AgentNode extends BaseNode {
       blocker_reason:       agentOutcome.blockerReason,
       unblock_requirements: agentOutcome.unblockRequirements,
       status_note:          statusNote,
-      response:             agentOutcome.status === 'done' ? stripProtocolTags(agentResultText) : null,
+      response:             missingInteractiveReply
+        ? userVisibleResultText
+        : agentOutcome.status === 'done' ? stripProtocolTags(agentResultText) : null,
       updatedAt:            Date.now(),
     };
 
@@ -565,17 +593,15 @@ export class AgentNode extends BaseNode {
       .replace(AGENT_CONTINUE_XML_REGEX, '')
       .trim();
 
+    let visibleMessage: string;
     if (outcome.status === 'done') {
       const formattedReply = unwrapFormattedDoneReply(rawResultText);
-      if (formattedReply !== null) return stripProtocolTags(formattedReply);
-      return proseWithoutWrappers || outcome.summary || '';
-    }
-
-    if (outcome.status === 'continue') {
-      return proseWithoutWrappers || outcome.statusReport || outcome.summary || 'Continuing.';
-    }
-
-    if (outcome.status === 'blocked') {
+      visibleMessage = formattedReply !== null
+        ? stripProtocolTags(formattedReply)
+        : proseWithoutWrappers || outcome.summary || '';
+    } else if (outcome.status === 'continue') {
+      visibleMessage = proseWithoutWrappers || outcome.statusReport || outcome.summary || 'Continuing.';
+    } else if (outcome.status === 'blocked') {
       // Preserve any prose the agent wrote before the AGENT_BLOCKED wrapper —
       // this is the agent's explanation or question to the user, critical for
       // training data and user context.
@@ -587,12 +613,15 @@ export class AgentNode extends BaseNode {
         .filter((part): part is string => Boolean(part && part.trim()))
         .map(part => part.trim());
       if (parts.length > 0) {
-        return parts.join('\n\n');
+        visibleMessage = parts.join('\n\n');
+      } else {
+        visibleMessage = 'Blocked.';
       }
-      return 'Blocked.';
+    } else {
+      visibleMessage = proseWithoutWrappers;
     }
 
-    return proseWithoutWrappers;
+    return this.isNoResponseRequestedText(visibleMessage) ? '' : visibleMessage;
   }
 
   private toOneLineStatusNote(value: string): string | null {
@@ -601,6 +630,90 @@ export class AgentNode extends BaseNode {
       .trim()
       .slice(0, 240);
     return normalized || null;
+  }
+
+  private getReplyTurnStartIndex(state: BaseThreadState): number | null {
+    for (let index = state.messages.length - 1; index >= 0; index--) {
+      const message = state.messages[index] as any;
+      if (message?.role !== 'user') continue;
+
+      const isToolResult = message.metadata?.kind === 'tool_result'
+        || (Array.isArray(message.content) && message.content.some((block: any) => block?.type === 'tool_result'));
+      if (isToolResult) continue;
+      const userTurnId = typeof message.id === 'string' ? message.id.trim() : '';
+      return userTurnId ? index + 1 : null;
+    }
+    return null;
+  }
+
+  private requiresVisibleInteractiveReply(state: BaseThreadState, currentTurnId: string | null): boolean {
+    const metadata = state.metadata as any;
+    const inputSource = String(metadata.inputSource || '').trim().toLowerCase();
+    const activeWorkflow = metadata.activeWorkflow;
+    const workflowStatus = String(activeWorkflow?.status || '').trim().toLowerCase();
+    const completedWorkflowStatuses = ['completed', 'done', 'failed', 'cancelled', 'stopped'];
+    const workflowIsActive = !!activeWorkflow && !completedWorkflowStatuses.includes(workflowStatus);
+    const workflowAwaitingInput = !!activeWorkflow?.humanInputWait
+      || !!activeWorkflow?.pendingDecision
+      || ['waiting', 'waiting_for_input', 'waiting_for_user', 'awaiting_input', 'awaiting_user'].includes(workflowStatus);
+
+    return metadata.isSubAgent === false
+      && !!currentTurnId
+      && metadata.desktopChatVisible === true
+      && !!String(metadata.threadId || '').trim()
+      && !!String(metadata.wsChannel || '').trim()
+      && inputSource === 'keyboard'
+      && !metadata.workflowNodeId
+      && !metadata.scopedWorkflowId
+      && !metadata.workflowExecutionId
+      && !workflowIsActive
+      && !workflowAwaitingInput
+      && metadata.waitingForUser !== true
+      && !metadata.delegatedJobId
+      && metadata.delegatedContractReturned !== true
+      && metadata._muteWsChat !== true
+      && metadata.subconsciousSilent !== true;
+  }
+
+  private hasDeliveredInlineFileReferenceForCurrentTurn(state: BaseThreadState, currentTurnId: string | null): boolean {
+    if (!currentTurnId) return false;
+    return (state.metadata as any).deliveredInlineFileReferenceTurnId === currentTurnId;
+  }
+
+  private hasCurrentTurnAssistantReply(state: BaseThreadState, startIndex: number | null): boolean {
+    if (startIndex === null) return true;
+
+    return state.messages.slice(startIndex).some((message: any) => {
+      if (message?.role !== 'assistant') return false;
+      if (['thinking', 'progress'].includes(String(message.metadata?.kind || ''))) return false;
+
+      const content = Array.isArray(message.content)
+        ? message.content
+          .filter((block: any) => block?.type === 'text' && typeof block.text === 'string')
+          .map((block: any) => block.text)
+          .join('\n')
+        : typeof message.content === 'string' ? message.content : '';
+      const visibleText = stripProtocolTags(content).trim();
+      if (visibleText && !this.isNoResponseRequestedText(visibleText)) return true;
+      return Array.isArray(message.content) && message.content.some((block: any) => block?.type === 'image');
+    });
+  }
+
+  private hasExplicitAlternateDisposition(
+    state: BaseThreadState,
+    resultText: string,
+  ): boolean {
+    const metadata = state.metadata as any;
+    const doneBlock = AGENT_DONE_XML_REGEX.exec(resultText)?.[1] || resultText;
+    const needsUserInput = /^Needs user input:\s*yes\s*$/im.test(doneBlock);
+    if (needsUserInput || isOverheardProtocolTurn(resultText)) return true;
+    if (metadata.waitingForUser === true || metadata.delegatedContractReturned === true || metadata.delegatedJobId) return true;
+    if (metadata.activeWorkflow?.humanInputWait || metadata.activeWorkflow?.status === 'running') return true;
+    return false;
+  }
+
+  private isNoResponseRequestedText(content: string): boolean {
+    return /^no response requested\.?$/i.test(stripProtocolTags(content).trim());
   }
 
   private async updateAgentStatusNote(state: BaseThreadState, statusNote: string): Promise<void> {
