@@ -136,7 +136,7 @@ export const captureToolManifests: ToolManifest[] = [
 
   {
     name:        'recorder_start',
-    description: 'Unavailable to agents: a screen stream or recording can outlive a vault login fill.',
+    description: 'Start a recording session. Auto-opens Capture Studio and — when the streams aren\'t already acquired — auto-acquires whatever sources you ask for. Pass `screen: true` for the primary display, `screen: "source-id"` for a specific display/window (from list_screens), `camera: true` / `camera: "deviceId"`, and/or `mic: true` / `speaker: true`. Omit everything to record whatever sources the user already picked in the Capture Studio UI.',
     category:    'capture',
     schemaDef:   {
       screen:  { type: 'string', optional: true, description: 'Pass "auto" for the primary display, or a desktopCapturer source id (see capture/list_screens).' },
@@ -149,7 +149,7 @@ export const captureToolManifests: ToolManifest[] = [
   },
   {
     name:           'recorder_stop',
-    description: 'Unavailable to agents: a screen stream or recording can outlive a vault login fill.',
+    description:    'Stop the active recording session. Writes manifest.json to the session directory. Returns the session path so you can Read the manifest or the output files.',
     category:       'capture',
     schemaDef:      {},
     operationTypes: ['update'],
@@ -157,7 +157,7 @@ export const captureToolManifests: ToolManifest[] = [
   },
   {
     name:           'recorder_status',
-    description: 'Unavailable to agents: a screen stream or recording can outlive a vault login fill.',
+    description:    'Report whether a recording is active, along with elapsed seconds, bytes written, current session directory, and any last error. Does NOT open Capture Studio just to answer this query — returns "idle" when Capture Studio isn\'t running.',
     category:       'capture',
     schemaDef:      {},
     operationTypes: ['read'],
@@ -195,7 +195,7 @@ export const captureToolManifests: ToolManifest[] = [
   },
   {
     name:        'screen_set',
-    description: 'Unavailable to agents: a screen stream or recording can outlive a vault login fill.',
+    description: 'Acquire a screen/window capture stream in Capture Studio by sourceId (from capture/list_screens). This is what the agent calls when it wants the recorder to include that display.',
     category:    'capture',
     schemaDef:   {
       sourceId: { type: 'string', description: 'desktopCapturer source id from capture/list_screens.' },

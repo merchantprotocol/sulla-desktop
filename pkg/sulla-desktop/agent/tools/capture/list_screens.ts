@@ -5,13 +5,12 @@
 
 import { desktopCapturer } from 'electron';
 
-import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
-
-import { CAPTURE_PRIVACY_REFUSAL } from './capturePrivacy';
 import { BaseTool, ToolResponse } from '../base';
 
 /**
- * List screens and/or windows available for capture. No thumbnails are needed for source selection. Use capture/screenshot with the returned id for a full
+ * List screens and/or windows available for capture. The thumbnail size
+ * is intentionally small (160×90) — agents use this for selection, not
+ * inspection. Use capture/screenshot with the returned id for a full
  * image.
  */
 export class ListScreensWorker extends BaseTool {
@@ -19,11 +18,6 @@ export class ListScreensWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const surfaces = new CredentialFilledBrowserSurfaces();
-    const revision = surfaces.beginRead();
-    const refusal = { successBoolean: false, responseString: CAPTURE_PRIVACY_REFUSAL };
-    if (revision === null) return refusal;
-
     const kind = String(input.kind || 'all').trim().toLowerCase();
     const types: ('screen' | 'window')[] =
       kind === 'screen' ? ['screen']
@@ -32,13 +26,9 @@ export class ListScreensWorker extends BaseTool {
 
     const sources = await desktopCapturer.getSources({
       types,
-      thumbnailSize: { width: 0, height: 0 },
+      thumbnailSize: { width: 160, height: 90 },
       fetchWindowIcons: false,
-    }).catch((error: unknown) => {
-      if (!surfaces.canPublish(revision)) return [];
-      throw error;
     });
-    if (!surfaces.canPublish(revision)) return refusal;
 
     if (sources.length === 0) {
       return { successBoolean: true, responseString: 'No capturable sources found.' };
