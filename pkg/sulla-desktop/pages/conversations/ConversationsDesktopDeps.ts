@@ -69,11 +69,22 @@ export class DesktopConversationAgentDmIpc implements ConversationAgentDmIpc {
 
 /** Receives body-free organization invalidations; each inbox refetches through its existing scoped IPC. */
 export class DesktopConversationInboxLiveEvents {
+  private activeOrganization = '';
+
   constructor(private readonly ipc: ElectronIpcRenderer) {}
 
+  /** The main-process inbox read binds delivery; selection changes only revoke the previous binding. */
+  setActiveOrganization(orgId: string | null): void {
+    const previous = this.activeOrganization;
+    this.activeOrganization = typeof orgId === 'string' ? orgId : '';
+    if (!this.activeOrganization || (previous && previous !== this.activeOrganization)) {
+      void this.ipc.invoke('org-conversations:inbox-live-events:unsubscribe').catch(() => undefined);
+    }
+  }
+
   onOrganizationChanged(listener: (orgId: string) => void): () => void {
-    const handler = (_event: unknown, update: { orgId?: unknown }): void => {
-      if (typeof update?.orgId === 'string') listener(update.orgId);
+    const handler = (): void => {
+      if (this.activeOrganization) listener(this.activeOrganization);
     };
     this.ipc.on('org-conversations:changed', handler);
     return () => { this.ipc.removeListener('org-conversations:changed', handler) };
@@ -128,6 +139,7 @@ export class ConversationsDesktopDeps {
       start: request => ipc.invoke('org-conversations:start', request),
       send: input => ipc.invoke('org-conversations:send', input),
       onOrganizationChanged: listener => liveEvents.onOrganizationChanged(listener),
+      setActiveOrganization: orgId => liveEvents.setActiveOrganization(orgId),
     };
   }
 }

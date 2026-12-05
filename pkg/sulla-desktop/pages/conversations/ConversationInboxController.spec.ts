@@ -65,6 +65,7 @@ class SyntheticInboxGateway implements OrgConversationsGateway {
 class ConversationInboxHarness {
   readonly events = new SyntheticInboxEvents();
   readonly store = new ConversationScreenStore();
+  readonly liveEventOrganizations: (string | null)[] = [];
   readonly controller: ConversationInboxController;
 
   constructor(gateway: OrgConversationsGateway) {
@@ -77,6 +78,7 @@ class ConversationInboxHarness {
       start: async () => ({ conversationId: 'conversation-synthetic-new' }),
       send: async () => ({ message: null }),
       onOrganizationChanged: listener => this.events.subscribe(listener),
+      setActiveOrganization: orgId => this.liveEventOrganizations.push(orgId),
     };
     const timers: ConversationTimers = { setTimeout: () => 1, clearTimeout: () => undefined };
     this.controller = new ConversationInboxController(gateway, ipc, this.store, timers);
@@ -169,10 +171,12 @@ describe('ConversationInboxController live refresh', () => {
     });
     const harness = new ConversationInboxHarness(gateway);
     await harness.mountWithInitialInbox();
+    expect(harness.liveEventOrganizations).toEqual([ORG_A]);
 
     const oldRefresh = harness.controller.refresh();
     await vi.waitFor(() => expect(orgAReads).toBe(2));
     harness.controller.switchOrg(ORG_B);
+    expect(harness.liveEventOrganizations).toEqual([ORG_A, ORG_B]);
     await vi.waitFor(() => expect(threadMessageIds(harness.controller, 'conversation-synthetic-b')).toEqual(['b-1']));
     oldOrgReply.resolve({ messages: [message('a-late', 'conversation-synthetic-a', ORG_A, SENDER, [RECEIVER], 'Synthetic stale A', '2026-12-05T10:02:00.000Z')] });
     await oldRefresh;
@@ -184,6 +188,7 @@ describe('ConversationInboxController live refresh', () => {
     expect(harness.controller.data.org).toBe(ORG_B);
     expect(harness.controller.data.messages.map(entry => entry.messageId)).toEqual(['b-1']);
     harness.controller.unmount();
+    expect(harness.liveEventOrganizations).toEqual([ORG_A, ORG_B, null]);
   });
 
   it('recovers from a failed refresh on later activity and removes the subscription on unmount', async () => {
@@ -212,6 +217,7 @@ describe('ConversationInboxController live refresh', () => {
     const readsBeforeUnmount = gateway.inboxReads.length;
     expect(harness.events.listenerCount).toBe(1);
     harness.controller.unmount();
+    expect(harness.liveEventOrganizations.at(-1)).toBeNull();
     expect(harness.events.listenerCount).toBe(0);
     harness.events.emit(ORG_A);
     await Promise.resolve();

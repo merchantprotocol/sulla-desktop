@@ -19,6 +19,7 @@ export interface ConversationInboxIpc {
   start(request: { orgId: string; participantUserIds: string[]; kind: 'direct' | 'group' }): Promise<{ conversationId: string }>;
   send(input: { orgId: string; conversationId: string; toUserIds: string[]; text: string }): Promise<{ message: unknown }>;
   onOrganizationChanged?(listener: (orgId: string) => void): () => void;
+  setActiveOrganization?(orgId: string | null): void;
 }
 
 /** Timers behind the organization retry, injectable so tests don't wait. */
@@ -75,12 +76,14 @@ export class ConversationInboxController {
     if (!this.mounted) {
       this.mounted = true;
       this.unsubscribeOrganizationChanged = this.ipc.onOrganizationChanged?.(orgId => this.onOrganizationChanged(orgId));
+      if (this.state.activeOrg) this.ipc.setActiveOrganization?.(this.state.activeOrg);
     }
     void this.initialize();
   }
 
   unmount(): void {
     this.mounted = false;
+    this.ipc.setActiveOrganization?.(null);
     this.unsubscribeOrganizationChanged?.();
     this.unsubscribeOrganizationChanged = undefined;
     this.pendingLiveRefreshOrg = undefined;
@@ -153,6 +156,7 @@ export class ConversationInboxController {
       this.retryAttempt = 0;
       this.clearRetry();
       if (!this.state.activeOrg) this.state.activeOrg = this.state.organizations[0].orgId;
+      this.ipc.setActiveOrganization?.(this.state.activeOrg);
       this.state.loading = false;
       await this.refresh();
     } catch (cause) {
@@ -168,6 +172,7 @@ export class ConversationInboxController {
   switchOrg(orgId: string): void {
     if (orgId === this.state.activeOrg) return;
     this.state.activeOrg = orgId;
+    this.ipc.setActiveOrganization?.(orgId);
     this.emptyConversations.value = [];
     void this.refresh();
   }

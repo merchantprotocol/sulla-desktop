@@ -9,6 +9,7 @@ type IpcListener = (event: unknown, payload: unknown) => void;
 
 class SyntheticIpcRenderer {
   private readonly listeners = new Map<string, Set<IpcListener>>();
+  readonly invocations: { channel: string; args: unknown[] }[] = [];
 
   on(channel: string, listener: IpcListener): void {
     const channelListeners = this.listeners.get(channel) ?? new Set<IpcListener>();
@@ -22,7 +23,12 @@ class SyntheticIpcRenderer {
     if (!channelListeners?.size) this.listeners.delete(channel);
   }
 
-  emit(channel: string, payload: unknown): void {
+  invoke(channel: string, ...args: unknown[]): Promise<unknown> {
+    this.invocations.push({ channel, args });
+    return Promise.resolve(undefined);
+  }
+
+  emit(channel: string, payload?: unknown): void {
     for (const listener of [...(this.listeners.get(channel) ?? [])]) listener({}, payload);
   }
 
@@ -30,17 +36,25 @@ class SyntheticIpcRenderer {
 }
 
 describe('DesktopConversationInboxLiveEvents', () => {
-  it('passes only typed org invalidations and removes its renderer listener', () => {
-    // risk: privacy and teardown; renderer invalidations carry scope only and never outlive the inbox subscription
+  it('uses its active org instead of IPC payload data and revokes main delivery on unmount', () => {
+    // risk: privacy and teardown; event payloads carry no IDs and renderer teardown revokes scoped delivery
     const ipc = new SyntheticIpcRenderer();
     const events = new DesktopConversationInboxLiveEvents(ipc as never);
     const received: string[] = [];
+    events.setActiveOrganization('org-synthetic');
     const unsubscribe = events.onOrganizationChanged(orgId => received.push(orgId));
 
-    ipc.emit('org-conversations:changed', { orgId: 'org-synthetic', id: 'private-thread', body: 'private message' });
-    ipc.emit('org-conversations:changed', { orgId: 7 });
-    expect(received).toEqual(['org-synthetic']);
+    ipc.emit('org-conversations:changed');
+    ipc.emit('org-conversations:changed', { orgId: 'org-foreign', id: 'private-thread', body: 'private message' });
+    expect(received).toEqual(['org-synthetic', 'org-synthetic']);
     expect(ipc.listenerCount('org-conversations:changed')).toBe(1);
+
+    events.setActiveOrganization(null);
+    expect(ipc.invocations).toEqual([{
+      channel: 'org-conversations:inbox-live-events:unsubscribe', args: [],
+    }]);
+    ipc.emit('org-conversations:changed');
+    expect(received).toHaveLength(2);
 
     unsubscribe();
     expect(ipc.listenerCount('org-conversations:changed')).toBe(0);

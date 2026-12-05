@@ -109,9 +109,16 @@ export class OrgConversationsIpcController implements IpcController {
     this.ipc.handle('conversation-servers:unpin', (_event, input: ConversationChannelPinRequest) => this.interactions.unpin(input));
     this.ipc.handle('org-conversations:organizations', () => this.backend().memberOrganizations());
     this.ipc.handle('org-conversations:directory', (_event, org?: string) => this.backend().loadOrgDirectory(org));
-    this.ipc.handle('org-conversations:inbox', async(_event, org?: string) => {
+    this.ipc.handle('org-conversations:inbox', async(event, org?: string) => {
+      const { conversationInboxLiveEventBridge } = await import('./cloud/liveEventsClient');
+      const revision = conversationInboxLiveEventBridge.beginInboxRead(event.sender);
       const result = await this.backend().loadOrgInboxMessages(org);
+      conversationInboxLiveEventBridge.completeAuthorizedInboxRead(event.sender, revision, result.membership.orgId);
       return { membership: result.membership, messages: result.messages.map(message => message.data) };
+    });
+    this.ipc.handle('org-conversations:inbox-live-events:unsubscribe', async(event) => {
+      const { conversationInboxLiveEventBridge } = await import('./cloud/liveEventsClient');
+      conversationInboxLiveEventBridge.unsubscribe(event.sender);
     });
     this.ipc.handle('org-conversations:memberships', async (_event, org?: string) => ({ memberships: await this.memberships.list(await this.orgIdOf(org)) }));
     this.ipc.handle('org-conversations:invitations', async (_event, org?: string) => ({ invitations: await this.invitations.listPending(await this.orgIdOf(org)) }));

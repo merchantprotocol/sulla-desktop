@@ -351,6 +351,7 @@ export interface IpcMainInvokeEvents {
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };
   'org-conversations:inbox': (org?: string) => { membership: { orgId: string; name: string }; messages: readonly import('@sulla/domain').MessageEnvelope['data'][] };
+  'org-conversations:inbox-live-events:unsubscribe': () => void;
   'org-conversations:contact-requests': (org?: string) => { requests: readonly import('@sulla/domain').MessageEnvelope['data'][] };
   'org-conversations:memberships': (org?: string) => { memberships: { userId: string; name: string; role: 'owner' | 'admin' | 'member'; joinedAt: string; isPayer: boolean }[] };
   'org-conversations:invitations': (org?: string) => { invitations: { id: string; email: string; expiresAt: string }[] };
@@ -1453,7 +1454,7 @@ export interface IpcRendererEvents {
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
   'conversation-servers:changed': (event: { channelId: string }) => void;
-  'org-conversations:changed': (event: { orgId: string }) => void;
+  'org-conversations:changed': () => void;
   'conversation-agent-dms:changed': (event: { dmId: string }) => void;
   'tabs:release': (transferId: string, tabId: string) => void;
   'tabs:release-finalize': (transferId: string, tabId: string) => void;

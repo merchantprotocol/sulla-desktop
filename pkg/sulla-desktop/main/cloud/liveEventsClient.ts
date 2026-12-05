@@ -68,7 +68,7 @@ export class CloudLiveEventsClient {
 }
 
 export const conversationServersLiveEventBridge = new ConversationServersLiveEventBridge(channelId => {for(const win of BrowserWindow.getAllWindows()){try{win.webContents.send('conversation-servers:changed',{channelId})}catch{/* window gone */}}});
-export const conversationInboxLiveEventBridge = new ConversationInboxLiveEventBridge(orgId => {for(const win of BrowserWindow.getAllWindows()){try{win.webContents.send('org-conversations:changed',{orgId})}catch{/* window gone */}}});
+export const conversationInboxLiveEventBridge = new ConversationInboxLiveEventBridge();
 export const conversationAgentDmLiveEventBridge = new ConversationAgentDmLiveEventBridge();
 
 export const CloudLiveEvents = new CloudLiveEventsClient({

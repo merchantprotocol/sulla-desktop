@@ -2,28 +2,60 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
-import { ConversationInboxLiveEventBridge } from '../ConversationInboxLiveEventBridge';
+import { describe, expect, it } from 'vitest';
+import { ConversationInboxLiveEventBridge, type ConversationInboxLiveEventSender } from '../ConversationInboxLiveEventBridge';
+
+class SyntheticInboxSender implements ConversationInboxLiveEventSender {
+  private destroyed = false;
+  private readonly destroyListeners = new Set<() => void>();
+  readonly deliveries: { channel: string; args: unknown[] }[] = [];
+
+  isDestroyed(): boolean { return this.destroyed; }
+  send(channel: string, ...args: unknown[]): void { this.deliveries.push({ channel, args }); }
+  once(event: 'destroyed', listener: () => void): this {
+    if (event === 'destroyed') this.destroyListeners.add(listener);
+    return this;
+  }
+  removeListener(event: 'destroyed', listener: () => void): this {
+    if (event === 'destroyed') this.destroyListeners.delete(listener);
+    return this;
+  }
+  destroy(): void {
+    this.destroyed = true;
+    for (const listener of [...this.destroyListeners]) listener();
+    this.destroyListeners.clear();
+  }
+}
 
 describe('ConversationInboxLiveEventBridge', () => {
-  it('publishes only the organization scope for a changed conversation event', () => {
-    // risk: privacy; message contents and conversation identifiers must never cross the broad invalidation channel
-    const publish = vi.fn();
-    const bridge = new ConversationInboxLiveEventBridge(publish);
+  it('delivers a body-free invalidation only to the sender with an authorized inbox read for that org', () => {
+    // risk: tenant isolation and privacy; unrelated windows must receive nothing and event payloads must not cross IPC
+    const bridge = new ConversationInboxLiveEventBridge();
+    const inboxSender = new SyntheticInboxSender();
+    const unrelatedSender = new SyntheticInboxSender();
+    const foreignOrgSender = new SyntheticInboxSender();
+    const revision = bridge.beginInboxRead(inboxSender);
+    const foreignRevision = bridge.beginInboxRead(foreignOrgSender);
 
+    // Main calls this only after the existing authenticated inbox path resolves a membership.
+    bridge.completeAuthorizedInboxRead(inboxSender, revision, 'org-synthetic');
+    bridge.completeAuthorizedInboxRead(foreignOrgSender, foreignRevision, 'org-other-synthetic');
     bridge.dispatch({
       topic: 'conversations', type: 'changed', orgId: 'org-synthetic', id: 'private-thread-id',
       body: { text: 'private message content' },
     } as never);
 
-    expect(publish).toHaveBeenCalledTimes(1);
-    expect(publish).toHaveBeenLastCalledWith('org-synthetic');
+    expect(inboxSender.deliveries).toEqual([{ channel: 'org-conversations:changed', args: [] }]);
+    expect(unrelatedSender.deliveries).toEqual([]);
+    expect(foreignOrgSender.deliveries).toEqual([]);
   });
 
-  it('fails closed for unrelated, malformed, or unscoped events', () => {
+  it('fails closed for other event types, topics, and malformed org scopes', () => {
     // risk: tenant isolation; only authenticated organization-scoped conversation changes may invalidate an inbox
-    const publish = vi.fn();
-    const bridge = new ConversationInboxLiveEventBridge(publish);
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender = new SyntheticInboxSender();
+    const revision = bridge.beginInboxRead(sender);
+    bridge.completeAuthorizedInboxRead(sender, revision, 'org-synthetic');
 
     bridge.dispatch({ topic: 'agent-dms', type: 'changed', orgId: 'org-synthetic' });
     bridge.dispatch({ topic: 'conversations', type: 'created', orgId: 'org-synthetic' });
@@ -32,6 +64,32 @@ describe('ConversationInboxLiveEventBridge', () => {
     bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: ' org-synthetic ' });
     bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'x'.repeat(257) });
 
-    expect(publish).not.toHaveBeenCalled();
+    expect(sender.deliveries).toEqual([]);
+  });
+
+  it('revokes on org switch, unmount, and sender destruction without letting a stale read restore access', () => {
+    // risk: tenant isolation; stale org reads and destroyed inbox renderers cannot retain live delivery
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender = new SyntheticInboxSender();
+    const oldRead = bridge.beginInboxRead(sender);
+    bridge.completeAuthorizedInboxRead(sender, oldRead, 'org-synthetic-a');
+
+    bridge.unsubscribe(sender); // switch away from org A before starting the B inbox read
+    const newRead = bridge.beginInboxRead(sender);
+    bridge.completeAuthorizedInboxRead(sender, oldRead, 'org-synthetic-a');
+    bridge.completeAuthorizedInboxRead(sender, newRead, 'org-synthetic-b');
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-a' });
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
+    expect(sender.deliveries).toEqual([{ channel: 'org-conversations:changed', args: [] }]);
+
+    bridge.unsubscribe(sender); // inbox unmount
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
+    expect(sender.deliveries).toHaveLength(1);
+
+    const mountedRead = bridge.beginInboxRead(sender);
+    bridge.completeAuthorizedInboxRead(sender, mountedRead, 'org-synthetic-b');
+    sender.destroy();
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
+    expect(sender.deliveries).toHaveLength(1);
   });
 });
