@@ -19,7 +19,7 @@
 // `webContents` APIs directly — no guest-side code needed.
 
 import type { AgentScreenshotCapture, BeginCapture, CaptureOptions, CaptureOverlays } from './AgentScreenshotCapture';
-import { CredentialFilledDocumentGuard } from './CredentialFilledDocumentGuard';
+import { CREDENTIAL_SCREENSHOT_REFUSAL, CredentialFilledDocumentGuard } from './CredentialFilledDocumentGuard';
 import { CredentialFilledPageView } from './CredentialFilledPageView';
 import { markSyntheticInput } from './syntheticInput';
 
@@ -282,7 +282,7 @@ export class GuestBridge {
   }
 
   async annotateElements(): Promise<{ index: number; label: string; x: number; y: number; width: number; height: number }[]> {
-    const result = await this.exec(`
+    const result = await this.readDocumentContent(() => this.exec(`
       (function() {
         document.querySelectorAll('[data-sulla-annotation]').forEach(el => el.remove());
         const interactive = document.querySelectorAll('a, button, input, textarea, select, [role="button"], [tabindex], [onclick]');
@@ -299,38 +299,37 @@ export class GuestBridge {
         }
         return results;
       })()
-    `);
+    `));
     return Array.isArray(result) ? result as any[] : [];
   }
 
   async removeAnnotations(): Promise<void> {
-    await this.exec(`document.querySelectorAll('[data-sulla-annotation]').forEach(el => el.remove())`);
+    await this.exec(`document.querySelectorAll('[data-sulla-grid],[data-sulla-annotation]').forEach(el => el.remove())`);
   }
 
   // ── Screenshot capture (Chrome DevTools Protocol) ────────────────
   async captureScreenshot(options: CaptureOptions = {}, overlays?: CaptureOverlays) {
-    const redactFormFields = this.credentialGuard.isCredentialFilledDocument();
-    const cssSelector = redactFormFields
-      ? 'input, textarea, select'
-      : 'input[type="password"], input[data-sulla-password-field]';
+    if (this.isCredentialFillTainted()) throw new Error(CREDENTIAL_SCREENSHOT_REFUSAL);
+    const cssSelector = 'input[type="password"], input[data-sulla-password-field]';
     let redactionApplied = false;
-    const result = await this.exec(`(function() {
-      if (!document.documentElement) return false;
-      var style = document.createElement('style');
-      style.setAttribute('data-sulla-field-redaction', '1');
-      style.textContent = ${ JSON.stringify(`${ cssSelector } { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }`) };
-      (document.head || document.documentElement).appendChild(style);
-      return true;
-    })()`);
-    if (result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
-    redactionApplied = true;
-
     try {
+      const result = await this.exec(`(function() {
+        if (!document.documentElement) return false;
+        var style = document.createElement('style');
+        style.setAttribute('data-sulla-field-redaction', '1');
+        style.textContent = ${ JSON.stringify(`${ cssSelector } { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }`) };
+        (document.head || document.documentElement).appendChild(style);
+        return true;
+      })()`);
+      redactionApplied = result === true;
+      if (this.isCredentialFillTainted()) throw new Error(CREDENTIAL_SCREENSHOT_REFUSAL);
+      if (!redactionApplied) throw new Error('Browser screenshot field redaction is unavailable.');
       return await this.screenshots.capture(this.wc, this.beginCapture, options, overlays);
     } finally {
       if (redactionApplied) {
         await this.exec("document.querySelectorAll('[data-sulla-field-redaction]').forEach(el => el.remove())");
       }
+      if (this.isCredentialFillTainted()) throw new Error(CREDENTIAL_SCREENSHOT_REFUSAL);
     }
   }
 

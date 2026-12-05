@@ -17,6 +17,10 @@ import { GetPageSnapshotWorker } from '../../../tools/browser/snapshot';
 import { GetPageTextWorker } from '../../../tools/browser/text';
 import { BrowserTabWorker } from '../../../tools/browser/tab';
 import { ClickElementWorker } from '../../../tools/browser/click';
+import { ScreenshotWorker } from '../../../tools/browser/screenshot';
+import { MoveMouseWorker } from '../../../tools/browser/hover';
+import { ClickCoordinatesWorker } from '../../../tools/browser/click_at';
+import { saveScreenshot } from '../../../tools/browser/screenshot_store';
 import { SynthesizeTabsWorker } from '../../../tools/browser/synthesize_tabs';
 import { SetFieldWorker } from '../../../tools/browser/fill';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
@@ -340,7 +344,7 @@ describe('credential-filled browser tool egress', () => {
     const markdown = await withinDeadline(bridge.getActionableMarkdown());
     const buttonHandle = markdown.match(/\*\*(@btn-[^*]+)\*\*/)![1];
     const click = await withinDeadline(callWorker(new ClickElementWorker(), { handle: buttonHandle }));
-    const screenshot = await withinDeadline(bridge.captureScreenshot());
+    const screenshot = await withinDeadline(callWorker(new ScreenshotWorker(), {}));
     const form = await withinDeadline(callWorker(new GetFormValuesWorker(), {}));
 
     const safeResults = JSON.stringify({ snapshot, text, click, screenshot, form });
@@ -350,7 +354,7 @@ describe('credential-filled browser tool egress', () => {
     expect(text.responseString).not.toContain(SYNTHETIC_USERNAME);
     expect(text.responseString).not.toContain(SYNTHETIC_PASSWORD);
     expect(click.successBoolean).toBe(true);
-    expect(screenshot?.metadata).toMatchObject({ fieldsRedacted: true });
+    expect(screenshot).toMatchObject({ successBoolean: false, responseString: 'Screenshots are unavailable on a vault-filled tab.' });
     expect(form).toMatchObject({ successBoolean: false, responseString: expect.stringContaining('Form values are unavailable on a vault-filled page.') });
   });
 
@@ -397,6 +401,54 @@ describe('credential-filled browser tool egress', () => {
     expect(clicked.responseString).toContain('Credential-filled page');
     expect(clicked.responseString).not.toContain('/result');
     expect(clicked.responseString).not.toContain(marker);
+  });
+
+  it('denies raw captures and skips annotation evaluation on a tainted redirect (R6-02)', async() => {
+    const capture = vi.fn();
+    bridge = new GuestBridge(webContents as any, TAB_ID, { capture } as any, vi.fn());
+    bridgeSlot.bridge = bridge;
+    bridge.markCredentialFilledDocument();
+    webContents.navigate('http://example.test/redirect', '<button>synthetic-reflected-label</button>');
+    const execute = vi.spyOn(webContents, 'executeJavaScript');
+
+    for (const worker of [new ScreenshotWorker(), new ClickCoordinatesWorker(), new MoveMouseWorker()]) {
+      expect(await callWorker(worker, { x: 1, y: 1, annotate: true })).toMatchObject({
+        successBoolean: false, responseString: 'Screenshots are unavailable on a vault-filled tab.',
+      });
+    }
+    await expect(bridge.captureScreenshot()).rejects.toThrow('Screenshots are unavailable');
+    expect(await bridge.annotateElements()).toEqual([]);
+    expect(execute).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('drops screenshot pixels during a fill and rechecks before persisting (R6-02)', async() => {
+    let startCapture!: () => void;
+    let complete!: (screenshot: any) => void;
+    const started = new Promise<void>((resolve) => { startCapture = resolve });
+    const capture = vi.fn(() => {
+      startCapture();
+      return new Promise<any>((resolve) => { complete = resolve });
+    });
+    bridge = new GuestBridge(webContents as any, TAB_ID, { capture } as any, vi.fn());
+    const pending = expect(bridge.captureScreenshot()).rejects.toThrow('Screenshots are unavailable');
+    await started;
+    bridge.markCredentialFilledDocument();
+    webContents.navigate('http://example.test/result');
+    complete({ base64: 'synthetic-pixels' });
+    await pending;
+
+    // Separately exercise a fill after capture returned, while building the tool result.
+    const clean = new SyntheticWebContents();
+    bridge = createBridge(clean);
+    bridgeSlot.bridge = bridge;
+    clean.window.sullaBridge.getPageTitle = () => {
+      bridge.markCredentialFilledDocument();
+      return 'synthetic-reflected-title';
+    };
+    const result = await callWorker(new ScreenshotWorker(), { grid: false });
+    expect(result).toMatchObject({ successBoolean: false, responseString: 'Screenshots are unavailable on a vault-filled tab.' });
+    expect(saveScreenshot).not.toHaveBeenCalled();
   });
 
   it('keeps content and eval restricted through redirects while a fresh agent tab reads normally (R6-03)', async() => {

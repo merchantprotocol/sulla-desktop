@@ -6,6 +6,8 @@ import type { WebContents } from 'electron';
 
 const GUARD_KEY = Symbol('sulla.credentialFilledDocumentGuard');
 
+export const CREDENTIAL_SCREENSHOT_REFUSAL = 'Screenshots are unavailable on a vault-filled tab.';
+
 export type AgentJavaScriptDecision = 'allowed' | 'credential_filled' | 'password_field_filled' | 'inspection_failed';
 
 /**

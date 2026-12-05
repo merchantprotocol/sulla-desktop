@@ -338,7 +338,7 @@ export class ExecInPageWorker extends BaseTool {
         try {
           const screenshotData = await result.bridge.captureScreenshot({ format: 'jpeg', quality: 80 });
           if (screenshotData?.base64) {
-            const ref = await saveScreenshot(screenshotData);
+            const ref = await saveScreenshot(screenshotData, () => result.bridge.isCredentialFillTainted());
             responseObj.screenshot = ref;
             if (ref.liveHumanView) responseObj.responseString += ` ${ LIVE_VIEW_NOTE }`;
           }

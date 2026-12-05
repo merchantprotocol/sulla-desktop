@@ -8,7 +8,7 @@ import { ChatToolReporting } from '../ChatToolReporting';
 import { saveScreenshot } from './screenshot_store';
 
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
-import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
+import { CREDENTIAL_SCREENSHOT_REFUSAL, CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { getChromeApi } from '@pkg/main/chromeApi';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
@@ -182,16 +182,19 @@ export class BackgroundBrowseWorker extends BaseTool {
         const bridge = tabRegistry.bridge(String(input.tabId), caller);
         const webContents = BrowserTabViewManager.getInstance().getWebContents(String(input.tabId));
         const guard = webContents ? CredentialFilledDocumentGuard.forWebContents(webContents) : null;
-        const redactAllFields = bridge?.isCredentialFilledDocument() ?? guard?.isCredentialFilledDocument() ?? false;
+        const isTainted = () => guard?.isCredentialFillTainted() === true;
+        const refusal = (): ToolResponse => ({ successBoolean: false, responseString: CREDENTIAL_SCREENSHOT_REFUSAL });
+        if (isTainted()) return refusal();
         let redactionApplied = false;
         const injected = await chrome.scripting.executeScript({
           target: { tabId: input.tabId },
-          code: `(${ SCREENSHOT_FIELD_REDACTION_SCRIPT })(${ redactAllFields })`,
+          code: `(${ SCREENSHOT_FIELD_REDACTION_SCRIPT })(false)`,
         }, caller);
         if (injected[0]?.result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
         redactionApplied = true;
         let screenshot;
         try {
+          if (isTainted()) return refusal();
           screenshot = await chrome.captureHiddenTabScreenshot(input.tabId, {
             viewport: input.viewport, fullPage: input.fullPage, scale: input.scale,
           }, caller);
@@ -204,6 +207,7 @@ export class BackgroundBrowseWorker extends BaseTool {
           }
         }
 
+        if (isTainted()) return refusal();
         if (!screenshot) {
           return {
             successBoolean: false,
@@ -211,9 +215,11 @@ export class BackgroundBrowseWorker extends BaseTool {
           };
         }
 
-        const ref = await saveScreenshot(screenshot);
         const safeTitle = bridge ? await bridge.getPageTitle().catch(() => '') : '';
         const safeUrl = bridge ? await bridge.getPageUrl().catch(() => '') : '';
+        if (isTainted()) return refusal();
+        const ref = await saveScreenshot(screenshot, isTainted);
+        if (isTainted()) return refusal();
 
         return {
           successBoolean: true,

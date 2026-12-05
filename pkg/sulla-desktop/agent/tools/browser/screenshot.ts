@@ -7,6 +7,7 @@ import { BaseTool, ToolResponse } from '../base';
 import { LIVE_VIEW_NOTE, saveScreenshot } from './screenshot_store';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
+import { CREDENTIAL_SCREENSHOT_REFUSAL } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 /**
@@ -25,6 +26,10 @@ export class ScreenshotWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
+    const isTainted = () => result.bridge.isCredentialFillTainted();
+    const refusal = (): ToolResponse => ({ successBoolean: false, responseString: CREDENTIAL_SCREENSHOT_REFUSAL });
+    if (isTainted()) return refusal();
+
 
     let annotations: any[] = [];
     const addGrid = input.grid !== false; // grid on by default
@@ -46,7 +51,7 @@ export class ScreenshotWorker extends BaseTool {
           annotations = measured;
         },
         remove: async() => {
-          await result.bridge.execInPage("document.querySelectorAll('[data-sulla-grid],[data-sulla-annotation]').forEach(el => el.remove())");
+          await result.bridge.removeAnnotations();
         },
       } : undefined);
 
@@ -60,7 +65,9 @@ export class ScreenshotWorker extends BaseTool {
 
       const title = await result.bridge.getPageTitle();
       const url = await result.bridge.getPageUrl();
-      const ref = await saveScreenshot(screenshot);
+      if (isTainted()) return refusal();
+      const ref = await saveScreenshot(screenshot, isTainted);
+      if (isTainted()) return refusal();
 
       return {
         successBoolean: true,
@@ -68,6 +75,7 @@ export class ScreenshotWorker extends BaseTool {
         screenshot:     ref,
       } as any;
     } catch (err) {
+      if (isTainted()) return refusal();
       return {
         successBoolean: false,
         responseString: `[${ result.assetId }] Screenshot failed: ${ String(err) }`,
