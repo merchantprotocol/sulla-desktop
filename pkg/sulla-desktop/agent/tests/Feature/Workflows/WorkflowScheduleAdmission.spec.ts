@@ -13,7 +13,6 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 dbDescribe('scheduled workflow admission with real Postgres', () => {
   const database = new TestDatabase();
   let postgres: typeof import('../../../database/PostgresClient').postgresClient;
-  let executionModel: typeof import('../../../database/models/WorkflowExecutionModel').WorkflowExecutionModel;
   const triggerKeys: string[] = [];
 
   beforeAll(async() => {
@@ -24,7 +23,6 @@ dbDescribe('scheduled workflow admission with real Postgres', () => {
     postgres = (await import('../../../database/PostgresClient')).postgresClient;
     await postgres.initialize();
     await postgres.query(`SET search_path TO "${ database.schema }", public`);
-    executionModel = (await import('../../../database/models/WorkflowExecutionModel')).WorkflowExecutionModel;
   }, 60_000);
 
   afterEach(async() => {
@@ -59,12 +57,14 @@ dbDescribe('scheduled workflow admission with real Postgres', () => {
     const localState = { messages: [], metadata: {} } as any;
 
     const result = await activateWorkflowOnState(localState, { workflowId, definitionSnapshot: definition, triggerKey });
-    const persisted = await executionModel.findByTriggerKey(triggerKey);
+    const persisted = await database.query('SELECT execution_id FROM workflow_executions WHERE trigger_key = $1', [triggerKey]);
 
     expect(result).toMatchObject({ ok: false, skipped: 'duplicate_schedule_slot' });
-    expect(result.responseString).toContain(managerExecutionId);
+    expect(result.responseString).toContain('already claimed');
+    expect(result.responseString).not.toContain(managerExecutionId);
     expect(localState.metadata.activeWorkflow).toBeUndefined();
-    expect(persisted?.attributes.execution_id).toBe(managerExecutionId);
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0].execution_id).toBe(managerExecutionId);
   });
 
   // risk: ownership transfer race — concurrent manager/fallback claims for one slot admit exactly one run.

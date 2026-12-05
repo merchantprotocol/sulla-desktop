@@ -40,16 +40,8 @@ export async function runCatchUpScan(
   const { WorkflowExecutionModel } = await import('../../database/models/WorkflowExecutionModel');
   const service = new WorkflowScheduleCatchUpService({
     listProductionWorkflows: async() => await WorkflowModel.listByStatus('production') as any,
-    findByTriggerKey: async(triggerKey) => {
-      const execution = await WorkflowExecutionModel.findByTriggerKey(triggerKey);
-
-      return execution ? { executionId: execution.attributes.execution_id } : null;
-    },
-    findActiveByWorkflow: async(workflowId) => {
-      const execution = await WorkflowExecutionModel.findActiveByWorkflow(workflowId);
-
-      return execution ? { executionId: execution.attributes.execution_id } : null;
-    },
+    hasTriggerKey: async(triggerKey) => await WorkflowExecutionModel.hasTriggerKey(triggerKey),
+    hasActiveByWorkflow: async(workflowId) => await WorkflowExecutionModel.countActiveByWorkflow(workflowId) > 0,
     dispatch: async(workflowId, triggerInput, triggerKey) => {
       const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');
 

@@ -656,7 +656,7 @@ export interface RoutineExecutionOptions {
   executionScope?:     { taskId: string; generation: number };
   /** Deterministic playbook execution id for idempotent dispatch. */
   executionId?:        string;
-  /** Durable scheduled-slot key shared with the container manager and fallback scheduler. */
+  /** Trusted internal scheduled-slot key; it is never accepted through the manager HTTP request body. */
   triggerKey?:         string;
   /** Optional lifecycle callback for trusted in-process dispatchers. */
   onStarted?:          (executionId: string) => void | Promise<void>;
@@ -674,18 +674,19 @@ export async function executeRoutine(
   triggerPayload?: string,
   options?: RoutineExecutionOptions,
 ): Promise<RoutineExecutionResult> {
-  // User-triggered and scheduled Desktop runs are owned by the container
-  // manager when it is healthy. Task-scoped immutable snapshots keep the
-  // legacy path until their dispatcher contract is represented by the
-  // manager API; this is the explicit startup/compatibility fallback.
+  // Ordinary Desktop runs are owned by the container manager when healthy.
+  // A trusted scheduled fallback with a trigger key stays on the local path so
+  // it can atomically claim the shared database slot instead of sending a
+  // caller-controlled slot key through the manager's public run API.
   if (!options?.definitionSnapshot && !options?.executionScope && !options?.onSettled) {
     try {
       const { getWorkflowManagerClient } = await import('@pkg/agent/services/WorkflowManagerClient');
       const manager = getWorkflowManagerClient();
-      if (await manager.isHealthy(true)) {
+      const managerHealthy = await manager.isHealthy(true);
+      if (managerHealthy && !options?.triggerKey) {
         const launched: any = options?.resumeExecutionId
           ? await manager.request('POST', `/v1/runs/${ encodeURIComponent(options.resumeExecutionId) }/resume`, {})
-          : await manager.startRun({ workflowId, message: triggerPayload ?? '', ...(options?.triggerKey ? { triggerKey: options.triggerKey } : {}) });
+          : await manager.startRun({ workflowId, message: triggerPayload ?? '' });
         await options?.onStarted?.(launched.executionId);
         return {
           workflowId,
@@ -693,7 +694,7 @@ export async function executeRoutine(
           ...(launched.deduplicated ? { skipped: 'duplicate_schedule_slot' as const } : {}),
         };
       }
-      manager.logFallback('Run button execution');
+      if (!managerHealthy) manager.logFallback('Run button execution');
     } catch (error) {
       throw new Error(`Workflow manager refused run execution: ${ error instanceof Error ? error.message : String(error) }`);
     }

@@ -431,7 +431,7 @@ export async function activateWorkflowOnState(
       return {
         ok:             false,
         skipped:        'duplicate_schedule_slot',
-        responseString: `Scheduled slot was already claimed by execution ${ admission.executionId }; no duplicate run was started.`,
+        responseString: 'Scheduled slot was already claimed; no duplicate run was started.',
       };
     }
     state.metadata.activeWorkflow = playbook;

@@ -29,8 +29,8 @@ export interface WorkflowScheduleRow {
 
 export interface WorkflowScheduleCatchUpPorts {
   listProductionWorkflows(): Promise<WorkflowScheduleRow[]>;
-  findByTriggerKey(triggerKey: string): Promise<{ executionId: string } | null>;
-  findActiveByWorkflow(workflowId: string): Promise<{ executionId: string } | null>;
+  hasTriggerKey(triggerKey: string): Promise<boolean>;
+  hasActiveByWorkflow(workflowId: string): Promise<boolean>;
   dispatch(workflowId: string, triggerInput: string, triggerKey: string): Promise<{ skipped?: string } | void>;
   now(): Date;
 }
@@ -90,16 +90,16 @@ export class WorkflowScheduleCatchUpService {
           continue;
         }
         const triggerKey = new WorkflowScheduleSlotKey(id, String(node.id), previousFire).value();
-        const existing = await this.ports.findByTriggerKey(triggerKey);
-        if (existing) {
-          lines.push(`  • ${ name } — ok: slot ${ previousFire.toISOString() } already claimed by ${ existing.executionId }`);
+        const alreadyClaimed = await this.ports.hasTriggerKey(triggerKey);
+        if (alreadyClaimed) {
+          lines.push(`  • ${ name } — ok: slot ${ previousFire.toISOString() } already claimed; no duplicate dispatch`);
           continue;
         }
 
         missedCount++;
-        const active = await this.ports.findActiveByWorkflow(id);
-        if (active) {
-          lines.push(`  • ${ name } — MISSED ${ previousFire.toISOString() } but execution ${ active.executionId } is already active — skipped`);
+        const hasActiveExecution = await this.ports.hasActiveByWorkflow(id);
+        if (hasActiveExecution) {
+          lines.push(`  • ${ name } — MISSED ${ previousFire.toISOString() } but an execution is already active — skipped`);
           continue;
         }
         if (dryRun) {

@@ -37,6 +37,7 @@ interface WorkflowExecutionAttributes {
 export interface WorkflowExecutionAdmission {
   /** False means another scheduler/owner already claimed this trigger slot. */
   admitted: boolean;
+  /** Empty when rejected as a duplicate, to avoid disclosing another owner's execution ID. */
   executionId: string;
 }
 
@@ -126,10 +127,10 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
     return postgresClient.transaction(async(client) => {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`workflow-admission:${ params.workflowId }`]);
       if (params.triggerKey) {
-        const existing = (await client.query<{ execution_id: string }>(
-          'SELECT execution_id FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
+        const existing = (await client.query(
+          'SELECT 1 FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
         )).rows[0];
-        if (existing) return { admitted: false, executionId: existing.execution_id };
+        if (existing) return { admitted: false, executionId: '' };
       }
       if (options.supersedesExecutionId) {
         await WorkflowExecutionModel.supersede(options.supersedesExecutionId, params.executionId, client);
@@ -153,10 +154,10 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
             params.scopeGeneration ?? null, params.triggerKey],
         );
         if (!inserted.rowCount) {
-          const existing = (await client.query<{ execution_id: string }>(
-            'SELECT execution_id FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
+          const existing = (await client.query(
+            'SELECT 1 FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
           )).rows[0];
-          if (existing) return { admitted: false, executionId: existing.execution_id };
+          if (existing) return { admitted: false, executionId: '' };
           throw new Error('Schedule trigger key conflicted with an execution from another workflow.');
         }
       } else {
@@ -424,12 +425,11 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
     return m;
   }
 
-  /** Find a schedule slot already claimed by either the manager or Desktop fallback. */
-  static async findByTriggerKey(triggerKey: string): Promise<WorkflowExecutionModel | null> {
-    const row = await postgresClient.queryOne(
-      'SELECT * FROM workflow_executions WHERE trigger_key = $1', [triggerKey],
-    );
-    return row ? WorkflowExecutionModel.hydrate(row) : null;
+  /** Existence-only slot lookup for catch-up, which must not disclose foreign execution IDs. */
+  static async hasTriggerKey(triggerKey: string): Promise<boolean> {
+    return Boolean(await postgresClient.queryOne(
+      'SELECT 1 FROM workflow_executions WHERE trigger_key = $1', [triggerKey],
+    ));
   }
 
   /**

@@ -267,14 +267,13 @@ async function startRun(params: {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`workflow-admission:${ workflow.id }`]);
     if (params.triggerKey) {
-      // Slot identity is global: an owner transfer must not make a claimed
-      // occurrence appear new to the replacement owner.
       const existing = await client.query(
-        'SELECT execution_id FROM workflow_executions WHERE trigger_key=$1', [params.triggerKey],
+        `SELECT execution_id,runner_id FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`,
+        [...identityParams(identity), params.triggerKey],
       );
       if (existing.rows[0]) {
         await client.query('COMMIT');
-        return { executionId: existing.rows[0].execution_id, runnerId: '', deduplicated: true };
+        return { executionId: existing.rows[0].execution_id, runnerId: existing.rows[0].runner_id, deduplicated: true };
       }
     }
     const active = await client.query(
@@ -304,7 +303,9 @@ async function startRun(params: {
   } finally {
     client.release();
   }
-  if (!inserted?.rowCount) throw new Error('trigger key is already owned by another context');
+  // A global unique-slot conflict can belong to a previous owner. Report only
+  // that the slot was claimed; never return another identity's execution id.
+  if (!inserted?.rowCount) return { executionId: '', runnerId: '', deduplicated: true };
   await emitEvent(executionId, workflow.id, 'workflow_started', { workflowName: workflow.name });
   return { executionId, runnerId: await launch(executionId) };
 }
@@ -418,9 +419,10 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
       }
       if (now.getTime() - previous.getTime() > Math.min(Math.max(lookbackDays, 1), 31) * 86_400_000) continue;
       const key = new WorkflowScheduleSlotKey(workflow.id, node.id, previous).value();
-      // The slot key is durable across owner transfers, so do not scope this
-      // lookup to the current identity.
-      const exists = await pool.query('SELECT 1 FROM workflow_executions WHERE trigger_key=$1', [key]);
+      const exists = await pool.query(
+        `SELECT 1 FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`,
+        [...identityParams(identity), key],
+      );
       if (exists.rowCount) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'already-fired' });
       else if (dryRun) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'missed' });
       else {
@@ -433,7 +435,7 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
           workflowId: workflow.id,
           expectedAt: previous.toISOString(),
           status:     started.deduplicated ? 'already-fired' : 'dispatched',
-          ...started,
+          ...(started.deduplicated ? { deduplicated: true } : started),
         });
       }
     }
@@ -591,14 +593,10 @@ app.post('/v1/runs', requireMutationRole, async(request: AuthenticatedRequest, r
     const workflowId = typeof request.body?.workflowId === 'string' ? request.body.workflowId.trim() : '';
     if (!workflowId) return response.status(400).json({ error: 'workflowId is required' });
     const message = typeof request.body?.message === 'string' ? request.body.message : '';
-    const triggerKey = typeof request.body?.triggerKey === 'string' && request.body.triggerKey.startsWith(`schedule:${ workflowId }:`)
-      ? request.body.triggerKey
-      : undefined;
     const identity = request.identity!;
     response.status(202).json(await startRun({
       workflowId,
       message,
-      triggerKey,
       parentExecutionId: identity.kind === 'runner' ? identity.executionId : undefined,
     }, identity));
   } catch (error) { next(error) }

@@ -20,8 +20,8 @@ function fixture(now = '2026-01-01T04:01:00.000Z') {
   const dispatched: { workflowId: string; triggerInput: string; triggerKey: string }[] = [];
   const service = new WorkflowScheduleCatchUpService({
     listProductionWorkflows: async() => rows,
-    findByTriggerKey: async(triggerKey) => claimed.has(triggerKey) ? { executionId: 'already-claimed' } : null,
-    findActiveByWorkflow: async() => null,
+    hasTriggerKey: async(triggerKey) => claimed.has(triggerKey),
+    hasActiveByWorkflow: async() => false,
     dispatch: async(runWorkflowId, triggerInput, triggerKey) => {
       dispatched.push({ workflowId: runWorkflowId, triggerInput, triggerKey });
       claimed.add(triggerKey);
@@ -44,7 +44,7 @@ describe('WorkflowScheduleCatchUpService', () => {
 
     const retry = await f.service.run();
     expect(retry).toMatchObject({ missedCount: 0, dispatchedCount: 0 });
-    expect(retry.lines[0]).toContain('already claimed');
+    expect(retry.lines[0]).toContain('already claimed; no duplicate dispatch');
     expect(f.dispatched).toHaveLength(1);
   });
 
@@ -68,8 +68,8 @@ describe('WorkflowScheduleCatchUpService', () => {
       listProductionWorkflows: async() => [{ attributes: { id: workflowId, name: 'Synthetic DST schedule', definition: { nodes: [
         { id: 'schedule-1', data: { category: 'trigger', subtype: 'schedule', config: { frequency: 'every-minutes', intervalMinutes: 240, timezone: 'America/Los_Angeles' } } },
       ] } } }],
-      findByTriggerKey: async() => null,
-      findActiveByWorkflow: async() => null,
+      hasTriggerKey: async() => false,
+      hasActiveByWorkflow: async() => false,
       dispatch: async(_id, _input, key) => { dispatched.push(key); },
       now: () => new Date('2026-03-08T08:01:00.000Z'),
     }, new WorkflowSchedulePolicy(), 'UTC');
@@ -86,8 +86,8 @@ describe('WorkflowScheduleCatchUpService', () => {
       listProductionWorkflows: async() => [{ attributes: { ...({ id: f.workflowId, name: 'Bad synthetic schedule' }), definition: { nodes: [
         { id: f.nodeId, data: { category: 'trigger', subtype: 'schedule', config: { frequency: 'every-minutes', intervalMinutes: 90 } } },
       ] } } }],
-      findByTriggerKey: async() => null,
-      findActiveByWorkflow: async() => null,
+      hasTriggerKey: async() => false,
+      hasActiveByWorkflow: async() => false,
       dispatch: async() => { throw new Error('invalid schedule must not dispatch'); },
       now: () => new Date('2026-01-01T04:01:00.000Z'),
     }, new WorkflowSchedulePolicy(), 'UTC');
@@ -96,5 +96,28 @@ describe('WorkflowScheduleCatchUpService', () => {
     expect(result.dispatchedCount).toBe(0);
     expect(result.lines[0]).toContain('Invalid schedule intervalMinutes (90)');
     expect(f.dispatched).toHaveLength(0);
+  });
+
+  // risk: privacy/authorization — catch-up must not disclose an active execution ID from a prior owner.
+  it('skips catch-up for an active execution without returning its ID', async() => {
+    const f = fixture();
+    f.service = new WorkflowScheduleCatchUpService({
+      listProductionWorkflows: async() => [{ attributes: {
+        id: f.workflowId,
+        name: 'Transferred synthetic schedule',
+        definition: { nodes: [{ id: f.nodeId, data: { category: 'trigger', subtype: 'schedule', config: {
+          frequency: 'every-minutes', intervalMinutes: 240, timezone: 'UTC',
+        } } }] },
+      } }],
+      hasTriggerKey: async() => false,
+      hasActiveByWorkflow: async() => true,
+      dispatch: async() => { throw new Error('active schedule must not dispatch'); },
+      now: () => new Date('2026-01-01T04:01:00.000Z'),
+    }, new WorkflowSchedulePolicy(), 'UTC');
+    const result = await f.service.run();
+
+    expect(result.dispatchedCount).toBe(0);
+    expect(result.lines[0]).toContain('an execution is already active');
+    expect(result.lines.join('\n')).not.toContain('executionId');
   });
 });
