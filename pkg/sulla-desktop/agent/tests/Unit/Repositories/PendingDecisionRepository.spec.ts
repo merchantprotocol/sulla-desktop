@@ -271,8 +271,8 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     }
   });
 
-  it('queues the asker delivery after the human has settled the routed question', async() => {
-    // risk: user communication — the PostgreSQL predicate must permit one durable delivery after the answer CAS already marked attention answered.
+  it('queues the asker delivery after settlement and removes it from retry once the ordinary user message is accepted', async() => {
+    // risk: duplicate communication — a human answer must have one durable receipt, then leave no retryable inbox row after chat acceptance.
     const record: DecisionRecord = {
       id: 'human-override-postgres', conversationId: 'human-override-asker', channel: 'chat', title: 'Which option?',
       kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: 1_000_000,
@@ -295,9 +295,15 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     expect(settled).toMatchObject({ status: 'answered', attention: 'answered', answeredBy: { kind: 'human' }, answers });
     expect(settled?.answerDelivery).toBeUndefined();
 
-    await expect(repository.recordJobAnswer(settled!, answers)).resolves.toMatchObject({
+    const message = '[Decision answered by your human]\n\nWhich option?\n\nWhich?\nOptions:\n1. A\n2. B\nAnswer: A';
+    await expect(repository.queueLateAnswer(settled!, answers, message)).resolves.toMatchObject({
       status: 'answered', attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers,
     });
+    await expect(repository.pendingAnswerTargets()).resolves.toContainEqual({ channel: 'chat', threadId: record.conversationId });
+    await expect(repository.markQuestionAnswerDelivered(record.id)).resolves.toBe(true);
+    await expect(repository.pendingAnswerTargets()).resolves.not.toContainEqual({ channel: 'chat', threadId: record.conversationId });
+    const inbox = await database.query('SELECT delivered_at FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`]);
+    expect(inbox[0]?.delivered_at).toBeTruthy();
   });
 
   it('re-queues an interrupted answered row exactly once for a human retry', async() => {
