@@ -11,6 +11,9 @@
 
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
+import { ChatLinkTargetPolicy } from './ChatLinkTargetPolicy';
+
+const chatLinkTargetPolicy = new ChatLinkTargetPolicy();
 
 export function renderMarkdown(markdown: string): string {
   const raw = typeof markdown === 'string' ? markdown : String(markdown || '');
@@ -25,17 +28,10 @@ export function sanitizeMarkdownHtml(html: string): string {
     ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|file):|data:image\/(?:png|gif|jpe?g|webp);base64,|\/|\.|#)/i,
   });
 
-  // Sulla's main BrowserWindow routes target=_blank navigations into an
-  // in-app browser tab. Citation cards already opt into that path; Markdown
-  // links must do the same or Electron leaves them in the chat renderer,
-  // where navigation is intentionally suppressed.
   const container = document.createElement('template');
 
   container.innerHTML = sanitized;
-  container.content.querySelectorAll('a[href]').forEach((anchor) => {
-    anchor.setAttribute('target', '_blank');
-    anchor.setAttribute('rel', 'noopener noreferrer');
-  });
+  chatLinkTargetPolicy.apply(container.content);
 
   return container.innerHTML;
 }
