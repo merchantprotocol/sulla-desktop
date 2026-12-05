@@ -4,17 +4,21 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatRunStateIpcController } from '@pkg/main/chatRunStateIpc';
 import { GraphRegistry } from '../../../services/GraphRegistry';
 import { SullaLogger } from '../../../services/SullaLogger';
 import type { ConversationEventAppender } from '../../../services/ConversationEventAppender';
 
-const stopLoggerRef = vi.hoisted(() => ({ current: null as any }));
+const stopLoggerRef = vi.hoisted(() => ({ current: null as any, useActualLogger: false }));
 
 vi.mock('../../../services/ConversationLogger', async() => {
   const actual = await vi.importActual<typeof import('../../../services/ConversationLogger')>('../../../services/ConversationLogger');
-  return { ...actual, getConversationLogger: () => stopLoggerRef.current };
+  return {
+    ...actual,
+    getConversationLogger: () => stopLoggerRef.useActualLogger ? actual.getConversationLogger() : stopLoggerRef.current,
+  };
 });
 vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/sulla-chat-stall-stop-unit-logs' }));
 
@@ -66,6 +70,7 @@ class DeferredConversationAppender implements ConversationEventAppender {
 
 afterEach(() => {
   stopLoggerRef.current = null;
+  stopLoggerRef.useActualLogger = false;
   vi.restoreAllMocks();
 });
 
@@ -95,6 +100,30 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     expect(current.signal.aborted).toBe(false);
     await service.handleChannelMessage('mobile-relay', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'relay-thread', relayRunId: 'next' } });
     expect(current.signal.aborted).toBe(true);
+  });
+
+  it('does not synchronously touch disk before a cold Stop aborts', async() => {
+    // risk: cancellation — constructing the diagnostics logger on a first Stop must not delay abort on filesystem I/O.
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    stopLoggerRef.useActualLogger = true;
+    const mkdirSync = vi.spyOn(fs, 'mkdirSync');
+    const recordTrace = vi.spyOn(SullaLogger.prototype, 'recordChatStallTrace').mockReturnValue('written');
+    const order: string[] = [];
+    const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+    service.activeAborts = new Map([['desktop|cold-stop-thread', {
+      stop: () => {
+        order.push('abort');
+        expect(mkdirSync).not.toHaveBeenCalled();
+      },
+    }]]);
+
+    await service.handleChannelMessage('desktop', 'sulla-desktop', {
+      type: 'stop_run', data: { threadId: 'cold-stop-thread' },
+    });
+
+    expect(order).toEqual(['abort']);
+    expect(recordTrace).toHaveBeenCalledOnce();
+    expect(mkdirSync).not.toHaveBeenCalled();
   });
 
   it('reports an active thread run from another channel and leaves non-agent state unknown', async() => {
