@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Codex shared AGENTS smoke
+
+on:
+  pull_request:
+    paths:
+      - 'resources/codex/AGENTS.md'
+      - 'pkg/sulla-desktop/agent/languagemodels/CodexService.ts'
+      - 'pkg/sulla-desktop/agent/languagemodels/CodexSystemInstructionComposer.ts'
+      - 'pkg/sulla-desktop/agent/tests/Unit/Services/CodexSystemPromptPlacement.spec.ts'
+      - 'services/sulla-agent/**'
+      - 'assets/runtime/guest/Dockerfile'
+      - 'scripts/ci/codex-agent-prompt-smoke.mjs'
+      - 'services/sulla-agent/tests/codex-home-policy.test.mjs'
+      - '.github/workflows/codex-shared-agents-smoke.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  codex-prompt-smoke:
+    name: Prompt discovery (service + guest candidates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Run staged instruction lifecycle regressions
+        run: node --test services/sulla-agent/tests/codex-home-policy.test.mjs
+      - name: Build isolated service candidate with Codex 0.174.0 override
+        run: docker buildx build --load --platform linux/amd64 --build-arg CODEX_VERSION=0.174.0 --tag sulla-codex-agents-smoke:service --file services/sulla-agent/Dockerfile .
+      - name: Smoke prompt discovery in service candidate
+        run: >-
+          docker run --rm --network none --pull=never
+          --volume "$GITHUB_WORKSPACE/scripts/ci/codex-agent-prompt-smoke.mjs:/tmp/codex-agent-prompt-smoke.mjs:ro"
+          --entrypoint node sulla-codex-agents-smoke:service
+          /tmp/codex-agent-prompt-smoke.mjs /usr/local/bin/codex
+          /usr/local/libexec/sulla-agent-codex-AGENTS.md
+          /usr/local/libexec/codex-home-policy.mjs
+      - name: Build ephemeral guest image stage with Codex 0.174.0 override
+        run: docker buildx build --load --platform linux/amd64 --build-arg CODEX_VERSION=0.174.0 --target codex-prompt-smoke-rootfs --tag sulla-codex-agents-smoke:guest --file assets/runtime/guest/Dockerfile .
+      - name: Smoke prompt discovery in guest rootfs
+        run: >-
+          docker run --rm --network none --pull=never
+          --volume "$GITHUB_WORKSPACE/scripts/ci/codex-agent-prompt-smoke.mjs:/tmp/codex-agent-prompt-smoke.mjs:ro"
+          --volume "$GITHUB_WORKSPACE/resources/codex/AGENTS.md:/tmp/sulla-agent-codex-AGENTS.md:ro"
+          --entrypoint /usr/bin/node sulla-codex-agents-smoke:guest
+          /tmp/codex-agent-prompt-smoke.mjs /usr/bin/codex /tmp/sulla-agent-codex-AGENTS.md
+      - name: Remove local smoke images
+        if: always()
+        run: |
+          for image in sulla-codex-agents-smoke:service sulla-codex-agents-smoke:guest; do
+            if docker image inspect "$image" >/dev/null 2>&1; then
+              docker image rm "$image"
+            fi
+          done

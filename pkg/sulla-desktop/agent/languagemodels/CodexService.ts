@@ -5,6 +5,7 @@
 
 import * as childProcess from 'child_process';
 import * as crypto from 'crypto';
+import * as path from 'path';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
 import {
@@ -32,6 +33,7 @@ import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostic
 import { CODEX_SAFE_DEFAULT_MODEL, CodexModelResolver } from './CodexModelResolver';
 import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
+import { CodexSystemInstructionComposer } from './CodexSystemInstructionComposer';
 import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import { CodexTurnOutcome } from './codexTurnOutcome';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
@@ -225,9 +227,9 @@ export class CodexService extends BaseLanguageModel {
     mcpSession?:       RegisteredSession | null;
     readOnly?:         boolean;
     /**
-     * Per-run instructions file (cliSystemPromptFile) holding the caller-built
-     * Sulla prompt, passed as -c model_instructions_file on every spawn. It
-     * replaces Codex's base instructions. No AGENTS.md is written or read.
+     * Per-run instructions file holding shared Sulla guidance plus the
+     * caller-built role prompt. Existing repo/home AGENTS.md files remain
+     * untouched and are discovered separately by Codex.
      */
     instructionsPath?: string | null;
     /** VM-side pidfile the launched codex records its PID in. */
@@ -355,6 +357,10 @@ export class CodexService extends BaseLanguageModel {
     return this.modelResolver.resolve(this.model);
   }
 
+  private composeSystemInstructions(messages: ChatMessage[]): string {
+    return this.systemInstructionComposer.compose(systemPromptFromMessages(messages));
+  }
+
   override getProviderName(): string {
     return 'OpenAI Codex';
   }
@@ -370,6 +376,7 @@ export class CodexService extends BaseLanguageModel {
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
     private readonly modelResolver: CodexModelResolver = new CodexModelResolver(CODEX_SAFE_DEFAULT_MODEL, line => log.info(line)),
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
+    private readonly systemInstructionComposer = new CodexSystemInstructionComposer(path.join(paths.resources, 'codex', 'AGENTS.md')),
   ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
@@ -733,6 +740,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     if (options.state?.metadata?.supportSessionId) {
       throw new Error('Codex native tools are unavailable in remote support chat. Select a provider with scoped support tools.');
     }
+    // This is pure validation: fail before auth, attachments, or MCP leases are allocated.
+    const systemInstructions = this.composeSystemInstructions(messages);
+    if (!systemInstructions.trim()) throw new Error('Codex system instructions are unavailable for this run');
+
     TurnHopTiming.mark(options.state, 'onActivity.Preparing your turn');
     TurnHopTiming.emitProviderStart(options.state, 'codex', messages.length);
     const runPhaseStart = Date.now();
@@ -857,14 +868,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const toolConfig = transportContext.runtime === 'container' && mcpSession
       ? requireContainerToolConfig(transportContext)
       : undefined;
-    // Primary and child instructions share one custody path: the exact
-    // caller-built system prompt is staged inside the guest for every spawn.
-    // Nothing depends on a host ~/.codex/AGENTS.md or broad home mount.
-    const systemInstructions = systemPromptFromMessages(messages);
-    if (!systemInstructions.trim()) {
-      executionAuth?.dispose();
-      throw new Error('Codex system instructions are unavailable for this run');
-    }
+    // Primary and child instructions share one custody path: Sulla's shared
+    // Codex guidance plus the exact caller-built role prompt are staged inside
+    // the guest for every spawn. No repo/home AGENTS.md file is modified.
     const instructionsFile = await transport.files.write({
       context:       transportContext,
       purpose:       'system-prompt',

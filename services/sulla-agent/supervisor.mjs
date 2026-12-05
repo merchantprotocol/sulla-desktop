@@ -13,6 +13,7 @@ import { CodexHomePolicy } from './codex-home-policy.mjs';
 const provider = process.env.SULLA_AGENT_PROVIDER || '';
 const model = process.env.SULLA_AGENT_MODEL || '';
 const instructions = '/tmp/sulla-agent-instructions.md';
+const sharedInstructions = '/usr/local/libexec/sulla-agent-codex-AGENTS.md';
 let child = null;
 let threadId = '';
 let stopping = false;
@@ -150,14 +151,15 @@ function emit(data) {
 }
 
 const codexHomePolicy = new CodexHomePolicy();
+codexHomePolicy.cleanupStaleInstructions();
 
-function commonCodexArgs(resume = false) {
+function commonCodexArgs(resume = false, instructionsPath = instructions) {
   const args = ['exec', '-c', 'shell_environment_policy.inherit=all'];
   if (resume) args.push('resume', threadId);
   args.push('--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check');
   args.push('-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false');
   args.push('-c', 'features.plugins=false', '-c', 'features.remote_plugin=false');
-  args.push('-c', `model_instructions_file=${ JSON.stringify(instructions) }`);
+  args.push('-c', `model_instructions_file=${ JSON.stringify(instructionsPath) }`);
   if (model) args.push('--model', model);
   args.push('-');
   return args;
@@ -165,13 +167,20 @@ function commonCodexArgs(resume = false) {
 
 function launchCodex(prompt, resume = false) {
   try { codexHomePolicy.configure(); } catch (error) { process.stderr.write(`codex plugin config: ${ error.message }\n`); }
-  child = spawn('codex', commonCodexArgs(resume), { stdio: ['pipe', 'pipe', 'pipe'] });
+  const stagedInstructions = codexHomePolicy.stageInstructions(instructions, sharedInstructions);
+  const disposeInstructionsOnExit = () => {
+    try { stagedInstructions.dispose() } catch { /* process is exiting */ }
+  };
+  process.once('exit', disposeInstructionsOnExit);
+  child = spawn('codex', commonCodexArgs(resume, stagedInstructions.path), { stdio: ['pipe', 'pipe', 'pipe'] });
   child.stdout.on('data', emit);
   child.stderr.on('data', data => process.stderr.write(data));
   child.stdin.on('error', error => { if (error.code !== 'EPIPE') process.stderr.write(`codex stdin: ${ error.message }\n`) });
   child.stdin.end(prompt);
   child.once('close', code => {
     child = null;
+    process.removeListener('exit', disposeInstructionsOnExit);
+    try { stagedInstructions.dispose() } catch (error) { process.stderr.write(`codex instruction cleanup: ${ error.message }\n`); }
     try { codexHomePolicy.cleanupPluginTemp(); } catch (error) { process.stderr.write(`codex temp cleanup: ${ error.message }\n`); }
     if (stopping) return process.exit(code || 130);
     if (queuedSteers.length > 0 && threadId) {

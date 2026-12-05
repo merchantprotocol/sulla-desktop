@@ -26,6 +26,7 @@ COPY --chmod=0755 services/sulla-agent/sulla-wrapper.sh /usr/local/bin/sulla
 COPY --chmod=0755 services/sulla-agent/entrypoint.sh /usr/local/bin/sulla-agent-entrypoint
 COPY --chown=sulla:sulla services/sulla-agent/supervisor.mjs /usr/local/libexec/sulla-agent-supervisor.mjs
 COPY --chown=sulla:sulla services/sulla-agent/codex-home-policy.mjs /usr/local/libexec/codex-home-policy.mjs
+COPY --chown=sulla:sulla resources/codex/AGENTS.md /usr/local/libexec/sulla-agent-codex-AGENTS.md
 
 ENV HOME=/home/sulla \
     CODEX_HOME=/home/sulla/.codex \
