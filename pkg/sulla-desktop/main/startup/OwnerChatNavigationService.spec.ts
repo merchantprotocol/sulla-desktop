@@ -53,7 +53,7 @@ describe('OwnerChatNavigationService', () => {
     ['archived', [historyRecord({ archived: true, status: 'archived' })], { ok: false, reason: 'archived' }],
   ] as const)('returns %s for an unavailable target before sending to the owner', async(_name, records, expected) => {
     // risk: Decide reports success while targeting a chat the user cannot open
-    const { ipc, sender, ownerContents } = setup(records as ConversationHistoryRecord[]);
+    const { ipc, sender, ownerContents } = setup(Array.from(records));
     await expect(ipc.handlers.get(OWNER_CHAT_OPEN_CHANNEL)!({ sender }, { conversationId: 'root-chat', title: 'Root' })).resolves.toEqual(expected);
     expect(ownerContents.send).not.toHaveBeenCalled();
   });

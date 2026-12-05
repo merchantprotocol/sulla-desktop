@@ -16,6 +16,8 @@ import {
 import { LocalVaultBrokerClient } from '../../../../vault-broker';
 import { providerBridgeActivity } from '../../../../vault-broker/ProviderBridgeActivity';
 import { SystemTurnTimingClock, TurnTiming } from '../../../services/TurnTiming';
+import { CliFaultError } from '../../../languagemodels/cliFaultRecovery';
+import { ModelCliErrorDiagnostics } from '../../../languagemodels/ModelCliErrorDiagnostics';
 
 /**
  * Real ProviderCliBridgeService on a loopback port; only the vault broker
@@ -29,6 +31,18 @@ const context = {
   thread_id: 'thread-1', job_id: 'job-1', device_id: 'device-1',
   credential_scope: { integration_id: 'codex', account_id: 'acct-1' }, scopes: [], iat: now, exp: now + 300, jti: 'jti-1',
 } as any;
+
+type BridgeProvider = ProviderCliBridgeOptions['provider'];
+
+function bridgeContext(provider: BridgeProvider) {
+  return {
+    ...context,
+    credential_scope: {
+      ...context.credential_scope,
+      integration_id: provider === 'claude-code' ? 'anthropic' : 'codex',
+    },
+  };
+}
 
 class FakeBroker {
   readonly calls: unknown[] = [];
@@ -103,7 +117,7 @@ describe('provider bridge request correlation', () => {
       accountId: 'acct-1',
       authorize,
       broker,
-      logTiming: message => timings.push(message),
+      logTiming: (message: string) => timings.push(message),
     } as unknown as ProviderCliBridgeOptions);
     leases.push(lease);
 
@@ -234,19 +248,151 @@ describe('provider bridge request correlation', () => {
 });
 
 async function openBridge(overrides: Omit<Partial<ProviderCliBridgeOptions>, 'broker'> & { broker?: FakeBroker }) {
+  const provider = overrides.provider ?? 'codex';
   const timings: string[] = [];
   const lease = await new ProviderCliBridgeService(() => { throw new Error('no default broker in tests') }).create({
-    context, provider: 'codex', accountId: 'acct-1',
+    context: overrides.context ?? context, provider, accountId: 'acct-1',
     logTiming: message => timings.push(message),
     ...overrides,
     broker: (overrides.broker ?? new FakeBroker()) as any,
   });
   leases.push(lease);
-  const send = (body = '{"model":"gpt-5"}', path = '/responses') => loopback.post(`${ lease.config.baseUrl }${ path }`, lease.config.environment.SULLA_PROVIDER_BRIDGE_TOKEN, body);
+  const send = (body = '{"model":"gpt-5"}', path = provider === 'claude-code' ? '/v1/messages' : '/responses') => loopback.post(`${ lease.config.baseUrl }${ path }`,
+    lease.config.environment.SULLA_PROVIDER_BRIDGE_TOKEN ?? lease.config.environment.ANTHROPIC_API_KEY ?? lease.config.environment.CLAUDE_CODE_OAUTH_TOKEN, body);
   return { lease, send, timings };
 }
 
 describe('provider bridge never falsely denies a healthy container job', () => {
+  it.each(['codex', 'claude-code'] as const)('%s publishes bodyless run evidence and rejects sibling same-pod failures', async(provider) => {
+    // risk: bodyless provider status disappears or a sibling same-pod failure contaminates this run's diagnostic
+    const lines: string[] = [];
+    const diagnostics = new ModelCliErrorDiagnostics(line => lines.push(line), () => 1_700_000_000_000, () => 'diagnostic-run');
+    const run = diagnostics.start(provider);
+    const requestContext = run.bridgeCorrelation.getTimingContext;
+    const requestRunId = requestContext().runId;
+    const requestIdentity = bridgeContext(provider);
+    const sameRun = await openBridge({
+      provider,
+      context: requestIdentity,
+      broker: new FakeBroker(async() => new Response(null, {
+        status: 429, headers: { 'retry-after': '99999999' },
+      })),
+      runId: requestRunId,
+      getTimingContext: requestContext,
+    });
+    const siblingRun = await openBridge({
+      provider,
+      context: requestIdentity,
+      broker: new FakeBroker(async() => new Response(null, {
+        status: 503, headers: { 'retry-after': '15' },
+      })),
+      runId: 'sibling-run',
+      getTimingContext: () => ({ runId: 'sibling-run' }),
+    });
+    const evidenceEvents: Array<{ status: number; diagnosticCode?: string; retryAfterSeconds?: number; runId?: string }> = [];
+    const unsubscribe = providerBridgeActivity.subscribeRetryDiagnosticEvidence(context.pod_id, event => {
+      evidenceEvents.push(event);
+      run.observeBridgeProviderEvidence({
+        status: event.status,
+        code: event.diagnosticCode,
+        retryAfterSeconds: event.retryAfterSeconds,
+        resetAfterSeconds: event.resetAfterSeconds,
+      }, event.runId);
+    });
+
+    try {
+      const response = await sameRun.send();
+      await response.text();
+      expect(response.status).toBe(429);
+      run.retry(new CliFaultError('transport', 'synthetic transport failure'), 2);
+      run.beginAttempt(2);
+
+      const siblingResponse = await siblingRun.send();
+      await siblingResponse.text();
+      expect(siblingResponse.status).toBe(503);
+      run.failed(new CliFaultError('process_exit', 'synthetic process exit'));
+    } finally {
+      unsubscribe();
+    }
+
+    const records = lines.map(line => JSON.parse(line.slice('[ModelCliError] '.length)));
+    expect(requestRunId).toBe('diagnostic-run');
+    expect(evidenceEvents).toMatchObject([
+      { status: 429, retryAfterSeconds: 86_400, runId: 'diagnostic-run' },
+      { status: 503, retryAfterSeconds: 15, runId: 'sibling-run' },
+    ]);
+    expect(records).toMatchObject([
+      { runId: 'diagnostic-run', attempt: 1, phase: 'transport', outcome: 'retrying', reason: 'unknown', status: 429, retryAfterSeconds: 86_400 },
+      { runId: 'diagnostic-run', attempt: 2, phase: 'process_exit', outcome: 'failed', reason: 'unknown' },
+    ]);
+    expect(records[1]).not.toHaveProperty('status');
+  });
+
+  it.each(['codex', 'claude-code'] as const)('%s enriches safe status evidence from the bounded body without changing streamed bytes', async(provider) => {
+    // risk: bridge-body enrichment is dropped, leaks provider text, or changes bytes the CLI must receive
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const secret = 'sk-proj-loopback-fixture-secret';
+    const upstreamBody = JSON.stringify({ error: {
+      type: 'rate_limit_error', code: 'rate_limit_error', message: `Synthetic provider text ${ secret }`, resets_in_seconds: 75,
+    } });
+    const lines: string[] = [];
+    const diagnostics = new ModelCliErrorDiagnostics(line => lines.push(line), () => 1_700_000_000_000, () => 'bridge-diagnostic-run');
+    const run = diagnostics.start(provider);
+    const requestContext = run.bridgeCorrelation.getTimingContext;
+    const bridge = await openBridge({
+      provider,
+      context: bridgeContext(provider),
+      broker: new FakeBroker(async() => new Response(upstreamBody, {
+        status: 429,
+        headers: { 'retry-after': '9', 'content-type': 'application/json' },
+      })),
+      runId: requestContext().runId,
+      getTimingContext: requestContext,
+    });
+    const evidenceEvents: Array<{ status: number; diagnosticCode?: string; retryAfterSeconds?: number; resetAfterSeconds?: number; runId?: string }> = [];
+    const unsubscribe = providerBridgeActivity.subscribeRetryDiagnosticEvidence(context.pod_id, event => {
+      evidenceEvents.push(event);
+      run.observeBridgeProviderEvidence({
+        status: event.status,
+        code: event.diagnosticCode,
+        retryAfterSeconds: event.retryAfterSeconds,
+        resetAfterSeconds: event.resetAfterSeconds,
+      }, event.runId);
+    });
+
+    try {
+      const response = await bridge.send();
+      expect(response.status).toBe(429);
+      expect(await response.text()).toBe(upstreamBody);
+      run.retry(new CliFaultError('transport', 'synthetic bridge retry'), 2);
+      const diagnosticText = lines.join('\n');
+      const record = JSON.parse(lines[0].slice('[ModelCliError] '.length));
+
+      expect(record).toMatchObject({
+        cli: provider,
+        runId: 'bridge-diagnostic-run',
+        outcome: 'retrying',
+        reason: 'request_rate',
+        status: 429,
+        code: 'rate_limit_error',
+        retryAfterSeconds: 9,
+        resetAfterSeconds: 75,
+      });
+      expect(evidenceEvents).toMatchObject([{
+        status: 429,
+        diagnosticCode: 'rate_limit_error',
+        retryAfterSeconds: 9,
+        resetAfterSeconds: 75,
+        runId: 'bridge-diagnostic-run',
+      }]);
+      expect(diagnosticText).not.toContain(secret);
+      expect(diagnosticText).not.toContain('Synthetic provider text');
+      expect(bridge.timings.join('\n')).not.toContain(secret);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it.each([429, 503])('logs only safe bridge timing fields and retry-after for HTTP %i', async(status) => {
     // risk: provider error diagnostics accidentally persist bearer credentials or unbounded response content
     vi.spyOn(console, 'warn').mockImplementation(() => {});

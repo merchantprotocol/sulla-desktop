@@ -4,7 +4,6 @@ import { ref } from 'vue';
 
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { asMessageId } from '@pkg/pages/chat/types/chat';
-import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn().mockResolvedValue(undefined) } }));
 vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
@@ -21,7 +20,6 @@ describe('readiness status in the actual transcript adapter', () => {
     adapter.lastRawSignature = new Map(); adapter.lastMappedHash = new Map();
     adapter.firstSeenAt = new Map(); adapter.firstCompletedAt = new Map();
     adapter.seenRunning = new Set(); adapter.pendingA2aStatuses = new Map();
-    adapter.replySegmentIdentity = new ReplySegmentIdentity();
     adapter.syncMessages();
     expect(controller.messages.value.map(message => message.id)).toEqual(['reply']);
     adapter.syncMessages();

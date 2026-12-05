@@ -3,7 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import '../../Support/TestHomeEnv';
+
 import { describe, expect, it, vi } from 'vitest';
+import type { DecisionRecord } from '@pkg/shared/decisions';
+import type { DecisionChatCard } from '@pkg/agent/services/DecisionChatCard';
+
+vi.mock('electron', () => {
+  const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
+  return { default: { app }, app, safeStorage: {} };
+});
 
 vi.mock('../../../tools/files/common', () => ({
   FilesTool: class {
@@ -37,7 +46,7 @@ const wording = new PublishApprovalOutcomeMessage({ name: async() => 'Jonathon' 
 class DecisionServiceFixture {
   readonly records = new Map<string, any>();
   readonly repository = {
-    insert: vi.fn(async(record: any) => { this.records.set(record.id, record) }),
+    insert: vi.fn(async(record: DecisionRecord, _sessionId: string, _card: DecisionChatCard) => { this.records.set(record.id, record) }),
     settle: vi.fn(async(id: string, _action: string, next: any) => {
       const previous = this.records.get(id);
       if (!previous || previous.status !== 'pending') return false;
@@ -61,7 +70,7 @@ class DecisionServiceFixture {
   readonly cardWriter = { deliver: vi.fn(async(_card: any) => true), replay: vi.fn(async() => []) };
   readonly hops = new Map<string, { visible: boolean; parentThreadId?: string; parentChannel?: string }>();
   readonly pendingRepository = {
-    ancestry: vi.fn(async() => []),
+    ancestry: vi.fn(async(): Promise<string[]> => []),
     findById: vi.fn(async(id: string) => this.records.get(id)),
     cardHop: vi.fn(async(threadId: string) => this.hops.get(threadId) ?? null),
     findApproval: vi.fn(async(_session: string, key: string, value: string) => [...this.records.values()].find(record => record.kind === 'approval' && record.payload?.[key] === value && record.expiresAt > Date.now())),
@@ -69,7 +78,7 @@ class DecisionServiceFixture {
       record.kind === 'approval' && ['pending', 'deferred'].includes(record.status) && record.payload?.fileId === fileId)),
   };
   readonly service = new DecisionService(undefined, { decisions: this.repository as any, pendingDecisions: this.pendingRepository as any, cardWriter: this.cardWriter as any });
-  cardFor(id: string) { return this.repository.insert.mock.calls.find(call => call[0].id === id)?.[2] }
+  cardFor(id: string) { return this.repository.insert.mock.calls.find(([record]) => record.id === id)?.[2] }
 }
 
 class PublishWorkerHarness extends FilesRequestPublishWorker {

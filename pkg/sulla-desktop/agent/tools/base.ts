@@ -24,11 +24,13 @@ type ParsedInput = Record<string, unknown>;
 export class ToolInputValidationError extends Error {}
 
 interface ChatToolReportingState {
+  messages?: Array<{ id?: string; role?: string; content?: unknown; metadata?: { kind?: string } }>;
   metadata?: {
     threadId?:           string;
     wsChannel?:           string;
     _muteWsChat?:          boolean;
     subconsciousSilent?:  boolean;
+    deliveredInlineFileReferenceTurnId?: string;
   };
 }
 
@@ -327,8 +329,19 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
       && !metadata?._muteWsChat && !metadata?.subconsciousSilent;
     if (!authorized) throw new Error('Inline file references require an authorized chat thread');
     if (!send) throw new Error('Inline file reference chat transport is unavailable');
+    const userTurnId = this.currentNonToolUserTurnId();
     const sent = await send('', 'inline_file_reference', { inlineFileReference: record });
     if (sent !== true) throw new Error('Inline file reference was not delivered');
+    if (userTurnId && metadata) metadata.deliveredInlineFileReferenceTurnId = userTurnId;
+  }
+
+  private currentNonToolUserTurnId(): string | undefined {
+    const messages = this.state?.messages;
+    if (!Array.isArray(messages)) return undefined;
+    const userTurnId = messages.slice().reverse().find((message) => message?.role === 'user'
+      && message.metadata?.kind !== 'tool_result'
+      && !(Array.isArray(message.content) && message.content.some((block: any) => block?.type === 'tool_result')))?.id;
+    return typeof userTurnId === 'string' ? userTurnId.trim() || undefined : undefined;
   }
 
   /** Bind activity to the invocation's trusted originating thread, never a selected chat or tool argument. */

@@ -4,7 +4,9 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { waitForDiskFloor } from '../../../services/AgentLaunchDiskFloor';
+import { DataDiskHealthParser } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
+
+import { AGENT_LAUNCH_DISK_FLOOR_BYTES, waitForDiskFloor } from '../../../services/AgentLaunchDiskFloor';
 
 const GB = 1_000_000_000;
 const dfOutput = (freeBytes: number) => {
@@ -14,6 +16,26 @@ const dfOutput = (freeBytes: number) => {
 };
 
 describe('AgentLaunchDiskFloor', () => {
+  // risk: resource exhaustion — equality at the decimal floor must admit launch; df -k cannot represent this byte value.
+  it('returns immediately when free space equals the decimal floor', async() => {
+    const parseDfOutput = vi.spyOn(DataDiskHealthParser.prototype, 'parseDfOutput')
+      .mockReturnValueOnce({ state: 'ok', totalBytes: 30_000_000_000, freeBytes: AGENT_LAUNCH_DISK_FLOOR_BYTES, percentFree: 10 })
+      .mockReturnValue({ state: 'ok', totalBytes: 30_000_000_000, freeBytes: AGENT_LAUNCH_DISK_FLOOR_BYTES + 1, percentFree: 10 });
+    const execGuest = vi.fn(async() => dfOutput(AGENT_LAUNCH_DISK_FLOOR_BYTES));
+    const sleep = vi.fn(async() => {});
+    const onWaiting = vi.fn();
+
+    try {
+      await waitForDiskFloor(undefined, onWaiting, { execGuest, sleep });
+
+      expect(execGuest).toHaveBeenCalledExactlyOnceWith(['df', '-P', '-k', '/mnt/data'], expect.any(AbortSignal));
+      expect(sleep).not.toHaveBeenCalled();
+      expect(onWaiting).not.toHaveBeenCalled();
+    } finally {
+      parseDfOutput.mockRestore();
+    }
+  });
+
   // risk: false launch blocking — the nearest representable df row above decimal 3 GB must not delay a launch.
   it.each([['nearest KiB above decimal 3 GB', 3_000_000_512], ['well above the floor', 4 * GB]] as const)('returns immediately %s', async(_label, freeBytes) => {
     const execGuest = vi.fn(async() => dfOutput(freeBytes));
@@ -45,7 +67,7 @@ describe('AgentLaunchDiskFloor', () => {
     const controller = new AbortController();
     const execGuest = vi.fn(async() => dfOutput(2 * GB));
     const sleep = vi.fn((_ms: number, signal?: AbortSignal) => new Promise<void>(resolve => {
-      signal?.addEventListener('abort', resolve, { once: true });
+      signal?.addEventListener('abort', () => resolve(), { once: true });
     }));
     const warning = vi.fn();
     const operation = waitForDiskFloor(controller.signal, vi.fn(), { execGuest, sleep, warn: warning });

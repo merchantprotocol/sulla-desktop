@@ -441,6 +441,8 @@ export interface IpcMainInvokeEvents {
   'docker/container-intent': (intent: import('@pkg/backend/sullaContainerHealth').ContainerIntent, names: string[]) => void;
   /** Why the last backend start failed, until the next start. */
   'sulla-runtime:start-failure': () => { reason: string; message: string } | undefined;
+  'storage-retention:get-status': () => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionStatusView;
+  'storage-retention:update-policy': (input: import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateInput) => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateResult;
   'app-quit':               () => void;
 
   // Accounts owner sessions and authorization URLs remain main-only. These
@@ -868,6 +870,7 @@ export interface IpcMainInvokeEvents {
   'workflow-run-detail':    (executionId: string) => import('@pkg/main/workflowRunSummaries').WorkflowRunDetail | null;
 
   'usage:summary': (options?: { hours?: number; profileId?: string }) => import('@pkg/agent/usage/providerUsage').UsageSummary;
+  'usage:agent-thread-summary': (threadId: string) => import('@pkg/shared/agentThreadTokenUsage').AgentThreadTokenUsageSummary;
 
   // Approval gate — renderer resolves a pending user-approval request
   // that a backend tool parked via ApprovalService.

@@ -8,6 +8,7 @@ import { ref } from 'vue';
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
 import { BaseLanguageModel, type ChatMessage as ProviderChatMessage, type NormalizedResponse } from '@pkg/agent/languagemodels/BaseLanguageModel';
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '@pkg/agent/languagemodels/ClaudeCodeService';
+import { ModelCliErrorDiagnostics } from '@pkg/agent/languagemodels/ModelCliErrorDiagnostics';
 import { ChannelTagExtractor } from '@pkg/agent/controllers/ChannelTagExtractor';
 import { ClaudeThinkingStream } from '@pkg/agent/languagemodels/ClaudeThinkingStream';
 import { CodexAssistantMessageStream, CodexService } from '@pkg/agent/languagemodels/CodexService';
@@ -21,7 +22,6 @@ import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolG
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import type { Message } from '@pkg/pages/chat/models/Message';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
-import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 import { createMessageDispatcher } from '../../../database/models/MessageDispatcher';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
@@ -137,9 +137,6 @@ class TranscriptFixture {
     lastMappedHash: new Map(),
     lastRawSignature: new Map(),
     persistentArtifacts: new Set(),
-    decisionStatus: new Map(),
-    decisionExpiry: new Map(),
-    replySegmentIdentity: new ReplySegmentIdentity(),
   }) as PersonaAdapter & { syncMessages(): void };
   readonly reporting = new TranscriptReporting();
   readonly emitted: Record<string, unknown>[] = [];
@@ -150,38 +147,21 @@ class TranscriptFixture {
   extractor: { processChunk(token: string, ctx: any): string; flushStream?(): string } | undefined;
   /** Deliver provider tool cards (ToolExecutor's bus messages) to this chat, as the app's message bus does. */
   routeToolCards = false;
-  /** Seed persisted renderer state between backend dispatch and the chat's normal mapping pass. */
-  beforeSync?: (data: Record<string, unknown>) => void;
   private readonly dispatcher = createMessageDispatcher();
 
   constructor() {
     onTestFinished(() => this.chat.dispose());
   }
 
-  seedCachedStreamBeforeFirstSync(): void {
-    this.beforeSync = data => {
-      if (data.kind !== 'streaming' || typeof data.replyStreamId !== 'string') return;
-      this.beforeSync = undefined;
-      this.chat.appendMessage({
-        id: 'stale-local-cache-envelope', kind: 'streaming', createdAt: Date.now(), startedAt: Date.now(),
-        replyStreamId: data.replyStreamId,
-        replySegment: Number.isInteger(data.replySegment) ? data.replySegment as number : 0,
-        text: typeof data.content === 'string' ? data.content : '',
-      } as any);
-    };
-  }
-
   emit(data: Record<string, unknown>): void {
     this.emitted.push({ ...data });
     this.dispatcher.dispatch(this.context as any, 'fixture-agent', 'fixture-thread', { type: 'assistant_message', data } as any);
-    this.beforeSync?.(data);
     this.adapter.syncMessages();
   }
 
   /** One raw bus message (e.g. a `progress` tool card) delivered to the same dispatcher the chat uses. */
   dispatchRaw(message: { type: string; data: Record<string, unknown> }): void {
     this.dispatcher.dispatch(this.context as any, 'fixture-agent', 'fixture-thread', message as any);
-    this.beforeSync?.(message.data);
     this.adapter.syncMessages();
   }
 
@@ -269,15 +249,17 @@ class TranscriptFixture {
   }
 
   replyTexts(): string[] {
-    return this.chat.messages.value
-      .filter((message): message is Extract<Message, { kind: 'sulla' | 'streaming' }> => message.kind === 'sulla' || message.kind === 'streaming')
-      .map(message => message.text);
+    return this.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla').map(message => message.text);
   }
 
   expectVisibleReplies(expected: string[]): void {
+    const info = this.reporting.entries(this.chat.messages.value, 'info');
+    const debug = this.reporting.entries(this.chat.messages.value, 'debug');
+    const infoReplies = info.filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
+    const detailedReplies = debug.filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '');
     expect(this.replyTexts()).toEqual(expected);
-    expect(this.visibleReplyTexts('info')).toEqual(expected);
-    expect(this.visibleReplyTexts('debug')).toEqual(expected);
+    expect(infoReplies).toEqual(expected);
+    expect(detailedReplies).toEqual(expected);
     const rawSegments = this.context.messages.filter(message => message.kind === 'streaming');
     const segmentKeys = rawSegments.map(message => `${ message.replyStreamId ?? '' }:${ message.replySegment ?? 0 }`);
     expect(rawSegments.map(message => message.content.trim())).toEqual(expected);
@@ -285,21 +267,8 @@ class TranscriptFixture {
     expect(new Set(segmentKeys).size).toBe(rawSegments.length);
     // DetailedTraceProjection is additive: it must anchor supplemental rows to Standard entries
     // without replacing or combining the reply entries rendered alongside them.
-    const standardEntries = this.reporting.entries(this.chat.messages.value, 'info');
-    const trace = new DetailedTraceProjection().project(this.chat.messages.value, standardEntries);
-    expect(trace.every(turn => standardEntries.some(entry => entry.id === turn.anchorEntryId))).toBe(true);
-  }
-
-  visibleReplyTexts(level: 'info' | 'debug'): string[] {
-    return this.reporting.entries(this.chat.messages.value, level)
-      .filter(entry => entry.kind === 'card' && (entry.message.kind === 'sulla' || entry.message.kind === 'streaming'))
-      .map(entry => entry.kind === 'card' && (entry.message.kind === 'sulla' || entry.message.kind === 'streaming') ? entry.message.text : '');
-  }
-
-  visibleCardKinds(level: 'info' | 'debug'): string[] {
-    return this.reporting.entries(this.chat.messages.value, level)
-      .filter(entry => entry.kind === 'card')
-      .map(entry => entry.kind === 'card' ? entry.message.kind : '');
+    const trace = new DetailedTraceProjection().project(this.chat.messages.value, info);
+    expect(trace.every(turn => info.some(entry => entry.id === turn.anchorEntryId))).toBe(true);
   }
 }
 
@@ -316,98 +285,6 @@ it('updates one legacy streaming bubble in place when the producer omits its rep
   expect(segments).toHaveLength(1);
   expect(segments[0]).toMatchObject({ id: firstBubbleId, content: 'Hello world.' });
   expect(fixture.replyTexts()).toEqual(['Hello world.']);
-});
-
-// risk: data integrity — the real BaseNode stream key must survive mapping, completion and reload.
-it('carries the producer segment identity through a real BaseNode stream and reload', async() => {
-  const fixture = new TranscriptFixture();
-  fixture.seedCachedStreamBeforeFirstSync();
-  await fixture.replay([{ type: 'token', text: 'One finished provider reply.' }], 'One finished provider reply.');
-
-  const raw = fixture.context.messages.find(message => message.kind === 'streaming');
-  const live = fixture.chat.messages.value.find(message => message.kind === 'sulla');
-  // Assert the rendered result first so the old identity path fails on the duplicate itself.
-  fixture.expectVisibleReplies(['One finished provider reply.']);
-  expect(raw).toMatchObject({ replyStreamId: expect.any(String), replySegment: 0, _completed: true });
-  expect(live).toMatchObject({
-    replyStreamId: raw?.replyStreamId,
-    replySegment: 0,
-    text: 'One finished provider reply.',
-  });
-  expect(live?.id).toBe('stale-local-cache-envelope');
-
-  const reopened = new TranscriptFixture();
-  reopened.chat.hydrate(JSON.parse(JSON.stringify(fixture.chat.serialize())));
-  expect(reopened.chat.messages.value.filter(message => message.kind === 'sulla')).toHaveLength(1);
-  expect(reopened.chat.messages.value.find(message => message.kind === 'sulla')).toMatchObject({
-    replyStreamId: raw?.replyStreamId,
-    replySegment: 0,
-    replyDisposition: 'final',
-  });
-  expect(reopened.visibleReplyTexts('info')).toEqual(['One finished provider reply.']);
-  expect(reopened.visibleReplyTexts('debug')).toEqual(['One finished provider reply.']);
-});
-
-// risk: data integrity — container streams use the same exact segment identity as BaseNode through finalization.
-it('carries the producer segment identity through a real ContainerReplyStream and reload', () => {
-  const fixture = new TranscriptFixture();
-  fixture.seedCachedStreamBeforeFirstSync();
-  new ContainerReplayFixture(fixture).replay([claudeText('One finished container reply.')]);
-
-  const raw = fixture.context.messages.find(message => message.kind === 'streaming');
-  const live = fixture.chat.messages.value.find(message => message.kind === 'sulla');
-  // Assert the rendered result first so the old identity path fails on the duplicate itself.
-  fixture.expectVisibleReplies(['One finished container reply.']);
-  expect(raw).toMatchObject({ replyStreamId: expect.any(String), replySegment: 0, _completed: true });
-  expect(live).toMatchObject({
-    replyStreamId: raw?.replyStreamId,
-    replySegment: 0,
-    text: 'One finished container reply.',
-  });
-  expect(live?.id).toBe('stale-local-cache-envelope');
-
-  const reopened = new TranscriptFixture();
-  reopened.chat.hydrate(JSON.parse(JSON.stringify(fixture.chat.serialize())));
-  expect(reopened.chat.messages.value.filter(message => message.kind === 'sulla')).toHaveLength(1);
-  expect(reopened.chat.messages.value.find(message => message.kind === 'sulla')).toMatchObject({
-    replyStreamId: raw?.replyStreamId,
-    replySegment: 0,
-    replyDisposition: 'final',
-  });
-  expect(reopened.visibleReplyTexts('info')).toEqual(['One finished container reply.']);
-  expect(reopened.visibleReplyTexts('debug')).toEqual(['One finished container reply.']);
-});
-
-// risk: duplicate replies and lost input — cached stream identity must survive a turn ending at an answerable question.
-it('shows one cached reply in Standard and Detailed and keeps the final pending question answerable', () => {
-  const fixture = new TranscriptFixture();
-  fixture.seedCachedStreamBeforeFirstSync();
-  const replyStreamId = 'reply-ending-at-pending-question';
-  fixture.emit({ kind: 'streaming', content: 'Narration before the question.', replyStreamId, replySegment: 0 });
-  fixture.emit({ kind: 'streaming_complete', replyStreamId, replySegment: 0, replyDisposition: 'interim' });
-  fixture.dispatchRaw({ type: 'assistant_message', data: {
-    kind: 'tool_question', toolQuestion: {
-      questionId: 'pending-question',
-      questions: [{ question: 'Continue?', options: [{ label: 'Yes' }, { label: 'No' }] }],
-    },
-  } });
-
-  fixture.expectVisibleReplies(['Narration before the question.']);
-  expect(fixture.chat.messages.value.find(message => message.kind === 'sulla')?.id).toBe('stale-local-cache-envelope');
-  expect(fixture.visibleCardKinds('info')).toContain('tool_question');
-  expect(fixture.visibleCardKinds('debug')).toContain('tool_question');
-  expect(fixture.chat.messages.value.at(-1)?.kind).toBe('tool_question');
-  const pending = fixture.chat.messages.value.find((message): message is Extract<Message, { kind: 'tool_question' }> =>
-    message.kind === 'tool_question' && message.questionId === 'pending-question');
-  expect(pending).toMatchObject({ status: 'pending', questions: [{ question: 'Continue?' }] });
-
-  const answeredEvents: unknown[] = [];
-  const unsubscribe = fixture.chat.on('toolQuestionAnswered', event => answeredEvents.push(event));
-  fixture.chat.answerQuestion(pending!.id, [{ question: 'Continue?', selected: ['Yes'] }]);
-  unsubscribe();
-  expect(answeredEvents).toMatchObject([{
-    questionId: 'pending-question', answers: [{ question: 'Continue?', selected: ['Yes'] }],
-  }]);
 });
 
 // risk: data accuracy — container-produced messages with distinct IDs must remain distinct bubbles.
@@ -982,6 +859,7 @@ it('keeps the paragraph break when the next message starts with a token the extr
 it('persists tool-free consecutive Claude messages with the same paragraph break the live bubble shows', async() => {
   const fixture = new TranscriptFixture();
   const service = Object.create(ClaudeCodeService.prototype) as any;
+  service.diagnostics = new ModelCliErrorDiagnostics(() => {});
   service.getModel = () => 'fixture-model';
   service.recordMeterableTokens = async() => {};
   service.usageEventId = () => 'fixture-usage';
@@ -1278,7 +1156,7 @@ it('does not repeat Codex delta text when a stream resumes after tool activity a
 
 // risk: data accuracy — the completed Codex transcript must retain all message separators when deltas were streamed.
 it('returns every Codex message exactly once, in order, with separators after streaming deltas', async() => {
-  const service = Object.create(CodexService.prototype) as any;
+  const service = new CodexService() as any;
   service.getModel = () => 'fixture-model';
   service.recordMeterableTokens = async() => {};
   service.usageEventId = () => 'fixture-usage';

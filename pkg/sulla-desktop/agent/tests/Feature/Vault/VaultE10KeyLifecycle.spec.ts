@@ -77,7 +77,7 @@ class AuthorityFixture {
   readonly state: AuthorityState;
 
   constructor(db: Database, options: { syncState?: unknown; keyReader?: unknown } = {}) {
-    const config = {
+    const config: ConstructorParameters<typeof LocalVaultAuthority>[1] = {
       mode: 'desktop', port: 0, databaseUrl: 'postgresql://synthetic/unused', extensionOrigins: [],
       auditSpoolDir: mkdtempSync(join(tmpdir(), 'e10-key-lifecycle-')),
       bootstrapServiceId: 'bootstrap', bootstrapServiceToken: TOKENS.bootstrap,
@@ -86,10 +86,9 @@ class AuthorityFixture {
       brokerServiceId: 'broker', brokerServiceToken: TOKENS.broker,
       filesServiceId: 'files', filesServiceToken: TOKENS.files,
     };
-    const positional: unknown[] = [db, config];
-    positional[10] = options.syncState;
-    positional[12] = options.keyReader;
-    this.authority = new (LocalVaultAuthority as unknown as new (...args: unknown[]) => LocalVaultAuthority)(...positional);
+    this.authority = new LocalVaultAuthority(db, config, undefined, undefined,
+      options.keyReader as ConstructorParameters<typeof LocalVaultAuthority>[4]);
+    if (options.syncState) Object.defineProperty(this.authority.vaultRepositories, 'syncState', { value: options.syncState });
     this.state = this.authority as unknown as AuthorityState;
   }
 
@@ -173,11 +172,12 @@ describe('Wrapping the user key refuses after a lock mid-await', () => {
     const pending = fx.authority.wrapUserKeyForApprovedDevice('approval', TOKENS.approval, {
       requestId: REQUEST_ID, vaultId: VAULT_ID, vaultEpoch: 1, publicKey: device.publicKey, approved: true,
     });
+    const locked = expect(pending).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
     await tick();
     expect(syncState.reached).toBe(true);
     fx.authority.lockNow();
     syncState.gate.release();
-    await expect(pending).rejects.toMatchObject({ code: 'vault_locked', status: 423 });
+    await locked;
   });
 
   it('approved-device wrap still succeeds while unlocked and leaves the vault user key intact', async() => { // risk: copy-and-erase destroys the live key

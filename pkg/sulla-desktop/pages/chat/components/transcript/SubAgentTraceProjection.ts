@@ -32,9 +32,9 @@ interface JobTrace {
 }
 
 const states: Record<AgentRowState, SubAgentTraceStatus> = {
-  // A parked task is still running (waiting on a timer or its children); the
-  // approved row has exactly seven status words, so it reads as working.
-  queued: 'starting', working: 'working', quiet: 'quiet', parked: 'working', blocked: 'blocked',
+  // A parked task has ended its turn; keep it out of the working bucket while
+  // reusing the existing quiet status instead of adding a new status word.
+  queued: 'starting', working: 'working', quiet: 'quiet', parked: 'quiet', blocked: 'blocked',
   done: 'returned', failed: 'failed', lost: 'failed', stopped: 'stopped',
 };
 const resultStates: Record<AgentResultItem['status'], SubAgentTraceStatus> = {
@@ -251,7 +251,7 @@ export class SubAgentTraceProjection {
       launch?.status && launch.status !== 'running' ? exchangeStates[launch.status] : 'starting');
     const ended = status === 'returned' || status === 'failed' || status === 'stopped';
     const liveNote = live && (live.state === 'parked'
-      ? live.lastCheckinSummary || live.waitReason || live.stateReason
+      ? live.waitReason || live.stateReason || live.lastCheckinSummary
       : live.stateReason || live.lastCheckinSummary);
     const note = settled?.note ?? (live ? liveNote || launch?.summary :
       native?.desc ?? exchange?.summary ?? launch?.summary ?? legacy?.headline);

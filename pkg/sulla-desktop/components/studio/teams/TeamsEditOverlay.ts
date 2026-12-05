@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
+import { modelName, providerName, shortModelName } from '@pkg/components/settings/sections/modelRouting/routingLogic';
+
 import type { TeamsDraftChanges } from '../../../shared/teamsEdit';
 import type { TeamsEditSession } from './TeamsEditSession';
 import type { TeamsPageSnapshot } from './TeamsPageDirectory';
 import type { TeamsEditIntent, TeamsPageAgent } from './TeamsPageIndex';
+import type { TeamsListModel } from './TeamsListEditor';
 
 export class TeamsEditOverlay {
   constructor(private readonly session: TeamsEditSession) {}
@@ -34,12 +38,31 @@ export class TeamsEditOverlay {
       if (!changes) return agent;
       const model = changes.model;
       const option = model && snapshot.modelsByAgent[agent.slug]?.find(row => row.provider === model.provider && row.model === model.model);
+      const modelLabels = model && this.modelLabels(option, model.provider, model.model);
       return {
         ...agent,
         canCall: changes.canCall ?? agent.canCall,
-        ...(model && { modelId: option?.id ?? `${model.provider}/${model.model}`,
-          modelLabel: option?.label ?? `${model.provider} · ${model.model}`, modelStatus: undefined }),
+        ...(model && modelLabels && { modelId: option?.id ?? `${model.provider}/${model.model}`,
+          modelLabel: modelLabels.full,
+          modelChipLabel: modelLabels.chip,
+          modelStatus: undefined, modelAvailability: undefined, modelPending: true }),
       };
     });
+  }
+
+  private modelLabels(option: TeamsListModel | undefined, provider: string, model: string): { full: string; chip: string } {
+    const parts = option?.label.split(' · ') ?? [];
+    const providerLabel = parts[0] || provider;
+    const label = parts.slice(1).join(' · ') || option?.model || model;
+    const routing = {
+      providers: [{
+        id: provider, name: providerLabel, connected: true, local: false, subscription: false,
+        status: 'ready' as const, coolingUntil: null, lastError: null, models: [{ id: model, label }],
+      }],
+    } satisfies Pick<ModelRoutingState, 'providers'>;
+    const fullModelName = modelName(routing, provider, model);
+    const fullProviderName = providerName(routing, provider);
+
+    return { full: `${model} through ${fullProviderName}`, chip: shortModelName(fullModelName) };
   }
 }

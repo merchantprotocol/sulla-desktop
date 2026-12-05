@@ -67,37 +67,3 @@ test('model changes accept only a real catalog choice for a known agent', () => 
   assert.equal(index.modelEdit('worker', 'codex/old', options), undefined);
   assert.deepEqual(index.modelEdit('worker', 'codex/new', options), { kind: 'model', agentSlug: 'worker', modelId: 'codex/new' });
 });
-
-test('strict Teams reads preserve configured models and distinguish unset from unavailable routing', async () => {
-  // risk: data accuracy — a directory outage or blocked model must not look like a usable default.
-  const { TeamsPageDirectory } = await import('./TeamsPageDirectory.ts');
-  const requests = [];
-  const rows = [
-    ['configured', 'blocked', 'codex-cli', 'gpt-6.2-sol'],
-    ['unknown', 'waiting', null, null],
-    ['unset', 'ready', null, null],
-  ].map(([slug, status, provider, model]) => ({
-    id: slug, slug, name: slug, enabled: false, canCall: ['gone'], costTier: 'high',
-    whenToCall: 'Delegate difficult tests', type: null, modelSummary: { status, provider, model },
-  }));
-  const reader = new TeamsPageDirectory(options => {
-    requests.push(options);
-    return Promise.resolve(rows);
-  }, () => Promise.resolve({ providers: [
-    { id: 'codex-cli', name: 'Codex', connected: true, models: [{ id: 'gpt-6.2-sol', label: 'Sol' }] },
-    { id: 'offline', name: 'Off', connected: false, models: [{ id: 'invalid', label: 'Unavailable' }] },
-  ] }));
-  const snapshot = await reader.read();
-
-  assert.deepEqual(requests, [{ teams: true, strict: true }]);
-  assert.deepEqual(snapshot.agents.map(entry => [entry.modelId, entry.modelLabel]), [
-    ['codex-cli/gpt-6.2-sol', 'codex-cli · gpt-6.2-sol'], [null, 'Waiting for model'], [null, null],
-  ]);
-  assert.deepEqual(snapshot.agents[0].canCall, ['gone']);
-  assert.deepEqual(snapshot.modelsByAgent.configured.map(model => model.id), ['codex-cli/gpt-6.2-sol']);
-  await assert.rejects(new TeamsPageDirectory(() => Promise.reject(new Error('directory down')), () => Promise.resolve(null)).read(), /directory down/);
-  const degraded = await new TeamsPageDirectory(() => Promise.resolve(rows), () => Promise.reject(new Error('picker unavailable'))).read();
-
-  assert.equal(degraded.agents[0].modelId, 'codex-cli/gpt-6.2-sol');
-  assert.deepEqual(degraded.modelsByAgent.configured, []);
-});

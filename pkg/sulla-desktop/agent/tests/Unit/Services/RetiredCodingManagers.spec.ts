@@ -125,7 +125,7 @@ describe('retired long-tail Coding Managers', () => {
       for (const slug of RETIRED_CODING_MANAGER_SLUGS) expect(await AgentDefinitionModel.findBySlug(slug)).toBeNull();
 
       for (const slug of RETIRED_CODING_MANAGER_SLUGS) {
-        expect(() => new AgentDefinitionService().create({ slug, name: slug })).toThrow('retired');
+        await expect(new AgentDefinitionService().create({ slug, name: slug })).rejects.toThrow('retired');
       }
     } finally {
       await rm(directory, { recursive: true, force: true });

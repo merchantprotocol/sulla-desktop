@@ -19,11 +19,10 @@ import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController'
 import type { Message, SullaMessage } from '@pkg/pages/chat/models/Message';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
-import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 import { asMessageId, asThreadId } from '@pkg/pages/chat/types/chat';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send: vi.fn(), sendSync: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn((channel: string) => Promise.resolve(channel === 'decisions:list' ? [] : undefined)), send: vi.fn(), sendSync: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
 
 class ReportingFixture {
@@ -43,7 +42,6 @@ class ReportingFixture {
       seen: new Set(), seenRunning: new Set(), optimisticUserMessages: new Map(), pendingA2aStatuses: new Map(),
       firstSeenAt: new Map(), firstCompletedAt: new Map(), lastMappedHash: new Map(), lastRawSignature: new Map(),
       persistentArtifacts: new Set(), decisionStatus: new Map(), decisionExpiry: new Map(),
-      replySegmentIdentity: new ReplySegmentIdentity(),
       voiceTranscriptTagger: { userText: (text: string) => text },
     });
   }
@@ -246,6 +244,7 @@ it('ignores an old page if the active thread changes while loading', async() => 
   let finishPage!: (data: unknown) => void;
   vi.mocked(ipcRenderer.invoke).mockImplementation((...args) => {
     const [channel] = args;
+    if (channel === 'decisions:list') return Promise.resolve([]);
     if (channel === 'chat-messages:message-count') return Promise.resolve({ success: true, count: 5 });
     if (channel === 'chat-messages:load-before') return new Promise(resolve => { finishPage = resolve; });
     return Promise.resolve(undefined);

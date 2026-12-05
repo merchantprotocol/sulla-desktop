@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+/// <reference path="../typings/buildIdentity.d.ts" />
+
 /** Small presentation helper for showing the build SHA alongside the release version. */
 export class BuildIdentityDisplay {
   constructor(private readonly commitSha: string = typeof __SULLA_BUILD_COMMIT__ === 'string' ? __SULLA_BUILD_COMMIT__ : 'unknown') {}

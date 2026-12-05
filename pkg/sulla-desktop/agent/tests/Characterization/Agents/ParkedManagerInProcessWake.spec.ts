@@ -11,6 +11,14 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { TestDatabase } from '../../Support/TestDatabase';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
+import type { AgentInboxEntry } from '../../../services/AgentInbox';
+
+vi.mock('../../../services/AgentExecutionReadiness', async(importOriginal) => ({
+  ...await importOriginal<typeof import('../../../services/AgentExecutionReadiness')>(),
+  waitForAutomaticAgentExecution: async() => {},
+}));
+
+vi.mock('../../../../main/SleepPreventionService', () => ({ acquireChatActivity: () => {}, releaseChatActivity: () => {} }));
 
 // dispatchToAgent bails out before any of this if the model provider looks
 // uninitialized (it waits up to 60s on the real service). This suite's fix
@@ -83,8 +91,46 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     const instance = Object.create(BackendGraphWebSocketService.prototype);
     (instance as any).activeAborts = new Map();
     (instance as any).resumeContexts = new Map();
+    (instance as any).readinessWaits = new Map();
+    (instance as any).dispatchedRuns = new Set();
+    (instance as any).activeCompletionConsumptions = new Map();
+    (instance as any).runLocationResolver = { resolve: () => 'vm' };
     (instance as any).wsService = { send: vi.fn() };
     return instance;
+  }
+
+  async function attachRealLifecycleInbox(service: InstanceType<typeof BackendGraphWebSocketService>) {
+    const [{ AgentInbox }, { PostgresAgentInboxRepository }, { DesktopPostgresConnection }, { AgentParentLifecycleNoticeService },
+      { AgentParentLifecycleWakePolicy }, { ReceiverRunGuard }, { ParentInputWaitRecorder }, { agentJobProvider },
+      { agentWaitProvider }, { postgresClient }] = await Promise.all([
+      import('../../../services/AgentInbox'),
+      import('../../../app/Repositories/PostgresAgentInboxRepository'),
+      import('../../../app/Database/DesktopPostgresConnection'),
+      import('../../../app/Services/AgentParentLifecycleNoticeService'),
+      import('../../../app/Services/AgentParentLifecycleWakePolicy'),
+      import('../../../services/ReceiverRunGuard'),
+      import('../../../services/ParentInputWaitRecorder'),
+      import('../../../app/Providers/AgentJobServiceProvider'),
+      import('../../../services/AgentWaitServices'),
+      import('../../../database/PostgresClient'),
+    ]);
+    const runGuard = new ReceiverRunGuard();
+    const inbox = new AgentInbox(new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient)), {
+      isRunning: target => runGuard.isActive(target) || (service as any).inboxThread(target) !== undefined,
+      wake: (target, batch, entries, context) => (service as any).wakeInbox(target, batch, entries, context),
+      canWake: (target, entries) => (service as any).canWakeParentLifecycleNotice(target, entries),
+    }, runGuard);
+    Object.assign(service as any, {
+      agentInbox: inbox,
+      inboxRunGuard: runGuard,
+      parentLifecycleWakePolicy: new AgentParentLifecycleWakePolicy(agentJobProvider.jobs, {
+        hasPendingDecision: threadId => (service as any).hasPendingDecision(threadId),
+      }),
+      parentInputWaitRecorder: new ParentInputWaitRecorder({ log: () => undefined }),
+      activeCompletionConsumptions: new Map(),
+    });
+    const notices = new AgentParentLifecycleNoticeService(agentJobProvider.states, inbox);
+    return { inbox, notices, agentWaitProvider };
   }
 
   it('redelivers an ordinary completion after graph execution fails, then acknowledges it exactly once after success', async() => {
@@ -441,4 +487,224 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     expect((await registry.getJob(manager.jobId))?.status).toBe('completed');
     expect((await registry.getJob(manager.jobId))?.orphanedChildNotices).toHaveLength(1);
   });
+
+  it('delivers a real child transition through the durable inbox into a dormant timed-parked parent graph', async() => {
+    // risk: a normal timed park with no in-process owner must receive an immediate child notice, use the real parked graph rehydration path, and cancel its later timer to prevent a duplicate turn.
+    vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async(slug: string) =>
+      ({ slug, enabled: true, status: 'production', run_location: 'vm' } as any));
+    const parentThread = `lifecycle-dormant-parent-${ Date.now() }`;
+    const parent = await registry.createJob([
+      { agentId: 'coding-manager', label: 'parent', prompt: 'manage', status: 'running', threadId: parentThread, depth: 1 },
+    ]);
+    const { agentWaitProvider } = await import('../../../services/AgentWaitServices');
+    const { AgentWaitRequest } = await import('../../../services/AgentWaitRequest');
+    await agentWaitProvider.parking.park(parent.jobId, 0, AgentWaitRequest.create(3_600, 'wait until scheduled wake'));
+    expect((await agentWaitProvider.repository.pending(parent.jobId, 0))?.state).toBe('scheduled');
+
+    const childThread = `lifecycle-dormant-child-${ Date.now() }`;
+    const child = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'child', prompt: 'build', status: 'running', threadId: childThread, depth: 2 },
+    ], 'coding-manager', parentThread);
+    const state: any = {
+      metadata: { threadId: parentThread, wsChannel: 'coding-manager', options: {}, agent: { runLocation: 'vm' }, cycleComplete: false },
+      messages: [], llmTools: [], nodeHistory: [],
+    };
+    const graph = { execute: vi.fn(async(currentState: any) => {
+      currentState.metadata.cycleComplete = true;
+      return currentState;
+    }) };
+    vi.spyOn(GraphRegistry, 'get').mockReturnValue(null);
+    vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
+
+    const service = bareInstance();
+    const dispatch = vi.spyOn(service as any, 'dispatchToAgent');
+    const { notices } = await attachRealLifecycleInbox(service);
+    notices.start();
+    try {
+      await registry.updateJobTask(child.jobId, 0, { status: 'blocked' });
+      await vi.waitFor(() => expect(graph.execute).toHaveBeenCalledTimes(1), { timeout: 2_000, interval: 10 });
+      const inboxRows = await database.query<{ message_id: string; delivered_at: unknown; body: string }>(
+        `SELECT message_id, delivered_at, body FROM agent_inbox_messages
+         WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
+      expect(inboxRows).toHaveLength(1);
+      expect(inboxRows[0].body).toContain('A child agent entered the blocked state.');
+      expect(inboxRows[0].delivered_at).toBeTruthy();
+      expect(state.messages.some((message: any) => message.content?.includes('[Direct child lifecycle notice]'))).toBe(true);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(await agentWaitProvider.repository.pending(parent.jobId, 0)).toBeNull();
+      const waitRows = await database.query<{ state: string }>(
+        'SELECT state FROM agent_task_waits WHERE job_id=$1 AND task_index=0', [parent.jobId]);
+      expect(waitRows).toHaveLength(1);
+      expect(waitRows[0].state).toBe('cancelled');
+      expect((await registry.getJob(parent.jobId))?.tasks[0].status).toBe('parked');
+    } finally {
+      notices.stop();
+      await agentWaitProvider.cancel(parent.jobId, 0);
+    }
+  });
+
+  it('keeps a parent parked for an unanswered decision and leaves the child notice unread', async() => {
+    // risk: permissions/lifecycle — a child-state notice is not consent to resume a parent whose human decision is still pending.
+    const parentThread = `lifecycle-decision-parent-${ Date.now() }`;
+    const decisionId = `lifecycle-decision-${ Date.now() }`;
+    const parent = await registry.createJob([
+      { agentId: 'coding-manager', label: 'parent', prompt: 'manage', status: 'running', threadId: parentThread, depth: 1 },
+    ], 'sulla-desktop', 'lifecycle-decision-root');
+    const { agentWaitProvider } = await import('../../../services/AgentWaitServices');
+    const { AgentWaitRequest } = await import('../../../services/AgentWaitRequest');
+    await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)', [
+      decisionId,
+      'lifecycle-decision-test',
+      'pending',
+      JSON.stringify({
+        id: decisionId, conversationId: parentThread, channel: 'coding-manager', kind: 'question',
+        status: 'pending', attention: 'active', createdAt: Date.now(), expiresAt: Date.now() + 3_600_000,
+        payload: { answerRoute: 'inbox' },
+      }),
+    ]);
+    await agentWaitProvider.parking.park(parent.jobId, 0,
+      AgentWaitRequest.create(AgentWaitRequest.MAX_SECONDS, `Waiting for decision ${ decisionId }`));
+    const child = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'child', prompt: 'build', status: 'running', threadId: `lifecycle-decision-child-${ Date.now() }`, depth: 2 },
+    ], 'coding-manager', parentThread);
+    const service = bareInstance();
+    const { notices } = await attachRealLifecycleInbox(service);
+    const batchWake = vi.spyOn(service as any, 'wakeInboxBatch');
+    const graphCreation = vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph');
+    notices.start();
+    try {
+      expect(await (service as any).hasPendingDecision(parentThread)).toBe(true);
+      await registry.updateJobTask(child.jobId, 0, { status: 'blocked' });
+      const inboxRows = await vi.waitFor(async() => {
+        const rows = await database.query<{ message_id: string; delivered_at: unknown }>(
+          `SELECT message_id, delivered_at FROM agent_inbox_messages
+           WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
+        expect(rows).toHaveLength(1);
+        return rows;
+      }, { timeout: 2_000, interval: 10 });
+
+      expect((await registry.getJob(parent.jobId))?.tasks[0]).toMatchObject({ status: 'parked', waitReason: `Waiting for decision ${ decisionId }` });
+      expect((await agentWaitProvider.repository.pending(parent.jobId, 0))?.state).toBe('scheduled');
+      expect(inboxRows[0].delivered_at).toBeNull();
+      expect(batchWake).not.toHaveBeenCalled();
+      expect(graphCreation).not.toHaveBeenCalled();
+      expect(await (service as any).hasPendingDecision(parentThread)).toBe(true);
+    } finally {
+      notices.stop();
+      await agentWaitProvider.cancel(parent.jobId, 0);
+      await database.query('DELETE FROM human_decisions WHERE id=$1', [decisionId]);
+    }
+  });
+
+  it('replays only lifecycle inbox rows after the resume subscription is ready', async() => {
+    // risk: lifecycle — reinitialize(false) must recover durable lifecycle mail without replaying other queued system work.
+    const parentThread = `lifecycle-resume-parent-${ Date.now() }`;
+    const lifecycleId = `resume-lifecycle-${ Date.now() }`;
+    const unrelatedId = `resume-unrelated-${ Date.now() }`;
+    const [{ AgentInbox }, { PostgresAgentInboxRepository }, { DesktopPostgresConnection }, { AgentParentLifecycleNoticeService },
+      { ReceiverRunGuard }, { postgresClient }] = await Promise.all([
+      import('../../../services/AgentInbox'),
+      import('../../../app/Repositories/PostgresAgentInboxRepository'),
+      import('../../../app/Database/DesktopPostgresConnection'),
+      import('../../../app/Services/AgentParentLifecycleNoticeService'),
+      import('../../../services/ReceiverRunGuard'),
+      import('../../../database/PostgresClient'),
+    ]);
+    const wakes: Array<AgentInboxEntry[]> = [];
+    const repository = new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient));
+    const inbox = new AgentInbox(repository, {
+      isRunning: () => false,
+      canWake: async() => true,
+      wake: async(_target, _batch, entries) => { wakes.push(entries); return 'accepted'; },
+    }, new ReceiverRunGuard());
+    const target = { channel: 'coding-manager', threadId: parentThread };
+    const lifecycleEntry: AgentInboxEntry = {
+      target,
+      envelope: { from: 'sulla-desktop', kind: 'parent', body: 'child state changed', ids: { messageId: lifecycleId, threadId: parentThread, parentLifecycleNotice: true } },
+    };
+    const unrelatedEntry: AgentInboxEntry = {
+      target,
+      envelope: { from: 'sulla-desktop', kind: 'parent', body: 'unrelated system work', ids: { messageId: unrelatedId, threadId: parentThread } },
+    };
+    await inbox.queue(lifecycleEntry);
+    await inbox.queue(unrelatedEntry);
+    const lifecycleService = new AgentParentLifecycleNoticeService({
+      onJobChange: () => () => undefined,
+      pendingParentLifecycleNoticeJobIds: async() => [],
+    } as any, inbox);
+    const service = bareInstance();
+    Object.assign(service as any, { recoveryAbort: new AbortController(), parentLifecycleNotices: lifecycleService });
+    vi.spyOn(service as any, 'subscribeToAgentChannels').mockResolvedValue(undefined);
+    const { agentExecutionReadiness } = await import('../../../services/AgentExecutionReadiness');
+    vi.spyOn(agentExecutionReadiness, 'wait').mockResolvedValue(undefined);
+    lifecycleService.start();
+    lifecycleService.stop(); // Mirrors reinitialize() disposing retry timers before initialize(false).
+    lifecycleService.start();
+    try {
+      await (service as any).subscribeWhenReady();
+      const rows = await database.query<{ message_id: string; delivered_at: unknown }>(
+        'SELECT message_id, delivered_at FROM agent_inbox_messages WHERE message_id=ANY($1::text[])', [[lifecycleId, unrelatedId]]);
+
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0].map(entry => entry.envelope.ids.messageId)).toEqual([lifecycleId]);
+      expect(rows.find(row => row.message_id === lifecycleId)?.delivered_at).toBeTruthy();
+      expect(rows.find(row => row.message_id === unrelatedId)?.delivered_at).toBeNull();
+    } finally {
+      lifecycleService.stop();
+      await database.query('DELETE FROM agent_inbox_messages WHERE message_id=ANY($1::text[])', [[lifecycleId, unrelatedId]]);
+    }
+  });
+
+  it('injects and releases a live parked manager through the real inbox handoff without starting a second graph', async() => {
+    // risk: a durable child notice can be stored but never release the in-process manager waiter, or be duplicated by a disconnected graph turn.
+    const parentThread = `lifecycle-active-parent-${ Date.now() }`;
+    const parent = await registry.createJob([
+      { agentId: 'coding-manager', label: 'parent', prompt: 'manage', status: 'running', threadId: parentThread, depth: 1 },
+    ]);
+    await registry.parkJobTask(parent.jobId, 0, 1);
+    const childThread = `lifecycle-active-child-${ Date.now() }`;
+    const child = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'child', prompt: 'build', status: 'running', threadId: childThread, depth: 2 },
+    ], 'coding-manager', parentThread);
+    const state: any = {
+      metadata: { threadId: parentThread, wsChannel: 'coding-manager', delegatedRunActive: true, options: {}, agent: { runLocation: 'vm' } },
+      messages: [], llmTools: [], nodeHistory: [],
+    };
+    vi.spyOn(GraphRegistry, 'get').mockImplementation((threadId: string) =>
+      threadId === parentThread ? { graph: {}, state } as any : null);
+    const service = bareInstance();
+    (service as any).activeAborts.set(`coding-manager|${ parentThread }`, {});
+    const dispatch = vi.spyOn(service as any, 'dispatchToAgent');
+    const { notices } = await attachRealLifecycleInbox(service);
+    const waiting = agentJobLifecycle.waitForWake(parentThread);
+    await vi.waitFor(() => expect(agentJobLifecycle.hasLiveWaiter(parentThread)).toBe(true), { timeout: 2_000, interval: 10 });
+    notices.start();
+    try {
+      await registry.updateJobTask(child.jobId, 0, { status: 'blocked' });
+      await vi.waitFor(() => expect(state.messages.some((message: any) =>
+        message.metadata?.source === 'agent_inbox' && message.metadata?.parentInputWait?.length)).toBe(true), { timeout: 2_000, interval: 10 });
+      await waiting;
+
+      expect(agentJobLifecycle.hasLiveWaiter(parentThread)).toBe(false);
+      expect(dispatch).not.toHaveBeenCalled();
+      const steer = state.messages.find((message: any) => message.metadata?.source === 'agent_inbox');
+      expect(steer.content).toContain('A child agent entered the blocked state.');
+      const beforeBoundary = await database.query<{ delivered_at: unknown }>(
+        `SELECT delivered_at FROM agent_inbox_messages WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
+      expect(beforeBoundary).toHaveLength(1);
+      expect(beforeBoundary[0].delivered_at).toBeNull();
+
+      const { markSteerDelivered, awaitSteerAcknowledgements } = await import('../../../utils/steerChannel');
+      markSteerDelivered(steer as any);
+      await awaitSteerAcknowledgements(state as any);
+      const afterBoundary = await database.query<{ delivered_at: unknown }>(
+        `SELECT delivered_at FROM agent_inbox_messages WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
+      expect(afterBoundary[0].delivered_at).toBeTruthy();
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      notices.stop();
+      if (agentJobLifecycle.hasLiveWaiter(parentThread)) agentJobLifecycle.wake(parentThread);
+    }
+  });
+
 });

@@ -32,6 +32,66 @@ async function createIntakeHarness() {
 afterEach(() => vi.restoreAllMocks());
 
 describe('human message acceptance during an active run', () => {
+  it('steers a deterministic decision answer through the ordinary user-message route exactly once', async() => {
+    // risk: decision liveness — answering a card must reach an in-flight asker without starting a competing run or duplicating the steer.
+    const { service, state, handle } = await createIntakeHarness();
+    const followUp = {
+      content: '[Decision answered by your human]\n\nChoose a color\n\nColor?\nOptions:\n1. Blue\nAnswer: Blue',
+      threadId,
+      metadata: { source: 'decision_follow_up', inputSource: 'system' },
+      humanSend: { sendId: 'decision-answer:decision-1' },
+    };
+
+    await handle('user_message', followUp);
+    await handle('user_message', followUp);
+
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]).toMatchObject({ id: 'user_decision-answer:decision-1', role: 'user', metadata: {
+      source: 'decision_follow_up', humanSendId: 'decision-answer:decision-1',
+    } });
+    expect(service.dispatchToAgent).not.toHaveBeenCalled();
+  });
+
+  it('steers an ordinary decision answer into a hidden delegated thread', async() => {
+    // risk: delegated task liveness — a hidden child thread must receive the answer in its own state, not the parent or a new chat.
+    const { service, state, handle } = await createIntakeHarness();
+    (state.metadata as any).delegatedRunActive = true;
+    service.activeAborts.clear();
+    const { agentJobLifecycle } = await import('../../../services/AgentJobLifecycleService');
+    const wake = vi.spyOn(agentJobLifecycle, 'wake').mockReturnValue(true);
+    vi.spyOn(agentJobLifecycle, 'hasLiveWaiter').mockReturnValue(true);
+
+    await handle('user_message', {
+      content: 'Answer: Blue', threadId, metadata: { source: 'decision_follow_up', inputSource: 'system' },
+      humanSend: { sendId: 'decision-answer:hidden-decision' },
+    });
+
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]).toMatchObject({ id: 'user_decision-answer:hidden-decision', content: 'Answer: Blue' });
+    expect(service.dispatchToAgent).not.toHaveBeenCalled();
+    expect(wake).toHaveBeenCalledWith(threadId);
+  });
+
+  it('starts the normal user turn when the original asker is idle', async() => {
+    // risk: decision liveness — an idle asking thread must consume the saved answer as an ordinary new turn.
+    const { service, handle } = await createIntakeHarness();
+    service.activeAborts.clear();
+
+    await handle('user_message', {
+      content: '[Decision answered by your human]\n\nChoose a color\n\nColor?\nAnswer: Blue',
+      threadId,
+      metadata: { source: 'decision_follow_up', inputSource: 'system' },
+      humanSend: { sendId: 'decision-answer:idle-decision' },
+    });
+
+    expect(service.dispatchToAgent).toHaveBeenCalledTimes(1);
+    expect(service.dispatchToAgent.mock.calls[0][2]).toContain('Answer: Blue');
+    expect(service.dispatchToAgent.mock.calls[0][3]).toBe(threadId);
+    expect(service.dispatchToAgent.mock.calls[0][7].humanSend).toMatchObject({
+      sendId: 'decision-answer:idle-decision', route: 'idle', path: 'sent_fresh',
+    });
+  });
+
   it('accepts a steer alongside a simultaneous helper completion and dedupes a retried send id', async() => {
     // risk: a live steer must not create a second graph or overwrite a helper completion racing into the same state
     const { service, state, sent, handle } = await createIntakeHarness();

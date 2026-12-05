@@ -96,6 +96,7 @@
   "sideEffects": {
     "read": [
       "budget/budget_status",
+      "chat/read_heartbeat",
       "desktop/find",
       "desktop/get",
       "desktop/guide",

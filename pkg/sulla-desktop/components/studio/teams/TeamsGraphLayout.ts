@@ -6,6 +6,10 @@ export interface TeamsGraphAgent {
   enabled: boolean;
   /** Resolved model label; omit only when truly unset. */
   modelLabel?: string;
+  /** Compact model name shown on the node; the full label remains in its tooltip and accessible name. */
+  modelChipLabel?: string;
+  modelAvailability?: 'ready' | 'waiting' | 'unavailable';
+  modelPending?: boolean;
 }
 
 export interface TeamsGraphMembership {
@@ -19,7 +23,7 @@ export interface TeamsGraphFocusRequest {
   token: number;
 }
 
-export const NODE_WIDTH = 190;
+export const NODE_WIDTH = 224;
 export const NODE_HEIGHT = 66;
 const COLUMN_GAP = 44;
 const ROW_STEP = 120;
@@ -45,6 +49,19 @@ export class TeamsGraphLayout {
   readonly width: number;
   readonly height: number;
   private readonly incident = new Map<string, GraphEdge[]>();
+
+  modelChipText(node: GraphNode) {
+    const label = node.modelChipLabel || node.modelLabel || (node.missing ? 'Missing' : 'Default');
+    const visibleCharacters = 20;
+    return label.length > visibleCharacters ? `${label.slice(0, visibleCharacters).trimEnd()}…` : label;
+  }
+
+  modelAvailabilityText(node: GraphNode): string {
+    if (node.modelPending) return 'Pending model change (not live)';
+    if (node.modelAvailability === 'waiting') return 'Model waiting';
+    if (node.modelAvailability === 'unavailable') return 'Model unavailable';
+    return '';
+  }
 
   constructor(agents: readonly TeamsGraphAgent[], memberships: readonly TeamsGraphMembership[], visibleIds?: readonly string[]) {
     const directory = new Map<string, TeamsGraphAgent>();

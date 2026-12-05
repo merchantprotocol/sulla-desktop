@@ -107,6 +107,144 @@ describe('authoritative live agent state', () => {
     expect(boundedRead).toHaveBeenCalledTimes(2);
   });
 
+  it('bounds projection snapshot age when a durable writer bypasses the state service', async() => {
+    // risk: a writer outside AgentStateService can leave the displayed job state stale forever.
+    const original = job('fallback-projection', [task({ threadId: 'fallback-projection-thread' })]);
+    const store = new InMemoryAgentStateStore([original]);
+    let now = 10_000;
+    const states = new AgentStateService(store, { jobs: new Map() }, () => now);
+    const boundedRead = vi.fn(async() => Array.from(store.durable.values()).map(candidate => structuredClone(candidate)));
+    store.jobsForProjection = boundedRead;
+
+    await states.jobsForProjection(120_000);
+    const externallyChanged = structuredClone(store.durable.get(original.jobId)!);
+    externallyChanged.tasks[0].status = 'parked';
+    externallyChanged.status = 'parked';
+    store.durable.set(original.jobId, externallyChanged);
+
+    now += 30_001;
+    expect((await states.jobsForProjection(120_000))[0].tasks[0].status).toBe('parked');
+    expect(boundedRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps projection cache valid after a presentation-only notification', async() => {
+    // risk: transient model/activity updates accidentally invalidate the durable jobs query.
+    const original = job('presentation-cache', [task({ threadId: 'presentation-cache-thread' })]);
+    const { states, store } = harness([original]);
+    const boundedRead = vi.fn(async() => [...store.durable.values()].map(candidate => structuredClone(candidate)));
+    store.jobsForProjection = boundedRead;
+
+    await states.jobsForProjection(120_000);
+    const before = states.version;
+    states.notifyPresentationChange();
+    expect(states.version).toBeGreaterThan(before);
+    await states.jobsForProjection(120_000);
+    expect(boundedRead).toHaveBeenCalledTimes(1);
+
+    states.touch();
+    await states.jobsForProjection(120_000);
+    expect(boundedRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('starts a terminal cache window after the durable read finishes', async() => {
+    // risk: a terminal row expiring during a slow read causes repeated immediate projection misses.
+    let now = 1_099;
+    const recent = job('crossing-projection', [task({ status: 'completed', finishedAt: 1_000 })], {
+      status: 'completed', finishedAt: 1_000,
+    });
+    const store = new InMemoryAgentStateStore([recent]);
+    const states = new AgentStateService(store, { jobs: new Map() }, () => now);
+    let release!: (jobs: AgentJob[]) => void;
+    const boundedRead = vi.fn()
+      .mockImplementationOnce(() => new Promise<AgentJob[]>(resolve => { release = resolve }))
+      .mockResolvedValue([structuredClone(recent)]);
+    store.jobsForProjection = boundedRead;
+
+    const first = states.jobsForProjection(100);
+    expect(boundedRead).toHaveBeenCalledTimes(1);
+    now = 1_101;
+    release([structuredClone(recent)]);
+    await first;
+    await states.jobsForProjection(100);
+    expect(boundedRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('expires a recent terminal projection at the end of its display window', async() => {
+    // risk: completed rows can linger past the UI's recent-results window when no write follows.
+    let now = 1_000_000;
+    const recent = job('expiring-projection', [task({ status: 'completed', finishedAt: 400_001 })], {
+      status: 'completed', finishedAt: 400_001,
+    });
+    const store = new InMemoryAgentStateStore([recent]);
+    const states = new AgentStateService(store, { jobs: new Map() }, () => now);
+    let visible = true;
+    const boundedRead = vi.fn(async() => visible ? [structuredClone(recent)] : []);
+    store.jobsForProjection = boundedRead;
+
+    expect(await states.jobsForProjection(600_000)).toHaveLength(1);
+    visible = false;
+    now += 1;
+    expect(await states.jobsForProjection(600_000)).toEqual([]);
+    expect(boundedRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps old stranded-manager children in a cached live-family projection', async() => {
+    // risk: a long-finished child must remain visible under its live manager without defeating caching.
+    const manager = job('stranded-manager', [task({ threadId: 'stranded-manager-thread' })], { createdAt: 900_000 });
+    const child = job('stranded-child', [task({ status: 'completed', threadId: 'stranded-child-thread', finishedAt: 100_000 })], {
+      status: 'completed', createdAt: 100_000, finishedAt: 100_000,
+      parentJobId: manager.jobId, parentTaskIndex: 0,
+    });
+    const store = new InMemoryAgentStateStore([manager, child]);
+    const states = new AgentStateService(store, { jobs: new Map() }, () => 1_000_000);
+    const boundedRead = vi.fn(async() => [structuredClone(manager), structuredClone(child)]);
+    store.jobsForProjection = boundedRead;
+
+    const first = await states.jobsForProjection(600_000, { liveChildren: true });
+    const second = await states.jobsForProjection(600_000, { liveChildren: true });
+    expect(first.map(candidate => candidate.jobId)).toEqual([manager.jobId, child.jobId]);
+    expect(second.map(candidate => candidate.jobId)).toEqual([manager.jobId, child.jobId]);
+    expect(boundedRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces same-version projection reads and drops stale reads across consecutive durable writes', async() => {
+    // risk: racing read completions can overwrite fresh state or retry forever under continuous writes.
+    const original = job('racing-projection', [task({ threadId: 'racing-projection-thread' })]);
+    const { states, store } = harness([original]);
+    let releaseFirst!: (jobs: AgentJob[]) => void;
+    let releaseSecond!: (jobs: AgentJob[]) => void;
+    const firstRead = new Promise<AgentJob[]>(resolve => { releaseFirst = resolve });
+    const secondRead = new Promise<AgentJob[]>(resolve => { releaseSecond = resolve });
+    let calls = 0;
+    const boundedRead = vi.fn(async() => {
+      calls += 1;
+      if (calls === 1) return firstRead;
+      if (calls === 2) return secondRead;
+      return Array.from(store.durable.values()).map(candidate => structuredClone(candidate));
+    });
+    store.jobsForProjection = boundedRead;
+
+    const initial = states.jobsForProjection(120_000);
+    await Promise.resolve();
+    const sameVersion = states.jobsForProjection(120_000);
+    expect(boundedRead).toHaveBeenCalledTimes(1);
+
+    await states.transition(original.jobId, 0, { status: 'parked' });
+    const staleVersion = states.jobsForProjection(120_000);
+    const parked = structuredClone(store.durable.get(original.jobId)!);
+    await states.transition(original.jobId, 0, { status: 'completed', finishedAt: 9_000 });
+    expect((await states.jobsForProjection(120_000))[0].tasks[0].status).toBe('completed');
+
+    releaseSecond([parked]);
+    expect((await staleVersion)[0].tasks[0].status).toBe('parked');
+    releaseFirst([structuredClone(original)]);
+
+    expect((await initial)[0].tasks[0].status).toBe('running');
+    expect((await sameVersion)[0].tasks[0].status).toBe('running');
+    expect((await states.jobsForProjection(120_000))[0].tasks[0].status).toBe('completed');
+    expect(boundedRead).toHaveBeenCalledTimes(3);
+  });
+
   it('reuses the compact live roster read without hiding dismissed active work', async() => {
     // risk: repeated per-turn ownership reads hit Postgres or omit dismissed jobs that are still running.
     const original = job('dismissed-roster', [task({ threadId: 'dismissed-roster-thread', dismissed: true })], { dismissedAt: 9_000 });
@@ -358,6 +496,44 @@ describe('authoritative live agent state', () => {
     expect(telemetry.latest).not.toHaveBeenCalled();
     expect(snapshot.rows.find(row => row.jobId === 'batch-manager')?.waitingOnChildren).toBe(2);
     expect(snapshot.rows.find(row => row.jobId === 'batch-manager')?.lastCheckinSummary).toBe('batch');
+  });
+
+  it('keeps old lineage rows without serially enriching their expired check-ins', async() => {
+    // risk: old stranded family rows add one telemetry query apiece or disappear from child ancestry.
+    const manager = job('expired-lineage-manager', [task({ status: 'completed', threadId: 'expired-manager-thread', finishedAt: 100 })], {
+      status: 'completed', parentThreadId: 'root-chat', finishedAt: 100,
+    });
+    const child = job('stranded-live-child', [task({ threadId: 'stranded-live-thread' })], {
+      parentJobId: manager.jobId, parentTaskIndex: 0, parentThreadId: 'expired-manager-thread',
+    });
+    const { states, store } = harness([manager, child]);
+    store.jobsForProjection = async() => [structuredClone(manager), structuredClone(child)];
+    const telemetry = { latest: vi.fn(async() => null) };
+    const snapshot = await new AgentStateProjector(states, telemetry, () => 10_000, { terminalTtlMs: 100 }).snapshot();
+
+    expect(telemetry.latest.mock.calls).toEqual([['stranded-live-child', 0]]);
+    expect(snapshot.rows).toHaveLength(1);
+    expect(snapshot.rows[0]).toMatchObject({ jobId: child.jobId, rootThreadId: 'root-chat', depth: 1 });
+  });
+
+  it('filters a terminal row against the clock after telemetry enrichment completes', async() => {
+    // risk: a completed agent remains visible after its recent-results window while telemetry is slow.
+    let now = 999;
+    const expiredSoon = job('enrichment-cutoff', [task({ status: 'completed', finishedAt: 900 })], {
+      status: 'completed', finishedAt: 900,
+    });
+    const { states, store } = harness([expiredSoon], now);
+    store.jobsForProjection = async() => [structuredClone(expiredSoon)];
+    let release!: (rows: Record<string, Record<number, null>>) => void;
+    const latestForJobs = vi.fn(() => new Promise<Record<string, Record<number, null>>>(resolve => { release = resolve }));
+    const projector = new AgentStateProjector(states, { latest: async() => null, latestForJobs }, () => now, { terminalTtlMs: 100 });
+
+    const pending = projector.snapshot();
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledOnce());
+    now = 1_001;
+    release({});
+
+    await expect(pending).resolves.toMatchObject({ rows: [] });
   });
 
   it('preserves parent action permissions and leaves expired terminal rows out of the visible snapshot', async() => {

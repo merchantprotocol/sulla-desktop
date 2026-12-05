@@ -26,7 +26,6 @@ import { stripProtocolTagsForUi, stripProtocolTagsStreaming } from '@pkg/agent/u
 import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
-import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
 
 import type { ChatMessage, AgentPersonaRegistry, RemoteA2aMessageMetadata } from '../registry/AgentPersonaRegistry';
@@ -109,8 +108,6 @@ export interface DispatchContext {
   registry:             AgentPersonaRegistry;
   toolRunIdToMessageId: Map<string, string>;
   speakListeners:       SpeakListener[];
-  /** Stable identity rules shared by a dispatcher and its per-event contexts. */
-  replySegmentIdentity?: ReplySegmentIdentity;
 
   setThreadId(threadId: string): void;
   getThreadId(): string | undefined;
@@ -203,7 +200,6 @@ export class MessageDispatcher {
   private readonly handlers = new Map<string, MessageHandler>();
   private readonly recentChatEvents = new Set<string>();
   private restoredChatEvents = false;
-  readonly replySegmentIdentity = new ReplySegmentIdentity();
 
   constructor(private readonly remoteA2aMetadataReader = new RemoteA2aMetadataReader()) {}
 
@@ -332,7 +328,7 @@ function reconcileStreamSegments(segments: string[], final: string, oneStream: b
 function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage): void {
   if (msg.data && typeof msg.data === 'object' && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, msg.data as Record<string, unknown>)) return;
   const creationTime = Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {};
-  const activity = msg.data as { kind?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity'] } | null;
+  const activity = msg.data as { kind?: string; role?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity']; metadata?: { source?: string } } | null;
   const inline = msg.data && typeof msg.data === 'object' ? (msg.data as any).inlineFileReference : undefined;
   if ((msg.data as any)?.kind === 'inline_file_reference') {
     const reference = inline?.reference;
@@ -384,8 +380,11 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (!ctx.graphRunning.value) ctx.registry.setLoading(agentId, false);
   }
 
-  // user_message: already pushed locally before send — skip
-  if (msg.type === 'user_message') return;
+  // Normal user sends already have a renderer-owned optimistic bubble. A decision
+  // answer is backend-originated, so it must be appended to the transcript here.
+  // The dispatcher event id also suppresses a replay after transcript restoration.
+  const isDecisionFollowUp = msg.type === 'user_message' && activity?.role === 'user' && activity.metadata?.source === 'decision_follow_up';
+  if (msg.type === 'user_message' && !isDecisionFollowUp) return;
 
   // ── String payload (simple content) ──
   if (typeof msg.data === 'string') {
@@ -434,11 +433,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   const kindRaw = typeof data.kind === 'string' ? data.kind : undefined;
   const replyStreamId = msg.type === 'assistant_message' && typeof data.replyStreamId === 'string'
     ? data.replyStreamId : undefined;
-  const replyIdentity = ctx.replySegmentIdentity ?? new ReplySegmentIdentity();
-  const requestedReplySegment = replyStreamId && Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
-  const replySegment = kindRaw === 'streaming'
-    ? replyIdentity.segment(ctx.messages, agentId, msgThreadId, replyStreamId, requestedReplySegment)
-    : requestedReplySegment;
+  const replySegment = replyStreamId && Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
   const agentReporting = (msg.type === 'assistant_message' || msg.type === 'subconscious_message' || msg.type === 'chat_message') &&
     (data.role === undefined || data.role === 'assistant') &&
     (data.agentReporting === 'brief' || data.agentReporting === 'standard')
@@ -834,15 +829,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       // A late chunk of a segment a tool card already sealed only updates its
       // text; the thinking that followed that tool card is still live.
       const resumedOpenBubble = !(ctx.messages[existingIdx] as any)._completed;
-      const current = ctx.messages[existingIdx];
-      ctx.messages[existingIdx] = {
-        ...current,
-        ...(replyStreamId && replySegment !== undefined
-          ? { replyStreamId, replySegment }
-          : {}),
-        content: finalContent,
-        ...referenceUpdate,
-      };
+      ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
       // Text resumed in the same open bubble after thinking: this agent's thinking is over.
       for (let i = existingIdx + 1; resumedOpenBubble && i < ctx.messages.length; i++) {
         const m = ctx.messages[i];
@@ -868,9 +855,9 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     }
     // A fresh view may first see a later chunk, so numbered segments derive
     // their row ID from the producer's segment identity, not its first packet.
-    const id = !replyStreamId || replySegment === undefined
+    const id = replySegment === undefined
       ? chatEventMessageId(ctx, agentId, msgThreadId, msg, 'streaming')
-      : replyIdentity.messageId(agentId, msgThreadId, replyStreamId, replySegment);
+      : `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, replyStreamId, replySegment])) }`;
     ctx.messages.push({
       id,
       ...creationTime,
@@ -1174,20 +1161,22 @@ function handleChatImage(ctx: DispatchContext, agentId: string, msgThreadId: str
 
 function handleTransferData(ctx: DispatchContext, agentId: string, _threadId: string, msg: WebSocketMessage): void {
   const data = (msg.data && typeof msg.data === 'object') ? (msg.data as any) : null;
-  if (data === 'graph_execution_complete' || data?.content === 'graph_execution_complete') {
+  const event = data?.content;
+  const aborted = event === 'graph_execution_aborted';
+  if (aborted || event === 'graph_execution_complete') {
     // Only reject completion events when we're SURE they're from a different
     // thread (both IDs present and mismatched). If either ID is missing, accept
     // the completion to avoid leaving the UI stuck in "running" state.
     const eventThreadId = data?.thread_id || data?.threadId;
     const activeThreadId = ctx.getThreadId();
     if (activeThreadId && eventThreadId && eventThreadId !== activeThreadId) {
-      console.log('[MessageDispatcher] Ignoring graph_execution_complete: thread mismatch (event:', eventThreadId, ', active:', activeThreadId, ')');
+      console.log('[MessageDispatcher] Ignoring', event, 'due to thread mismatch (event:', eventThreadId, ', active:', activeThreadId, ')');
       return;
     }
 
     const reason = data?.stopReason || null;
-    const waiting = !!(data?.waitingForUser);
-    console.log('[MessageDispatcher] Graph execution complete, stopReason:', reason, 'waitingForUser:', waiting);
+    const waiting = !aborted && !!data?.waitingForUser;
+    console.log('[MessageDispatcher]', event, 'stopReason:', reason, 'waitingForUser:', waiting);
     ctx.graphRunning.value = false;
     ctx.waitingForUser.value = waiting;
     ctx.stopReason.value = reason;
@@ -1197,7 +1186,7 @@ function handleTransferData(ctx: DispatchContext, agentId: string, _threadId: st
     for (let i = ctx.messages.length - 1; i >= 0; i--) {
       const m = ctx.messages[i];
       if (m.kind === 'thinking' && m.role === 'assistant' && !(m as any)._completed) {
-        console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=graph_execution_complete (channel=${ agentId }, bubbleThreadId=${ m.threadId })`);
+        console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=${ event } (channel=${ agentId }, bubbleThreadId=${ m.threadId })`);
         (ctx.messages[i] as any)._completed = true;
       }
     }

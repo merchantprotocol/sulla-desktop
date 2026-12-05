@@ -245,12 +245,12 @@ export class SullaUseCaseFiles {
     if (!recorded.ok) throw new Error(`Files could not record the model settings conflict (${ recorded.status })`);
     this.reportedModelConflicts.add(key);
     console.warn(`[UseCases] model mapping conflict: ${ detail }`);
-    if (Notification.isSupported()) new Notification({ title:'Use Case model settings need review', body:detail.slice(0, 240) }).show();
+    if (Notification.isSupported()) new Notification({ title:'Ability model settings need review', body:detail.slice(0, 240) }).show();
   }
 
   private async auditError(file:FilesRow|undefined, versionId:string|undefined, message:string):Promise<void> {
     await this.requestFiles('/v1/local/system-areas/audit', { method:'POST', body:json({ fileId:file?.id, versionId, action:'use-case-index-error', details:{ message } }) }).catch(() => undefined);
-    if (Notification.isSupported()) new Notification({ title:'Use Case wasn\'t activated', body:message.slice(0, 240) }).show();
+    if (Notification.isSupported()) new Notification({ title:'Ability wasn\'t activated', body:message.slice(0, 240) }).show();
   }
 
   /**

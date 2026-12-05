@@ -7,16 +7,20 @@ export interface CaptureScreenTile {
   on: boolean;
 }
 
+export interface CaptureScreenCrop { x: number; y: number; width: number; height: number }
+
 /** Replaces the source bound to one existing screen tile; it never creates or reassigns tiles. */
 export class CaptureSourceTileReplacer {
   constructor(
-    private readonly acquire: (tileId: string, deviceId: string) => Promise<unknown>,
+    private readonly acquire: (tileId: string, deviceId: string, crop?: CaptureScreenCrop) => Promise<unknown>,
     private readonly updateAssignments: () => void,
+    private readonly locked: () => boolean = () => false,
   ) {}
 
-  async replace(tile: CaptureScreenTile, deviceId: string, name: string): Promise<void> {
+  async replace(tile: CaptureScreenTile, deviceId: string, name: string, crop?: CaptureScreenCrop): Promise<void> {
     if (tile.type !== 'screen') throw new Error('Only a screen tile can change screen source');
-    await this.acquire(tile.id, deviceId);
+    if (this.locked()) throw new Error('Cannot change screen source during recording or shutdown');
+    await this.acquire(tile.id, deviceId, crop);
     tile.name = name;
     tile.status = 'Capturing';
     tile.on = true;

@@ -224,7 +224,7 @@
     {
       "slug": "ui-test-manager",
       "name": "UI Test Manager",
-      "description": "UI test lead: turns the human's directive into user stories, runs the app locally in the Sulla browser, publishes a Playbook of every major feature and use case, delegates stories to subagents, verifies findings and delivers an issues report. Finds and reports only; never fixes code. Heartbeat on while the Playbook has open work. Runs on its Preferences model slot via claude-code.",
+      "description": "UI test lead: turns the human's directive into user stories, runs the app locally in the Sulla browser, publishes a Playbook covering every major feature and how to use it, delegates stories to subagents, verifies findings and delivers an issues report. Finds and reports only; never fixes code. Heartbeat on while the Playbook has open work. Runs on its Preferences model slot via claude-code.",
       "card": {
         "frontDoor": true,
         "whenToCall": "An app or feature needs real end-to-end testing in the browser; independent verification of something a builder says is done (validation contract checks); before a release, to find what is broken",
@@ -247,7 +247,7 @@
         "name": "UI Test Manager",
         "type": "worker",
         "skills": [],
-        "description": "UI test lead: turns the human's directive into user stories, runs the app locally in the Sulla browser, publishes a Playbook of every major feature and use case, delegates stories to subagents, verifies findings and delivers an issues report. Finds and reports only; never fixes code. Heartbeat on while the Playbook has open work. Runs on its Preferences model slot via claude-code.",
+        "description": "UI test lead: turns the human's directive into user stories, runs the app locally in the Sulla browser, publishes a Playbook covering every major feature and how to use it, delegates stories to subagents, verifies findings and delivers an issues report. Finds and reports only; never fixes code. Heartbeat on while the Playbook has open work. Runs on its Preferences model slot via claude-code.",
         "injectObservations": true,
         "front_door": true
       },

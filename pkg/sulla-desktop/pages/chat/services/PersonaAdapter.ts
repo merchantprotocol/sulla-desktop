@@ -22,7 +22,6 @@
 import { watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
 import { newHumanSendId, type HumanSendDispatch, type HumanSendPath } from '@pkg/shared/HumanSend';
-import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 
 import { StreamUpdateScheduler } from './StreamUpdateScheduler';
 import { OptimisticSendFeedback } from './OptimisticSendFeedback';
@@ -61,7 +60,6 @@ export interface PersonaAdapterOptions {
 }
 
 export class PersonaAdapter {
-  private readonly replySegmentIdentity = new ReplySegmentIdentity();
   private readonly voiceAgentRouting = new VoiceAgentRouting();
   private readonly voiceTranscriptTagger = new VoiceTranscriptTagger();
   private readonly optimisticSendFeedback: OptimisticSendFeedback;
@@ -784,15 +782,9 @@ export class PersonaAdapter {
 
   private syncMessages(): void {
     this.reconcileOptimisticUserMessages();
-    const replySegmentIdentity = this.replySegmentIdentity;
     const backend = this.ci.messages.value;
-    let transcript = this.controller.thread.value.messages;
+    const transcript = this.controller.thread.value.messages;
     const indexById = new Map(transcript.map((message, index) => [message.id, index]));
-    const indexByReplySegment = new Map<string, number>();
-    transcript.forEach((message, index) => {
-      const key = replySegmentIdentity.key(message);
-      if (key) indexByReplySegment.set(key, index);
-    });
     const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
     for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
     for (const map of [this.lastRawSignature, this.lastMappedHash, this.firstSeenAt, this.firstCompletedAt]) {
@@ -825,35 +817,15 @@ export class PersonaAdapter {
       }
       // Also update when the message was restored from the local save: appending
       // it again would create a duplicate card that updates can never reach.
-      const replyKey = replySegmentIdentity.key(mapped);
-      const existingById = indexById.get(mapped.id);
-      const existingByReply = replyKey ? indexByReplySegment.get(replyKey) : undefined;
-      let existingIndex = existingByReply ?? existingById;
-      if (existingById !== undefined && replyKey) {
-        const existingByIdKey = replySegmentIdentity.key(transcript[existingById]);
-        if (existingByIdKey && existingByIdKey !== replyKey) existingIndex = existingByReply;
-      }
+      const existingIndex = indexById.get(mapped.id);
       const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
       if (this.seen.has(b.id) || existing) {
         this.seen.add(b.id);
-        const updated = {
-          ...this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped)),
-          id: existing?.id ?? mapped.id,
-        };
-        this.controller.updateMessage(existing?.id ?? mapped.id, updated as Partial<Message>, existingIndex);
-        if (existingIndex !== undefined) {
-          if (existing) indexById.delete(existing.id);
-          indexById.set(updated.id, existingIndex);
-          if (replyKey) indexByReplySegment.set(replyKey, existingIndex);
-          transcript = this.controller.thread.value.messages;
-        }
+        this.controller.updateMessage(mapped.id, this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped)) as Partial<Message>, existingIndex);
       } else {
         this.seen.add(b.id);
         this.controller.appendMessage(mapped);
-        const index = this.controller.thread.value.messages.length - 1;
-        indexById.set(mapped.id, index);
-        if (replyKey) indexByReplySegment.set(replyKey, index);
-        transcript = this.controller.thread.value.messages;
+        indexById.set(mapped.id, this.controller.thread.value.messages.length - 1);
       }
     }
     this.applyPendingA2aStatuses();
@@ -948,7 +920,7 @@ export class PersonaAdapter {
     const remoteA2aStopSignature = remoteA2aStop ? JSON.stringify([
       remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
     ]) : '';
-    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.replySegment ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
+    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
   }
 
   private syncRunState(running: boolean): void {
@@ -1345,7 +1317,6 @@ export class PersonaAdapter {
           agentReporting: b.agentReporting,
           ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
           ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
-          ...(Number.isInteger(b.replySegment) ? { replySegment: b.replySegment as number } : {}),
           ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
           fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
           fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
@@ -1358,7 +1329,6 @@ export class PersonaAdapter {
         text:      b.content ?? '',
         startedAt: createdAt,
         ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
-        ...(Number.isInteger(b.replySegment) ? { replySegment: b.replySegment as number } : {}),
         decisionFollowUpId: b.decisionFollowUpId,
         agentReporting: b.agentReporting,
       } satisfies StreamingMessage;

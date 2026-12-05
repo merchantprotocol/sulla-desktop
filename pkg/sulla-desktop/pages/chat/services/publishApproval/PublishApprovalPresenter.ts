@@ -37,7 +37,7 @@ export class PublishApprovalPresenter {
     const fileName = view.path ? view.path.split('/').filter(Boolean).pop() ?? '' : '';
     const itemName = view.itemName || pathMatch?.[2] || title?.[2] || fileName || 'Draft';
     const kind = view.itemKind ?? (pathMatch ? pathMatch[1].slice(0, -1) as UseCaseKind : title?.[1] as UseCaseKind | undefined) ?? null;
-    const kindLabel = kind ? KIND_LABEL[kind] : 'Use Case';
+    const kindLabel = kind ? KIND_LABEL[kind] : 'Ability';
     const toLabel = view.draftVersionLabel && view.draftVersionLabel !== 'draft' ? view.draftVersionLabel : title ? `v${ title[3] }` : 'draft';
     const fromLabel = view.publishedVersionId ? view.publishedVersionLabel || 'published' : null;
     const requesterId = view.requestedBy?.id || view.requestedBy?.label || 'an agent';

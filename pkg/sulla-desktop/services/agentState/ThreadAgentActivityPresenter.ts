@@ -3,6 +3,7 @@ import type { AgentStateRow, AgentStateSnapshot, AgentRowState } from '@pkg/shar
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { AgentTreeBuilder, type AgentTreeNode } from './AgentTreeBuilder';
+import { AgentStateSnapshotRevisionOrder } from './AgentStateSnapshotRevisionOrder';
 
 export type ThreadAgentUrgency = 'normal' | 'needs-you' | 'failed';
 export type ThreadAgentScope = 'root' | 'child' | 'empty';
@@ -42,7 +43,6 @@ export class ThreadAgentActivityPresenter {
     return stableName.split(/[\s._/-]+/).filter(Boolean).slice(0, 2).map(part => part[0].toUpperCase()).join('') || 'S';
   }
 
-  private acceptedVersion = -1;
   private lastSnapshot?: AgentStateSnapshot;
   private activeThreadId?: string;
   private initialized = false;
@@ -62,9 +62,9 @@ export class ThreadAgentActivityPresenter {
       this.checkins.clear();
       this.current = { threadId, scope: 'empty', decisionIds: [], openDecisionIds: [], roots: [], agents: [] };
     }
-    if (!snapshot || snapshot.version < this.acceptedVersion ||
-      (snapshot.version === this.acceptedVersion && !!this.lastSnapshot && snapshot !== this.lastSnapshot)) return this.current;
-    this.acceptedVersion = Math.max(this.acceptedVersion, snapshot.version);
+    if (!snapshot) return this.current;
+    const revisionOrder = this.lastSnapshot ? AgentStateSnapshotRevisionOrder.compare(snapshot, this.lastSnapshot) : 1;
+    if (this.lastSnapshot && (revisionOrder < 0 || (revisionOrder === 0 && snapshot !== this.lastSnapshot))) return this.current;
     this.lastSnapshot = snapshot;
 
     const builder = new AgentTreeBuilder(snapshot.rows);
@@ -78,8 +78,9 @@ export class ThreadAgentActivityPresenter {
     const openDecisions = decisions.filter(decision => DecisionAttention.active(decision, now) &&
       (scopedThreads.has(decision.conversationId) || (decisionIds.includes(decision.id) && decision.conversationId === scoped.ownerThreadId)));
     const openDecisionIds = openDecisions.map(decision => decision.id);
-    const openByThread = new Set(openDecisions.map(decision => decision.conversationId));
-    const openByOwner = new Set(openDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
+    const humanActionableDecisions = openDecisions.filter(decision => DecisionAttention.humanActionable(decision, now));
+    const openByThread = new Set(humanActionableDecisions.map(decision => decision.conversationId));
+    const openByOwner = new Set(humanActionableDecisions.filter(decision => decision.conversationId === scoped.ownerThreadId).map(decision => decision.id));
     const needsYouRows = new Set(flat.filter(node => openByThread.has(node.row.threadId ?? '') ||
       (node.row.decisionIds ?? []).some(id => openByOwner.has(id))).map(node => node.row.key));
     const agents = flat.map(node => this.present(node.row, needsYouRows.has(node.row.key)));

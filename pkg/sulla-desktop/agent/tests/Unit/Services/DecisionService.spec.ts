@@ -15,10 +15,73 @@ import { PublishApprovalCoordinator } from '../../../tools/files/PublishApproval
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 
 describe('DecisionService', () => {
+  const activeInboxAnswer = async(task?: any) => {
+    let stored: any;
+    const decisions = {
+      insert: vi.fn(async(record: any) => { stored = record }),
+      settle: vi.fn(async(_id: string, status: string, record: any) => { stored = { ...record, status }; return true }),
+    };
+    const pendingDecisions = {
+      ancestry: vi.fn(async() => []),
+      findById: vi.fn(async() => stored),
+      taskForThread: vi.fn(async() => task ?? null),
+      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string, options?: { retainOnly?: boolean }) => {
+        stored = { ...record, status: 'answered', attention: 'answered',
+          answerDelivery: options?.retainOnly ? 'unavailable' : 'queued', answeredBy: record.answeredBy ?? { kind: 'human' }, answers };
+        return stored;
+      }),
+    };
+    const wake = vi.fn(async() => true);
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any,
+      { find: vi.fn(async() => ({ id: 'origin-chat' })) }, { send: wake });
+    const service = new DecisionService(handler, {
+      decisions: decisions as any,
+      pendingDecisions: pendingDecisions as any,
+      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
+      cardTargets: { resolve: vi.fn(async(record: any) => ({ threadId: record.conversationId, channel: record.channel })) } as any,
+      cardWriter: { deliver: vi.fn(async() => true) } as any,
+    });
+    const { record, result } = await service.request({
+      kind: 'question', title: 'Pick one?', conversationId: 'origin-chat', channel: 'chat',
+      questions: [{ question: 'Which?', options: [{ label: 'A' }] }], payload: { answerRoute: 'inbox' },
+    } as any, 60_000);
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const,
+      answers: [{ question: 'Which?', selected: ['A'] }] };
+    return { service, decisions, pendingDecisions, wake, record, result, response, get stored() { return stored } };
+  };
+
   it('constructs without touching the renderer WebSocket client', () => {
     // risk: availability — decision handling must not depend on the renderer; constructing it outside the renderer must not crash or load the bus.
     expect(() => new DecisionService()).not.toThrow();
     expect(busFactory).not.toHaveBeenCalled();
+  });
+
+  it('commits an active inbox answer before resolving its waiter', async() => {
+    // risk: user communication — a crash between a normal decision settle and mailbox insertion must not lose the answer turn.
+    const h = await activeInboxAnswer();
+
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+    await expect(h.result).resolves.toMatchObject({ status: 'answered', answers: h.response.answers, answeredBy: { kind: 'human' } });
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(h.decisions.settle).not.toHaveBeenCalled();
+    expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answers: h.response.answers });
+    expect(h.wake).toHaveBeenCalledOnce();
+  });
+
+  it('retains a stopped-origin answer without waking its live waiter', async() => {
+    // risk: permissions and task isolation — a stopped delegated task must not be resurrected by its saved answer.
+    const h = await activeInboxAnswer({ jobId: 'stopped-job', taskIndex: 0, jobStatus: 'stopped', taskStatus: 'stopped' });
+    let waiterResumed = false;
+    void h.result.then(() => { waiterResumed = true });
+
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+    await Promise.resolve();
+
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.anything(), h.response.answers, expect.any(String), { retainOnly: true });
+    expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: h.response.answers });
+    expect(h.wake).not.toHaveBeenCalled();
+    expect(h.decisions.settle).not.toHaveBeenCalled();
+    expect(waiterResumed).toBe(false);
   });
 
   it('refuses an agent actor settling a Files publish approval', async() => {

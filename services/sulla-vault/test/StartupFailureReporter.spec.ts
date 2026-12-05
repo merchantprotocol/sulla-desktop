@@ -31,7 +31,9 @@ const failureCases = [
 afterEach(() => vi.unstubAllEnvs());
 
 describe('StartupFailureReporter', () => {
-  it.each(failureCases)('emits one safe fatal line and exits non-zero for $stage failures', ({ stage, error, code, message, detail }) => {
+  it.each(failureCases)('emits one safe fatal line and exits non-zero for $stage failures', failure => {
+    const { stage, error, code, message } = failure;
+    const detail = 'detail' in failure ? failure.detail : undefined;
     // risk: availability/security — fatal startup failures must be visible to Docker without logging secret-bearing errors.
     const lines: string[] = [];
     const exitCodes: number[] = [];

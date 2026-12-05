@@ -8,7 +8,6 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
-import { classifyLLMFailure, redactLLMFailureMessage } from './providerRecovery';
 import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
@@ -49,7 +48,7 @@ import { redisClient } from '../database/RedisClient';
 import type { ProviderCliBridgeLease } from '../../vault-broker';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
-import { normalizeClaudeLimitSnapshot, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
+import { normalizeClaudeLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimitSnapshot, recordCliUsage } from '../usage/providerUsage';
 import { buildEditPatch, buildWritePatch, type FilePatchInfo } from '../util/linePatch';
 import { RecallDedupe } from '../utils/recallDedupe';
 import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } from '../utils/steerChannel';
@@ -63,6 +62,7 @@ import { TurnHopTiming } from '../utils/turnHopTiming';
 import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
 import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
+import { ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
@@ -74,30 +74,6 @@ const log = Logging.background;
 // in its own small class.
 export { ClaudeAssistantMessageStream };
 
-function redactClaudeDiagnostic(value: unknown, messages: ChatMessage[]): string {
-  const raw = value instanceof Error ? value.message : String(value ?? '');
-  const promptText = messages.flatMap(message => typeof message.content === 'string'
-    ? [message.content]
-    : message.content.map(block => block.type === 'text' ? block.text : '')).filter(text => text.trim().length >= 8);
-  if (promptText.some(text => raw.includes(text.trim()))) return '[omitted: stderr echoed prompt content]';
-
-  return redactLLMFailureMessage(value).slice(0, 200);
-}
-
-function logClaudeRetry(error: CliFaultError, attempt: number, messages: ChatMessage[]): void {
-  let cause: any = error.cause;
-  let diagnosticCause: any = error;
-  let exitCode: number | null | undefined;
-  let errorClass = error.name;
-  for (let depth = 0; cause && depth < 8; depth++, cause = cause.cause) {
-    diagnosticCause = cause;
-    errorClass = errorClass === error.name ? cause.name || errorClass : errorClass;
-    if (typeof cause.exitCode === 'number' || cause.exitCode === null) exitCode = cause.exitCode;
-  }
-  const diagnostic = redactClaudeDiagnostic(diagnosticCause, messages);
-  const kind = classifyLLMFailure(error).kind;
-  log.warn(`[ClaudeCodeService] retrying failed CLI process (attempt ${ attempt }; error=${ errorClass }; fault=${ error.kind }; recovery=${ kind }; exitCode=${ exitCode ?? 'unknown' }; stderr=${ JSON.stringify(diagnostic) })`);
-}
 // Dedicated perf-timing log (~/Library/Logs/sulla-desktop/perf.log). All
 // latency instrumentation routes here via the Logging facility (NOT console.log,
 // which never lands in a readable file) so timing is greppable in one place.
@@ -279,7 +255,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
 
   // conversationId → Claude session_id — in-memory cache backed by Redis.
   private sessions = new Map<string, string>();
-  private readonly usageRecorder = new UsageRecorder(line => perf.log(line));
+  private readonly usageRecorder = new UsageRecorder(line => perf.log(line), recordAgentThreadTokenUsage);
   private readonly recallDedupe = new RecallDedupe();
 
   // Routes background-task completions from held CLI processes back into
@@ -336,8 +312,9 @@ export class ClaudeCodeService extends BaseLanguageModel {
   private async resolveClaudeCreds(
     convId: string,
     state?: BaseThreadState,
+    bridgeCorrelation?: ModelCliDiagnosticRun['bridgeCorrelation'],
   ): Promise<{ oauthToken: string; apiKey: string; baseUrl?: string; lease?: ProviderCliBridgeLease }> {
-    const resolved = await claudeCredentialResolver.resolve({ execution: true, conversationId: convId, state });
+    const resolved = await claudeCredentialResolver.resolve({ execution: true, conversationId: convId, state, bridgeCorrelation });
     try { assertWorkerSubscription(state, 'claude-code', 'claude-code', resolved.accountId ?? '', resolved.kind === 'oauth-capability' ? 'oauth' : 'api-key') } catch (error) { if ('lease' in resolved) { resolved.lease?.revoke(); await resolved.lease?.close().catch(() => {}) } throw error }
     if (resolved.kind === 'none' && resolved.unavailable) {
       throw new VaultLocked('claude-code', { cause: 'Claude credential authority unavailable' });
@@ -514,6 +491,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     agentAwarenessPolicy = new AgentAwarenessPolicy(),
     private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
+    private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line)),
   ) {
     super({ id: 'claude-code', model: 'claude-code', baseUrl: 'local-vm' });
     this.toolPolicy = toolPolicy;
@@ -523,12 +501,16 @@ export class ClaudeCodeService extends BaseLanguageModel {
   /** Non-streaming chat — buffers the whole response and returns it. */
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
     const turn: ClaudeTurnState = { handedOff: false };
-    return runWithCliFaultRecovery('Claude Code', attempt => this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), {}, options, false, turn), {
+    const diagnostics = this.diagnostics.start('claude-code', options.state);
+    return diagnostics.execute(run => runWithCliFaultRecovery('Claude Code', attempt => {
+      run.beginAttempt(attempt);
+      return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), {}, { ...options, diagnosticRun: run }, false, turn);
+    }, {
       signal:   options.signal,
       canRetry: () => true,
       maxAttempts: options.disableCliRecovery ? 1 : undefined,
-      onRetry:  (error, attempt) => logClaudeRetry(error, attempt, messages),
-    });
+      onRetry:  (error, attempt) => run.retry(error, attempt),
+    }));
   }
 
   protected normalizeResponse(raw: any): NormalizedResponse {
@@ -562,67 +544,66 @@ export class ClaudeCodeService extends BaseLanguageModel {
     } = {},
   ): Promise<NormalizedResponse | null> {
     const startTime = performance.now();
+    const diagnostics = this.diagnostics.start('claude-code', options.state);
 
-    try {
-      let toolStarted = false;
-      const guardedCallbacks: StreamCallbacks = {
-        ...callbacks,
-        onToken: (token: string) => {
-          callbacks.onToken?.(token);
-        },
-        onToolEvent: (event) => {
-          toolStarted = true;
-          callbacks.onToolEvent?.(event);
-        },
-        onToolStarted: (event) => { toolStarted = true; callbacks.onToolStarted?.(event) },
-      };
-      let streamedText = '';
-      // Persist the reply with the live bubble's paragraph rule: a provider
-      // message boundary becomes a paragraph break before the next text.
-      // Never inside an open <channel:…> block, though: the persisted block
-      // must equal the one routed live, or the final pass re-sends a
-      // different (corrupted) body.
-      const paragraphs = new StreamSegmentPolicy(() => 'claude-reply-text');
-      // Tracks block boundaries only: its no-op onBlock routes nothing (BaseNode's extractor does).
-      const channelBlocks = new ChannelTagStreamFilter(() => '');
-      const trackingContext = {} as StreamContext;
-      guardedCallbacks.onToken = (token: string) => {
-        const paragraphBreak = paragraphs.prefixFor(token, streamedText);
-        streamedText += (channelBlocks.holding ? '' : paragraphBreak) + token;
-        channelBlocks.processChunk(token, trackingContext);
+    let toolStarted = false;
+    const guardedCallbacks: StreamCallbacks = {
+      ...callbacks,
+      onToken: (token: string) => {
         callbacks.onToken?.(token);
-      };
-      guardedCallbacks.onMessageBoundary = () => {
-        paragraphs.providerBoundary();
-        callbacks.onMessageBoundary?.();
-      };
-      const turn: ClaudeTurnState = { handedOff: false };
-      const result = await runWithCliFaultRecovery('Claude Code', attempt => this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, options, false, turn), {
-        signal:   options.signal,
-        canRetry: () => !toolStarted,
-        maxAttempts: options.disableCliRecovery ? 1 : undefined,
-        onRetry:  (error, attempt) => logClaudeRetry(error, attempt, messages),
-      });
-      if (streamedText) result.text = streamedText;
-      const response: NormalizedResponse = {
-        content:  result.text,
-        metadata: {
-          tokens_used:       usageTokenTotal(result.usage),
-          time_spent:        Math.round(performance.now() - startTime),
-          prompt_tokens:     Number(result.usage?.input_tokens ?? 0),
-          completion_tokens: Number(result.usage?.output_tokens ?? 0),
-          model:             this.getModel(),
-          reportedModel:     result.reportedModel,
-          finish_reason:     FinishReason.Stop,
-        },
-      };
-      await this.recordMeterableTokens(response, options.profileId, options.usageEventId, this.usageEventId(messages, options, this.getModel()));
+      },
+      onToolEvent: (event) => {
+        toolStarted = true;
+        callbacks.onToolEvent?.(event);
+      },
+      onToolStarted: (event) => { toolStarted = true; callbacks.onToolStarted?.(event) },
+    };
+    let streamedText = '';
+    // Persist the reply with the live bubble's paragraph rule: a provider
+    // message boundary becomes a paragraph break before the next text.
+    // Never inside an open <channel:…> block, though: the persisted block
+    // must equal the one routed live, or the final pass re-sends a
+    // different (corrupted) body.
+    const paragraphs = new StreamSegmentPolicy(() => 'claude-reply-text');
+    // Tracks block boundaries only: its no-op onBlock routes nothing (BaseNode's extractor does).
+    const channelBlocks = new ChannelTagStreamFilter(() => '');
+    const trackingContext = {} as StreamContext;
+    guardedCallbacks.onToken = (token: string) => {
+      const paragraphBreak = paragraphs.prefixFor(token, streamedText);
+      streamedText += (channelBlocks.holding ? '' : paragraphBreak) + token;
+      channelBlocks.processChunk(token, trackingContext);
+      callbacks.onToken?.(token);
+    };
+    guardedCallbacks.onMessageBoundary = () => {
+      paragraphs.providerBoundary();
+      callbacks.onMessageBoundary?.();
+    };
+    const turn: ClaudeTurnState = { handedOff: false };
+    const result = await diagnostics.execute(run => runWithCliFaultRecovery('Claude Code', attempt => {
+      run.beginAttempt(attempt);
+      return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, { ...options, diagnosticRun: run }, false, turn);
+    }, {
+      signal:   options.signal,
+      canRetry: () => !toolStarted,
+      maxAttempts: options.disableCliRecovery ? 1 : undefined,
+      onRetry:  (error, attempt) => run.retry(error, attempt),
+    }));
+    if (streamedText) result.text = streamedText;
+    const response: NormalizedResponse = {
+      content:  result.text,
+      metadata: {
+        tokens_used:       usageTokenTotal(result.usage),
+        time_spent:        Math.round(performance.now() - startTime),
+        prompt_tokens:     Number(result.usage?.input_tokens ?? 0),
+        completion_tokens: Number(result.usage?.output_tokens ?? 0),
+        model:             this.getModel(),
+        reportedModel:     result.reportedModel,
+        finish_reason:     FinishReason.Stop,
+      },
+    };
+    await this.recordMeterableTokens(response, options.profileId, options.usageEventId, this.usageEventId(messages, options, this.getModel()));
 
-      return response;
-    } catch (err) {
-      console.warn('[ClaudeCodeService] chatStream failed:', err);
-      throw err;
-    }
+    return response;
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -890,7 +871,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
   private async runClaude(
     messages: ChatMessage[],
     callbacks: Partial<StreamCallbacks>,
-    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState },
+    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState; diagnosticRun?: ModelCliDiagnosticRun },
     retryWithoutSession = false,
     turn: ClaudeTurnState = { handedOff: false },
   ): Promise<{ text: string; usage?: any; reportedModel?: string }> {
@@ -1021,7 +1002,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     markPhase('toolContext');
     const providerConfig = requireBrokeredContainerAuth(transportContext);
     const { oauthToken, apiKey, baseUrl, lease: authLease } = transportContext.runtime === 'guest'
-      ? await this.resolveClaudeCreds(convId, options.state)
+      ? await this.resolveClaudeCreds(convId, options.state, options.diagnosticRun?.bridgeCorrelation)
       : { oauthToken: '', apiKey: '', baseUrl: undefined, lease: undefined };
     markPhase('auth');
     log.log(`[ClaudeCodeService] runClaude: messages=${ messages.length } promptLen=${ prompt.length } conversationId=${ convId } session=${ existingSession ?? '(new)' } hasOAuth=${ !!oauthToken } hasApiKey=${ !!apiKey }`);
@@ -1341,7 +1322,18 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? authLease?.podId;
         const unsubscribeProviderRetry = providerBridgeActivity.subscribeRetryStatus(
           providerBridgePodId,
-          event => stallEvidence.providerRetry(event.status),
+          event => {
+            stallEvidence.providerRetry(event.status);
+          },
+        );
+        const unsubscribeProviderDiagnosticEvidence = providerBridgeActivity.subscribeRetryDiagnosticEvidence(
+          providerBridgePodId,
+          event => options.diagnosticRun?.observeBridgeProviderEvidence({
+            status: event.status,
+            code: event.diagnosticCode,
+            retryAfterSeconds: event.retryAfterSeconds,
+            resetAfterSeconds: event.resetAfterSeconds,
+          }, event.runId),
         );
         let hungTool: RunToolInFlight | undefined;
         const hungToolMessage = () => hungTool
@@ -1353,7 +1345,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         let stalled = false;
         let stallTimer: NodeJS.Timeout | null = null;
         const stopStallWatchdog = () => {
-          if (stallTimer) { clearInterval(stallTimer); stallTimer = null; } unsubscribeProviderRetry();
+          if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
+          unsubscribeProviderRetry();
+          unsubscribeProviderDiagnosticEvidence();
         };
 
         const onAbort = () => {
@@ -1772,7 +1766,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             this.usageRecorder.recordClaude(lastUsage, {
               runId:       options.state?.metadata?.runId,
               convId,
-              threadId:    capturedSessionId ?? existingSession,
+              threadId:    task?.threadId ?? options.state?.metadata?.threadId ?? convId,
+              sessionId:   capturedSessionId ?? existingSession,
               model:       parsed.model ?? this.getModel(),
               effort:      this.getEffort(),
               sessionMode: retryWithoutSession ? 'reseed' : existingSession ? 'resume' : 'new',
@@ -2030,7 +2025,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // Session locked or missing — drop the cached id and retry once with a
           // fresh session so the user doesn't see a dead-end error.
           if (sessionInUse && !retryWithoutSession) {
-            log.warn(`[ClaudeCodeService] Session "${ existingSession }" locked or missing; retrying without --resume for conversationId=${ convId }`);
+            options.diagnosticRun?.retry(new CliFaultError('process_exit', 'Claude session resume retry'));
             this.deleteSession(convId).then(() => this.runClaude(messages, callbacks, options, true, turn)).then(
               r => resolve(r),
               reject,
@@ -2044,7 +2039,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
           if (errored) {
             const msg = errorMessage || textCollected || `claude exited with code ${ code }`;
-            log.warn(`[ClaudeCodeService] runClaude errored: ${ msg.slice(0, 200) }`);
             const typedFailure = legacyProviderFailure('claude-code', msg, { exitCode: code });
             await handleClaudeAuthFailure(typedFailure);
             reject(isPermanentCliFailure(typedFailure) && !(toolEvents.pendingCount > 0 || unresolvedTool)
@@ -2055,7 +2049,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
           if (code !== 0) {
             const msg = errorMessage || stderrBuffer.trim().slice(-200) || `claude exited with code ${ code }`;
-            log.warn(`[ClaudeCodeService] runClaude exited nonzero (exitCode=${ code }; stderr=${ JSON.stringify(redactClaudeDiagnostic(stderrBuffer.trim(), messages)) })`);
             const typedFailure = legacyProviderFailure('claude-code', msg, { exitCode: code });
             await handleClaudeAuthFailure(typedFailure);
             const retrySafe = toolEvents.pendingCount === 0 && !unresolvedTool && !isPermanentCliFailure(typedFailure);
@@ -2074,7 +2067,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
           if (!textCollected.trim()) {
             const stderrTail = stderrBuffer.trim().slice(-200);
-            log.warn(`[ClaudeCodeService] runClaude exited with no text (code=${ code }) stderr=${ stderrTail }`);
             const typedFailure = legacyProviderFailure('claude-code', stderrTail || 'Claude Code returned no output', { exitCode: code });
             await handleClaudeAuthFailure(typedFailure);
             const retrySafe = toolEvents.pendingCount === 0 && !unresolvedTool && !isPermanentCliFailure(typedFailure);

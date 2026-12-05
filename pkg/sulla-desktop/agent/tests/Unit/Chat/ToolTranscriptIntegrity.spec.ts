@@ -19,7 +19,6 @@ import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import type { Message } from '@pkg/pages/chat/models/Message';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
 import { asMessageId } from '@pkg/pages/chat/types/chat';
-import { ReplySegmentIdentity } from '@pkg/shared/ReplySegmentIdentity';
 
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send: vi.fn(), sendSync: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
 vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
@@ -46,7 +45,7 @@ class ToolTranscriptFixture {
       ci: { messages: ref(this.messages), graphRunning: this.graphRunning, threadId: ref('fixture-thread') },
       seen: new Set(), seenRunning: new Set(), optimisticUserMessages: new Map(), pendingA2aStatuses: new Map(),
       firstSeenAt: new Map(), firstCompletedAt: new Map(), lastMappedHash: new Map(), lastRawSignature: new Map(),
-      persistentArtifacts: new Set(), replySegmentIdentity: new ReplySegmentIdentity(),
+      persistentArtifacts: new Set(),
     });
     this.executor = new ToolExecutor({
       nodeId: 'fixture-node', nodeName: 'Fixture', currentNodeRunContext: null,

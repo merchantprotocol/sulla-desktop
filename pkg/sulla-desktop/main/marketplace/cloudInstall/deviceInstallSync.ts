@@ -41,8 +41,8 @@ async function confirmInstall(install: PendingInstall): Promise<boolean> {
   const win = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
   if (win) { if (win.isMinimized()) win.restore(); win.show(); win.focus(); }
   const options = { type: 'question' as const, buttons: ['Deny', 'Install'], defaultId: 0, cancelId: 0, noLink: true,
-    title: 'Install this Use Case?', message: 'Sulla Cloud requested a Use Case install on this Desktop.',
-    detail: `Use Case: ${install.templateId}\n\nInstall only if you made this request in Sulla Cloud.` };
+    title: 'Install this ability?', message: 'Sulla Cloud requested an ability install on this Desktop.',
+    detail: `Ability: ${install.templateId}\n\nInstall only if you made this request in Sulla Cloud.` };
   const result = win ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
   return result.response === 1;
 }

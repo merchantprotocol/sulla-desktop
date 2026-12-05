@@ -142,12 +142,11 @@ dbDescribe('AgentJobRepository', () => {
     // risk: one legacy gap fails the fleet list and startup recovery for every job, not only its own
     const base = Date.now();
     const live = job('list-sparse-live', base);
-    live.tasks[0] = { ...live.tasks[0], threadId: 'list-live-thread' };
     const done = job('list-sparse-done', base - 1_000);
     const healthy = job('list-sparse-healthy', base - 2_000);
     for (const input of [live, done, healthy]) await repository.insertJob(input);
     await repository.complete({ ...done, status: 'completed', finishedAt: Date.now() });
-    const kept = { agentId: 'worker', label: 'second', prompt: 'work', status: 'running', result: { large: true }, completion: { label: 'second', status: 'completed', output: 'report' } };
+    const kept = { agentId: 'worker', label: 'second', prompt: 'work', threadId: 'list-live-thread', status: 'running', result: { large: true }, completion: { label: 'second', status: 'completed', output: 'report' } };
     await database.query('UPDATE agent_jobs SET tasks = $2::jsonb, task_count = 2 WHERE job_id = ANY($1::text[])',
       [[live.jobId, done.jobId], JSON.stringify([null, kept])]);
 
@@ -164,7 +163,10 @@ dbDescribe('AgentJobRepository', () => {
     // Startup recovery and the active-work readers use the same query without finished jobs.
     const active = await repository.activeJobs();
     expect(active.map(row => row.jobId)).toEqual([live.jobId, healthy.jobId]);
-    expect(active.find(row => row.jobId === live.jobId)?.tasks[0].threadId).toBe('list-live-thread');
+    const liveTasks = active.find(row => row.jobId === live.jobId)?.tasks;
+    expect(liveTasks).toHaveLength(2);
+    expect(liveTasks?.[0]).toMatchObject({ agentId: null, label: null, status: null, threadId: null });
+    expect(liveTasks?.[1].threadId).toBe('list-live-thread');
   });
 
   it('loads only the requested thread lineage for the subagent directory', async() => {

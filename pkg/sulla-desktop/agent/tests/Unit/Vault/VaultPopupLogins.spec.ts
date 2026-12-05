@@ -75,7 +75,7 @@ describe('PopupLoginIndex (popup grouping and search)', () => {
     expect(site).toEqual([]);
     // Cards and API keys are not logins; the malformed record is still listed by name.
     expect(ids(others)).toEqual(['c', 'bad', 'f', 'a', 'd', 'b']);
-    expect(new PopupLoginIndex(null as any, 'https://shop.example.test').groups()).toEqual({ site: [], others: [] });
+    expect(new PopupLoginIndex(null, 'https://shop.example.test').groups()).toEqual({ site: [], others: [] });
   });
 });
 
