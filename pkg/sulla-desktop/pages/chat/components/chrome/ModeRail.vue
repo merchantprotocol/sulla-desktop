@@ -206,6 +206,7 @@ const props = defineProps<{
   active?:        string;
   activeSubTab?:  string;
   activeTabKey?:  string;
+  nativeContentActive?: boolean;
   bookmarksOpen?: boolean;
   chatFilesOpen?: boolean;
   railApps?:      RecipeRailApp[];
@@ -328,7 +329,7 @@ function toggleExpanded(): void {
 }
 
 function showTooltip(event: PointerEvent): void {
-  if (props.active !== 'browser' || expanded.value || event.pointerType === 'touch') return;
+  if (!props.nativeContentActive || expanded.value || event.pointerType === 'touch') return;
   const button = event.currentTarget;
 
   if (!(button instanceof HTMLButtonElement)) return;
@@ -392,7 +393,7 @@ function numericCssLength(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-watch(() => [props.active, props.activeSubTab, props.activeTabKey, expanded.value], () => {
+watch(() => [props.active, props.activeSubTab, props.activeTabKey, props.nativeContentActive, expanded.value], () => {
   hideTooltip();
   scheduleIndicatorUpdate();
 }, { flush: 'post' });

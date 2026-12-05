@@ -857,6 +857,12 @@ async function checkForBackendLock() {
 
 async function initUI() {
   // Registered before any window opens so a renderer never invokes a missing handler.
+  try {
+    registerModeRailTooltipIpc();
+  } catch (err) {
+    console.error('[Mode Rail Tooltip] Failed to register:', err);
+  }
+
   // Initialize audio-driver subsystem (mic + speaker capture, gateway streaming)
   // Registers IPC handlers in the main process — no window reference needed.
   try {
@@ -867,9 +873,8 @@ async function initUI() {
     registerTeleprompterIpc();
     registerTeleprompterTrackingIpc();
     registerTabContextMenuIpc();
-    registerModeRailTooltipIpc();
     registerMoreMenuIpc();
-    console.log('[Capture Studio] Tracking + RPC + Teleprompter + TabContextMenu + ModeRailTooltip + MoreMenu IPC registered');
+    console.log('[Capture Studio] Tracking + RPC + Teleprompter + TabContextMenu + MoreMenu IPC registered');
   } catch (err) {
     console.error('[Audio Driver] Failed to initialize:', err);
   }
