@@ -117,6 +117,7 @@ vi.mock('@pkg/window', () => ({ send: vi.fn() }));
 
 const RETRY_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
+// These tests exercise updater settings-event listeners directly, not the Electron IPC bridge.
 describe('updater retry control flow', () => {
   let setupUpdate: typeof import('./index').default | undefined;
   let reconfigureUpdater: typeof import('./index').reconfigureUpdater | undefined;
