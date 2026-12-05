@@ -73,7 +73,6 @@ import { ImageEventHandler } from '@pkg/main/imageEvents';
 import { IpcRegistrationGate } from '@pkg/main/ipcRegistrationGate';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import mainEvents from '@pkg/main/mainEvents';
-import { SettingsWriteIpcHandler } from '@pkg/main/SettingsWriteIpcHandler';
 import { completeRestart, isRestartRequested, restartKind } from '@pkg/main/restartCoordinator';
 import { acquireSingleInstanceLock } from '@pkg/main/restartMarker';
 import buildApplicationMenu, { sendAgentCommand } from '@pkg/main/mainmenu';
@@ -103,7 +102,7 @@ import { handleDeepLink, findDeepLinkInArgv } from '@pkg/main/deepLink';
 import { executable } from '@pkg/utils/resources';
 import { jsonStringifyWithWhiteSpace } from '@pkg/utils/stringify';
 import { sullaLog } from '@pkg/utils/sullaLog';
-import { RecursivePartial } from '@pkg/utils/typeUtils';
+import { RecursivePartial, RecursiveReadonly } from '@pkg/utils/typeUtils';
 import { getVersion } from '@pkg/utils/version';
 import { BuildIdentityDisplay } from '@pkg/utils/buildIdentity';
 import * as window from '@pkg/window';
@@ -1998,6 +1997,17 @@ ipcMainProxy.on('get-debugging-statuses', () => {
   window.send('is-debugging', settingsImpl.runInDebugMode(cfg.application.debug));
   window.send('always-debugging', settingsImpl.runInDebugMode(false));
 });
+function writeSettings(arg: RecursivePartial<RecursiveReadonly<settings.Settings>>) {
+  try {
+    console.log('[Background] Writing settings:', JSON.stringify(arg, null, 2));
+    settingsImpl.save(settingsImpl.merge(cfg, arg));
+    mainEvents.emit('settings-update', cfg);
+  } catch (err) {
+    console.error('[Background] Error writing settings:', err);
+    throw err;
+  }
+}
+
 // Renderer settings use their own model instance, but must not bootstrap until
 // the authoritative main-process lifecycle has observed both Postgres and Redis.
 const startupEvents = new Set(['first-content-frame', 'window-context-hydration', 'user-data-path', 'wait-for-backends', 'settings-bootstrap', 'settings-ready', 'settings-ready-from-fallback', 'extensions-ready-from-local', 'extension-initialization', 'extensions-ready', 'marketplace-fetch', 'renderer-settings-bootstrap']);
@@ -2077,7 +2087,20 @@ ipcMainProxy.handle('sulla-settings:set', async(_event: any, key: string, value:
   }
 });
 
-new SettingsWriteIpcHandler(() => cfg, settingsImpl, mainEvents, console).register(ipcMainProxy);
+ipcMainProxy.handle('settings-write', (event, arg) => {
+  try {
+    writeSettings(arg);
+
+    event.sender.sendToFrame(event.frameId, 'settings-update', cfg);
+  } catch (err) {
+    console.error('[Background] Error in settings-write handler:', err);
+    // Send error back to renderer
+    event.sender.sendToFrame(event.frameId, 'settings-write-error', err);
+    throw err;
+  }
+});
+
+mainEvents.on('settings-write', writeSettings);
 
 mainEvents.on('dialog-info', (args) => {
   window.getWindow(args.dialog)?.webContents.send('dialog/info', args);
