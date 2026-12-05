@@ -21,14 +21,14 @@
 <template>
   <div
     class="chat-root"
-    :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen && !drawerState.visible.value, 'chat-drawer-open': drawerState.visible.value && drawerState.mode.value === 'docked' }"
+    :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen && !drawerState.visible.value, 'chat-drawer-open': drawerState.visible.value && drawerState.mode.value === 'docked', 'chat-plugin-panel-open': pluginPanel.docked.value }"
   >
     <Canvas />
 
     <div
       ref="shellRef"
       class="shell"
-      :style="{ '--chat-drawer-width': `${drawerState.width.value}px` }"
+      :style="{ '--chat-drawer-width': `${drawerState.width.value}px`, '--chat-plugin-panel-width': `${pluginPanel.layout.width.value}px` }"
     >
       <HistoryRail
         :open="historyOpen"
@@ -126,6 +126,13 @@
           />
         </template>
       </SideDock>
+      <!-- An installed plugin's chat_side_panel: docks left of the drawer; both can be open. -->
+      <PluginSidePanel
+        :reserved-width="(historyOpen ? 260 : 0) + pluginPanelRightOffset"
+        :right-offset="pluginPanelRightOffset"
+        @open-artifact="openArtifactInPane"
+        @show-decision="showForYou"
+      />
     </div>
     <QuickSwitcher
       v-if="switcherOpen"
@@ -166,6 +173,10 @@ import EmptyState        from './components/empty/EmptyState.vue';
 import SubAgentDrawer    from './components/subagent/SubAgentDrawer.vue';
 import SideDock          from './components/sidedock/SideDock.vue';
 import QuickSwitcher     from './components/sidedock/QuickSwitcher.vue';
+import PluginSidePanel   from './plugins/PluginSidePanel.vue';
+import { PluginDecisionNavigation } from './plugins/PluginNavigationHandler';
+import { PLUGIN_THREAD_ID_KEY, PluginPanelState } from './plugins/PluginPanelState';
+import { PluginContributionStore, type PluginContributionIpc } from '@pkg/composables/plugins/PluginContributionStore';
 import { ChatDecisions } from './composables/useChatDecisions';
 import { ChatDecisionScope } from './decisions/ChatDecisionScope';
 import { THREAD_AGENT_ACTIVITY_KEY, useThreadAgentActivity } from './composables/useThreadAgentActivity';
@@ -255,6 +266,10 @@ const props = defineProps<{
 
 const drawerSetting = useChatDrawerSetting();
 const drawerState = new ChatDrawerState(drawerSetting);
+// Installed plugins' side panel for this chat: its own layout state, never the drawer's.
+const pluginPanel = PluginPanelState.provide();
+// Reuses the window's plugin list (AgentRouter) when there is one.
+PluginContributionStore.provide(ipcRenderer as unknown as PluginContributionIpc);
 const shellRef = ref<HTMLElement | null>(null);
 let drawerWidthObserver: ResizeObserver | null = null;
 let artifactOpenSequence = 0;
@@ -487,6 +502,7 @@ const subAgentTarget = ref<SubAgentConversationTarget | null>(null);
 const subAgentParentThreadId = computed(() => adapter.backendThreadId);
 // The composer's activity line reads this thread's agents and reports its state to the tab strip.
 provide('chat:activity-context', { tabId: props.tabId, backendThreadId: subAgentParentThreadId });
+provide(PLUGIN_THREAD_ID_KEY, subAgentParentThreadId);
 // Every chat the human sees answers the decision cards placed in it: the root chat,
 // a chat opened with a chosen agent, and a visible agent tab (DecisionCardTargetResolver).
 const decisionScope = new ChatDecisionScope();
@@ -557,6 +573,11 @@ const hasTranscript = computed(() => adapter.hasSentMessage.value || controller.
     ['pending', 'deferred'].includes(record.status) &&
     (record.conversationId === subAgentParentThreadId.value || record.relatedConversationIds?.includes(subAgentParentThreadId.value ?? '') === true)));
 const historyOpen    = computed(() => controller.sidebar.value.historyOpen);
+// The plugin panel sits left of whatever already occupies the right edge.
+const pluginPanelRightOffset = computed(() => {
+  if (drawerState.visible.value) return drawerState.width.value;
+  return chatFilesOpen.value && !drawerSetting.value ? 300 : 0;
+});
 const activeThreadId = computed(() => controller.thread.value.id);
 function availableDrawerWidth(): number {
   const shellWidth = shellRef.value?.clientWidth ?? 0;
@@ -950,6 +971,17 @@ function selectDrawerTab(tab: ChatDrawerTab): void {
   chatFiles.set(drawerState.visible.value && tab === 'files');
 }
 
+// A plugin's jump to a decision with no transcript card uses For You only when the optional
+// drawer is enabled; otherwise it switches to the app's real Decide screen.
+const pluginDecisionNavigation = new PluginDecisionNavigation({
+  drawerEnabled: () => drawerSetting.value,
+  showForYou: () => { drawerState.openAt('for-you'); chatFiles.set(false) },
+  openDecide: () => window.dispatchEvent(new CustomEvent('sulla:mode-rail-select', { detail: { mode: 'decide' } })),
+});
+function showForYou(decisionId: string): void {
+  pluginDecisionNavigation.open(decisionId);
+}
+
 function resizeDrawer(width: number): void {
   drawerState.resize(width, availableDrawerWidth());
 }
@@ -1133,6 +1165,10 @@ onBeforeUnmount(() => {
 .chat-root.chat-files-open .main { right: 300px; }
 /* The opt-in drawer reserves its own width so it never covers the chat/artifact split. */
 .chat-root.chat-drawer-open .main { right: var(--chat-drawer-width, 420px); }
+/* A docked plugin panel reserves its width beside the drawer or Files drawer. */
+.chat-root.chat-plugin-panel-open .main { right: var(--chat-plugin-panel-width); }
+.chat-root.chat-plugin-panel-open.chat-drawer-open .main { right: calc(var(--chat-drawer-width, 420px) + var(--chat-plugin-panel-width)); }
+.chat-root.chat-plugin-panel-open.chat-files-open .main { right: calc(300px + var(--chat-plugin-panel-width)); }
 
 @media (max-width: 1000px) {
   .shell :deep(.chat-files-drawer:not(.chat-files-drawer--embedded)) { display: none; }

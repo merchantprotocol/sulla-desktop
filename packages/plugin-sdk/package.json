@@ -1,0 +1,40 @@
+{
+  "name": "@sulla/plugin-sdk",
+  "version": "1.0.0",
+  "description": "Typed client, protocol v1 types and the sulla-plugin CLI (validate, pack) for Sulla Desktop plugins.",
+  "license": "GPL-2.0-or-later",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol/v1.d.ts",
+      "import": "./dist/protocol/v1.js"
+    },
+    "./tooling": {
+      "types": "./dist/tooling.d.ts",
+      "import": "./dist/tooling.js"
+    }
+  },
+  "bin": {
+    "sulla-plugin": "dist/cli/bin.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.15",
+    "typescript": "5.9.3"
+  }
+}

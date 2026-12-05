@@ -9,6 +9,7 @@
 /resources/linux/*
 !/resources/linux/sulla-desktop.desktop
 /resources/browserTabPreload.js*
+/resources/pluginGuestPreload.js*
 /resources/preload.js*
 /resources/spin-operator*
 /resources/win32/

@@ -238,6 +238,8 @@ Electron.protocol.registerSchemesAsPrivileged([
   { scheme: 'app', privileges: { secure: true, standard: true } },
   { scheme: 'sulla-files-media', privileges: { secure: true, standard: true, supportFetchAPI: true, stream: true } },
   { scheme: 'sulla-files-preview', privileges: { secure: true, standard: true, supportFetchAPI: true } },
+  // Plugin documents. Handled only on each plugin's own session (main/plugins/PluginSessionPolicy.ts); no bypassCSP.
+  { scheme: 'sulla-plugin', privileges: { secure: true, standard: true, supportFetchAPI: true } },
 ]);
 
 process.on('unhandledRejection', (reason: any, promise: any) => {

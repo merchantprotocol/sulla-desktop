@@ -287,6 +287,7 @@ export default {
 
     result.entry = {
       browserTabPreload: path.resolve(this.rendererSrcDir, 'window', 'browserTabPreload.ts'),
+      pluginGuestPreload: path.resolve(this.rendererSrcDir, 'main', 'plugins', 'pluginGuestPreload.ts'),
     };
 
     return result;

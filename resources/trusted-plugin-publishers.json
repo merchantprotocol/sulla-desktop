@@ -1,0 +1,9 @@
+{
+  "keys": [
+    {
+      "keyId": "sulla-marketplace-v1",
+      "env": "staging",
+      "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAl28NNgYBj3Ihms+zz6F46lJSBzo6hzDheg8w3j9LnLY=\n-----END PUBLIC KEY-----\n"
+    }
+  ]
+}

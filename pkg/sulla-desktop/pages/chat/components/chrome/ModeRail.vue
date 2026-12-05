@@ -74,7 +74,11 @@
           @click="$emit('open-extension', item)"
           @contextmenu.prevent="openExtensionMenu($event, item)"
         >
-          <span class="icon" v-html="item.icon" />
+          <span v-if="item.extensionId.startsWith('plugin:')" class="icon plugin-icon">
+            <img v-if="item.iconDataUrl" :src="item.iconDataUrl" alt="" draggable="false">
+            <span v-else class="plugin-icon-fallback" aria-hidden="true">◈</span>
+          </span>
+          <span v-else class="icon" v-html="item.icon" />
           <span class="item-label">{{ item.label }}</span>
         </button>
       </template>
@@ -224,7 +228,7 @@ const emit = defineEmits<{
   (e: 'overlay-change', visible: boolean): void;
 }>();
 
-interface ExtensionRailItem { extensionId:string; id:string; label:string; icon?:string; component:string; tooltip?:string }
+interface ExtensionRailItem { extensionId:string; id:string; label:string; icon?:string; iconDataUrl?:string; component:string; tooltip?:string }
 
 interface RecipeRailApp {
   slug:    string;
@@ -260,8 +264,17 @@ const indicatorStyle = computed<CSSProperties>(() => ({
 }));
 
 const FALLBACK_EXTENSION_ICON = '<svg viewBox="0 0 24 24"><path d="M8 3v4M16 3v4M5 8h14v5a7 7 0 0 1-14 0z"/><path d="M12 20v2"/></svg>';
+const SAFE_PLUGIN_ICON_DATA_URL = /^data:image\/(?:png|svg\+xml);base64,[A-Za-z0-9+/=]+$/;
 const extensionMenu = ref<{x:number;y:number;item:ExtensionRailItem}>();
-const safeExtensions = computed(() => (props.extensions ?? []).map(item => ({ ...item, tooltip: item.tooltip || item.label, icon: DOMPurify.sanitize(item.icon || FALLBACK_EXTENSION_ICON, { USE_PROFILES:{svg:true,svgFilters:false}, FORBID_TAGS:['script','style','foreignObject'], FORBID_ATTR:['style','href','xlink:href','src'] }) })));
+const safeExtensions = computed(() => (props.extensions ?? []).map(item => {
+  const isPlugin = item.extensionId.startsWith('plugin:');
+  return {
+    ...item,
+    tooltip: item.tooltip || item.label,
+    icon: isPlugin ? '' : DOMPurify.sanitize(item.icon || FALLBACK_EXTENSION_ICON, { USE_PROFILES:{svg:true,svgFilters:false}, FORBID_TAGS:['script','style','foreignObject'], FORBID_ATTR:['style','href','xlink:href','src'] }),
+    iconDataUrl: isPlugin && SAFE_PLUGIN_ICON_DATA_URL.test(item.iconDataUrl ?? '') ? item.iconDataUrl : undefined,
+  };
+}));
 function openExtensionMenu(event:MouseEvent,item:ExtensionRailItem){ extensionMenu.value={x:event.clientX,y:event.clientY,item}; emit('overlay-change', true); }
 function chooseExtensionMenu(action:'open'|'permissions'|'remove'){ const item=extensionMenu.value?.item;if(!item)return; extensionMenu.value=undefined; emit('overlay-change', false); if(action==='open') (emit as any)('open-extension',item); else if(action==='permissions') (emit as any)('extension-permissions',item); else (emit as any)('remove-extension',item); }
 
