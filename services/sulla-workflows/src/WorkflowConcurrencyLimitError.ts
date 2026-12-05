@@ -18,4 +18,8 @@ export class WorkflowConcurrencyLimitError extends Error {
     this.limit = limit;
     this.activeExecutionIds = activeExecutionIds;
   }
+
+  toResponseBody(): { error: string; code: 'concurrency_limit'; activeExecutions: string[] } {
+    return { error: this.message, code: 'concurrency_limit', activeExecutions: this.activeExecutionIds };
+  }
 }

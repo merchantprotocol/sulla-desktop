@@ -655,7 +655,7 @@ app.post('/internal/tools/:category/:tool', async(request, response, next) => {
 
 app.use((error: any, _request: express.Request, response: express.Response, _next: express.NextFunction) => {
   if (error instanceof WorkflowConcurrencyLimitError) {
-    response.status(409).json({ error: error.message, code: 'concurrency_limit', activeExecutions: error.activeExecutionIds });
+    response.status(409).json(error.toResponseBody());
     return;
   }
   console.error('[workflow-manager]', error);

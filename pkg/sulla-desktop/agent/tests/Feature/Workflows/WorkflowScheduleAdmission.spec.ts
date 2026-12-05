@@ -17,6 +17,7 @@ import { ScheduledWorkflowRunDispatcher } from '../../../../../../services/sulla
 import { WorkflowScheduleCatchUpService } from '../../../services/WorkflowScheduleCatchUpService';
 import { WorkflowSchedulePolicy, type WorkflowScheduleJob, type WorkflowScheduleScheduler } from '../../../../../../packages/workflow-engine/src/WorkflowSchedule';
 import type { RequestIdentity } from '../../../../../../services/sulla-workflows/src/identityScope';
+import { WorkflowConcurrencyLimitError } from '../../../../../../services/sulla-workflows/src/WorkflowConcurrencyLimitError';
 
 class CapturingScheduleJob implements WorkflowScheduleJob {
   constructor(private readonly next: Date) {}
@@ -205,6 +206,43 @@ dbDescribe('scheduled workflow admission with real Postgres', () => {
     expect(await database.query('SELECT execution_id FROM workflow_executions WHERE trigger_key=$1', [triggerKey])).toEqual([
       { execution_id: managerExecutionId },
     ]);
+  });
+
+  // risk: concurrency denial must preserve the global active count without exposing another owner's execution ID.
+  it('redacts distinct-owner active IDs when another trigger key hits the manager concurrency limit', async() => {
+    const workflowId = `synthetic-manager-${ randomUUID() }`;
+    const activeTriggerKey = new WorkflowScheduleSlotKey(workflowId, 'schedule-a', new Date('2026-01-01T10:00:00.000Z'), { frequency: 'every-minutes', intervalMinutes: 240 }).value();
+    const deniedTriggerKey = new WorkflowScheduleSlotKey(workflowId, 'schedule-b', new Date('2026-01-01T14:00:00.000Z'), { frequency: 'every-minutes', intervalMinutes: 240 }).value();
+    triggerKeys.push(activeTriggerKey, deniedTriggerKey);
+    const activeExecutionId = `manager-${ randomUUID() }`;
+    const fixture = createManagerRunService();
+    await fixture.service.start(managerAdmissionInput({
+      workflowId, executionId: activeExecutionId, triggerKey: activeTriggerKey, identity: ownerIdentity('schedule-owner-a'),
+    }));
+
+    let limitError: unknown;
+    try {
+      await fixture.service.start(managerAdmissionInput({
+        workflowId, executionId: `manager-${ randomUUID() }`, triggerKey: deniedTriggerKey, identity: ownerIdentity('schedule-owner-b'),
+      }));
+    } catch (error) {
+      limitError = error;
+    }
+
+    expect(limitError).toBeInstanceOf(WorkflowConcurrencyLimitError);
+    expect(limitError).toMatchObject({ name: 'WorkflowConcurrencyLimitError', limit: 1, activeExecutionIds: [] });
+    expect((limitError as Error).message).not.toContain(activeExecutionId);
+    expect((limitError as WorkflowConcurrencyLimitError).toResponseBody()).toEqual({
+      error: (limitError as Error).message,
+      code: 'concurrency_limit',
+      activeExecutions: [],
+    });
+    expect(JSON.stringify((limitError as WorkflowConcurrencyLimitError).toResponseBody())).not.toContain(activeExecutionId);
+    expect(fixture.counts()).toEqual({ eventAttempts: 1, launchAttempts: 1 });
+    expect(await database.query('SELECT execution_id FROM workflow_executions WHERE trigger_key=$1', [activeTriggerKey])).toEqual([
+      { execution_id: activeExecutionId },
+    ]);
+    expect(await database.query('SELECT execution_id FROM workflow_executions WHERE trigger_key=$1', [deniedTriggerKey])).toEqual([]);
   });
 
   // risk: a durable claim released on the known pre-launch event failure must permit exactly one successful retry.

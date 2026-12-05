@@ -82,14 +82,26 @@ export class ManagerWorkflowRunAdmissionRepository {
         }
       }
 
-      const active = await client.query<{ execution_id: string }>(
-        `SELECT execution_id FROM workflow_executions
+      const active = await client.query<{
+        execution_id: string;
+        owner_issuer: string | null;
+        owner_subject: string | null;
+        authority_id: string | null;
+        organization_id: string | null;
+      }>(
+        `SELECT execution_id,owner_issuer,owner_subject,authority_id,organization_id FROM workflow_executions
           WHERE workflow_id=$1 AND status IN ('running','suspended')
           ORDER BY started_at ASC LIMIT $2`,
         [input.workflowId, input.maxConcurrentRuns],
       );
       if (active.rows.length >= input.maxConcurrentRuns) {
-        throw new WorkflowConcurrencyLimitError(input.maxConcurrentRuns, active.rows.map(row => row.execution_id));
+        const visibleExecutionIds = active.rows.filter(row =>
+          row.owner_issuer === input.identity.issuer &&
+          row.owner_subject === input.identity.subject &&
+          row.authority_id === input.identity.authorityId &&
+          row.organization_id === input.identity.organizationId,
+        ).map(row => row.execution_id);
+        throw new WorkflowConcurrencyLimitError(input.maxConcurrentRuns, visibleExecutionIds);
       }
 
       inserted = await client.query(
