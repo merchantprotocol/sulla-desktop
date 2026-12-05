@@ -100,7 +100,7 @@ describe('human website-login routing policy', () => {
   it('checks full and historical credential values before truncating an item title', () => {
     const projector = new HumanWebsiteLoginAccountProjector(metadata, access);
     const account = (name: string, history: string[]) => projector.project(
-      { id: '11111111-1111-4111-8111-111111111111', agent_policy: policy(), item_type: 'login' } as any,
+      { id: '11111111-1111-4111-8111-111111111111', agent_policy: policy(), item_type: 'login', integration_ref: null } as any,
       {
         type: 'login', name, username: 'synthetic-user@example.test', password: 'current-password-marker',
         passwordHistory: history.map(password => ({ password })), uris: [{ uri: 'https://login.example.test' }], agentPolicy: policy(),

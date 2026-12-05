@@ -95,11 +95,7 @@ export class WebsiteLoginFillService {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
           const allowedLevel = this.humanWebsiteLoginPolicy.levelForFillFromCopies(row.agent_policy, item.agentPolicy, agentId, input.tabOrigin);
-          const linkedUrl = item.integration?.integrationId === 'website' && typeof item.integration.properties?.website_url === 'string'
-            ? item.integration.properties.website_url
-            : undefined;
-          const origins = [...this.websiteLoginMetadata.originsFromItemUris(item.uris),
-            ...(linkedUrl ? [linkedUrl] : [])];
+          const origins = this.websiteLoginMetadata.originsFromHumanLogin(row.integration_ref, item);
           const linkedAccountAllowsFill = !row.integration_ref ||
             (item.integration?.integrationId === 'website' && item.integration.accountId === accountId &&
               row.integration_ref === linkedRef &&

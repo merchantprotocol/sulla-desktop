@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import type { VaultItemPlaintext } from '@sulla/vault-crypto';
+
 /** Canonical website routing metadata shared by the agent and Desktop fill paths. */
 export interface WebsiteLoginSiteParts {
   protocol: 'http:' | 'https:';
@@ -45,6 +47,21 @@ export class WebsiteLoginMetadata {
       if (origin && !origins.includes(origin)) origins.push(origin);
     }
     return origins;
+  }
+
+  /** Saved URIs take precedence; only a verified website link can supply a legacy URL. */
+  originsFromHumanLogin(integrationRef: string | null, item: VaultItemPlaintext): string[] {
+    if (integrationRef === null) return this.originsFromItemUris(item.uris);
+    const integration = item.integration;
+    if (integration?.integrationId !== 'website' || typeof integration.accountId !== 'string' ||
+        !/^[A-Za-z0-9._-]{1,128}$/.test(integration.accountId) ||
+        integrationRef !== `website/${ integration.accountId }`) return [];
+    // Do not widen a saved URI (including one whose matcher disallows origin-only use).
+    if (item.uris !== undefined && (!Array.isArray(item.uris) || item.uris.length > 0)) {
+      return this.originsFromItemUris(item.uris);
+    }
+    const origin = this.originFrom(integration.properties?.website_url);
+    return origin ? [origin] : [];
   }
 
   /** Parse a broker's JSON-encoded origin list, skipping malformed and non-web entries. */

@@ -28,14 +28,7 @@ export class HumanWebsiteLoginAccountProjector {
       ? item.integration_ref.slice('website/'.length)
       : '';
     const accountId = linkedAccountId || this.websiteLoginMetadata.accountIdForHumanItem(item.id);
-    const integrationUrl = plaintext.integration?.integrationId === 'website'
-      ? plaintext.integration.properties?.website_url
-      : undefined;
-    const integrationOrigin = typeof integrationUrl === 'string' ? this.websiteLoginMetadata.originFrom(integrationUrl) : null;
-    const origins = [...new Set([
-      ...this.websiteLoginMetadata.originsFromItemUris(plaintext.uris),
-      ...(integrationOrigin ? [integrationOrigin] : []),
-    ])];
+    const origins = this.websiteLoginMetadata.originsFromHumanLogin(item.integration_ref, plaintext);
     if (!accountId || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId) || !origins.length) return null;
 
     const policy = requestingAgentId

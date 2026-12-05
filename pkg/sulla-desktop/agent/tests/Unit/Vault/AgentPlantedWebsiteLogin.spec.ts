@@ -726,6 +726,32 @@ describe('human-owned website Login items', () => {
     expect(primaryFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
   });
 
+  it('uses only saved URIs for a standalone human login (R5-03)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const accountId = `item-${ HUMAN_ITEM_ID }`;
+    const unrelatedOrigin = 'https://unrelated.example.test';
+    store.plantHumanItem(HUMAN_ITEM_ID, null, {
+      type: 'login', name: 'Synthetic standalone login', username: HUMAN_USERNAME, password: HUMAN_PASSWORD,
+      uris: [{ uri: HUMAN_SITE }], agentPolicy: policy(),
+      integration: { integrationId: 'website', accountId, properties: { website_url: unrelatedOrigin } },
+    });
+    const { accounts, fill } = wire(store);
+    const metadata = await accounts.integrationMetadataForAgent('desktop-service', 'synthetic-token', claims, 'website', accountId);
+    expect.soft(metadata.accounts).toMatchObject([{
+      accountId, properties: { website_urls: JSON.stringify([new URL(HUMAN_SITE).origin]) },
+    }]);
+
+    const keyPair = await webcrypto.subtle.generateKey({
+      name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+    }, true, ['encrypt', 'decrypt']);
+    const publicKey = await webcrypto.subtle.exportKey('jwk', keyPair.publicKey);
+    const prepare = (tabOrigin: string) => fill.prepare('desktop-service', 'synthetic-token', {
+      accountId, humanItem: true, agentId: CREATOR_AGENT_ID, publicKey, tabOrigin,
+    });
+    await expect.soft(prepare(unrelatedOrigin)).rejects.toMatchObject({ code: 'policy_denied' });
+    await expect(prepare(new URL(HUMAN_SITE).origin)).resolves.toMatchObject({ version: 1 });
+  });
+
   it('scopes human account properties to the allowed agent and never uses a human handle as the active default', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, HUMAN_ITEM_ID, { policy: policy({ agents: [CREATOR_AGENT_ID] }), name: 'Private human login' });
