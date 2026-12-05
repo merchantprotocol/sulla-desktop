@@ -11,6 +11,7 @@ import type { ItemRow } from './LocalAuthorityTypes.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { LocalVaultError } from './LocalVaultError.js';
+import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
 import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { WebsiteLoginFillEnvelopeCipher } from './WebsiteLoginFillEnvelopeCipher.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
@@ -33,6 +34,7 @@ export class WebsiteLoginFillService {
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
+    private readonly humanLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
   ) {}
 
   async prepare(
@@ -95,13 +97,9 @@ export class WebsiteLoginFillService {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
           const allowedLevel = this.humanWebsiteLoginPolicy.levelForFillFromCopies(row.agent_policy, item.agentPolicy, agentId, input.tabOrigin);
-          const origins = this.websiteLoginMetadata.originsFromHumanLogin(row.integration_ref, item);
-          const linkedAccountAllowsFill = !row.integration_ref ||
-            (item.integration?.integrationId === 'website' && item.integration.accountId === accountId &&
-              row.integration_ref === linkedRef &&
-              this.websiteLoginMetadata.allowsLinkedHumanAutofill(item.integration.properties, agentId));
-          if ((humanItemId && item.type !== 'login') || !linkedAccountAllowsFill || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
-              !origins.some(origin => this.websiteLoginMetadata.matchesHumanLoginSite(origin, input.tabOrigin))) {
+          const resolved = this.humanLoginResolver.resolve(row.integration_ref, item, agentId);
+          if (!resolved || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
+              !resolved.origins.some(origin => this.websiteLoginMetadata.matchesHumanLoginSite(origin, input.tabOrigin))) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
           // askFirst has no item-bound one-use approval flow on this endpoint.
@@ -110,6 +108,8 @@ export class WebsiteLoginFillService {
           if (this.humanWebsiteLoginPolicy.parse(row.agent_policy)?.askFirst || item.agentPolicy?.askFirst) {
             throw new LocalVaultError('approval_required', 428, 'Website login requires one-use owner approval');
           }
+          username = resolved.username ?? '';
+          password = resolved.password ?? '';
         } else {
           if (item.integration?.integrationId !== 'website' || item.integration.accountId !== accountId) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
@@ -117,10 +117,10 @@ export class WebsiteLoginFillService {
           if (!this.websiteLoginMetadata.matchesSite(item.integration.properties?.website_url, input.tabOrigin)) {
             throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
           }
+          username = BrokerCredentialFields.credentialField(item, 'username') ?? '';
+          password = BrokerCredentialFields.credentialField(item, 'password') ?? '';
         }
 
-        username = BrokerCredentialFields.credentialField(item, 'username') ?? '';
-        password = BrokerCredentialFields.credentialField(item, 'password') ?? '';
         if (!username || !password || Buffer.byteLength(username) + Buffer.byteLength(password) > MAX_CREDENTIAL_BYTES) {
           throw new LocalVaultError('credential_field_missing', 400, 'Website login is incomplete');
         }

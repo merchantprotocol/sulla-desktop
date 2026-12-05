@@ -726,16 +726,19 @@ describe('human-owned website Login items', () => {
     expect(primaryFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
   });
 
-  it('uses only saved URIs for a standalone human login (R5-03)', async() => {
+  it('uses only top-level fields and saved URIs for a standalone human login (R6-01, R5-03)', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const accountId = `item-${ HUMAN_ITEM_ID }`;
     const unrelatedOrigin = 'https://unrelated.example.test';
     store.plantHumanItem(HUMAN_ITEM_ID, null, {
       type: 'login', name: 'Synthetic standalone login', username: HUMAN_USERNAME, password: HUMAN_PASSWORD,
       uris: [{ uri: HUMAN_SITE }], agentPolicy: policy(),
-      integration: { integrationId: 'website', accountId, properties: { website_url: unrelatedOrigin } },
+      integration: { integrationId: 'website', accountId, properties: {
+        website_url: unrelatedOrigin, username: 'unrelated-synthetic-user', password: 'unrelated-synthetic-password',
+      } },
     });
-    const { accounts, fill } = wire(store);
+    const wired = wire(store);
+    const { accounts, fill } = wired;
     const metadata = await accounts.integrationMetadataForAgent('desktop-service', 'synthetic-token', claims, 'website', accountId);
     expect.soft(metadata.accounts).toMatchObject([{
       accountId, properties: { website_urls: JSON.stringify([new URL(HUMAN_SITE).origin]) },
@@ -749,7 +752,9 @@ describe('human-owned website Login items', () => {
       accountId, humanItem: true, agentId: CREATOR_AGENT_ID, publicKey, tabOrigin,
     });
     await expect.soft(prepare(unrelatedOrigin)).rejects.toMatchObject({ code: 'policy_denied' });
-    await expect(prepare(new URL(HUMAN_SITE).origin)).resolves.toMatchObject({ version: 1 });
+    // The synthetic browser decrypts the vault envelope through the real fill script.
+    const opened = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, accountId);
+    expect(opened.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
   });
 
   it('lists and autofills a legacy login when both policies omit agents (R5-06)', async() => {
@@ -1207,11 +1212,36 @@ describe('human-owned website Login items', () => {
     expect(query).toHaveBeenLastCalledWith([OWNER_ID, 'website', handle, 'website', handle]);
   });
 
+  it.each(['username', 'password'] as const)('denies a linked website login when the %s copies disagree (R6-01)', async(field) => {
+    const store = new SyntheticAgentWebsiteStore();
+    const accountId = 'linked-conflict';
+    store.plantHumanItem(HUMAN_ITEM_ID, 'website/' + accountId, {
+      type: 'login', name: 'Synthetic linked login', username: HUMAN_USERNAME, password: HUMAN_PASSWORD,
+      uris: [{ uri: HUMAN_SITE }], agentPolicy: policy(),
+      integration: { integrationId: 'website', accountId, properties: {
+        website_url: HUMAN_SITE, username: HUMAN_USERNAME, password: HUMAN_PASSWORD, [field]: 'different-synthetic-value',
+      } },
+    });
+    const { accounts, fill } = wire(store);
+    const metadata = await accounts.integrationMetadataForAgent('desktop-service', 'synthetic-token', claims, 'website', accountId);
+    expect.soft(metadata.accounts).toEqual([]);
+
+    const pair = await webcrypto.subtle.generateKey({
+      name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+    }, true, ['encrypt', 'decrypt']);
+    const publicKey = await webcrypto.subtle.exportKey('jwk', pair.publicKey);
+    for (const humanItem of [true, undefined]) {
+      await expect.soft(fill.prepare('desktop-service', 'synthetic-token', {
+        accountId, humanItem, agentId: CREATOR_AGENT_ID, publicKey, tabOrigin: new URL(HUMAN_SITE).origin,
+      })).rejects.toMatchObject({ code: 'policy_denied' });
+    }
+  });
+
   it('uses a fixed label for linked website logins regardless of duplicate credential copies (N10, N12)', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const itemId = '11111111-1111-4111-8111-111111111238';
     store.plantHumanItem(itemId, 'website/linked-human-login', {
-      type: 'login', name: 'synthetic-top-level-password-marker', username: USERNAME, password: PASSWORD,
+      type: 'login', name: 'synthetic-top-level-password-marker', username: 'synthetic-integration-username-marker', password: 'synthetic-integration-password-marker',
       uris: [{ uri: WEBSITE_URL }], agentPolicy: policy(),
       integration: { integrationId: 'website', accountId: 'linked-human-login', properties: {
         account_label: 'synthetic-integration-password-marker', website_url: WEBSITE_URL,
