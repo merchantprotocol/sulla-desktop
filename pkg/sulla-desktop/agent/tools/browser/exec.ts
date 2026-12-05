@@ -172,6 +172,16 @@ export class ExecInPageWorker extends BaseTool {
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
 
+    const credentialRefusal = (): ToolResponse => {
+      const page = result.bridge.getCredentialFilledProjection();
+      return {
+        successBoolean: false,
+        responseString: `[${ result.assetId }] eval_js is blocked for a tab filled by the vault. Open a new tab before using arbitrary JavaScript.`
+          + (page ? `\nURL: ${ page.url }\nTitle: ${ page.title }` : ''),
+      };
+    };
+    if (result.bridge.isCredentialFillTainted()) return credentialRefusal();
+
     // Pre-validate syntax in the main process. A compile error in the page
     // used to be swallowed by the bridge and surface as a silent
     // `Result: undefined` with success=true.
@@ -186,10 +196,9 @@ export class ExecInPageWorker extends BaseTool {
     }
 
     const scriptDecision = await result.bridge.authorizeAgentJavaScript();
+    if (scriptDecision === 'credential_filled') return credentialRefusal();
     if (scriptDecision !== 'allowed') {
-      const refusal = scriptDecision === 'credential_filled'
-        ? 'eval_js is blocked for a document filled by the vault. Navigate or reload the page before using arbitrary JavaScript.'
-        : scriptDecision === 'password_field_filled'
+      const refusal = scriptDecision === 'password_field_filled'
           ? 'eval_js is blocked while a password field has a value. Clear the field or reload the page before using arbitrary JavaScript.'
           : 'eval_js is blocked because the page password-field safety check could not complete.';
       return { successBoolean: false, responseString: `[${ result.assetId }] ${ refusal }` };
@@ -252,6 +261,8 @@ export class ExecInPageWorker extends BaseTool {
           );
         } catch { /* waitForIdle is best-effort */ }
       }
+
+      if (result.bridge.isCredentialFillTainted()) return credentialRefusal();
 
       // Build response parts
       const parts: string[] = [];
@@ -334,8 +345,9 @@ export class ExecInPageWorker extends BaseTool {
         } catch { /* screenshot is best-effort */ }
       }
 
-      return responseObj as ToolResponse;
+      return result.bridge.isCredentialFillTainted() ? credentialRefusal() : responseObj as ToolResponse;
     } catch (err) {
+      if (result.bridge.isCredentialFillTainted()) return credentialRefusal();
       const errMsg = err instanceof Error ? (err.stack || err.message) : String(err);
 
       return {

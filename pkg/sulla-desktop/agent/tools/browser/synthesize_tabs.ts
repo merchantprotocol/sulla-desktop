@@ -48,7 +48,7 @@ export class SynthesizeTabsWorker extends BaseTool {
 
       const results = await Promise.all(targetTabs.map(async(asset) => {
         const bridge = tabRegistry.bridge(asset.assetId, caller);
-        if (!bridge) return { assetId: asset.assetId, title: '[unavailable]', url: '[omitted]', content: '' };
+        if (!bridge) return { assetId: asset.assetId, bridge, title: '[unavailable]', url: '[omitted]', content: '' };
         let content = '';
         let title = await bridge.getPageTitle().catch(() => '[unavailable]');
         const url = await bridge.getPageUrl().catch(() => '[omitted]');
@@ -89,11 +89,17 @@ export class SynthesizeTabsWorker extends BaseTool {
           content = content.slice(0, maxCharsPerTab) + '\n\n[...truncated]';
         }
 
-        return { assetId: asset.assetId, title, url, content };
+        return { assetId: asset.assetId, bridge, title, url, content };
       }));
+      // A tab can become sensitive while any of the other reads are pending.
+      // Check at publication, including content previously extracted from HTML.
+      const projected = results.map(({ bridge, ...result }) => {
+        const page = bridge?.getCredentialFilledProjection();
+        return page ? { ...result, ...page, content: '' } : result;
+      });
 
       // Build combined response
-      const sections = results.map((r, i) => {
+      const sections = projected.map((r, i) => {
         const header = `## Source ${ i + 1 }: ${ r.title }\n**Asset**: \`${ r.assetId }\`\n**URL**: ${ r.url }`;
         if (!r.content.trim()) {
           return `${ header }\n\n*No readable content extracted.*`;
@@ -102,7 +108,7 @@ export class SynthesizeTabsWorker extends BaseTool {
       });
 
       const tabCount = results.length;
-      const withContent = results.filter(r => r.content.trim()).length;
+      const withContent = projected.filter(r => r.content.trim()).length;
 
       return {
         successBoolean: true,

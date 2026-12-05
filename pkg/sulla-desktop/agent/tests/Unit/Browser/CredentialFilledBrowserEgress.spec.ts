@@ -17,6 +17,7 @@ import { GetPageSnapshotWorker } from '../../../tools/browser/snapshot';
 import { GetPageTextWorker } from '../../../tools/browser/text';
 import { BrowserTabWorker } from '../../../tools/browser/tab';
 import { ClickElementWorker } from '../../../tools/browser/click';
+import { SynthesizeTabsWorker } from '../../../tools/browser/synthesize_tabs';
 import { SetFieldWorker } from '../../../tools/browser/fill';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
 import { BrowserGuestConsoleForwarder } from '../../../../main/browserTabs/BrowserGuestConsoleForwarder';
@@ -311,7 +312,7 @@ describe('credential-filled browser tool egress', () => {
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_PASSWORD);
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_USERNAME);
     expect(reader).toBeNull();
-    expect(evalJs.responseString).toContain('blocked for a document filled by the vault');
+    expect(evalJs.responseString).toContain('blocked for a tab filled by the vault');
     expect(evalJs.successBoolean).toBe(false);
   });
 
@@ -398,19 +399,49 @@ describe('credential-filled browser tool egress', () => {
     expect(clicked.responseString).not.toContain(marker);
   });
 
-  it('restores page text and the normal snapshot after credential-filled navigation without releasing metadata', async() => {
+  it('keeps content and eval restricted through redirects while a fresh agent tab reads normally (R6-03)', async() => {
+    const marker = 'synthetic-redirect-reflection';
+    const open = await callWorker(new BrowserTabWorker(), { action: 'upsert', url: 'http://example.test/login', active: false });
+    expect(open.successBoolean).toBe(true);
     const fill = await createHandler(webContents, new SyntheticFillBroker()).handle({
       accountId: 'synthetic-account-id', tabId: TAB_ID, agentId: 'qa-agent', origin: 'http://example.test',
     });
     expect(fill).toMatchObject({ allowed: true, filled: true });
 
-    webContents.navigate('http://example.test/dashboard?state=synthetic-state#home',
-      '<html><head><title>Private dashboard title</title></head><body><main><p>Orders ready for review</p><button>Open orders</button></main></body></html>');
+    webContents.navigate(`http://example.test/${ marker }?state=${ marker }`,
+      `<html><head><title>${ marker }</title></head><body><main><p>${ marker.repeat(15) }</p><button>Continue</button></main></body></html>`);
 
-    expect.soft(await bridge.getPageText()).toContain('Orders ready for review');
-    expect.soft((await bridge.getDehydratedSnapshot())?.tree).toContain('Orders ready for review');
+    const exec = await callWorker(new ExecInPageWorker(), { code: 'document.title' });
+    const synthesis = await callWorker(new SynthesizeTabsWorker(), { assetIds: [TAB_ID] });
+    const output = {
+      text: await bridge.getPageText(),
+      html: await bridge.getPageHtml(),
+      reader: await bridge.getReaderContent(),
+      search: await bridge.searchInPage(marker.slice(0, 10)),
+      scroll: await bridge.scrollAndCapture(),
+      snapshot: await bridge.getDehydratedSnapshot(),
+      markdown: await bridge.getActionableMarkdown(),
+      exec, synthesis,
+    };
+    expect(JSON.stringify(output)).not.toContain(marker);
+    expect(output.snapshot?.tree).toMatch(/@btn-\d+ "Continue"/);
+    expect(output.markdown).toContain('Continue');
+    expect(exec.successBoolean).toBe(false);
+    expect(exec.responseString).toContain('Title: Credential-filled page');
+    expect(synthesis.successBoolean).toBe(true);
+    expect(synthesis.responseString).toContain('Source 1: Credential-filled page');
     expect(await bridge.getPageUrl()).toBe('http://example.test');
-    expect(await bridge.getPageTitle()).toBe('Credential-filled page');
+
+    tabViewSlot.webContents = new SyntheticWebContents('http://example.test/dashboard',
+      '<html><head><title>Dashboard</title></head><body><main><p>Orders ready for review</p></main></body></html>');
+    const freshId = 'fresh-agent-tab';
+    expect((await callWorker(new BrowserTabWorker(), {
+      action: 'upsert', assetId: freshId, url: 'http://example.test/dashboard', active: false,
+    })).successBoolean).toBe(true);
+    const fresh = tabRegistry.bridge(freshId, new TabCaller('synthetic-browser-egress'));
+    expect(await fresh?.getPageText()).toContain('Orders ready for review');
+    expect(await fresh?.getPageTitle()).toBe('Dashboard');
+    expect(await fresh?.authorizeAgentJavaScript()).toBe('allowed');
   });
 
   it.each([false, true])('discards a pending page-world read after a fill (navigation=%s)', async(navigate) => {
@@ -448,16 +479,18 @@ describe('credential-filled browser tool egress', () => {
     expect(guard.isCredentialFillTainted()).toBe(true);
     expect(guard.authorizeAgentJavaScript(false)).toBe('credential_filled');
 
-    guard.clearForNewDocument();
-    expect(guard.authorizeAgentJavaScript(false)).toBe('allowed');
-    expect(guard.isScriptedDocument()).toBe(true);
-
-    webContents.emit('did-navigate-in-page', {}, 'http://example.test/login#section');
-    expect(guard.isScriptedDocument()).toBe(true);
+    const unfilled = new SyntheticWebContents();
+    const unfilledGuard = CredentialFilledDocumentGuard.forWebContents(unfilled as any);
+    expect(unfilledGuard.authorizeAgentJavaScript(false)).toBe('allowed');
+    unfilled.emit('did-navigate-in-page', {}, 'http://example.test/login#section');
+    expect(unfilledGuard.isScriptedDocument()).toBe(true);
+    unfilled.navigate('http://example.test/next-document');
+    expect(unfilledGuard.isScriptedDocument()).toBe(false);
     webContents.navigate('http://example.test/next-document');
     expect(guard.isCredentialFilledDocument()).toBe(false);
     expect(guard.isCredentialFillTainted()).toBe(true);
     expect(guard.isScriptedDocument()).toBe(false);
+    expect(guard.authorizeAgentJavaScript(false)).toBe('credential_filled');
   });
 
   it('suppresses guest console message and source URL after a fill, including a redirect', () => {

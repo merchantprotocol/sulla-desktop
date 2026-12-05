@@ -88,7 +88,7 @@ export class CredentialFilledDocumentGuard {
    * after the caller's fixed, non-secret filled-password probe has completed.
    */
   authorizeAgentJavaScript(hasFilledPasswordField: boolean | null): AgentJavaScriptDecision {
-    if (this.credentialFilled) return 'credential_filled';
+    if (this.isCredentialFillTainted()) return 'credential_filled';
     if (hasFilledPasswordField === null) return 'inspection_failed';
     if (hasFilledPasswordField) return 'password_field_filled';
     this.scripted = true;
