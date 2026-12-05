@@ -83,42 +83,6 @@ describe('AgentCompletionRecoveryService', () => {
     expect(inbox.take('parent', 'thread').map(entry => entry.results[0])).toEqual([accepted]);
   });
 
-  it('replays accepted results to the current ancestor route and keeps sparse task indexes deduplicated', async() => {
-    // risk: restart recovery must not send an accepted result to a terminal manager or duplicate its parent inbox entry.
-    let wakeHints = 0;
-    const dispatcher = new CompletionIdleDispatcher();
-    dispatcher.register(() => { wakeHints++; });
-    const inbox = new AgentCompletionInboxService(dispatcher, new CompletionFormatter(8_000));
-    const accepted = result('orphaned accepted');
-    const job: any = {
-      jobId: 'job-orphan-recovery', status: 'running', createdAt: 1, finishedAt: null, taskCount: 3,
-      tasks: [{ status: 'running' }, { status: 'queued' }, { status: 'running', returnedAt: 20, acceptedResult: accepted }],
-      results: [], parentChannel: 'terminal-manager', parentThreadId: 'terminal-thread',
-    };
-    const route = {
-      channel: 'ancestor',
-      threadId: 'ancestor-thread',
-      completion: { jobId: job.jobId, taskIndex: 2, results: [{ ...accepted, output: '[orphaned result] accepted' }], acceptedResult: true, queuedAtMs: 20 },
-    };
-    const source = {
-      getPendingCompletions: vi.fn().mockResolvedValue([job]),
-      routeAccepted: vi.fn().mockResolvedValue(route),
-    };
-    const recovery = new AgentCompletionRecoveryService(source, inbox, undefined, () => 100);
-
-    await recovery.recover();
-    await recovery.recover();
-
-    expect(source.routeAccepted).toHaveBeenCalledTimes(2);
-    expect(source.routeAccepted).toHaveBeenCalledWith(job, 2, accepted);
-    expect(inbox.take('terminal-manager', 'terminal-thread')).toEqual([]);
-    expect(inbox.take('ancestor', 'ancestor-thread')).toEqual([expect.objectContaining({
-      jobId: job.jobId, taskIndex: 2, acceptedResult: true, queuedAtMs: 20,
-      results: [expect.objectContaining({ output: '[orphaned result] accepted' })],
-    })]);
-    expect(wakeHints).toBe(2);
-  });
-
   it('recovers an accepted contract even if its runner stopped before the parent acknowledged it', async() => {
     // risk: runner cleanup/stop after acceptance must not erase the durable winner from recovery.
     const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));

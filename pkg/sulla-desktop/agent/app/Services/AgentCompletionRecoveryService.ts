@@ -4,22 +4,13 @@
 
 import { Service } from '@sulla/foundation';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../tools/agents/jobRegistry';
-import { AgentCompletionInboxService, type PendingCompletion } from './AgentCompletionInboxService';
-
-export interface AcceptedCompletionRoute {
-  channel: string;
-  threadId: string;
-  completion: PendingCompletion;
-  duplicate?: boolean;
-}
+import { AgentCompletionInboxService } from './AgentCompletionInboxService';
 
 export interface PendingCompletionSource {
   getPendingCompletions?(): Promise<AgentJob[]>;
   pendingCompletions?(): Promise<AgentJob[]>;
   /** Builds a parent-facing result for older accepted returns without a stored formatted snapshot. */
   acceptedResult?(job: AgentJob, taskIndex: number): Promise<AgentJobResult | undefined>;
-  /** Re-resolves the recipient for a durable accepted result, including terminal-manager rerouting. */
-  routeAccepted?(job: AgentJob, taskIndex: number, result: AgentJobResult): Promise<AcceptedCompletionRoute | undefined>;
 }
 
 export interface CompletionRecoveryTimer {
@@ -121,21 +112,9 @@ export class AgentCompletionRecoveryService extends Service {
     pending.sort((left, right) => left.queuedAtMs - right.queuedAtMs || left.job.createdAt - right.job.createdAt || left.taskIndex - right.taskIndex);
     const recipients = new Map<string, { channel: string; threadId: string }>();
     for (const { job, task, taskIndex, result, queuedAtMs } of pending) {
-      let route: AcceptedCompletionRoute | undefined;
-      if (task.returnedAt !== undefined && this.source.routeAccepted) {
-        try {
-          route = await this.source.routeAccepted(job, taskIndex, result);
-        } catch (error) {
-          console.warn(`[AgentCompletionRecovery] accepted-result route failed for ${ job.jobId }#${ taskIndex }; will retry:`, error);
-          continue;
-        }
-        // A terminal manager with no ancestor route has an orphan notice, not
-        // a valid reason to replay the result into the finished thread.
-        if (!route) continue;
-      }
-      const channel = route?.channel ?? job.parentChannel!;
-      const threadId = route?.threadId ?? job.parentThreadId!;
-      const completion = route?.completion ?? {
+      const channel = job.parentChannel!;
+      const threadId = job.parentThreadId!;
+      this.inbox.replay(channel, threadId, {
         jobId: job.jobId,
         taskIndex,
         results: [result],
@@ -144,8 +123,7 @@ export class AgentCompletionRecoveryService extends Service {
         notice: task.completionFirstDeliveredAt
           ? `[re-delivery: first delivered at ${new Date(task.completionFirstDeliveredAt).toISOString()}] [job state: ${job.status}]\n\n${result.output}`
           : undefined,
-      };
-      this.inbox.replay(channel, threadId, completion, false);
+      }, false);
       recipients.set(`${ channel }|${ threadId }`, { channel, threadId });
     }
     for (const recipient of recipients.values()) this.inbox.notifyReady(recipient.channel, recipient.threadId);
