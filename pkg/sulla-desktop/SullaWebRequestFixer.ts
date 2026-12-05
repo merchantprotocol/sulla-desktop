@@ -94,11 +94,13 @@ export class SullaWebRequestFixer extends EventEmitter {
     super();
   }
 
-  private requestPrivacy(details: { webContentsId?: number }): 'ordinary' | 'credential_filled' | 'unattributed' {
+  private requestPrivacy(details: { webContentsId?: number; url?: string }): 'ordinary' | 'credential_filled' | 'unattributed' {
     const id = details.webContentsId;
     const source = typeof id === 'number' && id > 0 ? this.resolveContents(id) : undefined;
     if (source && !source.isDestroyed()) {
-      return CredentialFilledDocumentGuard.isTainted(source) ? 'credential_filled' : 'ordinary';
+      if (!CredentialFilledDocumentGuard.isTainted(source)) return 'ordinary';
+      if (details.url) CredentialFilledDocumentGuard.noteProtectedCookieOrigin(details.url);
+      return 'credential_filled';
     }
     // An in-flight request can lose attribution when its tab is closed.
     return CredentialFilledDocumentGuard.getFillRevision() > 0 ? 'unattributed' : 'ordinary';
@@ -120,7 +122,7 @@ export class SullaWebRequestFixer extends EventEmitter {
     }
   }
 
-  private emitRequest(event: keyof WebRequestEventMap, details: { webContentsId?: number }): void {
+  private emitRequest(event: keyof WebRequestEventMap, details: { webContentsId?: number; url?: string }): void {
     // The same events feed browser/monitor_network and renderer webRequest IPC.
     if (this.requestPrivacy(details) === 'ordinary') this.emit(event, details);
   }
