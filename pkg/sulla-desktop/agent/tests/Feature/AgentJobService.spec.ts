@@ -6,9 +6,24 @@ import { AgentLivenessReconciler } from '../../app/Services/AgentLivenessReconci
 import { AgentTaskActivityProjector } from '../../app/Services/AgentTaskActivityProjector';
 import { StopPrincipal } from '../../app/ValueObjects/StopPrincipal';
 import { AgentStateProjector } from '../../app/Services/AgentStateProjector';
+import type { AgentStateService } from '../../app/Services/AgentStateService';
 import { AgentContainerRuntimeRegistry, type AgentContainerRuntimeBinding } from '../../services/AgentContainerRuntimeRegistry';
 import { TestDatabase } from '../Support/TestDatabase';
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
+
+class TerminalTransitionRecorder {
+  readonly outcomes: string[] = [];
+  private readonly unsubscribe: () => void;
+
+  constructor(states: AgentStateService) {
+    this.unsubscribe = states.onJobChange((previous, next) => {
+      if (['running', 'parked'].includes(previous.status) && ['completed', 'failed', 'stopped'].includes(next.status)) this.outcomes.push(next.status);
+    });
+  }
+
+  dispose(): void { this.unsubscribe(); }
+}
+
 dbDescribe('AgentJobService state machine with real Postgres', () => {
   const database = new TestDatabase();
   let registry: typeof import('../../tools/agents/jobRegistry');
@@ -255,6 +270,71 @@ dbDescribe('AgentJobService state machine with real Postgres', () => {
     expect(snapshot.rows.find(row => row.jobId === job.jobId && row.taskIndex === 0)).toMatchObject({
       state: 'stopped', stoppedBy: 'human', stopReason: 'race stop', killedByHuman: true,
     });
+  });
+
+  it('keeps parked work live and a partial stop from terminalizing its sibling', async() => {
+    // risk: stopping one child must not drop the aggregate while a sibling can still produce effects
+    const job = await registry.createJob([
+      { agentId: 'parked-child', label: 'parked child', prompt: 'synthetic', status: 'running' },
+      { agentId: 'running-child', label: 'running child', prompt: 'synthetic', status: 'running' },
+    ]);
+    const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
+    const terminalTransitions = new TerminalTransitionRecorder(agentJobProvider.states);
+    try {
+      await registry.parkJobTask(job.jobId, 0, 1);
+      const [parked] = await database.query<{ status: string; tasks: Array<{ status: string }> }>(
+        'SELECT status, tasks FROM agent_jobs WHERE job_id = $1', [job.jobId]);
+      expect(parked).toMatchObject({ status: 'running', tasks: [{ status: 'parked' }, { status: 'running' }] });
+
+      expect(await registry.stopJobTask(job.jobId, 0, StopPrincipal.human(), 'synthetic partial stop')).toBe('stopped');
+      const [partiallyStopped] = await database.query<{ status: string; tasks: Array<{ status: string }> }>(
+        'SELECT status, tasks FROM agent_jobs WHERE job_id = $1', [job.jobId]);
+      expect(partiallyStopped).toMatchObject({ status: 'running', tasks: [{ status: 'stopped' }, { status: 'running' }] });
+      expect((await registry.getJob(job.jobId))?.tasks.map(task => task.status)).toEqual(['stopped', 'running']);
+      expect(terminalTransitions.outcomes).toEqual([]);
+    } finally {
+      terminalTransitions.dispose();
+    }
+  });
+
+  it('serializes competing repeated whole-job terminal operations through the durable store', async() => {
+    // risk: duplicate completion/failure races must not revive a terminal job or emit a second transition
+    const job = await registry.createJob([{ agentId: 'synthetic-worker', label: 'synthetic worker', prompt: 'synthetic', status: 'running' }]);
+    const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
+    const terminalTransitions = new TerminalTransitionRecorder(agentJobProvider.states);
+    const originalReplaceState = agentJobProvider.jobs.replaceState.bind(agentJobProvider.jobs);
+    let releaseWrite!: () => void;
+    const writePaused = new Promise<void>(resolve => { releaseWrite = resolve });
+    let signalWriteEntered!: () => void;
+    const writeEntered = new Promise<void>(resolve => { signalWriteEntered = resolve });
+    let gated = false;
+    const writeGate = vi.spyOn(agentJobProvider.jobs, 'replaceState').mockImplementation(async next => {
+      if (next.jobId === job.jobId && !gated) {
+        gated = true;
+        signalWriteEntered();
+        await writePaused;
+      }
+      return originalReplaceState(next);
+    });
+    const completion = { label: 'synthetic worker', status: 'completed' as const, output: 'synthetic result', threadId: 'synthetic-thread' };
+    const firstCompletion = registry.completeJob(job.jobId, [completion]);
+    try {
+      await writeEntered;
+      const repeatedCompletion = registry.completeJob(job.jobId, [completion]);
+      const competingFailure = registry.failJob(job.jobId, 'synthetic competing failure');
+      releaseWrite();
+      await Promise.all([firstCompletion, repeatedCompletion, competingFailure]);
+    } finally {
+      releaseWrite();
+      writeGate.mockRestore();
+      terminalTransitions.dispose();
+    }
+
+    const [durable] = await database.query<{ status: string; tasks: Array<{ status: string }>; results: Array<{ output: string }> }>(
+      'SELECT status, tasks, results FROM agent_jobs WHERE job_id = $1', [job.jobId]);
+    expect(durable).toMatchObject({ status: 'completed', tasks: [{ status: 'completed' }], results: [{ output: 'synthetic result' }] });
+    expect(agentJobProvider.runtime.jobs.get(job.jobId)?.status).toBe('completed');
+    expect(terminalTransitions.outcomes).toEqual(['completed']);
   });
 
   it('preserves concurrent descendant updates while cascade stop records attribution', async() => {
