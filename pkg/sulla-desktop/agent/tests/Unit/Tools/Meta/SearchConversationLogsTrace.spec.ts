@@ -8,8 +8,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { ConversationHistoryModel } from '../../../../database/models/ConversationHistoryModel';
+import * as sullaPaths from '../../../../utils/sullaPaths';
 import { SearchConversationLogsWorker } from '../../../../tools/meta/search_conversation_logs';
 
 class ConversationLogsFixtureWorker extends SearchConversationLogsWorker {
@@ -17,6 +19,12 @@ class ConversationLogsFixtureWorker extends SearchConversationLogsWorker {
     super({ resolveLogsDir: () => logsDir, getFileAssociations: async() => ({ log_file: null }) });
   }
 
+  run(input: Record<string, unknown>) {
+    return this._validatedCall(input);
+  }
+}
+
+class DefaultConversationLogsFixtureWorker extends SearchConversationLogsWorker {
   run(input: Record<string, unknown>) {
     return this._validatedCall(input);
   }
@@ -68,6 +76,32 @@ function traceRecord(overrides: Record<string, unknown>): Record<string, unknown
 }
 
 describe('search_conversation_logs chat-stall trace mode', () => {
+  it('uses default I/O dependencies when constructed without overrides', async() => {
+    // risk: data accuracy — no-argument production construction must search the configured log directory.
+    const fixture = new ConversationLogsFixture();
+    const resolveLogsDir = vi.spyOn(sullaPaths, 'resolveSullaLogsDir').mockReturnValue(fixture.logsDir);
+    const getFileAssociations = vi.spyOn(ConversationHistoryModel, 'getFileAssociations').mockResolvedValue({ log_file: null });
+    try {
+      fixture.writeThreadLog('thread_1_1', [traceRecord({ eventId: 'default-constructor-event' })]);
+      const response = await new DefaultConversationLogsFixtureWorker().run({
+        thread_id: 'thread_1_1',
+        diagnostic_mode: 'chat_stall_trace',
+      });
+
+      expect(response.successBoolean).toBe(true);
+      expect(resolveLogsDir).toHaveBeenCalledOnce();
+      expect(getFileAssociations).toHaveBeenCalledOnce();
+      expect(getFileAssociations).toHaveBeenCalledWith('thread_1_1');
+      const result = JSON.parse(response.responseString);
+      expect(result.mode).toBe('chat_stall_trace');
+      expect(result.timeline).toHaveLength(1);
+    } finally {
+      getFileAssociations.mockRestore();
+      resolveLogsDir.mockRestore();
+      fixture.dispose();
+    }
+  });
+
   it('finds multiple yellow episodes and correlates safe run/call lifecycle metadata', async() => {
     // risk: privacy/data accuracy — only validated trace fields may escape; episodes and parallel calls must remain attributable.
     const fixture = new ConversationLogsFixture();

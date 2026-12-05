@@ -44,16 +44,6 @@ export interface ChatStallTraceEpisode {
   clearedAt?: string;
 }
 
-export interface SearchConversationLogsDependencies {
-  resolveLogsDir: () => string;
-  getFileAssociations: (threadId: string) => Promise<{ log_file: string | null }>;
-}
-
-const DEFAULT_DEPENDENCIES: SearchConversationLogsDependencies = {
-  resolveLogsDir: () => resolveSullaLogsDir(),
-  getFileAssociations: threadId => ConversationHistoryModel.getFileAssociations(threadId),
-};
-
 /** Validates the on-disk trace contract and emits only an explicit metadata projection. */
 export class ChatStallTraceRecordProjector {
   private readonly allowedKeys = new Set([

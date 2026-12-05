@@ -38,6 +38,16 @@ const MAX_BYTES_PER_FILE = 512 * 1024;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 
+export interface SearchConversationLogsDependencies {
+  resolveLogsDir: () => string;
+  getFileAssociations: (threadId: string) => Promise<{ log_file: string | null }>;
+}
+
+const DEFAULT_DEPENDENCIES: SearchConversationLogsDependencies = {
+  resolveLogsDir: () => resolveSullaLogsDir(),
+  getFileAssociations: threadId => ConversationHistoryModel.getFileAssociations(threadId),
+};
+
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
