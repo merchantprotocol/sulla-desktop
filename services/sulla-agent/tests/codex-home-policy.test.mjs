@@ -44,6 +44,23 @@ test('removes only plugin and git temp entries', () => {
   assert.deepEqual(fs.readdirSync(temporary).sort(), ['history.sqlite', 'history.sqlite-wal', 'plugins.sync.lock', 'sessions']);
 });
 
+test('cleans stale per-run instruction files without touching unrelated Codex temp data', t => {
+  // risk: privacy — role prompts can remain under CODEX_HOME after an uncatchable process kill.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-policy-stale-instructions-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const temporary = path.join(home, '.tmp');
+  fs.mkdirSync(temporary);
+  const staleInstructions = path.join(temporary, 'sulla-codex-instructions-stale.md');
+  fs.writeFileSync(staleInstructions, 'SYNTHETIC_ROLE_PROMPT');
+  fs.writeFileSync(path.join(temporary, 'history.sqlite'), 'keep');
+  fs.mkdirSync(path.join(temporary, 'sessions'));
+
+  new CodexHomePolicy({ home }).cleanupStaleInstructions();
+
+  assert.equal(fs.existsSync(staleInstructions), false);
+  assert.deepEqual(fs.readdirSync(temporary).sort(), ['history.sqlite', 'sessions']);
+});
+
 test('stages shared and role instructions without replacing existing AGENTS files', t => {
   // risk: permissions/data loss — each role needs the shared policy without clobbering user or repository instructions.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-policy-instructions-'));

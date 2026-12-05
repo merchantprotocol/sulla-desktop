@@ -151,6 +151,7 @@ function emit(data) {
 }
 
 const codexHomePolicy = new CodexHomePolicy();
+codexHomePolicy.cleanupStaleInstructions();
 
 function commonCodexArgs(resume = false, instructionsPath = instructions) {
   const args = ['exec', '-c', 'shell_environment_policy.inherit=all'];

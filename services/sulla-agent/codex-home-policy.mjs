@@ -60,6 +60,22 @@ export class CodexHomePolicy {
     };
   }
 
+  cleanupStaleInstructions() {
+    const temporaryRoot = this.pathApi.join(this.home, '.tmp');
+    let entries;
+    try {
+      entries = this.fileSystem.readdirSync(temporaryRoot, { withFileTypes: true });
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.startsWith('sulla-codex-instructions-') && entry.name.endsWith('.md')) {
+        this.fileSystem.rmSync(this.pathApi.join(temporaryRoot, entry.name), { force: true });
+      }
+    }
+  }
+
   cleanupPluginTemp() {
     const temporaryRoot = this.pathApi.join(this.home, '.tmp');
     let entries;

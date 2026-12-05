@@ -50,5 +50,6 @@ jobs:
               install -d /image/rootfs/tmp/codex-smoke
               cp /tmp/codex-agent-prompt-smoke.mjs /image/rootfs/tmp/codex-smoke/smoke.mjs
               cp /tmp/sulla-agent-codex-AGENTS.md /image/rootfs/tmp/codex-smoke/AGENTS.md
+              cp -a /image/usr/. /image/rootfs/usr/
               chroot /image/rootfs /usr/bin/node /tmp/codex-smoke/smoke.mjs /usr/bin/codex /tmp/codex-smoke/AGENTS.md
             '
