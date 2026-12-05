@@ -37,7 +37,7 @@ type ChatStallTracePhase =
   | 'turn_started' | 'turn_completed' | 'turn_failed' | 'turn_stopped' | 'turn_timed_out' | 'turn_disconnected'
   | 'tool_started' | 'executor_completed' | 'result_queued' | 'ui_result_sent' | 'ui_result_not_sent'
   | 'provider_handoff_started' | 'model_activity' | 'cli_receipt' | 'provider_ack_unknown'
-  | 'retrying' | 'process_exit' | 'disconnected' | 'timeout';
+  | 'retrying' | 'process_exit' | 'disconnected' | 'timeout' | 'result_sent' | 'result_not_sent';
 
 interface ChatStallTraceProjection {
   ts: string;
@@ -45,7 +45,7 @@ interface ChatStallTraceProjection {
   threadId: string;
   runId?: string | null;
   clientRunId?: string | null;
-  callId?: string;
+  callId?: string | null;
   phase: ChatStallTracePhase;
   indicator?: 'bubble' | 'glow';
   transition?: 'entered' | 'cleared';
@@ -57,7 +57,7 @@ interface ChatStallTraceProjection {
   quietMs?: number;
   lastActivityAt?: number;
   cliReceipt?: 'observed' | 'unknown';
-  providerAck?: 'observed' | 'unknown';
+  providerAck?: 'unknown';
 }
 
 interface ChatStallTraceEpisode {
@@ -95,7 +95,7 @@ class ChatStallTraceRecordProjector {
     'turn_started', 'turn_completed', 'turn_failed', 'turn_stopped', 'turn_timed_out', 'turn_disconnected',
     'tool_started', 'executor_completed', 'result_queued', 'ui_result_sent', 'ui_result_not_sent',
     'provider_handoff_started', 'model_activity', 'cli_receipt', 'provider_ack_unknown',
-    'retrying', 'process_exit', 'disconnected', 'timeout',
+    'retrying', 'process_exit', 'disconnected', 'timeout', 'result_sent', 'result_not_sent',
   ]);
   private readonly sources = new Set([
     'timer', 'root_turn', 'chat_activity', 'tool_start', 'tool_result', 'stream',
@@ -104,30 +104,34 @@ class ChatStallTraceRecordProjector {
   private readonly providers = new Set(['codex', 'claude-code', 'cursor', 'opencode', 'api', 'unknown']);
   private readonly statuses = new Set(['started', 'completed', 'failed', 'stopped', 'cancelled', 'timeout', 'disconnected', 'ok', 'error', 'unknown']);
   private readonly receipts = new Set(['observed', 'unknown']);
+  private readonly providerAcks = new Set(['unknown']);
 
   project(value: unknown, filename: string, requestedThreadId?: string): ChatStallTraceProjection | undefined {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
     const row = value as Record<string, unknown>;
     if (Object.keys(row).some(key => !this.allowedKeys.has(key))) return undefined;
     if (row.type !== 'chat_stall_trace' || row.schemaVersion !== 1) return undefined;
-    if (!('runId' in row) || !('clientRunId' in row) || !('cliReceipt' in row) || !('providerAck' in row)) return undefined;
+    if (!('cliReceipt' in row) || !('providerAck' in row)) return undefined;
 
-    const threadId = this.threadIdentifier(row.threadId);
-    const eventId = this.digestIdentifier(row.eventId, 64);
+    const threadId = this.digestIdentifier(row.threadId);
+    const eventId = this.digestIdentifier(row.eventId);
     const phase = typeof row.phase === 'string' && this.phases.has(row.phase as ChatStallTracePhase)
       ? row.phase as ChatStallTracePhase : undefined;
     const ts = this.isoTimestamp(row.ts);
     const fileThreadId = filename.startsWith('conv_') && filename.endsWith('.jsonl')
       ? filename.slice('conv_'.length, -'.jsonl'.length) : '';
-    if (!threadId || !eventId || !phase || !ts || (requestedThreadId && threadId !== requestedThreadId) || sanitizeId(threadId) !== fileThreadId) {
+    const canonicalThreadId = this.canonicalThreadIdentity(fileThreadId);
+    const expectedThreadDigest = canonicalThreadId ? this.hashIdentifier(canonicalThreadId) : undefined;
+    const requestedFileMatches = !requestedThreadId || sanitizeId(requestedThreadId) === fileThreadId;
+    if (!threadId || !eventId || !phase || !ts || !expectedThreadDigest || threadId !== expectedThreadDigest || !requestedFileMatches) {
       return undefined;
     }
 
     const runId = this.optionalIdentifier(row, 'runId');
     const clientRunId = this.optionalIdentifier(row, 'clientRunId');
-    if (runId === false || clientRunId === false || (!runId && !clientRunId)) return undefined;
+    if (runId === false || clientRunId === false) return undefined;
     const callId = this.optionalIdentifier(row, 'callId');
-    if (callId === false || callId === null) return undefined;
+    if (callId === false) return undefined;
 
     const indicator = this.enumValue(row, 'indicator', ['bubble', 'glow'] as const);
     const transition = this.enumValue(row, 'transition', ['entered', 'cleared'] as const);
@@ -140,7 +144,7 @@ class ChatStallTraceRecordProjector {
     const provider = this.stringEnum(row, 'provider', this.providers);
     const status = this.stringEnum(row, 'status', this.statuses);
     const cliReceipt = this.stringEnum(row, 'cliReceipt', this.receipts);
-    const providerAck = this.stringEnum(row, 'providerAck', this.receipts);
+    const providerAck = this.stringEnum(row, 'providerAck', this.providerAcks);
     if (source === false || activitySource === false || provider === false || status === false || cliReceipt === false || providerAck === false) {
       return undefined;
     }
@@ -174,20 +178,27 @@ class ChatStallTraceRecordProjector {
     };
   }
 
-  private threadIdentifier(value: unknown): string | undefined {
+  private canonicalThreadIdentity(value: unknown): string | undefined {
     if (typeof value !== 'string' || value.length > 100) return undefined;
-    return /^(?:thread_[0-9]{1,16}_[0-9]{1,16}|t_[a-z0-9]{1,16}_[a-z0-9]{1,16}|[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/i.test(value)
+    // SullaLogger.resolveJsonlPath replaces invalid characters but preserves UUID case;
+    // hash the exact canonical basename spelling that the writer used.
+    const canonical = /^(?:thread_[0-9]{1,16}_[a-z0-9]{1,16}|t_[a-z0-9]{1,16}_[a-z0-9]{1,16}|[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})$/i.test(value)
       ? value : undefined;
+    return canonical && sanitizeId(canonical) === canonical ? canonical : undefined;
   }
 
-  private digestIdentifier(value: unknown, length: 32 | 64): string | undefined {
-    return typeof value === 'string' && value.length === length && /^[a-f0-9]+$/.test(value) ? value : undefined;
+  private digestIdentifier(value: unknown): string | undefined {
+    return typeof value === 'string' && value.length === 64 && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+  }
+
+  private hashIdentifier(value: string): string {
+    return createHash('sha256').update(value, 'utf8').digest('hex');
   }
 
   private optionalIdentifier(row: Record<string, unknown>, key: string): string | null | undefined | false {
     if (!(key in row)) return undefined;
     if (row[key] === null) return null;
-    return this.digestIdentifier(row[key], 32) ?? false;
+    return this.digestIdentifier(row[key]) ?? false;
   }
 
   private isoTimestamp(value: unknown): string | undefined {
@@ -270,7 +281,7 @@ export class SearchConversationLogsWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const threadId = typeof input.thread_id === 'string' ? input.thread_id.trim() : '';
-    const rawKeyword = typeof input.keyword === 'string' ? input.keyword.trim() : '';
+    const rawKeyword = typeof input.keyword === 'string' ? input.keyword : '';
     const diagnosticMode = input.diagnostic_mode;
     if (diagnosticMode !== undefined && diagnosticMode !== 'chat_stall_trace') {
       return { successBoolean: false, responseString: 'Unsupported diagnostic mode.' };
@@ -278,7 +289,7 @@ export class SearchConversationLogsWorker extends BaseTool {
     if (diagnosticMode === 'chat_stall_trace' && rawKeyword.length > 512) {
       return { successBoolean: true, responseString: 'No chat stall trace records matched the provided filter.' };
     }
-    const keyword = rawKeyword.toLowerCase();
+    const keyword = rawKeyword.trim().toLowerCase();
     const days = input.days !== undefined && Number.isFinite(Number(input.days)) ? Number(input.days) : undefined;
     const since = typeof input.since === 'string' ? input.since.trim() : '';
     const limit = Math.min(Math.max(Number(input.limit) || DEFAULT_LIMIT, 1), MAX_LIMIT);
@@ -484,8 +495,10 @@ export class SearchConversationLogsWorker extends BaseTool {
   private matchesTraceKeyword(record: ChatStallTraceProjection, keyword: string, rawKeyword: string): boolean {
     if (JSON.stringify(record).toLowerCase().includes(keyword)) return true;
     if (rawKeyword.length === 0 || rawKeyword.length > 512) return false;
-    const digest = createHash('sha256').update(rawKeyword, 'utf8').digest('hex').slice(0, 32);
-    return [record.runId, record.clientRunId, record.callId].some(identifier => identifier === digest);
+    const lookup = /^[a-f0-9]{64}$/i.test(rawKeyword)
+      ? rawKeyword.toLowerCase()
+      : createHash('sha256').update(rawKeyword, 'utf8').digest('hex');
+    return [record.runId, record.clientRunId, record.callId].some(identifier => identifier === lookup);
   }
 
   private buildEpisodes(timeline: ChatStallTraceProjection[]): ChatStallTraceEpisode[] {
@@ -494,8 +507,7 @@ export class SearchConversationLogsWorker extends BaseTool {
     for (const event of timeline) {
       if ((event.phase !== 'stall_enter' && event.phase !== 'stall_clear') || !event.indicator) continue;
       const run = event.runId ?? event.clientRunId;
-      if (!run) continue;
-      const key = `${ event.threadId }:${ run }:${ event.indicator }`;
+      const key = run ? `${ event.threadId }:${ run }:${ event.indicator }` : undefined;
       if (event.phase === 'stall_enter' && event.transition === 'entered') {
         const episode: ChatStallTraceEpisode = {
           eventId: event.eventId,
@@ -508,9 +520,9 @@ export class SearchConversationLogsWorker extends BaseTool {
           ...(event.lastActivityAt !== undefined ? { lastActivityAt: event.lastActivityAt } : {}),
         };
         episodes.push(episode);
-        active.set(key, episode);
+        if (key) active.set(key, episode);
       } else if (event.phase === 'stall_clear' && event.transition === 'cleared') {
-        const episode = active.get(key);
+        const episode = key ? active.get(key) : undefined;
         if (!episode) continue;
         episode.clearEventId = event.eventId;
         episode.clearedAt = event.ts;

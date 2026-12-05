@@ -37,7 +37,7 @@ class ConversationLogsFixture {
   }
 }
 
-function digest(label: string, length: 32 | 64 = 32): string {
+function digest(label: string, length: 32 | 64 = 64): string {
   return createHash('sha256').update(label).digest('hex').slice(0, length);
 }
 
@@ -49,8 +49,9 @@ function traceRecord(overrides: Record<string, unknown>): Record<string, unknown
     ...overrides,
   };
   if (typeof row.eventId === 'string' && !/^[a-f0-9]{64}$/.test(row.eventId)) row.eventId = digest(row.eventId, 64);
-  if (typeof row.runId === 'string' && !/^[a-f0-9]{32}$/.test(row.runId) && /^[a-z-]+$/.test(row.runId)) row.runId = digest(row.runId);
-  if (typeof row.callId === 'string' && !/^[a-f0-9]{32}$/.test(row.callId)) row.callId = digest(row.callId);
+  if (typeof row.threadId === 'string' && !/^[a-f0-9]{64}$/.test(row.threadId)) row.threadId = digest(row.threadId, 64);
+  if (typeof row.runId === 'string' && !/^[a-f0-9]{64}$/.test(row.runId) && /^[a-z-]+$/.test(row.runId)) row.runId = digest(row.runId, 64);
+  if (typeof row.callId === 'string' && !/^[a-f0-9]{64}$/.test(row.callId)) row.callId = digest(row.callId, 64);
   return {
     type: 'chat_stall_trace',
     schemaVersion: 1,
@@ -80,6 +81,7 @@ describe('search_conversation_logs chat-stall trace mode', () => {
           eventId: 'call-b-receipt', phase: 'cli_receipt', callId: 'call-b', cliReceipt: 'observed', providerAck: 'unknown',
           ts: '2026-12-04T12:00:03.000Z',
         }),
+        traceRecord({ eventId: 'call-a-result-sent', phase: 'result_sent', callId: 'call-a', ts: '2026-12-04T12:00:03.500Z' }),
         traceRecord({ eventId: 'call-a-start', phase: 'tool_started', callId: 'call-a', ts: '2026-12-04T12:00:01.000Z' }),
         traceRecord({
           eventId: 'run-b-enter', runId: 'run-b', phase: 'stall_enter', indicator: 'glow', transition: 'entered',
@@ -96,6 +98,7 @@ describe('search_conversation_logs chat-stall trace mode', () => {
         { type: 'tool_result', prompt: 'CANARY_PROMPT', arguments: 'CANARY_ARGUMENTS', result: 'CANARY_RESULT' },
         traceRecord({ eventId: 'spoof-payload', prompt: 'CANARY_PROMPT', arguments: 'CANARY_ARGUMENTS', result: 'CANARY_RESULT' }),
         traceRecord({ eventId: 'spoof-label', toolLabel: 'CANARY_TOOL_LABEL' }),
+        traceRecord({ eventId: 'spoof-ack', phase: 'cli_receipt', callId: 'call-b', cliReceipt: 'observed', providerAck: 'observed' }),
         traceRecord({ eventId: 'spoof-thread', threadId: 'thread_2_2' }),
         traceRecord({ eventId: 'spoof-id', runId: 'run/unsafe' }),
         '{"type":"chat_stall_trace","schemaVersion":1,"prompt":"CANARY_MALFORMED"',
@@ -111,7 +114,7 @@ describe('search_conversation_logs chat-stall trace mode', () => {
       ]);
       expect(diagnostic.timeline.map((event: any) => event.eventId)).toEqual([
         digest('run-a-enter', 64), digest('call-a-start', 64), digest('call-b-start', 64), digest('call-b-receipt', 64),
-        digest('run-a-clear', 64), digest('run-b-enter', 64), digest('run-b-clear', 64),
+        digest('call-a-result-sent', 64), digest('run-a-clear', 64), digest('run-b-enter', 64), digest('run-b-clear', 64),
       ]);
       const cliReceipt = diagnostic.timeline.find((event: any) => event.eventId === digest('call-b-receipt', 64));
       expect(cliReceipt).toMatchObject({
@@ -120,9 +123,13 @@ describe('search_conversation_logs chat-stall trace mode', () => {
       expect(Object.keys(cliReceipt).sort()).toEqual([
         'callId', 'cliReceipt', 'clientRunId', 'eventId', 'phase', 'providerAck', 'runId', 'threadId', 'ts',
       ]);
-      expect(diagnostic.timeline.every((event: any) => event.threadId === 'thread_1_1')).toBe(true);
+      expect(diagnostic.timeline.every((event: any) => event.threadId === digest('thread_1_1', 64))).toBe(true);
       expect(diagnostic.timeline.some((event: any) => 'toolLabel' in event || 'prompt' in event || 'arguments' in event || 'result' in event)).toBe(false);
       expect(result.responseString).not.toMatch(/CANARY_/);
+      expect(result.responseString).not.toContain('thread_1_1');
+      expect(diagnostic.timeline.every((event: any) => [event.threadId, event.eventId, event.runId, event.callId]
+        .filter((id: unknown) => id !== undefined && id !== null)
+        .every((id: unknown) => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)))).toBe(true);
     } finally {
       fixture.dispose();
     }
@@ -168,7 +175,51 @@ describe('search_conversation_logs chat-stall trace mode', () => {
       const result = await fixture.worker.run({ diagnostic_mode: 'chat_stall_trace' });
       const diagnostic = JSON.parse(result.responseString);
       expect(diagnostic.episodes).toHaveLength(2);
-      expect(diagnostic.episodes.map((episode: any) => episode.threadId).sort()).toEqual(['thread_1_1', 'thread_2_2']);
+      expect(diagnostic.episodes.map((episode: any) => episode.threadId).sort()).toEqual([
+        digest('thread_1_1', 64), digest('thread_2_2', 64),
+      ]);
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it('binds UUID-backed JSONL filenames using case-preserving canonical identities', async() => {
+    // risk: attribution — logger filename sanitization preserves UUID case, so the stored thread digest must hash that exact canonical identity.
+    const fixture = new ConversationLogsFixture();
+    const uuid = '550E8400-E29B-41D4-A716-446655440000';
+    try {
+      fixture.writeThreadLog(uuid, [traceRecord({
+        eventId: 'uuid-enter', threadId: uuid, phase: 'stall_enter', indicator: 'bubble', transition: 'entered',
+      })]);
+
+      const result = await fixture.worker.run({ thread_id: uuid, diagnostic_mode: 'chat_stall_trace' });
+      const diagnostic = JSON.parse(result.responseString);
+      expect(diagnostic.timeline).toEqual([
+        expect.objectContaining({ threadId: digest(uuid, 64), eventId: digest('uuid-enter', 64) }),
+      ]);
+      expect(result.responseString).not.toContain(uuid);
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it('allows unknown run/call IDs to remain absent while retaining required digested thread/event IDs', async() => {
+    // risk: privacy — unknown identifiers must stay absent rather than being reconstructed or replaced with raw IDs.
+    const fixture = new ConversationLogsFixture();
+    try {
+      const row = traceRecord({ eventId: 'unknown-run', phase: 'stall_enter', indicator: 'glow', transition: 'entered' });
+      delete row.runId;
+      delete row.clientRunId;
+      delete row.callId;
+      fixture.writeThreadLog('thread_1_1', [row]);
+
+      const result = await fixture.worker.run({ thread_id: 'thread_1_1', diagnostic_mode: 'chat_stall_trace' });
+      const diagnostic = JSON.parse(result.responseString);
+      expect(diagnostic.episodes).toEqual([
+        expect.objectContaining({ eventId: digest('unknown-run'), threadId: digest('thread_1_1'), indicator: 'glow' }),
+      ]);
+      expect(diagnostic.episodes[0]).not.toHaveProperty('runId');
+      expect(diagnostic.episodes[0]).not.toHaveProperty('clientRunId');
     } finally {
       fixture.dispose();
     }
