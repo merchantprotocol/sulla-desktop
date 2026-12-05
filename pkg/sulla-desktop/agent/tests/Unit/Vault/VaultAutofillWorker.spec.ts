@@ -234,7 +234,7 @@ describe('VaultAutofillWorker', () => {
   });
 
   // risk: sign-in and credential egress
-  it('fills with autofill access and returns only filled, safe account name, and origin', async() => {
+  it('fills with autofill access and tells the caller how to continue in a restricted tab', async() => {
     const { worker, tabs, broker } = createWorker();
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test/' });
@@ -242,6 +242,7 @@ describe('VaultAutofillWorker', () => {
     expect(result.successBoolean).toBe(true);
     expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
     expect(result.responseString).toContain('filled=true');
+    expect(result.responseString).toMatch(/restricted.*Continue.*new tab/);
     expect(result.responseString).not.toContain(username);
     expect(result.responseString).not.toContain(password);
     const logOutput = JSON.stringify([loggingMock.log.mock.calls, loggingMock.warn.mock.calls, loggingMock.error.mock.calls]);

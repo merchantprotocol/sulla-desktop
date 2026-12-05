@@ -249,9 +249,12 @@ export class VaultAutofillWorker extends BaseTool {
   ): VaultAutofillToolResponse {
     const result = { filled, accountName, origin };
     const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
+    const nextStep = filled
+      ? ' This tab stays restricted after sign-in: use its listed buttons (e.g. Continue) to finish, then open the site in a new tab to keep working.'
+      : '';
     return {
       successBoolean: filled,
-      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }`,
+      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ nextStep }`,
       result: reason ? { ...result, reason } : result,
       // Callers (ToolExecutor, the relay tunnel) show error text first; the structured result is not readable there.
       ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin) }),
