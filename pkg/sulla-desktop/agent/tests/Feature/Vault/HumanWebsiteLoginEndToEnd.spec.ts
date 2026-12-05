@@ -784,11 +784,10 @@ describe.sequential('human-created website Login agent access with real vault cr
 
   it('refuses linked human website Logins when the effective policy is not an autofill grant (N11)', async() => {
     const wired = wire();
-    const cases: Array<{ id: string; policy: LoginPolicy; missingDatabaseField?: 'agents' | 'level' }> = [
+    const cases: Array<{ id: string; policy: LoginPolicy; missingDatabaseField?: 'level' }> = [
       { id: 'linked-metadata-only', policy: policy({ level: 'metadata' }) },
       { id: 'linked-named-other', policy: policy({ agents: [OTHER_AGENT_ID] }) },
       { id: 'linked-expired', policy: policy({ expiresAt: '2000-01-01T00:00:00.000Z' }) },
-      { id: 'linked-missing-agents', policy: policy(), missingDatabaseField: 'agents' },
       { id: 'linked-missing-level', policy: policy(), missingDatabaseField: 'level' },
     ];
 

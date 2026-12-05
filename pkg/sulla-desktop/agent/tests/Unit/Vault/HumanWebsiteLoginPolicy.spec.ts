@@ -27,16 +27,28 @@ describe('human website-login routing policy', () => {
     expect(access.levelForListingFromCopies(proposed, held, 'qa-agent')).toBe('none');
   });
 
-  it('fails closed for a missing agent list and rejects a present malformed list', () => {
+  it('allows a legacy absent agent list without overriding a restriction in either copy', () => {
     const legacy = { mode: 'agents', level: 'autofill', sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
+    const restricted = policy({ agents: ['other-agent'] });
+    const origin = 'https://bank.example.test';
 
-    expect(access.levelForListing(legacy, 'qa-agent')).toBe('none');
-    expect(access.levelForListing({ ...legacy, agents: 'qa-agent' }, 'qa-agent')).toBe('none');
+    expect(access.levelForListing(legacy, 'qa-agent')).toBe('autofill');
+    expect(access.levelForFillFromCopies(legacy, legacy, 'qa-agent', origin)).toBe('autofill');
+    for (const [database, encrypted] of [[legacy, restricted], [restricted, legacy]]) {
+      expect(access.levelForListingFromCopies(database, encrypted, 'qa-agent')).toBe('none');
+      expect(access.levelForFillFromCopies(database, encrypted, 'qa-agent', origin)).toBe('none');
+    }
+    for (const agents of ['qa-agent', null, undefined, [false]]) {
+      const malformed = { ...legacy, agents };
+      expect(access.levelForListingFromCopies(legacy, malformed, 'qa-agent')).toBe('none');
+      expect(access.levelForFillFromCopies(malformed, legacy, 'qa-agent', origin)).toBe('none');
+    }
   });
 
-  it('fails closed when a human-item policy is missing its level', () => {
-    const missingLevel = { mode: 'agents', agents: [], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
+  it('fails closed when a human-item policy is missing its level or has an invalid mode', () => {
+    const missingLevel = { mode: 'agents', sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
     expect(access.levelForListing(missingLevel, 'qa-agent')).toBe('none');
+    expect(access.levelForListing({ ...missingLevel, mode: 'unknown', level: 'autofill' }, 'qa-agent')).toBe('none');
   });
 
   it('never lets a saved HTTPS origin downgrade to HTTP, while allowing an upgrade', () => {

@@ -752,6 +752,19 @@ describe('human-owned website Login items', () => {
     await expect(prepare(new URL(HUMAN_SITE).origin)).resolves.toMatchObject({ version: 1 });
   });
 
+  it('lists and autofills a legacy login when both policies omit agents (R5-06)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const { agents: _agents, ...legacyPolicy } = policy();
+    const accountId = plant(store, HUMAN_ITEM_ID, { policy: legacyPolicy });
+    const wired = wire(store);
+
+    const listed = await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID);
+    expect.soft(listed.responseString).toContain(`account_id: ${ accountId }`);
+    const filled = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, accountId);
+    expect.soft(filled.result.result).toMatchObject({ filled: true });
+    expect(filled.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+  });
+
   it('scopes human account properties to the allowed agent and never uses a human handle as the active default', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, HUMAN_ITEM_ID, { policy: policy({ agents: [CREATOR_AGENT_ID] }), name: 'Private human login' });

@@ -27,8 +27,9 @@ export class HumanWebsiteLoginPolicy {
       }
     }
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
-    const candidatePolicy = candidate as Record<string, unknown>;
-    const policy = { ...candidatePolicy };
+    const policy = { ...candidate as Record<string, unknown> };
+    // Legacy items can omit the list. A present malformed list is not a legacy grant.
+    if (!Object.hasOwn(candidate, 'agents')) policy.agents = [];
     if ((policy.mode !== 'agents' && policy.mode !== 'only_me') ||
         (policy.level !== 'metadata' && policy.level !== 'autofill' && policy.level !== 'full') ||
         !Array.isArray(policy.agents) || !policy.agents.every(agent => typeof agent === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(agent)) ||
