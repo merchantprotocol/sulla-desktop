@@ -21,6 +21,8 @@ export interface ActivateWorkflowInput {
   executionScope?: { taskId: string; generation: number };
   /** Deterministic execution identity supplied by a trusted dispatcher. */
   executionId?: string;
+  /** Stable scheduled slot shared with the container manager to prevent handoff duplicates. */
+  triggerKey?: string;
   /**
    * True = resume the most recent checkpoint for this workflow. Mutually
    * exclusive with `resumeExecutionId` (which targets a specific prior run).
@@ -46,7 +48,7 @@ export interface ActivateWorkflowInput {
 
 export interface ActivateWorkflowResult {
   ok:             boolean;
-  skipped?:       'preflight_empty' | 'already_active';
+  skipped?:       'preflight_empty' | 'already_active' | 'duplicate_schedule_slot';
   /** JSON-ready string for the caller to surface to the model. */
   responseString: string;
 }
@@ -229,17 +231,18 @@ export async function activateWorkflowOnState(
   const singleton = isSingletonWorkflow(definition);
   // `supersedesExecutionId`: the interrupted run this admission resumes. It is
   // settled in the admission transaction so it can't block its own resume.
-  const admit = async(playbook: WorkflowPlaybookState, supersedesExecutionId?: string): Promise<void> => {
+  const admit = async(playbook: WorkflowPlaybookState, supersedesExecutionId?: string): Promise<{ admitted: boolean; executionId: string }> => {
     if (playbook.definition.id !== definition.id) throw new Error('Checkpoint belongs to another workflow.');
     // Preserve current admission config even for checkpoints saved before it existed.
     playbook.definition = { ...playbook.definition, maxConcurrentRuns };
     const { WorkflowExecutionModel } = await import('../../database/models/WorkflowExecutionModel');
-    await WorkflowExecutionModel.admit({
+    return WorkflowExecutionModel.admit({
       executionId: playbook.executionId, workflowId: definition.id,
       workflowName: definition.name, workflowSlug: workflowId,
       autoRestart: singleton ? false : (definition.auto_restart !== false),
       triggerInput: message,
       scopeTaskId: executionScope?.taskId, scopeGeneration: executionScope?.generation,
+      triggerKey: input.triggerKey,
     }, { maxConcurrentRuns, supersedesExecutionId });
   };
 
@@ -423,7 +426,14 @@ export async function activateWorkflowOnState(
     const playbook = createPlaybookState(definition, message);
     if (input.executionId) playbook.executionId = input.executionId;
 
-    await admit(playbook);
+    const admission = await admit(playbook);
+    if (!admission.admitted) {
+      return {
+        ok:             false,
+        skipped:        'duplicate_schedule_slot',
+        responseString: `Scheduled slot was already claimed by execution ${ admission.executionId }; no duplicate run was started.`,
+      };
+    }
     state.metadata.activeWorkflow = playbook;
 
     // Verify state propagation

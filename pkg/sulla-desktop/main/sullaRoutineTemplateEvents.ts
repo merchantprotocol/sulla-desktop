@@ -631,7 +631,7 @@ export interface RoutineExecutionResult {
   executionId:          string;
   /** Durable playbook execution id used by checkpoints and workflow_executions. */
   playbookExecutionId?: string;
-  skipped?:             'preflight_empty' | 'already_active';
+  skipped?:             'preflight_empty' | 'already_active' | 'duplicate_schedule_slot';
   workflowId:           string;
 }
 
@@ -656,6 +656,8 @@ export interface RoutineExecutionOptions {
   executionScope?:     { taskId: string; generation: number };
   /** Deterministic playbook execution id for idempotent dispatch. */
   executionId?:        string;
+  /** Durable scheduled-slot key shared with the container manager and fallback scheduler. */
+  triggerKey?:         string;
   /** Optional lifecycle callback for trusted in-process dispatchers. */
   onStarted?:          (executionId: string) => void | Promise<void>;
   onSettled?:          (result: { executionId: string; status: 'completed' | 'failed'; error?: string; outcome?: unknown }) => void | Promise<void>;
@@ -683,9 +685,13 @@ export async function executeRoutine(
       if (await manager.isHealthy(true)) {
         const launched: any = options?.resumeExecutionId
           ? await manager.request('POST', `/v1/runs/${ encodeURIComponent(options.resumeExecutionId) }/resume`, {})
-          : await manager.startRun({ workflowId, message: triggerPayload ?? '' });
+          : await manager.startRun({ workflowId, message: triggerPayload ?? '', ...(options?.triggerKey ? { triggerKey: options.triggerKey } : {}) });
         await options?.onStarted?.(launched.executionId);
-        return { workflowId, executionId: launched.executionId };
+        return {
+          workflowId,
+          executionId: launched.executionId,
+          ...(launched.deduplicated ? { skipped: 'duplicate_schedule_slot' as const } : {}),
+        };
       }
       manager.logFallback('Run button execution');
     } catch (error) {
@@ -772,6 +778,7 @@ async function executeRoutineInternal(
         definitionSnapshot: options?.definitionSnapshot,
         executionScope:     options?.executionScope,
         executionId:        options?.executionId,
+        triggerKey:         options?.triggerKey,
         allowConcurrent:    options?.allowConcurrent,
       });
     } catch (error) {

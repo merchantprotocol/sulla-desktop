@@ -11,7 +11,7 @@
  *   - trigger       → the trigger node in the workflow definition
  *   - next run      → the live scheduler's next invocation, or the schedule
  *                     trigger's cron under the manager's rules (same
- *                     buildCronExpression, empty timezone = UTC)
+ *                     buildCronExpression and timezone policy)
  *   - runs on       → workflows.location, plus this machine's hostname
  *
  * Runs of `server` workflows execute on the server's manager and land in its
@@ -23,6 +23,7 @@ import os from 'node:os';
 import parser from 'cron-parser';
 
 import { buildCronExpression, getWorkflowSchedulerService } from '@pkg/agent/services/WorkflowSchedulerService';
+import { WorkflowSchedulePolicy } from '../../../packages/workflow-engine/src/WorkflowSchedule';
 
 export type RunOutcome = 'ok' | 'failed' | 'running' | 'stopped';
 
@@ -162,14 +163,16 @@ export function describeTrigger(nodes: unknown): { trigger: WorkflowTriggerInfo;
 /** Earliest next fire across a workflow's schedule nodes, mirroring how the schedulers arm them. */
 export function nextScheduledFire(nodes: unknown, defaultTz: string, now = new Date()): string | null {
   let earliest: Date | null = null;
+  const schedulePolicy = new WorkflowSchedulePolicy();
   for (const node of triggerNodes(nodes)) {
     if (node.data.subtype !== 'schedule') continue;
     const config = node.data.config ?? {};
     const cron = buildCronExpression(config);
     if (!cron) continue;
     try {
-      const tz = String(config.timezone ?? '').trim() || defaultTz;
-      const next = parser.parseExpression(cron, { tz, currentDate: now }).next().toDate();
+      const { timezone } = schedulePolicy.resolveTimezone(config, defaultTz);
+      if (!timezone) continue;
+      const next = parser.parseExpression(cron, { tz: timezone, currentDate: now }).next().toDate();
       if (!earliest || next < earliest) earliest = next;
     } catch { /* invalid cron or tz never arms either */ }
   }
@@ -192,7 +195,7 @@ async function scheduleContext(): Promise<{ defaultTz: (location: string) => str
   }
 
   // The manager container defaults an empty timezone to UTC; the in-process
-  // scheduler defaults to the system zone.
+  // scheduler defaults to the system zone. Server-owned workflows retain UTC.
   return { defaultTz: location => (managerOwns || location === 'server' ? 'UTC' : systemTz), armed };
 }
 

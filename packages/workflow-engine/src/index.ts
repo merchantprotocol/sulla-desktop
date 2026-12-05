@@ -10,4 +10,5 @@ export {
   type WorkflowPlaybookStatus,
 } from './types.js';
 export * from './WorkflowPlaybook.js';
+export * from './WorkflowSchedule.js';
 export * from './workflowConcurrency.js';

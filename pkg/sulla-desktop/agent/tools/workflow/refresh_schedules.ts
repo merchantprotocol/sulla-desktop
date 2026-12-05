@@ -16,10 +16,15 @@ export class RefreshSchedulesWorker extends BaseTool {
       const { getWorkflowManagerClient } = await import('../../services/WorkflowManagerClient');
       const manager = getWorkflowManagerClient();
       if (await manager.isHealthy(true)) {
-        const result = await manager.request<{ schedules: any[] }>('POST', '/v1/schedules/refresh', {});
+        const result = await manager.request<{ schedules: any[]; invalidSchedules?: any[] }>('POST', '/v1/schedules/refresh', {});
+        const lines = [
+          `Workflow manager refreshed — ${ result.schedules.length } schedule trigger(s) armed:`,
+          ...result.schedules.map(job => `  • ${ job.workflowName } — cron "${ job.cronExpression }" ${ job.timezone } — next: ${ job.nextInvocation ?? 'none' }`),
+          ...(result.invalidSchedules ?? []).map(job => `  ⚠ ${ job.workflowName } (${ job.nodeId }) — ${ job.diagnostic }`),
+        ];
         return {
           successBoolean: true,
-          responseString: `Workflow manager refreshed — ${ result.schedules.length } schedule trigger(s) armed:\n${ result.schedules.map(job => `  • ${ job.workflowName } — cron "${ job.cronExpression }" ${ job.timezone } — next: ${ job.nextInvocation ?? 'none' }`).join('\n') }`,
+          responseString: lines.join('\n'),
         };
       }
       manager.logFallback('schedule refresh');
@@ -44,8 +49,9 @@ export class RefreshSchedulesWorker extends BaseTool {
     }
 
     const jobs = scheduler.getScheduledJobs();
+    const invalidSchedules = scheduler.getInvalidSchedules();
 
-    if (jobs.length === 0) {
+    if (jobs.length === 0 && invalidSchedules.length === 0) {
       return {
         successBoolean: true,
         responseString: 'Scheduler refreshed — 0 schedule triggers armed. (Only enabled production workflows with a trigger/schedule node are scanned.)',
@@ -53,6 +59,7 @@ export class RefreshSchedulesWorker extends BaseTool {
     }
 
     const lines = jobs.map(j => `  • ${ j.workflowName } — cron "${ j.cronExpression }" ${ j.timezone } — next: ${ j.nextInvocation ?? 'none' }`);
+    lines.push(...invalidSchedules.map(schedule => `  ⚠ ${ schedule.workflowName } (${ schedule.nodeId }) — ${ schedule.diagnostic }`));
 
     return {
       successBoolean: true,

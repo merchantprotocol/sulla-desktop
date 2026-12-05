@@ -104,10 +104,12 @@ export class SetWorkflowStatusWorker extends BaseTool {
 
       await scheduler.refresh();
       const jobs = scheduler.getScheduledJobs().filter(j => j.workflowId === target.id);
+      const invalid = scheduler.getInvalidSchedules().filter(schedule => schedule.workflowId === target.id);
 
       armedLine = jobs.length > 0
         ? jobs.map(j => `  armed: cron "${ j.cronExpression }" ${ j.timezone } — next: ${ j.nextInvocation ?? 'none' }`).join('\n')
         : '  armed: no schedule trigger active for this workflow (not production+enabled, or no schedule node)';
+      if (invalid.length) armedLine = [armedLine, ...invalid.map(schedule => `  ⚠ ${ schedule.diagnostic }`)].join('\n');
     } catch (err) {
       armedLine = `  ⚠ scheduler refresh failed: ${ (err as Error).message }`;
     }
