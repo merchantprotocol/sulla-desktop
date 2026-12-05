@@ -308,4 +308,29 @@ describe('For You decision behavior', () => {
       window.removeEventListener('chat:jump-to-message', jumped);
     }
   });
+
+  it('resolves a caller-owned approval when the fallback store has no loaded record', async() => {
+    const record = question('decide-owned-approval', {
+      conversationId: 'decide-thread',
+      kind: 'approval',
+      status: 'pending',
+      expiresAt: Date.now() + 60_000,
+      questions: undefined,
+    });
+    let store!: ChatDecisionStore;
+    const component = defineComponent({
+      setup() {
+        store = ChatDecisions.useChatDecisions();
+        return () => h('div');
+      },
+    });
+    const wrapper = mount(component);
+    mounted.push(wrapper);
+    await flushPromises();
+
+    expect(store.decisions.value).toEqual([]);
+    await store.resolve(record, 'approved');
+
+    expect(f.invoke.mock.calls.filter(([name]) => name === 'decisions:resolve')).toHaveLength(1);
+  });
 });

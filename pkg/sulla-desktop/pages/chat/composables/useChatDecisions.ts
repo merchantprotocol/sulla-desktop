@@ -185,12 +185,12 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
       if (inFlight.has(record.id)) throw new Error('This request is already being saved.');
       if (unverified.has(record.id)) throw new Error('This request has not been verified. Refresh before trying again.');
       // Judge a For You card as displayed; only transcript-only cards use merged history.
-      const current = presented.value.find(item => item.id === record.id) ?? inlineRecords.value.get(record.id);
-      const answerable = current && (action === 'answered'
+      const current = presented.value.find(item => item.id === record.id) ?? inlineRecords.value.get(record.id) ?? record;
+      const answerable = action === 'answered'
         ? DecisionAttention.acceptsHumanAnswer(current, now.value)
         : action === 'dismiss'
           ? DecisionAttention.canDismiss(current, now.value)
-          : DecisionAttention.humanActionable(current, now.value));
+          : DecisionAttention.humanActionable(current, now.value);
       if (!answerable) throw new Error('This request is no longer available for this action.');
       inFlight.set(record.id, token);
       actionErrors.delete(record.id);
