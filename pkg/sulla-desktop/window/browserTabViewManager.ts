@@ -562,7 +562,11 @@ export class BrowserTabViewManager {
 
     if (wc) {
       wc.loadURL(url).catch((err) => {
-        console.error(`[BrowserTabView] navigateTo failed for tabId=${ tabId }:`, err);
+        if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
+          console.warn('[BrowserTabView] credential-filled-navigation-failed');
+        } else {
+          console.error(`[BrowserTabView] navigateTo failed for tabId=${ tabId }:`, err);
+        }
       });
     }
   }
@@ -1099,6 +1103,10 @@ export class BrowserTabViewManager {
     try {
       return await wc.executeJavaScript(code, true);
     } catch (err) {
+      if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
+        console.warn('[BrowserTabView] credential-filled-script-failed');
+        return undefined;
+      }
       const message = err instanceof Error ? err.message : String(err);
 
       console.error(`[BrowserTabViewManager] executeJavaScript failed for tab ${ tabId }: ${ message }`);
@@ -1170,7 +1178,11 @@ export class BrowserTabViewManager {
 
     if (wc) {
       wc.loadURL(originalUrl).catch((err) => {
-        console.error(`[BrowserTabView] acceptCertificate reload failed:`, err);
+        if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
+          console.warn('[BrowserTabView] credential-filled-certificate-reload-failed');
+        } else {
+          console.error('[BrowserTabView] acceptCertificate reload failed:', err);
+        }
       });
     }
   }
@@ -1771,7 +1783,11 @@ export class BrowserTabViewManager {
       const script = buildContextMenuInjection(ctx);
 
       wc.executeJavaScript(script, true).catch((err) => {
-        console.error('[BrowserTabView] context menu injection failed:', err);
+        if (credentialGuard.isCredentialFillTainted()) {
+          console.warn('[BrowserTabView] credential-filled-context-menu-injection-failed');
+        } else {
+          console.error('[BrowserTabView] context menu injection failed:', err);
+        }
       });
     });
 
@@ -1847,7 +1863,7 @@ export class BrowserTabViewManager {
           break;
 
         default:
-          console.warn(`[BrowserTabView] Unknown context menu action: ${ action }`);
+          console.warn('[BrowserTabView] unknown-context-menu-action');
         }
       });
     });
@@ -1874,7 +1890,11 @@ export class BrowserTabViewManager {
 
       wc.loadURL(`data:text/html;charset=utf-8,${ encodeURIComponent(certPage) }`).catch(() => {});
       this.failedUrls.set(tabId, url);
-      console.warn(`[BrowserTabView] certificate-error tabId=${ tabId } error=${ error } url=${ redactUrl(url) }`);
+      if (credentialGuard.isCredentialFillTainted()) {
+        console.warn('[BrowserTabView] credential-filled-certificate-error');
+      } else {
+        console.warn(`[BrowserTabView] certificate-error tabId=${ tabId } error=${ error } url=${ redactUrl(url) }`);
+      }
     });
 
     // Intercept the "Proceed anyway" action from the certificate warning page.
@@ -1974,7 +1994,11 @@ export class BrowserTabViewManager {
       const errorPage = buildErrorPage(validatedURL, errorCode, errorDescription);
 
       wc.loadURL(`data:text/html;charset=utf-8,${ encodeURIComponent(errorPage) }`).catch(() => {});
-      console.warn(`[BrowserTabView] did-fail-load tabId=${ tabId } code=${ errorCode } desc=${ errorDescription } url=${ redactUrl(validatedURL) }`);
+      if (credentialGuard.isCredentialFillTainted()) {
+        console.warn('[BrowserTabView] credential-filled-load-failed');
+      } else {
+        console.warn(`[BrowserTabView] did-fail-load tabId=${ tabId } code=${ errorCode } desc=${ errorDescription } url=${ redactUrl(validatedURL) }`);
+      }
 
       // Start polling — check every 5 seconds if the site is back up
       this.startRetry(tabId, validatedURL);

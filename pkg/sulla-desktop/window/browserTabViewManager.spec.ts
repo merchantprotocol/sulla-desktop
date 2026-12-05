@@ -260,6 +260,45 @@ describe('BrowserTabViewManager window ownership', () => {
     }
   });
 
+  it('logs fixed failure codes with no reflected URL, error or menu action (R6-05)', async() => {
+    const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send: vi.fn() } };
+    const marker = 'synthetic-failure-reflection';
+    const url = `https://example.test/${ marker }`;
+    const webContents = Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      mainFrame: {},
+      setWindowOpenHandler: vi.fn(),
+      getURL: () => url,
+      loadURL: vi.fn(async() => {}),
+      executeJavaScript: vi.fn(async() => {}),
+      navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+    });
+    const view = { webContents };
+    const manager = managerWith('credential-failure', view, owner);
+    manager.failedUrls = new Map();
+    manager.acceptedCertHosts = new Set();
+    manager.startRetry = vi.fn();
+    manager.attachListeners('credential-failure', view);
+    const warn = vi.spyOn(Logging.sulla, 'warn').mockImplementation(() => {});
+    try {
+      CredentialFilledDocumentGuard.forWebContents(webContents as any).markCredentialFilled();
+      webContents.emit('certificate-error', {}, url, marker, {}, vi.fn());
+      webContents.emit('did-fail-load', {}, -2, marker, url, true);
+      webContents.emit('context-menu', {}, {});
+      webContents.ipc.emit('browser-tab-view:bridge-event', { senderFrame: webContents.mainFrame }, {
+        type: 'context-menu-action', data: { action: marker },
+      });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(warn.mock.calls).toEqual([
+        ['[BrowserTabView] credential-filled-certificate-error'],
+        ['[BrowserTabView] credential-filled-load-failed'],
+        ['[BrowserTabView] unknown-context-menu-action'],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('emits only origin and a fixed title to renderer history after credential-filled navigation (V15)', () => {
     const send = vi.fn();
     const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send } };
