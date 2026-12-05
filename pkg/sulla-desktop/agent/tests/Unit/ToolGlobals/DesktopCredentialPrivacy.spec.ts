@@ -114,6 +114,20 @@ describe('native desktop credential privacy', () => {
     expect(edge.runCommand.mock.calls.map(([, args]) => args[2])).toContain('snapshot');
   });
 
+  it.each(['stdout', 'stderr'])('never publishes malformed helper %s in a desktop response', async(stream) => {
+    const { call } = setup();
+    edge.runCommand.mockResolvedValue({ stdout: '', stderr: '', [stream]: '{ truncated ' + marker, exitCode: 1 });
+
+    expect(await call('list_windows', {})).toEqual({
+      successBoolean: false,
+      responseString: 'agent-desktop returned an invalid response.',
+    });
+    expect(await call('app', { app: 'Calculator', action: 'minimize' })).toEqual({
+      successBoolean: false,
+      responseString: 'agent-desktop returned an invalid response.',
+    });
+  });
+
   it.each([alias, 'Calculator'].flatMap(app => [false, true].map(racesFill => ({ app, racesFill }))))('only writes pixels after authorization ($app, fill during capture: $racesFill)', async({ app, racesFill }) => {
     const { call, guard, page } = setup();
     const defaultHelper = edge.runCommand.getMockImplementation()!;

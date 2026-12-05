@@ -60,11 +60,13 @@ async function audit(tool: string, app: string | undefined, action: string, succ
 
 async function run(args: string[], timeoutMs = 15_000, maxOutputChars = 500_000): Promise<{ response: ToolResponse; parsed?: any }> {
   const result = await runCommand(binaryPath(), ['--session', SESSION, ...args], { timeoutMs, maxOutputChars });
-  const raw = result.stdout.trim() || result.stderr.trim();
   if (result.exitCode === 127) return { response: { successBoolean: false, responseString: 'agent-desktop is unavailable. Install it on PATH or restore the bundled binary.' } };
   let parsed: any;
-  try { parsed = JSON.parse(raw); } catch { return { response: { successBoolean: false, responseString: raw || `agent-desktop exited ${ result.exitCode }.` } }; }
-  return { response: { successBoolean: parsed.ok === true, responseString: JSON.stringify(parsed) }, parsed };
+  try { parsed = JSON.parse(result.stdout); } catch { /* Never forward unstructured helper output. */ }
+  if (typeof parsed?.ok !== 'boolean') {
+    return { response: { successBoolean: false, responseString: 'agent-desktop returned an invalid response.' } };
+  }
+  return { response: { successBoolean: parsed.ok, responseString: JSON.stringify(parsed) }, parsed };
 }
 
 export class DesktopWorker extends BaseTool {

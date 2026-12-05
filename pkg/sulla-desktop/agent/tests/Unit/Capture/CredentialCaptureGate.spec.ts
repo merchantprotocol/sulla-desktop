@@ -9,6 +9,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { ListScreensWorker } from '../../../tools/capture/list_screens';
 import { ScreenshotWorker } from '../../../tools/capture/screenshot';
 import { RecorderStartWorker } from '../../../tools/capture/recorder_start';
 import { CredentialFilledBrowserSurfaces } from '../../../../main/browserTabs/CredentialFilledBrowserSurfaces';
@@ -121,6 +122,35 @@ describe('credential capture interlock', () => {
     expect(result.successBoolean).toBe(false);
     expect(result).not.toHaveProperty('screenshot');
     expect(readdirSync(edge.home)).toEqual([]);
+  });
+
+  it.each(['before', 'during'])('returns only fixed source labels when a fill occurs %s enumeration', async(when) => {
+    const items = [
+      { id: 'screen:7', name: 'Synthetic display title' },
+      { id: 'window:9', name: 'Synthetic window title' },
+      { id: 'screen:15', name: 'Second synthetic display title' },
+    ];
+    let complete!: (value: typeof items) => void;
+    edge.getSources.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const worker = new ListScreensWorker();
+
+    const tab = when === 'before' ? fillTab() : null;
+    const pending = worker['_validatedCall']({});
+    (tab ?? fillTab()).close();
+    complete(items);
+    expect(await pending).toEqual({
+      successBoolean: true,
+      responseString: [
+        '3 source(s):\n',
+        '- **screen:7** [screen] Screen 1',
+        '- **window:9** [window] Window',
+        '- **screen:15** [screen] Screen 2',
+      ].join('\n'),
+    });
+
+    edge.getSources.mockResolvedValueOnce(items);
+    const clean = await worker['_validatedCall']({});
+    for (const { name } of items) expect(clean.responseString).toContain(name);
   });
 
   function requestStudioSources() {
