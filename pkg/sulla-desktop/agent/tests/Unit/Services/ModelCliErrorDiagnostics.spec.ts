@@ -464,6 +464,24 @@ describe('public model CLI lifecycle diagnostics', () => {
     expect(JSON.stringify(recordChatStallTrace.mock.calls)).not.toContain('private-prompt');
   });
 
+  it('does not substitute the diagnostic-only id when canonical run attribution is absent', () => {
+    // risk: a generated diagnostic id is mistaken for the graph's canonical run id
+    const traces = new CapturedLifecycleTraceWriter();
+    const diagnostics = new ModelCliErrorDiagnostics(() => {}, () => 1_700_000_000_000, () => 'diagnostic-only-id', traces);
+    const run = diagnostics.start('codex', { metadata: {
+      conversationId: 'thread_10_stalltrace', clientRunId: 'client-run-10', isSubAgent: false,
+    } });
+    run.beginAttempt(1);
+    run.processStarted();
+    run.processExited('unknown');
+
+    expect(traces.records).toHaveLength(2);
+    expect(traces.records.every(record => record.threadId === 'thread_10_stalltrace')).toBe(true);
+    expect(traces.records.every(record => record.clientRunId === 'client-run-10')).toBe(true);
+    expect(traces.records.every(record => !Object.hasOwn(record, 'runId'))).toBe(true);
+    expect(JSON.stringify(traces.records)).not.toContain('diagnostic-only-id');
+  });
+
   it.each(['claude-code', 'codex', 'cursor', 'opencode'] as const)('%s records process retry and recovery from synthetic execution', async(cli) => {
     // risk: an adapter's public process loop can retry/recover without recording a safe correlated lifecycle, or persist prompt/stderr data
     const sink = new CapturedDiagnosticSink();

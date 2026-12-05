@@ -60,7 +60,7 @@ export type ModelCliLifecycleTracePhase =
 
 export interface ModelCliLifecycleTraceRecord {
   threadId: string;
-  runId: string;
+  runId?: string;
   clientRunId?: string;
   provider: ModelCliId;
   phase: ModelCliLifecycleTracePhase;
@@ -75,7 +75,7 @@ export interface ModelCliLifecycleTraceWriter {
 }
 
 export interface ModelCliLifecycleTraceLogger {
-  recordChatStallTrace?: (input: Record<string, unknown>, resolvedRunId?: unknown) => unknown;
+  recordChatStallTrace?: (input: ModelCliLifecycleTraceRecord, resolvedRunId?: unknown) => unknown;
 }
 
 /**
@@ -87,7 +87,7 @@ export class ConversationLoggerModelCliLifecycleTraceWriter implements ModelCliL
   constructor(
     private readonly resolveLogger: () => ModelCliLifecycleTraceLogger = () => {
       const { getConversationLogger } = require('../services/ConversationLogger');
-      return getConversationLogger();
+      return getConversationLogger() as unknown as ModelCliLifecycleTraceLogger;
     },
   ) {}
 
@@ -95,17 +95,7 @@ export class ConversationLoggerModelCliLifecycleTraceWriter implements ModelCliL
     try {
       const logger = this.resolveLogger();
       if (typeof logger.recordChatStallTrace !== 'function') return;
-      logger.recordChatStallTrace({
-        threadId: record.threadId,
-        runId: record.runId,
-        ...(record.clientRunId ? { clientRunId: record.clientRunId } : {}),
-        phase: record.phase,
-        source: record.source,
-        provider: record.provider,
-        ...(record.status ? { status: record.status } : {}),
-        ...(record.success !== undefined ? { success: record.success } : {}),
-        at: record.at,
-      }, record.runId);
+      logger.recordChatStallTrace(record, record.runId);
     } catch {
       // Trace writes are best-effort and must never affect model execution.
     }
@@ -131,15 +121,27 @@ export class ModelCliErrorDiagnostics {
     try { candidate = this.createRunId() } catch { candidate = '' }
     const runId = this.safeRunId(candidate) ?? randomUUID();
     const bridgeCorrelation = new ProviderBridgeRunCorrelation(state, runId);
-    const metadata = state && typeof state === 'object'
-      ? (state as { metadata?: { conversationId?: unknown; threadId?: unknown; clientRunId?: unknown; isSubAgent?: unknown } }).metadata
-      : undefined;
-    const threadId = typeof metadata?.conversationId === 'string' ? metadata.conversationId
-      : typeof metadata?.threadId === 'string' ? metadata.threadId : undefined;
-    const clientRunId = metadata?.isSubAgent === true || typeof metadata?.clientRunId !== 'string'
-      ? undefined
-      : metadata.clientRunId;
-    return new ModelCliDiagnosticRun(safeCli, runId, this.write, this.now, bridgeCorrelation, this.lifecycleTraceWriter, threadId, clientRunId);
+    let threadId: string | undefined;
+    let canonicalRunId: string | undefined;
+    let clientRunId: string | undefined;
+    try {
+      const traceState = state && typeof state === 'object'
+        ? state as {
+          __turnTiming?: { runId?: unknown };
+          metadata?: { conversationId?: unknown; threadId?: unknown; runId?: unknown; clientRunId?: unknown; isSubAgent?: unknown };
+        }
+        : undefined;
+      const metadata = traceState?.metadata;
+      threadId = typeof metadata?.conversationId === 'string' ? metadata.conversationId
+        : typeof metadata?.threadId === 'string' ? metadata.threadId : undefined;
+      canonicalRunId = this.safeRunId(traceState?.__turnTiming?.runId) ?? this.safeRunId(metadata?.runId);
+      clientRunId = metadata?.isSubAgent === true || typeof metadata?.clientRunId !== 'string'
+        ? undefined
+        : metadata.clientRunId;
+    } catch {
+      // An unusual state object must not prevent a CLI run from starting.
+    }
+    return new ModelCliDiagnosticRun(safeCli, runId, this.write, this.now, bridgeCorrelation, this.lifecycleTraceWriter, threadId, canonicalRunId, clientRunId);
   }
 
   private safeCli(value: unknown): ModelCliId {
@@ -178,6 +180,7 @@ export class ModelCliDiagnosticRun {
     readonly bridgeCorrelation: ProviderBridgeRunCorrelation,
     private readonly lifecycleTraceWriter?: ModelCliLifecycleTraceWriter,
     private readonly threadId?: string,
+    private readonly canonicalRunId?: string,
     private readonly clientRunId?: string,
   ) {}
 
@@ -319,11 +322,10 @@ export class ModelCliDiagnosticRun {
   ): void {
     if (!this.lifecycleTraceWriter || !this.threadId) return;
     const timestamp = this.safeTimestamp(fields.at ?? this.now());
-    const runId = this.bridgeCorrelation.getTimingContext().runId;
     try {
       this.lifecycleTraceWriter.record({
         threadId: this.threadId,
-        runId,
+        ...(this.canonicalRunId ? { runId: this.canonicalRunId } : {}),
         ...(this.clientRunId ? { clientRunId: this.clientRunId } : {}),
         provider: this.cli,
         phase,
