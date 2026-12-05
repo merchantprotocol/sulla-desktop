@@ -53,7 +53,9 @@ export class LateDecisionAnswerHandler {
   ) {}
 
   async handle(record: DecisionRecord, response: DecisionResponse): Promise<LateAnswerReceipt> {
-    if (response.action !== 'answered' || response.conversationId !== record.conversationId) throw new Error('Answer is not for this conversation');
+    if (record.kind !== 'question' || response.action !== 'answered' || response.id !== record.id || response.conversationId !== record.conversationId) {
+      throw new Error('Answer is not for this question');
+    }
     const answers = this.validateAnswers(record, response.answers);
     if (!answers) throw new Error('Answer could not be recorded.');
     const actor = record.answeredBy ?? { kind: 'human' as const };
@@ -64,7 +66,7 @@ export class LateDecisionAnswerHandler {
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
     const conversation = await this.conversations.find(record.conversationId);
     if (!conversation) {
-      return { settled: true, conversationId: record.conversationId, late: true, closed: true, reason: 'The original chat is no longer available. Your request is still here; dismiss it when you no longer need it.' };
+      return { settled: false, conversationId: record.conversationId, late: true, reason: 'The original chat is no longer available. The question was not closed.' };
     }
     if (actor.kind === 'human') {
       const askerJobId = jobId || asker?.jobId;
@@ -96,7 +98,7 @@ export class LateDecisionAnswerHandler {
       if (existing && ['queued', 'processing', 'delivered', 'unavailable', 'interrupted'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, { kind: 'human' }, answers)) {
         if (retainOnly && existing.answerDelivery === 'queued') {
           await this.decisions.markQuestionAnswerUnavailable?.(record.id, existing.answerAttempt, record.conversationId);
-        } else if (!retainOnly && ['queued', 'interrupted'].includes(existing.answerDelivery ?? '')) {
+        } else if (!retainOnly && existing.answerDelivery === 'interrupted') {
           await this.wakeAnswer(record);
         }
         return retainOnly
