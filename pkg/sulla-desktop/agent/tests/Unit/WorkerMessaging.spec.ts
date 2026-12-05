@@ -8,10 +8,12 @@ import { prepareWorkerTurnPrompt, WorkerPromptBuilder } from '../../tools/agents
 
 const queued = vi.hoisted(() => ({
   pendingMessagesForThread: vi.fn(async(_threadId: string, _expectedTarget?: any) => [] as any[]),
-  markMessagesDelivered: vi.fn(async() => undefined),
+  isTargetCurrent: vi.fn(async() => true),
+  markMessagesDelivered: vi.fn(async() => [] as string[]),
 }));
 vi.mock('../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {
   pendingMessagesForThread: queued.pendingMessagesForThread,
+  isTargetCurrent: queued.isTargetCurrent,
   markMessagesDelivered: queued.markMessagesDelivered,
 } }));
 
@@ -41,6 +43,7 @@ describe('WorkerPromptBuilder', () => {
   it('presents blocker parent status without marking it as orchestrator direction', async() => {
     // risk: recipient identity — only the exact parent task may consume and acknowledge its scoped blocker status.
     const status = '[Blocker update from worker] is blocked: need a choice';
+    queued.markMessagesDelivered.mockResolvedValueOnce(['status-1']);
     queued.pendingMessagesForThread.mockResolvedValueOnce([
       { id: 'status-1', jobId: 'parent-job', taskIndex: 0, message: status, messageKind: 'decision-fyi' },
       { id: 'sibling-status', jobId: 'sibling-job', taskIndex: 3, message: '[Blocker update from other worker] is blocked: wrong task', messageKind: 'decision-fyi' },
@@ -61,6 +64,7 @@ describe('WorkerPromptBuilder', () => {
 
   it('leaves a scoped blocker FYI pending without an exact task identity but preserves decision FYIs', async() => {
     // risk: recipient identity and authority — thread-only prompts cannot consume routine status, while real human FYIs keep their path.
+    queued.markMessagesDelivered.mockResolvedValueOnce(['approval-fyi']);
     queued.pendingMessagesForThread.mockResolvedValueOnce([
       { id: 'scoped-status', jobId: 'parent-job', taskIndex: 0, message: '[Blocker update from worker] is blocked: need a choice', messageKind: 'decision-fyi' },
       { id: 'approval-fyi', jobId: 'parent-job', taskIndex: 0, message: '[FYI from worker] awaiting human approval', messageKind: 'decision-fyi' },
@@ -71,5 +75,55 @@ describe('WorkerPromptBuilder', () => {
     expect(prompt).not.toContain('[Blocker update from worker]');
     expect(prompt).toContain('[FYI from worker] awaiting human approval');
     expect(queued.markMessagesDelivered).toHaveBeenCalledWith(['approval-fyi'], 'parent-thread', undefined);
+  });
+
+  it('delivers a receipt-confirmed routine FYI to a verified delegated tab without worker-only guidance', async() => {
+    // risk: recipient identity — a valid agent tab has delegated custody even when isSubAgent is false.
+    const identity = { jobId: 'tab-job', taskIndex: 2, threadId: 'tab-thread' };
+    const notice = '[Blocker update from worker] is blocked: waiting for a choice';
+    queued.pendingMessagesForThread.mockResolvedValueOnce([
+      { id: 'routine-fyi', jobId: identity.jobId, taskIndex: identity.taskIndex, message: notice, messageKind: 'decision-fyi' },
+    ]);
+    queued.markMessagesDelivered.mockResolvedValueOnce(['routine-fyi']);
+
+    const prompt = await prepareWorkerTurnPrompt({ metadata: { ...identity, isSubAgent: false } }, 'base prompt');
+
+    expect(queued.isTargetCurrent).toHaveBeenCalledWith(identity);
+    expect(queued.pendingMessagesForThread).toHaveBeenCalledWith(identity.threadId, identity);
+    expect(queued.markMessagesDelivered).toHaveBeenCalledWith(['routine-fyi'], identity.threadId, identity);
+    expect(prompt).toContain(notice);
+    expect(prompt).toContain('base prompt');
+    expect(prompt).not.toContain('Call report_progress');
+    expect(prompt).not.toContain('How your job works');
+  });
+
+  it('does not open a scoped mailbox for an unverified normal tab identity', async() => {
+    // risk: authority — stale or forged delegated metadata cannot open another task's mailbox.
+    const identity = { jobId: 'unverified-job', taskIndex: 1, threadId: 'unverified-thread' };
+    queued.isTargetCurrent.mockResolvedValueOnce(false);
+    queued.pendingMessagesForThread.mockClear();
+
+    const prompt = await prepareWorkerTurnPrompt({ metadata: { ...identity, isSubAgent: false } }, 'base prompt');
+
+    expect(prompt).toBe('base prompt');
+    expect(queued.isTargetCurrent).toHaveBeenCalledWith(identity);
+    expect(queued.pendingMessagesForThread).not.toHaveBeenCalled();
+  });
+
+  it('does not inject a scoped FYI when the read-to-receipt race rejects its stale identity', async() => {
+    // risk: stale routing — a task rebound after the read must not leak pre-read content into the next prompt.
+    const identity = { jobId: 'rebound-job', taskIndex: 0, threadId: 'old-tab-thread' };
+    const staleNotice = '[Blocker update from worker] is blocked: stale thread';
+    queued.pendingMessagesForThread.mockResolvedValueOnce([
+      { id: 'stale-fyi', jobId: identity.jobId, taskIndex: identity.taskIndex, message: staleNotice, messageKind: 'decision-fyi' },
+    ]);
+    // The conditional SQL receipt returns no claimed ID after the task rebinds.
+    queued.markMessagesDelivered.mockResolvedValueOnce([]);
+
+    const prompt = await prepareWorkerTurnPrompt({ metadata: { ...identity, isSubAgent: false } }, 'base prompt');
+
+    expect(queued.markMessagesDelivered).toHaveBeenCalledWith(['stale-fyi'], identity.threadId, identity);
+    expect(prompt).not.toContain(staleNotice);
+    expect(prompt).toContain('base prompt');
   });
 });

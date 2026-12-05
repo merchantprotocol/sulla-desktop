@@ -55,16 +55,36 @@ class QueuedWorkerMessagePresenter {
 
 /** Add worker guidance and durable queued messages at a CLI model-call boundary. */
 export async function prepareWorkerTurnPrompt(state: any, basePrompt: string): Promise<string> {
-  if (!state?.metadata?.isSubAgent) return basePrompt;
-  const workerGuidance = new WorkerPromptBuilder().build(state.metadata);
-  const threadId = typeof state.metadata.threadId === 'string' ? state.metadata.threadId : '';
-  if (!threadId) return `${ CHECKIN_GUIDANCE }\n\n${ REVIEW_GUIDANCE }\n\n${ workerGuidance }\n\n${ basePrompt }`;
-  const jobId = state.metadata.delegatedJobId;
-  const taskIndex = state.metadata.delegatedTaskIndex;
-  const expectedTarget = typeof jobId === 'string' && jobId.length > 0 &&
+  const metadata = state?.metadata ?? {};
+  const isSubAgent = Boolean(metadata.isSubAgent);
+  const threadId = typeof metadata.threadId === 'string' ? metadata.threadId : '';
+  const jobId = metadata.delegatedJobId;
+  const taskIndex = metadata.delegatedTaskIndex;
+  const candidateTarget = threadId && typeof jobId === 'string' && jobId.length > 0 &&
     Number.isInteger(taskIndex) && taskIndex >= 0
     ? { jobId, taskIndex, threadId }
     : undefined;
+
+  let verifiedTarget: AgentJobTaskIdentity | undefined;
+  if (candidateTarget) {
+    try {
+      const { AgentJobMessagingModel } = await import('../../database/models/AgentJobMessagingModel');
+      if (await AgentJobMessagingModel.isTargetCurrent(candidateTarget)) verifiedTarget = candidateTarget;
+    } catch (err) {
+      console.warn('[workerMessaging] delegated task verification failed; continuing with legacy worker behavior:', (err as Error).message);
+    }
+  }
+
+  // A normal agent tab is not an isSubAgent, but may still be the current,
+  // database-verified thread for a delegated task. Only that exact identity
+  // may consume its scoped mailbox. Keep legacy sub-agent behavior intact.
+  if (!isSubAgent && !verifiedTarget) return basePrompt;
+
+  const workerGuidance = isSubAgent ? new WorkerPromptBuilder().build(metadata) : '';
+  if (!threadId) {
+    return [isSubAgent ? CHECKIN_GUIDANCE : '', isSubAgent ? REVIEW_GUIDANCE : '', workerGuidance, basePrompt].filter(Boolean).join('\n\n');
+  }
+  const expectedTarget = verifiedTarget ?? (isSubAgent ? candidateTarget : undefined);
 
   let pending: AgentJobMessage[];
   try {
@@ -72,25 +92,29 @@ export async function prepareWorkerTurnPrompt(state: any, basePrompt: string): P
     pending = await AgentJobMessagingModel.pendingMessagesForThread(threadId, expectedTarget);
   } catch (err) {
     console.warn('[workerMessaging] queued-message read failed; continuing worker turn:', (err as Error).message);
-    return `${ CHECKIN_GUIDANCE }\n\n${ REVIEW_GUIDANCE }\n\n${ workerGuidance }\n\n${ basePrompt }`;
+    return [isSubAgent ? CHECKIN_GUIDANCE : '', isSubAgent ? REVIEW_GUIDANCE : '', workerGuidance, basePrompt].filter(Boolean).join('\n\n');
   }
   const represented = representedMessageIds(state);
   const presenter = new QueuedWorkerMessagePresenter();
   const deliverable = presenter.forTarget(pending, expectedTarget);
-  const fresh = deliverable.filter(message => !represented.has(message.id));
+  let receiptIds: string[] = [];
 
   if (deliverable.length > 0) {
     try {
       const { AgentJobMessagingModel } = await import('../../database/models/AgentJobMessagingModel');
-      await AgentJobMessagingModel.markMessagesDelivered(deliverable.map(message => message.id), threadId, expectedTarget);
+      receiptIds = await AgentJobMessagingModel.markMessagesDelivered(deliverable.map(message => message.id), threadId, expectedTarget);
     } catch (err) {
       console.warn('[workerMessaging] delivery receipt write failed; continuing worker turn:', (err as Error).message);
     }
   }
 
-  const orchestratorMessages = fresh.map(message => presenter.present(message)).join('\n\n');
+  const receiptSet = new Set(receiptIds);
+  const orchestratorMessages = deliverable
+    .filter(message => receiptSet.has(message.id) && !represented.has(message.id))
+    .map(message => presenter.present(message))
+    .join('\n\n');
 
-  return [CHECKIN_GUIDANCE, REVIEW_GUIDANCE, workerGuidance, orchestratorMessages, basePrompt].filter(Boolean).join('\n\n');
+  return [isSubAgent ? CHECKIN_GUIDANCE : '', isSubAgent ? REVIEW_GUIDANCE : '', workerGuidance, orchestratorMessages, basePrompt].filter(Boolean).join('\n\n');
 }
 
 export { CHECKIN_GUIDANCE };

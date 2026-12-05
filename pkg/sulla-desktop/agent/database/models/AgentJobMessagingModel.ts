@@ -64,7 +64,8 @@ export class AgentJobMessagingModel {
   static readonly queueMessageForCurrentTarget = agentJobProvider.messaging.queueMessageForCurrentTarget.bind(agentJobProvider.messaging);
   static readonly isTargetCurrent = agentJobProvider.messaging.isTargetCurrent.bind(agentJobProvider.messaging);
   static readonly pendingMessagesForThread = agentJobProvider.messaging.pendingMessagesForThread.bind(agentJobProvider.messaging);
-  static readonly markMessagesDelivered = agentJobProvider.messaging.markMessagesDelivered.bind(agentJobProvider.messaging);
+  static readonly markMessagesDelivered: (ids: string[], threadId: string, expectedTarget?: AgentJobTaskIdentity) => Promise<string[]> =
+    agentJobProvider.messaging.markMessagesDelivered.bind(agentJobProvider.messaging);
   static readonly appendCheckin = agentJobProvider.messaging.appendCheckin.bind(agentJobProvider.messaging);
   static readonly telemetryForJob = agentJobProvider.messaging.telemetryForJob.bind(agentJobProvider.messaging);
   static readonly latestTelemetryForJobs = agentJobProvider.messaging.latestTelemetryForJobs.bind(agentJobProvider.messaging);

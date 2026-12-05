@@ -14,9 +14,10 @@ import { prepareWorkerTurnPrompt } from '../../../tools/agents/workerMessaging';
 import type { AgentJobTaskTarget } from '../../../database/models/AgentJobMessagingModel';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
-const messaging = vi.hoisted(() => ({ messages: [] as any[], markDelivered: vi.fn(async() => undefined) }));
+const messaging = vi.hoisted(() => ({ messages: [] as any[], markDelivered: vi.fn(async(ids: string[]) => ids) }));
 vi.mock('../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {
   pendingMessagesForThread: async() => messaging.messages,
+  isTargetCurrent: async() => true,
   markMessagesDelivered: messaging.markDelivered,
 } }));
 

@@ -59,10 +59,12 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(lookupSql).toContain('FROM agent_job_tasks');
     expect(lookupSql).toContain('WHERE thread_id = $1 AND thread_id IS NOT NULL');
     expect(lookupSql).not.toMatch(/jsonb_array_elements\s*\(\s*j\.tasks/i);
-    await messages.markMessagesDelivered([queued.id], 'message-thread');
+    capturedQueries.length = 0;
+    expect(await messages.markMessagesDelivered([queued.id], 'message-thread')).toEqual([queued.id]);
+    expect(capturedQueries.at(-1)!).toContain('RETURNING m.id');
     await database.query("UPDATE agent_job_messages SET delivered_at = TIMESTAMP '2000-01-01 00:00:00' WHERE id = $1", [queued.id]);
     const [{ delivered_at: firstDelivery }] = await database.query<{ delivered_at: Date }>('SELECT delivered_at FROM agent_job_messages WHERE id = $1', [queued.id]);
-    await messages.markMessagesDelivered([queued.id], 'message-thread');
+    expect(await messages.markMessagesDelivered([queued.id], 'message-thread')).toEqual([]);
     expect(await messages.pendingMessagesForThread('message-thread')).toEqual([]);
     const [{ delivered_at: secondDelivery }] = await database.query<{ delivered_at: Date }>('SELECT delivered_at FROM agent_job_messages WHERE id = $1', [queued.id]);
     expect(secondDelivery.getTime()).toBe(firstDelivery.getTime());
@@ -102,8 +104,8 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(await messages.pendingMessagesForThread(newThread, reboundIdentity)).toEqual([]);
     // The prompt read and its later receipt must both re-check the task/thread pair
     // and the row's original delivery_thread_id after a task is rebound.
-    await messages.markMessagesDelivered([queued!.id], oldThread, expected);
-    await messages.markMessagesDelivered([queued!.id], newThread, reboundIdentity);
+    expect(await messages.markMessagesDelivered([queued!.id], oldThread, expected)).toEqual([]);
+    expect(await messages.markMessagesDelivered([queued!.id], newThread, reboundIdentity)).toEqual([]);
     const [{ delivered_at: deliveredAt, delivery_thread_id: stillBoundThread }] = await database.query<{ delivered_at: Date | null; delivery_thread_id: string }>(
       'SELECT delivered_at, delivery_thread_id FROM agent_job_messages WHERE id = $1', [queued!.id]);
     expect(deliveredAt).toBeNull();

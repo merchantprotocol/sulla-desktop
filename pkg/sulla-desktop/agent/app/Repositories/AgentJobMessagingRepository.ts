@@ -154,15 +154,15 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     return (rows ?? []).map(row => this.rowToMessage(row));
   }
 
-  async markMessagesDelivered(ids: string[], threadId: string, expectedTarget?: AgentJobTaskIdentity): Promise<void> {
-    if (ids.length === 0) return;
+  async markMessagesDelivered(ids: string[], threadId: string, expectedTarget?: AgentJobTaskIdentity): Promise<string[]> {
+    if (ids.length === 0) return [];
     if (expectedTarget && (expectedTarget.threadId !== threadId || !expectedTarget.jobId ||
-      !Number.isInteger(expectedTarget.taskIndex) || expectedTarget.taskIndex < 0)) return;
+      !Number.isInteger(expectedTarget.taskIndex) || expectedTarget.taskIndex < 0)) return [];
     const targetFilter = expectedTarget ? 'AND m.job_id = $3 AND m.task_index = $4' : '';
     const bindings = expectedTarget
       ? [ids as unknown as string, threadId, expectedTarget.jobId, expectedTarget.taskIndex]
       : [ids as unknown as string, threadId];
-    await this.connection.run(
+    const rows = await this.connection.select<any>(
       `UPDATE agent_job_messages AS m
           SET delivered_at = now(), delivery_thread_id = $2
         WHERE m.id = ANY($1::text[])
@@ -180,10 +180,13 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
                AND (j.tasks -> m.task_index)->>'threadId' = $2
                AND (j.tasks -> m.task_index)->>'status' IN ('queued', 'running', 'parked')
           )
-          ${ targetFilter }`,
+          ${ targetFilter }
+        RETURNING m.id`,
       bindings,
     );
     this.telemetryChanged();
+
+    return (rows ?? []).map(row => row.id as string);
   }
 
   async appendCheckin(threadId: string, input: {
