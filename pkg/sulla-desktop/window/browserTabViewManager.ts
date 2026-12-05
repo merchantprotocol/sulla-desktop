@@ -5,7 +5,7 @@
 
 import path from 'path';
 
-import Electron, { WebContentsView } from 'electron';
+import Electron, { clipboard, WebContentsView } from 'electron';
 
 import { SullaWebRequestFixer } from '@pkg/SullaWebRequestFixer';
 import { AgentScreenshotCapture, type CapturePlacement } from '@pkg/main/browserTabs/AgentScreenshotCapture';
@@ -1819,14 +1819,23 @@ export class BrowserTabViewManager {
       const isCurrentMenu = () => this.getWebContents(tabId) === wc && wc.mainFrame === menu.frame &&
         currentOwner() === menu.owner && credentialGuard.getDocumentGeneration() === menu.generation;
       if (Date.now() > menu.until || !isCurrentMenu()) return;
-      const { action, ...data } = msg.data || {};
+      const action = msg.data?.action;
+      const exportsPageData = action === 'copy' || action === 'cut' || action === 'copy-image' ||
+        action === 'copy-link' || action === 'copy-image-address' || action === 'save-image' || action === 'view-source';
+      const refuseExport = () => {
+        if (!exportsPageData || !credentialGuard.isCredentialFillTainted()) return false;
+        console.warn('[BrowserTabView] credential-filled-context-menu-export-refused');
+        return true;
+      };
+      if (refuseExport()) return;
 
       // Always remove the menu element first to avoid it interfering
       // with actions like select-all or DOM-based operations.
       wc.executeJavaScript(
         'var m=document.querySelector("sulla-context-menu");if(m)m.remove();', true,
       ).catch(() => {}).then(() => {
-        if (!isCurrentMenu()) return;
+        if (!isCurrentMenu() || refuseExport()) return;
+        const data = msg.data || {};
         switch (action) {
         case 'copy': wc.copy(); break;
         case 'cut': wc.cut(); break;
@@ -1843,15 +1852,15 @@ export class BrowserTabViewManager {
         case 'add-to-dictionary': wc.session.addWordToSpellCheckerDictionary(data.word ?? ''); break;
 
         case 'copy-link':
-        case 'copy-image-address': {
-          const { clipboard } = require('electron') as typeof Electron;
-
-          clipboard.writeText(data.url ?? '');
+          if (menu.linkURL) clipboard.writeText(menu.linkURL);
           break;
-        }
+
+        case 'copy-image-address':
+          if (menu.srcURL) clipboard.writeText(menu.srcURL);
+          break;
 
         case 'save-image':
-          if (data.srcURL) wc.downloadURL(data.srcURL);
+          if (menu.srcURL) wc.downloadURL(menu.srcURL);
           break;
 
         case 'view-source':
