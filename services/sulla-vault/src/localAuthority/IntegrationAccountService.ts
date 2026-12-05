@@ -163,7 +163,8 @@ export class IntegrationAccountService {
       if (integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(accountId)) return null;
       if (!item.integration_ref) return null;
       if (humanLogin) {
-        if (!requestingAgentId) return null;
+        if (!requestingAgentId ||
+            !this.websiteLoginMetadata.allowsLinkedHumanAutofill(plaintext.integration?.properties, requestingAgentId)) return null;
         const listLevel = this.humanWebsiteLoginPolicy.levelForListingFromCopies(item.agent_policy, plaintext.agentPolicy, requestingAgentId);
         const databasePolicy = this.humanWebsiteLoginPolicy.parse(item.agent_policy);
         const encryptedPolicy = this.humanWebsiteLoginPolicy.parse(plaintext.agentPolicy);

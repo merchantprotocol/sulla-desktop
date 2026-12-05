@@ -712,6 +712,35 @@ describe.sequential('human-created website Login agent access with real vault cr
     }
   });
 
+  it.each([
+    { restriction: 'named-other-agent', properties: { agents: JSON.stringify([OTHER_AGENT_ID]) } },
+    { restriction: 'malformed-agent-list', properties: { agents: JSON.stringify(['not a valid id']) } },
+    { restriction: 'metadata-only-access', properties: { llm_access: 'metadata' } },
+    { restriction: 'disabled-access', properties: { llm_access: 'none' } },
+    { restriction: 'disconnected', properties: { connection_status: 'disconnected' } },
+  ])('intersects the human grant with linked website restrictions: $restriction', async({ restriction, properties }) => {
+    const { accounts, fill } = wire();
+    const accountId = `linked-intersection-${ restriction }`;
+    const item = login('Synthetic linked website login', policy({ agents: [CREATOR_AGENT_ID] }), undefined, accountId);
+    Object.assign(item.integration!.properties, properties);
+    await fixture.save(item);
+
+    const metadata = await accounts.integrationMetadataForAgent(
+      BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', accountId,
+    );
+    expect.soft(metadata.accounts).toEqual([]);
+
+    const keyPair = await webcrypto.subtle.generateKey({
+      name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+    }, true, ['encrypt', 'decrypt']);
+    const publicKey = await webcrypto.subtle.exportKey('jwk', keyPair.publicKey);
+    for (const humanItem of [true, undefined]) {
+      await expect.soft(fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
+        accountId, humanItem, publicKey, tabOrigin: SITE_ORIGIN, agentId: CREATOR_AGENT_ID,
+      })).rejects.toMatchObject({ code: 'policy_denied' });
+    }
+  });
+
   it('refuses linked human website Logins when the effective policy is not an autofill grant (N11)', async() => {
     const wired = wire();
     const cases: Array<{ id: string; policy: LoginPolicy; missingDatabaseField?: 'agents' | 'level' }> = [

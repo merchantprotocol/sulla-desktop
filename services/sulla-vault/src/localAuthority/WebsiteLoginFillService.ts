@@ -97,9 +97,11 @@ export class WebsiteLoginFillService {
             : undefined;
           const origins = [...this.websiteLoginMetadata.originsFromItemUris(item.uris),
             ...(linkedUrl ? [linkedUrl] : [])];
-          const linkedReferenceMatches = !row.integration_ref ||
-            (item.integration?.integrationId === 'website' && item.integration.accountId === accountId && row.integration_ref === `website/${ accountId }`);
-          if (item.type !== 'login' || !linkedReferenceMatches || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
+          const linkedAccountAllowsFill = !row.integration_ref ||
+            (item.integration?.integrationId === 'website' && item.integration.accountId === accountId &&
+              row.integration_ref === `website/${ accountId }` &&
+              this.websiteLoginMetadata.allowsLinkedHumanAutofill(item.integration.properties, agentId));
+          if (item.type !== 'login' || !linkedAccountAllowsFill || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
               !origins.some(origin => this.websiteLoginMetadata.matchesHumanLoginSite(origin, input.tabOrigin))) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
