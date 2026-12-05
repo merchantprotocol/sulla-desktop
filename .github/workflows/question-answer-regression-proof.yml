@@ -26,7 +26,7 @@ jobs:
           --health-cmd "pg_isready -U sulla -d sulla_test"
           --health-interval 2s --health-timeout 2s --health-retries 15
     env:
-      SOURCE_SHA: 45ff324eacb60841ac4e17556910786a06ac49f2
+      SOURCE_SHA: b9a8caf4de52086c66d788a48dcdc11837129a33
       SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
     steps:
       - name: Checkout the exact source under test
@@ -95,6 +95,31 @@ jobs:
             console.log('::' + (success ? 'notice' : 'error') + ' title=' + title + '::' + message);
             summary.push('| ' + title + ' | ' + outcome + ' | ' + count + ' | ' + failing + ' |');
             if (!success) failed = true;
+          }
+
+          const persistenceSuite = results.find(result => result.name.endsWith(specs[0]));
+          const persistenceAssertions = Array.isArray(persistenceSuite?.assertionResults)
+            ? persistenceSuite.assertionResults
+            : [];
+          const expectedCases = [
+            {
+              label: 'Legacy selected origin missing receiver metadata',
+              title: 'uses only visible same-thread metadata when the selected transcript origin has no receiver',
+            },
+            {
+              label: 'Competing hidden history row',
+              title: 'routes an ordinary human answer to the selected visible origin, not a newer hidden history row',
+            },
+          ];
+          summary.push('', '### Key routing cases');
+          for (const expectedCase of expectedCases) {
+            const assertion = persistenceAssertions.find(test => test.title === expectedCase.title);
+            const passed = assertion?.status === 'passed';
+            const outcome = passed ? 'PASS' : 'FAIL';
+            const detail = assertion ? assertion.title : 'case not collected';
+            console.log('::' + (passed ? 'notice' : 'error') + ' title=' + expectedCase.label + '::' + outcome + ': ' + detail);
+            summary.push('- ' + expectedCase.label + ': ' + outcome + ' (' + detail + ')');
+            if (!passed) failed = true;
           }
 
           if (!report) summary.push('', 'Vitest did not produce a JSON report.');
