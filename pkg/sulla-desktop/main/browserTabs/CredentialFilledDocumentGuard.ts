@@ -16,6 +16,18 @@ export type AgentJavaScriptDecision = 'allowed' | 'credential_filled' | 'passwor
  * same state without a module-level registry.
  */
 export class CredentialFilledDocumentGuard {
+  private static fillRevision = 0;
+
+  /** Detect fills that start and disappear during an asynchronous read. */
+  static getFillRevision(): number {
+    return this.fillRevision;
+  }
+
+  static isTainted(webContents: WebContents): boolean {
+    const holder = webContents as WebContents & { [GUARD_KEY]?: CredentialFilledDocumentGuard };
+    return holder[GUARD_KEY]?.isCredentialFillTainted() === true;
+  }
+
   private credentialFilled = false;
   /** Sticky for this WebContents: redirects can reflect credentials after the source document navigates. */
   private credentialFillTaint = false;
@@ -91,6 +103,7 @@ export class CredentialFilledDocumentGuard {
   }
 
   markCredentialFilled(): void {
+    CredentialFilledDocumentGuard.fillRevision++;
     this.credentialFilled = true;
     this.credentialFillTaint = true;
   }

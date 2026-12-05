@@ -11,6 +11,9 @@ import { desktopCapturer, screen as electronScreen } from 'electron';
 import { resolveSullaHomeDir } from '@pkg/agent/utils/sullaPaths';
 import { ScreenRecordingPermission } from '@pkg/utils/screenRecordingPermission';
 
+import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
+
+import { CAPTURE_PRIVACY_REFUSAL } from './capturePrivacy';
 import { BaseTool, ToolResponse } from '../base';
 
 /**
@@ -23,6 +26,11 @@ export class ScreenshotWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
+    const surfaces = new CredentialFilledBrowserSurfaces();
+    const revision = surfaces.beginRead();
+    const refusal = { successBoolean: false, responseString: CAPTURE_PRIVACY_REFUSAL };
+    if (revision === null) return refusal;
+
     const blocked = new ScreenRecordingPermission().blockedReason();
     if (blocked) return { successBoolean: false, responseString: blocked };
 
@@ -44,7 +52,11 @@ export class ScreenshotWorker extends BaseTool {
     const sources = await desktopCapturer.getSources({
       types:         [kind],
       thumbnailSize: thumbSize,
+    }).catch((error: unknown) => {
+      if (!surfaces.canPublish(revision)) return [];
+      throw error;
     });
+    if (!surfaces.canPublish(revision)) return refusal;
 
     let source = sources[0];
     if (sourceId) {
