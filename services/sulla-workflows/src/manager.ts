@@ -31,9 +31,9 @@ import { AbandonedRunReaper } from './AbandonedRunReaper.js';
 import { ProcessGuard } from './ProcessGuard.js';
 import { DatabaseHealthRepository } from './Repositories/DatabaseHealthRepository.js';
 import { StartupDatabaseWait } from './StartupDatabaseWait.js';
-import { WorkflowConcurrencyLimitError } from './WorkflowConcurrencyLimitError.js';
 import { WorkflowScheduleArmer, WorkflowSchedulePolicy, WorkflowScheduleSlotKey, type WorkflowScheduleJob } from '../../../packages/workflow-engine/src/WorkflowSchedule.js';
 import { ScheduledWorkflowRunDispatcher } from './ScheduledWorkflowRunDispatcher.js';
+import { ManagerWorkflowRunAdmissionRepository } from './Repositories/ManagerWorkflowRunAdmissionRepository.js';
 
 import { issueCapabilityToken } from '../../../packages/runtime-protocol/src/capabilityToken.js';
 import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
@@ -52,6 +52,7 @@ let schedulerLeader = false;
 const managerStartedAt = new Date();
 const guard = new ProcessGuard({ name: 'workflow-manager' }).catchCrashes();
 const databaseHealth = new DatabaseHealthRepository(pool);
+const workflowRunAdmission = new ManagerWorkflowRunAdmissionRepository(pool);
 const abandonedRuns = new AbandonedRunReaper({
   db:               pool,
   lockPool:         advisoryLockPool,
@@ -276,60 +277,24 @@ async function startRun(params: {
   const state = params.playbookState ?? createPlaybookState(definition, params.message ?? '');
   const executionId = state.executionId;
   await abandonedRuns.reap(workflow.id);
-  const client = await pool.connect();
-  let inserted;
-  try {
-    await client.query('BEGIN');
-    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`workflow-admission:${ workflow.id }`]);
-    if (params.triggerKey) {
-      const existing = await client.query(
-        `SELECT execution_id,runner_id,workflow_id FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`,
-        [...identityParams(identity), params.triggerKey],
-      );
-      if (existing.rows[0]) {
-        if (existing.rows[0].workflow_id !== workflow.id) {
-          throw new Error('Schedule trigger key conflicts with another workflow.');
-        }
-        await client.query('COMMIT');
-        return { executionId: existing.rows[0].execution_id, runnerId: existing.rows[0].runner_id, deduplicated: true };
-      }
-    }
-    const active = await client.query(
-      `SELECT execution_id FROM workflow_executions
-        WHERE workflow_id=$1 AND status IN ('running','suspended')
-        ORDER BY started_at ASC LIMIT $2`, [workflow.id, maxConcurrentRuns],
-    );
-    if (active.rows.length >= maxConcurrentRuns) {
-      throw new WorkflowConcurrencyLimitError(maxConcurrentRuns, active.rows.map(row => row.execution_id));
-    }
-    inserted = await client.query(
-      `INSERT INTO workflow_executions
-       (execution_id, workflow_id, workflow_name, workflow_slug, status, auto_restart,
-        trigger_input, parent_execution_id, trigger_key, playbook_state,
-        owner_issuer,owner_subject,authority_id,organization_id,started_at,updated_at)
-     VALUES ($1,$2,$3,$4,'running',$13,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,NOW(),NOW())
-     ON CONFLICT (trigger_key) WHERE trigger_key IS NOT NULL DO NOTHING
-     RETURNING execution_id`,
-    [executionId, workflow.id, workflow.name, definition.slug ?? workflow.id, params.message ?? null,
-      params.parentExecutionId ?? null, params.triggerKey ?? null, JSON.stringify(state),
-      ...identityParams(identity), autoRestart],
-    );
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
-  // A global unique-slot conflict can belong to a previous owner. Confirm the
-  // same workflow owns the slot, but never return another identity's run ID.
-  if (!inserted?.rowCount) {
-    const existing = await pool.query<{ workflow_id: string }>(
-      'SELECT workflow_id FROM workflow_executions WHERE trigger_key=$1', [params.triggerKey],
-    );
-    if (existing.rows[0]?.workflow_id === workflow.id) return { executionId: '', runnerId: '', deduplicated: true };
-    throw new Error('Schedule trigger key conflicts with another workflow.');
-  }
+  const admission = await workflowRunAdmission.admit({
+    executionId,
+    workflowId: workflow.id,
+    workflowName: workflow.name,
+    workflowSlug: definition.slug ?? workflow.id,
+    autoRestart,
+    triggerInput: params.message ?? null,
+    parentExecutionId: params.parentExecutionId ?? null,
+    triggerKey: params.triggerKey ?? null,
+    playbookState: state,
+    maxConcurrentRuns,
+    identity,
+  });
+  if (!admission.admitted) return {
+    executionId: admission.executionId,
+    runnerId: admission.runnerId ?? '',
+    deduplicated: true,
+  };
   return scheduledRunDispatcher.dispatch(executionId, workflow.id, workflow.name);
 }
 
