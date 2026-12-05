@@ -26,6 +26,11 @@ export interface FilesPublishClient {
   request(path: string, options: { method: string; headers?: Record<string, string>; body?: string }): Promise<FilesResponse>;
 }
 
+/** Main-process projection hook. The implementation verifies exact published-root provenance before writing Postgres. */
+export interface PublishedAgentProjection {
+  projectApprovedAgent(fileId: string, versionId: string): Promise<void>;
+}
+
 /** How often and how long an uncertain Files result is retried in this process before it is saved as failed. */
 export class FilesPublishRetryPolicy {
   constructor(
@@ -70,6 +75,7 @@ export class FilesPublishDecisionApplier {
     private readonly reportFailure: (message: string, error?: unknown) => void,
     private readonly retry: FilesPublishRetryPolicy = new FilesPublishRetryPolicy(),
     private readonly batches?: { apply(id: string): Promise<void> },
+    private readonly publishedAgents?: PublishedAgentProjection,
   ) {}
 
   start(): void {
@@ -155,6 +161,15 @@ export class FilesPublishDecisionApplier {
     });
     const response = await this.post(client, record, 'approve');
     if (response.ok || await this.alreadyPublished(response)) {
+      // Keep the approval replayable until the exact published root is durable in Postgres; a fresh
+      // spawn reads that database row, not a Files side cache.
+      try {
+        const fileId = this.text(record.payload?.fileId);
+        const versionId = this.text(record.payload?.versionId);
+        if (fileId && versionId) await this.publishedAgents?.projectApprovedAgent(fileId, versionId);
+      } catch (error) {
+        return { done:false, message:`Files published, but the agent definition projection is not yet durable: ${ error instanceof Error ? error.message : String(error) }` };
+      }
       if (await this.saveOutcome(record.id, { state: 'published' })) this.handled.add(record.id);
       return { done: true };
     }

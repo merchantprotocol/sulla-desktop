@@ -9,6 +9,8 @@ import { Notification } from 'electron';
 import yaml from 'yaml';
 
 import { RenamedAgentPublicationRepository, type PublishedAgentRow } from '@pkg/agent/database/repositories/RenamedAgentPublicationRepository';
+import { ProjectionRollbackProtected, PublishedAgentDefinitionProjectionBackupRepository, type ProjectionTarget } from '@pkg/agent/database/repositories/PublishedAgentDefinitionProjectionBackupRepository';
+import { PublishedAgentProjectionStateRepository } from '@pkg/agent/database/repositories/PublishedAgentProjectionStateRepository';
 import { BUILTIN_AGENT_RENAMES } from '@pkg/shared/agentJobNames';
 import { AgentModelCategoryPolicy } from '@pkg/agent/languagemodels/AgentModelCategoryPolicy';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
@@ -34,6 +36,7 @@ const ROOT = 'Use Cases';
 /** Files tags the owner's home collection, where Use Cases live, as the 'sulla' system area (HomeSystemFileRepository.systemAreas). */
 const OWNER_HOME_AREA = 'sulla';
 const TYPES = ['agents', 'skills', 'workflows', 'functions', 'recipes'] as const;
+const AGENT_ROOT_NAMES = ['agent.json', 'agent.yaml', 'agent.yml'] as const;
 type UseCaseType = typeof TYPES[number];
 type FilesRow = { id:string; path:string; current_version_id?:string; published_version_id?:string|null; publishedVersionId?:string|null; deleted_at?:string|null };
 type Request = (endpoint:string, init?:RequestInit) => Promise<Response>;
@@ -80,7 +83,7 @@ export class SullaUseCaseFiles {
   // A scanner can be recreated in the same app run; audit each deferred selection only once.
   private static readonly reportedRootMismatches = new Set<string>();
   private timer?:NodeJS.Timeout;
-  private running = false;
+  private serializedWork:Promise<void> = Promise.resolve();
   private lastSignature = '';
   private retryDelay = 2_000;
   private lastFailure = '';
@@ -88,7 +91,16 @@ export class SullaUseCaseFiles {
   private readonly reportedModelConflicts = new Set<string>();
 
   constructor(private readonly request:Request, private readonly notifier?:UseCaseChangePublisher,
-    private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient)) {}
+    private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient),
+    private readonly projectionBackups = new PublishedAgentDefinitionProjectionBackupRepository(postgresClient),
+    private readonly projectionState = new PublishedAgentProjectionStateRepository(postgresClient)) {}
+
+  /** One lane for startup scans and approval-driven activation: a skipped overlapping scan could strand a fresh spawn on stale Postgres. */
+  private serialize<T>(operation:() => Promise<T>):Promise<T> {
+    const next = this.serializedWork.then(operation, operation);
+    this.serializedWork = next.then(() => undefined, () => undefined);
+    return next;
+  }
 
   start():void {
     activeUseCaseFiles = this;
@@ -149,13 +161,48 @@ export class SullaUseCaseFiles {
    * see, so a partial list must never be returned: past the cap the scan fails instead.
    * Memory is bounded by the Use Cases folder (USE_CASE_ROW_LIMIT rows), not the collection.
    */
-  private async list(collectionId:string):Promise<FilesRow[]> {
+  private async list(collectionId:string, path = ROOT):Promise<FilesRow[]> {
     const rows:FilesRow[] = [];
-    for await (const page of FilesListingPager.pages<FilesRow>(url => this.requestFiles(url), '/v1/files', { collectionId, path: ROOT })) {
-      if (rows.length + page.length > USE_CASE_ROW_LIMIT) throw new Error(`Use Cases folder exceeds ${ USE_CASE_ROW_LIMIT } files; nothing was activated or disabled`);
+    for await (const page of FilesListingPager.pages<FilesRow>(url => this.requestFiles(url), '/v1/files', { collectionId, path })) {
+      if (rows.length + page.length > USE_CASE_ROW_LIMIT) throw new Error(`${ path } exceeds ${ USE_CASE_ROW_LIMIT } files; nothing was activated or disabled`);
       rows.push(...page);
     }
     return rows;
+  }
+
+  /**
+   * Fail closed unless this exact canonical root is still the active published winner.
+   * JSON is highest precedence, so it only needs its exact metadata read. A YAML winner needs a
+   * fresh listing of just this package to detect a newly-published higher-precedence root.
+   * Files and Postgres/modelRouting do not share a transaction: a winner may change just after
+   * this last read. The stale projection can be transient in that cross-store window; the next
+   * serialized scan re-evaluates the effective winner and converges to the current publication.
+   */
+  private async verifyEffectiveAgentRoot(slug:string, anchor:FilesRow, versionId:string):Promise<void> {
+    const folder = `${ ROOT }/agents/${ slug }`;
+    const prefix = `${ folder }/`;
+    const rootName = anchor.path.startsWith(prefix) ? anchor.path.slice(prefix.length) : '';
+    const canonicalName = AGENT_ROOT_NAMES.find(name => name === rootName);
+    if (!canonicalName || anchor.path !== `${ prefix }${ canonicalName }` || activePublishedVersion(anchor) !== versionId) {
+      throw new Error(`agents/${ slug } is not anchored to the exact canonical published root`);
+    }
+
+    const response = await this.requestFiles(`/v1/files/${ encodeURIComponent(anchor.id) }`);
+    if (!response.ok) throw new Error(`Files could not confirm the current publication (${ response.status })`);
+    const current = await response.json() as FilesRow;
+    if (current.deleted_at || current.id !== anchor.id || current.path !== anchor.path || activePublishedVersion(current) !== versionId) {
+      throw new Error(`agents/${ slug } has a newer file publication. Its model settings will be checked again.`);
+    }
+
+    if (canonicalName === AGENT_ROOT_NAMES[0]) return;
+    const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
+    if (!area) throw new Error('Files home collection is unavailable while validating the agent root');
+    const liveRows = (await this.list(area.id, folder)).filter(row => !row.deleted_at);
+    const selected = liveRows.filter(row => row.id === anchor.id && row.path === anchor.path && activePublishedVersion(row) === versionId);
+    const effective = SullaUseCaseFiles.rootAgentAnchors(slug, liveRows)[0];
+    if (selected.length !== 1 || effective?.id !== anchor.id || effective.path !== anchor.path || activePublishedVersion(effective) !== versionId) {
+      throw new Error(`agents/${ slug } no longer has the same effective published root; activation will retry the current root`);
+    }
   }
 
   private async content(file:FilesRow, versionId:string):Promise<Buffer> {
@@ -257,7 +304,7 @@ export class SullaUseCaseFiles {
    * `pending` is the pre-migration phase: register one brand-new agent from its exact, human-approved
    * root anchor. It never updates an existing row; a concurrent registration wins and is preserved.
    */
-  private async activate(type:UseCaseType, packageSlug:string, packageRows:FilesRow[], pending?:{ anchor:FilesRow }, renamed?:PublishedAgentRow & { slug:string; checkedRootId: string }):Promise<void> {
+  private async activate(type:UseCaseType, packageSlug:string, packageRows:FilesRow[], pending?:{ anchor:FilesRow; allowExisting?:boolean }, renamed?:PublishedAgentRow & { slug:string; checkedRootId: string }):Promise<void> {
     if (kindFor(type) === 'agent' && isRetiredCodingManagerSlug(packageSlug)) throw new Error(`agents/${ packageSlug } is retired and cannot be activated`);
     const published = packageRows.filter(row => activePublishedVersion(row));
     if (!published.length) return;
@@ -283,15 +330,21 @@ export class SullaUseCaseFiles {
     const manifest = artifact.manifest as any;
     let agentId:string | undefined;
     let createdAgentBinding:{ editToken:string; revision:number } | undefined;
-    let observedAgent: PublishedAgentRow | null = null;
+    let observedAgent: (PublishedAgentRow & { updated_at?:string }) | null = null;
     if (kind === 'agent') {
-      observedAgent = renamed ?? await postgresClient.queryOne<PublishedAgentRow>(
-        `SELECT id,source_kind,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1`, [slug]) ?? null;
+      observedAgent = await postgresClient.queryOne<PublishedAgentRow & { updated_at:string }>(
+        `SELECT id,source_kind,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,use_case_file_id,use_case_version_id,updated_at::text AS updated_at FROM agent_definitions WHERE ${ renamed ? 'id' : 'slug' }=$1`,
+        [renamed?.id ?? slug]) ?? null;
+      if (!observedAgent && renamed) throw new Error(`agents/${ slug } changed during activation; the newer definition was preserved`);
       if (observedAgent?.removed_from_editor) return;
       if (observedAgent && !['local', 'user'].includes(observedAgent.source_kind)) throw new Error(`agents/${ slug } conflicts with an existing ${ observedAgent.source_kind } agent; the existing definition was preserved`);
-      if (observedAgent && pending) throw new Error(`agents/${ slug } already has a definition; it was preserved until the Use Cases migration runs`);
+      if (observedAgent && pending && !pending.allowExisting) throw new Error(`agents/${ slug } already has a definition; it was preserved until the Use Cases migration runs`);
+      // The same indexed root version is immutable from the projection's point of view: never
+      // overwrite a later owner edit merely because a sibling or unrelated Files row changed.
+      if (observedAgent?.use_case_file_id === anchor.id && observedAgent.use_case_version_id === versionId) return;
       agentId = observedAgent?.id ?? publishedAgentId(slug, anchor.id);
     }
+    const pendingRegistration = !!pending && !pending.allowExisting;
     const project = async(client:PoolClient) => {
       if (kind === 'agent') {
         const metadata = manifest.metadata ?? {}; const spec = manifest.spec ?? {}; const directory = spec.directory ?? {};
@@ -300,6 +353,12 @@ export class SullaUseCaseFiles {
         const title = rename && metadata.title === rename[2] ? rename[3] : metadata.title;
         const profileChoice = spec.modelChoice?.mode === 'class' ? spec.modelChoice : spec.config?.modelChoice;
         const category = profileChoice?.mode === 'class' ? new AgentModelCategoryPolicy().resolve({ choice: profileChoice, slug }) : null;
+        const backupTarget:ProjectionTarget | undefined = observedAgent && ['local','user'].includes(observedAgent.source_kind)
+          ? { agent:{ id:observedAgent.id, source_kind:observedAgent.source_kind, removed_from_editor:observedAgent.removed_from_editor,
+            use_case_file_id:observedAgent.use_case_file_id, use_case_version_id:observedAgent.use_case_version_id, updated_at:observedAgent.updated_at! },
+            fileId:anchor.id, versionId }
+          : undefined;
+        if (backupTarget) await this.projectionBackups.captureBeforeProjection(client, backupTarget);
         // A missing value preserves the row at conflict time, not the pre-transaction snapshot.
         const registered = await client.query(`INSERT INTO agent_definitions(id,slug,name,description,system_prompt,soul_content,allowed_tools,skill_refs,routine_refs,model_priority,version,status,enabled,config,prompt_content,goals_content,prompt_files,provider,model,model_slot,source_kind,when_to_call,when_not_to_call,send,returns,cost_tier,can_call,front_door,use_case_file_id,use_case_version_id,agent_awareness,model_choice)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'[]','1.0.0','production',COALESCE($26,TRUE),$10,$5,$11,$12,$13,NULL,$14,'local',$15,$16,$17,$18,$19,$20,$21,$22,$23,COALESCE($24,TRUE),$25)
@@ -314,6 +373,7 @@ export class SullaUseCaseFiles {
         if (!registered.rows.length || String(registered.rows[0]?.id ?? '') !== agentId) {
           throw new Error(`agents/${ slug } ${ pending ? 'was registered concurrently' : 'changed during activation' }; the newer definition was preserved`);
         }
+        if (backupTarget) await this.projectionBackups.markProjected(client, backupTarget);
       } else if (kind === 'skill') {
         const raw = text(files['SKILL.md']); const parsed = parseSkillMarkdown(raw, slug, Object.fromEntries(Object.entries(files).filter(([name]) => name !== 'SKILL.md')));
         if (!parsed || parsed.slug !== slug) throw new Error(`skills/${ slug } has an invalid SKILL.md`);
@@ -343,36 +403,39 @@ export class SullaUseCaseFiles {
       }
     };
     let projected = false;
+    let verifyRoot:(() => Promise<void>) | undefined;
     try {
       if (kind === 'agent' && agentId) {
         const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
         const publication = { fileId:anchor.id, versionId };
-        if (pending) await workerModelRouting.assertReusablePublicationMapping(slug, agentId, publication);
+        if (pendingRegistration) await workerModelRouting.assertReusablePublicationMapping(slug, agentId, publication);
         // A same-version read cannot undo or warn on a subsequent owner edit.
         if (observedAgent?.use_case_file_id !== anchor.id || observedAgent.use_case_version_id !== versionId) {
           const declared = agentPackageModels(manifest);
-          const verifyVersion = async() => {
-            const response = await this.requestFiles(`/v1/files/${ encodeURIComponent(anchor.id) }`);
-            if (!response.ok) throw new Error(`Files could not confirm the current publication (${ response.status })`);
-            const current = await response.json() as FilesRow;
-            if (current.deleted_at || current.id !== anchor.id || current.path !== anchor.path || activePublishedVersion(current) !== versionId) {
-              throw new Error(`agents/${ slug } has a newer file publication. Its model settings will be checked again.`);
-            }
-          };
+          const verifyVersion = async() => this.verifyEffectiveAgentRoot(packageSlug, anchor, versionId);
+          verifyRoot = verifyVersion;
           const result = await workerModelRouting.reconcilePublishedPackageBinding(slug, agentId, declared, publication, {
-            pending:!!pending, verifyVersion, ...(pending ? {} : { project }),
+            pending:pendingRegistration, verifyVersion, ...(!pendingRegistration ? { project } : {}),
           });
           if (result.outcome === 'conflict') {
             await verifyVersion();
             await this.reportModelConflict(slug, anchor, versionId, result.message);
           }
           else if (result.outcome === 'written') {
-            if (pending) createdAgentBinding = result.written ?? undefined;
+            if (pendingRegistration) createdAgentBinding = result.written ?? undefined;
             else projected = true;
           }
         }
       }
-      if (!projected) await postgresClient.transaction(project);
+      if (!projected) {
+        // Reconciliation may return unchanged/conflict without running its write-time callback.
+        // Recheck the exact approved root on every fallback path immediately before projection.
+        if (kind === 'agent') {
+          if (!verifyRoot) throw new Error(`agents/${ slug } cannot be projected without an effective-root validator`);
+          await verifyRoot();
+        }
+        await postgresClient.transaction(project);
+      }
     } catch (error) {
       if (createdAgentBinding && agentId) {
         const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
@@ -381,9 +444,10 @@ export class SullaUseCaseFiles {
           throw new MappingCleanupPending(`${ error instanceof Error ? error.message : String(error) }; its new model mapping could not be removed yet and will be retried: ${ cleanupError instanceof Error ? cleanupError.message : String(cleanupError) }`);
         });
       }
+      if (error instanceof ProjectionRollbackProtected) return;
       throw error;
     }
-    if (pending && createdAgentBinding && agentId) {
+    if (pendingRegistration && createdAgentBinding && agentId) {
       const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
       // Best effort: a marker left behind is settled by the next scan from the committed row.
       await workerModelRouting.clearPendingPublication(slug, agentId, createdAgentBinding).catch(() => undefined);
@@ -408,7 +472,7 @@ export class SullaUseCaseFiles {
 
   /** The first published root wins content; any live root can prove package ownership. */
   private static rootAgentAnchors(slug:string, packageRows:FilesRow[]):FilesRow[] {
-    const roots = ['agent.json', 'agent.yaml', 'agent.yml'].map(name =>
+    const roots = AGENT_ROOT_NAMES.map(name =>
       packageRows.find(row => row.path === `${ ROOT }/agents/${ slug }/${ name }` && activePublishedVersion(row)));
     return roots.filter((row): row is FilesRow => !!row);
   }
@@ -426,9 +490,9 @@ export class SullaUseCaseFiles {
 
   /**
    * Before the one-time migration has run, Files cannot yet be authoritative for the whole catalog:
-   * register only brand-new agents whose exact root anchor version a human approved. Nothing is
-   * exported, moved, published, disabled or reconciled, no other package type or memory pack is
-   * touched, and the migration timestamp stays unset. Everything else waits for the migration.
+   * register new agents or back up an eligible local/user row only when its exact root anchor version
+   * was human-approved. Nothing is exported, moved, published, disabled or reconciled, no other
+   * package type or memory pack is touched, and the migration timestamp stays unset.
    */
   /**
    * Settle every durably marked pending-registration mapping against its definition row. The row
@@ -444,6 +508,10 @@ export class SullaUseCaseFiles {
     const unresolved:string[] = [];
     for (const entry of await workerModelRouting.pendingPublicationBindings()) {
       const row = await postgresClient.queryOne<{id:string;use_case_file_id:string|null;use_case_version_id:string|null}>('SELECT id,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1', [entry.slug]);
+      // A first-registration marker without its row is preserved: only the same approved
+      // publication may reuse it during retry. A changed publication is deliberately not allowed
+      // to appropriate an orphaned mapping. There is no established UI recovery for this rowless
+      // case; it requires exact-marker recovery through the model-routing authority.
       if (!row) continue;
       const created = { editToken:entry.editToken, revision:entry.revision };
       if (row.id !== entry.agentId) await workerModelRouting.removeBindingForDefinition(entry.slug, entry.agentId, created);
@@ -460,7 +528,7 @@ export class SullaUseCaseFiles {
     const groups = new Map<string,FilesRow[]>();
     for (const row of rows) { const slug = row.path.split('/')[2]; if (slug) groups.set(slug, [...(groups.get(slug) ?? []), row]) }
     // Every read that decides eligibility happens before the first write.
-    const eligible:{ slug:string; packageRows:FilesRow[]; anchor:FilesRow }[] = [];
+    const eligible:{ slug:string; packageRows:FilesRow[]; anchor:FilesRow; existing:boolean }[] = [];
     // Awaiting a human approval or a free slug: re-evaluated on every scan, never cached away.
     const deferred:string[] = [];
     for (const [slug, packageRows] of groups) {
@@ -470,18 +538,23 @@ export class SullaUseCaseFiles {
       const anchor = roots[0];
       const renamed = await this.renamedPublications.find(slug, roots.map(row => row.id));
       if (renamed?.split) { deferred.push(`agents/${ slug } (root manifests have different owners)`); continue }
-      const existing = renamed ?? await postgresClient.queryOne<{ use_case_file_id: string | null; use_case_version_id: string | null; removed_from_editor: boolean }>(
-        `SELECT use_case_file_id,use_case_version_id,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor FROM agent_definitions WHERE slug=$1`, [slug]);
+      if (renamed) { deferred.push(`agents/${ slug } (renamed agent ownership is reserved until the Use Cases migration)`); continue }
+      const existing = renamed ?? await postgresClient.queryOne<PublishedAgentRow & { updated_at:string }>(
+        `SELECT id,source_kind,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,use_case_file_id,use_case_version_id,updated_at::text AS updated_at FROM agent_definitions WHERE slug=$1`, [slug]);
       if (existing?.removed_from_editor) continue;
       // The same indexed anchor version is a permanent no-op: owner edits to it are never undone.
       if (anchor && existing && existing.use_case_file_id === anchor.id && existing.use_case_version_id === activePublishedVersion(anchor)) continue;
-      if (!anchor || existing || !await this.approvedPublication(anchor)) { deferred.push(`agents/${ slug }`); continue }
-      eligible.push({ slug, packageRows, anchor });
+      if (!anchor) { deferred.push(`agents/${ slug }`); continue }
+      // During the one-time export, only a human-approved root may replace a legacy local/user
+      // row. Built-in, marketplace, and other-owned rows remain protected until normal sync.
+      if (existing && !['local','user'].includes(existing.source_kind)) { deferred.push(`agents/${ slug }`); continue }
+      if (!await this.approvedPublication(anchor)) { deferred.push(`agents/${ slug }`); continue }
+      eligible.push({ slug, packageRows, anchor, existing:!!existing });
     }
     const failedPackages:string[] = [];
     const cleanupPending:string[] = [];
-    for (const { slug, packageRows, anchor } of eligible) {
-      try { await this.activate('agents', slug, packageRows, { anchor }) }
+    for (const { slug, packageRows, anchor, existing } of eligible) {
+      try { await this.activate('agents', slug, packageRows, { anchor, ...(existing ? { allowExisting:true } : {}) }) }
       catch(error) { failedPackages.push(`agents/${ slug }`); if (error instanceof MappingCleanupPending) cleanupPending.push(`agents/${ slug }`); await this.auditError(anchor, String(activePublishedVersion(anchor)), `agents/${ slug }: ${ error instanceof Error ? error.message : String(error) }`) }
     }
     if (unresolvedMappings.length) throw new Error(`An unsettled model mapping from a different publication needs the owner's decision in AI Models for: ${ unresolvedMappings.join(', ') }`);
@@ -493,8 +566,57 @@ export class SullaUseCaseFiles {
     this.lastSignature = deferred.length ? '' : signature;
   }
 
+  /** Project only a confirmed, currently-published root agent manifest after Decide approves it. */
+  async projectApprovedAgent(fileId:string, versionId:string):Promise<void> {
+    return this.serialize(() => this.projectApprovedAgentSerialized(fileId, versionId));
+  }
+
+  private async projectApprovedAgentSerialized(fileId:string, versionId:string):Promise<void> {
+    try {
+      const metadataResponse = await this.requestFiles(`/v1/files/${ encodeURIComponent(fileId) }`);
+      if (metadataResponse.status === 404) return;
+      if (!metadataResponse.ok) throw new Error(`Files could not confirm published agent ${ fileId } (${ metadataResponse.status })`);
+      const metadata = await metadataResponse.json() as FilesRow;
+      if (metadata.id !== fileId || metadata.deleted_at || activePublishedVersion(metadata) !== versionId) return;
+      const match = new RegExp(`^${ ROOT }/agents/([^/]+)/(agent\\.json|agent\\.yaml|agent\\.yml)$`).exec(metadata.path);
+      if (!match) return; // An independently-approved sibling is never an agent manifest.
+      const slug = match[1];
+      const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA);
+      if (!area) throw new Error('Files reported no owner home area for Use Cases');
+      const packageRows = (await this.list(area.id)).filter(row => !row.deleted_at && row.path.startsWith(`${ ROOT }/agents/${ slug }/`));
+      const roots = SullaUseCaseFiles.rootAgentAnchors(slug, packageRows);
+      const anchor = roots[0];
+      // agent.json wins over the legacy YAML roots. A later/sibling root never substitutes for
+      // the exact root file/version the human approved.
+      if (!anchor || anchor.id !== fileId || activePublishedVersion(anchor) !== versionId) return;
+      if (!await this.approvedPublication(anchor)) throw new Error(`Files no longer confirms approval for agents/${ slug } version ${ versionId }`);
+      await this.verifyEffectiveAgentRoot(slug, anchor, versionId);
+
+      const renamed = await this.renamedPublications.find(slug, roots.map(row => row.id));
+      if (renamed?.split) return;
+      if (!await this.projectionState.initialExportCompleted()) {
+        if (renamed) return; // Preserve the canonical rename owner until the migration can resolve its full catalog context.
+        const existing = await this.projectionState.findAgentBySlug(slug);
+        if (existing?.removed_from_editor) return;
+        if (existing && !['local','user'].includes(existing.source_kind)) return;
+        if (existing?.use_case_file_id === anchor.id && existing.use_case_version_id === versionId) return;
+        await this.activate('agents', slug, packageRows, { anchor, ...(existing ? { allowExisting:true } : {}) });
+        await this.projectionState.clearLastError();
+        return;
+      }
+
+      await this.activate('agents', slug, packageRows, undefined, renamed ? { ...renamed, checkedRootId:anchor.id } : undefined);
+    } catch (error) {
+      await this.projectionState.recordLastError(error instanceof Error ? error.message : String(error)).catch(() => undefined);
+      throw error;
+    }
+  }
+
   async scan():Promise<void> {
-    if (this.running) return; this.running = true;
+    return this.serialize(() => this.runScan());
+  }
+
+  private async runScan():Promise<void> {
     try {
       const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA); if (!area) throw new Error('Files reported no owner home area for Use Cases');
       const state = await postgresClient.queryOne('SELECT initial_export_completed_at FROM use_case_files_state WHERE singleton=TRUE');
@@ -559,6 +681,6 @@ export class SullaUseCaseFiles {
     } catch(error) {
       await postgresClient.query('UPDATE use_case_files_state SET last_error=$1 WHERE singleton=TRUE',[error instanceof Error?error.message:String(error)]).catch(()=>undefined);
       throw error;
-    } finally { this.running=false }
+    }
   }
 }

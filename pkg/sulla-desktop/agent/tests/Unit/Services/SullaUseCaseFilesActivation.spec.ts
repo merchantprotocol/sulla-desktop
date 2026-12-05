@@ -11,6 +11,8 @@ const f = vi.hoisted(() => ({
   insertSql: [] as string[],
   initializedRoutes: [] as any[][],
   routeCreated: false,
+  backupCaptureCalls: 0,
+  afterUnchanged: null as null | (() => Promise<void> | void),
 }));
 
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
@@ -32,6 +34,13 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
     return db.query(sql, params);
   } })),
 } }));
+vi.mock('@pkg/agent/database/repositories/PublishedAgentDefinitionProjectionBackupRepository', () => ({
+  ProjectionRollbackProtected: class extends Error {},
+  PublishedAgentDefinitionProjectionBackupRepository: class {
+    async captureBeforeProjection() { f.backupCaptureCalls++; return true }
+    async markProjected() {}
+  },
+}));
 vi.mock('@pkg/agent/database/repositories/UseCaseRemovalRepository', () => ({
   UseCaseRemovalRepository: class { async listRemoved() { return [] } },
 }));
@@ -41,7 +50,7 @@ vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: 
 vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
   reconcilePublishedPackageBinding: vi.fn(async(...args: any[]) => {
     f.initializedRoutes.push(args);
-    if (f.routeCreated) return { outcome: 'unchanged' };
+    if (f.routeCreated) { await f.afterUnchanged?.(); return { outcome: 'unchanged' } }
     const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
     await postgresClient.transaction(args[4].project);
     f.routeCreated = true;
@@ -65,11 +74,18 @@ function response(value: unknown): Response { return new Response(JSON.stringify
 function request(endpoint: string): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Promise.resolve(response([{ id: 'home', systemArea: 'sulla' }]));
   if (endpoint.startsWith('/v1/files?')) return Promise.resolve(response(packageRows));
-  if (endpoint === '/v1/files/grok-file') return Promise.resolve(response(packageRows[0]));
-  const preview = '/v1/files/grok-file/preview?versionId=';
-  if (endpoint === preview + 'published-v1') return Promise.resolve(new Response(currentPackageText));
-  if (endpoint.startsWith(preview) && versions.has(endpoint.slice(preview.length))) {
-    return Promise.resolve(new Response(versions.get(endpoint.slice(preview.length))));
+  const preview = /^\/v1\/files\/([^/]+)\/preview\?versionId=(.+)$/.exec(endpoint);
+  if (preview) {
+    const fileId = decodeURIComponent(preview[1]);
+    const versionId = decodeURIComponent(preview[2]);
+    if (fileId === 'grok-file' && versionId === 'published-v1') return Promise.resolve(new Response(currentPackageText));
+    const content = versions.get(`${ fileId }:${ versionId }`) ?? versions.get(versionId);
+    if (content !== undefined) return Promise.resolve(new Response(content));
+  }
+  const metadata = /^\/v1\/files\/([^/]+)$/.exec(endpoint);
+  if (metadata) {
+    const row = packageRows.find(item => item.id === decodeURIComponent(metadata[1]));
+    return Promise.resolve(row ? response(row) : new Response(null, { status: 404 }));
   }
   if (endpoint === '/v1/local/system-areas/audit') return Promise.resolve(response({ ok: true }));
   throw new Error(`Unexpected Files request ${ endpoint }`);
@@ -95,11 +111,13 @@ describe('published legacy agent registration retry', () => {
     f.failRegistrations = 1;
     f.insertParams = [];
     f.insertSql = [];
+    f.backupCaptureCalls = 0;
     currentPackageText = packageText;
     versions.clear();
-    packageRows[0].published_version_id = 'published-v1';
+    packageRows.splice(0, packageRows.length, { id: 'grok-file', path: 'Use Cases/agents/grok-pr-reviewer/agent.json', published_version_id: 'published-v1', draft_version_id: 'draft-v2' });
     f.initializedRoutes = [];
     f.routeCreated = false;
+    f.afterUnchanged = null;
   });
 
   it('routes the exact approved model before registration and retries a failed projection without caching success', async() => {
@@ -160,6 +178,66 @@ describe('published legacy agent registration retry', () => {
     f.disableBeforeWrite = true;
     await new SullaUseCaseFiles(request).scan();
     expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: false }]);
+  });
+
+  it('rejects a stale root swap after unchanged model reconciliation before the fallback write', async() => {
+    // risk: data accuracy — an unchanged route must not let an older published manifest overwrite a newer root.
+    f.failRegistrations = 0;
+    await db.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,
+      use_case_file_id,use_case_version_id,updated_at)
+      VALUES('existing-reviewer','grok-pr-reviewer','Existing reviewer','user','production',TRUE,'Owner prompt',
+        'earlier-file','earlier-version',NOW())`);
+    f.routeCreated = true;
+    f.afterUnchanged = () => { packageRows[0].published_version_id = 'published-v2' };
+
+    const service = new SullaUseCaseFiles(request);
+    await expect((service as any).activate('agents', 'grok-pr-reviewer', packageRows))
+      .rejects.toThrow('newer file publication');
+
+    expect(f.insertParams).toHaveLength(0);
+    expect((await db.query('SELECT system_prompt,use_case_version_id FROM agent_definitions WHERE slug=$1', ['grok-pr-reviewer'])).rows)
+      .toEqual([{ system_prompt: 'Owner prompt', use_case_version_id: 'earlier-version' }]);
+  });
+
+  it('keeps a paused YAML activation from overwriting a newly preferred JSON root, then converges on retry', async() => {
+    // risk: data accuracy — a still-published legacy root cannot win over a newly-published preferred root.
+    f.failRegistrations = 0;
+    packageRows[0].path = 'Use Cases/agents/grok-pr-reviewer/agent.yaml';
+    await db.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled,system_prompt,
+      use_case_file_id,use_case_version_id,updated_at)
+      VALUES('existing-reviewer','grok-pr-reviewer','Existing reviewer','user','production',TRUE,'Owner prompt',
+        'earlier-file','earlier-version',NOW())`);
+
+    let pause!: () => void;
+    let release!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve });
+    const gate = new Promise<void>(resolve => { release = resolve });
+    f.routeCreated = true;
+    f.afterUnchanged = async() => { pause(); await gate };
+    const service = new SullaUseCaseFiles(request);
+    const firstActivation = (service as any).activate('agents', 'grok-pr-reviewer', packageRows);
+    await paused;
+
+    const beforeSwap = await db.query('SELECT system_prompt,use_case_version_id FROM agent_definitions WHERE slug=$1', ['grok-pr-reviewer']);
+    expect(beforeSwap.rows).toEqual([{ system_prompt: 'Owner prompt', use_case_version_id: 'earlier-version' }]);
+    expect(f.backupCaptureCalls).toBe(0);
+    const preferred = JSON.parse(packageText);
+    preferred.spec.prompt = 'The new preferred JSON root prompt.';
+    packageRows.push({ id: 'preferred-json', path: 'Use Cases/agents/grok-pr-reviewer/agent.json', published_version_id: 'published-v2', draft_version_id: 'draft-v3' });
+    versions.set('preferred-json:published-v2', JSON.stringify(preferred));
+    release();
+
+    await expect(firstActivation).rejects.toThrow('same effective published root');
+    expect(f.insertParams).toHaveLength(0);
+    expect(f.backupCaptureCalls).toBe(0);
+    expect((await db.query('SELECT system_prompt,use_case_version_id FROM agent_definitions WHERE slug=$1', ['grok-pr-reviewer'])).rows)
+      .toEqual([{ system_prompt: 'Owner prompt', use_case_version_id: 'earlier-version' }]);
+
+    f.afterUnchanged = null;
+    await (service as any).activate('agents', 'grok-pr-reviewer', packageRows);
+    expect((await db.query('SELECT system_prompt,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1', ['grok-pr-reviewer'])).rows)
+      .toEqual([{ system_prompt: 'The new preferred JSON root prompt.', use_case_file_id: 'preferred-json', use_case_version_id: 'published-v2' }]);
+    expect(f.backupCaptureCalls).toBe(1);
   });
 
   it('projects explicit false on insert and explicit true on a later approved version, not a draft', async() => {
