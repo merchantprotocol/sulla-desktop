@@ -563,6 +563,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     });
     const importedItem = humanItems.find(item => item.name === 'Bitwarden imported QA login');
     expect(importedItem).toMatchObject({ agentPolicy: { mode: 'only_me', level: 'metadata', agents: [] } });
+    const importedHandle = 'item-' + String(importedItem!.id);
 
     const wired = wire();
     const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', saved.accountId));
@@ -581,7 +582,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(listed.responseString).toContain('account_id: ' + saved.accountId);
     expect(listed.responseString).not.toContain(HUMAN_USERNAME);
     expect(listed.responseString).not.toContain(HUMAN_PASSWORD);
-    expect(listed.responseString).not.toContain('Bitwarden imported QA login');
+    expect(listed.responseString).not.toContain(importedHandle);
 
     const tabs = new SyntheticTabViewManager(SITE_URL);
     const fill = await new TestVaultAutofillWorker(wired.service, tabs, new SyntheticWebsiteLoginFillBroker(wired.fill))
@@ -630,7 +631,6 @@ describe.sequential('human-created website Login agent access with real vault cr
 
     // Imports default to Only me; once the human grants Autofill the imported Login lists and fills too.
     await fixture.updatePolicy(String(importedItem!.id), policy());
-    const importedHandle = 'item-' + String(importedItem!.id);
     const relisted = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
     expect(relisted.responseString).toContain(importedHandle);
     expect(relisted.responseString).toContain('account_id: ' + importedHandle);
