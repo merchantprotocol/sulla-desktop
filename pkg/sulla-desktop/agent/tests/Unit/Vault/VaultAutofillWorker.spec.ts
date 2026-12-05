@@ -20,6 +20,7 @@ import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
 import { integrationsToolManifests } from '../../../tools/integrations/manifests';
 import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
+import { CredentialCaptureGate } from '../../../../main/browserTabs/CredentialCaptureGate';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
 import { AgentWebsiteLoginTestFixtureBuilder } from '../../Support/Vault/AgentWebsiteLoginTestFixture';
@@ -528,6 +529,22 @@ describe('VaultAutofillWorker', () => {
       expect(JSON.stringify(result)).not.toContain(password);
     }
     expect(tabs.filledFields).toEqual({ username: '', password: '' });
+  });
+
+  it('tells the agent to finish the active recording without naming the page or account', async() => {
+    const { worker, tabs } = createWorker();
+    const gate = CredentialCaptureGate.processWide();
+    const recording = {};
+    gate.setRecording(recording, true);
+    try {
+      const result = await worker.invokeAs({ assetId: 'tab-one', account_id: 'account-17' });
+      expect(result.success).toBe(false);
+      expect(result.result).toMatchObject({ filled: false, reason: 'screen_recording_active' });
+      expect(result.error).toBe('A screen recording is active. Finish it before filling this login. (reason: screen_recording_active)');
+      expect(tabs.scripts).toHaveLength(0);
+    } finally {
+      gate.setRecording(recording, false);
+    }
   });
 
   // risk: sign-in — a successful fill keeps its structured result and adds no error text.
