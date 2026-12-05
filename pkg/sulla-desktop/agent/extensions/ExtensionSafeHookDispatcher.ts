@@ -6,6 +6,8 @@
 import { ExtensionHookPayloadValidator, INVALID_EXTENSION_HOOK_PAYLOAD } from './ExtensionHookPayloadValidator';
 import type {
   ActionHookName,
+  ExtensionThemeContributionLease,
+  ExtensionThemeContributionPayload,
   ExtensionHookPayloadSchema,
   ExtensionHookPayloads,
   HookAuditEvent,
@@ -153,6 +155,110 @@ export class ExtensionSafeHookDispatcher {
       value = lastValidValue;
     }
     return { value };
+  }
+
+  /** Filter one provider's themes without exposing another provider's state or return payload. */
+  async filterThemeContributionsForExtension(
+    extensionId: string,
+    initial: Readonly<ExtensionThemeContributionPayload>,
+  ): Promise<ExtensionThemeContributionLease | undefined> {
+    const entries = [...this.getEntries('theme_contributions')].filter(entry => entry.extensionId === extensionId);
+    if (entries.length !== 1) return undefined;
+
+    const [entry] = entries;
+    const started = Date.now();
+    const schema = this.options.safeSchemas?.theme_contributions;
+    if (!schema) {
+      if (this.isCurrent(entry)) this.auditSafe(entry, 'schema_denied', started);
+      return undefined;
+    }
+
+    const initialProjection = this.payloadValidator.project(initial, schema);
+    if (initialProjection === INVALID_EXTENSION_HOOK_PAYLOAD) {
+      if (this.isCurrent(entry)) this.auditSafe(entry, 'invalid_payload', started);
+      return undefined;
+    }
+
+    const revision = this.authorizationRevision(entry);
+    if (!this.isCurrent(entry) || !await this.authorize(entry) || !this.isInvocationCurrent(entry, revision)) return undefined;
+
+    const isolated = this.payloadValidator.project(initialProjection, schema);
+    if (isolated === INVALID_EXTENSION_HOOK_PAYLOAD) {
+      this.auditSafe(entry, 'invalid_payload', started);
+      return undefined;
+    }
+    const outcome = await this.invoke(entry, this.payloadValidator.freeze(isolated), schema, revision);
+    if (!this.isInvocationCurrent(entry, revision)) return undefined;
+
+    let value: Record<string, unknown> = initialProjection;
+    if (outcome.called && outcome.result && typeof outcome.result === 'object') {
+      let valueDescriptor: PropertyDescriptor | undefined;
+      try {
+        valueDescriptor = Object.getOwnPropertyDescriptor(outcome.result, 'value');
+      } catch {
+        this.auditSafe(entry, 'invalid_result', started);
+      }
+      if (valueDescriptor) {
+        if (!Object.prototype.hasOwnProperty.call(valueDescriptor, 'value')) {
+          this.auditSafe(entry, 'invalid_result', started);
+        } else {
+          const candidate = this.projectThemeContributionReturn(valueDescriptor.value, schema);
+          if (!candidate) {
+            this.auditSafe(entry, 'invalid_result', started);
+          } else {
+            value = { themes: [...candidate] };
+          }
+        }
+      }
+    }
+
+    if (!this.isInvocationCurrent(entry, revision) || !await this.authorize(entry) || !this.isInvocationCurrent(entry, revision)) return undefined;
+    const isCurrent = () => this.isInvocationCurrent(entry, revision);
+    return {
+      // Provider identity is copied from the active registration, never from the untrusted return value.
+      providerId: entry.extensionId,
+      value: this.payloadValidator.freeze(value) as Readonly<ExtensionThemeContributionPayload>,
+      isCurrent,
+      validateCurrent: async() => isCurrent() && await this.authorize(entry) && isCurrent(),
+    };
+  }
+
+  /** Project each palette independently so one malformed extension item cannot hide its valid siblings. */
+  private projectThemeContributionReturn(value: unknown, schema: ExtensionHookPayloadSchema): readonly unknown[] | undefined {
+    try {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !this.isPlainRecord(value)) return undefined;
+      const keys = Reflect.ownKeys(value);
+      if (keys.length !== 1 || keys[0] !== 'themes') return undefined;
+      const themesDescriptor = Object.getOwnPropertyDescriptor(value, 'themes');
+      if (!themesDescriptor?.enumerable || !Object.prototype.hasOwnProperty.call(themesDescriptor, 'value')) return undefined;
+
+      const themesValue = themesDescriptor.value;
+      if (!Array.isArray(themesValue) || Object.getPrototypeOf(themesValue) !== Array.prototype) return undefined;
+      const lengthDescriptor = Object.getOwnPropertyDescriptor(themesValue, 'length');
+      if (!lengthDescriptor || !Object.prototype.hasOwnProperty.call(lengthDescriptor, 'value')) return undefined;
+      const length = lengthDescriptor.value;
+      if (!Number.isInteger(length) || length < 0 || length > 8) return undefined;
+      const themeKeys = Reflect.ownKeys(themesValue);
+      if (themeKeys.length !== length + 1 || !themeKeys.includes('length')) return undefined;
+
+      const projected: unknown[] = [];
+      for (let index = 0; index < length; index += 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(themesValue, String(index));
+        if (!descriptor?.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) continue;
+        const candidate = this.payloadValidator.project({ themes: [descriptor.value] }, schema);
+        if (candidate === INVALID_EXTENSION_HOOK_PAYLOAD) continue;
+        const items = candidate.themes;
+        if (Array.isArray(items) && items.length === 1) projected.push(items[0]);
+      }
+      return projected;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private isPlainRecord(value: object): boolean {
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
   }
 
   private async authorize(entry: SafeHookEntry): Promise<boolean> {

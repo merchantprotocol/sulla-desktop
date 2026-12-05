@@ -21,18 +21,35 @@ export const ACTION_HOOKS = {
 export const TRANSFORM_HOOKS = {
   workflow_input: 'filter', tool_result_for_consumer: 'filter',
 } as const;
-export const REGISTERED_EXTENSION_HOOKS = { ...EXTENSION_HOOKS, ...ACTION_HOOKS, ...TRANSFORM_HOOKS } as const;
+/** Theme declarations pass through a separate exact-owner, grant-checked filter path. */
+export const CONTRIBUTION_HOOKS = {
+  theme_contributions: 'filter',
+} as const;
+export const REGISTERED_EXTENSION_HOOKS = { ...EXTENSION_HOOKS, ...ACTION_HOOKS, ...TRANSFORM_HOOKS, ...CONTRIBUTION_HOOKS } as const;
 
 /** Existing v1 type: intentionally unchanged for existing callers. */
 export type ExtensionHookName = keyof typeof EXTENSION_HOOKS;
 export type ActionHookName = keyof typeof ACTION_HOOKS;
 export type TransformHookName = keyof typeof TRANSFORM_HOOKS;
-export type SafeExtensionHookName = ActionHookName | TransformHookName;
+export type ThemeContributionHookName = keyof typeof CONTRIBUTION_HOOKS;
+export type SafeExtensionHookName = ActionHookName | TransformHookName | ThemeContributionHookName;
 export type RegisteredExtensionHookName = ExtensionHookName | SafeExtensionHookName;
 
 export interface ExtensionThemeAvailabilityPayload {
   addedIds: readonly string[];
   removedIds: readonly string[];
+}
+
+export interface ExtensionThemeContributionPayload {
+  themes: readonly unknown[];
+}
+
+/** An authorization/registration lease whose currentness can be checked immediately before publish. */
+export interface ExtensionThemeContributionLease {
+  providerId: string;
+  value: Readonly<ExtensionThemeContributionPayload>;
+  isCurrent(): boolean;
+  validateCurrent(): Promise<boolean>;
 }
 
 export const EXTENSION_THEME_AVAILABILITY_SCHEMA: ExtensionHookPayloadSchema = {
@@ -44,11 +61,54 @@ export const EXTENSION_THEME_AVAILABILITY_SCHEMA: ExtensionHookPayloadSchema = {
   maxBytes: 16_384,
 };
 
+const EXTENSION_THEME_COLORS_SCHEMA: HookPayloadSchemaNode = {
+  type: 'object',
+  fields: {
+    bg: { type: 'string', maxLength: 7 },
+    'surface-1': { type: 'string', maxLength: 7 },
+    'surface-2': { type: 'string', maxLength: 7 },
+    'surface-3': { type: 'string', maxLength: 7 },
+    text: { type: 'string', maxLength: 7 },
+    'text-secondary': { type: 'string', maxLength: 7 },
+    accent: { type: 'string', maxLength: 7 },
+  },
+};
+
+const EXTENSION_THEME_PALETTE_SCHEMA: HookPayloadSchemaNode = {
+  type: 'object',
+  fields: {
+    key: { type: 'string', maxLength: 64 },
+    label: { type: 'string', maxLength: 80 },
+    variants: {
+      type: 'array',
+      maxItems: 2,
+      items: {
+        type: 'object',
+        fields: {
+          mode: { type: 'string', values: ['light', 'dark'] },
+          colors: EXTENSION_THEME_COLORS_SCHEMA,
+        },
+      },
+    },
+  },
+};
+
+/** Structural boundary for the exact owner's additive theme contribution filter. */
+export const EXTENSION_THEME_CONTRIBUTIONS_SCHEMA: ExtensionHookPayloadSchema = {
+  type: 'object',
+  fields: {
+    themes: { type: 'array', items: EXTENSION_THEME_PALETTE_SCHEMA, maxItems: 8, mutable: true },
+  },
+  maxBytes: 16_384,
+};
+
 /** Each safe action receives only the exact fields approved by its owning consumer. */
 export type ExtensionHookPayloads = {
   [K in SafeExtensionHookName]: K extends 'on_theme_availability_changed'
     ? Readonly<ExtensionThemeAvailabilityPayload>
-    : Readonly<Record<string, never>>
+    : K extends 'theme_contributions'
+      ? Readonly<ExtensionThemeContributionPayload>
+      : Readonly<Record<string, never>>
 };
 
 export interface HookDecision<T> { value: T; denied?: boolean; reason?: string }
@@ -103,7 +163,11 @@ export function isRegisteredExtensionHookName(value: unknown): value is Register
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(REGISTERED_EXTENSION_HOOKS, value);
 }
 export function isSafeExtensionHookName(value: unknown): value is SafeExtensionHookName {
-  return typeof value === 'string' && (Object.prototype.hasOwnProperty.call(ACTION_HOOKS, value) || Object.prototype.hasOwnProperty.call(TRANSFORM_HOOKS, value));
+  return typeof value === 'string' && (
+    Object.prototype.hasOwnProperty.call(ACTION_HOOKS, value) ||
+    Object.prototype.hasOwnProperty.call(TRANSFORM_HOOKS, value) ||
+    Object.prototype.hasOwnProperty.call(CONTRIBUTION_HOOKS, value)
+  );
 }
 export function isActionHookName(value: unknown): value is ActionHookName {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(ACTION_HOOKS, value);
@@ -215,6 +279,15 @@ export class HookRegistry {
   ): Promise<void> {
     if (!extensionId) return;
     await this.safeDispatcher.runActionForExtension(hook, extensionId, payload as any);
+  }
+
+  /** Run a contribution filter only for its registered provider and return its authorization lease. */
+  async filterThemeContributionsForExtension(
+    extensionId: string,
+    payload: Readonly<ExtensionThemeContributionPayload>,
+  ): Promise<ExtensionThemeContributionLease | undefined> {
+    if (!extensionId.startsWith('function:') || extensionId.length <= 'function:'.length) return undefined;
+    return await this.safeDispatcher.filterThemeContributionsForExtension(extensionId, payload);
   }
 
   async runFilter<K extends TransformHookName>(hook: K, initial: Readonly<ExtensionHookPayloads[K]>): Promise<{ value: ExtensionHookPayloads[K] }>;
@@ -385,6 +458,7 @@ export const extensionHooks = new HookRegistry({
   safeEnabled: persistedFunctionEnabled,
   safeSchemas: {
     on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA,
+    theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA,
   },
   audit: queueAuditEvent,
 });

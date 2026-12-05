@@ -5,7 +5,12 @@
 
 import { FunctionDefinitionModel } from '../../database/models/MarketplaceArtifactModel';
 import type { FunctionDefinition } from '../../database/models/MarketplaceArtifactModel';
+import type {
+  ExtensionThemeContributionLease,
+  ExtensionThemeContributionPayload,
+} from '../HookRegistry';
 import { ExtensionThemeRegistry, type ExtensionThemeAvailabilityChange } from './ExtensionThemeRegistry';
+import { ThemePaletteValidator } from './ThemePaletteValidator';
 
 export interface EnabledThemeExtension {
   slug: string;
@@ -40,6 +45,14 @@ export interface ThemeAvailabilityHookRegistry {
     extensionId: string,
     payload: Readonly<ThemeAvailabilityActionPayload>,
   ): Promise<void>;
+}
+
+/** The contribution filter is owner-routed and returns a lease that fences stale async results. */
+export interface ThemeContributionFilter {
+  filterThemeContributionsForExtension(
+    extensionId: string,
+    payload: Readonly<ExtensionThemeContributionPayload>,
+  ): Promise<ExtensionThemeContributionLease | undefined>;
 }
 
 /** Projects a registry diff into the narrow owner-only callback contract. */
@@ -145,6 +158,8 @@ export class ExtensionThemeCatalogService {
     private readonly registry: ExtensionThemeRegistry,
     private readonly repository: ExtensionThemeContributorRepository,
     private readonly availability: ExtensionThemeAvailabilityDispatcher,
+    private readonly contributionFilter: ThemeContributionFilter,
+    private readonly paletteValidator: ThemePaletteValidator,
   ) {}
 
   async rebuild(): Promise<readonly ExtensionThemeAvailabilityChange[] | undefined> {
@@ -157,8 +172,18 @@ export class ExtensionThemeCatalogService {
       return undefined;
     }
 
-    const batches = this.buildBatches(extensions);
-    if (!batches) return undefined;
+    const staged = await this.buildBatches(extensions);
+    if (!staged) return undefined;
+    // Recheck enabled/grant state for every provider after all filters have settled. The
+    // synchronous revision check below closes the ABA window before the atomic publish.
+    const currentLeases = await Promise.all(staged.map(async({ lease }) => {
+      if (!lease) return false;
+      try { return await lease.validateCurrent() } catch { return false }
+    }));
+    const batches = staged.map(({ owner, contributions, lease }, index) => ({
+      owner,
+      contributions: lease?.providerId === owner && currentLeases[index] && lease.isCurrent() ? contributions : [],
+    }));
     const changes = this.registry.publish(generation, batches);
     if (!changes) return undefined;
 
@@ -172,21 +197,42 @@ export class ExtensionThemeCatalogService {
     return changes;
   }
 
-  private buildBatches(value: unknown): { owner: string; contributions: readonly unknown[] }[] | undefined {
+  private async buildBatches(value: unknown): Promise<Array<{
+    owner: string;
+    contributions: readonly unknown[];
+    lease?: ExtensionThemeContributionLease;
+  }> | undefined> {
     const extensions = this.readDataArray(value, ExtensionThemeRegistry.MAX_BATCHES);
     if (!extensions) return undefined;
 
-    const batches: { owner: string; contributions: readonly unknown[] }[] = [];
+    const batches: Array<{ owner: string; contributions: readonly unknown[]; lease?: ExtensionThemeContributionLease }> = [];
+    const seenOwners = new Set<string>();
     for (const extension of extensions) {
       let record: { owner: string; contributions: readonly unknown[] } | undefined;
       try {
         record = this.readExtension(extension);
       } catch {
-        // Without a trusted row identity, do not risk turning the prior owner's themes into removals.
-        return undefined;
+        // A malformed row cannot block other registered providers. Omitting it from this
+        // complete snapshot removes any old catalog entry whose identity cannot be trusted.
+        continue;
       }
-      if (!record) return undefined;
-      batches.push({ owner: record.owner, contributions: record.contributions });
+      if (!record || seenOwners.has(record.owner)) continue;
+      seenOwners.add(record.owner);
+
+      let lease: ExtensionThemeContributionLease | undefined;
+      try {
+        lease = await this.contributionFilter.filterThemeContributionsForExtension(record.owner, { themes: [] });
+      } catch {
+        // One provider's failed filter is an empty contribution, not a reason to retain its old data.
+      }
+      if (!lease || lease.providerId !== record.owner || !lease.isCurrent()) {
+        batches.push({ owner: record.owner, contributions: [] });
+        continue;
+      }
+
+      const manifestThemes = this.validateThemes(record.contributions);
+      const returnedThemes = this.validateThemes(lease.value.themes);
+      batches.push({ owner: record.owner, contributions: [...manifestThemes, ...returnedThemes], lease });
     }
     return batches;
   }
@@ -200,8 +246,10 @@ export class ExtensionThemeCatalogService {
     if (typeof slug !== 'string' || slug.length < 1 || slug.length > 247 || slug !== slug.trim()) return undefined;
 
     const owner = `function:${ slug }`;
+    // Malformed current manifest data contributes nothing. Do not substitute the old
+    // snapshot: it may outlive a revoked grant or a disabled/removed registration.
     const contributions = this.readManifestThemes(manifest);
-    return { owner, contributions: contributions ?? this.previousContributions(owner) };
+    return { owner, contributions: contributions ?? [] };
   }
 
   private readManifestThemes(value: unknown): readonly unknown[] | undefined {
@@ -216,14 +264,17 @@ export class ExtensionThemeCatalogService {
     }
   }
 
-  private previousContributions(owner: string): readonly unknown[] {
-    return this.registry.getSnapshot()
-      .filter(theme => theme.owner === owner)
-      .map(theme => ({
-        key: theme.key,
-        label: theme.label,
-        variants: theme.variants.map(variant => ({ mode: variant.mode, colors: { ...variant.colors } })),
-      }));
+  private validateThemes(value: readonly unknown[]): readonly unknown[] {
+    const themes: unknown[] = [];
+    for (const contribution of value) {
+      try {
+        const palette = this.paletteValidator.validate(contribution);
+        if (palette) themes.push(palette);
+      } catch {
+        // A malformed contribution is isolated to its own array item.
+      }
+    }
+    return themes;
   }
 
   private readDataArray(value: unknown, maxLength: number): readonly unknown[] | undefined {

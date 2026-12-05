@@ -14,7 +14,9 @@ import { ExtensionThemeRegistry, type ExtensionThemeAvailabilityChange } from '.
 import { ThemePaletteValidator, type ThemePaletteColors } from '../../extensions/themes/ThemePaletteValidator';
 import {
   EXTENSION_THEME_AVAILABILITY_SCHEMA,
+  EXTENSION_THEME_CONTRIBUTIONS_SCHEMA,
   HookRegistry,
+  type ExtensionThemeContributionPayload,
   type ExtensionThemeAvailabilityPayload,
 } from '../../extensions/HookRegistry';
 
@@ -57,11 +59,39 @@ class InMemoryAvailabilityHooks {
 }
 
 function createCatalog(extensions: readonly EnabledThemeExtension[]) {
-  const registry = new ExtensionThemeRegistry(new ThemePaletteValidator());
+  const paletteValidator = new ThemePaletteValidator();
+  const registry = new ExtensionThemeRegistry(paletteValidator);
   const repository = new InMemoryThemeContributorRepository(extensions);
   const hooks = new InMemoryAvailabilityHooks();
+  const contributionHooks = createContributionHooks(extensions);
   const dispatcher = new ExtensionThemeAvailabilityDispatcher(hooks);
-  return { registry, repository, hooks, service: new ExtensionThemeCatalogService(registry, repository, dispatcher) };
+  return {
+    registry,
+    repository,
+    hooks,
+    contributionHooks,
+    service: new ExtensionThemeCatalogService(registry, repository, dispatcher, contributionHooks, paletteValidator),
+  };
+}
+
+function createContributionHooks(
+  extensions: readonly EnabledThemeExtension[],
+  safeGranted: (extensionId: string) => boolean | Promise<boolean> = async() => true,
+  handlerFor: (extensionId: string) => (payload: Readonly<ExtensionThemeContributionPayload>) => unknown | Promise<unknown> = () => async(payload) => ({ value: payload }),
+): HookRegistry {
+  const hooks = new HookRegistry({
+    safeGranted: async(extensionId, hook) => hook === 'theme_contributions' && await safeGranted(extensionId),
+    safeEnabled: async(extensionId, hook) => hook === 'theme_contributions' && extensions.some(extension => `function:${ extension.slug }` === extensionId),
+    safeSchemas: {
+      on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA,
+      theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA,
+    },
+  });
+  for (const extension of extensions) {
+    const owner = `function:${ extension.slug }`;
+    hooks.register({ extensionId: owner, hook: 'theme_contributions', handler: handlerFor(owner) });
+  }
+  return hooks;
 }
 
 describe('headless extension theme catalog service', () => {
@@ -84,12 +114,81 @@ describe('headless extension theme catalog service', () => {
     }]);
     const registry = new ExtensionThemeRegistry(new ThemePaletteValidator());
     const hooks = new InMemoryAvailabilityHooks();
-    const service = new ExtensionThemeCatalogService(registry, repository, new ExtensionThemeAvailabilityDispatcher(hooks));
+    const contributionHooks = createContributionHooks([{ slug: 'trusted-row', manifest: { themes: [palette('soft', 'Soft')] } }]);
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(hooks),
+      contributionHooks,
+      new ThemePaletteValidator(),
+    );
 
     await service.rebuild();
 
     expect(registry.getSnapshot().map(theme => theme.owner)).toEqual(['function:trusted-row']);
     expect(hooks.calls.map(call => call.extensionId)).toEqual(['function:trusted-row']);
+  });
+
+  it('does not admit enabled manifest themes without the separate contribution grant', async() => {
+    // risk: permissions — being enabled is not enough to publish an extension-provided theme.
+    const extensions = [
+      { slug: 'granted', manifest: { themes: [palette('allowed', 'Allowed')] } },
+      { slug: 'ungranted', manifest: { themes: [palette('denied', 'Denied')] } },
+    ];
+    const validator = new ThemePaletteValidator();
+    const registry = new ExtensionThemeRegistry(validator);
+    const repository = new InMemoryThemeContributorRepository(extensions);
+    const availabilityHooks = new InMemoryAvailabilityHooks();
+    const contributionHooks = createContributionHooks(extensions, extensionId => extensionId === 'function:granted');
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(availabilityHooks),
+      contributionHooks,
+      validator,
+    );
+
+    await service.rebuild();
+
+    expect(registry.getSnapshot().map(theme => [theme.owner, theme.key])).toEqual([
+      ['function:granted', 'allowed'],
+    ]);
+  });
+
+  it('attributes additive filter results to their registered provider and isolates malformed siblings', async() => {
+    // risk: permissions — a callback cannot claim another provider or make one invalid theme hide valid ones.
+    const extensions = [{ slug: 'trusted', manifest: { themes: [palette('static', 'Static')] } }];
+    const validator = new ThemePaletteValidator();
+    const registry = new ExtensionThemeRegistry(validator);
+    const repository = new InMemoryThemeContributorRepository(extensions);
+    const availabilityHooks = new InMemoryAvailabilityHooks();
+    const contributionHooks = createContributionHooks(
+      extensions,
+      async() => true,
+      () => async() => ({
+        owner: 'function:forged',
+        value: {
+          themes: [
+            palette('dynamic', 'Dynamic'),
+            { ...palette('forged', 'Forged'), owner: 'function:forged' },
+          ],
+        },
+      }),
+    );
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(availabilityHooks),
+      contributionHooks,
+      validator,
+    );
+
+    await service.rebuild();
+
+    expect(registry.getSnapshot().map(theme => [theme.owner, theme.key])).toEqual([
+      ['function:trusted', 'static'],
+      ['function:trusted', 'dynamic'],
+    ]);
   });
 
   it('attributes valid manifest palettes to the enabled function identity and isolates malformed contributions', async() => {
@@ -165,14 +264,13 @@ describe('headless extension theme catalog service', () => {
     expect(hooks.calls).toEqual([]);
   });
 
-  it('preserves an owner snapshot for malformed manifest data while still publishing another owner', async() => {
-    // risk: availability — a malformed theme field must not erase prior valid data or block a healthy extension.
+  it('drops malformed current manifest data instead of retaining old themes, while publishing healthy owners', async() => {
+    // risk: permissions — malformed current data must not keep themes after the owner's contribution grant is lost.
     const { registry, repository, service } = createCatalog([
       { slug: 'stable', manifest: { themes: [palette('stable', 'Stable')] } },
       { slug: 'changed', manifest: { themes: [] } },
     ]);
     await service.rebuild();
-    const stableTheme = registry.getSnapshot().find(theme => theme.owner === 'function:stable');
     const malformedManifest = Object.defineProperty({}, 'themes', {
       enumerable: true,
       get: () => { throw new Error('synthetic manifest accessor'); },
@@ -184,9 +282,9 @@ describe('headless extension theme catalog service', () => {
 
     const changes = await service.rebuild();
 
-    expect(registry.getSnapshot().find(theme => theme.owner === 'function:stable')).toEqual(stableTheme);
+    expect(registry.getSnapshot().some(theme => theme.owner === 'function:stable')).toBe(false);
     expect(registry.getSnapshot().map(theme => [theme.owner, theme.key])).toContainEqual(['function:changed', 'new']);
-    expect(changes?.map(change => change.owner)).toEqual(['function:changed']);
+    expect(changes?.map(change => change.owner)).toEqual(expect.arrayContaining(['function:changed', 'function:stable']));
   });
 
   it('keeps valid contributions published when one availability callback fails', async() => {
@@ -203,7 +301,17 @@ describe('headless extension theme catalog service', () => {
       { slug: 'first', manifest: { themes: [palette('first', 'First')] } },
       { slug: 'second', manifest: { themes: [palette('second', 'Second')] } },
     ]);
-    const service = new ExtensionThemeCatalogService(registry, repository, new ExtensionThemeAvailabilityDispatcher(hooks));
+    const contributionHooks = createContributionHooks([
+      { slug: 'first', manifest: { themes: [palette('first', 'First')] } },
+      { slug: 'second', manifest: { themes: [palette('second', 'Second')] } },
+    ]);
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(hooks),
+      contributionHooks,
+      new ThemePaletteValidator(),
+    );
 
     await service.rebuild();
 
@@ -224,7 +332,14 @@ describe('headless extension theme catalog service', () => {
     };
     const registry = new ExtensionThemeRegistry(new ThemePaletteValidator());
     const hooks = new InMemoryAvailabilityHooks();
-    const service = new ExtensionThemeCatalogService(registry, repository, new ExtensionThemeAvailabilityDispatcher(hooks));
+    const contributionHooks = createContributionHooks([{ slug: 'new', manifest: { themes: [palette('new', 'New')] } }]);
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(hooks),
+      contributionHooks,
+      new ThemePaletteValidator(),
+    );
 
     const staleRebuild = service.rebuild();
     const currentChanges = await service.rebuild();
@@ -235,6 +350,156 @@ describe('headless extension theme catalog service', () => {
     expect(staleChanges).toBeUndefined();
     expect(registry.getSnapshot().map(theme => theme.owner)).toEqual(['function:new']);
     expect(hooks.calls.map(call => call.extensionId)).toEqual(['function:new']);
+  });
+
+  it('drops a returned theme when its exact contribution grant is revoked while the callback is pending', async() => {
+    // risk: permissions — an async result authorized before revocation cannot restore a previously visible theme.
+    const owner = 'function:revoked';
+    let granted = true;
+    let calls = 0;
+    let signalCallback!: () => void;
+    const callbackStarted = new Promise<void>(resolve => { signalCallback = resolve; });
+    let resolveReturn!: (value: unknown) => void;
+    const pendingReturn = new Promise<unknown>(resolve => { resolveReturn = resolve; });
+    const validator = new ThemePaletteValidator();
+    const registry = new ExtensionThemeRegistry(validator);
+    const repository = new InMemoryThemeContributorRepository([
+      { slug: 'revoked', manifest: { themes: [palette('original', 'Original')] } },
+    ]);
+    const availabilityHooks = new InMemoryAvailabilityHooks();
+    const contributionHooks = new HookRegistry({
+      safeGranted: async() => granted,
+      safeEnabled: async() => true,
+      safeSchemas: { theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA },
+    });
+    contributionHooks.register({
+      extensionId: owner,
+      hook: 'theme_contributions',
+      handler: async(payload) => {
+        calls += 1;
+        if (calls === 1) return { value: payload };
+        signalCallback();
+        return await pendingReturn;
+      },
+    });
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(availabilityHooks),
+      contributionHooks,
+      validator,
+    );
+    await service.rebuild();
+    expect(registry.getSnapshot().map(theme => theme.key)).toEqual(['original']);
+
+    repository.replace([{ slug: 'revoked', manifest: { themes: [palette('new-current-data', 'Current')] } }]);
+    const pendingRebuild = service.rebuild();
+    await callbackStarted;
+    await contributionHooks.withAuthorizationMutation(owner, 'theme_contributions', async() => { granted = false }, true);
+    resolveReturn({ value: { themes: [palette('stale-return', 'Stale')] } });
+    await pendingRebuild;
+
+    expect(registry.getSnapshot()).toEqual([]);
+  });
+
+  it('drops a pending contribution when its enabled provider registration is removed', async() => {
+    // risk: lifecycle — disabling/removing a function while it returns cannot publish its old registration's theme.
+    const owner = 'function:removed';
+    let enabled = true;
+    let calls = 0;
+    let signalCallback!: () => void;
+    const callbackStarted = new Promise<void>(resolve => { signalCallback = resolve; });
+    let resolveReturn!: (value: unknown) => void;
+    const pendingReturn = new Promise<unknown>(resolve => { resolveReturn = resolve; });
+    const validator = new ThemePaletteValidator();
+    const registry = new ExtensionThemeRegistry(validator);
+    const repository = new InMemoryThemeContributorRepository([
+      { slug: 'removed', manifest: { themes: [palette('original', 'Original')] } },
+    ]);
+    const availabilityHooks = new InMemoryAvailabilityHooks();
+    const contributionHooks = new HookRegistry({
+      safeGranted: async() => true,
+      safeEnabled: async() => enabled,
+      safeSchemas: { theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA },
+    });
+    contributionHooks.register({
+      extensionId: owner,
+      hook: 'theme_contributions',
+      handler: async(payload) => {
+        calls += 1;
+        if (calls === 1) return { value: payload };
+        signalCallback();
+        return await pendingReturn;
+      },
+    });
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(availabilityHooks),
+      contributionHooks,
+      validator,
+    );
+    await service.rebuild();
+    expect(registry.getSnapshot().map(theme => theme.owner)).toEqual([owner]);
+
+    const pendingRebuild = service.rebuild();
+    await callbackStarted;
+    enabled = false;
+    contributionHooks.replaceAll([]);
+    resolveReturn({ value: { themes: [palette('late', 'Late')] } });
+    await pendingRebuild;
+
+    expect(registry.getSnapshot()).toEqual([]);
+  });
+
+  it('rechecks earlier leases at publish after grant ABA during a later provider lookup', async() => {
+    // risk: lifecycle — removal or grant revoke/regrant during awaited work cannot resurrect stale provider data.
+    const firstOwner = 'function:first';
+    const secondOwner = 'function:second';
+    let secondGrantPending = false;
+    let signalSecondGrant!: () => void;
+    const secondGrantStarted = new Promise<void>(resolve => { signalSecondGrant = resolve; });
+    let resolveSecondGrant!: (value: boolean) => void;
+    const secondGrantResult = new Promise<boolean>(resolve => { resolveSecondGrant = resolve; });
+    const validator = new ThemePaletteValidator();
+    const registry = new ExtensionThemeRegistry(validator);
+    const repository = new InMemoryThemeContributorRepository([
+      { slug: 'first', manifest: { themes: [palette('first', 'First')] } },
+      { slug: 'second', manifest: { themes: [palette('second', 'Second')] } },
+    ]);
+    const availabilityHooks = new InMemoryAvailabilityHooks();
+    const contributionHooks = new HookRegistry({
+      safeGranted: async(extensionId) => {
+        if (extensionId === secondOwner && secondGrantPending) {
+          signalSecondGrant();
+          return await secondGrantResult;
+        }
+        return true;
+      },
+      safeEnabled: async() => true,
+      safeSchemas: { theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA },
+    });
+    contributionHooks.register({ extensionId: firstOwner, hook: 'theme_contributions', handler: async(payload) => ({ value: payload }) });
+    contributionHooks.register({ extensionId: secondOwner, hook: 'theme_contributions', handler: async(payload) => ({ value: payload }) });
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(availabilityHooks),
+      contributionHooks,
+      validator,
+    );
+    await service.rebuild();
+    expect(registry.getSnapshot().map(theme => theme.owner)).toEqual([firstOwner, secondOwner]);
+
+    secondGrantPending = true;
+    const pendingRebuild = service.rebuild();
+    await secondGrantStarted;
+    // The grant is true both before and after, but the existing revision fence invalidates A's old lease.
+    await contributionHooks.withAuthorizationMutation(firstOwner, 'theme_contributions', async() => undefined, true);
+    resolveSecondGrant(true);
+    await pendingRebuild;
+
+    expect(registry.getSnapshot().map(theme => theme.owner)).toEqual([secondOwner]);
   });
 
   it('rejects malformed availability records and forwards only validated IDs to the exact contributor', async() => {
