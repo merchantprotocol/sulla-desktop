@@ -4,9 +4,19 @@
 
 import { EventEmitter } from 'node:events';
 
-import { WebContentsView } from 'electron';
+import { clipboard, WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
+
+const loginStorage = vi.hoisted(() => ({
+  initialize: vi.fn(),
+  setFormValues: vi.fn(),
+  setAccountLabel: vi.fn(),
+  setConnectionStatus: vi.fn(),
+  getAccounts: vi.fn(),
+  getIntegrationValue: vi.fn(),
+}));
+vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => loginStorage }));
 
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: (sender: { owner?: unknown }) => sender.owner ?? null }));
 vi.mock('@pkg/main/eventLoopLagMonitor', () => ({ eventLoopLagMonitor: { start: vi.fn() } }));
@@ -24,6 +34,7 @@ vi.mock('electron', () => {
     app,
     BrowserWindow: { fromWebContents: () => null },
     WebContentsView: vi.fn(),
+    clipboard: { writeText: vi.fn() },
   };
 });
 
@@ -318,6 +329,95 @@ describe('BrowserTabViewManager window ownership', () => {
       await invoke({ action, url: 'https://example.test/destination' });
     }
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('refuses every clipboard/download export from a sticky tab, including a fill during menu removal (R7-06)', async() => {
+    const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send: vi.fn() } };
+    const marker = 'synthetic-export-marker';
+    const linkURL = `https://example.test/${ marker }/link`;
+    const srcURL = `https://example.test/${ marker }/image`;
+    const wc = Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(), mainFrame: {},
+      setWindowOpenHandler: vi.fn(),
+      getURL: () => 'https://example.test/',
+      executeJavaScript: vi.fn(async() => {}),
+      navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+      copy: vi.fn(), cut: vi.fn(), copyImageAt: vi.fn(), downloadURL: vi.fn(),
+    });
+    const view = { webContents: wc };
+    const manager = managerWith('exports', view, owner);
+    manager.attachListeners('exports', view);
+    const guard = CredentialFilledDocumentGuard.forWebContents(wc as any);
+    const write = vi.mocked(clipboard.writeText);
+    write.mockClear();
+    const warn = vi.spyOn(Logging.sulla, 'warn').mockImplementation(() => {});
+
+    const invoke = (action: string) => {
+      wc.emit('context-menu', {}, { linkURL, srcURL });
+      wc.ipc.emit('browser-tab-view:bridge-event', { senderFrame: wc.mainFrame }, {
+        type: 'context-menu-action', data: { action, url: linkURL, srcURL },
+      });
+      return new Promise<void>(resolve => setImmediate(resolve));
+    };
+
+    try {
+      for (const action of ['copy-link', 'copy-image-address', 'save-image']) await invoke(action);
+      expect(write.mock.calls).toEqual([[linkURL], [srcURL]]);
+      expect(wc.downloadURL).toHaveBeenCalledWith(srcURL);
+      write.mockClear();
+      wc.downloadURL.mockClear();
+
+      let finish!: () => void;
+      wc.executeJavaScript.mockImplementationOnce(async() => {}) // native menu injection
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }));
+      const pending = invoke('save-image');
+      guard.markCredentialFilled();
+      finish();
+      await pending;
+      guard.clearForNewDocument();
+
+      for (const action of ['copy', 'cut', 'copy-image', 'copy-link', 'copy-image-address', 'save-image']) {
+        await invoke(action);
+      }
+      expect.soft(write).not.toHaveBeenCalled();
+      expect.soft(wc.downloadURL).not.toHaveBeenCalled();
+      expect.soft(wc.copy).not.toHaveBeenCalled();
+      expect.soft(wc.cut).not.toHaveBeenCalled();
+      expect.soft(wc.copyImageAt).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledTimes(7);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(marker);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('never logs the synthetic username, label or origin when saving or detecting a duplicate login', async() => {
+    const origin = 'https://synthetic-private-login.test';
+    const username = 'synthetic-private-username';
+    const label = 'synthetic-private-label';
+    const password = 'synthetic-password';
+    const manager = managerWith('login', {}, ownerWindow(47));
+    manager.pendingCredentials = new Map();
+    manager.loginVault = { available: () => true };
+    manager.pushSaveToastToPage = vi.fn();
+    loginStorage.getAccounts.mockResolvedValue([{ account_id: 'synthetic' }]);
+    const saved: Record<string, string> = { website_url: origin, username, password };
+    loginStorage.getIntegrationValue.mockImplementation(async(_type: string, property: string) => ({
+      value: saved[property],
+    }));
+    const log = vi.spyOn(Logging.sulla, 'log').mockImplementation(() => {});
+    try {
+      await manager.saveVaultCredential(origin, username, password, label);
+      await manager.setPendingCredentials('login', origin, username, password, label);
+
+      expect(loginStorage.setFormValues).toHaveBeenCalled();
+      expect(manager.pushSaveToastToPage).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(log.mock.calls)).not.toMatch(/synthetic-private/);
+    } finally {
+      manager.clearPendingCredentials('login');
+      log.mockRestore();
+    }
   });
 
   it('rechecks the actual renderer text and capture targets before returning data (R6-04)', async() => {

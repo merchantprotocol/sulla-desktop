@@ -16,6 +16,38 @@ export type AgentJavaScriptDecision = 'allowed' | 'credential_filled' | 'passwor
  * same state without a module-level registry.
  */
 export class CredentialFilledDocumentGuard {
+  private static fillRevision = 0;
+  private static readonly protectedCookieHosts = new Set<string>();
+
+  /** Cookies remain in the shared session after their source tab is closed. */
+  static noteProtectedCookieOrigin(url: string): void {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        this.protectedCookieHosts.add(parsed.hostname);
+      }
+    } catch { /* No HTTP cookie origin. */ }
+  }
+
+  static isProtectedCookieDomain(domain: string): boolean {
+    const normalized = domain.toLowerCase().replace(/^\./, '');
+    if (!normalized) return false;
+    for (const host of this.protectedCookieHosts) {
+      if (host === normalized || host.endsWith(`.${ normalized }`) || normalized.endsWith(`.${ host }`)) return true;
+    }
+    return false;
+  }
+
+  /** Detect fills that start and disappear during an asynchronous read. */
+  static getFillRevision(): number {
+    return this.fillRevision;
+  }
+
+  static isTainted(webContents: WebContents): boolean {
+    const holder = webContents as WebContents & { [GUARD_KEY]?: CredentialFilledDocumentGuard };
+    return holder[GUARD_KEY]?.isCredentialFillTainted() === true;
+  }
+
   private credentialFilled = false;
   /** Sticky for this WebContents: redirects can reflect credentials after the source document navigates. */
   private credentialFillTaint = false;
@@ -28,6 +60,7 @@ export class CredentialFilledDocumentGuard {
   };
 
   private readonly onNavigate = (): void => {
+    if (this.isCredentialFillTainted()) this.noteCurrentCookieOrigin();
     this.clearForNewDocument();
   };
   private readonly onDestroyed = (): void => {
@@ -79,7 +112,10 @@ export class CredentialFilledDocumentGuard {
   /** A popup can still receive page-controlled detail if its opener fills later. */
   inheritCredentialTaintFrom(opener: CredentialFilledDocumentGuard): void {
     this.openerGuard = opener;
-    if (opener.isCredentialFillTainted()) this.credentialFillTaint = true;
+    if (opener.isCredentialFillTainted()) {
+      this.credentialFillTaint = true;
+      this.noteCurrentCookieOrigin();
+    }
   }
 
   isScriptedDocument(): boolean {
@@ -91,8 +127,16 @@ export class CredentialFilledDocumentGuard {
   }
 
   markCredentialFilled(): void {
+    CredentialFilledDocumentGuard.fillRevision++;
     this.credentialFilled = true;
     this.credentialFillTaint = true;
+    this.noteCurrentCookieOrigin();
+  }
+
+  private noteCurrentCookieOrigin(): void {
+    try {
+      CredentialFilledDocumentGuard.noteProtectedCookieOrigin(this.webContents.getURL());
+    } catch { /* No live URL. */ }
   }
 
   /**
