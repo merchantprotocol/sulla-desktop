@@ -21,16 +21,16 @@ export interface ChatStallTraceIpcDependencies {
   record(input: ChatStallTraceInput, resolvedRunId?: unknown): unknown;
 }
 
-const RENDERER_PHASES = new Set(['stall_enter', 'stall_clear', 'stop_snapshot']);
-const INDICATORS = new Set(['bubble', 'glow']);
-const TRANSITIONS = new Set(['entered', 'cleared']);
-const SOURCES = new Set([
-  'timer', 'root_turn', 'chat_activity', 'tool_start', 'tool_result', 'stream',
-  'agent_activity', 'user_stop', 'provider_stream', 'cli_output', 'unknown',
-]);
-
 /** Validates renderer trace requests and binds them to an existing local chat. */
 export class ChatStallTraceIpcService {
+  private readonly rendererPhases = new Set(['stall_enter', 'stall_clear', 'stop_snapshot']);
+  private readonly indicators = new Set(['bubble', 'glow']);
+  private readonly transitions = new Set(['entered', 'cleared']);
+  private readonly sources = new Set([
+    'timer', 'root_turn', 'chat_activity', 'tool_start', 'tool_result', 'stream',
+    'agent_activity', 'user_stop', 'provider_stream', 'cli_output', 'unknown',
+  ]);
+
   constructor(private readonly dependencies: ChatStallTraceIpcDependencies) {}
 
   async record(event: ChatStallTraceIpcEvent, raw: unknown): Promise<void> {
@@ -62,7 +62,7 @@ export class ChatStallTraceIpcService {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
     const value = raw as Record<string, unknown>;
     if (typeof value.threadId !== 'string' || value.threadId.length > 100) return undefined;
-    if (typeof value.phase !== 'string' || !RENDERER_PHASES.has(value.phase)) return undefined;
+    if (typeof value.phase !== 'string' || !this.rendererPhases.has(value.phase)) return undefined;
 
     const phase = value.phase as 'stall_enter' | 'stall_clear' | 'stop_snapshot';
     const input: ChatStallTraceInput = { threadId: value.threadId, phase };
@@ -72,14 +72,14 @@ export class ChatStallTraceIpcService {
     if (phase === 'stop_snapshot') {
       input.source = 'user_stop';
     } else {
-      if (typeof value.indicator !== 'string' || !INDICATORS.has(value.indicator)) return undefined;
-      if (typeof value.transition !== 'string' || !TRANSITIONS.has(value.transition)) return undefined;
+      if (typeof value.indicator !== 'string' || !this.indicators.has(value.indicator)) return undefined;
+      if (typeof value.transition !== 'string' || !this.transitions.has(value.transition)) return undefined;
       if ((phase === 'stall_enter' && value.transition !== 'entered') || (phase === 'stall_clear' && value.transition !== 'cleared')) return undefined;
       input.indicator = value.indicator;
       input.transition = value.transition;
-      if (typeof value.source === 'string' && SOURCES.has(value.source)) input.source = value.source;
+      if (typeof value.source === 'string' && this.sources.has(value.source)) input.source = value.source;
     }
-    if (typeof value.activitySource === 'string' && SOURCES.has(value.activitySource)) input.activitySource = value.activitySource;
+    if (typeof value.activitySource === 'string' && this.sources.has(value.activitySource)) input.activitySource = value.activitySource;
     if (typeof value.quietMs === 'number' && Number.isFinite(value.quietMs)) input.quietMs = value.quietMs;
     if (typeof value.lastActivityAt === 'number' && Number.isFinite(value.lastActivityAt)) input.lastActivityAt = value.lastActivityAt;
     if (typeof value.at === 'number' && Number.isFinite(value.at)) input.at = value.at;

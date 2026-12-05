@@ -606,7 +606,7 @@ describe('public model CLI lifecycle diagnostics', () => {
     expect(JSON.stringify(traces.records)).not.toContain('private-prompt');
     expect(JSON.stringify(traces.records)).not.toContain('Synthetic test request');
     expect(traces.records.every(record => record.provider === cli)).toBe(true);
-    expect(traces.records.some(record => record.phase === 'cli_receipt' || record.phase === 'provider_ack_unknown')).toBe(false);
+    expect(traces.records.some(record => String(record.phase) === 'cli_receipt' || String(record.phase) === 'provider_ack_unknown')).toBe(false);
     if (usesRuntimeExec) {
       expect(traces.records.some(record => record.phase === 'process_started' || record.phase === 'process_exit')).toBe(false);
     } else {
@@ -639,7 +639,7 @@ describe('public model CLI lifecycle diagnostics', () => {
     expect(traces.records[0]).toMatchObject({ provider: cli, source: 'runtime_exec', status: 'started' });
     expect(traces.records[1]).toMatchObject({ provider: cli, source: 'runtime_exec', status: 'failed', success: false });
     expect(traces.records.some(record => record.phase === 'process_started' || record.phase === 'process_exit'
-      || record.phase === 'cli_receipt' || record.phase === 'provider_ack_unknown')).toBe(false);
+      || String(record.phase) === 'cli_receipt' || String(record.phase) === 'provider_ack_unknown')).toBe(false);
     expect(JSON.stringify(traces.records)).not.toContain('synthetic remote executable unavailable');
   });
 
@@ -706,6 +706,6 @@ describe('public model CLI lifecycle diagnostics', () => {
       && record.threadId === 'thread_8_stalltrace' && record.runId === 'canonical-run-8')).toBe(true);
     expect(JSON.stringify(traces.records)).not.toContain('fixture-token');
     expect(JSON.stringify(traces.records)).not.toContain('private-prompt');
-    expect(traces.records.some(record => record.phase === 'cli_receipt' || record.phase === 'provider_ack_unknown')).toBe(false);
+    expect(traces.records.some(record => String(record.phase) === 'cli_receipt' || String(record.phase) === 'provider_ack_unknown')).toBe(false);
   });
 });

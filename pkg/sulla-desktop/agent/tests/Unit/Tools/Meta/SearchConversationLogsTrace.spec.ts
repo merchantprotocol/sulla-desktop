@@ -8,9 +8,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { ConversationHistoryModel } from '../../../../database/models/ConversationHistoryModel';
+import { metaToolManifests } from '../../../../tools/meta/manifests';
 import { SearchConversationLogsWorker } from '../../../../tools/meta/search_conversation_logs';
+import { ToolRegistry } from '../../../../tools/registry';
+import { toolDecisionPort, type ToolDecisionPort } from '../../../../tools/toolDecisionPort';
+import * as sullaPaths from '../../../../utils/sullaPaths';
 
 class ConversationLogsFixtureWorker extends SearchConversationLogsWorker {
   constructor(logsDir: string) {
@@ -42,7 +47,7 @@ function digest(label: string, length: 32 | 64 = 64): string {
 }
 
 function traceRecord(overrides: Record<string, unknown>): Record<string, unknown> {
-  const row = {
+  const row: Record<string, unknown> = {
     eventId: digest('event-default', 64),
     threadId: 'thread_1_1',
     runId: digest('run-a'),
@@ -68,6 +73,43 @@ function traceRecord(overrides: Record<string, unknown>): Record<string, unknown
 }
 
 describe('search_conversation_logs chat-stall trace mode', () => {
+  it('dispatches through the registered worker with default I/O dependencies', async() => {
+    // risk: data accuracy — registry construction must retain production I/O defaults without constructor overrides.
+    const fixture = new ConversationLogsFixture();
+    const resolveLogsDir = vi.spyOn(sullaPaths, 'resolveSullaLogsDir').mockReturnValue(fixture.logsDir);
+    const getFileAssociations = vi.spyOn(ConversationHistoryModel, 'getFileAssociations').mockResolvedValue({ log_file: null });
+    const decisions: ToolDecisionPort = {
+      requiresApproval: async() => false,
+      request: async() => { throw new Error('Read-only search should not request approval.'); },
+    };
+    const resolveDecisions = vi.spyOn(toolDecisionPort, 'resolve').mockReturnValue(decisions);
+    try {
+      fixture.writeThreadLog('thread_1_1', [traceRecord({ eventId: 'default-constructor-event' })]);
+      const registry = new ToolRegistry();
+      registry.registerManifests(metaToolManifests.filter(manifest => manifest.name === 'search_conversation_logs'));
+      const worker = await registry.createToolForCategory('observation', 'search_conversation_logs');
+      expect(worker).toBeInstanceOf(SearchConversationLogsWorker);
+
+      const response = await worker.call({
+        thread_id: 'thread_1_1',
+        diagnostic_mode: 'chat_stall_trace',
+      });
+
+      expect(response.success).toBe(true);
+      expect(resolveLogsDir).toHaveBeenCalledOnce();
+      expect(getFileAssociations).toHaveBeenCalledOnce();
+      expect(getFileAssociations).toHaveBeenCalledWith('thread_1_1');
+      const result = JSON.parse(response.result as string);
+      expect(result.mode).toBe('chat_stall_trace');
+      expect(result.timeline).toHaveLength(1);
+    } finally {
+      resolveDecisions.mockRestore();
+      getFileAssociations.mockRestore();
+      resolveLogsDir.mockRestore();
+      fixture.dispose();
+    }
+  });
+
   it('finds multiple yellow episodes and correlates safe run/call lifecycle metadata', async() => {
     // risk: privacy/data accuracy — only validated trace fields may escape; episodes and parallel calls must remain attributable.
     const fixture = new ConversationLogsFixture();
