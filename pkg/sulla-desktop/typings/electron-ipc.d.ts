@@ -1453,6 +1453,7 @@ export interface IpcRendererEvents {
   'internal-tab-view:updated': (tabId: string, descriptor: unknown) => void;
   'internal-tab-view:loaded': (tabId: string) => void;
   'conversation-servers:changed': (event: { channelId: string }) => void;
+  'org-conversations:changed': (event: { orgId: string }) => void;
   'conversation-agent-dms:changed': (event: { dmId: string }) => void;
   'tabs:release': (transferId: string, tabId: string) => void;
   'tabs:release-finalize': (transferId: string, tabId: string) => void;

@@ -18,6 +18,7 @@ export interface ConversationInboxIpc {
   participant(orgId: string): Promise<{ userId: string }>;
   start(request: { orgId: string; participantUserIds: string[]; kind: 'direct' | 'group' }): Promise<{ conversationId: string }>;
   send(input: { orgId: string; conversationId: string; toUserIds: string[]; text: string }): Promise<{ message: unknown }>;
+  onOrganizationChanged?(listener: (orgId: string) => void): () => void;
 }
 
 /** Timers behind the organization retry, injectable so tests don't wait. */
@@ -45,6 +46,9 @@ export class ConversationInboxController {
   private initializing = false;
   private retryAttempt = 0;
   private retryTimer: number | undefined;
+  private unsubscribeOrganizationChanged: (() => void) | undefined;
+  private pendingLiveRefreshOrg: string | undefined;
+  private liveRefreshLoop: Promise<void> | undefined;
 
   constructor(gateway: OrgConversationsGateway, private readonly ipc: ConversationInboxIpc, readonly store: ConversationScreenStore, private readonly timers: ConversationTimers) {
     this.loader = new OrgConversationsLoader(gateway);
@@ -68,12 +72,18 @@ export class ConversationInboxController {
   get data() { return this.dataState.data; }
 
   mount(): void {
-    this.mounted = true;
+    if (!this.mounted) {
+      this.mounted = true;
+      this.unsubscribeOrganizationChanged = this.ipc.onOrganizationChanged?.(orgId => this.onOrganizationChanged(orgId));
+    }
     void this.initialize();
   }
 
   unmount(): void {
     this.mounted = false;
+    this.unsubscribeOrganizationChanged?.();
+    this.unsubscribeOrganizationChanged = undefined;
+    this.pendingLiveRefreshOrg = undefined;
     this.clearRetry();
     this.store.dispose();
   }
@@ -88,6 +98,32 @@ export class ConversationInboxController {
   }
 
   setOnline(online: boolean): void { this.state.online = online; }
+
+  /** A scoped, body-free invalidation; ignore stale/foreign orgs and refetch via the authenticated inbox gateway. */
+  private onOrganizationChanged(orgId: string): void {
+    if (!this.mounted || !orgId || orgId.length > 256 || orgId !== this.state.activeOrg) return;
+    this.pendingLiveRefreshOrg = orgId;
+    this.startLiveRefreshLoop();
+  }
+
+  private startLiveRefreshLoop(): void {
+    if (this.liveRefreshLoop) return;
+    this.liveRefreshLoop = this.drainLiveRefreshQueue()
+      .catch(cause => { this.state.error = cause instanceof Error ? cause.message : 'Could not refresh conversations'; })
+      .finally(() => {
+        this.liveRefreshLoop = undefined;
+        if (this.mounted && this.pendingLiveRefreshOrg) this.startLiveRefreshLoop();
+      });
+  }
+
+  private async drainLiveRefreshQueue(): Promise<void> {
+    while (this.mounted && this.pendingLiveRefreshOrg) {
+      const orgId = this.pendingLiveRefreshOrg;
+      this.pendingLiveRefreshOrg = undefined;
+      if (orgId !== this.state.activeOrg) continue;
+      await this.refresh();
+    }
+  }
 
   /** Loads the active org. A failed read keeps the last good data; an overtaken load writes nothing. */
   async refresh(): Promise<void> {

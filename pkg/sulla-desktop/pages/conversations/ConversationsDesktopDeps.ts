@@ -67,6 +67,19 @@ export class DesktopConversationAgentDmIpc implements ConversationAgentDmIpc {
   }
 }
 
+/** Receives body-free organization invalidations; each inbox refetches through its existing scoped IPC. */
+export class DesktopConversationInboxLiveEvents {
+  constructor(private readonly ipc: ElectronIpcRenderer) {}
+
+  onOrganizationChanged(listener: (orgId: string) => void): () => void {
+    const handler = (_event: unknown, update: { orgId?: unknown }): void => {
+      if (typeof update?.orgId === 'string') listener(update.orgId);
+    };
+    this.ipc.on('org-conversations:changed', handler);
+    return () => { this.ipc.removeListener('org-conversations:changed', handler) };
+  }
+}
+
 /** Builds the Conversations page's dependencies on Electron's renderer IPC: the same channels as before. */
 export class ConversationsDesktopDeps {
   constructor(private readonly ipc: ElectronIpcRenderer, private readonly host: Pick<Window, 'setTimeout' | 'clearTimeout'>) {}
@@ -108,11 +121,13 @@ export class ConversationsDesktopDeps {
 
   private inboxIpc(): ConversationInboxIpc {
     const ipc = this.ipc;
+    const liveEvents = new DesktopConversationInboxLiveEvents(ipc);
     return {
       organizations: () => ipc.invoke('org-conversations:organizations'),
       participant: org => ipc.invoke('org-conversations:participant', org),
       start: request => ipc.invoke('org-conversations:start', request),
       send: input => ipc.invoke('org-conversations:send', input),
+      onOrganizationChanged: listener => liveEvents.onOrganizationChanged(listener),
     };
   }
 }
