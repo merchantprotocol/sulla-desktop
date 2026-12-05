@@ -170,7 +170,16 @@ function render(html: string): void {
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
   });
-  const markup = safe;
+  // Keep sanitized links as native anchors so Electron's window-open policy
+  // can route web links to a separate in-app browser tab. Rewriting clicks
+  // here would break modifier keys, Enter, and nested anchor contents.
+  const container = document.createElement('template');
+  container.innerHTML = safe;
+  container.content.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((anchor) => {
+    anchor.setAttribute('target', '_blank');
+    anchor.setAttribute('rel', 'noopener noreferrer');
+  });
+  const markup = container.innerHTML;
 
   if (markup === lastMarkup) {
     syncTheme();
