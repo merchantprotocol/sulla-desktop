@@ -34,6 +34,7 @@ const MAX_LIMIT = 200;
 
 type ChatStallTracePhase =
   | 'stall_enter' | 'stall_clear' | 'stop_snapshot'
+  | 'process_started'
   | 'turn_started' | 'turn_completed' | 'turn_failed' | 'turn_stopped' | 'turn_timed_out' | 'turn_disconnected'
   | 'tool_started' | 'executor_completed' | 'result_queued' | 'ui_result_sent' | 'ui_result_not_sent'
   | 'provider_handoff_started' | 'model_activity' | 'cli_receipt' | 'provider_ack_unknown'
@@ -92,6 +93,7 @@ class ChatStallTraceRecordProjector {
   ]);
   private readonly phases = new Set<ChatStallTracePhase>([
     'stall_enter', 'stall_clear', 'stop_snapshot',
+    'process_started',
     'turn_started', 'turn_completed', 'turn_failed', 'turn_stopped', 'turn_timed_out', 'turn_disconnected',
     'tool_started', 'executor_completed', 'result_queued', 'ui_result_sent', 'ui_result_not_sent',
     'provider_handoff_started', 'model_activity', 'cli_receipt', 'provider_ack_unknown',

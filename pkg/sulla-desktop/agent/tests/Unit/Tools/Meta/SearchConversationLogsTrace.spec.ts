@@ -74,6 +74,10 @@ describe('search_conversation_logs chat-stall trace mode', () => {
     try {
       fixture.writeThreadLog('thread_1_1', [
         traceRecord({
+          eventId: 'process-start', phase: 'process_started', source: 'unknown', provider: 'codex', status: 'started',
+          ts: '2026-12-04T11:59:59.000Z',
+        }),
+        traceRecord({
           eventId: 'run-a-enter', phase: 'stall_enter', indicator: 'bubble', transition: 'entered',
           quietMs: 60_000, lastActivityAt: Date.parse('2026-12-04T11:59:00.000Z'),
         }),
@@ -113,9 +117,12 @@ describe('search_conversation_logs chat-stall trace mode', () => {
         expect.objectContaining({ eventId: digest('run-b-enter', 64), runId: digest('run-b'), indicator: 'glow', clearEventId: digest('run-b-clear', 64) }),
       ]);
       expect(diagnostic.timeline.map((event: any) => event.eventId)).toEqual([
-        digest('run-a-enter', 64), digest('call-a-start', 64), digest('call-b-start', 64), digest('call-b-receipt', 64),
+        digest('process-start', 64), digest('run-a-enter', 64), digest('call-a-start', 64), digest('call-b-start', 64), digest('call-b-receipt', 64),
         digest('call-a-result-sent', 64), digest('run-a-clear', 64), digest('run-b-enter', 64), digest('run-b-clear', 64),
       ]);
+      const processStarted = diagnostic.timeline[0];
+      expect(processStarted).toMatchObject({ phase: 'process_started', source: 'unknown', provider: 'codex', status: 'started' });
+      expect(processStarted).toMatchObject({ cliReceipt: 'unknown', providerAck: 'unknown' });
       const cliReceipt = diagnostic.timeline.find((event: any) => event.eventId === digest('call-b-receipt', 64));
       expect(cliReceipt).toMatchObject({
         callId: digest('call-b'), phase: 'cli_receipt', cliReceipt: 'observed', providerAck: 'unknown',

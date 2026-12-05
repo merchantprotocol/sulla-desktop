@@ -50,7 +50,7 @@ export interface ModelCliDiagnosticRecord {
 }
 
 export type ModelCliLifecycleTracePhase =
-  | 'turn_started'
+  | 'process_started'
   | 'model_activity'
   | 'retrying'
   | 'process_exit'
@@ -208,7 +208,7 @@ export class ModelCliDiagnosticRun {
     if (this.processStartedForAttempt) return;
     this.processStartedForAttempt = true;
     this.traceStarted = true;
-    this.emitLifecycleTrace('turn_started', { status: 'started' });
+    this.emitLifecycleTrace('process_started', { status: 'started' });
   }
 
   /** Sample output activity so long token streams never become per-token logs. */
@@ -217,7 +217,7 @@ export class ModelCliDiagnosticRun {
     const at = this.safeTimestamp(this.now());
     if (at === 0 || (this.lastActivityTraceAt !== undefined && at - this.lastActivityTraceAt < 5_000)) return;
     this.lastActivityTraceAt = at;
-    this.emitLifecycleTrace('model_activity', { at });
+    this.emitLifecycleTrace('model_activity', { at, source: 'cli_output' });
   }
 
   processExited(outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown'): void {
@@ -225,7 +225,7 @@ export class ModelCliDiagnosticRun {
     const status = outcome === 'cancelled' ? 'stopped' : outcome;
     const success = outcome === 'completed' ? true
       : outcome === 'failed' || outcome === 'timeout' ? false : undefined;
-    this.emitLifecycleTrace('process_exit', { status, ...(success !== undefined ? { success } : {}) });
+    this.emitLifecycleTrace('process_exit', { status, source: 'unknown', ...(success !== undefined ? { success } : {}) });
     this.processStartedForAttempt = false;
   }
 
@@ -233,7 +233,7 @@ export class ModelCliDiagnosticRun {
   timeout(): void {
     if (!this.processStartedForAttempt || this.timeoutRecordedForAttempt) return;
     this.timeoutRecordedForAttempt = true;
-    this.emitLifecycleTrace('timeout', { status: 'timeout', success: false });
+    this.emitLifecycleTrace('timeout', { status: 'timeout', success: false, source: 'unknown' });
   }
 
   /** Accepts only typed fields; message/reason/body text is deliberately ignored. */
@@ -252,7 +252,7 @@ export class ModelCliDiagnosticRun {
     const reason = evidence.reason === 'unknown' ? this.reasonFromTypedError(error) : evidence.reason;
     this.lastReason = reason;
     this.retryCount++;
-    this.emitLifecycleTrace('retrying', { status: 'unknown' });
+    this.emitLifecycleTrace('retrying', { status: 'unknown', source: 'unknown' });
     this.emit({
       attempt: this.attempt,
       phase:   this.phaseFor(error),
@@ -329,7 +329,7 @@ export class ModelCliDiagnosticRun {
         ...(this.clientRunId ? { clientRunId: this.clientRunId } : {}),
         provider: this.cli,
         phase,
-        source: fields.source ?? 'cli_output',
+        source: fields.source ?? 'unknown',
         ...(fields.status ? { status: fields.status } : {}),
         ...(fields.success !== undefined ? { success: fields.success } : {}),
         at: timestamp,

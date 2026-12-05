@@ -588,15 +588,17 @@ describe('public model CLI lifecycle diagnostics', () => {
     expect(sink.lines.join('\n')).not.toContain('Synthetic test request');
 
     expect(traces.records.map(record => record.phase)).toEqual([
-      'turn_started', 'model_activity', 'process_exit', 'retrying',
-      'turn_started', 'model_activity', 'process_exit',
+      'process_started', 'model_activity', 'process_exit', 'retrying',
+      'process_started', 'model_activity', 'process_exit',
     ]);
     expect(traces.records[0]).toMatchObject({
       threadId: 'thread_7_stalltrace', runId: 'canonical-run-7', clientRunId: 'client-run-7',
-      provider: cli, phase: 'turn_started', source: 'cli_output', status: 'started',
+      provider: cli, phase: 'process_started', source: 'unknown', status: 'started',
     });
-    expect(traces.records[2]).toMatchObject({ phase: 'process_exit', status: 'failed', success: false });
-    expect(traces.records[6]).toMatchObject({ phase: 'process_exit', status: 'completed', success: true });
+    expect(traces.records[1]).toMatchObject({ phase: 'model_activity', source: 'cli_output' });
+    expect(traces.records[2]).toMatchObject({ phase: 'process_exit', source: 'unknown', status: 'failed', success: false });
+    expect(traces.records[3]).toMatchObject({ phase: 'retrying', source: 'unknown' });
+    expect(traces.records[6]).toMatchObject({ phase: 'process_exit', source: 'unknown', status: 'completed', success: true });
     expect(JSON.stringify(traces.records)).not.toContain('fixture-token');
     expect(JSON.stringify(traces.records)).not.toContain('private-prompt');
     expect(JSON.stringify(traces.records)).not.toContain('Synthetic test request');
@@ -638,11 +640,15 @@ describe('public model CLI lifecycle diagnostics', () => {
     run.processExited('unknown');
 
     expect(traces.records.map(record => record.phase)).toEqual([
-      'turn_started', 'model_activity', 'process_exit', 'retrying',
-      'turn_started', 'timeout', 'process_exit',
-      'turn_started', 'process_exit', 'turn_stopped',
-      'turn_started', 'process_exit',
+      'process_started', 'model_activity', 'process_exit', 'retrying',
+      'process_started', 'timeout', 'process_exit',
+      'process_started', 'process_exit', 'turn_stopped',
+      'process_started', 'process_exit',
     ]);
+    expect(traces.records.filter(record => record.phase === 'process_started').every(record => record.source === 'unknown')).toBe(true);
+    expect(traces.records.filter(record => record.phase === 'model_activity').every(record => record.source === 'cli_output')).toBe(true);
+    expect(traces.records.filter(record => record.phase === 'retrying' || record.phase === 'timeout'
+      || record.phase === 'process_exit').every(record => record.source === 'unknown')).toBe(true);
     expect(traces.records.filter(record => record.phase === 'process_exit').map(record => record.status))
       .toEqual(['failed', 'timeout', 'stopped', 'unknown']);
     expect(traces.records.filter(record => record.phase === 'process_exit').map(record => record.success))

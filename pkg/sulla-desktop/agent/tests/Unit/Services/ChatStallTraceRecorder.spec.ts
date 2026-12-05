@@ -156,9 +156,11 @@ describe('ChatStallTraceRecorder', () => {
     // risk: diagnostics accuracy — process termination is observable but does not prove result delivery.
     const { writer, recorder } = fixture();
     const base = { threadId: THREAD, runId: 'graph-run-exit' };
+    recorder.record({ ...base, phase: 'process_started', provider: 'codex', source: 'unknown', status: 'started', at: 999 });
     recorder.record({ ...base, phase: 'process_exit', provider: 'codex', status: 'error', success: false, at: 1_000 });
     recorder.record({ ...base, phase: 'disconnected', provider: 'codex', status: 'disconnected', at: 1_001 });
-    expect(writer.events.map(({ event }) => event.phase)).toEqual(['process_exit', 'disconnected']);
+    expect(writer.events.map(({ event }) => event.phase)).toEqual(['process_started', 'process_exit', 'disconnected']);
+    expect(writer.events[0]?.event).toMatchObject({ source: 'unknown', status: 'started' });
     expect(writer.events.every(({ event }) => event.cliReceipt === 'unknown' && event.providerAck === 'unknown')).toBe(true);
   });
 
