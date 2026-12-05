@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { prepareWorkerTurnPrompt, WorkerPromptBuilder } from '../../tools/agents/workerMessaging';
 
@@ -16,6 +16,12 @@ vi.mock('../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagi
   isTargetCurrent: queued.isTargetCurrent,
   markMessagesDelivered: queued.markMessagesDelivered,
 } }));
+
+beforeEach(() => {
+  queued.pendingMessagesForThread.mockReset().mockResolvedValue([]);
+  queued.isTargetCurrent.mockReset().mockResolvedValue(true);
+  queued.markMessagesDelivered.mockReset().mockResolvedValue([]);
+});
 
 describe('WorkerPromptBuilder', () => {
   it('injects the delegated job identity and Sulla-only waiting rules', () => {
@@ -86,7 +92,12 @@ describe('WorkerPromptBuilder', () => {
     ]);
     queued.markMessagesDelivered.mockResolvedValueOnce(['routine-fyi']);
 
-    const prompt = await prepareWorkerTurnPrompt({ metadata: { ...identity, isSubAgent: false } }, 'base prompt');
+    const prompt = await prepareWorkerTurnPrompt({ metadata: {
+      delegatedJobId: identity.jobId,
+      delegatedTaskIndex: identity.taskIndex,
+      threadId: identity.threadId,
+      isSubAgent: false,
+    } }, 'base prompt');
 
     expect(queued.isTargetCurrent).toHaveBeenCalledWith(identity);
     expect(queued.pendingMessagesForThread).toHaveBeenCalledWith(identity.threadId, identity);
@@ -101,13 +112,18 @@ describe('WorkerPromptBuilder', () => {
     // risk: authority — stale or forged delegated metadata cannot open another task's mailbox.
     const identity = { jobId: 'unverified-job', taskIndex: 1, threadId: 'unverified-thread' };
     queued.isTargetCurrent.mockResolvedValueOnce(false);
-    queued.pendingMessagesForThread.mockClear();
 
-    const prompt = await prepareWorkerTurnPrompt({ metadata: { ...identity, isSubAgent: false } }, 'base prompt');
+    const prompt = await prepareWorkerTurnPrompt({ metadata: {
+      delegatedJobId: identity.jobId,
+      delegatedTaskIndex: identity.taskIndex,
+      threadId: identity.threadId,
+      isSubAgent: false,
+    } }, 'base prompt');
 
     expect(prompt).toBe('base prompt');
     expect(queued.isTargetCurrent).toHaveBeenCalledWith(identity);
     expect(queued.pendingMessagesForThread).not.toHaveBeenCalled();
+    expect(queued.markMessagesDelivered).not.toHaveBeenCalled();
   });
 
   it('does not inject a scoped FYI when the read-to-receipt race rejects its stale identity', async() => {
@@ -120,10 +136,56 @@ describe('WorkerPromptBuilder', () => {
     // The conditional SQL receipt returns no claimed ID after the task rebinds.
     queued.markMessagesDelivered.mockResolvedValueOnce([]);
 
-    const prompt = await prepareWorkerTurnPrompt({ metadata: { ...identity, isSubAgent: false } }, 'base prompt');
+    const prompt = await prepareWorkerTurnPrompt({ metadata: {
+      delegatedJobId: identity.jobId,
+      delegatedTaskIndex: identity.taskIndex,
+      threadId: identity.threadId,
+      isSubAgent: false,
+    } }, 'base prompt');
 
+    expect(queued.isTargetCurrent).toHaveBeenCalledWith(identity);
+    expect(queued.pendingMessagesForThread).toHaveBeenCalledWith(identity.threadId, identity);
     expect(queued.markMessagesDelivered).toHaveBeenCalledWith(['stale-fyi'], identity.threadId, identity);
     expect(prompt).not.toContain(staleNotice);
     expect(prompt).toContain('base prompt');
   });
+
+  it.each(['empty', 'partial', 'throw'] as const)(
+    'preserves legacy decisions and approval FYIs when receipt %s while suppressing unreceipted scoped status',
+    async(receiptOutcome) => {
+      // risk: decision/approval delivery must retain baseline behavior while scoped blocker notices fail closed.
+      const identity = { jobId: 'mixed-job', taskIndex: 4, threadId: 'mixed-thread' };
+      const routineStatus = '[Blocker update from worker] is blocked: waiting for a choice';
+      const legacyDecision = '[Decision from worker] approve the queued change';
+      const approvalFyi = '[FYI from worker] approval is required';
+      queued.pendingMessagesForThread.mockResolvedValueOnce([
+        { id: 'routine-status', jobId: identity.jobId, taskIndex: identity.taskIndex, message: routineStatus, messageKind: 'decision-fyi' },
+        { id: 'legacy-decision', jobId: identity.jobId, taskIndex: identity.taskIndex, message: legacyDecision, messageKind: 'decision' },
+        { id: 'approval-fyi', jobId: identity.jobId, taskIndex: identity.taskIndex, message: approvalFyi, messageKind: 'decision-fyi' },
+      ]);
+      if (receiptOutcome === 'throw') {
+        queued.markMessagesDelivered.mockRejectedValueOnce(new Error('receipt unavailable'));
+      } else if (receiptOutcome === 'partial') {
+        queued.markMessagesDelivered.mockResolvedValueOnce(['legacy-decision', 'approval-fyi']);
+      } else {
+        queued.markMessagesDelivered.mockResolvedValueOnce([]);
+      }
+
+      const prompt = await prepareWorkerTurnPrompt({ metadata: {
+        delegatedJobId: identity.jobId,
+        delegatedTaskIndex: identity.taskIndex,
+        threadId: identity.threadId,
+        isSubAgent: false,
+      } }, 'base prompt');
+
+      expect(queued.isTargetCurrent).toHaveBeenCalledWith(identity);
+      expect(queued.pendingMessagesForThread).toHaveBeenCalledWith(identity.threadId, identity);
+      expect(queued.markMessagesDelivered).toHaveBeenCalledWith(
+        ['routine-status', 'legacy-decision', 'approval-fyi'], identity.threadId, identity,
+      );
+      expect(prompt).not.toContain(routineStatus);
+      expect(prompt).toContain(legacyDecision);
+      expect(prompt).toContain(approvalFyi);
+    },
+  );
 });

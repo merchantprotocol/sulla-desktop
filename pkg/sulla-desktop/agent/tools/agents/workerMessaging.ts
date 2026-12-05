@@ -35,6 +35,10 @@ function representedMessageIds(state: any): Set<string> {
 }
 
 class QueuedWorkerMessagePresenter {
+  isRoutineScopedStatus(message: AgentJobMessage): boolean {
+    return message.messageKind === 'decision-fyi' && message.message.startsWith('[Blocker update from ');
+  }
+
   forTarget(messages: AgentJobMessage[], expectedTarget?: AgentJobTaskIdentity): AgentJobMessage[] {
     return messages.filter(message => {
       if (expectedTarget) {
@@ -43,7 +47,7 @@ class QueuedWorkerMessagePresenter {
       // A scoped routine blocker may only be consumed by a prompt carrying
       // the exact delegated task identity. Human decision FYIs keep their
       // existing thread-bound delivery when no delegated identity is present.
-      return !(message.messageKind === 'decision-fyi' && message.message.startsWith('[Blocker update from '));
+      return !this.isRoutineScopedStatus(message);
     });
   }
 
@@ -110,7 +114,8 @@ export async function prepareWorkerTurnPrompt(state: any, basePrompt: string): P
 
   const receiptSet = new Set(receiptIds);
   const orchestratorMessages = deliverable
-    .filter(message => receiptSet.has(message.id) && !represented.has(message.id))
+    .filter(message => !represented.has(message.id))
+    .filter(message => !presenter.isRoutineScopedStatus(message) || receiptSet.has(message.id))
     .map(message => presenter.present(message))
     .join('\n\n');
 
