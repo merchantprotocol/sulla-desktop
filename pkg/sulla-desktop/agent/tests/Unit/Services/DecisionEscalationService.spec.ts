@@ -345,7 +345,7 @@ describe('DecisionEscalationService', () => {
       answers: [{ question: 'Which route?', selected: ['B'] }],
     });
     expect(harness.askerMessages).toEqual([{
-      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('[Decision answered by coding-manager]'),
+      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('[Decision answered by agent coding-manager]'),
     }]);
   });
 

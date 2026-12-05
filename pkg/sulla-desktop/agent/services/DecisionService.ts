@@ -552,7 +552,7 @@ export class DecisionService {
         }
       }
       this.changed(persisted);
-      return { settled: true, conversationId: record.conversationId, ...(receipt.reason ? { reason: receipt.reason } : {}) };
+      return { ...receipt, settled: true, conversationId: record.conversationId };
     } finally {
       if (entry) entry.busy = false;
     }

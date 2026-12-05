@@ -453,27 +453,35 @@ describe('DecisionService', () => {
       payload: { answerRoute: 'inbox', askerJobId: 'asker-job', askerTaskIndex: '0' },
       route: { authority: 'any', holderIndex: 0, chain: [{ threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'manager', jobId: 'parent-job', taskIndex: 0, kind: 'agent' }, { threadId: 'root', channel: 'sulla-desktop', agentId: 'human', kind: 'human' }], history: [] },
     };
+    const asker = { jobId: 'asker-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'child-thread' };
+    const wake = { send: vi.fn(async() => true) };
     const jobMessages = { send: vi.fn(async() => true) };
     const pendingDecisions = {
       expireOpenDecisions: vi.fn(async() => []),
       answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => [stored]),
-      recordJobAnswer: vi.fn(async() => { stored = { ...stored, answerDelivery: 'queued' }; return stored }),
-      taskForThread: vi.fn(async() => null),
-      markJobAnswerDelivered: vi.fn(async() => { stored = { ...stored, answerDelivery: 'delivered' }; return true }),
+      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string, options?: { retainOnly?: boolean }) => {
+        stored = { ...record, status: 'answered', attention: 'answered',
+          answerDelivery: options?.retainOnly ? 'unavailable' : 'queued', answers };
+        return stored;
+      }),
+      taskForThread: vi.fn(async(threadId: string) => threadId === asker.threadId ? asker : null),
       findById: vi.fn(async() => stored),
       openRoutedQuestions: vi.fn(async() => []),
     };
-    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any,
+      { find: vi.fn(async() => ({ id: 'child-thread' })) }, wake, jobMessages);
     const service = new DecisionService(handler, { pendingDecisions: pendingDecisions as any, decisions: { listRecent: vi.fn() } as any });
     const changed: any[] = [];
     service.subscribe(record => changed.push(record));
 
     await service.reconcileExpired();
 
-    expect(pendingDecisions.recordJobAnswer).toHaveBeenCalledOnce();
-    expect(jobMessages.send).toHaveBeenCalledWith('asker-job', 0, expect.any(String));
-    expect(pendingDecisions.markJobAnswerDelivered).toHaveBeenCalledWith('crash-window-answer');
-    expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'delivered' }));
+    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: 'crash-window-answer' }), stored.answers,
+      expect.stringContaining('Answer: A'), { retainOnly: false });
+    expect(wake.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', expect.objectContaining({ type: 'decision_answer_queued' }));
+    expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'queued' }));
   });
 
   it('requires an actor and resolveAs settles the same waiting outcome with attribution', async() => {
@@ -614,15 +622,13 @@ describe('a question whose asker stops waiting', () => {
 
   // risk: data loss. Only the status was stored, so answers could not be recovered.
   it('saves the chosen answers with the decision', async() => {
-    db.query.mockClear();
-    const service = new DecisionService();
-    const { record } = await service.request(question, 30 * 60_000);
+    const h = await activeInboxAnswer();
 
-    await service.resolve({ id: record.id, conversationId: 'thread-1', action: 'answered', answers: [{ question: 'Color?', selected: ['Blue'] }] }, { kind: 'human' });
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
 
-    const update = db.query.mock.calls.find(([sql]) => /UPDATE human_decisions SET status = \$2, record = \$3::jsonb/.test(sql))!;
-    const saved = JSON.parse(String(update[1]?.[2]));
-    expect(saved.answers).toEqual([{ question: 'Color?', selected: ['Blue'] }]);
-    expect(saved.route).toBeUndefined();
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answers: h.response.answers });
+    expect(h.stored.route).toBeUndefined();
+    expect(h.decisions.settle).not.toHaveBeenCalled();
   });
 });
