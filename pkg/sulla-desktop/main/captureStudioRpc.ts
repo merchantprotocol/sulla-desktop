@@ -171,6 +171,12 @@ export class CaptureStudioRpc {
       throw new Error('CaptureStudio renderer did not come up.');
     }
 
+    // Unlike list/setup, screen.set uses a supplied source ID and never goes
+    // through the thumbnail IPC. Check again here, after any renderer wait.
+    if (command === 'screen.set' && this.browserSurfaces.hasLiveTaint()) {
+      throw new Error(CredentialCaptureGate.blockedCapture);
+    }
+
     const rpcId = `rpc_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`;
 
     // Renderer startup/acquisition is asynchronous. Block fills from dispatch
@@ -220,24 +226,29 @@ export class CaptureStudioRpc {
     });
   }
 
+  private async listSources() {
+    const revision = this.browserSurfaces.beginRead();
+    if (revision === null) throw new Error(CredentialCaptureGate.blockedCapture);
+
+    const display = screen.getPrimaryDisplay();
+    const sources = await desktopCapturer.getSources({
+      types: ['screen', 'window'],
+      thumbnailSize: { width: Math.min(640, display.size.width), height: Math.min(360, display.size.height) },
+      fetchWindowIcons: true,
+    });
+
+    if (!this.browserSurfaces.canPublish(revision)) throw new Error(CredentialCaptureGate.blockedCapture);
+    return sources.map(source => ({ id: source.id, name: source.name, thumbnailDataUrl: source.thumbnail.toDataURL() }));
+  }
+
   /** Wire up the register/reply IPC endpoints. Call once at app startup. */
   registerHandlers(): void {
-    ipcMain.handle('capture-studio:get-sources', async() => {
-      const display = screen.getPrimaryDisplay();
-      const sources = await desktopCapturer.getSources({
-        types: ['screen', 'window'],
-        thumbnailSize: { width: Math.min(640, display.size.width), height: Math.min(360, display.size.height) },
-        fetchWindowIcons: true,
-      });
-
-      return sources.map(source => ({ id: source.id, name: source.name, thumbnailDataUrl: source.thumbnail.toDataURL() }));
-    });
+    ipcMain.handle('capture-studio:get-sources', () => this.listSources());
 
     ipcMain.on(RECORDING_STATE, (event: Electron.IpcMainEvent, state: { recording?: boolean; sessionDir?: string | null }) => {
       const document = this.senderDocument(event);
       if (!document) return;
       const wasRecording = this.captureGate.isRecording(document);
-      if (this.activeDocument !== document && !wasRecording) return;
       const recording = state?.recording === true;
       this.captureGate.setRecording(document, recording);
       if (this.activeDocument === document) this.broadcastRecordingState(recording);

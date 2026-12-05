@@ -19,6 +19,7 @@ import { WebsiteLoginAutofillHandler } from '../../../../main/startup/WebsiteLog
 
 const edge = vi.hoisted(() => ({
   ipc: null as EventEmitter | null,
+  handle: vi.fn(),
   openStudio: vi.fn(),
   getSources: vi.fn(),
   tabs: [] as SyntheticTab[],
@@ -28,7 +29,7 @@ const edge = vi.hoisted(() => ({
 vi.mock('electron', async() => {
   edge.ipc = new (await import('node:events')).EventEmitter();
   return {
-    ipcMain: Object.assign(edge.ipc, { handle: vi.fn() }),
+    ipcMain: Object.assign(edge.ipc, { handle: edge.handle }),
     webContents: { getAllWebContents: () => edge.tabs },
     BrowserWindow: { getAllWindows: () => [] },
     desktopCapturer: { getSources: edge.getSources },
@@ -58,12 +59,15 @@ class SyntheticRecorder extends SyntheticTab {
     const { rpcId } = this.send.mock.lastCall![1];
     edge.ipc!.emit('capture-studio:rpc-reply', { sender: this, senderFrame: this.mainFrame }, { rpcId, ok: true, result: { started, sessionDir: '/synthetic/recording' } });
   }
-  stop() { edge.ipc!.emit('capture-studio:recording-state', { sender: this, senderFrame: this.mainFrame }, { recording: false }); }
+  reportRecording(recording: boolean) {
+    edge.ipc!.emit('capture-studio:recording-state', { sender: this, senderFrame: this.mainFrame }, { recording });
+  }
+  stop() { this.reportRecording(false); }
 }
 
 const pixels = Buffer.from('synthetic thumbnail');
 const sources = (id = 'screen:0') => [{
-  id, name: 'Synthetic display', thumbnail: { toPNG: () => pixels, getSize: () => ({ width: 10, height: 10 }) },
+  id, name: 'Synthetic display', thumbnail: { toDataURL: () => 'synthetic thumbnail URL', toPNG: () => pixels, getSize: () => ({ width: 10, height: 10 }) },
 }];
 
 function fillTab() {
@@ -115,6 +119,59 @@ describe('credential capture interlock', () => {
     expect(result.successBoolean).toBe(false);
     expect(result).not.toHaveProperty('screenshot');
     expect(readdirSync(edge.home)).toEqual([]);
+  });
+
+  function requestStudioSources() {
+    const handler = edge.handle.mock.calls.find(([channel]) => channel === 'capture-studio:get-sources')![1];
+    return handler();
+  }
+
+  it('refuses Capture Studio source thumbnails and selection until the filled tab closes', async() => {
+    recorder.register();
+    const tab = fillTab();
+    const refusal = CredentialCaptureGate.blockedCapture;
+    await expect(requestStudioSources()).rejects.toThrow(refusal);
+    await expect(callCaptureStudio('screen.set', { sourceId: 'screen:0' })).rejects.toThrow(refusal);
+    expect(edge.getSources).not.toHaveBeenCalled();
+    expect(recorder.send).not.toHaveBeenCalled();
+
+    tab.close();
+    await expect(requestStudioSources()).resolves.toEqual([
+      { id: 'screen:0', name: 'Synthetic display', thumbnailDataUrl: 'synthetic thumbnail URL' },
+    ]);
+    const selected = callCaptureStudio('screen.set', { sourceId: 'screen:0' });
+    expect(recorder.send).toHaveBeenCalledWith('capture-studio:rpc', expect.objectContaining({ command: 'screen.set' }));
+    recorder.reply(false);
+    await selected;
+  });
+
+  it('drops Capture Studio thumbnails when a fill overlaps enumeration, even if the tab closes', async() => {
+    let complete!: (value: ReturnType<typeof sources>) => void;
+    edge.getSources.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const result = requestStudioSources();
+    const refused = expect(result).rejects.toThrow(CredentialCaptureGate.blockedCapture);
+    fillTab().close();
+    complete(sources());
+    await refused;
+  });
+
+  it('blocks fills for a UI-reported recording even when another document becomes the RPC target', () => {
+    const gate = CredentialCaptureGate.processWide();
+    const other = new SyntheticRecorder();
+    try {
+      recorder.register();
+      other.register();
+      recorder.reportRecording(true);
+      expect(gate.canStartFill()).toBe(false);
+      recorder.stop();
+      expect(gate.canStartFill()).toBe(true);
+      other.reportRecording(true);
+      expect(gate.canStartFill()).toBe(false);
+      other.emit('did-navigate');
+      expect(gate.canStartFill()).toBe(true);
+    } finally {
+      other.close();
+    }
   });
 
   it('refuses agent recorder start on a tainted tab without opening Capture Studio', async() => {
