@@ -113,18 +113,14 @@ export class DesktopWorker extends BaseTool {
     return { own: apps.some(item => !Number.isInteger(item.pid) || this.targetPolicy.isOwnProcess(item)) };
   }
 
-  private async captureOwnWindow(args: string[], out: string, revision: number | null): Promise<ToolResponse> {
-    // Keep pixels in main until authorized. The helper must never receive the
-    // output path for an own-window capture that can race a credential fill.
-    const { parsed } = await run(args, 15_000, INLINE_SCREENSHOT_LIMIT);
-    if (!this.targetPolicy.canPublish(revision)) return refusal();
-    const data = parsed?.data;
-    if (!parsed?.ok || data?.format !== 'png' || typeof data?.data !== 'string') {
+  private publishScreenshot(parsed: any, out: string): ToolResponse {
+    const { data: pixels, ...metadata } = parsed.data;
+    try {
+      fs.writeFileSync(out, Buffer.from(pixels, 'base64'));
+      return { successBoolean: true, responseString: JSON.stringify({ ...parsed, data: { ...metadata, path: out } }) };
+    } catch {
       return { successBoolean: false, responseString: 'Desktop screenshot failed.' };
     }
-    fs.writeFileSync(out, Buffer.from(data.data, 'base64'));
-    const { data: _pixels, ...metadata } = data;
-    return { successBoolean: true, responseString: JSON.stringify({ ...parsed, data: { ...metadata, path: out } }) };
   }
 
   name = '';
@@ -139,18 +135,21 @@ export class DesktopWorker extends BaseTool {
     let action = tool;
     let response: ToolResponse | undefined;
     let auditedApp = app;
+    const gatedRead = ['snapshot', 'get', 'find', 'list_windows', 'screenshot'].includes(tool);
     const revision = this.targetPolicy.beginRead();
+    const readDenied = () => gatedRead && !this.targetPolicy.canPublish(revision);
+    if (readDenied()) return refusal();
     let ownRead = false;
     const ownReadDenied = () => ownRead && !this.targetPolicy.canPublish(revision);
     const check = async(target: string, windowId?: string) => {
       if (this.targetPolicy.isOwnApp(target)) ownRead = true;
-      if (ownReadDenied()) return refusal();
+      if (readDenied() || ownReadDenied()) return refusal();
       const result = await this.inspectTarget(target, windowId);
       ownRead ||= result.own;
-      return ownReadDenied() ? refusal() : result.denied;
+      return readDenied() || ownReadDenied() ? refusal() : result.denied;
     };
     const refOwner = (ref: unknown) => this.snapshotRegistry.lookup(snapshotId(validateRef(ref)));
-    let windowInventory: any;
+    let screenshot: { parsed: any; out: string } | undefined;
     let refs: { parsed: any; app: string; windowId?: string } | undefined;
     try {
       const args: string[] = [];
@@ -162,9 +161,7 @@ export class DesktopWorker extends BaseTool {
         args.push('list-apps'); flag(args, '--app', validateText(input.app, 'app')); break;
       case 'list_windows': {
         const target = validateText(input.app, 'app');
-        if (target && this.targetPolicy.isOwnApp(target) && !this.targetPolicy.canPublish(revision)) { response = refusal(); break; }
         args.push('list-windows'); flag(args, '--app', target);
-        const result = await run(args); response = result.response; windowInventory = result.parsed;
         break;
       }
       case 'snapshot': {
@@ -194,13 +191,13 @@ export class DesktopWorker extends BaseTool {
         if (denied || ownReadDenied()) { response = denied ?? refusal(); break; }
         const out = validateText(input.path, 'path') ?? path.join(os.tmpdir(), `sulla-desktop-${ Date.now() }.png`);
         args.push('screenshot', '--app', target); flag(args, '--window-id', validateText(input.window_id, 'window_id'));
-        if (ownRead) {
-          response = await this.captureOwnWindow(args, out, revision);
-          // captureOwnWindow checks and publishes synchronously after the helper,
-          // so a later fill can't invalidate a file that predates it.
-          ownRead = false;
+        // Don't let the helper write pixels before main rechecks the fill revision.
+        const { parsed } = await run(args, 15_000, INLINE_SCREENSHOT_LIMIT);
+        if (parsed?.ok && parsed.data?.format === 'png' && typeof parsed.data.data === 'string') {
+          screenshot = { parsed, out };
+          response = { successBoolean: true, responseString: '' };
         } else {
-          args.push('--', out);
+          response = { successBoolean: false, responseString: 'Desktop screenshot failed.' };
         }
         break;
       }
@@ -222,17 +219,11 @@ export class DesktopWorker extends BaseTool {
       case 'guide': { const desktop=await run(['skills','get','desktop']); if (!desktop.response.successBoolean) { response=desktop.response; break; } const platform=await run(['skills','get','platform']); response={ successBoolean: platform.response.successBoolean, responseString: `${ desktop.response.responseString }\n\n${ platform.response.responseString }` }; break; }
       default: throw new Error(`Unknown desktop tool: ${ tool }`);
       }
-      if (!response) response = ownReadDenied() ? refusal() : (await run(args, tool === 'wait' ? 35_000 : 15_000)).response;
+      if (!response) response = (readDenied() || ownReadDenied()) ? refusal() : (await run(args, tool === 'wait' ? 35_000 : 15_000)).response;
     } catch (error) { response = { successBoolean: false, responseString: (error as Error).message }; }
     await audit(tool, auditedApp, action, response.successBoolean, Date.now() - started);
-    if (ownReadDenied()) return refusal();
-    if (windowInventory?.ok && !this.targetPolicy.canPublish(revision)) {
-      const windows = this.windowRows(windowInventory);
-      const filtered = windows.filter(item => Number.isInteger(item.pid) && !this.targetPolicy.isOwnProcess(item));
-      if (app && windows.length !== filtered.length) return refusal();
-      const data = Array.isArray(windowInventory.data) ? filtered : { ...windowInventory.data, windows: filtered };
-      return { successBoolean: true, responseString: JSON.stringify({ ...windowInventory, data }) };
-    }
+    if (readDenied() || ownReadDenied()) return refusal();
+    if (screenshot) return this.publishScreenshot(screenshot.parsed, screenshot.out);
     if (refs) this.rememberSnapshotRefs(refs.parsed, refs.app, refs.windowId);
     return response;
   }

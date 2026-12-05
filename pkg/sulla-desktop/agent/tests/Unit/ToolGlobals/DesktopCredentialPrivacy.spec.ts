@@ -63,27 +63,58 @@ function setup() {
 }
 
 describe('native desktop credential privacy', () => {
-  it('uses trusted process identity to refuse own AX reads and screenshots without affecting other apps', async() => {
+  it.each(['ordinary text', 'ordinary text mentioning @synthetic:e1'])('refuses every content read while tainted regardless of AX text: %s', async(text) => {
     const { call, guard, page } = setup();
+    const original = edge.runCommand.getMockImplementation()!;
+    edge.runCommand.mockImplementation(async(binary, args) => {
+      if (args[2] === 'snapshot' && args[4] === 'Calculator') {
+        return reply({ snapshot_id: 'other', ref: '@other:e1', text });
+      }
+      return original(binary, args);
+    });
+
     expect((await call('snapshot', { app: alias })).successBoolean).toBe(true);
-
-    guard.markCredentialFilled();
-    expect(await call('get', { ref: '@synthetic:e1' })).toEqual({ successBoolean: false, responseString: refusal });
-    expect(await call('find', { app: 'Calculator', root: '@synthetic:e1' })).toEqual({ successBoolean: false, responseString: refusal });
-    expect(await call('snapshot', { app: 'IO.SULLA.DESKTOP' })).toEqual({ successBoolean: false, responseString: refusal });
-    expect(await call('screenshot', { app: alias, window_id: 'w1' })).toEqual({ successBoolean: false, responseString: refusal });
-    expect(edge.runCommand.mock.calls.map(call => call[1][2])).not.toContain('screenshot');
-
-    const windows = await call('list_windows', {});
-    expect(JSON.parse(windows.responseString).data).toEqual([expect.objectContaining({ pid: 1234 })]);
     expect((await call('snapshot', { app: 'Calculator' })).successBoolean).toBe(true);
-    expect((await call('screenshot', { app: 'Calculator', window_id: 'w2' })).successBoolean).toBe(true);
+    guard.markCredentialFilled();
+    edge.runCommand.mockClear();
+
+    for (const [tool, input] of [
+      ['get', { ref: '@synthetic:e1' }],
+      ['find', { app: 'Calculator', root: '@synthetic:e1' }],
+      ['snapshot', { app: 'Calculator' }],
+      ['list_windows', {}],
+      ['list_windows', { app: 'Calculator' }],
+      ['screenshot', { app: 'Calculator', window_id: 'w2' }],
+    ] as const) {
+      expect(await call(tool, input)).toEqual({ successBoolean: false, responseString: refusal });
+    }
+    expect(edge.runCommand).not.toHaveBeenCalled();
+    expect((await call('app', { app: 'Calculator', action: 'minimize' })).successBoolean).toBe(true);
+
     page.destroyed = true;
     page.emit('destroyed');
-    expect((await call('snapshot', { app: alias })).successBoolean).toBe(true);
+    const result = await call('snapshot', { app: 'Calculator' });
+    expect(result.successBoolean).toBe(true);
+    expect(JSON.parse(result.responseString).data.text).toBe(text);
   });
 
-  it.each([false, true])('only writes own-window pixels after authorization (fill during capture: %s)', async(racesFill) => {
+  it('drops another app’s AX result if a fill happens during the helper call', async() => {
+    const { call, guard, page } = setup();
+    const original = edge.runCommand.getMockImplementation()!;
+    edge.runCommand.mockImplementation(async(binary, args) => {
+      if (args[2] === 'snapshot') {
+        guard.markCredentialFilled();
+        page.destroyed = true;
+        page.emit('destroyed');
+      }
+      return original(binary, args);
+    });
+
+    expect(await call('snapshot', { app: 'Calculator' })).toEqual({ successBoolean: false, responseString: refusal });
+    expect(edge.runCommand.mock.calls.map(([, args]) => args[2])).toContain('snapshot');
+  });
+
+  it.each([alias, 'Calculator'].flatMap(app => [false, true].map(racesFill => ({ app, racesFill }))))('only writes pixels after authorization ($app, fill during capture: $racesFill)', async({ app, racesFill }) => {
     const { call, guard, page } = setup();
     const defaultHelper = edge.runCommand.getMockImplementation()!;
     const directory = mkdtempSync(join(tmpdir(), 'desktop-credential-privacy-'));
@@ -101,7 +132,7 @@ describe('native desktop credential privacy', () => {
     });
 
     try {
-      const result = await call('screenshot', { app: alias, window_id: 'w1', path });
+      const result = await call('screenshot', { app, path });
       expect(result.successBoolean).toBe(!racesFill);
       expect(existsSync(path)).toBe(!racesFill);
       if (racesFill) expect(result.responseString).toBe(refusal);
