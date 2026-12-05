@@ -9,6 +9,7 @@ import type { AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { Message } from '../../models/Message';
 import { isRunning, type RunState } from '../../models/RunState';
 import { asMessageId } from '../../types/chat';
+import type { ChatStallTraceIndicator, ChatStallTraceSource } from '@pkg/agent/services/ChatStallTraceRecorder';
 
 export type TypingIndicatorKind = 'hidden' | 'running' | 'streaming' | 'tool' | 'parked' | 'stalled' | 'error' | 'stopped';
 
@@ -40,6 +41,9 @@ export interface TypingIndicatorInput {
   readonly retryAvailable: boolean;
   /** Best event time from the root controller, transcript, or scoped agent projection. */
   readonly activityAt: number;
+  /** Content-free ID of the user turn this UI state belongs to. */
+  readonly clientRunId?: string;
+  readonly activitySource?: ChatStallTraceSource;
   /** Changes only when a real run/token/agent event arrives. */
   readonly activityKey: string;
 }
@@ -62,6 +66,17 @@ export interface TypingIndicatorClock {
   now(): number;
   setTimeout(callback: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+}
+
+export interface TypingIndicatorStallTransition {
+  indicator: ChatStallTraceIndicator;
+  transition: 'entered' | 'cleared';
+  clientRunId?: string;
+  activitySource: ChatStallTraceSource;
+  source: ChatStallTraceSource;
+  quietMs: number;
+  lastActivityAt: number;
+  at: number;
 }
 
 export const browserTypingIndicatorClock: TypingIndicatorClock = {
@@ -100,7 +115,10 @@ export class TypingIndicatorState {
   private stallTimer: unknown = null;
   private remoteRunSince: number | null = null;
 
-  constructor(private readonly clock: TypingIndicatorClock = browserTypingIndicatorClock) {}
+  constructor(
+    private readonly clock: TypingIndicatorClock = browserTypingIndicatorClock,
+    private readonly onStallTransition?: (transition: TypingIndicatorStallTransition) => void,
+  ) {}
 
   update(input: TypingIndicatorInput): void {
     if (input.activityKey !== this.activityKey) {
@@ -204,6 +222,8 @@ export class TypingIndicatorState {
 
   private apply(kind: TypingIndicatorKind, options: Partial<Pick<TypingIndicatorSnapshot,
     'agents' | 'toolName' | 'retryAvailable' | 'errorMessage'>> = {}): void {
+    const wasStalled = this.mutable.kind === 'stalled';
+    const isStalled = kind === 'stalled';
     const shouldRender = kind !== 'hidden' && kind !== 'streaming';
     this.mutable.kind = kind;
     this.mutable.shouldRender = shouldRender;
@@ -213,5 +233,19 @@ export class TypingIndicatorState {
     this.mutable.agents = options.agents ?? [];
     this.mutable.retryAvailable = options.retryAvailable ?? false;
     this.mutable.errorMessage = options.errorMessage ?? null;
+    if (wasStalled !== isStalled) {
+      const now = this.clock.now();
+      const lastActivityAt = this.lastActivityAt || now;
+      const activitySource = this.input?.activitySource ?? 'unknown';
+      try {
+        this.onStallTransition?.({
+          indicator: 'bubble', transition: isStalled ? 'entered' : 'cleared',
+          ...(this.input?.clientRunId ? { clientRunId: this.input.clientRunId } : {}),
+          activitySource,
+          source: isStalled ? 'timer' : activitySource,
+          quietMs: Math.max(0, now - lastActivityAt), lastActivityAt, at: now,
+        });
+      } catch { /* diagnostics must never change indicator behavior */ }
+    }
   }
 }
