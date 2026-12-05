@@ -88,6 +88,39 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
       { id: 'actor-specific-origin-thread', message_count: 1 },
     ]);
   });
+  it('uses only visible same-thread metadata when the selected transcript origin has no receiver', async() => {
+    // risk: durable user communication — missing recipient metadata must not route to a hidden or unrelated agent.
+    const record = question('actor-specific-human-fallback', 'actor-specific-fallback-thread'); await insert(record);
+    await db.query(`INSERT INTO conversation_history(id,thread_id,agent_id,type,hidden,last_active_at) VALUES
+      ('actor-specific-fallback-thread','actor-specific-fallback-thread',NULL,'chat',FALSE,NOW()+interval '3 hours'),
+      ('actor-specific-fallback-visible','actor-specific-fallback-thread','fallback-agent','chat',FALSE,NOW()-interval '1 hour'),
+      ('actor-specific-fallback-hidden','actor-specific-fallback-thread','hidden-agent','chat',TRUE,NOW()+interval '4 hours'),
+      ('actor-specific-fallback-unrelated','another-thread','unrelated-agent','chat',FALSE,NOW()+interval '5 hours')`);
+    const body = 'I choose the fallback recipient.';
+
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], body);
+
+    expect(saved).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued' });
+    expect(await db.query('SELECT receiver_agent_id,body FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([
+      { receiver_agent_id: 'fallback-agent', body },
+    ]);
+    expect(await db.query('SELECT id,conversation_id,role,content FROM conversation_messages WHERE id=$1', [
+      `${ record.conversationId }:user_decision-answer:${ record.id }`,
+    ])).toEqual([{
+      id: `${ record.conversationId }:user_decision-answer:${ record.id }`,
+      conversation_id: record.conversationId,
+      role: 'user',
+      content: body,
+    }]);
+    expect(await db.query('SELECT id,message_count FROM conversation_history WHERE id=ANY($1::text[]) ORDER BY id', [[
+      'actor-specific-fallback-hidden', 'actor-specific-fallback-thread', 'actor-specific-fallback-unrelated', 'actor-specific-fallback-visible',
+    ]])).toEqual([
+      { id: 'actor-specific-fallback-hidden', message_count: 0 },
+      { id: 'actor-specific-fallback-thread', message_count: 1 },
+      { id: 'actor-specific-fallback-unrelated', message_count: 0 },
+      { id: 'actor-specific-fallback-visible', message_count: 0 },
+    ]);
+  });
   it('accepts a restarted legacy pending question through the real late-answer handler exactly once', async() => {
     // risk: durable user communication — old question cards without answerRoute metadata must survive restart and retries without duplicate transcript or wakes.
     const record = question('legacy-pending-answer', 'legacy-pending-thread', { status: 'pending', attention: 'active' });
