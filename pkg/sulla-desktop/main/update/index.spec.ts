@@ -201,6 +201,81 @@ describe('updater retry control flow', () => {
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
   });
 
+  // risk: updater recovery — a stale failure must not replace the replacement updater's timer or move its state out of CHECKED.
+  it('does not let a stale rejection clobber a replacement updater after setup', async() => {
+    let rejectStaleCheck: ((error: Error) => void) | undefined;
+
+    updaterHarness.checkForUpdates.mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectStaleCheck = reject;
+    }));
+
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    reconfigureUpdater!();
+    updaterHarness.checkForUpdates.mockResolvedValueOnce({ updateInfo: { version: '3.0.0', nextUpdateTime: Date.now() + 60_000 } });
+
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    await Promise.resolve();
+
+    const replacementUpdater = updaterHarness.instances[1];
+    const [replacementTimer] = timerHarness.entries.filter(timer => timer.active);
+
+    expect(replacementUpdater).toBeDefined();
+    expect(replacementTimer?.delay).toBe(60_000);
+    expect(replacementTimer).toBeDefined();
+
+    rejectStaleCheck!(new Error('stale feed failure'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(timerHarness.entries.filter(timer => timer.active)).toEqual([replacementTimer]);
+    expect(replacementTimer!.delay).toBe(60_000);
+
+    replacementUpdater!.emit('download-progress', { percent: 25, bytesPerSecond: 100, transferred: 25, total: 100 });
+    replacementTimer!.active = false;
+    await replacementTimer!.callback();
+
+    expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(1);
+  });
+
+  // risk: update retry interval — stale update metadata must not alter the replacement updater's interval or timer.
+  it('ignores stale check results when setting the replacement retry interval', async() => {
+    let resolveStaleCheck: ((result: unknown) => void) | undefined;
+
+    updaterHarness.checkForUpdates.mockImplementationOnce(() => new Promise(resolve => {
+      resolveStaleCheck = resolve;
+    }));
+
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    reconfigureUpdater!();
+    updaterHarness.checkForUpdates.mockResolvedValueOnce({ updateInfo: { version: '3.0.0', nextUpdateTime: Date.now() + 60_000 } });
+
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    await Promise.resolve();
+
+    const [replacementTimer] = timerHarness.entries.filter(timer => timer.active);
+
+    expect(replacementTimer?.delay).toBe(60_000);
+    expect(replacementTimer).toBeDefined();
+
+    updaterHarness.checkForUpdates.mockRejectedValueOnce(new Error('replacement retry failure'));
+    resolveStaleCheck!({ updateInfo: { version: '1.0.0', nextUpdateTime: Date.now() + 30 * 60_000 } });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(timerHarness.entries.filter(timer => timer.active)).toEqual([replacementTimer]);
+    expect(replacementTimer!.delay).toBe(60_000);
+
+    replacementTimer!.active = false;
+    await replacementTimer!.callback();
+
+    const [nextTimer] = timerHarness.entries.filter(timer => timer.active);
+
+    expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(3);
+    expect(nextTimer?.delay).toBe(60_000);
+    expect(nextTimer).toBeDefined();
+  });
+
   // risk: update lifecycle — an update/download event that races the initial check must not be overwritten by setup completion.
   it('keeps a download active when update events arrive before the startup check settles', async() => {
     updaterHarness.checkForUpdates.mockImplementation(() => {
