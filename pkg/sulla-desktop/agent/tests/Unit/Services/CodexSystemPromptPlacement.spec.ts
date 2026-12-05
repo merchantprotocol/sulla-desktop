@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import '../../Support/TestHomeEnv';
 
+import * as fs from 'fs';
+import * as path from 'path';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import builtinAgentDefinitions from '../../../builtinAgents/builtin-agents.json';
-import { createCodexService } from '../../../languagemodels/CodexService';
-import { systemPromptFromMessages } from '../../../languagemodels/cliSystemPromptFile';
+import { CodexService } from '../../../languagemodels/CodexService';
+import { CodexSystemInstructionComposer } from '../../../languagemodels/CodexSystemInstructionComposer';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('../../../languagemodels/ProviderExecutionTransport', () => ({
@@ -29,8 +32,10 @@ describe('Codex system prompt placement', () => {
       { role: 'system', content: agentPrompt },
       { role: 'user', content: 'Run the assigned task.' },
     ] as any;
-    const service = createCodexService('gpt-6-luna') as any;
-    const systemInstructions = systemPromptFromMessages(messages);
+    const sharedAgents = fs.readFileSync(path.join(process.cwd(), 'resources/codex/AGENTS.md'), 'utf8').trim();
+    const service = new CodexService(undefined, undefined, undefined, undefined, undefined,
+      new CodexSystemInstructionComposer(path.join(process.cwd(), 'resources/codex/AGENTS.md'))) as any;
+    const systemInstructions = service.composeSystemInstructions(messages);
     const { prefix } = await service.buildUserMessageContextPrefix(state, {
       convId: 'b5-prompt-placement',
       isNewSession: true,
@@ -39,6 +44,28 @@ describe('Codex system prompt placement', () => {
     const firstUserInput = `${ prefix }\n\n${ transcript }`;
 
     expect(systemInstructions).toContain(agentPrompt);
+    expect(systemInstructions).toContain(sharedAgents);
     expect(firstUserInput).not.toContain(agentPrompt);
+    expect(firstUserInput).not.toContain(sharedAgents);
+  });
+
+  it('preserves an unauthorized role boundary and native delegation pins', () => {
+    // risk: permissions — shared guidance must not erase role-level limits or enable native child agents.
+    const noDelegation = 'SYNTHETIC_ROLE_BOUNDARY: this role is not authorized to delegate.';
+    const service = new CodexService(undefined, undefined, undefined, undefined, undefined,
+      new CodexSystemInstructionComposer(path.join(process.cwd(), 'resources/codex/AGENTS.md'))) as any;
+    const instructions = service.composeSystemInstructions([
+      { role: 'system', content: noDelegation },
+      { role: 'user', content: 'SYNTHETIC_USER_REQUEST' },
+    ] as any);
+    const vmArgs = service.buildSpawnArgs({ pidFile: '/tmp/sulla-codex-role-boundary.pid' }).join(' ');
+    const containerArgs = service.buildProviderCommand({}).args.join(' ');
+
+    expect(instructions).toContain(noDelegation);
+    expect(instructions).not.toContain('SYNTHETIC_USER_REQUEST');
+    for (const args of [vmArgs, containerArgs]) {
+      expect(args).toContain('features.multi_agent=false');
+      expect(args).toContain('features.multi_agent_v2=false');
+    }
   });
 });
