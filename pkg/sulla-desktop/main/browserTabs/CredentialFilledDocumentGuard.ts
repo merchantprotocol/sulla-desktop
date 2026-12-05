@@ -26,7 +26,6 @@ export class CredentialFilledDocumentGuard {
   };
 
   private readonly onNavigate = (): void => {
-    this.documentGeneration++;
     this.clearForNewDocument();
   };
   private readonly onDestroyed = (): void => {
@@ -55,6 +54,11 @@ export class CredentialFilledDocumentGuard {
     return this.credentialFilled;
   }
 
+  /** Native popups can receive detail from any live filled opener. */
+  hasLiveCredentialFilledDocumentInOpenerChain(): boolean {
+    return this.isCredentialFilledDocument() || this.openerGuard?.hasLiveCredentialFilledDocumentInOpenerChain() === true;
+  }
+
   /** Agent-visible URLs, logs and network events stay redacted after a credential-bearing navigation. */
   isCredentialFillTainted(): boolean {
     return this.credentialFillTaint || this.openerGuard?.isCredentialFillTainted() === true;
@@ -63,6 +67,7 @@ export class CredentialFilledDocumentGuard {
   /** A popup can still receive page-controlled detail if its opener fills later. */
   inheritCredentialTaintFrom(opener: CredentialFilledDocumentGuard): void {
     this.openerGuard = opener;
+    if (opener.isCredentialFillTainted()) this.credentialFillTaint = true;
   }
 
   isScriptedDocument(): boolean {
@@ -91,6 +96,7 @@ export class CredentialFilledDocumentGuard {
   }
 
   clearForNewDocument(): void {
+    this.documentGeneration++;
     this.credentialFilled = false;
     this.scripted = false;
   }

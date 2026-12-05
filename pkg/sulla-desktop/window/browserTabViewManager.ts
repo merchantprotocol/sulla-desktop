@@ -1543,7 +1543,7 @@ export class BrowserTabViewManager {
    * `target="_blank"` links and plain `window.open(url)` calls become Sulla
    * tabs — that is what the user expects from the embedded browser.
    *
-   * After a credential fill, deny all child opens before forwarding any URL.
+   * Deny child opens while this document or a native popup ancestor is filled.
    *
    * Otherwise sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
    * `new-window`) must stay real popups. Denying them makes `window.open()`
@@ -1555,7 +1555,7 @@ export class BrowserTabViewManager {
    */
   private buildWindowOpenHandler(guard: CredentialFilledDocumentGuard) {
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
-      if (guard.isCredentialFillTainted()) {
+      if (guard.hasLiveCredentialFilledDocumentInOpenerChain()) {
         console.log('[BrowserTabView] credential-filled-window-open-suppressed');
 
         return { action: 'deny' };
@@ -1578,6 +1578,15 @@ export class BrowserTabViewManager {
             },
           },
         };
+      }
+
+      // The renderer's open-url command persists the supplied URL before a
+      // WebContents exists. Unlike a native popup, that path cannot inherit
+      // the opener guard, so don't forward a tainted URL through it.
+      if (guard.isCredentialFillTainted()) {
+        console.log('[BrowserTabView] credential-filled-window-open-suppressed');
+
+        return { action: 'deny' };
       }
 
       openUrlInApp(details.url);
@@ -1623,7 +1632,6 @@ export class BrowserTabViewManager {
   ): void {
     const popupGuard = CredentialFilledDocumentGuard.forWebContents(popup.webContents);
     popupGuard.inheritCredentialTaintFrom(openerGuard);
-    if (openerGuard.isCredentialFillTainted()) popupGuard.markCredentialFilled();
     if (!popupGuard.isCredentialFillTainted()) console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
     popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(popupGuard));

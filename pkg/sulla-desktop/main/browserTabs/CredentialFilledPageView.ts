@@ -16,7 +16,7 @@ interface SafeControl {
   label: string;
 }
 
-/** Reduced action view for tainted tabs. The DOM is untrusted, including its
+/** Reduced action view for live credential-filled documents. The DOM is untrusted, including its
  * stamped handles and labels. Never call a page-world serializer for this view. */
 export class CredentialFilledPageView {
   constructor(private readonly webContents: WebContents) {}

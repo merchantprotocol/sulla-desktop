@@ -59,17 +59,17 @@ vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { g
 
 class SyntheticWebContents extends EventEmitter {
   readonly id = 42;
-  readonly window: any;
-  readonly document: any;
+  window: any;
+  document: any;
   readonly credentialAttributeWrites = new Map<string, number>();
-  private readonly context: Context;
+  private context: Context;
   private readonly isolatedContexts = new Map<number, Context>();
   private currentUrl: URL;
 
-  constructor(url = 'http://example.test/login') {
+  constructor(url = 'http://example.test/login', html?: string) {
     super();
     this.currentUrl = new URL(url);
-    const parsed = parseHTML(`<html><head><title>Test sign in</title></head><body><form><label for="username">Email</label><input id="username" name="username" type="email"><label for="password">Password</label><input id="password" name="password" type="password"><textarea id="credential-textarea">${ SYNTHETIC_OTHER_FIELD }</textarea><button type="submit">Sign in</button></form></body></html>`);
+    const parsed = parseHTML(html ?? `<html><head><title>Test sign in</title></head><body><form><label for="username">Email</label><input id="username" name="username" type="email"><label for="password">Password</label><input id="password" name="password" type="password"><textarea id="credential-textarea">${ SYNTHETIC_OTHER_FIELD }</textarea><button type="submit">Sign in</button></form></body></html>`);
     // Linkedom's window proxy shares globals across documents. Use a fresh VM
     // global per tab so each guest bridge registers its own observer.
     this.window = {
@@ -145,7 +145,14 @@ class SyntheticWebContents extends EventEmitter {
     return await runInContext(scripts[0]?.code ?? 'undefined', context);
   }
 
-  navigate(url: string): void {
+  navigate(url: string, html?: string): void {
+    if (html !== undefined) {
+      // Replace the renderer world without replacing the Electron event target.
+      const page = new SyntheticWebContents(url, html);
+      this.window = page.window;
+      this.document = page.document;
+      this.context = page.context;
+    }
     this.currentUrl = new URL(url);
     Object.defineProperty(this.window, 'location', { configurable: true, value: this.currentUrl });
     this.isolatedContexts.clear();
@@ -364,7 +371,7 @@ describe('credential-filled browser tool egress', () => {
     webContents.document.title = marker;
     const button = form.querySelector('button');
     const continued = vi.fn(() => {
-      webContents.navigate(`https://example.test/result?token=${ marker }#return`);
+      webContents.navigate(`https://example.test/result?token=${ marker }#return`, '<html><body><p>Signed in</p></body></html>');
     });
     button.addEventListener('click', continued);
 
@@ -389,6 +396,34 @@ describe('credential-filled browser tool egress', () => {
     expect(clicked.responseString).toContain('Credential-filled page');
     expect(clicked.responseString).not.toContain('/result');
     expect(clicked.responseString).not.toContain(marker);
+  });
+
+  it('restores page text and the normal snapshot after credential-filled navigation without releasing metadata', async() => {
+    const fill = await createHandler(webContents, new SyntheticFillBroker()).handle({
+      accountId: 'synthetic-account-id', tabId: TAB_ID, agentId: 'qa-agent', origin: 'http://example.test',
+    });
+    expect(fill).toMatchObject({ allowed: true, filled: true });
+
+    webContents.navigate('http://example.test/dashboard?state=synthetic-state#home',
+      '<html><head><title>Private dashboard title</title></head><body><main><p>Orders ready for review</p><button>Open orders</button></main></body></html>');
+
+    expect.soft(await bridge.getPageText()).toContain('Orders ready for review');
+    expect.soft((await bridge.getDehydratedSnapshot())?.tree).toContain('Orders ready for review');
+    expect(await bridge.getPageUrl()).toBe('http://example.test');
+    expect(await bridge.getPageTitle()).toBe('Credential-filled page');
+  });
+
+  it.each([false, true])('discards a pending page-world read after a fill (navigation=%s)', async(navigate) => {
+    let finishRead!: (text: string) => void;
+    const pendingRead = new Promise<string>((resolve) => { finishRead = resolve });
+    webContents.window.sullaBridge.getPageText = () => pendingRead;
+
+    const read = bridge.getPageText();
+    bridge.markCredentialFilledDocument();
+    if (navigate) webContents.navigate('http://example.test/dashboard');
+    finishRead('synthetic-reflected-content');
+
+    expect(await read).toBe('');
   });
 
   // risk: sign-in — arbitrary page code before fill could install a value-capturing listener.

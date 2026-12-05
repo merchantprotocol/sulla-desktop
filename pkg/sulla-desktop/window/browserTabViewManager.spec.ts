@@ -212,6 +212,54 @@ describe('BrowserTabViewManager window ownership', () => {
     expect(openUrlInApp).not.toHaveBeenCalled();
   });
 
+  it('allows popups after the filled document navigates but keeps the child tainted (R5-04)', () => {
+    const owner = ownerWindow(49);
+    const contents = () => Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      setWindowOpenHandler: vi.fn(),
+      getURL: () => 'https://example.test/dashboard',
+      getTitle: () => 'Dashboard',
+      isLoading: () => false,
+      navigationHistory: { canGoBack: () => true, canGoForward: () => false },
+    });
+    const webContents = contents();
+    const view = { webContents };
+    const manager = managerWith('popup-after-navigation', view, owner);
+    manager.faviconUrls = new Map();
+    manager.ensureSession = vi.fn();
+    manager.failedUrls = new Map();
+    manager.attachListeners('popup-after-navigation', view);
+
+    const open = webContents.setWindowOpenHandler.mock.calls[0][0];
+    const url = 'https://example.test/details?state=synthetic-child-marker';
+    const details = { url, disposition: 'new-window', features: 'width=400' };
+    const log = vi.spyOn(Logging.sulla, 'log');
+    try {
+      CredentialFilledDocumentGuard.forWebContents(webContents as any).markCredentialFilled();
+      expect(open(details)).toEqual({ action: 'deny' });
+      webContents.emit('did-navigate-in-page');
+      expect(open(details)).toEqual({ action: 'deny' });
+
+      webContents.emit('did-navigate');
+      expect(open(details)).toMatchObject({ action: 'allow' });
+      const child = { webContents: contents(), once: vi.fn() };
+      webContents.emit('did-create-window', child, details);
+
+      const childGuard = CredentialFilledDocumentGuard.forWebContents(child.webContents as any);
+      expect(childGuard.isCredentialFillTainted()).toBe(true);
+      expect(childGuard.isCredentialFilledDocument()).toBe(false);
+      const childOpen = child.webContents.setWindowOpenHandler.mock.calls[0][0];
+      expect(childOpen(details)).toMatchObject({ action: 'allow' });
+
+      vi.mocked(openUrlInApp).mockClear();
+      expect(open({ url, disposition: 'foreground-tab', features: '' })).toEqual({ action: 'deny' });
+      expect(openUrlInApp).not.toHaveBeenCalled();
+      expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic-child-marker');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('emits only origin and a fixed title to renderer history after credential-filled navigation (V15)', () => {
     const send = vi.fn();
     const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send } };
