@@ -109,6 +109,9 @@ export class IntegrationService {
         !this.isHumanWebsiteAccount(integrationId, activeAccountId, activeAccount?.humanItem === true)) {
       return activeAccountId;
     }
+    // Website logins have no shared default unless Vault names one: never manufacture it from the
+    // first visible row (that row may be limited to named agents).
+    if (integrationId === 'website') return undefined;
     return metadata.accounts.find(account => account.humanItem !== true &&
       !this.isHumanWebsiteAccount(integrationId, account.accountId))?.accountId;
   }

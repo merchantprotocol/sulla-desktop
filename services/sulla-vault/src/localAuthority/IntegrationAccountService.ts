@@ -136,7 +136,12 @@ export class IntegrationAccountService {
         if ((listLevel !== 'autofill' && listLevel !== 'full') ||
             this.humanWebsiteLoginPolicy.parse(item.agent_policy)?.askFirst ||
             this.humanWebsiteLoginPolicy.parse(plaintext.agentPolicy)?.askFirst) return null;
-        return this.humanWebsiteLoginProjector.project(item, plaintext, activeAccountId, requestingAgentId) ?? null;
+        // One malformed row is skipped; it never fails the whole listing (N09).
+        try {
+          return this.humanWebsiteLoginProjector.project(item, plaintext, activeAccountId, requestingAgentId) ?? null;
+        } catch {
+          return null;
+        }
       }
       const accountId = typeof item.integration_ref === 'string' ? item.integration_ref.slice(integrationId.length + 1) : null;
       if (!accountId) return null;
@@ -147,6 +152,10 @@ export class IntegrationAccountService {
       if (integrationId === 'website' && requestingAgentId) {
         const allowList = this.websiteLoginMetadata.agentAllowListFrom(plaintext.integration?.properties?.agents);
         if (allowList === null || (Array.isArray(allowList) && allowList.length > 0 && !allowList.includes(requestingAgentId))) return null;
+        // Every listed agent must be a valid identifier, and the effective policy must grant agents at all.
+        if (Array.isArray(allowList) && !allowList.every(agentId => /^[A-Za-z0-9_.:-]{1,80}$/.test(agentId))) return null;
+        const linkedPolicy = item.agent_policy ?? plaintext.agentPolicy;
+        if (linkedPolicy?.mode !== 'agents' || plaintext.integration?.properties?.llm_access === 'none') return null;
       }
       const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
       if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&

@@ -1143,6 +1143,59 @@ describe('human-owned website Login items', () => {
     expect(byId.get(`item-${ oversizeId }`)?.connected).toBe(false);
   });
 
+  it('falls back to a generic label when secret containers are unreadable, and skips only a malformed row (N09, N10)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    store.plantHumanItem(HUMAN_ITEM_ID, null, {
+      type: 'login', name: 'synthetic-old-history-secret', username: HUMAN_USERNAME, password: HUMAN_PASSWORD,
+      passwordHistory: { password: 'synthetic-old-history-secret' } as any,
+      uris: [{ uri: HUMAN_SITE }], agentPolicy: policy(),
+    });
+    const brokenId = '11111111-1111-4111-8111-111111111288';
+    store.plantHumanItem(brokenId, null, {
+      type: 'login', name: 'Broken QA login', username: HUMAN_USERNAME, password: undefined as any,
+      fields: 'not-a-list' as any, uris: [{ uri: HUMAN_SITE }], agentPolicy: policy(),
+    });
+    const wired = wire(store);
+    const metadata = await wired.accounts.integrationMetadataForAgent(
+      'desktop-service', 'synthetic-token', { sub: OWNER_ID, agent_id: CREATOR_AGENT_ID, pod_id: 'synthetic-pod' } as any, 'website');
+    const labels = metadata.accounts.map(account => account.label);
+    expect(labels).toContain('Website login');
+    expect(JSON.stringify(metadata)).not.toContain('synthetic-old-history-secret');
+    expect(JSON.stringify(metadata)).not.toContain(HUMAN_PASSWORD);
+  });
+
+  it('hides a linked website login that grants no agent access or names an invalid agent (N01)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const wired = wire(store);
+    for (const accountId of ['access-none-login', 'invalid-agent-login']) {
+      for (const [property, value] of [['website_url', HUMAN_SITE], ['username', 'synthetic-linked-user'], ['password', 'synthetic-linked-password']]) {
+        await wired.writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+          claims, integrationId: 'website', accountId, property, value,
+        } as any);
+      }
+    }
+    const rowFor = (accountId: string) => store.rows.find(row => row.integration_ref === `website/${ accountId }`)!;
+    const reseal = async(accountId: string, mutate: (item: any) => void) => {
+      const row = rowFor(accountId);
+      const item = JSON.parse(await store.host.openItemText({ version: 1, ciphertext: row.ciphertext, encryptedItemKey: row.encrypted_item_key }, store.userKey, { itemId: row.id, ownerId: OWNER_ID }));
+      mutate(item);
+      const sealed = await store.host.sealItem(JSON.stringify(item), store.userKey, { itemId: row.id, ownerId: OWNER_ID });
+      row.ciphertext = sealed.ciphertext; row.encrypted_item_key = sealed.encryptedItemKey; row.agent_policy = item.agentPolicy;
+    };
+    await reseal('access-none-login', item => {
+      item.integration.properties.llm_access = 'none'; item.integration.properties.agents = '[]';
+      item.agentPolicy = { ...item.agentPolicy, mode: 'only_me', agents: [] };
+    });
+    await reseal('invalid-agent-login', item => {
+      item.integration.properties.agents = JSON.stringify([CREATOR_AGENT_ID, 'bad agent id!']);
+    });
+    const metadata = await wired.accounts.integrationMetadataForAgent(
+      'desktop-service', 'synthetic-token', { sub: OWNER_ID, agent_id: CREATOR_AGENT_ID, pod_id: 'synthetic-pod' } as any, 'website');
+    const ids = metadata.accounts.map(account => account.accountId);
+    expect(ids).not.toContain('access-none-login');
+    expect(ids).not.toContain('invalid-agent-login');
+  });
+
   it('re-reads a changed human policy on every list and fill call', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, HUMAN_ITEM_ID, { policy: policy({ level: 'full' }) });
