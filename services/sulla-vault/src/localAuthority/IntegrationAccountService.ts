@@ -140,8 +140,8 @@ export class IntegrationAccountService {
       ? configuredActive
       : fallbackIds[0];
     const accountEntries = await Promise.all(decrypted.map(async({ item, plaintext }) => {
-      const humanLogin = integrationId === 'website' && item.collection_id === null && item.item_type === 'login' && item.created_by_agent !== true;
-      if (humanLogin && item.integration_ref === null) {
+      const humanOwnedWebsite = integrationId === 'website' && item.collection_id === null && item.created_by_agent !== true;
+      if (humanOwnedWebsite && item.integration_ref === null && item.item_type === 'login') {
         // Generic integration metadata is shared with settings and older
         // callers; it must never carry unscoped human item metadata to tools.
         if (!requestingAgentId) return null;
@@ -162,9 +162,12 @@ export class IntegrationAccountService {
       if (!accountId) return null;
       if (integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(accountId)) return null;
       if (!item.integration_ref) return null;
-      if (humanLogin) {
-        if (!requestingAgentId ||
-            !this.websiteLoginMetadata.allowsLinkedHumanAutofill(plaintext.integration?.properties, requestingAgentId)) return null;
+      // The console writes integration-backed logins as apiKey. The website link
+      // and creator provenance, not the display type, select the human policy.
+      if (humanOwnedWebsite && item.integration_ref.startsWith('website/')) {
+        if (!requestingAgentId || plaintext.integration?.integrationId !== 'website' ||
+            plaintext.integration.accountId !== accountId ||
+            !this.websiteLoginMetadata.allowsLinkedHumanAutofill(plaintext.integration.properties, requestingAgentId)) return null;
         const listLevel = this.humanWebsiteLoginPolicy.levelForListingFromCopies(item.agent_policy, plaintext.agentPolicy, requestingAgentId);
         const databasePolicy = this.humanWebsiteLoginPolicy.parse(item.agent_policy);
         const encryptedPolicy = this.humanWebsiteLoginPolicy.parse(plaintext.agentPolicy);

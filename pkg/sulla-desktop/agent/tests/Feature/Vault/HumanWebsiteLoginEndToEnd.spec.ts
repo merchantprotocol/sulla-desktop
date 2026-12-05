@@ -57,6 +57,7 @@ import { HumanWebsiteLoginAccountProjector } from '../../../../../../services/su
 import { IntegrationAccountService } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountService';
 import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillService';
 import type { LocalAuthorityHost } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityHost';
+import { ItemEditorView } from '../../../../../../services/sulla-vault/console/local/app/ItemEditorView.js';
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 import { LegacyVaultAuthorityDriver, LegacyVaultDatabase } from '../../Support/LegacyVaultHarness';
 import { GuestBridge } from '../../../../main/browserTabs/GuestBridge';
@@ -264,6 +265,31 @@ function wire(projector?: HumanWebsiteLoginAccountProjector) {
 async function saveLogin(name: string, agentPolicy = policy(), folder?: string, linkedAccountId?: string) {
   const saved = await fixture.save(login(name, agentPolicy, folder, linkedAccountId));
   return { ...saved, accountId: 'item-' + saved.id };
+}
+
+/** Real console payload with synthetic DOM fields and integration form values. */
+function consoleLinkedLogin(accountId: string, agentPolicy: LoginPolicy): VaultItemPlaintext {
+  const values: Record<string, string> = {
+    'item-type': 'integration',
+    'integration-id': 'website',
+    'account-id': accountId,
+    'name': 'Synthetic console website login',
+    'policy-mode': agentPolicy.mode,
+    'policy-level': agentPolicy.level,
+    'policy-sites': agentPolicy.sites.join(', '),
+    'policy-expiry': agentPolicy.expiresAt ?? '',
+  };
+  const editor = new ItemEditorView(
+    { byId: (id: string) => ({ value: values[id] ?? '', checked: id === 'ask-first' && agentPolicy.askFirst }) },
+    {},
+    { editingItem: { agentPolicy } },
+    { read: () => [] },
+    { read: () => ({
+      username: HUMAN_USERNAME, password: HUMAN_PASSWORD, website_url: SITE_URL, llm_access: 'autofill', agents: '[]',
+    }) },
+    {},
+  );
+  return editor.payload() as VaultItemPlaintext;
 }
 
 class SyntheticIsolatedLoginForm {
@@ -829,6 +855,46 @@ describe.sequential('human-created website Login agent access with real vault cr
     await fixture.updatePolicy(saved.id, itemPolicy);
     // A policy refusal must occur before the broker emits a fill envelope.
     await expect(prepare()).rejects.toMatchObject({ code });
+  });
+
+  it.each([
+    { restriction: 'allowed', itemPolicy: policy({ agents: [CREATOR_AGENT_ID] }), code: 'allowed' },
+    { restriction: 'metadata-only', itemPolicy: policy({ level: 'metadata' }), code: 'policy_denied' },
+    { restriction: 'expired', itemPolicy: policy({ expiresAt: '2000-01-01T00:00:00.000Z' }), code: 'policy_denied' },
+    { restriction: 'named-other-agent', itemPolicy: policy({ agents: [OTHER_AGENT_ID] }), code: 'policy_denied' },
+    { restriction: 'ask-first', itemPolicy: policy({ askFirst: true }), code: 'approval_required' },
+  ])('enforces the human policy on a console-saved website login: $restriction', async({ restriction, itemPolicy, code }) => {
+    const wired = wire();
+    const accountId = `console-linked-${ restriction }`;
+    await fixture.save(consoleLinkedLogin(accountId, itemPolicy));
+
+    const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(
+      BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', accountId,
+    ));
+    if (code === 'allowed') {
+      expect.soft(metadata.accounts).toMatchObject([{ accountId, humanItem: true, connected: true }]);
+    } else {
+      expect.soft(metadata.accounts).toEqual([]);
+    }
+    assertNoCredentials(metadata);
+
+    const keyPair = await webcrypto.subtle.generateKey({
+      name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+    }, true, ['encrypt', 'decrypt']);
+    const publicKey = await webcrypto.subtle.exportKey('jwk', keyPair.publicKey);
+    for (const humanItem of [true, undefined]) {
+      const fillCode = await wired.fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
+        accountId, humanItem, publicKey, tabOrigin: SITE_ORIGIN, agentId: CREATOR_AGENT_ID,
+      }).then(() => 'allowed', (error: unknown) => (error as { code?: string })?.code);
+      expect.soft(fillCode, `Desktop fill with humanItem=${ humanItem }`).toBe(code);
+    }
+    const autofill = await new TestVaultAutofillWorker(
+      wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill),
+    ).fill(CREATOR_AGENT_ID, accountId, SITE_URL);
+    expect(autofill.result).toMatchObject({ filled: code === 'allowed' });
+    expect(autofill.tabs.filledFields).toEqual(code === 'allowed'
+      ? { username: HUMAN_USERNAME, password: HUMAN_PASSWORD } : { username: '', password: '' });
+    assertNoCredentials(autofill.toolResponse);
   });
 
   it('enforces the named-agent allow-list for both list and autofill', async() => {

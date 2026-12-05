@@ -91,12 +91,11 @@ export class PostgresVaultItemRepository {
          LIMIT 1`, values);
   }
 
-  /** The Desktop fill path for a human-owned linked Login; agent-created rows never qualify. */
+  /** The Desktop fill path for a human-owned website link, independent of item type. */
   findOwnedLinkedHumanWebsiteLogin<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
     return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,item_type,integration_ref
          FROM items
          WHERE owner_user_id=$1 AND integration_ref=$2 AND collection_id IS NULL AND deleted_at IS NULL
-           AND item_type='login'
            AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created')
          LIMIT 1`, values);
   }

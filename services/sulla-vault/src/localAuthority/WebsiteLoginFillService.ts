@@ -56,22 +56,25 @@ export class WebsiteLoginFillService {
       const generation = this.host.generation;
       const humanItem = input.humanItem === true;
       const humanItemId = humanItem ? this.websiteLoginMetadata.humanItemIdFromAccountId(accountId) : null;
-      const linkedHumanRef = humanItem && !humanItemId ? `website/${ accountId }` : null;
+      const linkedRef = `website/${ accountId }`;
       if (humanItem && humanItemId && this.websiteLoginMetadata.accountIdForHumanItem(humanItemId) !== accountId) {
         throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
       }
       const result = humanItemId
         ? await this.host.itemRepository.findOwnedHumanWebsiteLogin<ItemRow>([humanItemId, keys.userId])
-        : linkedHumanRef
-          ? await this.host.itemRepository.findOwnedLinkedHumanWebsiteLogin<ItemRow>([keys.userId, linkedHumanRef])
-          : await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([keys.userId, `website/${ accountId }`]);
+        : humanItem
+          ? await this.host.itemRepository.findOwnedLinkedHumanWebsiteLogin<ItemRow>([keys.userId, linkedRef])
+          : await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([keys.userId, linkedRef]);
       const row = result.rows[0];
       if (!row || row.owner_user_id !== keys.userId || row.collection_id ||
-          (humanItem && (row.item_type !== 'login' ||
-            (humanItemId ? row.id.toLowerCase() !== humanItemId || row.integration_ref !== null : row.integration_ref !== linkedHumanRef)))) {
+          (humanItem && (row.created_by_agent === true || (humanItemId
+            ? row.item_type !== 'login' || row.id.toLowerCase() !== humanItemId || row.integration_ref !== null
+            : row.integration_ref !== linkedRef)))) {
         throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
       }
-      const humanSavedLogin = humanItem || (row.item_type === 'login' && row.created_by_agent !== true);
+      // The trusted marker selects a lookup, not a policy. An unmarked request
+      // for a human-linked website login must still pass the same human policy.
+      const humanSavedLogin = humanItem || (row.integration_ref === linkedRef && row.created_by_agent !== true);
 
       let item: VaultItemPlaintext | undefined;
       let plaintextText = '';
@@ -99,9 +102,9 @@ export class WebsiteLoginFillService {
             ...(linkedUrl ? [linkedUrl] : [])];
           const linkedAccountAllowsFill = !row.integration_ref ||
             (item.integration?.integrationId === 'website' && item.integration.accountId === accountId &&
-              row.integration_ref === `website/${ accountId }` &&
+              row.integration_ref === linkedRef &&
               this.websiteLoginMetadata.allowsLinkedHumanAutofill(item.integration.properties, agentId));
-          if (item.type !== 'login' || !linkedAccountAllowsFill || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
+          if ((humanItemId && item.type !== 'login') || !linkedAccountAllowsFill || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
               !origins.some(origin => this.websiteLoginMetadata.matchesHumanLoginSite(origin, input.tabOrigin))) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
