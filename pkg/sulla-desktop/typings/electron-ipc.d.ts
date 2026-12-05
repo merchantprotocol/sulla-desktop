@@ -465,8 +465,8 @@ export interface IpcMainInvokeEvents {
   'check-business-onboarding': () => boolean;
 
   // Browser tab views (WebContentsView-based)
-  'browser-tab-view:create':        (tabId: string, url: string, bounds: Electron.Rectangle) => void;
-  'browser-tab-view:destroy':       (tabId: string) => void;
+  'browser-tab-view:create':        (tabId: string, url: string, bounds: Electron.Rectangle, generation: string) => void;
+  'browser-tab-view:destroy':       (tabId: string, generation: string) => void;
   'browser-tab-view:navigate':      (tabId: string, url: string) => void;
   'browser-tab-view:go-back':       (tabId: string) => void;
   'browser-tab-view:go-forward':    (tabId: string) => void;
