@@ -208,7 +208,7 @@ export class PendingDecisionRepository {
   }
 
   async findConversation(conversationId: string): Promise<{ id: string } | null> {
-    const rows = await this.client.query<{ id: string }>(`SELECT id FROM conversation_history WHERE (thread_id=$1 OR id=$1) AND deleted_at IS NULL LIMIT 1`, [conversationId]);
+    const rows = await this.client.query<{ id: string }>(`SELECT id FROM conversation_history WHERE type='chat' AND (thread_id=$1 OR id=$1) AND deleted_at IS NULL LIMIT 1`, [conversationId]);
     return rows[0] ?? null;
   }
 

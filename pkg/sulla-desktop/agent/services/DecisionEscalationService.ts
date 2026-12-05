@@ -79,22 +79,22 @@ export class DecisionEscalationService {
       return { question: question.question, selected: selected.map(value => value.trim()) };
     });
     const actor: DecisionActor = { kind: 'human' };
-    // Already settled as answered, but its delivery was recovered as interrupted: retry delivery only.
-    // The route stays settled; queueLateAnswer's CAS (attention active + answerDelivery interrupted) admits one retry.
-    if (record.status === 'answered' && record.attention === 'active' && record.answerDelivery === 'interrupted') {
-      const retry: DecisionRecord = { ...record, answeredBy: actor, answers };
-      const receipt = await deliver(retry);
-      return { ...receipt, settled: receipt.settled, conversationId: record.conversationId };
+    // The durable answer write also checks this observed route holder. Do not settle the card
+    // first: if the original chat cannot accept the transcript, the question must stay open.
+    const candidate: DecisionRecord = { ...record, answeredBy: actor, answers };
+    const receipt = await deliver(candidate);
+    if (!receipt.settled) return { ...receipt, settled: false, conversationId: record.conversationId };
+
+    const answered = await this.records.findById(record.id);
+    const delivery = answered?.answerDelivery;
+    if (!answered || answered.status !== 'answered' || answered.answeredBy?.kind !== 'human' ||
+      JSON.stringify(answered.answers ?? []) !== JSON.stringify(answers) ||
+      !['queued', 'processing', 'delivered', 'unavailable', 'interrupted'].includes(delivery ?? '')) {
+      return { settled: false, conversationId: record.conversationId,
+        reason: receipt.reason ?? 'The answer could not be confirmed in the original conversation.' };
     }
-    const history = this.historyForAction(record, actor, 'answered', response.note);
-    const patch: Partial<Omit<DecisionRecord, 'route'>> = { status: 'answered', attention: 'answered', answeredBy: actor, answers };
-    if (!await this.records.settleAs(record.id, route.holderIndex, actor, 'answered', patch, history)) {
-      return { settled: false, reason: 'This question was already answered or dismissed.' };
-    }
-    const answered = await this.records.findById(record.id) ?? { ...record, ...patch, route: { ...route, history: [...route.history, ...history] } };
     this.changed(answered);
-    const receipt = await deliver(answered);
-    return { ...receipt, settled: receipt.settled, conversationId: answered.conversationId };
+    return { ...receipt, settled: true, conversationId: answered.conversationId };
   }
 
   pass(threadId: string, decisionId: string, note?: string) { return this.answerAsAgent(threadId, decisionId, 'pass', undefined, note) }

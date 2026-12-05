@@ -31,6 +31,9 @@ export class DecisionAnswerRepository {
       ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}),
     }];
     const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
+    const humanExpectedHolder = actor.kind === 'human' && record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent'
+      ? record.route.holderIndex : null;
+    const humanExpectedThread = humanExpectedHolder === null ? '' : record.route?.chain[humanExpectedHolder]?.threadId ?? '';
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH chosen AS (
       UPDATE human_decisions SET status='answered',record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery',$14::text,'answers',$3::jsonb,'answerAttempt',$7::text,'answeredBy',$8::jsonb) ||
         CASE WHEN record ? 'route' THEN jsonb_build_object('route', CASE WHEN status='answered' THEN record->'route' ELSE
@@ -38,7 +41,7 @@ export class DecisionAnswerRepository {
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
         AND ($10::text<>'human' OR EXISTS (SELECT 1 FROM conversation_history origin
           WHERE origin.type='chat' AND (origin.id=$2 OR origin.thread_id=$2) AND origin.deleted_at IS NULL))
-        AND (status='expired' OR (status IN ('pending','deferred') AND record#>>'{payload,answerRoute}'='inbox')
+        AND (status='expired' OR (status IN ('pending','deferred') AND ($10::text='human' OR record#>>'{payload,answerRoute}'='inbox'))
           OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
           -- One human retry of an answered row whose delivery was recovered as interrupted; this update moves
           -- attention to answered and delivery to queued, so a concurrent second retry no longer matches.
@@ -46,6 +49,8 @@ export class DecisionAnswerRepository {
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
         AND ($8::jsonb->>'kind'='human' OR ($11::integer IS NOT NULL AND record#>>'{route,authority}'='any'
           AND (record#>>'{route,holderIndex}')::integer=$11 AND record#>>ARRAY['route','chain',$11::text,'threadId']=$13))
+        AND ($17::integer IS NULL OR (record#>>'{route,authority}'='any'
+          AND (record#>>'{route,holderIndex}')::integer=$17 AND record#>>ARRAY['route','chain',$17::text,'threadId']=$18))
         AND COALESCE(record#>>'{payload,lateAnswerDelivered}','false') <> 'true'
       RETURNING record
     ), queued AS (
@@ -75,7 +80,7 @@ export class DecisionAnswerRepository {
     ) SELECT chosen.record FROM chosen
       CROSS JOIN (SELECT count(*) FROM queued) queuedReceipt
       LEFT JOIN (SELECT count(*) FROM transcript) transcriptReceipt ON TRUE
-      LEFT JOIN (SELECT count(*) FROM refreshed) headerReceipt ON TRUE`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', delivery, transcriptRowId, transcriptMessageId]);
+      LEFT JOIN (SELECT count(*) FROM refreshed) headerReceipt ON TRUE`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', delivery, transcriptRowId, transcriptMessageId, humanExpectedHolder, humanExpectedThread]);
     return rows[0]?.record;
   }
 
