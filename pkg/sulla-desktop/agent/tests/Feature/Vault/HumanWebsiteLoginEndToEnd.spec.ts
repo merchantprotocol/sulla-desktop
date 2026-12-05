@@ -54,6 +54,7 @@ import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTrans
 import { TabCaller } from '../../../../main/browserTabs/TabCaller';
 import { tabRegistry } from '../../../../main/browserTabs/TabRegistry';
 import { HumanWebsiteLoginAccountProjector } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginAccountProjector';
+import { IntegrationAccountMetadataReader } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountMetadataReader';
 import { IntegrationAccountService } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountService';
 import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillService';
 import type { LocalAuthorityHost } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityHost';
@@ -245,7 +246,7 @@ function agentClaims(agentId: string) {
 
 function wire(projector?: HumanWebsiteLoginAccountProjector) {
   const host = fixture.authority as unknown as LocalAuthorityHost;
-  const accounts = new IntegrationAccountService(host, undefined, projector);
+  const accounts = new IntegrationAccountService(host, new IntegrationAccountMetadataReader(host, undefined, projector));
   // Captured while unlocked: a context issued before a lock keeps the owner subject.
   vaultOwnerId = host.requireKeys().userId;
   broker.integrationMetadata.mockReset().mockImplementation((integrationId: string, accountId?: string) =>
