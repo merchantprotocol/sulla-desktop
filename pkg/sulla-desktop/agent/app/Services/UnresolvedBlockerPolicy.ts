@@ -17,20 +17,26 @@ export interface UnresolvedBlockerInput {
 }
 
 /**
- * New blocker state follows the durable decision inbox. The legacy check-in rule
- * remains only for projections that do not provide that reader.
+ * Routine blockers are visible from durable check-ins; legacy question cards
+ * remain authoritative until settled and legacy blocked task state is retained.
  */
 export class UnresolvedBlockerPolicy {
   constructor(private readonly liveness: LiveTaskStatusProjector = new LiveTaskStatusProjector()) {}
 
   /** Number of unresolved blockers this task currently holds (0 when resolved). */
   unresolvedCount(input: UnresolvedBlockerInput): number {
-    if (input.openDecision !== undefined) return input.openDecision ? 1 : 0;
+    if (input.openDecision === true) return 1;
     if (!this.liveness.isLive(input.task)) return 0;
     const reported = input.checkin?.blockers?.length ?? 0;
-    if (reported === 0 && (input.checkin || input.task.status !== 'blocked')) return 0;
-    const raisedAt = input.checkin?.createdAt ?? input.startedAt;
-    if ((input.answeredAt ?? 0) > raisedAt) return 0;
-    return Math.max(reported, 1);
+    if (reported > 0) {
+      if ((input.answeredAt ?? 0) > input.checkin!.createdAt) return 0;
+      return reported;
+    }
+    // A newer explicit check-in with no blockers supersedes routine status,
+    // even when a historic blocker decision was already settled or absent.
+    if (input.checkin) return 0;
+    // Old task snapshots predate check-in telemetry; retain their blocked state.
+    if (input.task.status !== 'blocked' || (input.answeredAt ?? 0) > input.startedAt) return 0;
+    return 1;
   }
 }

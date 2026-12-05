@@ -266,4 +266,88 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     await vi.waitFor(() => expect(instance.hasActiveRun(channelId, threadId)).toBe(false), { timeout: 2_000, interval: 10 });
     expect(executeCalls).toEqual(['call-1']); // a dropped regular beat is not replayed as a follow-up turn
   });
+
+  it('d) keeps routine blocker FYIs out of idle orchestrator batching without swallowing approval FYIs', async() => {
+    // risk: instruction provenance and routing — a durable blocker status, especially one for a stale task identity, must not become a directive to the wrong parent.
+    const channelId = 'sulla-desktop';
+    const threadId = 'busy-guard-fyi-fallback-thread';
+    const manager = await registry.createJob(
+      [{ agentId: 'coding-manager', label: 'manager', prompt: 'own epic', status: 'running', threadId, depth: 1 }],
+      channelId, 'busy-guard-fyi-fallback-root',
+    );
+    vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ slug: 'coding-manager', enabled: true, status: 'production', run_location: 'vm' } as any);
+
+    const state: any = {
+      metadata: { threadId, wsChannel: channelId, options: {}, agent: { runLocation: 'vm' }, cycleComplete: false },
+      messages: [], llmTools: [], nodeHistory: [],
+    };
+    const graph = { execute: vi.fn(async() => { state.metadata.cycleComplete = true; return state }) };
+    vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
+    vi.spyOn(GraphRegistry, 'get').mockImplementation((candidate: string) => candidate === threadId ? { graph, state } as any : null);
+
+    const legacy = { id: 'legacy-message', jobId: manager.jobId, taskIndex: 0, message: 'legacy instruction', messageKind: 'orchestrator', createdAt: 1 };
+    const blocker = { id: 'blocker-status', jobId: manager.jobId, taskIndex: 0, message: '[Blocker update from worker] is blocked:\n- needs a decision', messageKind: 'decision-fyi', createdAt: 2 };
+    const staleBlocker = { id: 'stale-blocker-status', jobId: 'stale-parent-job', taskIndex: 4, message: '[Blocker update from old worker] is blocked:\n- stale route', messageKind: 'decision-fyi', createdAt: 3 };
+    const approvalFyi = { id: 'approval-fyi', jobId: manager.jobId, taskIndex: 0, message: '[FYI from worker] asked the human to approve this request.', messageKind: 'decision-fyi', createdAt: 4 };
+    vi.spyOn(messaging.AgentJobMessagingModel, 'pendingMessagesForThread').mockResolvedValue([legacy, blocker, staleBlocker, approvalFyi] as any);
+
+    const instance = bareInstance();
+    const originalDispatch = (instance as any).dispatchToAgent.bind(instance) as (...args: any[]) => Promise<any>;
+    const calls: any[][] = [];
+    vi.spyOn(instance as any, 'dispatchToAgent').mockImplementation((...args: any[]) => {
+      calls.push(args);
+      return calls.length === 1 ? originalDispatch(...args) : Promise.resolve('accepted');
+    });
+
+    await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', 'finish current turn', threadId,
+      undefined, 'coding-manager', 'system', { source: 'user_message' });
+    await vi.waitFor(() => expect(calls).toHaveLength(2), { timeout: 2_000, interval: 10 });
+
+    expect(calls[1][2]).toBe(`[Message from orchestrator]\n${ legacy.message }\n\n${ approvalFyi.message }`);
+    expect(calls[1][2]).not.toContain(blocker.message);
+    expect(calls[1][2]).not.toContain(staleBlocker.message);
+    expect(calls[1][7]).toMatchObject({
+      source: 'orchestrator_job_message',
+      jobMessageIds: [legacy.id, approvalFyi.id],
+      jobMessageThreadId: threadId,
+    });
+  });
+
+  it('e) leaves replacement wait slots scheduled across exact guarded wake and steer', async() => {
+    // risk: a slot-only cancel can erase a replacement wait created after the guarded wake resolved its exact task/thread identity.
+    const { agentWaitProvider } = await import('../../../services/AgentWaitServices');
+    const channelId = 'sulla-desktop';
+    const threadId = 'busy-guard-replacement-wait-thread';
+    const manager = await registry.createJob(
+      [{ agentId: 'coding-manager', label: 'manager', prompt: 'own epic', status: 'running', threadId, depth: 1 }],
+      channelId, 'busy-guard-replacement-wait-root',
+    );
+    await registry.parkJobTask(manager.jobId, 0, 1);
+    await agentWaitProvider.repository.schedule({
+      jobId: manager.jobId, taskIndex: 0, wakeAt: new Date(Date.now() + 60_000), reason: 'replacement wait', state: 'scheduled',
+    });
+    vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ slug: 'coding-manager', enabled: true, status: 'production', run_location: 'vm' } as any);
+
+    const expectedJobTarget = { jobId: manager.jobId, taskIndex: 0, threadId };
+    try {
+      const instance = bareInstance();
+      vi.spyOn(instance as any, 'dispatchToAgent').mockResolvedValue('accepted' as any);
+      const woken = await instance.wakeParkedAgent(channelId, threadId, 'routine blocker status', 'coding-manager', {
+        expectedJobTarget, jobMessageKind: 'decision-fyi', jobMessageId: 'replacement-wait-message',
+      });
+      expect(woken).toBe(true);
+      expect(await agentWaitProvider.repository.pending(manager.jobId, 0)).toMatchObject({ state: 'scheduled', reason: 'replacement wait' });
+
+      const state = { metadata: {} };
+      vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph: {}, state } as any);
+      (instance as any).activeAborts.set(`${ channelId }|${ threadId }`, new AbortService());
+      vi.spyOn(instance as any, 'injectActiveParentInput').mockResolvedValue(true);
+      await expect(instance.steerOrchestratorMessageIfBusy(channelId, threadId, 'routine blocker status', {
+        expectedJobTarget, jobMessageKind: 'decision-fyi', jobMessageId: 'replacement-wait-message',
+      })).resolves.toBe(true);
+      expect(await agentWaitProvider.repository.pending(manager.jobId, 0)).toMatchObject({ state: 'scheduled', reason: 'replacement wait' });
+    } finally {
+      await agentWaitProvider.cancel(manager.jobId, 0);
+    }
+  });
 });

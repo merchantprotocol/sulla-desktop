@@ -12,7 +12,7 @@ vi.mock('../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvi
   completionAcknowledgements: { acknowledge: vi.fn(async() => undefined), release: vi.fn(async() => undefined) },
 } }));
 vi.mock('../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {
-  markMessagesDelivered: vi.fn(async() => undefined), pendingMessagesForThread: vi.fn(async() => []),
+  isTargetCurrent: vi.fn(async() => true), markMessagesDelivered: vi.fn(async() => undefined), pendingMessagesForThread: vi.fn(async() => []),
 } }));
 
 import { CompletionConsumptionRecorder } from '../../../services/CompletionConsumptionRecorder';
@@ -184,9 +184,9 @@ describe('busy parent input handoff', () => {
     const { AgentJobMessagingModel } = await import('../../../database/models/AgentJobMessagingModel');
     vi.mocked(AgentJobMessagingModel.markMessagesDelivered).mockClear();
 
-    expect(service.steerOrchestratorMessageIfBusy('sulla-desktop', 'parent-thread', 'manager update', {
+    await expect(service.steerOrchestratorMessageIfBusy('sulla-desktop', 'parent-thread', 'manager update', {
       jobMessageId: 'job-message-8', jobMessageThreadId: 'parent-thread', jobMessageKind: 'orchestrator',
-    })).toBe(true);
+    })).resolves.toBe(true);
     expect(state.messages).toHaveLength(1);
     expect(state.messages[0].content).toContain('manager update');
     expect(state.messages[0].metadata.parentInputWait[0]).toMatchObject({ kind: 'orchestrator', inputId: 'job-message-8' });
@@ -195,6 +195,32 @@ describe('busy parent input handoff', () => {
     markSteerDelivered(state.messages[0], 'api_prompt');
     await awaitSteerAcknowledgements(state as any);
     expect(AgentJobMessagingModel.markMessagesDelivered).toHaveBeenCalledWith(['job-message-8'], 'parent-thread');
+    getGraph.mockRestore();
+  });
+
+  it('does not inject a guarded live message after the exact target closes or rebinds', async() => {
+    // risk: isolation — a status-only message must not reach a task that replaced its original parent.
+    const { service, state, getGraph } = await activeService();
+    const { AgentJobMessagingModel } = await import('../../../database/models/AgentJobMessagingModel');
+    vi.mocked(AgentJobMessagingModel.isTargetCurrent).mockResolvedValueOnce(false);
+    const expectedJobTarget = { jobId: 'parent-job', taskIndex: 0, threadId: 'parent-thread' };
+
+    await expect(service.steerOrchestratorMessageIfBusy('sulla-desktop', 'parent-thread', 'status', { expectedJobTarget })).resolves.toBe(false);
+    expect(state.messages).toEqual([]);
+    expect(AgentJobMessagingModel.isTargetCurrent).toHaveBeenCalledWith(expectedJobTarget);
+    getGraph.mockRestore();
+  });
+
+  it('does not wake a parked replacement task for a stale parent identity', async() => {
+    // risk: wake isolation — a parked wake must revalidate the job/task/thread before dispatch.
+    const { service, getGraph } = await activeService();
+    const { AgentJobMessagingModel } = await import('../../../database/models/AgentJobMessagingModel');
+    vi.mocked(AgentJobMessagingModel.isTargetCurrent).mockResolvedValueOnce(false);
+    const expectedJobTarget = { jobId: 'parent-job', taskIndex: 0, threadId: 'parent-thread' };
+
+    await expect(service.wakeParkedAgent('sulla-desktop', 'parent-thread', 'status', undefined, { expectedJobTarget })).resolves.toBe(false);
+    expect(service.dispatchToAgent).not.toHaveBeenCalled();
+    expect(AgentJobMessagingModel.isTargetCurrent).toHaveBeenCalledWith(expectedJobTarget);
     getGraph.mockRestore();
   });
 

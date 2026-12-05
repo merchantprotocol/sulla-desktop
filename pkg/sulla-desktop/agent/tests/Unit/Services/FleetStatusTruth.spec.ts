@@ -81,6 +81,24 @@ describe('fleet status truth', () => {
     expect(rollup.get('parent#0')).toMatchObject({ openBlockers: 1 });
   });
 
+  it('projects routine blockers from check-ins without a parent or historical decision and retains legacy blocked snapshots', async() => {
+    // risk: fleet status — a missing parent or absent old decision card must not hide a worker's durable blocker.
+    const orphan = job('orphan-worker-job', 'missing-parent-thread', [task({ threadId: 'orphan-worker-thread' })]);
+    const telemetry = new TelemetryReader({ 'orphan-worker-job': {
+      0: { latestCheckin: checkin(['Need a deployment choice']), checkins: [], undeliveredMessages: 0 },
+    } });
+    const fleet = new AgentFleetProjectionService(new StateReader([orphan]) as any, telemetry as any, new TitleReader() as any, () => now,
+      undefined, undefined, undefined, { openBlockerTaskKeys: async() => new Set() });
+
+    const [view] = await fleet.list({ scope: 'all' });
+    expect(view.parentJobId).toBeNull();
+    expect(view.tasks[0].state).toBe('blocked');
+
+    const legacy = task({ status: 'blocked', threadId: 'legacy-thread' });
+    const projector = new AgentTaskActivityProjector({ lastActivityAt: () => undefined }, () => now);
+    expect(projector.project(job('legacy', 'root', [legacy]), legacy, 0, null, null, false).state).toBe('blocked');
+  });
+
   it('reports a manager with a running grandchild as waiting on that descendant', async() => {
     // risk: a parked manager says it waits on 0 children while a grandchild still runs (O59)
     const manager = job('manager', 'root', [task({ threadId: 'manager-thread', status: 'parked' })]);

@@ -149,13 +149,13 @@ describe('AgentFleetProjectionService open review items', () => {
     expect((projected.tasks[0] as any).openReviewItems).toEqual([]);
   });
 
-  it('derives Blocked only from an open durable blocker decision, and clears it when the decision is answered', async() => {
-    // risk: inaccurate supervision — stale check-in text must not leave a cleared task blocked, and an open decision must not be hidden.
+  it('keeps an answered check-in clear while an open durable blocker decision remains visible', async() => {
+    // risk: inaccurate supervision — answered routine status should clear, but an open legacy decision remains actionable.
     const values = [job('decision-job', 'root', [task('decision-thread')], 100_000)];
     const telemetry = new FleetTelemetryReader();
     telemetry.latestTelemetryForJobs = async() => ({ 'decision-job': {
       0: { latestCheckin: { step: 'blocked', summary: 'waiting', blockers: ['stale blocker'], filesTouched: [], createdAt: 100_000 },
-        checkins: [], undeliveredMessages: 0, lastMessageDeliveredAt: null },
+        checkins: [], undeliveredMessages: 0, lastMessageDeliveredAt: 100_001 },
     } });
     let open = new Set<string>();
     const decisionReader = { openBlockerTaskKeys: async() => open };

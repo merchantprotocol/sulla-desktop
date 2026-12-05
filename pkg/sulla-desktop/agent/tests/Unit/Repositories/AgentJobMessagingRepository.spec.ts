@@ -59,10 +59,12 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(lookupSql).toContain('FROM agent_job_tasks');
     expect(lookupSql).toContain('WHERE thread_id = $1 AND thread_id IS NOT NULL');
     expect(lookupSql).not.toMatch(/jsonb_array_elements\s*\(\s*j\.tasks/i);
-    await messages.markMessagesDelivered([queued.id], 'message-thread');
+    capturedQueries.length = 0;
+    expect(await messages.markMessagesDelivered([queued.id], 'message-thread')).toEqual([queued.id]);
+    expect(capturedQueries.at(-1)!).toContain('RETURNING m.id');
     await database.query("UPDATE agent_job_messages SET delivered_at = TIMESTAMP '2000-01-01 00:00:00' WHERE id = $1", [queued.id]);
     const [{ delivered_at: firstDelivery }] = await database.query<{ delivered_at: Date }>('SELECT delivered_at FROM agent_job_messages WHERE id = $1', [queued.id]);
-    await messages.markMessagesDelivered([queued.id], 'message-thread');
+    expect(await messages.markMessagesDelivered([queued.id], 'message-thread')).toEqual([]);
     expect(await messages.pendingMessagesForThread('message-thread')).toEqual([]);
     const [{ delivered_at: secondDelivery }] = await database.query<{ delivered_at: Date }>('SELECT delivered_at FROM agent_job_messages WHERE id = $1', [queued.id]);
     expect(secondDelivery.getTime()).toBe(firstDelivery.getTime());
@@ -74,6 +76,44 @@ dbDescribe('AgentJobMessagingRepository', () => {
     await messages.queueMessage({ jobId: 'message-finished-task', taskIndex: 0, jobStatus: 'completed', taskStatus: 'completed',
       threadId: 'message-finished-thread', parentJobId: null }, 'must not be delivered');
     expect(await messages.pendingMessagesForThread('message-finished-thread')).toEqual([]);
+  });
+
+  it('binds guarded messages to the exact live task thread and refuses a rebound target', async() => {
+    // risk: isolation — a parent task rebinding between check-in and wake must not receive another task's status message.
+    const suffix = `guarded-message-${ randomUUID() }`;
+    const jobId = `${ suffix }-job`;
+    const oldThread = `${ suffix }-old-thread`;
+    const newThread = `${ suffix }-new-thread`;
+    const task = { agentId: 'manager', label: 'manager', prompt: 'manage', status: 'running' as const, threadId: oldThread };
+    await jobs.insertJob({ jobId, status: 'running', createdAt: Date.now(), finishedAt: null,
+      taskCount: 1, results: [], visibility: 'hidden', tasks: [task] });
+
+    const target = (await messages.targetsForJob(jobId))[0];
+    const expected = { jobId, taskIndex: 0, threadId: oldThread };
+    const queued = await messages.queueMessageForCurrentTarget(target, expected, 'worker is blocked', 'decision-fyi');
+    expect(queued?.messageKind).toBe('decision-fyi');
+    expect(await messages.pendingMessagesForThread(oldThread, expected)).toMatchObject([{ message: 'worker is blocked', messageKind: 'decision-fyi' }]);
+    expect(await messages.pendingMessagesForThread(oldThread, { jobId: `${ jobId }-sibling`, taskIndex: 0, threadId: oldThread })).toEqual([]);
+    expect(await messages.isTargetCurrent(expected)).toBe(true);
+    await jobs.updateTasks(jobId, [{ ...task, threadId: newThread }]);
+
+    expect(await messages.isTargetCurrent(expected)).toBe(false);
+    expect(await messages.queueMessageForCurrentTarget(target, expected, 'stale update', 'decision-fyi')).toBeNull();
+    expect(await messages.pendingMessagesForThread(oldThread)).toEqual([]);
+    const reboundIdentity = { jobId, taskIndex: 0, threadId: newThread };
+    expect(await messages.pendingMessagesForThread(newThread, reboundIdentity)).toEqual([]);
+    // The prompt read and its later receipt must both re-check the task/thread pair
+    // and the row's original delivery_thread_id after a task is rebound.
+    expect(await messages.markMessagesDelivered([queued!.id], oldThread, expected)).toEqual([]);
+    expect(await messages.markMessagesDelivered([queued!.id], newThread, reboundIdentity)).toEqual([]);
+    const [{ delivered_at: deliveredAt, delivery_thread_id: stillBoundThread }] = await database.query<{ delivered_at: Date | null; delivery_thread_id: string }>(
+      'SELECT delivered_at, delivery_thread_id FROM agent_job_messages WHERE id = $1', [queued!.id]);
+    expect(deliveredAt).toBeNull();
+    expect(stillBoundThread).toBe(oldThread);
+    expect(await messages.messagesForTask(jobId, 0)).toHaveLength(1);
+    const [{ delivery_thread_id: boundThread }] = await database.query<{ delivery_thread_id: string }>(
+      'SELECT delivery_thread_id FROM agent_job_messages WHERE job_id = $1', [jobId]);
+    expect(boundThread).toBe(oldThread);
   });
 
   it('looks up live and finished tasks through the thread index and selects the newest duplicate', async() => {

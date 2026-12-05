@@ -388,8 +388,19 @@ export class BackendGraphWebSocketService {
     return receipt === 'accepted';
   }
 
+  /** A guarded status message belongs only to the exact open task/thread that was resolved upstream. */
+  private async expectedJobMessageTargetIsCurrent(threadId: string, messageMeta: Record<string, unknown>): Promise<boolean> {
+    const value = messageMeta.expectedJobTarget as { jobId?: unknown; taskIndex?: unknown; threadId?: unknown } | undefined;
+    if (value === undefined) return true;
+    if (typeof value.jobId !== 'string' || typeof value.taskIndex !== 'number' || !Number.isInteger(value.taskIndex)
+      || typeof value.threadId !== 'string' || value.threadId !== threadId) return false;
+    return AgentJobMessagingModel.isTargetCurrent({ jobId: value.jobId, taskIndex: value.taskIndex, threadId: value.threadId });
+  }
+
   /** Returns true when the wake actually dispatched a turn, false when a live run is already in flight. */
   async wakeParkedAgent(channelId: string, threadId: string, message: string, agentId?: string, messageMeta: Record<string, unknown> = {}, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<boolean> {
+    if (!(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
+    const expected = messageMeta.expectedJobTarget as { jobId?: unknown; taskIndex?: unknown } | undefined;
     // Do not await parked-state lookup before checking a live owner: that gap
     // lets a busy turn finish and schedule its own continuation before this
     // wake decides to start another graph for the same input.
@@ -407,7 +418,16 @@ export class BackendGraphWebSocketService {
 
     await waitForAutomaticAgentExecution(heartbeat?.readinessSignal ?? this.recoveryAbort.signal);
     const parked = await parkedAgentRehydrator.resolve(threadId);
-    if (!parked) throw new Error(`Thread ${ threadId } is not a parked agent job.`);
+    if (!parked) {
+      if (expected && !(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
+      throw new Error(`Thread ${ threadId } is not a parked agent job.`);
+    }
+    if (expected && (parked.job.jobId !== expected.jobId || parked.taskIndex !== expected.taskIndex)) return false;
+    if (!(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
+    // The wait provider is keyed only by job/task, not the exact thread
+    // identity. A guarded wake proves which task owns this thread, but cannot
+    // prove that a scheduled slot still belongs to this wake rather than a
+    // replacement wait created after its earlier lookup. Leave it scheduled.
     if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)
         || parked.job.jobId !== messageMeta.delegatedJobId || parked.taskIndex !== messageMeta.delegatedTaskIndex)) return false;
     // The manager is blocked inside spawn_agent's own in-process wait for its
@@ -533,7 +553,8 @@ export class BackendGraphWebSocketService {
   }
 
   /** Route durable manager messages into a live graph without acknowledging before a provider boundary. */
-  steerOrchestratorMessageIfBusy(channelId: string, threadId: string, message: string, messageMeta: Record<string, unknown> = {}): boolean {
+  async steerOrchestratorMessageIfBusy(channelId: string, threadId: string, message: string, messageMeta: Record<string, unknown> = {}): Promise<boolean> {
+    if (!(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
     const graph = GraphRegistry.get(threadId);
     if (!this.hasParentInputRun(channelId, threadId, graph?.state)) return false;
     const liveWaiter = agentJobLifecycle.hasLiveWaiter(threadId);
@@ -545,6 +566,9 @@ export class BackendGraphWebSocketService {
       this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
       { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
       [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
+    // This guarded route has an exact task/thread identity, while wait
+    // cancellation is still slot-only (job/task). Do not cancel a replacement
+    // wait whose ownership cannot be proven from that weaker key.
     if (liveWaiter || Boolean((graph?.state.metadata as any)?.delegatedRunActive)) agentJobLifecycle.wake(threadId);
     return injected;
   }
@@ -3009,11 +3033,23 @@ export class BackendGraphWebSocketService {
               console.warn('[BackendGraphWS] Failed to check for stranded orchestrator messages:', (err as Error).message);
               return [];
             });
-            if (pendingJobMessages.length) {
-              const text = pendingJobMessages.map(entry => entry.message).join('\n\n');
-              console.log(`[BackendGraphWS] ${ pendingJobMessages.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
+            // Routine blocker notices use decision-fyi and an exact queued
+            // task identity. This legacy fallback only sends one generic
+            // thread batch, so keep them durable for the worker's
+            // status-aware prompt path instead of reframing them as text.
+            // Human decision/approval FYIs have a different envelope and
+            // remain on the established delivery path.
+            const blockerStatusMessages = pendingJobMessages.filter(entry =>
+              entry.messageKind === 'decision-fyi'
+                && typeof entry.jobId === 'string' && entry.jobId.length > 0
+                && Number.isInteger(entry.taskIndex)
+                && entry.message.startsWith('[Blocker update from '));
+            const messagesForOrchestrator = pendingJobMessages.filter(entry => !blockerStatusMessages.includes(entry));
+            if (messagesForOrchestrator.length) {
+              const text = messagesForOrchestrator.map(entry => entry.message).join('\n\n');
+              console.log(`[BackendGraphWS] ${ messagesForOrchestrator.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
               this.dispatchToAgent(channelId, triggerType, `[Message from orchestrator]\n${ text }`, threadId, scopedWorkflowId, overrideAgentId, inputSource, {
-                source: 'orchestrator_job_message', jobMessageIds: pendingJobMessages.map(entry => entry.id), jobMessageThreadId: threadId,
+                source: 'orchestrator_job_message', jobMessageIds: messagesForOrchestrator.map(entry => entry.id), jobMessageThreadId: threadId,
               })
                 .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up orchestrator message:', err));
             }
