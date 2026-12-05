@@ -14,7 +14,14 @@ import { CursorAgentService } from '../../../languagemodels/CursorAgentService';
 import { OpenCodeService } from '../../../languagemodels/OpenCodeService';
 import type { ChatMessage, NormalizedResponse } from '../../../languagemodels/BaseLanguageModel';
 import { CliFaultError, isPermanentCliFailure } from '../../../languagemodels/cliFaultRecovery';
-import { ModelCliErrorDiagnostics, type ModelCliId, type ModelCliProviderEvidence } from '../../../languagemodels/ModelCliErrorDiagnostics';
+import {
+  ConversationLoggerModelCliLifecycleTraceWriter,
+  ModelCliErrorDiagnostics,
+  type ModelCliId,
+  type ModelCliLifecycleTraceRecord,
+  type ModelCliLifecycleTraceWriter,
+  type ModelCliProviderEvidence,
+} from '../../../languagemodels/ModelCliErrorDiagnostics';
 import {
   withProviderExecutionTransport,
   type ProviderExecutionTransport,
@@ -36,6 +43,14 @@ class CapturedDiagnosticSink {
 
   write = (line: string): void => {
     this.lines.push(line);
+  };
+}
+
+class CapturedLifecycleTraceWriter implements ModelCliLifecycleTraceWriter {
+  readonly records: ModelCliLifecycleTraceRecord[] = [];
+
+  record = (record: ModelCliLifecycleTraceRecord): void => {
+    this.records.push(record);
   };
 }
 
@@ -431,10 +446,29 @@ describe('ModelCliErrorDiagnostics synthetic CLI fixtures', () => {
 describe('public model CLI lifecycle diagnostics', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it('routes only typed lifecycle metadata to the existing thread logger', () => {
+    // risk: CLI lifecycle metadata bypasses the typed JSONL boundary or serializes request content
+    const recordChatStallTrace = vi.fn();
+    const writer = new ConversationLoggerModelCliLifecycleTraceWriter(() => ({ recordChatStallTrace }));
+    const record: ModelCliLifecycleTraceRecord = {
+      threadId: 'thread_9_stalltrace', runId: 'canonical-run-9', clientRunId: 'client-run-9',
+      provider: 'codex', phase: 'process_exit', source: 'cli_output', status: 'completed', success: true,
+      at: 1_700_000_000_000,
+    };
+
+    writer.record(record);
+
+    expect(recordChatStallTrace).toHaveBeenCalledOnce();
+    expect(recordChatStallTrace).toHaveBeenCalledWith({ ...record }, 'canonical-run-9');
+    expect(JSON.stringify(recordChatStallTrace.mock.calls)).not.toContain('fixture-token');
+    expect(JSON.stringify(recordChatStallTrace.mock.calls)).not.toContain('private-prompt');
+  });
+
   it.each(['claude-code', 'codex', 'cursor', 'opencode'] as const)('%s records process retry and recovery from synthetic execution', async(cli) => {
     // risk: an adapter's public process loop can retry/recover without recording a safe correlated lifecycle, or persist prompt/stderr data
     const sink = new CapturedDiagnosticSink();
-    const diagnostics = new ModelCliErrorDiagnostics(sink.write, () => 1_700_000_000_000, () => `lifecycle-${ cli }`);
+    const traces = new CapturedLifecycleTraceWriter();
+    const diagnostics = new ModelCliErrorDiagnostics(sink.write, () => 1_700_000_000_000, () => `lifecycle-${ cli }`, traces);
     const failurePlan: SyntheticProcessPlan = cli === 'cursor'
       ? { exitCode: 1, stdout: [JSON.stringify({ type: 'error', status: 429, code: 'rate_limit_error', message: HOSTILE })] }
       : cli === 'opencode'
@@ -482,7 +516,11 @@ describe('public model CLI lifecycle diagnostics', () => {
       { role: 'user', content: 'Synthetic test request' },
     ];
     const callbacks = { onToken: (_token: string) => {} };
-    const options = { conversationId: `synthetic-${ cli }` };
+    const state = { metadata: {
+      conversationId: 'thread_7_stalltrace', threadId: 'thread_7_stalltrace', runId: 'canonical-run-7',
+      clientRunId: 'client-run-7', isSubAgent: false,
+    } } as any;
+    const options = { conversationId: `synthetic-${ cli }`, state };
     let response: NormalizedResponse | null;
 
     if (cli === 'cursor' || cli === 'opencode') {
@@ -530,5 +568,71 @@ describe('public model CLI lifecycle diagnostics', () => {
     expect(sink.lines.join('\n')).not.toContain('fixture-token');
     expect(sink.lines.join('\n')).not.toContain('private-prompt');
     expect(sink.lines.join('\n')).not.toContain('Synthetic test request');
+
+    expect(traces.records.map(record => record.phase)).toEqual([
+      'turn_started', 'model_activity', 'process_exit', 'retrying',
+      'turn_started', 'model_activity', 'process_exit',
+    ]);
+    expect(traces.records[0]).toMatchObject({
+      threadId: 'thread_7_stalltrace', runId: 'canonical-run-7', clientRunId: 'client-run-7',
+      provider: cli, phase: 'turn_started', source: 'cli_output', status: 'started',
+    });
+    expect(traces.records[2]).toMatchObject({ phase: 'process_exit', status: 'failed', success: false });
+    expect(traces.records[6]).toMatchObject({ phase: 'process_exit', status: 'completed', success: true });
+    expect(JSON.stringify(traces.records)).not.toContain('fixture-token');
+    expect(JSON.stringify(traces.records)).not.toContain('private-prompt');
+    expect(JSON.stringify(traces.records)).not.toContain('Synthetic test request');
+    expect(traces.records.every(record => record.provider === cli)).toBe(true);
+    expect(traces.records.some(record => record.phase === 'cli_receipt' || record.phase === 'provider_ack_unknown')).toBe(false);
+  });
+
+  it.each(['claude-code', 'codex', 'cursor', 'opencode'] as const)('%s preserves cancellation, retry/failure, timeout and unknown exit gaps', async(cli) => {
+    // risk: a CLI stop or timeout is mislabeled as success, or an unsupported receipt/ack is inferred
+    const traces = new CapturedLifecycleTraceWriter();
+    const diagnostics = new ModelCliErrorDiagnostics(() => {}, () => 1_700_000_000_000, () => `outcome-${ cli }`, traces);
+    const state = { metadata: {
+      conversationId: 'thread_8_stalltrace', threadId: 'thread_8_stalltrace', runId: 'canonical-run-8',
+      clientRunId: 'client-run-8', isSubAgent: false,
+    } };
+    const run = diagnostics.start(cli, state);
+
+    run.beginAttempt(1);
+    run.processStarted();
+    run.activity();
+    run.activity(); // same fixed clock: the sample must remain bounded
+    run.processExited('failed');
+    run.retry(new CliFaultError('process_exit', HOSTILE), 2);
+
+    run.beginAttempt(2);
+    run.processStarted();
+    run.timeout();
+    run.processExited('timeout');
+
+    run.beginAttempt(3);
+    run.processStarted();
+    run.processExited('cancelled');
+    const abort = new Error(HOSTILE);
+    abort.name = 'AbortError';
+    run.failed(abort);
+
+    run.beginAttempt(4);
+    run.processStarted();
+    run.processExited('unknown');
+
+    expect(traces.records.map(record => record.phase)).toEqual([
+      'turn_started', 'model_activity', 'process_exit', 'retrying',
+      'turn_started', 'timeout', 'process_exit',
+      'turn_started', 'process_exit', 'turn_stopped',
+      'turn_started', 'process_exit',
+    ]);
+    expect(traces.records.filter(record => record.phase === 'process_exit').map(record => record.status))
+      .toEqual(['failed', 'timeout', 'stopped', 'unknown']);
+    expect(traces.records.filter(record => record.phase === 'process_exit').map(record => record.success))
+      .toEqual([false, false, undefined, undefined]);
+    expect(traces.records.every(record => record.provider === cli
+      && record.threadId === 'thread_8_stalltrace' && record.runId === 'canonical-run-8')).toBe(true);
+    expect(JSON.stringify(traces.records)).not.toContain('fixture-token');
+    expect(JSON.stringify(traces.records)).not.toContain('private-prompt');
+    expect(traces.records.some(record => record.phase === 'cli_receipt' || record.phase === 'provider_ack_unknown')).toBe(false);
   });
 });
