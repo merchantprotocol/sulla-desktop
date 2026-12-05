@@ -40,11 +40,13 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import DOMPurify from 'dompurify';
 import { ShortCellMarker } from './ShortCellMarker';
+import { TranscriptLinkPolicy } from '../../services/TranscriptLinkPolicy';
 
 const props = defineProps<{ html: string }>();
 
 const hostEl = ref<HTMLDivElement | null>(null);
 const shortCellMarker = new ShortCellMarker();
+const transcriptLinkPolicy = new TranscriptLinkPolicy();
 let shadow: ShadowRoot | null = null;
 let themeObserver: MutationObserver | null = null;
 // Last markup written to the shadow root. Rewriting innerHTML tears down
@@ -175,10 +177,7 @@ function render(html: string): void {
   // here would break modifier keys, Enter, and nested anchor contents.
   const container = document.createElement('template');
   container.innerHTML = safe;
-  container.content.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((anchor) => {
-    anchor.setAttribute('target', '_blank');
-    anchor.setAttribute('rel', 'noopener noreferrer');
-  });
+  transcriptLinkPolicy.applyTo(container.content);
   const markup = container.innerHTML;
 
   if (markup === lastMarkup) {

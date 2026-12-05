@@ -81,6 +81,13 @@ describe('isolated reply theme propagation', () => {
     const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
     external?.dispatchEvent(enter);
     expect(enter.defaultPrevented).toBe(false);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const repeatedClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+      expect(external?.dispatchEvent(repeatedClick)).toBe(true);
+      expect(repeatedClick.defaultPrevented).toBe(false);
+      expect(external?.getAttribute('target')).toBe('_blank');
+    }
     wrapper.unmount();
   });
 
