@@ -1619,15 +1619,16 @@ export class BrowserTabViewManager {
     popup: Electron.BrowserWindow,
     url: string,
     ownerForPopup: () => Electron.BrowserWindow | null,
-    inheritsCredentialSensitivity = false,
+    openerGuard: CredentialFilledDocumentGuard,
   ): void {
     const popupGuard = CredentialFilledDocumentGuard.forWebContents(popup.webContents);
-    if (inheritsCredentialSensitivity) popupGuard.markCredentialFilled();
+    popupGuard.inheritCredentialTaintFrom(openerGuard);
+    if (openerGuard.isCredentialFillTainted()) popupGuard.markCredentialFilled();
     if (!popupGuard.isCredentialFillTainted()) console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
     popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(popupGuard));
     popup.webContents.on('did-create-window', (nested, details) => {
-      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, popupGuard.isCredentialFillTainted());
+      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, popupGuard);
     });
 
     popup.webContents.on('console-message', (event) => {
@@ -1669,7 +1670,7 @@ export class BrowserTabViewManager {
     wc.on('did-create-window', (popup, details) => {
       const owner = currentOwner();
       if (owner) this.configurePopupWindow(
-        popup, details.url, currentOwner, credentialGuard.isCredentialFillTainted(),
+        popup, details.url, currentOwner, credentialGuard,
       );
     });
 
@@ -1816,6 +1817,7 @@ export class BrowserTabViewManager {
           break;
 
         case 'view-source':
+          if (credentialGuard.isCredentialFillTainted()) break;
           wc.executeJavaScript('document.documentElement.outerHTML', true).then((html) => {
             const { BrowserWindow: BW } = require('electron');
             const win = new BW({ width: 800, height: 600, title: `Source: ${ wc.getURL() }` });
@@ -1831,6 +1833,7 @@ export class BrowserTabViewManager {
         case 'ai-translate':
         case 'ai-explain-page':
         case 'ai-screenshot':
+          if (credentialGuard.isCredentialFillTainted()) break;
           const owner = currentOwner();
           if (owner) safeSend(owner.webContents, 'browser-context-menu:ai-action', { tabId, action, ...data });
           break;

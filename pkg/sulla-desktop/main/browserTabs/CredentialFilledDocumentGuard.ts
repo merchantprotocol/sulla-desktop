@@ -17,6 +17,7 @@ export class CredentialFilledDocumentGuard {
   private credentialFilled = false;
   /** Sticky for this WebContents: redirects can reflect credentials after the source document navigates. */
   private credentialFillTaint = false;
+  private openerGuard?: CredentialFilledDocumentGuard;
   private scripted = false;
   private documentGeneration = 0;
   private readonly eventTarget: {
@@ -56,7 +57,12 @@ export class CredentialFilledDocumentGuard {
 
   /** Agent-visible URLs, logs and network events stay redacted after a credential-bearing navigation. */
   isCredentialFillTainted(): boolean {
-    return this.credentialFillTaint;
+    return this.credentialFillTaint || this.openerGuard?.isCredentialFillTainted() === true;
+  }
+
+  /** A popup can still receive page-controlled detail if its opener fills later. */
+  inheritCredentialTaintFrom(opener: CredentialFilledDocumentGuard): void {
+    this.openerGuard = opener;
   }
 
   isScriptedDocument(): boolean {

@@ -192,6 +192,26 @@ describe('BrowserTabViewManager window ownership', () => {
     }
   });
 
+  it('blocks new tabs from already-open nested popups after the ancestor fills (R5-04)', () => {
+    const owner = ownerWindow(48);
+    const contents = () => Object.assign(new EventEmitter(), { ipc: new EventEmitter(), setWindowOpenHandler: vi.fn() });
+    const webContents = contents();
+    const view = { webContents };
+    const manager = managerWith('popup-ancestor', view, owner);
+    manager.attachListeners('popup-ancestor', view);
+    const popup = () => ({ webContents: contents(), once: vi.fn() });
+    const first = popup();
+    const nested = popup();
+    webContents.emit('did-create-window', first, { url: 'https://example.test/first' });
+    first.webContents.emit('did-create-window', nested, { url: 'https://example.test/nested' });
+    CredentialFilledDocumentGuard.forWebContents(webContents as any).markCredentialFilled();
+    const open = nested.webContents.setWindowOpenHandler.mock.calls[0][0];
+    const url = 'https://example.test/?detail=synthetic-popup-marker';
+
+    expect(open({ url, disposition: 'foreground-tab', features: '' })).toEqual({ action: 'deny' });
+    expect(openUrlInApp).not.toHaveBeenCalled();
+  });
+
   it('emits only origin and a fixed title to renderer history after credential-filled navigation (V15)', () => {
     const send = vi.fn();
     const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send } };
