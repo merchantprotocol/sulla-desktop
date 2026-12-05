@@ -28,14 +28,22 @@ class DeferredReply<T> {
 
 class SyntheticInboxEvents {
   private readonly listeners = new Set<(orgId: string) => void>();
+  private readonly catchUpListeners = new Set<(orgId: string) => void>();
 
   subscribe(listener: (orgId: string) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
+  subscribeCatchUp(listener: (orgId: string) => void): () => void {
+    this.catchUpListeners.add(listener);
+    return () => this.catchUpListeners.delete(listener);
+  }
+
   emit(orgId: string): void { for (const listener of [...this.listeners]) listener(orgId); }
+  emitCatchUp(orgId: string): void { for (const listener of [...this.catchUpListeners]) listener(orgId); }
   get listenerCount(): number { return this.listeners.size; }
+  get catchUpListenerCount(): number { return this.catchUpListeners.size; }
 }
 
 class SyntheticInboxGateway implements OrgConversationsGateway {
@@ -78,6 +86,7 @@ class ConversationInboxHarness {
       start: async () => ({ conversationId: 'conversation-synthetic-new' }),
       send: async () => ({ message: null }),
       onOrganizationChanged: listener => this.events.subscribe(listener),
+      onInboxRefreshAfterRead: listener => this.events.subscribeCatchUp(listener),
       setActiveOrganization: orgId => this.liveEventOrganizations.push(orgId),
     };
     const timers: ConversationTimers = { setTimeout: () => 1, clearTimeout: () => undefined };
@@ -111,22 +120,25 @@ function threadMessageIds(controller: ConversationInboxController, conversationI
 }
 
 describe('ConversationInboxController live refresh', () => {
-  it('consumes the first inbox response catch-up bit and reads the updated inbox before settling', async () => {
-    // risk: data accuracy; a body-free race signal in the authenticated inbox response must trigger a follow-up read
+  it('consumes a scoped adapter catch-up callback and reads the updated inbox before settling', async () => {
+    // risk: data accuracy; the refresh-owned IPC adapter signal must trigger a follow-up authenticated inbox read
     const initial = [message('first-1', 'conversation-synthetic-direct', ORG_A, SENDER, [RECEIVER], 'Synthetic first snapshot', '2026-12-05T10:00:00.000Z')];
     const updated = [...initial, message('first-2', 'conversation-synthetic-direct', ORG_A, SENDER, [RECEIVER], 'Synthetic caught-up message', '2026-12-05T10:01:00.000Z')];
     let inboxReadCount = 0;
     const gateway = new SyntheticInboxGateway(async orgId => {
       if (orgId !== ORG_A) return { messages: [] };
       inboxReadCount++;
-      return { messages: inboxReadCount === 1 ? initial : updated, refreshAfterRead: inboxReadCount === 1 };
+      return { messages: inboxReadCount === 1 ? initial : updated };
     });
     const harness = new ConversationInboxHarness(gateway);
     await harness.mountWithInitialInbox();
 
+    await vi.waitFor(() => expect(inboxReadCount).toBe(1));
+    harness.events.emitCatchUp(ORG_A);
     await vi.waitFor(() => expect(threadMessageIds(harness.controller, 'conversation-synthetic-direct')).toEqual(['first-1', 'first-2']));
     expect(inboxReadCount).toBe(2);
     expect(gateway.inboxReads).toEqual([ORG_A, ORG_A]);
+    harness.controller.unmount();
   });
 
   it('refreshes open direct and group threads after a burst without duplicate messages or reopening', async () => {
@@ -197,11 +209,9 @@ describe('ConversationInboxController live refresh', () => {
     expect(harness.liveEventOrganizations).toEqual([ORG_A, ORG_B]);
     await vi.waitFor(() => expect(threadMessageIds(harness.controller, 'conversation-synthetic-b')).toEqual(['b-1']));
     const orgBReadsBeforeStaleCatchUp = gateway.inboxReads.filter(orgId => orgId === ORG_B).length;
-    oldOrgReply.resolve({
-      messages: [message('a-late', 'conversation-synthetic-a', ORG_A, SENDER, [RECEIVER], 'Synthetic stale A', '2026-12-05T10:02:00.000Z')],
-      refreshAfterRead: true,
-    });
+    oldOrgReply.resolve({ messages: [message('a-late', 'conversation-synthetic-a', ORG_A, SENDER, [RECEIVER], 'Synthetic stale A', '2026-12-05T10:02:00.000Z')] });
     await oldRefresh;
+    harness.events.emitCatchUp(ORG_A);
     expect(gateway.inboxReads.filter(orgId => orgId === ORG_B)).toHaveLength(orgBReadsBeforeStaleCatchUp);
 
     const bReadsBeforeForeignEvent = gateway.inboxReads.filter(orgId => orgId === ORG_B).length;
@@ -239,10 +249,13 @@ describe('ConversationInboxController live refresh', () => {
     expect(threadMessageIds(harness.controller, 'conversation-synthetic-direct')).toEqual(['m-1', 'm-2']);
     const readsBeforeUnmount = gateway.inboxReads.length;
     expect(harness.events.listenerCount).toBe(1);
+    expect(harness.events.catchUpListenerCount).toBe(1);
     harness.controller.unmount();
     expect(harness.liveEventOrganizations.at(-1)).toBeNull();
     expect(harness.events.listenerCount).toBe(0);
+    expect(harness.events.catchUpListenerCount).toBe(0);
     harness.events.emit(ORG_A);
+    harness.events.emitCatchUp(ORG_A);
     await Promise.resolve();
     expect(gateway.inboxReads).toHaveLength(readsBeforeUnmount);
   });

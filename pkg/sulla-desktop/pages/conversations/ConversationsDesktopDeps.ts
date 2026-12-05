@@ -70,15 +70,32 @@ export class DesktopConversationAgentDmIpc implements ConversationAgentDmIpc {
 /** Receives body-free organization invalidations; each inbox refetches through its existing scoped IPC. */
 export class DesktopConversationInboxLiveEvents {
   private activeOrganization = '';
+  private lifecycleEpoch = 0;
+  private readonly inboxRefreshListeners = new Set<(orgId: string) => void>();
 
   constructor(private readonly ipc: ElectronIpcRenderer) {}
 
   /** The main-process inbox read binds delivery; selection changes only revoke the previous binding. */
   setActiveOrganization(orgId: string | null): void {
     const previous = this.activeOrganization;
-    this.activeOrganization = typeof orgId === 'string' ? orgId : '';
+    const next = typeof orgId === 'string' ? orgId : '';
+    if (next !== previous) this.lifecycleEpoch++;
+    this.activeOrganization = next;
     if (!this.activeOrganization || (previous && previous !== this.activeOrganization)) {
       void this.ipc.invoke('org-conversations:inbox-live-events:unsubscribe').catch(() => undefined);
+    }
+  }
+
+  /** Captures the selected org lifecycle so an older inbox response cannot refresh a later page instance. */
+  captureInboxReadLifecycle(orgId: string): number | null {
+    return this.activeOrganization === orgId ? this.lifecycleEpoch : null;
+  }
+
+  /** Delivers only catch-ups from the still-current, matching organization request. */
+  notifyInboxRefreshAfterRead(orgId: string, lifecycleEpoch: number | null): void {
+    if (lifecycleEpoch === null || lifecycleEpoch !== this.lifecycleEpoch || this.activeOrganization !== orgId) return;
+    for (const listener of [...this.inboxRefreshListeners]) {
+      try { listener(orgId); } catch { /* one renderer callback must not break the inbox response */ }
     }
   }
 
@@ -88,6 +105,11 @@ export class DesktopConversationInboxLiveEvents {
     };
     this.ipc.on('org-conversations:changed', handler);
     return () => { this.ipc.removeListener('org-conversations:changed', handler) };
+  }
+
+  onInboxRefreshAfterRead(listener: (orgId: string) => void): () => void {
+    this.inboxRefreshListeners.add(listener);
+    return () => { this.inboxRefreshListeners.delete(listener); };
   }
 }
 
@@ -100,9 +122,10 @@ export class ConversationsDesktopDeps {
     const channelIpc = new DesktopConversationServerIpcClient(ipc);
     const normalizer = new ConversationChannelMessageNormalizer();
     const interactions = new ConversationChannelInteractionsGateway(channelIpc, normalizer);
+    const inboxLiveEvents = new DesktopConversationInboxLiveEvents(ipc);
     return {
-      inboxGateway: this.inboxGateway(),
-      inboxIpc: this.inboxIpc(),
+      inboxGateway: this.inboxGateway(inboxLiveEvents),
+      inboxIpc: this.inboxIpc(inboxLiveEvents),
       serversIpc: new DesktopConversationServersIpc(ipc),
       serverProfiles: new DesktopConversationServerProfileIpc(ipc),
       channelGateway: refreshUnread => new DesktopConversationServerChannelViewGateway(channelIpc, interactions, normalizer, refreshUnread),
@@ -118,11 +141,19 @@ export class ConversationsDesktopDeps {
     };
   }
 
-  private inboxGateway(): OrgConversationsGateway {
+  private inboxGateway(liveEvents: DesktopConversationInboxLiveEvents): OrgConversationsGateway {
     const ipc = this.ipc;
     return {
       directory: org => ipc.invoke('org-conversations:directory', org),
-      inbox: org => ipc.invoke('org-conversations:inbox', org),
+      inbox: async org => {
+        const lifecycleEpoch = liveEvents.captureInboxReadLifecycle(org);
+        const response = await ipc.invoke('org-conversations:inbox', org);
+        const inboxResponse = response as { membership?: { orgId?: unknown }; refreshAfterRead?: unknown } | null;
+        if (inboxResponse?.refreshAfterRead === true && inboxResponse.membership?.orgId === org) {
+          liveEvents.notifyInboxRefreshAfterRead(org, lifecycleEpoch);
+        }
+        return response;
+      },
       participant: org => ipc.invoke('org-conversations:participant', org),
       contactRequests: org => ipc.invoke('org-conversations:contact-requests', org),
       memberships: org => ipc.invoke('org-conversations:memberships', org),
@@ -130,15 +161,15 @@ export class ConversationsDesktopDeps {
     };
   }
 
-  private inboxIpc(): ConversationInboxIpc {
+  private inboxIpc(liveEvents: DesktopConversationInboxLiveEvents): ConversationInboxIpc {
     const ipc = this.ipc;
-    const liveEvents = new DesktopConversationInboxLiveEvents(ipc);
     return {
       organizations: () => ipc.invoke('org-conversations:organizations'),
       participant: org => ipc.invoke('org-conversations:participant', org),
       start: request => ipc.invoke('org-conversations:start', request),
       send: input => ipc.invoke('org-conversations:send', input),
       onOrganizationChanged: listener => liveEvents.onOrganizationChanged(listener),
+      onInboxRefreshAfterRead: listener => liveEvents.onInboxRefreshAfterRead(listener),
       setActiveOrganization: orgId => liveEvents.setActiveOrganization(orgId),
     };
   }

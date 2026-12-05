@@ -19,6 +19,7 @@ export interface ConversationInboxIpc {
   start(request: { orgId: string; participantUserIds: string[]; kind: 'direct' | 'group' }): Promise<{ conversationId: string }>;
   send(input: { orgId: string; conversationId: string; toUserIds: string[]; text: string }): Promise<{ message: unknown }>;
   onOrganizationChanged?(listener: (orgId: string) => void): () => void;
+  onInboxRefreshAfterRead?(listener: (orgId: string) => void): () => void;
   setActiveOrganization?(orgId: string | null): void;
 }
 
@@ -48,6 +49,7 @@ export class ConversationInboxController {
   private retryAttempt = 0;
   private retryTimer: number | undefined;
   private unsubscribeOrganizationChanged: (() => void) | undefined;
+  private unsubscribeInboxRefreshAfterRead: (() => void) | undefined;
   private pendingLiveRefreshOrg: string | undefined;
   private liveRefreshLoop: Promise<void> | undefined;
 
@@ -76,6 +78,7 @@ export class ConversationInboxController {
     if (!this.mounted) {
       this.mounted = true;
       this.unsubscribeOrganizationChanged = this.ipc.onOrganizationChanged?.(orgId => this.onOrganizationChanged(orgId));
+      this.unsubscribeInboxRefreshAfterRead = this.ipc.onInboxRefreshAfterRead?.(orgId => this.onOrganizationChanged(orgId));
       if (this.state.activeOrg) this.ipc.setActiveOrganization?.(this.state.activeOrg);
     }
     void this.initialize();
@@ -86,6 +89,8 @@ export class ConversationInboxController {
     this.ipc.setActiveOrganization?.(null);
     this.unsubscribeOrganizationChanged?.();
     this.unsubscribeOrganizationChanged = undefined;
+    this.unsubscribeInboxRefreshAfterRead?.();
+    this.unsubscribeInboxRefreshAfterRead = undefined;
     this.pendingLiveRefreshOrg = undefined;
     this.clearRetry();
     this.store.dispose();
@@ -138,7 +143,6 @@ export class ConversationInboxController {
     if (!this.dataState.apply(token, requestedOrg, load)) return;
     this.state.error = load.problems.join(' ');
     this.state.loading = false;
-    if (load.refreshAfterRead && this.mounted && this.state.activeOrg === requestedOrg) this.onOrganizationChanged(requestedOrg);
   }
 
   async initialize(): Promise<void> {

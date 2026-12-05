@@ -28,8 +28,6 @@ export interface OrgConversationLoad {
   messages?: ConversationMessageData[];
   requests?: ConversationMessageData[];
   userId?: string;
-  /** A matching org event raced the authenticated inbox read; the controller should read once more. */
-  refreshAfterRead?: boolean;
   problems: string[];
 }
 
@@ -63,7 +61,6 @@ export class OrgConversationsLoader {
       const messages = listField(inbox.value, ['messages']);
       if (messages) load.messages = messages as ConversationMessageData[];
       else problems.push('Conversations response was malformed.');
-      if ((inbox.value as { refreshAfterRead?: unknown } | null)?.refreshAfterRead === true) load.refreshAfterRead = true;
     } else problems.push(`Conversations could not be loaded (${inbox.error}).`);
 
     if (participant.ok) {
