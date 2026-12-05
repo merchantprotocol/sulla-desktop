@@ -427,6 +427,7 @@ import { useTheme } from '@pkg/composables/useTheme';
 import { useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { VaultPopupPageGate } from '@pkg/pages/VaultPopupPageGate';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { BrowserTabViewCreation } from './BrowserTabViewCreation';
 
 // Tab bodies load on first use instead of with the agent window: each screen
 // is only rendered inside its own v-if branch below, so its code (and heavy
@@ -915,6 +916,21 @@ function normalizeUrl(input: string): string {
 // resized, and each call is an IPC round-trip that resizes a native view.
 let boundsFrame: number | null = null;
 let lastSentBounds = '';
+let resizeObserver: ResizeObserver | null = null;
+
+function getViewBounds() {
+  const rect = viewContainerRef.value?.getBoundingClientRect();
+  const FOOTER_HEIGHT = 22;
+
+  return rect
+    ? {
+      x:      Math.round(rect.x),
+      y:      Math.round(rect.y),
+      width:  Math.round(rect.width),
+      height: Math.round(window.innerHeight - rect.y - FOOTER_HEIGHT),
+    }
+    : { x: 0, y: 0, width: 800, height: 600 };
+}
 
 function sendBounds() {
   if (isBrowserTabTransferPending(props.tabId) || boundsFrame !== null) return;
@@ -964,55 +980,41 @@ function sendBoundsNow() {
   }
 }
 
+const browserViewCreation = new BrowserTabViewCreation({
+  tabId: props.tabId,
+  generation: crypto.randomUUID(),
+  invoke: (channel, ...args) => ipcRenderer.invoke(channel as any, ...args),
+  nextTick: () => nextTick(),
+  getBounds: getViewBounds,
+  onContainerReady: () => {
+    const el = viewContainerRef.value;
+    if (!el || resizeObserver) return;
+    resizeObserver = new ResizeObserver(() => sendBounds());
+    resizeObserver.observe(el);
+  },
+  onCreated: () => {
+    viewCreated.value = true;
+  },
+  onError: (stage, error) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (stage === 'create') {
+      loading.value = false;
+      browserActionError.value = `Couldn't open browser view: ${ message }`;
+    } else if (stage === 'bounds') {
+      browserActionError.value = `Couldn't position browser view: ${ message }`;
+    } else {
+      loading.value = false;
+      browserActionError.value = `Couldn't navigate: ${ message }`;
+    }
+  },
+});
+
 /**
  * Create the WebContentsView if it doesn't exist yet.
  * Must be called after the viewContainerRef div is in the DOM (browser mode).
  */
 function ensureView(url: string) {
-  if (viewCreated.value) return;
-  viewCreated.value = true;
-
-  nextTick(() => {
-    const el = viewContainerRef.value;
-    const rect = el?.getBoundingClientRect();
-    const FOOTER_HEIGHT = 22;
-    const remainingHeight = rect ? window.innerHeight - rect.y - FOOTER_HEIGHT : 600;
-    const bounds = rect
-      ? {
-        x:      Math.round(rect.x),
-        y:      Math.round(rect.y),
-        width:  Math.round(rect.width),
-        height: Math.round(remainingHeight),
-      }
-      : { x: 0, y: 0, width: 800, height: 600 };
-
-    // Ensure the view exists in the main-process TabRegistry (idempotent —
-    // existing records retain their authoritative URL and owner). Then apply the
-    // chrome-derived bounds. Splitting creation from positioning means the
-    // agent can open a tab before the UI knows where to render it.
-    void ipcRenderer.invoke('browser-tab-view:create', props.tabId, url, bounds).catch((err: unknown) => {
-      viewCreated.value = false;
-      loading.value = false;
-      browserActionError.value = `Couldn't open browser view: ${ err instanceof Error ? err.message : String(err) }`;
-    });
-    void ipcRenderer.invoke('browser-tab-view:set-bounds', props.tabId, bounds).catch((err: unknown) => {
-      browserActionError.value = `Couldn't position browser view: ${ err instanceof Error ? err.message : String(err) }`;
-    });
-
-    // Do NOT call browser-tab-view:focus here. The `shouldShowView`
-    // computed + watch below is the single source of truth; flipping
-    // viewCreated.value = true (done above) will trigger the watcher
-    // reactively if all other focus conditions are already met.
-
-    // Set up ResizeObserver to track bounds changes. Bounds flow
-    // continuously regardless of focus state — the main process caches
-    // them and only applies them to the native view when the tab is
-    // the focused one.
-    if (el) {
-      resizeObserver = new ResizeObserver(() => sendBounds());
-      resizeObserver.observe(el);
-    }
-  });
+  return browserViewCreation.ensure(url);
 }
 
 function navigate() {
@@ -1035,9 +1037,9 @@ function navigate() {
   loading.value = true;
 
   if (!viewCreated.value) {
-    ensureView(url);
+    return ensureView(url);
   } else {
-    void ipcRenderer.invoke('browser-tab-view:navigate', props.tabId, url).catch((err: unknown) => {
+    return ipcRenderer.invoke('browser-tab-view:navigate', props.tabId, url).catch((err: unknown) => {
       loading.value = false;
       browserActionError.value = `Couldn't navigate: ${ err instanceof Error ? err.message : String(err) }`;
     });
@@ -1156,9 +1158,6 @@ function onStateUpdate(_event: unknown, state: { tabId: string; url: string; tit
   updateTab(props.tabId, state.title ? { title: state.title, url: state.url } : { url: state.url });
 }
 
-// ResizeObserver for bounds tracking
-let resizeObserver: ResizeObserver | null = null;
-
 function stopBoundsObservation(): void {
   resizeObserver?.disconnect();
   resizeObserver = null;
@@ -1271,10 +1270,7 @@ onUnmounted(() => {
   ipcRenderer.removeListener('side-panel:state-changed' as any, onSidePanelStateChanged);
 
   stopBoundsObservation();
-
-  if (viewCreated.value) {
-    ipcRenderer.invoke('browser-tab-view:destroy', props.tabId);
-  }
+  browserViewCreation.dispose();
 });
 </script>
 
