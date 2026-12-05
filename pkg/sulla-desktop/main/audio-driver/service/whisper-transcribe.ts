@@ -73,6 +73,7 @@ const MAX_BUFFER_BYTES = SAMPLE_RATE * BYTES_PER_SAMPLE * 30; // 30s max before 
 
 let mode: TranscribeMode | null = null;
 let onTranscript: TranscriptCallback | null = null;
+let sessionGeneration = 0;
 let language = 'en';
 let modelName = 'base.en';
 let profileId = 'default';
@@ -87,6 +88,24 @@ let grokTranscriber: GrokTranscriber | null = null;
 class MicChunkGateState {
   gate: SpeechChunkGate | null = null;
   gating = false;
+  private requestGeneration = 0;
+
+  reset(): void {
+    this.gate?.reset();
+    this.gating = false;
+    this.requestGeneration += 1;
+  }
+
+  begin(): number {
+    this.gating = true;
+    return ++this.requestGeneration;
+  }
+
+  finish(requestGeneration: number, onSettled: () => void): void {
+    if (requestGeneration !== this.requestGeneration) return;
+    this.gating = false;
+    onSettled();
+  }
 }
 const micChunkGate = new MicChunkGateState();
 
@@ -202,6 +221,14 @@ export function start(opts: {
     return true;
   }
 
+  // A new capture arriving while finish() is still awaiting its final pass
+  // supersedes that turn. Stop it first so accounting and cleanup stay paired.
+  if (mode !== null) stop();
+
+  // A start during graceful finalization replaces the old turn. Any async
+  // provider completion from that turn must not be delivered to this callback.
+  sessionGeneration += 1;
+
   provider = opts.provider || 'whisper';
   grokTranscriber = opts.grokTranscriber || null;
   profileId = opts.profileId?.trim() || 'default';
@@ -219,8 +246,9 @@ export function start(opts: {
 
   // Clear buffers
   resetBuffers();
-  micChunkGate.gate?.reset();
-  micChunkGate.gating = false;
+  utterancePcm.length = 0;
+  utterancePcmBytes = 0;
+  micChunkGate.reset();
 
   // Start periodic flush
   flushTimer = setInterval(() => flush(), SEGMENT_MS);
@@ -244,6 +272,7 @@ export function configureSpeechChunkGate(gate: SpeechChunkGate): void {
 }
 
 export function stop(): void {
+  sessionGeneration += 1;
   const elapsedMinutes = sessionStartedAt > 0 ? (Date.now() - sessionStartedAt) / 60000 : 0;
   if (elapsedMinutes > 0 && sessionId) {
     void MeterableUsageModel.accrue({
@@ -257,7 +286,7 @@ export function stop(): void {
   }
   sessionStartedAt = 0;
   sessionId = '';
-  micChunkGate.gate?.reset();
+  micChunkGate.reset();
   if (flushTimer) {
     clearInterval(flushTimer);
     flushTimer = null;
@@ -292,12 +321,13 @@ export function stop(): void {
  * utterance once, emits `transcript_turn` + `utterance_end`, and only then stops.
  * Resolves after `utterance_end` has been delivered (or immediately when idle).
  */
-export async function finish(timeoutMs = 20_000): Promise<void> {
+export async function finish(): Promise<void> {
   if (mode === null) return;
   if (mode !== 'conversation') {
     stop();
     return;
   }
+  const finishingGeneration = sessionGeneration;
 
   // Freeze the session: no more periodic slices or silence detection.
   if (flushTimer) {
@@ -309,15 +339,13 @@ export async function finish(timeoutMs = 20_000): Promise<void> {
     endOfTurnTimer = null;
   }
 
-  const deadline = Date.now() + timeoutMs;
-
-  // Let an in-flight partial finish so its PCM is not transcribed twice.
-  while ((transcribing || micChunkGate.gating) && Date.now() < deadline) {
+  // Drain the partial/gate before the full-utterance pass. Each provider has its
+  // own bounded timeout (90s on a cold local Whisper run); a shorter turn-level
+  // deadline would stop and discard an otherwise successful final transcript.
+  while ((transcribing || micChunkGate.gating) && finishingGeneration === sessionGeneration) {
     await new Promise(r => setTimeout(r, 25));
   }
-  while (transcribing && Date.now() < deadline) {
-    await new Promise(r => setTimeout(r, 25));
-  }
+  if (finishingGeneration !== sessionGeneration) return;
 
   // Unsliced tail audio joins the utterance for the one authoritative pass.
   if (micBytes > 0) {
@@ -330,21 +358,13 @@ export async function finish(timeoutMs = 20_000): Promise<void> {
   }
 
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
-    const cb = onTranscript;
-
-    // Wrap the callback so we know when utterance_end has gone out.
-    onTranscript = (event) => {
-      cb?.(event);
-      if (event.event_type === 'utterance_end') {
-        clearTimeout(timer);
-        resolve();
-      }
-    };
     utteranceOpen = false;
-    finalizeUtterance();
+    finalizeUtterance(undefined, resolve);
   });
 
+  // A user can cancel or start a new hold while this provider pass is pending.
+  // In that case its completion must not stop the replacement session.
+  if (finishingGeneration !== sessionGeneration) return;
   stop();
 }
 
@@ -424,8 +444,10 @@ function flush(): void {
 
     micBuffer.length = 0;
     micBytes = 0;
+    const pcmSessionGeneration = sessionGeneration;
 
     const processMic = (allowed: boolean) => {
+      if (pcmSessionGeneration !== sessionGeneration) return;
       if (allowed) {
         const preroll = provider === 'whisper' ? micChunkGate.gate?.takePreroll() : null;
         const admittedPcm = preroll ? Buffer.concat([preroll, pcm]) : pcm;
@@ -439,11 +461,11 @@ function flush(): void {
       if (micBytes > 0) flush();
     };
     if (provider === 'whisper' && micChunkGate.gate) {
-      micChunkGate.gating = true;
+      const gateGeneration = micChunkGate.begin();
       void micChunkGate.gate.shouldTranscribe(pcm)
         .catch(() => true)
         .then(processMic)
-        .finally(() => { micChunkGate.gating = false; if (micBytes > 0 && !transcribing) flush(); });
+        .finally(() => micChunkGate.finish(gateGeneration, () => { if (micBytes > 0 && !transcribing) flush(); }));
     } else processMic(true);
   }
 
@@ -494,9 +516,13 @@ function checkEndOfTurn(): void {
  * `utterance_end` so the renderer commits. Falls back to a bare `utterance_end`
  * when there's no buffered audio (e.g. only silence was captured).
  */
-function finalizeUtterance(turnId?: string): void {
+function finalizeUtterance(turnId?: string, onFinished?: () => void): void {
+  const finalizationGeneration = sessionGeneration;
   const emitEnd = () => {
-    if (onTranscript) onTranscript({ event_type: 'utterance_end', text: '', speaker: 'You', channel: 0 });
+    if (finalizationGeneration === sessionGeneration) {
+      onTranscript?.({ event_type: 'utterance_end', text: '', speaker: 'You', channel: 0 });
+    }
+    onFinished?.();
   };
 
   if (utterancePcmBytes === 0) {
@@ -573,6 +599,7 @@ function cleanWhisperTranscript(stdout: string): string {
  * completion (any outcome) so end-of-turn finalization can chain reliably.
  */
 function transcribeChunk(pcm: Buffer, channel: number, speakerLabel: string, opts: TranscribeOpts = {}): void {
+  const requestGeneration = sessionGeneration;
   const done = opts.onDone;
   const eventType: TranscriptEvent['event_type'] = opts.partial ? 'transcript_partial' : 'transcript_turn';
 
@@ -659,7 +686,7 @@ function transcribeChunk(pcm: Buffer, channel: number, speakerLabel: string, opt
 
     log.info('WhisperTranscribe', 'Transcript', { channel, speaker: speakerLabel, text: text.substring(0, 80), partial: !!opts.partial });
 
-    if (onTranscript) {
+    if (requestGeneration === sessionGeneration && onTranscript) {
       onTranscript({
         event_type: eventType,
         text,
@@ -713,6 +740,7 @@ function writeWav(filePath: string, pcm: Buffer): void {
  * provider request and injects the credential at the final outbound hop.
  */
 function transcribeChunkGrok(pcm: Buffer, channel: number, speakerLabel: string, opts: TranscribeOpts = {}): void {
+  const requestGeneration = sessionGeneration;
   const eventType: TranscriptEvent['event_type'] = opts.partial ? 'transcript_partial' : 'transcript_turn';
   const wav = buildWav(pcm);
 
@@ -722,6 +750,7 @@ function transcribeChunkGrok(pcm: Buffer, channel: number, speakerLabel: string,
   const timeout = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10000);
   grokTranscriber!(wav, language, `ch${ channel }.wav`, controller.signal)
     .then((result) => {
+      if (requestGeneration !== sessionGeneration) return;
       const text = result.trim();
 
       if (!text || text.length < 2) {
