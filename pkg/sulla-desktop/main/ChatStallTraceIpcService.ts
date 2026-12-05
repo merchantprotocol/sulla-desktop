@@ -17,7 +17,7 @@ export interface ChatStallTraceIpcDependencies {
   localChatChannelId: string;
   isTrustedChatSender(event: ChatStallTraceIpcEvent): boolean;
   resolveConversation(threadId: string): Promise<ChatStallTraceConversation | null>;
-  resolveRunId(threadId: string): unknown;
+  resolveRunId(threadId: string, expectedClientRunId: string): unknown;
   record(input: ChatStallTraceInput, resolvedRunId?: unknown): unknown;
 }
 
@@ -39,12 +39,19 @@ export class ChatStallTraceIpcService {
       const projected = this.project(raw);
       if (!projected) return;
 
+      // Capture the canonical run synchronously against the renderer's opaque
+      // transition identity. The conversation lookup below is asynchronous and
+      // a newer run may replace graph metadata while it is pending.
+      const clientRunId = typeof projected.clientRunId === 'string' ? projected.clientRunId : undefined;
+      const runId = clientRunId
+        ? this.dependencies.resolveRunId(projected.threadId as string, clientRunId)
+        : undefined;
+
       const conversation = await this.dependencies.resolveConversation(projected.threadId as string);
       if (!conversation || conversation.type !== 'graph' || conversation.channelId !== this.dependencies.localChatChannelId || conversation.id !== projected.threadId) return;
 
-      // The renderer's run id is never accepted. Only graph state can establish
-      // canonical backend correlation; absent state stays explicitly unknown.
-      const runId = this.dependencies.resolveRunId(conversation.id);
+      // The renderer's run id is never accepted. Only the pre-lookup snapshot
+      // can establish canonical backend correlation; mismatch stays unknown.
       this.dependencies.record({ ...projected, threadId: conversation.id, ...(runId ? { runId } : {}) }, runId);
     } catch {
       // Diagnostics must never delay, throw into, or interrupt a Stop action.

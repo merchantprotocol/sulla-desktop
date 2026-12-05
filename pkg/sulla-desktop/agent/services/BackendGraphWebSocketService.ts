@@ -1861,16 +1861,17 @@ export class BackendGraphWebSocketService {
     const now = Date.now();
     const lastActivityAt = typeof metadata?.lastActivityMs === 'number' && Number.isFinite(metadata.lastActivityMs) && metadata.lastActivityMs > 0
       ? metadata.lastActivityMs : undefined;
+    const snapshot = Object.freeze({
+      threadId: logThreadId,
+      ...(runId ? { runId } : {}),
+      ...(clientRunId ? { clientRunId } : {}),
+      phase: 'stop_snapshot', source: 'backend_stop', activitySource: 'unknown',
+      status: 'stopped', at: now,
+      ...(lastActivityAt ? { lastActivityAt, quietMs: Math.max(0, now - lastActivityAt) } : {}),
+    });
     try {
       const { getConversationLogger } = require('./ConversationLogger');
-      getConversationLogger().recordChatStallTrace({
-        threadId: logThreadId,
-        ...(runId ? { runId } : {}),
-        ...(clientRunId ? { clientRunId } : {}),
-        phase: 'stop_snapshot', source: 'backend_stop', activitySource: 'unknown',
-        status: 'stopped', at: now,
-        ...(lastActivityAt ? { lastActivityAt, quietMs: Math.max(0, now - lastActivityAt) } : {}),
-      }, runId);
+      getConversationLogger().recordChatStallTrace(snapshot, runId);
     } catch { /* Stop must not wait on or fail because of diagnostics. */ }
   }
 

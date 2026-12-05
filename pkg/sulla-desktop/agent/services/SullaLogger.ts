@@ -29,12 +29,13 @@ import { redactToolArgs } from '../tools/toolCardFormatters';
 
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import util from 'node:util';
 
 import { autoTitleAfterMessages } from './ConversationTitleService';
 import { TitleMessageBuffer } from './TitleMessageBuffer';
-import { FileConversationEventAppender, type ConversationEventAppender } from './ConversationEventAppender';
+import { FileConversationEventAppender, OrderedDiagnosticAppendQueue, type ConversationEventAppender } from './ConversationEventAppender';
 import { ToolCallLogWriter } from './ToolCallLogWriter';
 import { ChatStallTraceRecorder, type ChatStallTraceInput, type ChatStallTraceResult } from './ChatStallTraceRecorder';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
@@ -386,6 +387,7 @@ export class TopicLog {
 
 class SullaLogger extends EventEmitter {
   private readonly chatStallTraceRecorder: ChatStallTraceRecorder;
+  private readonly diagnosticAppendQueue: OrderedDiagnosticAppendQueue;
   private readonly toolCallLogWriter = new ToolCallLogWriter(
     (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
     id => ConversationHistoryModel.getFileAssociations(id),
@@ -409,6 +411,14 @@ class SullaLogger extends EventEmitter {
   constructor(private readonly eventAppender: ConversationEventAppender = new FileConversationEventAppender()) {
     super();
     this.setMaxListeners(20);
+    this.dir = resolveSullaLogsDir();
+    this.indexPath = path.join(this.dir, 'index.log');
+    this.indexJsonlPath = path.join(this.dir, 'index.jsonl');
+    this.diagnosticAppendQueue = new OrderedDiagnosticAppendQueue(
+      this.eventAppender,
+      () => mkdir(this.dir, { recursive: true }).then(() => undefined),
+      err => globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err),
+    );
     this.chatStallTraceRecorder = new ChatStallTraceRecorder({
       write: (threadId, event) => {
         // UI-originated records must resolve to the same channel-qualified file
@@ -416,9 +426,6 @@ class SullaLogger extends EventEmitter {
         return this.appendDiagnosticOnly(threadId, event);
       },
     });
-    this.dir = resolveSullaLogsDir();
-    this.indexPath = path.join(this.dir, 'index.log');
-    this.indexJsonlPath = path.join(this.dir, 'index.jsonl');
     fs.mkdirSync(this.dir, { recursive: true });
   }
 
@@ -478,12 +485,14 @@ class SullaLogger extends EventEmitter {
   private appendDiagnosticOnly(conversationId: string, event: ConversationEvent): boolean {
     if (isSubconsciousConversationId(conversationId) || event.type !== 'chat_stall_trace') return false;
     try {
-      this.ensureDir();
       const filePath = this.resolveFilePath(conversationId, 'sulla-desktop');
-      this.eventAppender.append(filePath, formatEvent(event));
       const jsonlPath = this.resolveJsonlPath(conversationId);
-      this.eventAppender.append(jsonlPath, JSON.stringify(event) + '\n');
-      return true;
+      // Format and freeze both rows before enqueueing; later state mutation or
+      // event-object reuse cannot alter what the asynchronous writer persists.
+      return this.diagnosticAppendQueue.enqueue([
+        { filePath, contents: formatEvent(event) },
+        { filePath: jsonlPath, contents: JSON.stringify(event) + '\n' },
+      ]);
     } catch (err) {
       globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err);
       return false;

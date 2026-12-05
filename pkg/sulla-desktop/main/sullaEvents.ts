@@ -1096,9 +1096,11 @@ export function initSullaEvents(): void {
         ? { id: row.id, type: row.type, channelId: row.channel_id }
         : null;
     },
-    resolveRunId: threadId => {
+    resolveRunId: (threadId, expectedClientRunId) => {
       const metadata = GraphRegistry.get(threadId)?.state.metadata as any;
-      return typeof metadata?.runId === 'string' && metadata.runId.length <= 512 ? metadata.runId : undefined;
+      return metadata?.clientRunId === expectedClientRunId
+        && typeof metadata?.runId === 'string' && metadata.runId.length <= 512
+        ? metadata.runId : undefined;
     },
     record: (input, runId) => getConversationLogger().recordChatStallTrace(input, runId),
   });

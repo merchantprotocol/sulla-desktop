@@ -3,8 +3,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatRunStateIpcController } from '@pkg/main/chatRunStateIpc';
+import { GraphRegistry } from '../../../services/GraphRegistry';
+import { SullaLogger } from '../../../services/SullaLogger';
+import type { ConversationEventAppender } from '../../../services/ConversationEventAppender';
+
+const stopLoggerRef = vi.hoisted(() => ({ current: null as any }));
+
+vi.mock('../../../services/ConversationLogger', async() => {
+  const actual = await vi.importActual<typeof import('../../../services/ConversationLogger')>('../../../services/ConversationLogger');
+  return { ...actual, getConversationLogger: () => stopLoggerRef.current };
+});
+vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/sulla-chat-stall-stop-unit-logs' }));
 
 vi.mock('../../../tools/agents/jobRegistry', async() => {
   const actual = await vi.importActual<typeof import('../../../tools/agents/jobRegistry')>('../../../tools/agents/jobRegistry');
@@ -16,6 +28,46 @@ vi.mock('../../../tools/agents/jobRegistry', async() => {
 });
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
+
+class DeferredConversationAppender implements ConversationEventAppender {
+  readonly writes: Array<{ path: string; contents: string }> = [];
+  private readonly completions: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+  private readonly waiters: Array<{ count: number; resolve: () => void }> = [];
+
+  constructor(private readonly onWrite: () => void = () => undefined) {}
+
+  append(): void {}
+
+  appendDiagnostic(filePath: string, contents: string): Promise<void> {
+    this.onWrite();
+    this.writes.push({ path: filePath, contents });
+    this.notifyWaiters();
+    return new Promise((resolve, reject) => this.completions.push({ resolve, reject }));
+  }
+
+  waitForCallCount(count: number): Promise<void> {
+    if (this.writes.length >= count) return Promise.resolve();
+    return new Promise(resolve => this.waiters.push({ count, resolve }));
+  }
+
+  resolveWrite(index: number): void { this.completions[index]?.resolve() }
+  rejectWrite(index: number, error: Error): void { this.completions[index]?.reject(error) }
+
+  private notifyWaiters(): void {
+    for (let index = this.waiters.length - 1; index >= 0; index--) {
+      const waiter = this.waiters[index]!;
+      if (this.writes.length >= waiter.count) {
+        this.waiters.splice(index, 1);
+        waiter.resolve();
+      }
+    }
+  }
+}
+
+afterEach(() => {
+  stopLoggerRef.current = null;
+  vi.restoreAllMocks();
+});
 
 describe('BackendGraphWebSocketService stop_run scope', () => {
   it('aborts only the parent thread run and does not stop delegated jobs', async() => {
@@ -59,5 +111,59 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'cross-channel-thread')).toBe(true);
     expect(await runState({ sender: 'agent-window' }, 'sulla-desktop', 'idle-thread')).toBe(false);
     expect(await runState({ sender: 'desktop-window' }, 'sulla-desktop', 'cross-channel-thread')).toBeNull();
+  });
+
+  it('snapshots immutable Stop diagnostics, aborts before deferred persistence, and contains writer rejection', async() => {
+    // risk: cancellation — Stop must not wait on disk or lose the pre-mutation run/activity snapshot.
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    const order: string[] = [];
+    const appender = new DeferredConversationAppender(() => order.push('persist'));
+    const logger = new SullaLogger(appender);
+    stopLoggerRef.current = logger;
+    const traceError = vi.spyOn(globalThis.console, 'error').mockImplementation(() => undefined);
+    const threadId = 'thread_1700000000000_1';
+    const lastActivityMs = Date.now() - 15_000;
+    const state = { metadata: {
+      conversationId: threadId,
+      threadId,
+      runId: 'backend-run-before-stop',
+      clientRunId: 'client-run-before-stop',
+      lastActivityMs,
+      isSubAgent: false,
+    } };
+    vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state } as any);
+    const service = Object.create(BackendGraphWebSocketService.prototype) as any;
+    service.activeAborts = new Map([[`sulla-desktop|${ threadId }`, {
+      stop: () => {
+        order.push('abort');
+        state.metadata.runId = 'backend-run-after-stop';
+        state.metadata.clientRunId = 'client-run-after-stop';
+        state.metadata.lastActivityMs = Date.now();
+      },
+    }]]);
+
+    const secondWriteStarted = appender.waitForCallCount(2);
+    const stopResult = service.handleChannelMessage('sulla-desktop', 'sulla-desktop', {
+      type: 'stop_run', data: { threadId },
+    });
+    await stopResult;
+    await appender.waitForCallCount(1);
+
+    const oldRunHash = createHash('sha256').update('backend-run-before-stop').digest('hex');
+    const newRunHash = createHash('sha256').update('backend-run-after-stop').digest('hex');
+    expect(order).toEqual(['abort', 'persist']);
+    expect(appender.writes[0]?.path).toContain('sulla-desktop_');
+    expect(appender.writes[0]?.contents).toContain(`runId: ${ oldRunHash }`);
+    expect(appender.writes[0]?.contents).toContain(`lastActivityAt: ${ lastActivityMs }`);
+    expect(appender.writes[0]?.contents).not.toContain(newRunHash);
+
+    // First write remains deferred; Stop already resolved. A failed text-log
+    // append must be caught so the ordered JSONL write can still proceed.
+    appender.rejectWrite(0, new Error('synthetic disk failure'));
+    await secondWriteStarted;
+    expect(traceError).toHaveBeenCalled();
+    expect(appender.writes[1]?.path).toContain('conv_');
+    expect(appender.writes[1]?.contents).toContain(`"runId":"${ oldRunHash }"`);
+    appender.resolveWrite(1);
   });
 });

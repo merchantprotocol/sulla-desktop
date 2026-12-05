@@ -6,17 +6,58 @@ vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/s
 
 import { ConversationHistoryModel } from '../../../database/models/ConversationHistoryModel';
 import { SullaLogger, type ConversationEvent } from '../../../services/SullaLogger';
-import type { ConversationEventAppender } from '../../../services/ConversationEventAppender';
+import { OrderedDiagnosticAppendQueue, type ConversationEventAppender } from '../../../services/ConversationEventAppender';
 
 class MemoryConversationAppender implements ConversationEventAppender {
   readonly writes: Array<{ path: string; contents: string }> = [];
+  readonly writesCompleted: Promise<void>;
+  private resolveWritesCompleted!: () => void;
+  constructor() { this.writesCompleted = new Promise(resolve => { this.resolveWritesCompleted = resolve }) }
   append(path: string, contents: string): void { this.writes.push({ path, contents }) }
+  async appendDiagnostic(path: string, contents: string): Promise<void> {
+    this.writes.push({ path, contents });
+    if (this.writes.length === 2) this.resolveWritesCompleted();
+  }
 }
 
 describe('SullaLogger chat stall trace append', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it('writes diagnostic rows without emitting conversation events or touching activity', () => {
+  it('bounds accepted diagnostic writes while a persistence operation is pending', async() => {
+    // risk: resource exhaustion — stalled storage cannot grow the in-memory diagnostics queue without limit.
+    const writes: string[] = [];
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    let notifyFirstStarted!: () => void;
+    let notifySecondStarted!: () => void;
+    const firstWriteStarted = new Promise<void>(resolve => { notifyFirstStarted = resolve });
+    const secondWriteStarted = new Promise<void>(resolve => { notifySecondStarted = resolve });
+    const queue = new OrderedDiagnosticAppendQueue({
+      append: () => undefined,
+      appendDiagnostic: async(_path, contents) => {
+        writes.push(contents);
+        if (writes.length === 1) {
+          notifyFirstStarted();
+          await new Promise<void>(resolve => { releaseFirst = resolve });
+        } else if (writes.length === 2) {
+          notifySecondStarted();
+          await new Promise<void>(resolve => { releaseSecond = resolve });
+        }
+      },
+    }, async() => undefined, () => undefined, 2);
+
+    expect(queue.enqueue([{ filePath: '/synthetic/first', contents: 'first' }])).toBe(true);
+    expect(queue.enqueue([{ filePath: '/synthetic/second', contents: 'second' }])).toBe(true);
+    expect(queue.enqueue([{ filePath: '/synthetic/overflow', contents: 'overflow' }])).toBe(false);
+    await firstWriteStarted;
+    expect(writes).toEqual(['first']);
+    releaseFirst();
+    await secondWriteStarted;
+    expect(writes).toEqual(['first', 'second']);
+    releaseSecond();
+  });
+
+  it('queues diagnostic rows without emitting conversation events or touching activity', async() => {
     // risk: UX and liveness — diagnostics cannot make a chat appear newly active or alter the stall it observes.
     const appender = new MemoryConversationAppender();
     const logger = new SullaLogger(appender);
@@ -30,6 +71,8 @@ describe('SullaLogger chat stall trace append', () => {
     });
 
     expect(result).toBe('written');
+    expect(appender.writes).toHaveLength(0);
+    await appender.writesCompleted;
     expect(appender.writes).toHaveLength(2);
     expect(appender.writes[0]?.path).toContain('sulla-desktop_');
     expect(appender.writes[1]?.path).toContain('conv_');

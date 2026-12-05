@@ -25,7 +25,7 @@ function fixture(trusted = true, conversationExists = true, channelId = 'sulla-d
     localChatChannelId: 'sulla-desktop',
     isTrustedChatSender: () => trusted,
     resolveConversation: async id => conversationExists && id === THREAD ? { id, type: 'graph', channelId } : null,
-    resolveRunId: () => 'canonical-backend-run',
+    resolveRunId: (_threadId, expectedClientRunId) => expectedClientRunId === 'renderer-run-1' ? 'canonical-backend-run' : undefined,
     record: (input, runId) => recorder.record(input, runId),
   });
   return { service, writer };
@@ -40,7 +40,7 @@ describe('ChatStallTraceIpcService', () => {
     await service.record(event, {
       threadId: THREAD,
       phase: 'stall_enter', indicator: 'bubble', transition: 'entered',
-      clientRunId: PRIVATE_CANARY, runId: PRIVATE_CANARY, callId: PRIVATE_CANARY,
+      clientRunId: 'renderer-run-1', runId: PRIVATE_CANARY, callId: PRIVATE_CANARY,
       providerAck: 'observed', cliReceipt: 'observed', prompt: PRIVATE_CANARY,
       source: 'timer', activitySource: 'tool_start', quietMs: 60_000, lastActivityAt: 10_000,
     });
@@ -80,6 +80,63 @@ describe('ChatStallTraceIpcService', () => {
     const forgedTransition = fixture();
     await forgedTransition.service.record(event, { threadId: THREAD, phase: 'stall_enter', indicator: 'bubble', transition: 'cleared' });
     expect(forgedTransition.writer.events).toHaveLength(0);
+  });
+
+  it('snapshots only a matching canonical run before the deferred conversation lookup', async() => {
+    // risk: attribution — a delayed renderer lookup must not attach a transition to a newer graph run.
+    const writer = new TraceWriter();
+    const recorder = new ChatStallTraceRecorder(writer, () => 1_700_000_000_000);
+    let graphRun = { clientRunId: 'client-old', runId: 'backend-old' };
+    let releaseLookup!: () => void;
+    const lookup = new Promise<void>(resolve => { releaseLookup = resolve; });
+    const order: string[] = [];
+    const service = new ChatStallTraceIpcService({
+      localChatChannelId: 'sulla-desktop',
+      isTrustedChatSender: () => true,
+      resolveConversation: async id => {
+        order.push('lookup');
+        await lookup;
+        return { id, type: 'graph', channelId: 'sulla-desktop' };
+      },
+      resolveRunId: (_threadId, expectedClientRunId) => {
+        const match = graphRun.clientRunId === expectedClientRunId;
+        order.push(match ? `snapshot:${ graphRun.runId }` : 'snapshot:unknown');
+        return match ? graphRun.runId : undefined;
+      },
+      record: (input, runId) => recorder.record(input, runId),
+    });
+
+    const pending = service.record(event, {
+      threadId: THREAD, phase: 'stall_enter', indicator: 'bubble', transition: 'entered', clientRunId: 'client-old',
+      at: 1_700_000_000_000, lastActivityAt: 1_699_999_940_000,
+    });
+    expect(order).toEqual(['snapshot:backend-old', 'lookup']);
+    graphRun = { clientRunId: 'client-new', runId: 'backend-new' };
+    releaseLookup();
+    await pending;
+
+    expect(writer.events[0]?.event.runId).toBe(createHash('sha256').update('backend-old').digest('hex'));
+  });
+
+  it('keeps a client-run mismatch explicitly uncorrelated instead of inheriting current graph metadata', async() => {
+    // risk: attribution — stale renderer transitions cannot be assigned to the active run.
+    const writer = new TraceWriter();
+    const recorder = new ChatStallTraceRecorder(writer, () => 1_700_000_000_000);
+    const service = new ChatStallTraceIpcService({
+      localChatChannelId: 'sulla-desktop',
+      isTrustedChatSender: () => true,
+      resolveConversation: async id => ({ id, type: 'graph', channelId: 'sulla-desktop' }),
+      resolveRunId: (_threadId, expectedClientRunId) => expectedClientRunId === 'current-client' ? 'current-backend' : undefined,
+      record: (input, runId) => recorder.record(input, runId),
+    });
+
+    await service.record(event, {
+      threadId: THREAD, phase: 'stall_enter', indicator: 'glow', transition: 'entered', clientRunId: 'stale-client',
+      at: 1_700_000_000_000, lastActivityAt: 1_699_999_940_000,
+    });
+
+    expect(writer.events[0]?.event.runId).toBeNull();
+    expect(writer.events[0]?.event.clientRunId).toBe(createHash('sha256').update('stale-client').digest('hex'));
   });
 
   it('records Stop from the fixed user source while discarding renderer run and receipt claims', async() => {
