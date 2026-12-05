@@ -133,7 +133,8 @@ describe('ChatStallTraceRecorder', () => {
       'executor_completed', 'ui_result_sent', 'result_queued', 'provider_handoff_started', 'model_activity', 'stop_snapshot', 'turn_stopped',
     ]);
     expect(writer.events.every(({ event }) => event.cliReceipt === 'unknown' && event.providerAck === 'unknown')).toBe(true);
-    expect(writer.events.at(-1)?.event).toMatchObject({ source: 'user_stop', quietMs: 90_000, lastActivityAt: 10_004 });
+    expect(writer.events.at(-2)?.event).toMatchObject({ phase: 'stop_snapshot', source: 'user_stop', quietMs: 90_000, lastActivityAt: 10_004 });
+    expect(writer.events.at(-1)?.event).toMatchObject({ phase: 'turn_stopped', source: 'backend_stop', quietMs: 90_001, lastActivityAt: 10_004 });
   });
 
   it('records a completed tool whose UI result write fails without converting it to provider receipt', () => {
