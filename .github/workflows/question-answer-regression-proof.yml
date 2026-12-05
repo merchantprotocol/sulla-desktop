@@ -26,7 +26,7 @@ jobs:
           --health-cmd "pg_isready -U sulla -d sulla_test"
           --health-interval 2s --health-timeout 2s --health-retries 15
     env:
-      SOURCE_SHA: 33a1e03191a9367df9f7209a70159211635ad207
+      SOURCE_SHA: 87b61a72553f98703a81f58225a4913791f450c9
       SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
     steps:
       - name: Checkout the exact source under test
@@ -80,15 +80,18 @@ jobs:
 
           for (const spec of specs) {
             const suite = results.find(result => result.name.endsWith(spec));
-            const passed = Number(suite?.numPassedTests ?? 0);
-            const failing = Number(suite?.numFailedTests ?? 0);
-            const pending = Number(suite?.numPendingTests ?? 0);
-            const todo = Number(suite?.numTodoTests ?? 0);
-            const count = Number(suite?.numTotalTests ?? passed + failing + pending + todo);
-            const success = Boolean(suite && suite.status === 'passed' && failing === 0);
+            const assertions = Array.isArray(suite?.assertionResults) ? suite.assertionResults : [];
+            const count = assertions.length;
+            const failing = assertions.filter(assertion => assertion.status === 'failed').length;
+            const pending = assertions.filter(assertion => assertion.status === 'pending').length;
+            const todo = assertions.filter(assertion => assertion.status === 'todo').length;
+            const success = Boolean(suite && suite.status === 'passed' && count > 0 && failing === 0);
             const outcome = success ? 'PASS' : suite ? 'FAIL' : 'NO RESULT';
             const title = spec.split('/').pop();
-            const message = outcome + ': ' + count + ' tests (' + failing + ' failed)';
+            const detail = count === 0
+              ? '0 tests (fail-closed; no assertions collected)'
+              : count + ' tests (' + failing + ' failed, ' + pending + ' pending, ' + todo + ' todo)';
+            const message = outcome + ': ' + detail;
             console.log('::' + (success ? 'notice' : 'error') + ' title=' + title + '::' + message);
             summary.push('| ' + title + ' | ' + outcome + ' | ' + count + ' | ' + failing + ' |');
             if (!success) failed = true;
