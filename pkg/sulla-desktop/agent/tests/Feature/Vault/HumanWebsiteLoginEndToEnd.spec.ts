@@ -51,6 +51,7 @@ import { ListIntegrationAccountsWorker } from '../../../tools/integrations/list_
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { TabCaller } from '../../../../main/browserTabs/TabCaller';
 import { tabRegistry } from '../../../../main/browserTabs/TabRegistry';
+import { HumanWebsiteLoginAccountProjector } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginAccountProjector';
 import { IntegrationAccountService } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountService';
 import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillService';
 import type { LocalAuthorityHost } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityHost';
@@ -233,9 +234,9 @@ function agentClaims(agentId: string) {
   return agentContext(agentId) as unknown as { sub: string; agent_id: string; pod_id: string };
 }
 
-function wire() {
+function wire(projector?: HumanWebsiteLoginAccountProjector) {
   const host = fixture.authority as unknown as LocalAuthorityHost;
-  const accounts = new IntegrationAccountService(host);
+  const accounts = new IntegrationAccountService(host, undefined, projector);
   // Captured while unlocked: a context issued before a lock keeps the owner subject.
   vaultOwnerId = host.requireKeys().userId;
   broker.integrationMetadata.mockReset().mockImplementation((integrationId: string, accountId?: string) =>
@@ -703,6 +704,56 @@ describe.sequential('human-created website Login agent access with real vault cr
       })).rejects.toMatchObject({ code: 'policy_denied' });
       assertNoCredentials(fill.toolResponse);
     }
+  });
+
+  it.each([
+    { restriction: 'metadata-only', itemPolicy: policy({ level: 'metadata' }) },
+    { restriction: 'ask-first', itemPolicy: policy({ askFirst: true }) },
+  ])('excludes a $restriction linked human login before agent metadata projection (N11)', async({ restriction, itemPolicy }) => {
+    const projector = new HumanWebsiteLoginAccountProjector();
+    const project = vi.spyOn(projector, 'project');
+    const { accounts } = wire(projector);
+    const accountId = `linked-projection-${ restriction }`;
+    const saved = await saveLogin('Synthetic linked projection login', policy(), undefined, accountId);
+    const list = async() => recorder.record(await accounts.integrationMetadataForAgent(
+      BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', accountId,
+    ));
+
+    const allowed = await list();
+    expect(allowed.accounts).toMatchObject([{ accountId, humanItem: true }]);
+    expect(project).toHaveBeenCalledTimes(1);
+    project.mockClear();
+
+    await fixture.updatePolicy(saved.id, itemPolicy);
+    const denied = await list();
+    expect(denied.accounts).toEqual([]);
+    expect(denied.activeAccountId).toBeUndefined();
+    // The real projector also refuses these policies; verify the service doesn't pass it the item.
+    expect(project).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { restriction: 'metadata-only', itemPolicy: policy({ level: 'metadata' }), code: 'policy_denied' },
+    { restriction: 'named-other-agent', itemPolicy: policy({ agents: [OTHER_AGENT_ID] }), code: 'policy_denied' },
+    { restriction: 'expired', itemPolicy: policy({ expiresAt: '2000-01-01T00:00:00.000Z' }), code: 'policy_denied' },
+    { restriction: 'ask-first', itemPolicy: policy({ askFirst: true }), code: 'approval_required' },
+  ])('refuses generic broker fill of a $restriction linked human login (N11)', async({ restriction, itemPolicy, code }) => {
+    const { fill } = wire();
+    const accountId = `linked-generic-fill-${ restriction }`;
+    const saved = await saveLogin('Synthetic linked broker login', policy(), undefined, accountId);
+    const keyPair = await webcrypto.subtle.generateKey({
+      name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+    }, true, ['encrypt', 'decrypt']);
+    const publicKey = await webcrypto.subtle.exportKey('jwk', keyPair.publicKey);
+    // No humanItem marker or metadata lookup: exercise the generic integration lookup directly.
+    const prepare = () => fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
+      accountId, publicKey, tabOrigin: SITE_ORIGIN, agentId: CREATOR_AGENT_ID,
+    });
+
+    await expect(prepare()).resolves.toMatchObject({ version: 1 });
+    await fixture.updatePolicy(saved.id, itemPolicy);
+    // A policy refusal must occur before the broker emits a fill envelope.
+    await expect(prepare()).rejects.toMatchObject({ code });
   });
 
   it('enforces the named-agent allow-list for both list and autofill', async() => {
