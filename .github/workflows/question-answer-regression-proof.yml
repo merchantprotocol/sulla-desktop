@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: Question-answer regression proof
+
+on:
+  push:
+    branches:
+      - ci/question-answer-regression-proof
+
+permissions:
+  contents: read
+
+jobs:
+  focused-question-answer-regressions:
+    if: github.ref == 'refs/heads/ci/question-answer-regression-proof'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      SOURCE_SHA: 33a1e03191a9367df9f7209a70159211635ad207
+      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+    steps:
+      - name: Checkout the exact source under test
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify the checked-out source SHA
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Set up Node
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: 22.22.0
+      - name: Install the repository's locked dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Run only the four question-answer regression specs
+        id: focused
+        run: yarn test:agent pkg/sulla-desktop/agent/tests/Feature/ForYouPersistence.spec.ts pkg/sulla-desktop/agent/tests/Unit/Services/DecisionService.spec.ts pkg/sulla-desktop/agent/tests/Unit/Services/DecisionEscalationService.spec.ts pkg/sulla-desktop/agent/tests/Unit/Services/LateDecisionAnswerHandler.spec.ts --reporter=github-actions --reporter=json --outputFile=/tmp/question-answer-regression-results.json
+      - name: Publish per-suite outcomes and test counts
+        if: always()
+        env:
+          FOCUSED_STEP_OUTCOME: ${{ steps.focused.outcome }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+
+          const reportPath = '/tmp/question-answer-regression-results.json';
+          const specs = [
+            'pkg/sulla-desktop/agent/tests/Feature/ForYouPersistence.spec.ts',
+            'pkg/sulla-desktop/agent/tests/Unit/Services/DecisionService.spec.ts',
+            'pkg/sulla-desktop/agent/tests/Unit/Services/DecisionEscalationService.spec.ts',
+            'pkg/sulla-desktop/agent/tests/Unit/Services/LateDecisionAnswerHandler.spec.ts',
+          ];
+          const report = fs.existsSync(reportPath)
+            ? JSON.parse(fs.readFileSync(reportPath, 'utf8'))
+            : null;
+          const results = report?.testResults ?? [];
+          const summary = [
+            '## Question-answer regression proof',
+            '',
+            'Source SHA: ' + process.env.SOURCE_SHA,
+            'Focused test step: ' + process.env.FOCUSED_STEP_OUTCOME,
+            '',
+            '| Suite | Outcome | Test count | Failed |',
+            '| --- | --- | ---: | ---: |',
+          ];
+          let failed = process.env.FOCUSED_STEP_OUTCOME !== 'success' || !report;
+
+          for (const spec of specs) {
+            const suite = results.find(result => result.name.endsWith(spec));
+            const passed = Number(suite?.numPassedTests ?? 0);
+            const failing = Number(suite?.numFailedTests ?? 0);
+            const pending = Number(suite?.numPendingTests ?? 0);
+            const todo = Number(suite?.numTodoTests ?? 0);
+            const count = Number(suite?.numTotalTests ?? passed + failing + pending + todo);
+            const success = Boolean(suite && suite.status === 'passed' && failing === 0);
+            const outcome = success ? 'PASS' : suite ? 'FAIL' : 'NO RESULT';
+            const title = spec.split('/').pop();
+            const message = outcome + ': ' + count + ' tests (' + failing + ' failed)';
+            console.log('::' + (success ? 'notice' : 'error') + ' title=' + title + '::' + message);
+            summary.push('| ' + title + ' | ' + outcome + ' | ' + count + ' | ' + failing + ' |');
+            if (!success) failed = true;
+          }
+
+          if (!report) summary.push('', 'Vitest did not produce a JSON report.');
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join(String.fromCharCode(10)) + String.fromCharCode(10));
+          if (failed) process.exitCode = 1;
+          NODE
