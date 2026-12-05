@@ -14,7 +14,7 @@ import WaitingOnYou from '@pkg/pages/chat/components/sidedock/WaitingOnYou.vue';
 import { ChatDecisions, type ChatDecisionStore } from '@pkg/pages/chat/composables/useChatDecisions';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 
-const f = vi.hoisted(() => ({ records: [] as any[], listeners: new Map<string, any>(), invoke: vi.fn() }));
+const f = vi.hoisted(() => ({ records: [] as any[], conversationRecords: null as any[] | null, transcriptRecords: [] as any[], listeners: new Map<string, any>(), invoke: vi.fn() }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args: any[]) => f.invoke(...args), on: (name: string, fn: any) => f.listeners.set(name, fn), removeListener: (name: string) => f.listeners.delete(name) } }));
 
 const question = (id = 'q', extra: any = {}): any => ({
@@ -34,11 +34,14 @@ const mounted: any[] = [];
 
 beforeEach(() => {
   f.records = [question()];
+  f.conversationRecords = null;
+  f.transcriptRecords = [];
   f.listeners.clear();
   f.invoke.mockReset();
   f.invoke.mockImplementation(async(name: string, ...args: any[]) => {
     await Promise.resolve();
-    if (name === 'decisions:conversation') return structuredClone(f.records.filter(record => record.conversationId === args[0]));
+    if (name === 'decisions:conversation') return structuredClone(f.conversationRecords ?? f.records.filter(record => record.conversationId === args[0]));
+    if (name === 'decisions:transcript') return structuredClone(f.transcriptRecords.filter(record => args[1].includes(record.id)));
     if (name === 'decisions:resolve') {
       const response = args[0];
       f.records = f.records.map(record => record.id === response.id ? { ...record, attention: response.action, answers: response.answers, answerDelivery: 'queued' } : record);
@@ -53,15 +56,17 @@ beforeEach(() => {
 });
 afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers(); });
 
-async function fixture(initialMessages: any[] = []) {
+async function fixture(initialMessages: any[] = [], options: { transcriptIds?: string[]; includeDescendantHistory?: boolean } = {}) {
   const owner = ref<string | undefined>('a');
   const visible = ref(true);
   const messages = ref(initialMessages);
+  const transcriptIds = ref(options.transcriptIds ?? []);
+  const includeDescendantHistory = ref(options.includeDescendantHistory ?? false);
   let store!: ChatDecisionStore;
   const controller = { thread: ref({ id: 'ui-a' }), messages, isRunning: ref(false) };
   const component = defineComponent({
     setup() {
-      store = ChatDecisions.provide(owner);
+      store = ChatDecisions.provide(owner, transcriptIds, includeDescendantHistory);
       return () => visible.value ? h(ForYouPanel) : h('div');
     },
   });
@@ -104,6 +109,33 @@ describe('For You decision behavior', () => {
     await flushPromises();
     expect(f.records[0]).toMatchObject({ attention: 'answered', answers: [{ question: 'Which environment?', selected: ['Staging'] }] });
     expect(view.store.decisions.value[0].answerDelivery).toBe('queued');
+  });
+
+  it('submits a linked-agent card using the same copy the panel judged answerable', async() => {
+    const linked = question('linked-old', { conversationId: 'agent-thread', relatedConversationIds: ['a'], createdAt: 10 });
+    const newerSaved = question('linked-new', {
+      conversationId: 'agent-thread', relatedConversationIds: ['a'], createdAt: 20,
+      status: 'answered', attention: 'answered',
+      answers: [{ question: 'Which environment?', selected: ['Production'] }],
+    });
+    f.conversationRecords = [linked];
+    // Transcript reconciliation can find this saved duplicate even though it is
+    // absent from the panel's conversation page; both records describe the same
+    // linked agent request, but only the older one is currently displayed.
+    f.transcriptRecords = [newerSaved];
+    const view = await fixture([], { transcriptIds: ['linked-new'] });
+    const card = view.wrapper.find('[data-decision-id="linked-old"]');
+
+    expect(card.exists()).toBe(true);
+    expect(card.text()).toContain('Linked agent');
+    expect(card.text()).not.toContain('newer request');
+    await card.find('[role=radio]').trigger('click');
+    await card.find('.qc-submit').trigger('click');
+    await flushPromises();
+
+    expect(f.invoke.mock.calls.filter(call => call[0] === 'decisions:resolve')).toHaveLength(1);
+    expect(view.store.actionError('linked-old')).toBeUndefined();
+    expect(view.store.draft(linked).picks[0]).toEqual(['Staging']);
   });
 
   it('retains the draft and actionable request after persistence rejects an answer or dismissal', async() => {
