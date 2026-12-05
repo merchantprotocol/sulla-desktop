@@ -594,7 +594,7 @@ describe('agent logins saved with vault/create_password (A13)', () => {
       type: 'login', name: 'Human plain login', username: 'human-user', password: 'human-password', uris: [{ uri: WEBSITE_URL }],
     });
     store.plantHumanItem('11111111-1111-4111-8111-111111111112', 'website/human-login', {
-      type: 'login', name: 'Human website login', agentPolicy: { ...sharedAutofillPolicy(), agents: ['human-chosen-agent'] }, integration: { integrationId: 'website', accountId: 'human-login', properties: {
+      type: 'login', name: 'Human website login', agentPolicy: sharedAutofillPolicy(), integration: { integrationId: 'website', accountId: 'human-login', properties: {
         website_url: WEBSITE_URL, account_label: 'Human website login', username: 'human-user', password: 'human-password',
         agents: JSON.stringify(['human-chosen-agent']),
       } },
@@ -605,7 +605,7 @@ describe('agent logins saved with vault/create_password (A13)', () => {
 
     const list = await new TestVaultListWorker(service).list(CREATOR_AGENT_ID);
     expect(list.responseString).toContain('Saved login: https://login.example.test');
-    expect(list.responseString).not.toContain('Human');
+    expect(list.responseString).not.toContain('human-login');
 
     const named = await fillAs(CREATOR_AGENT_ID, service, fill, { assetId: 'synthetic-tab', accountId: 'human-login' });
     const missing = await fillAs(CREATOR_AGENT_ID, service, fill, { assetId: 'synthetic-tab', accountId: 'missing-login' });

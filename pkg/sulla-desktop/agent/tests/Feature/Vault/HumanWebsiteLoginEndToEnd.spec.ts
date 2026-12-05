@@ -580,7 +580,8 @@ describe.sequential('human-created website Login agent access with real vault cr
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
     expect(listed.responseString).toContain(saved.accountId);
-    expect(listed.responseString).toContain(SITE_ORIGIN);
+    expect(listed.responseString).toContain(`Saved login: ${ SITE_ORIGIN }`);
+    expect(listed.responseString).not.toContain(itemName);
     expect(listed.responseString).toContain('account_id: ' + saved.accountId);
     expect(listed.responseString).not.toContain(HUMAN_USERNAME);
     expect(listed.responseString).not.toContain(HUMAN_PASSWORD);
