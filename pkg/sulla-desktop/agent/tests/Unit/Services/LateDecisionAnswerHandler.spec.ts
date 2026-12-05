@@ -28,6 +28,20 @@ describe('durable late answers', () => {
     expect(f.decisions.queueLateAnswer.mock.invocationCallOrder[0]).toBeLessThan(f.send.mock.invocationCallOrder[0]);
     expect(f.decisions.markQuestionAnswerDelivered).not.toHaveBeenCalled();
   });
+  it('does not emit another wake when the same durable answer is retried', async() => {
+    // risk: duplicate input — retries must return the saved answer without waking the original thread twice.
+    const f = fixture();
+    const saved = { ...record, status: 'answered' as const, attention: 'answered' as const, answerDelivery: 'queued' as const,
+      answeredBy: { kind: 'human' as const }, answers: response.answers };
+    f.decisions.queueLateAnswer.mockResolvedValueOnce(saved).mockResolvedValueOnce(undefined);
+    f.decisions.findById.mockResolvedValue(saved);
+
+    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true });
+    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true });
+
+    expect(f.decisions.queueLateAnswer).toHaveBeenCalledTimes(2);
+    expect(f.send).toHaveBeenCalledExactlyOnceWith(record.channel, expect.objectContaining({ type: 'decision_answer_queued' }));
+  });
   it('includes a free-text response in the ordinary user message', async() => {
     // risk: user communication — typed answers must reach the asker without being mistaken for an option label.
     const freeTextRecord: DecisionRecord = { ...record, title: 'Add context', questions: [{ question: 'What should I know?', freeText: true, options: [] }] };
@@ -54,10 +68,28 @@ describe('durable late answers', () => {
     expect(f.send.mock.calls.map(call => call[1].type)).toEqual(['decision_answer_queued']);
     expect(f.decisions.markQuestionAnswerDelivered).not.toHaveBeenCalled();
   });
-  it('re-wakes the same durable claim after a lost notification without replacing the saved answer', async() => {
+  it('does not wake again when the no-row fallback finds an already queued identical answer', async() => {
+    // risk: duplicate input — a no-row idempotency receipt must not emit a second wake for the same durable answer.
     const f = fixture(); f.decisions.queueLateAnswer.mockResolvedValue(undefined); f.decisions.findById.mockResolvedValue({ ...record, attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers });
     await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true });
-    expect(f.send).toHaveBeenCalledExactlyOnceWith(record.channel, expect.objectContaining({ type: 'decision_answer_queued', data: { decisionId: record.id } }));
+    expect(f.send).not.toHaveBeenCalled();
+  });
+  it('does not wake or close an interrupted retry unless its durable retry write wins', async() => {
+    // risk: delivery correctness — a retry whose CAS returns no row cannot wake an unclaimed interrupted answer or close its card.
+    const f = fixture(); f.decisions.queueLateAnswer.mockResolvedValue(undefined); f.decisions.findById.mockResolvedValue({ ...record, status: 'answered', attention: 'active', answerDelivery: 'interrupted', answeredBy: { kind: 'human' }, answers: response.answers });
+    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: false, reason: expect.stringContaining('changed') });
+    expect(f.send).not.toHaveBeenCalled();
+  });
+  it('wakes once after an interrupted retry wins the durable write', async() => {
+    // risk: delivery correctness — a won explicit retry must resume normal inbox delivery exactly once.
+    const f = fixture();
+    const interrupted = { ...record, status: 'answered' as const, attention: 'active' as const, answerDelivery: 'interrupted' as const,
+      answeredBy: { kind: 'human' as const }, answers: response.answers };
+    f.decisions.queueLateAnswer.mockResolvedValue({ ...interrupted, attention: 'answered' as const, answerDelivery: 'queued' as const });
+
+    await expect(f.handler.handle(interrupted, response)).resolves.toMatchObject({ settled: true });
+
+    expect(f.send).toHaveBeenCalledExactlyOnceWith(record.channel, expect.objectContaining({ type: 'decision_answer_queued' }));
   });
   it('does not report a conflicting or dismissed request as answered', async() => {
     const f = fixture(); f.decisions.queueLateAnswer.mockResolvedValue(undefined); f.decisions.findById.mockResolvedValue({ ...record, attention: 'dismissed' });
@@ -85,7 +117,16 @@ describe('durable late answers', () => {
   });
   it('does not queue into a deleted or replacement conversation', async() => {
     const f = fixture(); f.conversations.find.mockResolvedValue(null);
-    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ closed: true }); expect(f.decisions.queueLateAnswer).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled();
+    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: false, reason: expect.stringContaining('question was not closed') });
+    expect(f.decisions.queueLateAnswer).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled();
+  });
+  it('rejects a mismatched decision id or an approval before it can enter the question-answer path', async() => {
+    // risk: authorization — a response for another request or a real approval cannot be persisted as an ordinary question answer.
+    const f = fixture();
+    await expect(f.handler.handle(record, { ...response, id: 'another-question' })).rejects.toThrow('Answer is not for this question');
+    await expect(f.handler.handle({ ...record, kind: 'approval' }, response)).rejects.toThrow('Answer is not for this question');
+    expect(f.decisions.queueLateAnswer).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
   });
   it('propagates a durable-store failure without a false send receipt', async() => {
     const f = fixture(); f.decisions.queueLateAnswer.mockRejectedValue(new Error('store unavailable'));

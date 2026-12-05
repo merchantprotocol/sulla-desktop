@@ -53,9 +53,13 @@ enum State {
 }
 let state: State = State.UNCONFIGURED;
 
-let autoUpdater: AppUpdater;
+/** How often to re-check; the generic feed doesn't say. */
+const DEFAULT_UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
+
+let autoUpdater: AppUpdater | undefined;
 /** When we should check for updates next, and whether automatic checks are on. */
 const checkSchedule = new UpdateCheckSchedule();
+checkSchedule.setIntervalMs(DEFAULT_UPDATE_INTERVAL);
 
 let macStagingPromise: Promise<StagedMacUpdate> | undefined;
 
@@ -84,7 +88,9 @@ Electron.ipcMain.on('update-apply', () => {
  * No-op if the updater isn't configured or updates are force-disabled.
  */
 export async function installQueuedUpdate(): Promise<void> {
-  if (!autoUpdater || process.env.SULLA_FORCE_UPDATES_ENABLED) {
+  const updater = autoUpdater;
+
+  if (!updater || process.env.SULLA_FORCE_UPDATES_ENABLED) {
     console.warn('[update] installQueuedUpdate: updater not configured or disabled');
 
     return;
@@ -136,7 +142,7 @@ export async function installQueuedUpdate(): Promise<void> {
       console.info('[update] mac installer handoff');
       Electron.app.exit(0);
     } else {
-      autoUpdater.quitAndInstall(false, true);
+      updater.quitAndInstall(false, true);
     }
   }, os.platform() !== 'darwin');
 }
@@ -175,9 +181,6 @@ function stageVerifiedMacUpdate(zipPath: string, targetVersion: string): Promise
  * optional fields stay so the renderer's update views keep their shape.
  */
 type AnyUpdateInfo = UpdateInfo & { nextUpdateTime?: number; unsupportedUpdateAvailable?: boolean };
-
-/** How often to re-check; the generic feed doesn't say. */
-const DEFAULT_UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
 
 /**
  * Return a new AppUpdater; if no update configuration is available, returns
@@ -239,6 +242,8 @@ async function getUpdater(): Promise<AppUpdater | undefined> {
   updater.autoInstallOnAppQuit = false;
   updater.on('error', (error) => {
     console.debug('update: error:', error);
+    // The configured updater can retry once its failed download leaves DOWNLOADING.
+    if (state === State.DOWNLOADING) state = State.CHECKED;
     updateState.error = error;
     updateState.downloaded = false;
     window.send('update-state', updateState);
@@ -333,9 +338,10 @@ mainEvent.on('settings-update', (settings: Settings) => {
 
     return;
   }
-  if ((state === State.CONFIGURED || state === State.CHECKED) && !checkSchedule.isScheduled) {
-    // The setting was off when the updater was configured, or was turned
-    // off and back on: start the periodic checks now.
+  const canResumeFromError = state === State.ERROR && updateState.configured && autoUpdater !== undefined;
+
+  if ((state === State.CONFIGURED || state === State.CHECKED || canResumeFromError) && !checkSchedule.isScheduled) {
+    // Resume after the setting was off or a prior check failed.
     state = State.CHECKED;
     doInitialUpdateCheck().catch((err) => {
       console.error('Automatic update check failed:', err);
@@ -348,7 +354,7 @@ mainEvent.on('settings-update', (settings: Settings) => {
 export function reconfigureUpdater(): void {
   checkSchedule.cancel();
   autoUpdater?.removeAllListeners();
-  autoUpdater = undefined as unknown as AppUpdater;
+  autoUpdater = undefined;
   macStagingPromise = undefined;
   state = State.UNCONFIGURED;
   updateState.configured = false;
@@ -385,6 +391,9 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
       throw ex;
     }
   }
+  if (!autoUpdater) {
+    return false;
+  }
   updateState.configured = true;
   window.send('update-state', updateState);
   state = State.CONFIGURED;
@@ -394,13 +403,12 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
   }
 
   try {
-    const result = await doInitialUpdateCheck();
-
+    // Mark the check as active before handing it off; updater events can arrive before its promise settles.
     state = State.CHECKED;
 
-    return result;
+    return await doInitialUpdateCheck();
   } catch (ex) {
-    // If the initial update check fails, don't prevent application startup.
+    // If setting up the check fails, don't prevent application startup.
     state = State.ERROR;
     console.error(`Error setting up updater:`, ex);
 
@@ -414,7 +422,15 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
  * @returns Whether the update is being installed (always false).
  */
 async function doInitialUpdateCheck(): Promise<boolean> {
-  triggerUpdateCheck();
+  const updater = autoUpdater;
+
+  if (!updater || !updateState.configured) return false;
+
+  triggerUpdateCheck(updater).catch((error) => {
+    // A startup or background check failure should be visible but must not block app startup.
+    if (updater === autoUpdater && state !== State.DOWNLOADING && state !== State.UPDATE_PENDING) state = State.ERROR;
+    console.error('Automatic update check failed:', error);
+  });
 
   return false;
 }
@@ -422,31 +438,43 @@ async function doInitialUpdateCheck(): Promise<boolean> {
 /**
  * Trigger an update check, and set up the timer to re-check again later.
  */
-async function triggerUpdateCheck() {
-  if (!checkSchedule.autoChecks) {
+async function triggerUpdateCheck(updater = autoUpdater) {
+  if (!updater || updater !== autoUpdater || !updateState.configured || !checkSchedule.autoChecks) {
     return;
   }
-  if (state !== State.DOWNLOADING) {
-    const result = await autoUpdater.checkForUpdates();
+  // A retry after a failed startup check is eligible to transition into a download.
+  if (state === State.ERROR) state = State.CHECKED;
+  let shouldScheduleNext = true;
+  try {
+    if (state !== State.DOWNLOADING) {
+      const result = await updater.checkForUpdates();
 
-    if (!result) {
-      // App update is disabled (likely because the app is not packaged).
-      return;
+      if (updater !== autoUpdater) return;
+
+      if (!result) {
+        // The updater has no active check surface (usually an unpackaged build); preserve no-timer behavior.
+        shouldScheduleNext = false;
+        return;
+      }
+
+      const updateInfo: AnyUpdateInfo = result.updateInfo;
+      const givenTimeDelta = updateInfo.nextUpdateTime
+        ? updateInfo.nextUpdateTime - Date.now()
+        : DEFAULT_UPDATE_INTERVAL;
+
+      // Enforce at least one minute between checks, even if the server is reporting
+      // bad times.
+      checkSchedule.setIntervalMs(Math.max(givenTimeDelta, 60_000));
     }
-
-    const updateInfo: AnyUpdateInfo = result.updateInfo;
-    const givenTimeDelta = updateInfo.nextUpdateTime
-      ? updateInfo.nextUpdateTime - Date.now()
-      : DEFAULT_UPDATE_INTERVAL;
-
-    // Enforce at least one minute between checks, even if the server is reporting
-    // bad times.
-    checkSchedule.setIntervalMs(Math.max(givenTimeDelta, 60_000));
+  } finally {
+    // A transient feed or download error must not permanently disable checking.
+    // Keep the selected interval if we have one; startup failures use the default.
+    if (updater === autoUpdater && updateState.configured && shouldScheduleNext && checkSchedule.autoChecks && state !== State.UNCONFIGURED) {
+      checkSchedule.scheduleNext(() => triggerUpdateCheck(updater).catch((error) => {
+        console.error('Automatic update check failed:', error);
+      }));
+    }
   }
-
-  // regardless of whether we actually made the check, schedule the next check.
-
-  checkSchedule.scheduleNext(triggerUpdateCheck);
 }
 
 export { supportUpdateApi } from './UpdateManager';
