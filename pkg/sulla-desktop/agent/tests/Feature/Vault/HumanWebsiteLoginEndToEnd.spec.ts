@@ -1,0 +1,717 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { runInNewContext } from 'node:vm';
+import { webcrypto } from 'node:crypto';
+import { TextDecoder } from 'node:util';
+
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn() }));
+const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
+const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(), wakeView: vi.fn(), getWebContents: vi.fn() }));
+
+vi.mock('electron', () => {
+  const app = { on: vi.fn(), isPackaged: false, getPath: vi.fn(() => '/tmp') };
+  const safeStorage = { isEncryptionAvailable: vi.fn(() => true), decryptString: vi.fn(), encryptString: vi.fn() };
+  const session = { fromPartition: vi.fn() };
+  return { default: { app, safeStorage, session }, app, safeStorage, session };
+});
+vi.mock('@pkg/agent/database/models/IntegrationValueModel', () => ({ IntegrationValueModel: {} }));
+vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
+vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
+vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => viewManager } }));
+vi.mock('@pkg/agent/services/ExtensionService', () => ({
+  getExtensionService: () => ({ initialize: async() => undefined, getExtensionIntegrations: () => [] }),
+}));
+vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
+vi.mock('../../../../vault-broker', () => ({
+  usesContainerVaultAuthority: () => true,
+  configuredVaultBrokerProvider: {
+    requireConfiguredCredentialBroker: () => ({ integrationMetadata: broker.integrationMetadata }),
+  },
+}));
+
+import { IntegrationService } from '../../../services/IntegrationService';
+import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
+import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
+import { VaultListWorker } from '../../../tools/integrations/vault_list';
+import { IntegrationGetCredentialsWorker } from '../../../tools/integrations/vault_read_secrets';
+import { ListIntegrationAccountsWorker } from '../../../tools/integrations/list_vault_accounts';
+import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
+import { TabCaller } from '../../../../main/browserTabs/TabCaller';
+import { tabRegistry } from '../../../../main/browserTabs/TabRegistry';
+import { IntegrationAccountService } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountService';
+import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillService';
+import type { LocalAuthorityHost } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityHost';
+import type { VaultItemPlaintext } from '@sulla/vault-crypto';
+import { LegacyVaultAuthorityDriver, LegacyVaultDatabase } from '../../Support/LegacyVaultHarness';
+
+const HUMAN_USERNAME = 'synthetic-human-website-login-user-marker';
+const HUMAN_PASSWORD = 'synthetic-human-website-login-password-marker-unique-8d3c1a';
+const VAULT_PASSWORD = 'synthetic-local-vault-unlock-passphrase-for-test-only';
+const SITE_URL = 'https://qa.example.test/login';
+const SITE_ORIGIN = 'https://qa.example.test';
+const CREATOR_AGENT_ID = 'website-owner-agent';
+const OTHER_AGENT_ID = 'different-agent';
+const BROKER_ID = 'broker';
+const BROKER_TOKEN = 'r'.repeat(40);
+const APPROVAL_ID = 'approval';
+const APPROVAL_TOKEN = 'a'.repeat(40);
+
+type LoginPolicy = VaultItemPlaintext['agentPolicy'];
+type HumanSession = { sessionId: string; csrf: string };
+
+class RealVaultFixture {
+  readonly database = new LegacyVaultDatabase('');
+  driver: LegacyVaultAuthorityDriver | null = null;
+  private session: HumanSession | null = null;
+
+  get authority() {
+    if (!this.driver) throw new Error('fixture is not open');
+    return this.driver.authority;
+  }
+
+  async open(): Promise<void> {
+    await this.database.open();
+    this.driver = new LegacyVaultAuthorityDriver(this.database.db);
+    const session = await this.driver.unlock(VAULT_PASSWORD);
+    this.session = { sessionId: session.sessionId, csrf: session.csrf };
+  }
+
+  async ensureUnlocked(): Promise<void> {
+    if (!this.authority.status().unlocked) {
+      const session = await this.driver!.unlock(VAULT_PASSWORD);
+      this.session = { sessionId: session.sessionId, csrf: session.csrf };
+    }
+  }
+
+  async lock(): Promise<void> {
+    const session = await this.driver!.lock();
+    this.session = { sessionId: session.sessionId, csrf: session.csrf };
+  }
+
+  async save(item: VaultItemPlaintext): Promise<{ id: string; revision: number }> {
+    const session = this.requireSession();
+    return this.authority.saveHumanItem(session.sessionId, session.csrf, { item });
+  }
+
+  async humanItems(): Promise<Array<Record<string, unknown>>> {
+    const session = this.requireSession();
+    return this.authority.listHumanItems(session.sessionId, session.csrf);
+  }
+
+  async reveal(itemId: string): Promise<{ id: string; revision: number; item: VaultItemPlaintext }> {
+    const session = this.requireSession();
+    return await this.authority.revealHumanItem(session.sessionId, session.csrf, itemId) as {
+      id: string; revision: number; item: VaultItemPlaintext;
+    };
+  }
+
+  async updatePolicy(itemId: string, agentPolicy: LoginPolicy): Promise<void> {
+    const current = await this.reveal(itemId);
+    await this.authority.saveHumanItem(this.requireSession().sessionId, this.requireSession().csrf, {
+      id: itemId,
+      revision: current.revision,
+      item: { ...current.item, agentPolicy },
+    });
+  }
+
+  async trash(itemId: string): Promise<void> {
+    const item = (await this.humanItems()).find(candidate => candidate.id === itemId);
+    if (!item) throw new Error('human item was not found before trashing');
+    const session = this.requireSession();
+    await this.authority.deleteHumanItem(session.sessionId, session.csrf, itemId, Number(item.revision));
+  }
+
+  async importBitwarden(): Promise<{ imported: number }> {
+    const session = this.requireSession();
+    return this.authority.importBitwarden(session.sessionId, session.csrf, {
+      format: 'json',
+      content: JSON.stringify({
+        encrypted: false,
+        folders: [{ id: 'synthetic-bw-folder', name: 'Imported QA folder' }],
+        items: [{
+          id: 'synthetic-bw-website-login',
+          type: 1,
+          name: 'Bitwarden imported QA login',
+          folderId: 'synthetic-bw-folder',
+          login: {
+            username: HUMAN_USERNAME,
+            password: HUMAN_PASSWORD,
+            uris: [{ uri: 'https://qa.example.test/imported-login' }],
+          },
+        }],
+      }),
+    });
+  }
+
+  async close(): Promise<void> {
+    await this.database.close();
+    this.driver = null;
+    this.session = null;
+  }
+
+  private requireSession(): HumanSession {
+    if (!this.session) throw new Error('human session is not available');
+    return this.session;
+  }
+}
+
+class AgentOutputRecorder {
+  readonly values: unknown[] = [];
+  record<T>(value: T): T {
+    this.values.push(value);
+    return value;
+  }
+}
+
+const fixture = new RealVaultFixture();
+let recorder = new AgentOutputRecorder();
+let consoleCalls: unknown[][] = [];
+let restoreConsole: Array<() => void> = [];
+let assetSequence = 0;
+
+function policy(overrides: Partial<LoginPolicy> = {}): LoginPolicy {
+  return {
+    mode: 'agents',
+    level: 'autofill',
+    agents: [],
+    sites: ['qa.example.test'],
+    expiresAt: null,
+    askFirst: false,
+    allowServerAgents: false,
+    ...overrides,
+  };
+}
+
+function login(name: string, agentPolicy: LoginPolicy, folder?: string): VaultItemPlaintext {
+  return {
+    type: 'login',
+    name,
+    username: HUMAN_USERNAME,
+    password: HUMAN_PASSWORD,
+    uris: [{ uri: SITE_URL }],
+    ...(folder ? { folder } : {}),
+    agentPolicy,
+  };
+}
+
+function graphMetadata(agentId: string): Record<string, string> {
+  return { agentId, wsChannel: agentId, threadId: agentId };
+}
+
+function wire() {
+  const host = fixture.authority as unknown as LocalAuthorityHost;
+  const accounts = new IntegrationAccountService(host);
+  broker.integrationMetadata.mockReset().mockImplementation((integrationId: string, accountId?: string) =>
+    accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, integrationId, accountId));
+  return {
+    accounts,
+    service: new IntegrationService(),
+    fill: new WebsiteLoginFillService(host),
+  };
+}
+
+async function saveLogin(name: string, agentPolicy = policy(), folder?: string) {
+  const saved = await fixture.save(login(name, agentPolicy, folder));
+  return { ...saved, accountId: 'item-' + saved.id };
+}
+
+class SyntheticIsolatedLoginForm {
+  constructor(private readonly filledFields: { username: string; password: string }, private readonly pageUrl: string) {}
+
+  run(code: string): unknown {
+    const fields = this.filledFields;
+    const form = { querySelectorAll: () => inputs };
+    class SyntheticInput {
+      constructor(readonly type: string, readonly name: string) {}
+      get value(): string { return this.name === 'email' ? fields.username : fields.password; }
+      set value(next: string) { if (this.name === 'email') fields.username = next; else fields.password = next; }
+      getAttribute(): string { return ''; }
+      setAttribute(): void {}
+      closest() { return form; }
+      getClientRects(): unknown[] { return [{}]; }
+      dispatchEvent(): boolean { return true; }
+    }
+    const inputs = [new SyntheticInput('email', 'email'), new SyntheticInput('password', 'password')];
+    const location = new URL(this.pageUrl);
+    return runInNewContext(code, {
+      location: { protocol: location.protocol, hostname: location.hostname, port: location.port },
+      document: form,
+      HTMLInputElement: SyntheticInput,
+      Event: class { constructor(readonly type: string) {} },
+      getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+    });
+  }
+}
+
+/** Synthetic browser edge: credentials reach the same marked fields as the real isolated-world tab. */
+class SyntheticTabViewManager {
+  readonly scripts: string[] = [];
+  readonly isolatedScripts: string[] = [];
+  readonly filledFields = { username: '', password: '' };
+  private readonly isolatedForm: SyntheticIsolatedLoginForm;
+  private readonly pageWindow: Record<string, any>;
+
+  constructor(private readonly url: string) {
+    const location = new URL(url);
+    this.isolatedForm = new SyntheticIsolatedLoginForm(this.filledFields, url);
+    this.pageWindow = {
+      crypto: location.protocol === 'https:' ? webcrypto : {},
+      atob: globalThis.atob,
+      URL,
+      location: {
+        origin: location.origin,
+        href: url,
+        protocol: location.protocol,
+        hostname: location.hostname,
+        port: location.port,
+      },
+      sullaBridge: {
+        detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
+        markCredentialField: () => true,
+        setValue: (handle: string, value: string) => {
+          if (handle === 'username') this.filledFields.username = value;
+          if (handle === 'password') this.filledFields.password = value;
+          return true;
+        },
+      },
+    };
+  }
+
+  currentUrl(): string { return this.url; }
+  wakeView(_tabId: string): void {}
+
+  getWebContents(_tabId: string) {
+    return {
+      getURL: () => this.url,
+      mainFrame: { origin: new URL(this.url).origin },
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
+        this.isolatedScripts.push(scripts[0].code);
+        return this.isolatedForm.run(scripts[0].code);
+      },
+    };
+  }
+
+  async executeJavaScript(_tabId: string, script: string): Promise<unknown> {
+    this.scripts.push(script);
+    return runInNewContext(script, { window: this.pageWindow, TextDecoder, URL });
+  }
+}
+
+class SyntheticWebsiteLoginFillBroker {
+  constructor(private readonly fillService: WebsiteLoginFillService) {}
+
+  async prepareWebsiteLoginFill(
+    accountId: string,
+    publicKey: unknown,
+    tabOrigin: string,
+    displayNameCandidate?: string,
+    agentId?: string,
+    humanItem?: boolean,
+  ) {
+    return this.fillService.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
+      accountId,
+      humanItem,
+      publicKey,
+      tabOrigin,
+      displayNameCandidate,
+      agentId,
+    });
+  }
+}
+
+class TestVaultListWorker extends VaultListWorker {
+  constructor(service: IntegrationService) { super(() => service); }
+
+  list(agentId: string) {
+    this.setState({ metadata: graphMetadata(agentId) } as any);
+    return (this as any)._validatedCall({});
+  }
+}
+
+class TestVaultAutofillWorker extends VaultAutofillWorker {
+  constructor(
+    service: IntegrationService,
+    private readonly tabs: SyntheticTabViewManager,
+    fillBroker: SyntheticWebsiteLoginFillBroker,
+  ) {
+    const access = new AgentCredentialAccess();
+    super(() => service, (websiteService, credentialAccess) => new WebsiteLoginAutofillHandler(
+      () => websiteService,
+      tabs as any,
+      () => fixture.authority.status().unlocked,
+      credentialAccess,
+      () => fillBroker,
+    ), access);
+  }
+
+  fill(agentId: string, accountId: string, tabUrl: string) {
+    const metadata = graphMetadata(agentId);
+    const assetId = 'synthetic-tab-' + String(++assetSequence);
+    const existing = tabRegistry.list().find(tab => tab.assetId === assetId);
+    if (existing) tabRegistry.close(existing.assetId);
+    const caller = TabCaller.fromToolState({ metadata });
+    tabRegistry.open({ assetId, origin: 'agent', url: this.tabs.currentUrl(), caller });
+    this.setState({ metadata } as any);
+    return (this as any)._validatedCall({
+      assetId,
+      origin: new URL(tabUrl).origin,
+      account_id: accountId,
+    }).then((response: any) => {
+      const toolResponse = recorder.record(response);
+      return {
+        toolResponse,
+        result: response.result,
+        responseString: response.responseString,
+        error: response.error,
+        tabs: this.tabs,
+      };
+    });
+  }
+}
+
+async function agentCredentialViews(agentId: string) {
+  const metadata = graphMetadata(agentId);
+  const accounts = new ListIntegrationAccountsWorker();
+  accounts.setState({ metadata } as any);
+  const accountResponse = recorder.record(await (accounts as any)._validatedCall({ account_type: 'website' }));
+
+  const secrets = new IntegrationGetCredentialsWorker();
+  secrets.setState({ metadata } as any);
+  const secretResponse = recorder.record(await (secrets as any)._validatedCall({
+    account_type: 'website',
+    include_secrets: true,
+  }));
+  return { accounts: accountResponse, secrets: secretResponse };
+}
+
+function assertNoCredentials(response: unknown): void {
+  const serialized = JSON.stringify(response);
+  expect(serialized).not.toContain(HUMAN_USERNAME);
+  expect(serialized).not.toContain(HUMAN_PASSWORD);
+}
+
+function recordThrown(error: unknown): void {
+  recorder.record(error instanceof Error
+    ? { name: error.name, message: error.message, code: (error as Error & { code?: string }).code }
+    : error);
+}
+
+beforeAll(async() => {
+  await fixture.open();
+  expect(fixture.database.engine).toBe('pglite');
+});
+
+beforeEach(async() => {
+  await fixture.ensureUnlocked();
+  recorder = new AgentOutputRecorder();
+  consoleCalls = [];
+  assetSequence = 0;
+  loggingMock.log.mockReset();
+  loggingMock.warn.mockReset();
+  loggingMock.error.mockReset();
+  for (const method of ['debug', 'error', 'info', 'log', 'trace', 'warn'] as const) {
+    const spy = vi.spyOn(console, method).mockImplementation((...values: unknown[]) => {
+      consoleCalls.push(values);
+    });
+    restoreConsole.push(() => spy.mockRestore());
+  }
+  for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
+});
+
+afterEach(() => {
+  const captured = JSON.stringify([
+    recorder.values,
+    consoleCalls,
+    loggingMock.log.mock.calls,
+    loggingMock.warn.mock.calls,
+    loggingMock.error.mock.calls,
+  ]);
+  expect(captured).not.toContain(HUMAN_PASSWORD);
+  expect(captured).not.toContain(HUMAN_USERNAME);
+  restoreConsole.forEach(restore => restore());
+  restoreConsole = [];
+  for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
+});
+
+afterAll(async() => {
+  await fixture.close();
+});
+
+describe.sequential('human-created website Login agent access with real vault crypto', () => {
+  it('lists and autofills a foldered human Login while importing one Bitwarden Login', async() => {
+    const itemName = 'Human QA login in folder';
+    const saved = await saveLogin(itemName, policy(), 'QA website logins');
+
+    const imported = await fixture.importBitwarden();
+    expect(imported.imported).toBe(1);
+    const humanItems = await fixture.humanItems();
+    expect(humanItems.find(item => item.id === saved.id)).toMatchObject({ folder: 'QA website logins' });
+    expect(humanItems.some(item => item.name === 'Bitwarden imported QA login')).toBe(true);
+
+    const wired = wire();
+    const metadata = recorder.record(await wired.accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, 'website', saved.accountId));
+    expect(metadata.accounts).toHaveLength(1);
+    expect(metadata.accounts[0]).toMatchObject({
+      accountId: saved.accountId,
+      label: itemName,
+      humanItem: true,
+    });
+    assertNoCredentials(metadata);
+
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(listed.responseString).toContain(itemName);
+    expect(listed.responseString).toContain(SITE_ORIGIN);
+    expect(listed.responseString).toContain('account_id: ' + saved.accountId);
+    expect(listed.responseString).not.toContain(HUMAN_USERNAME);
+    expect(listed.responseString).not.toContain(HUMAN_PASSWORD);
+    expect(listed.responseString).not.toContain('Bitwarden imported QA login');
+
+    const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
+    expect(fill.result).toMatchObject({ filled: true, origin: SITE_ORIGIN });
+    expect(fill.responseString).not.toContain(HUMAN_PASSWORD);
+    expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+    expect(fill.tabs.scripts.length).toBeGreaterThanOrEqual(2);
+    expect(fill.tabs.isolatedScripts).toHaveLength(0);
+
+    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    expect(views.accounts.responseString).toContain(itemName);
+    expect(views.accounts.responseString).toContain(saved.accountId);
+    expect(views.secrets.responseString).toContain(itemName);
+    expect(views.secrets.responseString).toContain('[VAULT PROTECTED');
+    assertNoCredentials(views.accounts);
+    assertNoCredentials(views.secrets);
+
+    // Imports default to Only me; once the human grants Autofill the imported Login lists and fills too.
+    const importedItem = (await fixture.humanItems()).find(item => item.name === 'Bitwarden imported QA login');
+    await fixture.updatePolicy(String(importedItem!.id), policy());
+    const importedHandle = 'item-' + String(importedItem!.id);
+    const relisted = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(relisted.responseString).toContain('Bitwarden imported QA login');
+    expect(relisted.responseString).toContain('account_id: ' + importedHandle);
+    assertNoCredentials(relisted);
+    const importedFill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, importedHandle, SITE_URL);
+    expect(importedFill.result).toMatchObject({ filled: true, origin: SITE_ORIGIN });
+    expect(importedFill.responseString).not.toContain(HUMAN_PASSWORD);
+    expect(importedFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+  });
+
+  it('lists and autofills a human Login with Full access without exposing its credentials', async() => {
+    const itemName = 'Human Full-access QA login';
+    const saved = await saveLogin(itemName, policy({ level: 'full' }));
+    const wired = wire();
+
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(listed.responseString).toContain(itemName);
+    expect(listed.responseString).toContain(SITE_ORIGIN);
+    expect(listed.responseString).toContain('account_id: ' + saved.accountId);
+
+    const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
+    expect(fill.result).toMatchObject({ filled: true, origin: SITE_ORIGIN });
+    expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+
+    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    expect(views.accounts.responseString).toContain(itemName);
+    expect(views.secrets.responseString).toContain('[VAULT PROTECTED');
+    assertNoCredentials(listed);
+    assertNoCredentials(fill.toolResponse);
+    assertNoCredentials(views.accounts);
+    assertNoCredentials(views.secrets);
+  });
+
+  it('hides None / Only me Logins from list and refuses an explicit account_id autofill', async() => {
+    const itemName = 'Human Only-me QA login';
+    const saved = await saveLogin(itemName, policy({ mode: 'only_me', level: 'metadata' }));
+    const wired = wire();
+    const metadata = recorder.record(await wired.accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, 'website', saved.accountId));
+    expect(metadata.accounts[0]?.properties.llm_access).toBe('none');
+
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(listed.responseString).not.toContain(itemName);
+
+    const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
+    expect(fill.result).toMatchObject({ filled: false });
+    expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
+
+    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    expect(views.accounts.responseString).not.toContain(itemName);
+    assertNoCredentials(views.accounts);
+    assertNoCredentials(views.secrets);
+  });
+
+  it('does not offer a Metadata-only Login for autofill', async() => {
+    const itemName = 'Human Metadata-only QA login';
+    const saved = await saveLogin(itemName, policy({ level: 'metadata' }));
+    const wired = wire();
+
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(listed.responseString).not.toContain(itemName);
+    const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
+    expect(fill.result).toMatchObject({ filled: false });
+    expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
+
+    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    assertNoCredentials(views.accounts);
+    assertNoCredentials(views.secrets);
+  });
+
+  it('enforces the named-agent allow-list for both list and autofill', async() => {
+    const itemName = 'Human allow-listed QA login';
+    const saved = await saveLogin(itemName, policy({ agents: [CREATOR_AGENT_ID] }));
+    const wired = wire();
+
+    const allowedList = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(allowedList.responseString).toContain(itemName);
+    const allowedFill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
+    expect(allowedFill.result).toMatchObject({ filled: true });
+    expect(allowedFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+
+    const otherList = recorder.record(await new TestVaultListWorker(wired.service).list(OTHER_AGENT_ID));
+    expect(otherList.responseString).not.toContain(itemName);
+    const otherFill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(OTHER_AGENT_ID, saved.accountId, SITE_URL);
+    expect(otherFill.result).toMatchObject({ filled: false });
+    expect(otherFill.tabs.filledFields).toEqual({ username: '', password: '' });
+
+    const views = await agentCredentialViews(OTHER_AGENT_ID);
+    expect(views.accounts.responseString).not.toContain(itemName);
+    assertNoCredentials(allowedList);
+    assertNoCredentials(allowedFill.toolResponse);
+    assertNoCredentials(otherList);
+    assertNoCredentials(otherFill.toolResponse);
+    assertNoCredentials(views.accounts);
+    assertNoCredentials(views.secrets);
+  });
+
+  it('refuses an unrelated site and the qa.example.test.evil.test look-alike host', async() => {
+    const itemName = 'Human host-bound QA login';
+    const saved = await saveLogin(itemName, policy());
+    const wired = wire();
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(listed.responseString).toContain(itemName);
+
+    for (const url of ['https://unrelated.example.test/login', 'https://qa.example.test.evil.test/login']) {
+      const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(url), new SyntheticWebsiteLoginFillBroker(wired.fill))
+        .fill(CREATOR_AGENT_ID, saved.accountId, url);
+      expect(fill.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+      expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
+    }
+
+    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    assertNoCredentials(listed);
+    assertNoCredentials(views.accounts);
+    assertNoCredentials(views.secrets);
+  });
+
+  it('returns vault_locked after the real authority is locked', async() => {
+    const itemName = 'Human locked QA login';
+    const saved = await saveLogin(itemName, policy());
+    const wired = wire();
+    const snapshot = recorder.record(await wired.accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, 'website'));
+    expect(snapshot.accounts.some(account => account.accountId === saved.accountId)).toBe(true);
+    assertNoCredentials(snapshot);
+    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    expect(views.accounts.responseString).toContain(itemName);
+
+    await fixture.lock();
+    expect(fixture.authority.status().unlocked).toBe(false);
+
+    // The mocked broker transport replays the safe metadata it obtained from the real authority
+    // before lock. That lets the real Desktop handler observe the actual locked authority state.
+    broker.integrationMetadata.mockReset().mockImplementation(async(integrationId: string, accountId?: string) => ({
+      ...snapshot,
+      integrationId,
+      accounts: accountId
+        ? snapshot.accounts.filter(account => account.accountId === accountId)
+        : snapshot.accounts,
+    }));
+    const fillServiceCall = vi.spyOn(wired.fill, 'prepare');
+    const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
+    expect(fill.result).toMatchObject({ filled: false, reason: 'vault_locked' });
+    expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
+    expect(fillServiceCall).not.toHaveBeenCalled();
+
+    let authorityError: unknown;
+    try {
+      await wired.fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
+        accountId: saved.accountId,
+        humanItem: true,
+        publicKey: {},
+        tabOrigin: SITE_ORIGIN,
+        agentId: CREATOR_AGENT_ID,
+      });
+    } catch (error) {
+      authorityError = error;
+    }
+    recordThrown(authorityError);
+    expect(authorityError).toMatchObject({ code: 'vault_locked' });
+  });
+
+  it('does not list or fill a trashed Login', async() => {
+    const itemName = 'Human trashed QA login';
+    const saved = await saveLogin(itemName, policy());
+    await fixture.trash(saved.id);
+    const wired = wire();
+
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(listed.responseString).not.toContain(itemName);
+    const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
+    expect(fill.result).toMatchObject({ filled: false });
+    expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
+
+    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    expect(views.accounts.responseString).not.toContain(itemName);
+    assertNoCredentials(listed);
+    assertNoCredentials(fill.toolResponse);
+    assertNoCredentials(views.accounts);
+    assertNoCredentials(views.secrets);
+  });
+
+  it('refuses a Login after its Autofill policy changes to None between list and fill', async() => {
+    const itemName = 'Human revoked QA login';
+    const saved = await saveLogin(itemName, policy());
+    const wired = wire();
+
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect(listed.responseString).toContain(itemName);
+    await fixture.updatePolicy(saved.id, policy({ mode: 'only_me', level: 'metadata' }));
+
+    const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+      .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
+    expect(fill.result).toMatchObject({ filled: false });
+    expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
+
+    let authorityError: unknown;
+    try {
+      await wired.fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
+        accountId: saved.accountId,
+        humanItem: true,
+        publicKey: {},
+        tabOrigin: SITE_ORIGIN,
+        agentId: CREATOR_AGENT_ID,
+      });
+    } catch (error) {
+      authorityError = error;
+    }
+    recordThrown(authorityError);
+    expect(authorityError).toMatchObject({ code: 'policy_denied' });
+
+    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    expect(views.accounts.responseString).not.toContain(itemName);
+    assertNoCredentials(listed);
+    assertNoCredentials(fill.toolResponse);
+    assertNoCredentials(views.accounts);
+    assertNoCredentials(views.secrets);
+  });
+});
