@@ -72,7 +72,14 @@ export class DecisionAnswerRepository {
     ), queued AS (
       INSERT INTO agent_inbox_messages(message_id,receiver_channel,receiver_thread_id,sender,kind,body,ids,receiver_agent_id,delivered_at)
       SELECT $4,record->>'channel',$2,$9,$10,$5,$6::jsonb,
-        CASE WHEN $10::text='human' THEN (SELECT agent_id FROM eligible_origin)
+        CASE WHEN $10::text='human' THEN COALESCE(
+          NULLIF((SELECT agent_id FROM eligible_origin),''),
+          (SELECT receiver_origin.agent_id FROM conversation_history receiver_origin
+            WHERE receiver_origin.type='chat' AND (receiver_origin.id=$2 OR receiver_origin.thread_id=$2)
+              AND receiver_origin.deleted_at IS NULL AND NOT COALESCE(receiver_origin.hidden,FALSE)
+              AND NULLIF(receiver_origin.agent_id,'') IS NOT NULL
+            ORDER BY (receiver_origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
+              receiver_origin.last_active_at DESC NULLS LAST,receiver_origin.id DESC LIMIT 1))
           ELSE (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
             ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1) END,
         CASE WHEN $14='unavailable' THEN NOW() ELSE NULL END
