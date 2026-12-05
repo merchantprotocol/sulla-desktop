@@ -17,8 +17,12 @@ import { BrowserTabWorker } from '../../../tools/browser/tab';
 import { ClickElementWorker } from '../../../tools/browser/click';
 import { SetFieldWorker } from '../../../tools/browser/fill';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
+import { BrowserGuestConsoleForwarder } from '../../../../main/browserTabs/BrowserGuestConsoleForwarder';
 import { GuestBridge } from '../../../../main/browserTabs/GuestBridge';
 import { tabRegistry } from '../../../../main/browserTabs/TabRegistry';
+import { TabCaller } from '../../../../main/browserTabs/TabCaller';
+import { ListTabsWorker } from '../../../tools/browser/list';
+import { MonitorNetworkWorker } from '../../../tools/browser/monitor_network';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/WebsiteLoginAutofillHandler';
 import { TabFillSingleFlight } from '../../../../main/startup/TabFillSingleFlight';
 import { WebsiteLoginMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
@@ -31,6 +35,8 @@ const TAB_ID = 'credential-egress-test';
 
 const bridgeSlot = vi.hoisted(() => ({ bridge: null as GuestBridge | null }));
 const tabViewSlot = vi.hoisted(() => ({ webContents: null as any, views: new Map<string, any>() }));
+const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
+vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('../../../tools/browser/resolve_bridge', () => ({
   resolveBridge: async(_assetId: string, _caller: unknown) => ({ bridge: bridgeSlot.bridge, assetId: TAB_ID }),
   isBridgeResolved: (result: unknown) => !!result && typeof result === 'object' && 'bridge' in result,
@@ -39,6 +45,7 @@ vi.mock('../../../tools/browser/screenshot_store', () => ({
   LIVE_VIEW_NOTE: '',
   saveScreenshot: vi.fn(),
 }));
+vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: vi.fn() }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
   createView: (assetId: string) => tabViewSlot.views.set(assetId, tabViewSlot.webContents),
   destroyView: (assetId: string) => tabViewSlot.views.delete(assetId),
@@ -49,6 +56,7 @@ vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { g
 }) } }));
 
 class SyntheticWebContents extends EventEmitter {
+  readonly id = 42;
   readonly window: any;
   readonly document: any;
   private readonly context: Context;
@@ -236,6 +244,7 @@ describe('credential-filled browser tool egress', () => {
   it('clears the credential-filled and scripted marks only on cross-document navigation', () => {
     const guard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
     guard.markCredentialFilled();
+    expect(guard.isCredentialFillTainted()).toBe(true);
     expect(guard.authorizeAgentJavaScript(false)).toBe('credential_filled');
 
     guard.clearForNewDocument();
@@ -246,7 +255,78 @@ describe('credential-filled browser tool egress', () => {
     expect(guard.isScriptedDocument()).toBe(true);
     webContents.navigate('http://example.test/next-document');
     expect(guard.isCredentialFilledDocument()).toBe(false);
+    expect(guard.isCredentialFillTainted()).toBe(true);
     expect(guard.isScriptedDocument()).toBe(false);
+  });
+
+  it('suppresses guest console message and source URL after a fill, including a redirect', () => {
+    const guard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
+    const logger = { log: vi.fn() };
+    new BrowserGuestConsoleForwarder(guard, logger).attach(webContents as any, TAB_ID);
+    guard.markCredentialFilled();
+    webContents.navigate('https://example.test/redirect?password=synthetic-secret-marker#token');
+    webContents.emit('console-message', {
+      level: 'error', message: 'validation rejected synthetic-secret-marker',
+      sourceId: 'https://example.test/app.js?password=synthetic-secret-marker', lineNumber: 7,
+    });
+
+    expect(JSON.stringify(logger.log.mock.calls)).not.toContain('synthetic-secret-marker');
+    expect(logger.log.mock.calls[0][0]).toContain('credential-filled-document-console-event-suppressed');
+  });
+
+  it('redacts tab-list and network URLs after redirects from credential-filled documents', async() => {
+    const caller = TabCaller.fromToolState({ metadata: { threadId: 'synthetic-browser-egress' } });
+    tabRegistry.open({ assetId: TAB_ID, url: webContents.getURL(), title: 'Sign in', origin: 'agent', caller });
+    const guard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
+    guard.markCredentialFilled();
+    webContents.navigate('https://example.test/redirect?password=synthetic-password-marker#auth-token');
+
+    const list = new ListTabsWorker(tabRegistry, { getWebContents: () => webContents } as any);
+    setToolState(list);
+    const listed = await (list as any)._validatedCall({});
+    expect(listed.responseString).toContain('Credential-filled page');
+    expect(listed.responseString).toContain('https://example.test');
+    expect(listed.responseString).not.toContain('/redirect');
+    expect(listed.responseString).not.toContain('synthetic-password-marker');
+    expect(listed.responseString).not.toContain('auth-token');
+
+    class NetworkEvent {
+      private readonly listeners = new Set<(details: any) => void>();
+      addListener = (listener: (details: any) => void) => this.listeners.add(listener);
+      removeListener = (listener: (details: any) => void) => this.listeners.delete(listener);
+      emit(details: any): void { for (const listener of this.listeners) listener(details); }
+    }
+    const completed = new NetworkEvent();
+    const failed = new NetworkEvent();
+    const monitor = new MonitorNetworkWorker(
+      () => ({ webRequest: { onCompleted: completed, onErrorOccurred: failed } }) as any,
+      { list: () => [{ assetId: TAB_ID }] } as any,
+      () => webContents as any,
+    );
+    setToolState(monitor);
+    vi.useFakeTimers();
+    try {
+      const pending = (monitor as any)._validatedCall({ action: 'capture', durationSeconds: 1 });
+      await Promise.resolve();
+      completed.emit({
+        webContentsId: webContents.id, url: 'https://example.test/submit?password=synthetic-password-marker#auth-token',
+        method: 'GET', statusCode: 200, type: 'main_frame',
+      });
+      failed.emit({
+        webContentsId: webContents.id, url: 'https://example.test/failed?password=synthetic-password-marker#auth-token',
+        method: 'GET', error: 'net::ERR_PRIVATE_DETAIL', type: 'main_frame',
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      const response = await pending;
+      expect(response.responseString).toContain('https://example.test');
+      expect(response.responseString).not.toContain('/submit');
+      expect(response.responseString).toContain('request_failed');
+      expect(response.responseString).not.toContain('synthetic-password-marker');
+      expect(response.responseString).not.toContain('auth-token');
+      expect(response.responseString).not.toContain('ERR_PRIVATE_DETAIL');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // risk: sign-in — changing a password input to text must not make it readable.

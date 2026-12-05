@@ -15,13 +15,19 @@ export type AgentJavaScriptDecision = 'allowed' | 'credential_filled' | 'passwor
  */
 export class CredentialFilledDocumentGuard {
   private credentialFilled = false;
+  /** Sticky for this WebContents: redirects can reflect credentials after the source document navigates. */
+  private credentialFillTaint = false;
   private scripted = false;
+  private documentGeneration = 0;
   private readonly eventTarget: {
     on?: (event: string, listener: () => void) => unknown;
     removeListener?: (event: string, listener: () => void) => unknown;
   };
 
-  private readonly onNavigate = (): void => this.clearForNewDocument();
+  private readonly onNavigate = (): void => {
+    this.documentGeneration++;
+    this.clearForNewDocument();
+  };
   private readonly onDestroyed = (): void => {
     this.clearForNewDocument();
     this.eventTarget.removeListener?.('did-navigate', this.onNavigate);
@@ -48,12 +54,22 @@ export class CredentialFilledDocumentGuard {
     return this.credentialFilled;
   }
 
+  /** Agent-visible URLs, logs and network events stay redacted after a credential-bearing navigation. */
+  isCredentialFillTainted(): boolean {
+    return this.credentialFillTaint;
+  }
+
   isScriptedDocument(): boolean {
     return this.scripted;
   }
 
+  getDocumentGeneration(): number {
+    return this.documentGeneration;
+  }
+
   markCredentialFilled(): void {
     this.credentialFilled = true;
+    this.credentialFillTaint = true;
   }
 
   /**

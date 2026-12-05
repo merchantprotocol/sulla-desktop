@@ -41,7 +41,7 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
 
       // Verify the account exists among the ones this agent may know about
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
-      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type, { agentContext: this.executionContext }), agentId, this.executionContext);
       const account = accounts.find(a => a.account_id === account_id);
 
       if (!account) {
@@ -53,7 +53,7 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
       }
 
       // The default is shared by every agent, so a website login limited to some agents can't be it.
-      if (account_type === 'website' && !await this.websiteAccounts.sharedWithEveryAgent(service, account_id)) {
+      if (account_type === 'website' && !await this.websiteAccounts.sharedWithEveryAgent(service, account_id, account.humanItem === true, this.executionContext)) {
         return {
           successBoolean: false,
           responseString: `Account "${ account_id }" is limited to specific agents, so it can't be the default website login. Pass its account_id to vault/autofill instead.`,

@@ -37,10 +37,15 @@ export class IsolatedWorldLoginFiller {
     private readonly worldId: number = VAULT_FILL_WORLD_ID,
   ) {}
 
-  async fill(target: IsolatedWorldFillTarget, savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials): Promise<IsolatedWorldFillOutcome> {
-    if (!this.frameStillMatches(target, savedSite)) return 'origin_changed';
+  async fill(
+    target: IsolatedWorldFillTarget,
+    savedSite: WebsiteLoginSiteParts,
+    credentials: WebsiteLoginFillCredentials,
+    humanItem = false,
+  ): Promise<IsolatedWorldFillOutcome> {
+    if (!this.frameStillMatches(target, savedSite, humanItem)) return 'origin_changed';
 
-    let code = this.buildScript(savedSite, credentials);
+    let code = this.buildScript(savedSite, credentials, humanItem);
     try {
       const outcome = await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code }], false);
       return outcome === 'filled' || outcome === 'origin_changed' || outcome === 'no_form' ? outcome : 'failed';
@@ -53,7 +58,7 @@ export class IsolatedWorldLoginFiller {
   }
 
   /** Both the committed URL and the main frame's security origin must match the saved site. */
-  private frameStillMatches(target: IsolatedWorldFillTarget, savedSite: WebsiteLoginSiteParts): boolean {
+  private frameStillMatches(target: IsolatedWorldFillTarget, savedSite: WebsiteLoginSiteParts, humanItem: boolean): boolean {
     try {
       const url = target.getURL();
       const frameOrigin = target.mainFrame?.origin;
@@ -61,8 +66,8 @@ export class IsolatedWorldLoginFiller {
       // This filler is only for plain-http pages; a page that went https uses the page-key path.
       return typeof frameOrigin === 'string' &&
         new URL(url).protocol === 'http:' &&
-        this.websiteLoginMetadata.matchesSite(saved, url) &&
-        this.websiteLoginMetadata.matchesSite(saved, frameOrigin);
+        (humanItem ? this.websiteLoginMetadata.matchesHumanLoginSite(saved, url) : this.websiteLoginMetadata.matchesSite(saved, url)) &&
+        (humanItem ? this.websiteLoginMetadata.matchesHumanLoginSite(saved, frameOrigin) : this.websiteLoginMetadata.matchesSite(saved, frameOrigin));
     } catch {
       return false;
     }
@@ -73,7 +78,7 @@ export class IsolatedWorldLoginFiller {
    * window.sullaBridge (the page world can replace it while context isolation is off).
    * Field detection mirrors GuestBridgePreload.detectLoginForm.
    */
-  private buildScript(savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials): string {
+  private buildScript(savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials, humanItem: boolean): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const payload = JSON.stringify({ username: credentials.username, password: credentials.password });
     return `
@@ -83,7 +88,7 @@ export class IsolatedWorldLoginFiller {
         var credentials = ${ payload };
         try {
           if (location.protocol !== 'http:' ||
-              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port })) return 'origin_changed';
+              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port }, ${ humanItem })) return 'origin_changed';
           var isVisible = function(el) {
             if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
             var style = getComputedStyle(el);
@@ -139,4 +144,5 @@ export class IsolatedWorldLoginFiller {
       })();
     `;
   }
+
 }
