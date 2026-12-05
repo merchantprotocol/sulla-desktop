@@ -192,6 +192,48 @@ describe('BrowserTabViewManager window ownership', () => {
     }
   });
 
+  it('emits only origin and a fixed title to renderer history after credential-filled navigation (V15)', () => {
+    const send = vi.fn();
+    const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send } };
+    const webContents = Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      setWindowOpenHandler: vi.fn(),
+      getURL: vi.fn(() => 'https://example.test/login'),
+      getTitle: vi.fn(() => 'Sign in'),
+      isLoading: () => false,
+      navigationHistory: { canGoBack: () => true, canGoForward: () => false },
+    });
+    const view = { webContents };
+    const manager = managerWith('credential-history', view, owner);
+    manager.faviconUrls = new Map();
+    manager.failedUrls = new Map();
+    manager.attachListeners('credential-history', view);
+
+    webContents.emit('page-title-updated');
+    expect(send).toHaveBeenLastCalledWith('browser-tab-view:state-update', expect.objectContaining({
+      url: 'https://example.test/login', title: 'Sign in',
+    }));
+    send.mockClear();
+
+    const guard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
+    guard.markCredentialFilled();
+    webContents.getURL.mockReturnValue('https://example.test/redirect?token=synthetic-history-marker#result');
+    webContents.getTitle.mockReturnValue('title: synthetic-history-marker');
+    webContents.emit('did-navigate');
+    expect(guard.isCredentialFilledDocument()).toBe(false);
+    webContents.emit('page-title-updated');
+    webContents.emit('did-navigate-in-page');
+
+    expect(send).toHaveBeenCalledTimes(3);
+    for (const [channel, state] of send.mock.calls) {
+      expect(channel).toBe('browser-tab-view:state-update');
+      expect(state).toEqual({
+        tabId: 'credential-history', url: 'https://example.test', title: 'Credential-filled page',
+        canGoBack: true, canGoForward: false, isLoading: false,
+      });
+    }
+  });
+
   it('propagates credential sensitivity into nested popups and suppresses their URL and console logs (N13)', () => {
     const owner = ownerWindow(45);
     const parentContents = new EventEmitter() as any;

@@ -1681,30 +1681,23 @@ export class BrowserTabViewManager {
         ? this.failedUrls.get(tabId)!
         : currentUrl;
 
-      // Update the main-process registry — it fans out to subscribers via
-      // its own onChange event. Eliminates the direct renderer IPC path
-      // and the associated "Render frame was disposed" races.
-      tabRegistry.updateMeta(tabId, {
-        url:       CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()
-          ? this.safeFilledUrl(displayUrl)
-          : displayUrl,
-        title:     CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()
-          ? 'Credential-filled page'
-          : wc.getTitle(),
+      // Both consumers can persist metadata. Project sensitive state once,
+      // before sending it to either the registry or the address bar.
+      const tainted = credentialGuard.isCredentialFillTainted();
+      const meta = {
+        url:       tainted ? this.safeFilledUrl(displayUrl) : displayUrl,
+        title:     tainted ? 'Credential-filled page' : wc.getTitle(),
         isLoading: wc.isLoading(),
-      });
+      };
 
-      // Still send the full navigation state to the main window for the
-      // address bar chrome (handles back/forward state which is not in
-      // the registry shape).
+      tabRegistry.updateMeta(tabId, meta);
+
       const owner = currentOwner();
       if (owner) safeSend(owner.webContents, 'browser-tab-view:state-update', {
         tabId,
-        url:          displayUrl,
-        title:        wc.getTitle(),
+        ...meta,
         canGoBack:    wc.navigationHistory.canGoBack(),
         canGoForward: wc.navigationHistory.canGoForward(),
-        isLoading:    wc.isLoading(),
       });
     };
 
