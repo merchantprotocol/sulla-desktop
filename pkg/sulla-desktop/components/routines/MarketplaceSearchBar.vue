@@ -17,7 +17,7 @@
     /><path d="m16.5 16.5 4 4" /></svg><input
       :value="query"
       type="search"
-      placeholder="Search use cases…"
+      placeholder="Search abilities…"
       @input="$emit('update:query', ($event.target as HTMLInputElement).value)"
     ><button
       class="filter-trigger"

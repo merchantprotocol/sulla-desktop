@@ -113,6 +113,9 @@ const overlay = new TeamsEditOverlay(session);
 const defaultDirectory = new TeamsPageDirectory(
   options => ipcRenderer.invoke('agent-definitions:list', options),
   () => ipcRenderer.invoke(MODEL_ROUTING_IPC.get),
+  // The Teams projection includes the current runtime route; the editor's selection comes from the
+  // definition plus shared routing settings, so read the same definition shape used by Agents.
+  () => ipcRenderer.invoke('agent-definitions:list', { strict: true }),
 );
 const snapshot = shallowRef<TeamsPageSnapshot>();
 const index = computed(() => new TeamsPageIndex(snapshot.value ? overlay.preview(snapshot.value) : []));

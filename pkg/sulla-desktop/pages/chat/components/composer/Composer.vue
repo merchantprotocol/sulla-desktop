@@ -136,7 +136,7 @@
           </div>
           <div v-if="useCases.open.value" class="usecase-strip">
             <div class="usecase-strip-hd">
-              <span class="usecase-lbl">Use cases</span>
+              <span class="usecase-lbl">Abilities</span>
               <span>{{ useCases.strip.items.length }} {{ useCases.strip.items.length === 1 ? 'match' : 'matches' }}</span>
               <span class="usecase-sp" />
               <span v-if="useCases.strip.latencyMs" class="usecase-lat">{{ useCases.strip.latencyMs }} ms</span>
@@ -149,7 +149,7 @@
             </div>
             <ul
               id="usecase-list"
-              class="usecase-list" role="listbox" aria-label="Suggested use cases" @mousedown.prevent
+              class="usecase-list" role="listbox" aria-label="Suggested abilities" @mousedown.prevent
             >
               <li
                 v-for="(item, index) in useCases.strip.items"

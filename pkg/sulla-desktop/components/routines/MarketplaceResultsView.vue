@@ -21,7 +21,7 @@
       class="mobile-scrim"
       role="dialog"
       aria-modal="true"
-      aria-label="Search and filter use cases"
+      aria-label="Search and filter abilities"
       tabindex="-1"
       @click.self="filtersOpen = false"
       @keydown.esc.stop.prevent="filtersOpen = false"
@@ -49,7 +49,7 @@
     />
     <main class="main">
       <header class="heading">
-        <div class="title-block"><button class="back" type="button" @click="emit('close')">Back to marketplace</button><h1>{{ title }}</h1><p>{{ rows.length }} use cases · {{ videoCount }} with video</p></div>
+        <div class="title-block"><button class="back" type="button" @click="emit('close')">Back to marketplace</button><h1>{{ title }}</h1><p>{{ rows.length }} {{ rows.length === 1 ? 'ability' : 'abilities' }} · {{ videoCount }} with video</p></div>
         <div class="tools">
           <label class="sort">Sort <select
             :value="state.sort"
@@ -111,7 +111,7 @@
         v-else-if="rows.length === 0"
         class="empty"
       >
-        <h2>No use cases found</h2><p>Try changing your search or filters.</p><button
+        <h2>No abilities found</h2><p>Try changing your search or filters.</p><button
           type="button"
           @click="clearAll"
         >
@@ -166,7 +166,7 @@ watch(filtersOpen, async open => {
   }
 });
 let mediaQuery: MediaQueryList | undefined;
-const title = computed(() => props.state.topics.length === 1 ? props.facets.find(f => f.key === 'topics')?.options.find(o => o.value === props.state.topics[0])?.label || props.state.topics[0] : props.state.kinds.length === 1 ? props.facets.find(f => f.key === 'kinds')?.options.find(o => o.value === props.state.kinds[0])?.label || props.state.kinds[0] : props.state.q.trim() ? `Results for “${ props.state.q.trim() }”` : 'All use cases');
+const title = computed(() => props.state.topics.length === 1 ? props.facets.find(f => f.key === 'topics')?.options.find(o => o.value === props.state.topics[0])?.label || props.state.topics[0] : props.state.kinds.length === 1 ? props.facets.find(f => f.key === 'kinds')?.options.find(o => o.value === props.state.kinds[0])?.label || props.state.kinds[0] : props.state.q.trim() ? `Results for “${ props.state.q.trim() }”` : 'All abilities');
 const videoCount = computed(() => props.rows.filter(row => Boolean(row.video_url) || row.hero_media?.type === 'video').length);
 const selectedPills = computed(() => props.facets.flatMap(facet => (props.state[facet.key as 'topics' | 'kinds' | 'media' | 'price' | 'length' | 'apps' | 'approval'] ?? []).map(value => ({ key: facet.key, value, label: facet.options.find(option => option.value === value)?.label || value }))));
 function statusFor(row: MarketplaceBrowseRow) { if (props.installingId === row.id) return 'installing'; return props.installState?.(row) ?? '' }

@@ -50,7 +50,7 @@
           v-if="topicValue"
           type="button"
           class="chip"
-          :aria-label="`Show all ${topicValue} use cases`"
+          :aria-label="`Show all ${topicValue} abilities`"
           @click="emit('filter', 'topic', topicValue)"
         >
           {{ topicValue }}

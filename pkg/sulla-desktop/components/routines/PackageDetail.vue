@@ -7,7 +7,7 @@
 <template>
   <div class="detail-page">
     <button class="button ghost back" @click="$emit('close')">
-      <UseCaseIcon name="back" /> All use cases
+      <UseCaseIcon name="back" /> All abilities
     </button>
 
     <section class="card hero">

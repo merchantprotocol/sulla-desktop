@@ -303,28 +303,35 @@ export function choiceLabel(choice: AgentModelChoice | null | undefined, state?:
   return `${ providerName(state, choice.provider) } · ${ choice.model }`;
 }
 
-export interface ChoiceResolution { model?: string; text: string; warn?: boolean }
+export interface ChoiceResolution {
+  model?: string;
+  provider?: string;
+  /** Availability of the selected route, separate from the warning copy (a healthy pin still warns about no fallback). */
+  availability: 'ready' | 'waiting' | 'unavailable';
+  text: string;
+  warn?: boolean;
+}
 
 /** What an agent's Model setting resolves to right now ("Right now: <model> through …"). */
 export function resolveChoice(state: ModelRoutingState, choice: AgentModelChoice, now = Date.now()): ChoiceResolution {
   if (choice.mode === 'pin') {
     const name = providerName(state, choice.provider); const p = findProvider(state, choice.provider);
-    if (!p?.connected) return { text: `${ name } isn’t connected. A pinned agent doesn’t fall back, so it can’t run.`, warn: true };
+    if (!p?.connected) return { model: choice.model, provider: choice.provider, availability: 'unavailable', text: `${ name } isn’t connected. A pinned agent doesn’t fall back, so it can’t run.`, warn: true };
     const a = availability(state, choice.provider, now);
-    if (a.kind === 'cool') return { text: `${ name } is cooling down until ${ formatClock(p.coolingUntil) }. A pinned agent doesn’t fall back, so this agent waits until then.`, warn: true };
-    if (a.kind === 'err') return { text: `${ name }: ${ a.why }. A pinned agent doesn’t fall back.`, warn: true };
-    return { text: `A pinned agent doesn’t fall back. If ${ name } hits its limit, this agent waits until it resets.`, warn: true };
+    if (a.kind === 'cool') return { model: choice.model, provider: choice.provider, availability: 'waiting', text: `${ name } is cooling down until ${ formatClock(p.coolingUntil) }. A pinned agent doesn’t fall back, so this agent waits until then.`, warn: true };
+    if (!a.ok) return { model: choice.model, provider: choice.provider, availability: 'unavailable', text: `${ name }: ${ a.why ?? 'Unavailable' }. A pinned agent doesn’t fall back.`, warn: true };
+    return { model: choice.model, provider: choice.provider, availability: 'ready', text: `A pinned agent doesn’t fall back. If ${ name } hits its limit, this agent waits until it resets.`, warn: true };
   }
   if (choice.mode === 'list') {
     const t = traceRoute(state, 'agents', now);
-    if (t.chosen?.model) return { model: t.chosen.model.model, text: `through ${ providerName(state, t.chosen.row.provider) } (Agents row ${ t.chosen.index + 1 }, ${ CLASS_LABELS[t.chosen.row.class] })` };
-    if (t.waits.length) return { text: `waiting for ${ providerName(state, t.waits[0].row.provider) } at ${ formatClock(findProvider(state, t.waits[0].row.provider)?.coolingUntil) }`, warn: true };
-    return { text: 'nothing in the Agents list can run', warn: true };
+    if (t.chosen?.model) return { model: t.chosen.model.model, provider: t.chosen.row.provider, availability: 'ready', text: `through ${ providerName(state, t.chosen.row.provider) } (Agents row ${ t.chosen.index + 1 }, ${ CLASS_LABELS[t.chosen.row.class] })` };
+    if (t.waits.length) return { availability: 'waiting', text: `waiting for ${ providerName(state, t.waits[0].row.provider) } at ${ formatClock(findProvider(state, t.waits[0].row.provider)?.coolingUntil) }`, warn: true };
+    return { availability: 'unavailable', text: 'nothing in the Agents list can run', warn: true };
   }
   const t = traceClass(state, choice.class, now);
-  if (t.chosen) return { model: t.chosen.model, text: `through ${ providerName(state, t.chosen.provider) }${ t.via ? ` (${ CLASS_LABELS[choice.class] } is empty, so it uses ${ CLASS_LABELS[t.via] })` : '' }` };
-  if (t.waits.length) return { text: `waiting for ${ providerName(state, t.waits[0].provider) } at ${ formatClock(findProvider(state, t.waits[0].provider)?.coolingUntil) }`, warn: true };
-  return { text: `no model in ${ CLASS_LABELS[choice.class] } can run`, warn: true };
+  if (t.chosen) return { model: t.chosen.model, provider: t.chosen.provider, availability: 'ready', text: `through ${ providerName(state, t.chosen.provider) }${ t.via ? ` (${ CLASS_LABELS[choice.class] } is empty, so it uses ${ CLASS_LABELS[t.via] })` : '' }` };
+  if (t.waits.length) return { availability: 'waiting', text: `waiting for ${ providerName(state, t.waits[0].provider) } at ${ formatClock(findProvider(state, t.waits[0].provider)?.coolingUntil) }`, warn: true };
+  return { availability: 'unavailable', text: `no model in ${ CLASS_LABELS[choice.class] } can run`, warn: true };
 }
 
 // ── Reset links ───────────────────────────────────────────────────────────
