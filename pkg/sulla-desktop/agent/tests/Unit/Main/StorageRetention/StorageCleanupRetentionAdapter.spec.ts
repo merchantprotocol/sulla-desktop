@@ -85,7 +85,7 @@ describe('StorageCleanupRetentionAdapter', () => {
       createdAt: NOW.toISOString(),
       expiresAt: new Date(NOW.getTime() + 60_000).toISOString(),
       selectedTargetIds: ['target-1'],
-      targets: [{ id: 'target-1', path: SENSITIVE_PATH }],
+      targets: [{ id: 'target-1', path: SENSITIVE_PATH, source: 'agent' }],
       blocked: [],
       estimatedRecoverableBytes: 300,
     } as unknown as StorageCleanupPlan;
