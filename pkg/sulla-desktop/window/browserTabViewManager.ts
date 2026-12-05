@@ -1303,8 +1303,8 @@ export class BrowserTabViewManager {
       const matches = (await this.vaultAccountsByOrigin()).get(origin) ?? [];
       if (matches.length === 0 || trustedFrameOrigin(frame) !== origin) return;
       frame.executeJavaScript(`window.__sullaVaultSetAccounts && window.__sullaVaultSetAccounts(${ JSON.stringify(matches) });`).catch(() => {});
-    } catch (err) {
-      console.error('[BrowserTabView] sendVaultMatchesToFrame error:', err);
+    } catch {
+      console.error('[BrowserTabView] vault-match-delivery-failed');
     }
   }
 
@@ -1347,9 +1347,9 @@ export class BrowserTabViewManager {
       await service.setAccountLabel('website', accountId, `${ label } (${ username })`);
       await service.setConnectionStatus('website', true, accountId);
       this.invalidateVaultIndex();
-      console.log(`[BrowserTabView] Vault credential saved: ${ label } (${ username })`);
-    } catch (err) {
-      console.error('[BrowserTabView] saveVaultCredential error:', err);
+      console.log('[BrowserTabView] vault-credential-saved');
+    } catch {
+      console.error('[BrowserTabView] vault-credential-save-failed');
     }
   }
 
@@ -1369,9 +1369,9 @@ export class BrowserTabViewManager {
         value:          password,
       });
       this.invalidateVaultIndex();
-      console.log(`[BrowserTabView] Vault password updated for account: ${ accountId }`);
-    } catch (err) {
-      console.error('[BrowserTabView] updateVaultPassword error:', err);
+      console.log('[BrowserTabView] vault-password-updated');
+    } catch {
+      console.error('[BrowserTabView] vault-password-update-failed');
     }
   }
 
@@ -1412,7 +1412,7 @@ export class BrowserTabViewManager {
         const savedPassword = await service.getIntegrationValue('website', 'password', acct.account_id);
         if (savedPassword?.value === password) {
           // Exact match — already saved, don't show toast
-          console.log(`[BrowserTabView] Credential already saved for ${ username } @ ${ origin }`);
+          console.log('[BrowserTabView] vault-credential-already-saved');
           return;
         }
 
@@ -1437,8 +1437,8 @@ export class BrowserTabViewManager {
         origin, username, password, timer, pageTitle, frame,
       });
       this.pushSaveToastToPage(tabId, false);
-    } catch (err) {
-      console.error('[BrowserTabView] setPendingCredentials check failed:', err);
+    } catch {
+      console.error('[BrowserTabView] vault-credential-check-failed');
       // Fallback: show save toast anyway
       const timer = setTimeout(() => this.clearPendingCredentials(tabId), 90_000);
       this.pendingCredentials.set(tabId, {
@@ -1492,7 +1492,7 @@ export class BrowserTabViewManager {
       if (!origin) return;
       const allowed = ((await this.vaultAccountsByOrigin()).get(origin) ?? []).some(a => a.accountId === accountId);
       if (!allowed) {
-        console.warn(`[BrowserTabView] Refused vault autofill tabId=${ tabId }: account is not saved for ${ origin }`);
+        console.warn('[BrowserTabView] vault-autofill-origin-mismatch');
 
         return;
       }
@@ -1543,9 +1543,9 @@ export class BrowserTabViewManager {
         })();
       `;
       frame.executeJavaScript(script, true).catch(() => {});
-      console.log(`[BrowserTabView] Vault autofill executed for ${ accountId }`);
-    } catch (err) {
-      console.error('[BrowserTabView] autofillVaultCredential error:', err);
+      console.log('[BrowserTabView] vault-autofill-executed');
+    } catch {
+      console.error('[BrowserTabView] vault-autofill-failed');
     }
   }
 

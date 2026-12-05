@@ -8,6 +8,16 @@ import { clipboard, WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
+const loginStorage = vi.hoisted(() => ({
+  initialize: vi.fn(),
+  setFormValues: vi.fn(),
+  setAccountLabel: vi.fn(),
+  setConnectionStatus: vi.fn(),
+  getAccounts: vi.fn(),
+  getIntegrationValue: vi.fn(),
+}));
+vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => loginStorage }));
+
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: (sender: { owner?: unknown }) => sender.owner ?? null }));
 vi.mock('@pkg/main/eventLoopLagMonitor', () => ({ eventLoopLagMonitor: { start: vi.fn() } }));
 vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }));
@@ -378,6 +388,35 @@ describe('BrowserTabViewManager window ownership', () => {
       expect(JSON.stringify(warn.mock.calls)).not.toContain(marker);
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it('never logs the synthetic username, label or origin when saving or detecting a duplicate login', async() => {
+    const origin = 'https://synthetic-private-login.test';
+    const username = 'synthetic-private-username';
+    const label = 'synthetic-private-label';
+    const password = 'synthetic-password';
+    const manager = managerWith('login', {}, ownerWindow(47));
+    manager.pendingCredentials = new Map();
+    manager.loginVault = { available: () => true };
+    manager.pushSaveToastToPage = vi.fn();
+    loginStorage.getAccounts.mockResolvedValue([{ account_id: 'synthetic' }]);
+    const saved: Record<string, string> = { website_url: origin, username, password };
+    loginStorage.getIntegrationValue.mockImplementation(async(_type: string, property: string) => ({
+      value: saved[property],
+    }));
+    const log = vi.spyOn(Logging.sulla, 'log').mockImplementation(() => {});
+    try {
+      await manager.saveVaultCredential(origin, username, password, label);
+      await manager.setPendingCredentials('login', origin, username, password, label);
+
+      expect(loginStorage.setFormValues).toHaveBeenCalled();
+      expect(manager.pushSaveToastToPage).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(log.mock.calls)).not.toMatch(/synthetic-private/);
+    } finally {
+      manager.clearPendingCredentials('login');
+      log.mockRestore();
     }
   });
 
