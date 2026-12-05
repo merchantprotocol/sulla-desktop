@@ -2,11 +2,12 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { runInNewContext } from 'node:vm';
+import { createContext, runInContext, runInNewContext, type Context } from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { TextDecoder, TextEncoder } from 'node:util';
 
+import { parseHTML } from 'linkedom';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn() }));
@@ -50,6 +51,7 @@ import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill'
 import { VaultListWorker } from '../../../tools/integrations/vault_list';
 import { IntegrationGetCredentialsWorker } from '../../../tools/integrations/vault_read_secrets';
 import { ListIntegrationAccountsWorker } from '../../../tools/integrations/list_vault_accounts';
+import { VAULT_FILL_WORLD_ID } from '../../../../main/startup/IsolatedWorldLoginFiller';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { TabCaller } from '../../../../main/browserTabs/TabCaller';
 import { tabRegistry } from '../../../../main/browserTabs/TabRegistry';
@@ -293,48 +295,33 @@ function consoleLinkedLogin(accountId: string, agentPolicy: LoginPolicy): VaultI
   return editor.payload() as VaultItemPlaintext;
 }
 
-class SyntheticIsolatedLoginForm {
-  constructor(private readonly filledFields: { username: string; password: string }, private readonly pageUrl: string) {}
-
-  run(code: string): unknown {
-    const fields = this.filledFields;
-    const form = { querySelectorAll: () => inputs };
-    class SyntheticInput {
-      constructor(readonly type: string, readonly name: string) {}
-      get value(): string { return this.name === 'email' ? fields.username : fields.password; }
-      set value(next: string) { if (this.name === 'email') fields.username = next; else fields.password = next; }
-      getAttribute(): string { return ''; }
-      setAttribute(): void {}
-      closest() { return form; }
-      getClientRects(): unknown[] { return [{}]; }
-      dispatchEvent(): boolean { return true; }
-    }
-    const inputs = [new SyntheticInput('email', 'email'), new SyntheticInput('password', 'password')];
-    const location = new URL(this.pageUrl);
-    return runInNewContext(code, {
-      location: { protocol: location.protocol, hostname: location.hostname, port: location.port },
-      document: form,
-      HTMLInputElement: SyntheticInput,
-      Event: class { constructor(readonly type: string) {} },
-      getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
-    });
-  }
-}
-
 /** Synthetic browser edge: credentials reach the same marked fields as the real isolated-world tab. */
 class SyntheticTabViewManager {
   readonly scripts: string[] = [];
   readonly isolatedScripts: string[] = [];
-  readonly filledFields = { username: '', password: '' };
   continueClicked = false;
-  private readonly isolatedForm: SyntheticIsolatedLoginForm;
+  private readonly usernameInput: HTMLInputElement;
+  private readonly passwordInput: HTMLInputElement;
   private readonly pageWindow: Record<string, any>;
   private readonly webContents: any;
 
   constructor(private readonly url: string) {
     const location = new URL(url);
-    this.isolatedForm = new SyntheticIsolatedLoginForm(this.filledFields, url);
+    const { document, window } = parseHTML(`<html><body><form>
+      <input id="username" name="email" type="email">
+      <input id="password" name="password" type="password">
+      <button type="button">Continue</button>
+    </form></body></html>`);
+    this.usernameInput = document.querySelector<HTMLInputElement>('#username')!;
+    this.passwordInput = document.querySelector<HTMLInputElement>('#password')!;
+    for (const element of document.querySelectorAll('input, button')) {
+      // Linkedom doesn't lay out elements; all controls on this fixture are visible.
+      Object.assign(element, { getClientRects: () => [{ width: 120, height: 24 }] });
+    }
+    document.querySelector('button')!.addEventListener('click', () => { this.continueClicked = true; });
+    const isolatedContexts = new Map<number, Context>();
     this.pageWindow = {
+      document,
       crypto: location.protocol === 'https:' ? webcrypto : {},
       atob: globalThis.atob,
       URL,
@@ -349,19 +336,14 @@ class SyntheticTabViewManager {
         detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
         markCredentialField: () => true,
         setValue: (handle: string, value: string) => {
-          if (handle === 'username') this.filledFields.username = value;
-          if (handle === 'password') this.filledFields.password = value;
+          if (handle === 'username') this.usernameInput.value = value;
+          if (handle === 'password') this.passwordInput.value = value;
           return true;
         },
         getActionableMarkdown: () => '# Page — Sign in\n## Buttons\n- **@btn-continue** "Continue" (enabled)',
         getPageText: (redactAllFields: boolean) => redactAllFields
           ? 'Email: [hidden]\nPassword: [hidden]\nContinue'
           : `Email: ${ this.filledFields.username }\nPassword: ${ this.filledFields.password }\nContinue`,
-        click: (handle: string) => {
-          if (handle !== '@btn-continue') return false;
-          this.continueClicked = true;
-          return true;
-        },
         getFormValues: () => ({ email: this.filledFields.username, password: this.filledFields.password }),
       },
       __sulla: {
@@ -377,11 +359,25 @@ class SyntheticTabViewManager {
       getURL: () => this.url,
       mainFrame: { origin: location.origin },
       executeJavaScript: async(code: string) => runInNewContext(code, { window: this.pageWindow, TextDecoder, TextEncoder, URL }),
-      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
-        this.isolatedScripts.push(scripts[0]?.code ?? '');
-        return this.isolatedForm.run(scripts[0]?.code ?? '');
+      executeJavaScriptInIsolatedWorld: async(worldId: number, scripts: Array<{ code: string }>) => {
+        const code = scripts[0]?.code ?? 'undefined';
+        if (worldId === VAULT_FILL_WORLD_ID) this.isolatedScripts.push(code);
+        let context = isolatedContexts.get(worldId);
+        if (!context) {
+          const world = {
+            document, location, HTMLInputElement: window.HTMLInputElement, Event: window.Event,
+            getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+          };
+          context = createContext(Object.assign(world, { window: world }));
+          isolatedContexts.set(worldId, context);
+        }
+        return runInContext(code, context);
       },
     });
+  }
+
+  get filledFields() {
+    return { username: this.usernameInput.value, password: this.passwordInput.value };
   }
 
   currentUrl(): string { return this.url; }
@@ -604,12 +600,16 @@ describe.sequential('human-created website Login agent access with real vault cr
     const snapshotWorker = new GetPageSnapshotWorker();
     snapshotWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
     const snapshot = await withinDeadline((snapshotWorker as any)._validatedCall({ assetId, mode: 'dehydrated' }));
+    const snapshotBody: string = snapshot.responseString;
+    const handle = snapshotBody.match(/^button (@btn-\d+) "Continue"$/m)?.[1];
+    expect(handle, 'snapshot should expose a Continue control').toBeDefined();
+    expect(snapshotBody.split('\n').filter(line => line === 'field [hidden]')).toHaveLength(2);
     const textWorker = new GetPageTextWorker();
     textWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
     const text = await withinDeadline((textWorker as any)._validatedCall({ assetId }));
     const clickWorker = new ClickElementWorker();
     clickWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
-    const click = await withinDeadline((clickWorker as any)._validatedCall({ assetId, handle: '@btn-continue' }));
+    const click = await withinDeadline((clickWorker as any)._validatedCall({ assetId, handle }));
     const formWorker = new GetFormValuesWorker();
     formWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
     const form = await withinDeadline((formWorker as any)._validatedCall({ assetId }));
@@ -617,7 +617,6 @@ describe.sequential('human-created website Login agent access with real vault cr
 
     expect(JSON.stringify({ snapshot, text, click, form })).not.toContain(HUMAN_USERNAME);
     expect(JSON.stringify({ snapshot, text, click, form })).not.toContain(HUMAN_PASSWORD);
-    expect(snapshot.responseString).toContain('[hidden]');
     expect(click.successBoolean).toBe(true);
     expect(tabs.continueClicked).toBe(true);
     expect(form).toMatchObject({ successBoolean: false, responseString: expect.stringContaining('Form values are unavailable on a vault-filled page.') });
