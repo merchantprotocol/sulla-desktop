@@ -442,6 +442,7 @@ export class Graph<TState = BaseThreadState> {
         },
         parentId,
       });
+      this.recordTurnTrace(state as TState, 'turn_started', 'started', 'root_turn');
       // Log the initial user message if present
       const msgs = (state as any).messages;
       if (Array.isArray(msgs) && msgs.length > 0) {
@@ -506,10 +507,11 @@ export class Graph<TState = BaseThreadState> {
       // Restore reentry flag on error path
       (state as any).metadata._isPlaybookReentry = prevReentryFlag;
 
-      if (this.recordAbort(error, convId, isReentry, abort)) throw error;
+      if (this.recordAbort(error, convId, isReentry, abort, state)) throw error;
       if (convId) {
         getConversationLogger().logGraphCompleted(convId, 'failed', { error: error?.message || String(error) });
       }
+      this.recordTurnTrace(state, 'turn_failed', 'failed', 'root_turn');
       // A failed turn is still a finished turn. Mark it complete and tell
       // the chat, or the thread looks "running" forever and its heartbeat
       // never fires to wake it back up.
@@ -539,7 +541,8 @@ export class Graph<TState = BaseThreadState> {
         throwIfAborted(signal, 'Graph execution aborted');
       } catch (error) {
         (state as any).metadata._isPlaybookReentry = prevReentryFlag;
-        if (this.recordAbort(error, convId, isReentry, abort)) throw error;
+        if (this.recordAbort(error, convId, isReentry, abort, state)) throw error;
+        if (!isContainerLifecycleLost(error)) this.recordTurnTrace(state, 'turn_failed', 'failed', 'root_turn');
         if (!isContainerLifecycleLost(error)) this.finishFailedRun(state);
         throw error;
       }
@@ -551,6 +554,7 @@ export class Graph<TState = BaseThreadState> {
       const finalStatus = (state as any).metadata.maxIterationsReached
         ? 'max_iterations'
         : (state as any).metadata.stopReason === 'max_loops' ? 'max_loops' : 'completed';
+      this.recordTurnTrace(state as TState, 'turn_completed', 'completed', 'root_turn', finalStatus === 'completed');
       convLogger.logGraphCompleted(convId, finalStatus, {
         iterations:  (state as any).metadata.iterations,
         agentStatus: (state as any).metadata.agent?.status,
@@ -577,13 +581,41 @@ export class Graph<TState = BaseThreadState> {
     return state;
   }
 
-  private recordAbort(error: unknown, convId: string | undefined, isReentry: boolean, abort: AbortService | AbortSignal | undefined): boolean {
+  private recordAbort(error: unknown, convId: string | undefined, isReentry: boolean, abort: AbortService | AbortSignal | undefined, state?: TState): boolean {
     if ((error as { name?: string } | null)?.name !== 'AbortError') return false;
-    if (convId && !isReentry) {
+    if (!isReentry) {
       const stopped = !isAbortSignal(abort) && abort?.explicitlyStopped;
-      getConversationLogger().logGraphAborted(convId, stopped ? 'stopped' : 'interrupted');
+      if (state) this.recordTurnTrace(state, stopped ? 'turn_stopped' : 'turn_failed', stopped ? 'stopped' : 'unknown', stopped ? 'backend_stop' : 'unknown');
+      if (convId) getConversationLogger().logGraphAborted(convId, stopped ? 'stopped' : 'interrupted');
     }
     return true;
+  }
+
+  private recordTurnTrace(
+    state: TState,
+    phase: 'turn_started' | 'turn_completed' | 'turn_failed' | 'turn_stopped',
+    status: 'started' | 'completed' | 'failed' | 'stopped' | 'unknown',
+    source: 'root_turn' | 'backend_stop' | 'unknown',
+    success?: boolean,
+  ): void {
+    const metadata = (state as any)?.metadata;
+    const threadId = typeof metadata?.conversationId === 'string' ? metadata.conversationId
+      : typeof metadata?.threadId === 'string' ? metadata.threadId : undefined;
+    if (!threadId) return;
+    const runId = typeof metadata.runId === 'string' ? metadata.runId : undefined;
+    const clientRunId = metadata.isSubAgent === true ? undefined
+      : typeof metadata.clientRunId === 'string' ? metadata.clientRunId : undefined;
+    const now = Date.now();
+    const lastActivityAt = typeof metadata.lastActivityMs === 'number' && Number.isFinite(metadata.lastActivityMs) && metadata.lastActivityMs > 0
+      ? metadata.lastActivityMs : undefined;
+    try {
+      getConversationLogger().recordChatStallTrace({
+        threadId, ...(runId ? { runId } : {}), ...(clientRunId ? { clientRunId } : {}),
+        phase, status, source, activitySource: 'unknown', at: now,
+        ...(success !== undefined ? { success } : {}),
+        ...(lastActivityAt ? { lastActivityAt, quietMs: Math.max(0, now - lastActivityAt) } : {}),
+      }, runId);
+    } catch { /* diagnostics must never change graph execution */ }
   }
 
   /**

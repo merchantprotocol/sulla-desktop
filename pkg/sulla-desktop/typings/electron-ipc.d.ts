@@ -218,6 +218,8 @@ export interface IpcMainEvents {
   /** Content-free renderer send timing. */
   'send-hop:log': (payload: { threadId: string; messageCount: number; route?: 'injected' | 'queued' | 'sent_fresh'; marks: Record<string, number> }) => void;
   'human-send-wait:enqueued': (payload: { sendId: string; threadId: string; route: 'steer' | 'new_turn' | 'idle'; path?: 'injected' | 'queued' | 'sent_fresh'; enqueuedAtMs: number }) => void;
+  /** Allowlisted, payload-free chat stall trace; main validates every field before writing. */
+  'chat-stall-trace:record': (payload: unknown) => void;
   // #endregion
 
   // #region Routine menu context (renderer → main)

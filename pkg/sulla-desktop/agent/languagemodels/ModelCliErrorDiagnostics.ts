@@ -49,6 +49,61 @@ export interface ModelCliDiagnosticRecord {
   resetAfterSeconds?: number;
 }
 
+export type ModelCliLifecycleTracePhase =
+  | 'process_started'
+  | 'runtime_exec_started'
+  | 'model_activity'
+  | 'retrying'
+  | 'process_exit'
+  | 'runtime_exec_exit'
+  | 'turn_stopped'
+  | 'turn_failed'
+  | 'timeout';
+
+export interface ModelCliLifecycleTraceRecord {
+  threadId: string;
+  runId?: string;
+  clientRunId?: string;
+  provider: ModelCliId;
+  phase: ModelCliLifecycleTracePhase;
+  source: 'cli_output' | 'runtime_exec' | 'unknown';
+  status?: 'started' | 'completed' | 'failed' | 'stopped' | 'timeout' | 'unknown';
+  success?: boolean;
+  at: number;
+}
+
+export interface ModelCliLifecycleTraceWriter {
+  record(record: ModelCliLifecycleTraceRecord): void;
+}
+
+export interface ModelCliLifecycleTraceLogger {
+  recordChatStallTrace?: (input: ModelCliLifecycleTraceRecord, resolvedRunId?: unknown) => unknown;
+}
+
+/**
+ * Optional bridge into ChatStallTraceRecorder. The recorder hashes all ids
+ * before it persists the event; until the trace feature is present this stays
+ * a no-op rather than falling back to a second logging format.
+ */
+export class ConversationLoggerModelCliLifecycleTraceWriter implements ModelCliLifecycleTraceWriter {
+  constructor(
+    private readonly resolveLogger: () => ModelCliLifecycleTraceLogger = () => {
+      const { getConversationLogger } = require('../services/ConversationLogger');
+      return getConversationLogger() as unknown as ModelCliLifecycleTraceLogger;
+    },
+  ) {}
+
+  record(record: ModelCliLifecycleTraceRecord): void {
+    try {
+      const logger = this.resolveLogger();
+      if (typeof logger.recordChatStallTrace !== 'function') return;
+      logger.recordChatStallTrace(record, record.runId);
+    } catch {
+      // Trace writes are best-effort and must never affect model execution.
+    }
+  }
+}
+
 type DiagnosticWriter = (line: string) => void;
 type Clock = () => number;
 type RunIdFactory = () => string;
@@ -59,6 +114,7 @@ export class ModelCliErrorDiagnostics {
     private readonly write: DiagnosticWriter,
     private readonly now: Clock = () => Date.now(),
     private readonly createRunId: RunIdFactory = () => randomUUID(),
+    private readonly lifecycleTraceWriter?: ModelCliLifecycleTraceWriter,
   ) {}
 
   start(cli: ModelCliId, state?: unknown): ModelCliDiagnosticRun {
@@ -67,7 +123,27 @@ export class ModelCliErrorDiagnostics {
     try { candidate = this.createRunId() } catch { candidate = '' }
     const runId = this.safeRunId(candidate) ?? randomUUID();
     const bridgeCorrelation = new ProviderBridgeRunCorrelation(state, runId);
-    return new ModelCliDiagnosticRun(safeCli, runId, this.write, this.now, bridgeCorrelation);
+    let threadId: string | undefined;
+    let canonicalRunId: string | undefined;
+    let clientRunId: string | undefined;
+    try {
+      const traceState = state && typeof state === 'object'
+        ? state as {
+          __turnTiming?: { runId?: unknown };
+          metadata?: { conversationId?: unknown; threadId?: unknown; runId?: unknown; clientRunId?: unknown; isSubAgent?: unknown };
+        }
+        : undefined;
+      const metadata = traceState?.metadata;
+      threadId = typeof metadata?.conversationId === 'string' ? metadata.conversationId
+        : typeof metadata?.threadId === 'string' ? metadata.threadId : undefined;
+      canonicalRunId = this.safeRunId(traceState?.__turnTiming?.runId) ?? this.safeRunId(metadata?.runId);
+      clientRunId = metadata?.isSubAgent === true || typeof metadata?.clientRunId !== 'string'
+        ? undefined
+        : metadata.clientRunId;
+    } catch {
+      // An unusual state object must not prevent a CLI run from starting.
+    }
+    return new ModelCliDiagnosticRun(safeCli, runId, this.write, this.now, bridgeCorrelation, this.lifecycleTraceWriter, threadId, canonicalRunId, clientRunId);
   }
 
   private safeCli(value: unknown): ModelCliId {
@@ -93,6 +169,11 @@ export class ModelCliDiagnosticRun {
   private retryCount = 0;
   private currentEvidence: SafeEvidence | undefined;
   private lastReason: ModelCliFailureReason = 'unknown';
+  private traceStarted = false;
+  private processStartedForAttempt = false;
+  private runtimeExecStartedForAttempt = false;
+  private timeoutRecordedForAttempt = false;
+  private lastActivityTraceAt: number | undefined;
 
   constructor(
     private readonly cli: ModelCliId,
@@ -100,6 +181,10 @@ export class ModelCliDiagnosticRun {
     private readonly write: DiagnosticWriter,
     private readonly now: Clock,
     readonly bridgeCorrelation: ProviderBridgeRunCorrelation,
+    private readonly lifecycleTraceWriter?: ModelCliLifecycleTraceWriter,
+    private readonly threadId?: string,
+    private readonly canonicalRunId?: string,
+    private readonly clientRunId?: string,
   ) {}
 
   async execute<T>(operation: (run: ModelCliDiagnosticRun) => Promise<T>): Promise<T> {
@@ -116,6 +201,61 @@ export class ModelCliDiagnosticRun {
   beginAttempt(attempt: number): void {
     this.attempt = Math.max(this.attempt, this.safeAttempt(attempt));
     this.currentEvidence = undefined;
+    this.processStartedForAttempt = false;
+    this.runtimeExecStartedForAttempt = false;
+    this.timeoutRecordedForAttempt = false;
+    this.lastActivityTraceAt = undefined;
+  }
+
+  /** Called only from an observed provider child-process `spawn`, never its runtime wrapper. */
+  processStarted(): void {
+    if (this.processStartedForAttempt) return;
+    this.processStartedForAttempt = true;
+    this.traceStarted = true;
+    this.emitLifecycleTrace('process_started', { status: 'started' });
+  }
+
+  /** Called only when the local `sulla-runtime exec` transport wrapper spawns. */
+  runtimeExecStarted(): void {
+    if (this.runtimeExecStartedForAttempt) return;
+    this.runtimeExecStartedForAttempt = true;
+    this.traceStarted = true;
+    this.emitLifecycleTrace('runtime_exec_started', { status: 'started', source: 'runtime_exec' });
+  }
+
+  /** Sample output activity so long token streams never become per-token logs. */
+  activity(): void {
+    if (!this.processStartedForAttempt && !this.runtimeExecStartedForAttempt) return;
+    const at = this.safeTimestamp(this.now());
+    if (at === 0 || (this.lastActivityTraceAt !== undefined && at - this.lastActivityTraceAt < 5_000)) return;
+    this.lastActivityTraceAt = at;
+    this.emitLifecycleTrace('model_activity', { at, source: 'cli_output' });
+  }
+
+  processExited(outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown'): void {
+    if (!this.processStartedForAttempt) return;
+    const status = outcome === 'cancelled' ? 'stopped' : outcome;
+    const success = outcome === 'completed' ? true
+      : outcome === 'failed' || outcome === 'timeout' ? false : undefined;
+    this.emitLifecycleTrace('process_exit', { status, source: 'unknown', ...(success !== undefined ? { success } : {}) });
+    this.processStartedForAttempt = false;
+  }
+
+  /** Records the local runtime wrapper's exit without claiming the remote provider process exited. */
+  runtimeExecExited(outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown'): void {
+    if (!this.runtimeExecStartedForAttempt) return;
+    const status = outcome === 'cancelled' ? 'stopped' : outcome;
+    const success = outcome === 'completed' ? true
+      : outcome === 'failed' || outcome === 'timeout' ? false : undefined;
+    this.emitLifecycleTrace('runtime_exec_exit', { status, source: 'runtime_exec', ...(success !== undefined ? { success } : {}) });
+    this.runtimeExecStartedForAttempt = false;
+  }
+
+  /** Called only when an adapter's existing watchdog declares a run stalled. */
+  timeout(): void {
+    if ((!this.processStartedForAttempt && !this.runtimeExecStartedForAttempt) || this.timeoutRecordedForAttempt) return;
+    this.timeoutRecordedForAttempt = true;
+    this.emitLifecycleTrace('timeout', { status: 'timeout', success: false, source: 'unknown' });
   }
 
   /** Accepts only typed fields; message/reason/body text is deliberately ignored. */
@@ -134,6 +274,7 @@ export class ModelCliDiagnosticRun {
     const reason = evidence.reason === 'unknown' ? this.reasonFromTypedError(error) : evidence.reason;
     this.lastReason = reason;
     this.retryCount++;
+    this.emitLifecycleTrace('retrying', { status: 'unknown', source: 'unknown' });
     this.emit({
       attempt: this.attempt,
       phase:   this.phaseFor(error),
@@ -159,6 +300,13 @@ export class ModelCliDiagnosticRun {
       : unsafe ? 'unsafe_recovery'
         : evidence.reason === 'unknown' ? this.reasonFromTypedError(error) : evidence.reason;
     this.lastReason = reason;
+    if (this.traceStarted) {
+      this.emitLifecycleTrace(stopped ? 'turn_stopped' : 'turn_failed', {
+        status: stopped ? 'stopped' : 'failed',
+        ...(stopped ? {} : { success: false }),
+        source: 'unknown',
+      });
+    }
     this.emit({
       attempt: this.attempt,
       phase:   stopped ? 'stop' : this.phaseFor(error),
@@ -188,6 +336,29 @@ export class ModelCliDiagnosticRun {
         : {}),
     };
     try { this.write(`[ModelCliError] ${ JSON.stringify(record) }`) } catch { /* diagnostics must never affect a CLI run */ }
+  }
+
+  private emitLifecycleTrace(
+    phase: ModelCliLifecycleTracePhase,
+    fields: { status?: ModelCliLifecycleTraceRecord['status']; success?: boolean; at?: number; source?: ModelCliLifecycleTraceRecord['source'] } = {},
+  ): void {
+    if (!this.lifecycleTraceWriter || !this.threadId) return;
+    const timestamp = this.safeTimestamp(fields.at ?? this.now());
+    try {
+      this.lifecycleTraceWriter.record({
+        threadId: this.threadId,
+        ...(this.canonicalRunId ? { runId: this.canonicalRunId } : {}),
+        ...(this.clientRunId ? { clientRunId: this.clientRunId } : {}),
+        provider: this.cli,
+        phase,
+        source: fields.source ?? 'unknown',
+        ...(fields.status ? { status: fields.status } : {}),
+        ...(fields.success !== undefined ? { success: fields.success } : {}),
+        at: timestamp,
+      });
+    } catch {
+      // Trace writes are best-effort and must never affect a CLI run.
+    }
   }
 
   private reduceEvidence(input: ModelCliProviderEvidence): SafeEvidence {
