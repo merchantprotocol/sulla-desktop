@@ -220,6 +220,34 @@ describe('TypingIndicatorState', () => {
     state.dispose();
   });
 
+  it('reports only actual bubble stall transitions with quiet duration and last safe activity', () => {
+    // risk: diagnostics accuracy — repeated recomputes must not duplicate a yellow episode.
+    vi.useFakeTimers();
+    const start = 1_700_000_000_000;
+    vi.setSystemTime(start);
+    const transitions: Array<{ transition: string; source: string; activitySource: string; quietMs: number; lastActivityAt: number; clientRunId?: string }> = [];
+    const state = new TypingIndicatorState(undefined, transition => transitions.push(transition));
+    state.update(input({ phase: 'thinking', startedAt: start, messageId }, {
+      activityAt: start, activityKey: 'turn:start', clientRunId: 'user-1', activitySource: 'tool_start',
+    }));
+
+    vi.advanceTimersByTime(60_000);
+    expect(state.state.kind).toBe('stalled');
+    expect(transitions).toEqual([expect.objectContaining({
+      transition: 'entered', source: 'timer', activitySource: 'tool_start',
+      quietMs: 60_000, lastActivityAt: start, clientRunId: 'user-1',
+    })]);
+
+    const nextAt = Date.now();
+    state.update(input({ phase: 'tool', startedAt: nextAt, messageId, tool: 'shell' }, {
+      activityAt: nextAt, activityKey: 'turn:tool', clientRunId: 'user-1', activitySource: 'tool_result',
+    }));
+    expect(state.state.kind).toBe('tool');
+    expect(transitions).toHaveLength(2);
+    expect(transitions[1]).toMatchObject({ transition: 'cleared', source: 'tool_result', activitySource: 'tool_result', quietMs: 0 });
+    state.dispose();
+  });
+
   // risk: missing live feedback — a remote/mobile-driven run shows the bubble although the local runState is idle (T1).
   it('shows the running bubble for a remote run and hides it as soon as the remote run ends', () => {
     const state = new TypingIndicatorState();

@@ -36,6 +36,7 @@ import { autoTitleAfterMessages } from './ConversationTitleService';
 import { TitleMessageBuffer } from './TitleMessageBuffer';
 import { FileConversationEventAppender, type ConversationEventAppender } from './ConversationEventAppender';
 import { ToolCallLogWriter } from './ToolCallLogWriter';
+import { ChatStallTraceRecorder, type ChatStallTraceInput, type ChatStallTraceResult } from './ChatStallTraceRecorder';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
 
@@ -384,6 +385,7 @@ export class TopicLog {
 // ══════════════════════════════════════════════════════════════════════════════
 
 class SullaLogger extends EventEmitter {
+  private readonly chatStallTraceRecorder: ChatStallTraceRecorder;
   private readonly toolCallLogWriter = new ToolCallLogWriter(
     (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
     id => ConversationHistoryModel.getFileAssociations(id),
@@ -407,6 +409,13 @@ class SullaLogger extends EventEmitter {
   constructor(private readonly eventAppender: ConversationEventAppender = new FileConversationEventAppender()) {
     super();
     this.setMaxListeners(20);
+    this.chatStallTraceRecorder = new ChatStallTraceRecorder({
+      write: (threadId, event) => {
+        // UI-originated records must resolve to the same channel-qualified file
+        // as graph events, not create a parallel diagnostics sink.
+        return this.appendDiagnosticOnly(threadId, event);
+      },
+    });
     this.dir = resolveSullaLogsDir();
     this.indexPath = path.join(this.dir, 'index.log');
     this.indexJsonlPath = path.join(this.dir, 'index.jsonl');
@@ -459,6 +468,26 @@ class SullaLogger extends EventEmitter {
     const filePath = path.join(this.dir, `conv_${ safeId }.jsonl`);
     this.jsonlPaths.set(conversationId, filePath);
     return filePath;
+  }
+
+  /**
+   * Append payload-free diagnostics without publishing conversation activity.
+   * Stall telemetry must not emit normal `event` listeners or bump
+   * ConversationHistory activity, either of which could alter UI/run state.
+   */
+  private appendDiagnosticOnly(conversationId: string, event: ConversationEvent): boolean {
+    if (isSubconsciousConversationId(conversationId) || event.type !== 'chat_stall_trace') return false;
+    try {
+      this.ensureDir();
+      const filePath = this.resolveFilePath(conversationId, 'sulla-desktop');
+      this.eventAppender.append(filePath, formatEvent(event));
+      const jsonlPath = this.resolveJsonlPath(conversationId);
+      this.eventAppender.append(jsonlPath, JSON.stringify(event) + '\n');
+      return true;
+    } catch (err) {
+      globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err);
+      return false;
+    }
   }
 
   /** Start a new conversation — writes an entry to the index. */
@@ -645,6 +674,11 @@ class SullaLogger extends EventEmitter {
   }
 
   logToolCall(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): Promise<boolean> { return this.toolCallLogWriter.write(conversationId, toolName, args, result, toolCallId) }
+
+  /** Persist only allowlisted, payload-free chat diagnostics in the existing thread log. */
+  recordChatStallTrace(input: ChatStallTraceInput, resolvedRunId?: unknown): ChatStallTraceResult {
+    return this.chatStallTraceRecorder.record(input, resolvedRunId);
+  }
 
   logLLMCall(conversationId: string, direction: 'request' | 'response', data: Record<string, unknown>): void {
     this.log(conversationId, {

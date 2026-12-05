@@ -10,6 +10,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import Electron from 'electron';
 
 import { initAgentsIpc } from './agentsIpc';
 import { initClaudeCodeTestEvents } from './claudeCodeTest';
@@ -44,6 +45,12 @@ import { CHAT_DRAWER_SETTING_CHANGED_EVENT, CHAT_DRAWER_SETTING_KEY } from '@pkg
 import Logging from '@pkg/utils/logging';
 import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendPath, type HumanSendRoute } from '@pkg/shared/HumanSend';
 import { resolveSullaHomeDir } from '@pkg/agent/utils/sullaPaths';
+import { getConversationLogger } from '@pkg/agent/services/ConversationLogger';
+import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
+import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
+import { SULLA_DESKTOP_CHANNEL_ID } from '@pkg/agent/services/ChatAgentRouting';
+import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
+import { ChatStallTraceIpcService } from './ChatStallTraceIpcService';
 
 const console = Logging.background;
 const ipcMainProxy = getIpcMainProxy(console);
@@ -1069,6 +1076,33 @@ export function initSullaEvents(): void {
         return a.name.localeCompare(b.name);
       });
   });
+
+  // This IPC carries identifiers. Do not put it through ipcMainProxy, which logs
+  // raw arguments before a listener can project and validate them.
+  const chatStallTraceIpc = new ChatStallTraceIpcService({
+    localChatChannelId: SULLA_DESKTOP_CHANNEL_ID,
+    isTrustedChatSender: event => {
+      const sender = event.sender as Electron.WebContents | undefined;
+      const frame = event.senderFrame as Electron.WebFrameMain | undefined;
+      if (!sender || !frame || sender.mainFrame !== frame || !agentWindowFromSender(sender)) return false;
+      try {
+        const url = new URL(frame.url);
+        return url.protocol === 'app:' && url.host === '.' && url.pathname === '/agent.html';
+      } catch { return false }
+    },
+    resolveConversation: async threadId => {
+      const row = await ConversationHistoryModel.getById(threadId);
+      return row?.type === 'graph' && row.channel_id === SULLA_DESKTOP_CHANNEL_ID && !row.deleted_at
+        ? { id: row.id, type: row.type, channelId: row.channel_id }
+        : null;
+    },
+    resolveRunId: threadId => {
+      const metadata = GraphRegistry.get(threadId)?.state.metadata as any;
+      return typeof metadata?.runId === 'string' && metadata.runId.length <= 512 ? metadata.runId : undefined;
+    },
+    record: (input, runId) => getConversationLogger().recordChatStallTrace(input, runId),
+  });
+  Electron.ipcMain.on('chat-stall-trace:record', (event, rawPayload) => { void chatStallTraceIpc.record(event, rawPayload) });
 
   ipcMainProxy.handle('filesystem-read-file', async(_event: unknown, filePath: string) => {
     const resolved = assertInsideUserHome(filePath);

@@ -1850,6 +1850,30 @@ export class BackendGraphWebSocketService {
     }
   }
 
+  private recordBackendStopSnapshot(threadId: string, fallbackRunId?: string): void {
+    const state = GraphRegistry.get(threadId)?.state as any;
+    const metadata = state?.metadata;
+    const logThreadId = typeof metadata?.conversationId === 'string' ? metadata.conversationId
+      : typeof metadata?.threadId === 'string' ? metadata.threadId : threadId;
+    const runId = typeof metadata?.runId === 'string' ? metadata.runId : fallbackRunId;
+    const clientRunId = metadata?.isSubAgent === true ? undefined
+      : typeof metadata?.clientRunId === 'string' ? metadata.clientRunId : undefined;
+    const now = Date.now();
+    const lastActivityAt = typeof metadata?.lastActivityMs === 'number' && Number.isFinite(metadata.lastActivityMs) && metadata.lastActivityMs > 0
+      ? metadata.lastActivityMs : undefined;
+    try {
+      const { getConversationLogger } = require('./ConversationLogger');
+      getConversationLogger().recordChatStallTrace({
+        threadId: logThreadId,
+        ...(runId ? { runId } : {}),
+        ...(clientRunId ? { clientRunId } : {}),
+        phase: 'stop_snapshot', source: 'backend_stop', activitySource: 'unknown',
+        status: 'stopped', at: now,
+        ...(lastActivityAt ? { lastActivityAt, quietMs: Math.max(0, now - lastActivityAt) } : {}),
+      }, runId);
+    } catch { /* Stop must not wait on or fail because of diagnostics. */ }
+  }
+
   private async handleChannelMessage(
     channelId: string,
     _triggerType: 'sulla-desktop' | 'heartbeat',
@@ -1878,6 +1902,8 @@ export class BackendGraphWebSocketService {
       const stopKey = this.abortKey(channelId, stopThreadId);
       const relayRun = channelId === MOBILE_RELAY_CHANNEL_ID ? this.relayRuns.get(stopThreadId) : undefined;
       if (channelId === MOBILE_RELAY_CHANNEL_ID && (!relayRun || relayRun.id !== data?.relayRunId)) return;
+      // Capture scoped run/activity before stop handlers and abort mutate state.
+      this.recordBackendStopSnapshot(stopThreadId, relayRun?.id);
       this.suspendedRuns?.delete(stopKey);
       this.pendingSleepResumes?.delete(stopKey);
       this.activeAborts.get(stopKey)?.stop();
@@ -2681,6 +2707,7 @@ export class BackendGraphWebSocketService {
             inputSource: inputSource || 'keyboard',
           },
         } as any;
+        if (!(state.metadata as any).isSubAgent) (state.metadata as any).clientRunId = inputMessage.id;
         if (Array.isArray(metadata?.parentInputWait) && metadata.parentInputWait.length) {
           injectSteer(state as any, inputMessage, {
             recorder: this.parentInputWaitRecorder,
