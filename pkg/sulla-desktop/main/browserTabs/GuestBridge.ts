@@ -95,7 +95,7 @@ export class GuestBridge {
   }
 
   markCredentialFilledDocument(): void {
-    this.credentialGate.markCredentialFilled();
+    this.credentialGate.markCredentialFilledDocument();
   }
 
   isScriptedDocument(): boolean {
