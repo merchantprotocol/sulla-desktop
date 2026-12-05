@@ -118,6 +118,11 @@ class RealVaultFixture {
     return this.authority.saveHumanItem(session.sessionId, session.csrf, { item });
   }
 
+  async saveEdit(id: string, revision: number, item: VaultItemPlaintext) {
+    const session = this.requireSession();
+    return this.authority.saveHumanItem(session.sessionId, session.csrf, { id, revision, item });
+  }
+
   async humanItems(): Promise<Array<Record<string, unknown>>> {
     const session = this.requireSession();
     return this.authority.listHumanItems(session.sessionId, session.csrf);
@@ -924,6 +929,55 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(autofill.tabs.filledFields).toEqual(code === 'allowed'
       ? { username: HUMAN_USERNAME, password: HUMAN_PASSWORD } : { username: '', password: '' });
     assertNoCredentials(autofill.toolResponse);
+  });
+
+  it.each([
+    { topLevelUsername: '', allowed: true, accountId: '54bb7a1f-6ea4-4de4-85fa-5decde270301' },
+    { topLevelUsername: 'different-stored-username', allowed: false, accountId: '54bb7a1f-6ea4-4de4-85fa-5decde270302' },
+  ])('preserves the credential representation on a title-only console edit (R7-03, allowed=$allowed)', async({ topLevelUsername, allowed, accountId }) => {
+    const wired = wire();
+    const item = consoleLinkedLogin(accountId, policy({ agents: [CREATOR_AGENT_ID] }));
+    const saved = await fixture.save({ ...item, username: topLevelUsername });
+
+    const fields = new Map<string, ReturnType<typeof makeField>>();
+    function makeField() {
+      return { value: '', checked: false, hidden: false, textContent: '', reset() {}, focus() {}, classList: { toggle() {} } };
+    }
+    const byId = (id: string) => {
+      if (!fields.has(id)) fields.set(id, makeField());
+      return fields.get(id)!;
+    };
+    const state = { editingItem: null, selectedId: '', detailGeneration: 1, nextDetailGeneration: () => 1 };
+    let properties = {};
+    const write = async(_path: string, request: { body: string }) => {
+      const update = JSON.parse(request.body);
+      return fixture.saveEdit(saved.id, update.revision, update.item);
+    };
+    const editor = new ItemEditorView(
+      { byId, all: () => [], message: (_message: string, isError?: boolean) => { if (isError) throw new Error('Editor save failed'); } },
+      { revealItem: (id: string) => fixture.reveal(id), request: write },
+      state,
+      { render() {}, read: () => [] },
+      { render(value: object) { properties = value; }, read: () => properties },
+      { render() {}, syncVisibility() {}, read: () => [] },
+    );
+    editor.navigator = { loadItems: async() => {}, showBrowser() {} };
+
+    await editor.open({ id: saved.id });
+    byId('name').value = 'Renamed synthetic login';
+    await editor.save();
+    const updated = await fixture.reveal(saved.id);
+    expect(updated.item.name).toBe('Renamed synthetic login');
+    expect.soft(updated.item.username ?? '').toBe(topLevelUsername);
+
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
+    expect.soft(listed.responseString.includes(accountId)).toBe(allowed);
+    const filled = await new TestVaultAutofillWorker(
+      wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill),
+    ).fill(CREATOR_AGENT_ID, accountId, SITE_URL);
+    expect(filled.result).toMatchObject({ filled: allowed });
+    expect(filled.tabs.filledFields).toEqual(allowed
+      ? { username: HUMAN_USERNAME, password: HUMAN_PASSWORD } : { username: '', password: '' });
   });
 
   it('enforces the named-agent allow-list for both list and autofill', async() => {
