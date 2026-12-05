@@ -164,7 +164,36 @@ describe('hook-only structured function invocation', () => {
     expect(recordedText).not.toContain('private runtime failure');
   });
 
-  // risk: resource cleanup/privacy — aborted and failed callback invocations still unload and remove materialized functions without reusing the aborted signal.
+  // risk: malformed runtime envelope/privacy — safe-mode load and invoke parsing failures must fail fixed and clean up.
+  it.each([
+    { endpoint: 'load', body: 'synthetic private load diagnostics' },
+    { endpoint: 'load', body: 'null' },
+    { endpoint: 'invoke', body: 'synthetic private invoke diagnostics' },
+    { endpoint: 'invoke', body: 'null' },
+  ])('rejects malformed $endpoint envelopes and performs payload-free cleanup', async({ endpoint, body }) => {
+    fakes.fetch.mockImplementation(async(url: unknown) => {
+      if (String(url).endsWith(`/${ endpoint }`)) return new Response(body, { status: 200 });
+      return makeRuntimeResponse(url, {});
+    });
+
+    const result = await runFunctionStructured({
+      slug: storedFunction.slug,
+      inputs: { hook: 'on_chat_message_committed', payload: {} },
+    }, { mode: 'extension-hook' });
+    const recordedText = JSON.stringify([
+      fakes.historyInsert.mock.calls,
+      vi.mocked(console.info).mock.calls,
+      vi.mocked(console.warn).mock.calls,
+    ]);
+
+    expect(result).toEqual({ successBoolean: false, responseString: 'Extension hook callback failed' });
+    expect(fakes.fetch.mock.calls.some(([url]) => String(url).endsWith('/unload'))).toBe(true);
+    expect(fakes.remove).toHaveBeenCalledWith('/synthetic/function');
+    expect(fakes.historyInsert).not.toHaveBeenCalled();
+    expect(recordedText).not.toContain('synthetic private');
+  });
+
+  // risk: resource cleanup/privacy — aborted and failed callback invocations still unload and remove materialized functions without reusing the aborted signal or logging diagnostics.
   it('performs independently bounded runtime cleanup after an aborted callback', async() => {
     const invocation = new AbortController();
     fakes.fetch.mockImplementation(async(url: unknown, init?: RequestInit) => {
@@ -180,6 +209,11 @@ describe('hook-only structured function invocation', () => {
       inputs: { hook: 'on_chat_message_committed', payload: {} },
     }, { mode: 'extension-hook', signal: invocation.signal });
     const unload = fakes.fetch.mock.calls.find(([url]) => String(url).endsWith('/unload'));
+    const recordedText = JSON.stringify([
+      fakes.historyInsert.mock.calls,
+      vi.mocked(console.info).mock.calls,
+      vi.mocked(console.warn).mock.calls,
+    ]);
 
     expect(result).toEqual({ successBoolean: false, responseString: 'Extension hook callback failed' });
     expect(unload).toBeDefined();
@@ -187,6 +221,7 @@ describe('hook-only structured function invocation', () => {
     expect(unload?.[1]?.signal?.aborted).toBe(false);
     expect(fakes.remove).toHaveBeenCalledWith('/synthetic/function');
     expect(fakes.historyInsert).not.toHaveBeenCalled();
+    expect(recordedText).not.toContain('synthetic private callback failure');
   });
 
   // risk: compatibility/privacy — the real loader adapter must carry only an isolated host-schema projection through structured function execution.
@@ -197,7 +232,11 @@ describe('hook-only structured function invocation', () => {
         slug: 'synthetic-action',
         manifest: {
           name: 'Synthetic action',
-          hooks: [{ name: 'on_chat_message_committed' }],
+          // Same extension+hook with conflicting options remains one callback; declaration order selects its options.
+          hooks: [
+            { name: 'on_chat_message_committed', priority: 1, timeoutMs: 100 },
+            { name: 'on_chat_message_committed', priority: 50, timeoutMs: 4_000 },
+          ],
           spec: { runtime: 'node', entrypoint: 'index.js' },
         },
       },

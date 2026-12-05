@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { ExtensionSafeHookDispatcher } from './ExtensionSafeHookDispatcher';
+export { isValidExtensionHookPayload } from './ExtensionHookPayloadValidator';
+
 /** Stable Extension Contract v1 hook runtime. Legacy hooks never receive vault material. */
 export const EXTENSION_HOOKS = {
   before_tool_call: 'filter', after_tool_call: 'action', before_model_call: 'filter', after_model_response: 'action',
@@ -81,13 +84,6 @@ export interface HookRegistryOptions {
 
 const SECRET_KEY = /(?:secret|token|password|credential|api[_-]?key|private[_-]?key|authorization|cookie)/i;
 const REDACTED = '[REDACTED]';
-const MAX_SAFE_HOOK_TIMEOUT_MS = 5_000;
-const MAX_SAFE_HOOK_DEPTH = 8;
-const MAX_SAFE_HOOK_NODES = 256;
-const MAX_SAFE_HOOK_ARRAY_ITEMS = 64;
-const MAX_SAFE_HOOK_STRING_LENGTH = 4_096;
-const MAX_SAFE_HOOK_BYTES = 16_384;
-const INVALID = Symbol('invalid-extension-hook-payload');
 
 export function isRegisteredExtensionHookName(value: unknown): value is RegisteredExtensionHookName {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(REGISTERED_EXTENSION_HOOKS, value);
@@ -134,146 +130,6 @@ interface RegisteredHook extends HookRegistration<any> {
   leases: number;
 }
 
-/** Builds independent JSON projections and enforces exact schemas and global size/depth limits. */
-class ExtensionHookPayloadValidator {
-  project(value: unknown, schema: ExtensionHookPayloadSchema): unknown | typeof INVALID {
-    try {
-      if (!schema || schema.type !== 'object' || !schema.fields || typeof schema.fields !== 'object') return INVALID;
-      const maxBytes = schema.maxBytes === undefined ? MAX_SAFE_HOOK_BYTES : schema.maxBytes;
-      if (!Number.isInteger(maxBytes) || maxBytes < 1) return INVALID;
-      if (Object.keys(schema.fields).some(key => !key || key === '__proto__' || key === 'constructor' || key === 'prototype')) return INVALID;
-      const state = { nodes: 0, seen: new WeakSet<object>() };
-      const result = this.cloneObject(value, schema.fields, state, 0);
-      if (result === INVALID) return INVALID;
-      const encoded = JSON.stringify(result);
-      if (typeof encoded !== 'string' || Buffer.byteLength(encoded, 'utf8') > Math.min(MAX_SAFE_HOOK_BYTES, maxBytes)) return INVALID;
-      return result;
-    } catch {
-      return INVALID;
-    }
-  }
-
-  freeze<T>(value: T): Readonly<T> {
-    if (value && typeof value === 'object' && !Object.isFrozen(value)) {
-      for (const child of Object.values(value as Record<string, unknown>)) this.freeze(child);
-      Object.freeze(value);
-    }
-    return value;
-  }
-
-  preserveImmutable(candidate: any, original: any, schema: ExtensionHookPayloadSchema): unknown {
-    const mergeObject = (next: any, previous: any, fields: Readonly<Record<string, HookPayloadSchemaNode>>): Record<string, unknown> => {
-      const result: Record<string, unknown> = {};
-      for (const [key, node] of Object.entries(fields)) {
-        const hasNext = next && Object.prototype.hasOwnProperty.call(next, key);
-        const hasPrevious = previous && Object.prototype.hasOwnProperty.call(previous, key);
-        if (!hasNext && !hasPrevious) continue;
-        if (!hasNext || !node.mutable) {
-          if (hasPrevious) result[key] = previous[key];
-          continue;
-        }
-        const nextValue = next[key];
-        const previousValue = hasPrevious ? previous[key] : undefined;
-        if (node.type === 'object' && nextValue && typeof nextValue === 'object' && previousValue && typeof previousValue === 'object') {
-          result[key] = mergeObject(nextValue, previousValue, node.fields);
-        } else {
-          result[key] = nextValue;
-        }
-      }
-      return result;
-    };
-    return mergeObject(candidate, original, schema.fields);
-  }
-
-  private cloneObject(
-    value: unknown,
-    fields: Readonly<Record<string, HookPayloadSchemaNode>>,
-    state: { nodes: number; seen: WeakSet<object> },
-    depth: number,
-  ): Record<string, unknown> | typeof INVALID {
-    if (!value || typeof value !== 'object' || Array.isArray(value) || depth > MAX_SAFE_HOOK_DEPTH || !this.isPlainObject(value)) return INVALID;
-    if (state.seen.has(value)) return INVALID;
-    state.seen.add(value);
-    state.nodes++;
-    if (state.nodes > MAX_SAFE_HOOK_NODES) return INVALID;
-    const own = this.readOwnDataProperties(value);
-    if (own === INVALID) return INVALID;
-    const allowed = new Set(Object.keys(fields));
-    if (Object.keys(own).some(key => !allowed.has(key))) return INVALID;
-    const clone: Record<string, unknown> = {};
-    for (const [key, schema] of Object.entries(fields)) {
-      if (!Object.prototype.hasOwnProperty.call(own, key)) {
-        if (!schema.optional) return INVALID;
-        continue;
-      }
-      const cloned = this.cloneNode(own[key], schema, state, depth + 1);
-      if (cloned === INVALID) return INVALID;
-      clone[key] = cloned;
-    }
-    state.seen.delete(value);
-    return clone;
-  }
-
-  private cloneNode(
-    value: unknown,
-    schema: HookPayloadSchemaNode,
-    state: { nodes: number; seen: WeakSet<object> },
-    depth: number,
-  ): unknown | typeof INVALID {
-    if (depth > MAX_SAFE_HOOK_DEPTH) return INVALID;
-    state.nodes++;
-    if (state.nodes > MAX_SAFE_HOOK_NODES) return INVALID;
-    switch (schema.type) {
-      case 'string':
-        if (typeof value !== 'string' || value.length > Math.min(MAX_SAFE_HOOK_STRING_LENGTH, schema.maxLength ?? MAX_SAFE_HOOK_STRING_LENGTH)) return INVALID;
-        if (schema.values && !schema.values.includes(value)) return INVALID;
-        return value;
-      case 'number':
-        if (typeof value !== 'number' || !Number.isFinite(value) || (schema.integer && !Number.isInteger(value))) return INVALID;
-        return value;
-      case 'boolean': return typeof value === 'boolean' ? value : INVALID;
-      case 'null': return value === null ? null : INVALID;
-      case 'array': {
-        if (!Array.isArray(value) || value.length > Math.min(MAX_SAFE_HOOK_ARRAY_ITEMS, schema.maxItems ?? MAX_SAFE_HOOK_ARRAY_ITEMS)) return INVALID;
-        if (Reflect.ownKeys(value).length !== value.length + 1 || Object.keys(value).length !== value.length) return INVALID;
-        if (state.seen.has(value)) return INVALID;
-        state.seen.add(value);
-        const result: unknown[] = [];
-        for (const item of value) {
-          const cloned = this.cloneNode(item, schema.items, state, depth + 1);
-          if (cloned === INVALID) return INVALID;
-          result.push(cloned);
-        }
-        state.seen.delete(value);
-        return result;
-      }
-      case 'object': return this.cloneObject(value, schema.fields, state, depth + 1);
-      default: return INVALID;
-    }
-  }
-
-  private isPlainObject(value: object): boolean {
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
-  }
-
-  private readOwnDataProperties(value: object): Record<string, unknown> | typeof INVALID {
-    if (Reflect.ownKeys(value).some(key => typeof key !== 'string' || key === '__proto__' || key === 'constructor' || key === 'prototype')) return INVALID;
-    const result: Record<string, unknown> = {};
-    for (const key of Reflect.ownKeys(value) as string[]) {
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      if (!descriptor?.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) return INVALID;
-      result[key] = descriptor.value;
-    }
-    return result;
-  }
-}
-
-/** Revalidate a hook payload at the structured-function boundary using the trusted host schema. */
-export function isValidExtensionHookPayload(value: unknown, schema: ExtensionHookPayloadSchema): boolean {
-  return new ExtensionHookPayloadValidator().project(value, schema) !== INVALID;
-}
-
 /**
  * Dispatcher for both the stable v1 contract and the new non-authorizing contract.
  * Legacy methods retain their historical semantics; new hooks take a separate fail-closed path.
@@ -281,10 +137,15 @@ export function isValidExtensionHookPayload(value: unknown, schema: ExtensionHoo
 export class HookRegistry {
   private entries = new Map<RegisteredExtensionHookName, RegisteredHook[]>();
   private registrationSequence = 0;
-  private authorizationRevisions = new Map<string, number>();
-  private readonly safePayloadValidator = new ExtensionHookPayloadValidator();
+  private readonly safeDispatcher: ExtensionSafeHookDispatcher;
 
-  constructor(private readonly options: HookRegistryOptions = {}) {}
+  constructor(private readonly options: HookRegistryOptions = {}) {
+    this.safeDispatcher = new ExtensionSafeHookDispatcher(
+      options,
+      hook => this.entries.get(hook) ?? [],
+      entry => this.isCurrent(entry as RegisteredHook),
+    );
+  }
 
   register<T>(registration: HookRegistration<T>): () => void {
     if (!isRegisteredExtensionHookName(registration.hook)) throw new Error(`Unknown extension hook: ${ registration.hook }`);
@@ -306,15 +167,24 @@ export class HookRegistry {
 
   /** Invalidate pending safe-hook authorization checks after an exact grant changes. */
   invalidateAuthorization(extensionId: string, hook: SafeExtensionHookName): void {
-    const key = JSON.stringify([extensionId, hook]);
-    this.authorizationRevisions.set(key, (this.authorizationRevisions.get(key) ?? 0) + 1);
+    this.safeDispatcher.invalidateAuthorization(extensionId, hook);
+  }
+
+  /** Fence authorization before, during, and after a durable grant mutation. */
+  async withAuthorizationMutation<T>(
+    extensionId: string,
+    hook: SafeExtensionHookName,
+    mutation: () => Promise<T>,
+    denyWhilePending: boolean,
+  ): Promise<T> {
+    return await this.safeDispatcher.withAuthorizationMutation(extensionId, hook, mutation, denyWhilePending);
   }
 
   async runAction<K extends ActionHookName>(hook: K, payload: Readonly<ExtensionHookPayloads[K]>): Promise<void>;
   async runAction<T>(hook: ExtensionHookName, payload: T): Promise<void>;
   async runAction(hook: RegisteredExtensionHookName, payload: unknown): Promise<void> {
     if (isActionHookName(hook)) {
-      await this.runSafeAction(hook, payload);
+      await this.safeDispatcher.runAction(hook, payload as any);
       return;
     }
     if (!Object.prototype.hasOwnProperty.call(EXTENSION_HOOKS, hook)) return;
@@ -324,7 +194,7 @@ export class HookRegistry {
   async runFilter<K extends TransformHookName>(hook: K, initial: Readonly<ExtensionHookPayloads[K]>): Promise<{ value: ExtensionHookPayloads[K] }>;
   async runFilter<T>(hook: ExtensionHookName, initial: T): Promise<HookDecision<T>>;
   async runFilter<T>(hook: RegisteredExtensionHookName, initial: T): Promise<HookDecision<T> | { value: T }> {
-    if (isTransformHookName(hook)) return await this.runSafeFilter(hook, initial) as { value: T };
+    if (isTransformHookName(hook)) return await this.safeDispatcher.runFilter(hook, initial) as { value: T };
     if (!Object.prototype.hasOwnProperty.call(EXTENSION_HOOKS, hook)) return { value: initial };
     const entries = this.entries.get(hook) ?? [];
     // Critical identity path: core data is not cloned or redacted when no hook can run.
@@ -344,6 +214,13 @@ export class HookRegistry {
   }
 
   private addRegistration(target: Map<RegisteredExtensionHookName, RegisteredHook[]>, registration: HookRegistration<any>): RegisteredHook {
+    const list = target.get(registration.hook) ?? [];
+    const declarationKey = isSafeExtensionHookName(registration.hook) ? this.declarationKey(registration) : undefined;
+    const duplicate = declarationKey ? list.find(entry => entry.declarationKey === declarationKey) : undefined;
+    if (duplicate) {
+      duplicate.leases++;
+      return duplicate;
+    }
     if (isSafeExtensionHookName(registration.hook)) {
       if (registration.priority !== undefined && (!Number.isInteger(registration.priority) || registration.priority < 0)) {
         throw new Error('Invalid extension hook priority');
@@ -351,13 +228,6 @@ export class HookRegistry {
       if (registration.timeoutMs !== undefined && (!Number.isFinite(registration.timeoutMs) || registration.timeoutMs < 1)) {
         throw new Error('Invalid extension hook timeout');
       }
-    }
-    const list = target.get(registration.hook) ?? [];
-    const declarationKey = isSafeExtensionHookName(registration.hook) ? this.declarationKey(registration) : undefined;
-    const duplicate = declarationKey ? list.find(entry => entry.declarationKey === declarationKey) : undefined;
-    if (duplicate) {
-      duplicate.leases++;
-      return duplicate;
     }
     const entry: RegisteredHook = { ...registration, registrationId: ++this.registrationSequence, declarationKey, leases: 1 };
     list.push(entry);
@@ -367,12 +237,9 @@ export class HookRegistry {
   }
 
   private declarationKey(registration: HookRegistration<any>): string {
-    return JSON.stringify([
-      registration.extensionId,
-      registration.hook,
-      registration.priority === undefined ? ['omitted'] : ['set', registration.priority],
-      registration.timeoutMs === undefined ? ['omitted'] : ['set', registration.timeoutMs],
-    ]);
+    // A safe callback is identified only by extension+hook. The first manifest declaration
+    // wins deterministically, including its priority and timeout; later conflicts are leases.
+    return JSON.stringify([registration.extensionId, registration.hook]);
   }
 
   private createDisposer(entry: RegisteredHook): () => void {
@@ -400,137 +267,6 @@ export class HookRegistry {
 
   private isCurrent(entry: RegisteredHook): boolean {
     return this.entries.get(entry.hook)?.some(current => current.registrationId === entry.registrationId) === true;
-  }
-
-  private authorizationKey(extensionId: string, hook: SafeExtensionHookName): string {
-    return JSON.stringify([extensionId, hook]);
-  }
-
-  private authorizationRevision(entry: RegisteredHook): number {
-    return this.authorizationRevisions.get(this.authorizationKey(entry.extensionId, entry.hook as SafeExtensionHookName)) ?? 0;
-  }
-
-  private isInvocationCurrent(entry: RegisteredHook, authorizationRevision: number): boolean {
-    return this.isCurrent(entry) && this.authorizationRevision(entry) === authorizationRevision;
-  }
-
-  private async runSafeAction(hook: ActionHookName, payload: unknown): Promise<void> {
-    const entries = [...(this.entries.get(hook) ?? [])];
-    if (!entries.length) return;
-    const schema = this.options.safeSchemas?.[hook];
-    if (!schema) {
-      for (const entry of entries) if (this.isCurrent(entry)) this.auditSafe(entry, 'schema_denied', Date.now());
-      return;
-    }
-    if (this.safePayloadValidator.project(payload, schema) === INVALID) {
-      for (const entry of entries) if (this.isCurrent(entry)) this.auditSafe(entry, 'invalid_payload', Date.now());
-      return;
-    }
-    for (const entry of entries) {
-      const authorizationRevision = this.authorizationRevision(entry);
-      if (!this.isCurrent(entry) || !await this.authorizeSafe(entry) || !this.isInvocationCurrent(entry, authorizationRevision)) continue;
-      const isolated = this.safePayloadValidator.project(payload, schema);
-      if (isolated === INVALID) {
-        this.auditSafe(entry, 'invalid_payload', Date.now());
-        continue;
-      }
-      await this.invokeSafe(entry, this.safePayloadValidator.freeze(isolated), schema, authorizationRevision);
-    }
-  }
-
-  private async runSafeFilter(hook: TransformHookName, initial: unknown): Promise<{ value: unknown }> {
-    let value = initial;
-    const entries = [...(this.entries.get(hook) ?? [])];
-    if (!entries.length) return { value };
-    const schema = this.options.safeSchemas?.[hook];
-    if (!schema) {
-      for (const entry of entries) if (this.isCurrent(entry)) this.auditSafe(entry, 'schema_denied', Date.now());
-      return { value };
-    }
-    const firstProjection = this.safePayloadValidator.project(value, schema);
-    if (firstProjection === INVALID) {
-      for (const entry of entries) if (this.isCurrent(entry)) this.auditSafe(entry, 'invalid_payload', Date.now());
-      return { value };
-    }
-    value = firstProjection;
-    for (const entry of entries) {
-      const authorizationRevision = this.authorizationRevision(entry);
-      if (!this.isCurrent(entry) || !await this.authorizeSafe(entry) || !this.isInvocationCurrent(entry, authorizationRevision)) continue;
-      const isolated = this.safePayloadValidator.project(value, schema);
-      if (isolated === INVALID) {
-        this.auditSafe(entry, 'invalid_payload', Date.now());
-        continue;
-      }
-      const outcome = await this.invokeSafe(entry, this.safePayloadValidator.freeze(isolated), schema, authorizationRevision);
-      if (!outcome.called || !this.isInvocationCurrent(entry, authorizationRevision)) continue;
-      const result = outcome.result;
-      if (!result || typeof result !== 'object' || !Object.prototype.hasOwnProperty.call(result, 'value')) continue;
-      const candidate = this.safePayloadValidator.project((result as { value: unknown }).value, schema);
-      if (candidate === INVALID) {
-        this.auditSafe(entry, 'invalid_result', Date.now());
-        continue;
-      }
-      value = this.safePayloadValidator.preserveImmutable(candidate, value, schema);
-    }
-    return { value: value as unknown };
-  }
-
-  private async authorizeSafe(entry: RegisteredHook): Promise<boolean> {
-    const started = Date.now();
-    const hook = entry.hook as SafeExtensionHookName;
-    try {
-      if (!this.options.safeEnabled || !await this.options.safeEnabled(entry.extensionId, hook)) {
-        this.auditSafe(entry, 'permission_denied', started);
-        return false;
-      }
-      if (!this.options.safeGranted || !await this.options.safeGranted(entry.extensionId, hook)) {
-        this.auditSafe(entry, 'permission_denied', started);
-        return false;
-      }
-      return true;
-    } catch {
-      this.auditSafe(entry, 'error', started);
-      return false;
-    }
-  }
-
-  private async invokeSafe(
-    entry: RegisteredHook,
-    payload: unknown,
-    schema: ExtensionHookPayloadSchema,
-    authorizationRevision: number,
-  ): Promise<{ called: boolean; result?: unknown }> {
-    const started = Date.now();
-    const timeout = this.safeTimeout(entry.timeoutMs);
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeoutResult = new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => {
-        controller.abort();
-        reject(new Error('SAFE_HOOK_TIMEOUT'));
-      }, timeout);
-    });
-    try {
-      const result = await Promise.race([Promise.resolve().then(() => {
-        // Removal, reload, or a grant change during async checks cannot start stale code.
-        if (!this.isInvocationCurrent(entry, authorizationRevision)) return undefined;
-        return entry.handler(payload, controller.signal, { schema });
-      }), timeoutResult]);
-      if (!this.isInvocationCurrent(entry, authorizationRevision)) return { called: false };
-      this.auditSafe(entry, 'ok', started);
-      return { called: true, result };
-    } catch (error) {
-      this.auditSafe(entry, error instanceof Error && error.message === 'SAFE_HOOK_TIMEOUT' ? 'timeout' : 'error', started);
-      return { called: false };
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
-  private safeTimeout(timeoutMs?: number): number {
-    const configured = timeoutMs ?? this.options.defaultTimeoutMs ?? 1_000;
-    if (!Number.isFinite(configured)) return 1_000;
-    return Math.min(MAX_SAFE_HOOK_TIMEOUT_MS, Math.max(1, Math.floor(configured)));
   }
 
   private async invokeLegacy(entry: RegisteredHook, payload: unknown): Promise<{ called: boolean; result?: unknown }> {
@@ -624,13 +360,38 @@ export const extensionHooks = new HookRegistry({
   audit: queueAuditEvent,
 });
 
+/** Persistence hooks are injectable so the durable mutation window can be tested without a database. */
+export interface ExtensionHookGrantDependencies {
+  registry?: Pick<HookRegistry, 'withAuthorizationMutation'>;
+  readGrants?: () => Promise<Record<string, Record<string, boolean>>>;
+  writeGrants?: (grants: Record<string, Record<string, boolean>>) => Promise<void>;
+}
+
 /** Persist the user's install/first-use decision for one extension hook. */
-export async function setExtensionHookGrant(extensionId: string, hook: RegisteredExtensionHookName, granted: boolean): Promise<void> {
-  if (isSafeExtensionHookName(hook)) extensionHooks.invalidateAuthorization(extensionId, hook);
-  const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
-  const grants = await SullaSettingsModel.get('extensionHookGrants', {});
-  await SullaSettingsModel.set('extensionHookGrants', {
-    ...(grants || {}),
-    [extensionId]: { ...(grants?.[extensionId] || {}), [hook]: granted },
-  }, 'json');
+export async function setExtensionHookGrant(
+  extensionId: string,
+  hook: RegisteredExtensionHookName,
+  granted: boolean,
+  dependencies: ExtensionHookGrantDependencies = {},
+): Promise<void> {
+  const readGrants = dependencies.readGrants ?? (async() => {
+    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+    return await SullaSettingsModel.get('extensionHookGrants', {});
+  });
+  const writeGrants = dependencies.writeGrants ?? (async(grants: Record<string, Record<string, boolean>>) => {
+    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+    await SullaSettingsModel.set('extensionHookGrants', grants, 'json');
+  });
+  const persist = async() => {
+    const grants = await readGrants();
+    await writeGrants({
+      ...(grants || {}),
+      [extensionId]: { ...(grants?.[extensionId] || {}), [hook]: granted },
+    });
+  };
+  if (isSafeExtensionHookName(hook)) {
+    await (dependencies.registry ?? extensionHooks).withAuthorizationMutation(extensionId, hook, persist, !granted);
+    return;
+  }
+  await persist();
 }

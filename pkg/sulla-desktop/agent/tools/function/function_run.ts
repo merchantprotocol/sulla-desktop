@@ -5,14 +5,13 @@
 
 import { BaseTool, ToolResponse } from '../base';
 import { DEPS_FILES, RUNTIME_URLS } from './constants';
+import { FunctionRuntimeHttpClient } from './FunctionRuntimeHttpClient';
 import { materializeStoredFunctionInGuest, removeGuestFunctionMaterialization } from './guestFunctionMaterialization';
 import { FunctionBrowserInvocation } from '../../services/FunctionBrowserInvocation';
 import { functionBrowserCompositionRoot } from '../../services/FunctionBrowserCompositionRoot';
-import { isSafeExtensionHookName, isValidExtensionHookPayload } from '../../extensions/HookRegistry';
 import type { ExtensionHookPayloadSchema } from '../../extensions/HookRegistry';
-
-const MAX_SAFE_HOOK_BYTES = 16_384;
-const SAFE_HOOK_CLEANUP_TIMEOUT_MS = 1_000;
+import { ExtensionHookFunctionRunPolicy, ExtensionHookRuntimeCleanup, ExtensionHookRuntimeEnvelopeValidator, MAX_SAFE_HOOK_BYTES } from './ExtensionHookRuntimeSafety';
+export { ExtensionHookFunctionRunPolicy };
 
 export class FunctionTimeoutParser {
   parse(value: unknown): number {
@@ -22,78 +21,6 @@ export class FunctionTimeoutParser {
     if (!match) return 60_000;
     const factors: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000 };
     return Number(match[1]) * factors[match[2].toLowerCase()];
-  }
-}
-
-interface RuntimePostOptions {
-  signal?: AbortSignal;
-  maxRequestBytes?: number;
-  maxResponseBytes?: number;
-  safeErrors?: boolean;
-}
-
-async function runtimePost(url: string, body: unknown, options: RuntimePostOptions = {}): Promise<any> {
-  // The runtime containers start on first use and stop when idle; hold the
-  // runtime for the whole request so the idle reaper never stops it mid-call.
-  const runtime = Object.keys(RUNTIME_URLS).find(name => url.startsWith(`${ RUNTIME_URLS[name] }/`));
-  const { acquireFunctionRuntime } = await import('@pkg/backend/onDemandServices');
-  const release = runtime ? await acquireFunctionRuntime(runtime) : () => undefined;
-
-  try {
-    const serializedBody = JSON.stringify(body);
-    if (typeof serializedBody !== 'string') throw new Error(options.safeErrors ? 'FUNCTION_RUNTIME_FAILURE' : 'Function runtime request is not serializable');
-    if (options.maxRequestBytes !== undefined && Buffer.byteLength(serializedBody, 'utf8') > options.maxRequestBytes) {
-      throw new Error('FUNCTION_REQUEST_TOO_LARGE');
-    }
-    const request: RequestInit = {
-      method:  'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body:    serializedBody,
-    };
-    if (options.signal) request.signal = options.signal;
-    const res = await fetch(url, request);
-    let json: any;
-    if (options.maxResponseBytes === undefined) {
-      json = await res.json().catch(() => ({ detail: `non-JSON response (status ${ res.status })` }));
-    } else {
-      const declaredLength = Number(res.headers.get('content-length'));
-      if (Number.isFinite(declaredLength) && declaredLength > options.maxResponseBytes) {
-        await res.body?.cancel();
-        throw new Error('FUNCTION_RESPONSE_TOO_LARGE');
-      }
-      const reader = res.body?.getReader();
-      if (!reader) {
-        if (res.body) throw new Error('FUNCTION_RESPONSE_UNAVAILABLE');
-        const responseText = await res.text();
-        if (Buffer.byteLength(responseText, 'utf8') > options.maxResponseBytes) throw new Error('FUNCTION_RESPONSE_TOO_LARGE');
-        try { json = JSON.parse(responseText) } catch { json = { detail: 'non-JSON response' } }
-      } else {
-        const chunks: Uint8Array[] = [];
-        let byteLength = 0;
-        while (true) {
-          const next = await reader.read();
-          if (next.done) break;
-          byteLength += next.value.byteLength;
-          if (byteLength > options.maxResponseBytes) {
-            await reader.cancel();
-            throw new Error('FUNCTION_RESPONSE_TOO_LARGE');
-          }
-          chunks.push(next.value);
-        }
-        const bytes = new Uint8Array(byteLength);
-        let offset = 0;
-        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength }
-        try { json = JSON.parse(new TextDecoder().decode(bytes)) } catch { json = { detail: 'non-JSON response' } }
-      }
-    }
-    if (!res.ok) {
-      if (options.safeErrors) throw new Error('FUNCTION_RUNTIME_FAILURE');
-      const detail = (json)?.detail ?? JSON.stringify(json);
-      throw new Error(`HTTP ${ res.status }: ${ detail }`);
-    }
-    return json;
-  } finally {
-    release();
   }
 }
 
@@ -187,29 +114,6 @@ export interface StructuredFunctionOptions {
   payloadSchema?: ExtensionHookPayloadSchema;
 }
 
-/** Validates the host-approved callback projection before invoking a function runtime. */
-export class ExtensionHookFunctionRunPolicy {
-  allows(input: { slug: string; inputs?: Record<string, unknown> }, signal?: AbortSignal, payloadSchema?: ExtensionHookPayloadSchema): boolean {
-    const inputs = input.inputs;
-    if (!inputs || signal?.aborted || typeof input.slug !== 'string' || input.slug.length < 1 || input.slug.length > 128) return false;
-    const inputPrototype = Object.getPrototypeOf(inputs);
-    if (inputPrototype !== Object.prototype && inputPrototype !== null) return false;
-    const ownKeys = Reflect.ownKeys(inputs);
-    if (ownKeys.some(key => typeof key !== 'string')) return false;
-    const keys = (ownKeys as string[]).sort();
-    if (keys.length !== 2 || keys[0] !== 'hook' || keys[1] !== 'payload') return false;
-    const descriptors = Object.fromEntries(keys.map(key => [key, Object.getOwnPropertyDescriptor(inputs, key)]));
-    if (keys.some(key => !descriptors[key]?.enumerable || !Object.prototype.hasOwnProperty.call(descriptors[key], 'value'))) return false;
-    const hook = descriptors.hook.value;
-    if (!isSafeExtensionHookName(hook)) return false;
-    const payload = descriptors.payload.value;
-    const schema: ExtensionHookPayloadSchema = payloadSchema ?? { type: 'object', fields: {} };
-    return isValidExtensionHookPayload(payload, schema);
-  }
-
-  responseText(): string { return 'Extension hook callback failed' }
-}
-
 /** Shared runtime/vault/history path for tools and deterministic workflow admission. */
 export async function runFunctionStructured(
   input: { slug: string; inputs?: Record<string, unknown>; version?: string },
@@ -217,9 +121,17 @@ export async function runFunctionStructured(
 ): Promise<StructuredFunctionResult> {
   const safeHookMode = options.mode === 'extension-hook';
   const safeHookPolicy = safeHookMode ? new ExtensionHookFunctionRunPolicy() : undefined;
+  const safeRuntimeEnvelopeValidator = safeHookMode ? new ExtensionHookRuntimeEnvelopeValidator() : undefined;
   if (safeHookPolicy && !safeHookPolicy.allows(input, options.signal, options.payloadSchema)) {
     return { successBoolean: false, responseString: safeHookPolicy.responseText() };
   }
+  const runtimeClient = new FunctionRuntimeHttpClient(RUNTIME_URLS, async runtime => {
+    const { acquireFunctionRuntime } = await import('@pkg/backend/onDemandServices');
+    return await acquireFunctionRuntime(runtime);
+  }, fetch);
+  const runtimePost = (url: string, body: unknown, settings?: { signal?: AbortSignal; maxRequestBytes?: number; maxResponseBytes?: number; safeErrors?: boolean }) =>
+    runtimeClient.post(url, body, settings);
+  const safeRuntimeCleanup = safeHookMode ? new ExtensionHookRuntimeCleanup(runtimePost) : undefined;
   const slug: string = input.slug;
   const inputs: Record<string, unknown> = (input.inputs && typeof input.inputs === 'object') ? input.inputs : {};
   const version: string = input.version || '1.0.0';
@@ -228,7 +140,6 @@ export async function runFunctionStructured(
   let materializedDir: string | null = null;
   let runtimeContainerPath: string | null = null;
   let runtimeUrl: string | undefined;
-  let runtimeMayBeLoaded = false;
   let storedFiles: Record<string, unknown> = {};
   let manifest: any;
 
@@ -241,29 +152,7 @@ export async function runFunctionStructured(
   };
 
   const cleanupHookRuntime = async() => {
-    if (!safeHookMode || !runtimeMayBeLoaded || !runtimeContainerPath || !runtimeUrl) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const unload = runtimePost(`${ runtimeUrl }/unload`, { name: slug, version }, {
-        signal: controller.signal,
-        maxRequestBytes: MAX_SAFE_HOOK_BYTES,
-        maxResponseBytes: MAX_SAFE_HOOK_BYTES,
-        safeErrors: true,
-      }).then(() => undefined, () => undefined);
-      const timeout = new Promise<void>(resolve => {
-        timer = setTimeout(() => {
-          controller.abort();
-          resolve();
-        }, SAFE_HOOK_CLEANUP_TIMEOUT_MS);
-      });
-      await Promise.race([unload, timeout]);
-    } catch {
-      // Safe hook cleanup must never surface callback/runtime text or delay the host indefinitely.
-    } finally {
-      if (timer) clearTimeout(timer);
-      runtimeMayBeLoaded = false;
-    }
+    if (safeHookMode) await safeRuntimeCleanup?.unload(runtimeUrl, runtimeContainerPath, slug, version);
   };
 
   const lines: string[] = [];
@@ -366,12 +255,13 @@ export async function runFunctionStructured(
   lines.push(`Step ${ loadStep } — Loading function into runtime...`);
   let loadResult: any;
   try {
-    if (safeHookMode && runtimeContainerPath) runtimeMayBeLoaded = true;
+    if (safeHookMode && runtimeContainerPath) safeRuntimeCleanup?.markMayBeLoaded();
     loadResult = await runtimePost(
       `${ runtimeUrl }/load`,
       { name: slug, version, ...(runtimeContainerPath ? { path: runtimeContainerPath } : {}) },
       safeHookMode ? { signal: options.signal, maxRequestBytes: MAX_SAFE_HOOK_BYTES, maxResponseBytes: MAX_SAFE_HOOK_BYTES, safeErrors: true } : undefined,
     );
+    if (safeHookMode && !safeRuntimeEnvelopeValidator?.isLoadResult(loadResult)) throw new Error('FUNCTION_RUNTIME_FAILURE');
     lines.push(`✓ Loaded — entrypoint: ${ loadResult.entrypoint }, version: ${ loadResult.version }`);
   } catch (err) {
     return failAndRecord('load', `Load failed: ${ (err as Error).message }`);
@@ -415,6 +305,7 @@ export async function runFunctionStructured(
         maxResponseBytes: MAX_SAFE_HOOK_BYTES,
         safeErrors: true,
       });
+      if (!safeRuntimeEnvelopeValidator?.isInvokeResult(invokeResult)) throw new Error('FUNCTION_RUNTIME_FAILURE');
     } catch {
       return failAndRecord('invoke', 'Extension hook invocation failed.');
     }

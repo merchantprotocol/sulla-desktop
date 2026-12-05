@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   HookRegistry,
+  setExtensionHookGrant,
 } from '../../../extensions/HookRegistry';
 import type { ExtensionHookPayloadSchemas, ExtensionHookPayloads, HookPayloadSchemaNode, HookRegistryOptions } from '../../../extensions/HookRegistry';
 import { validateExtensionContract } from '../../../extensions/manifest';
@@ -52,6 +53,12 @@ function actionPayload(eventId: string): ExtensionHookPayloads['on_chat_message_
 function filterPayload(hostId: string, label: string): ExtensionHookPayloads['workflow_input'] {
   // Synthetic test-only fields; production DTOs intentionally remain empty until an owner approves them.
   return { hostId, label } as unknown as ExtensionHookPayloads['workflow_input'];
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done });
+  return { promise, resolve };
 }
 
 beforeEach(() => vi.spyOn(console, 'info').mockImplementation(() => undefined));
@@ -123,6 +130,38 @@ describe('additive extension callback contract', () => {
     expect(duplicate).not.toHaveBeenCalled();
   });
 
+  // risk: duplicate delivery — conflicting manifest options for one extension+hook must still produce one callback.
+  it('collapses conflicting safe declaration options by keeping the first declaration deterministically', async() => {
+    const hooks = configuredHooks();
+    const order: string[] = [];
+    const first = vi.fn(async() => { order.push('first') });
+    const conflicting = vi.fn(async() => { order.push('conflicting') });
+    const nextPriority = vi.fn(async() => { order.push('next-priority') });
+    hooks.register({ extensionId: 'function:conflict', hook: 'on_chat_message_committed', priority: 1, timeoutMs: 100, handler: first });
+    hooks.register({ extensionId: 'function:conflict', hook: 'on_chat_message_committed', priority: 50, timeoutMs: 4_000, handler: conflicting });
+    hooks.register({ extensionId: 'function:next', hook: 'on_chat_message_committed', priority: 2, handler: nextPriority });
+
+    await hooks.runAction('on_chat_message_committed', actionPayload('synthetic-event'));
+
+    expect(order).toEqual(['first', 'next-priority']);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(conflicting).not.toHaveBeenCalled();
+  });
+
+  // risk: v1 compatibility — duplicate legacy callback registrations retain their historical independent delivery.
+  it('does not collapse legacy v1 registrations while deduplicating safe hooks', async() => {
+    const hooks = configuredHooks();
+    const first = vi.fn();
+    const second = vi.fn();
+    hooks.register({ extensionId: 'function:legacy', hook: 'after_tool_call', priority: 1, handler: first });
+    hooks.register({ extensionId: 'function:legacy', hook: 'after_tool_call', priority: 20, timeoutMs: 50, handler: second });
+
+    await hooks.runAction('after_tool_call', { tool: 'synthetic' });
+
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
+  });
+
   // risk: stale callback — clear/reload and a prior disposer must not resurrect or remove the replacement registration.
   it('keeps old disposers harmless across clear and atomic replacement', async() => {
     const hooks = configuredHooks();
@@ -174,6 +213,40 @@ describe('additive extension callback contract', () => {
     resolveEnabled(true);
     await dispatch;
 
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  // risk: authorization race — no stale grant check or filter result can run past a durable revoke write.
+  it('fails closed throughout durable revocation and discards a late filter result from an old grant read', async() => {
+    const grantRead = deferred<boolean>();
+    const writeGate = deferred<void>();
+    const writeStarted = deferred<void>();
+    let persistedGrants: Record<string, Record<string, boolean>> = { 'function:window': { workflow_input: true } };
+    const handler = vi.fn(async() => ({ value: filterPayload('forged-host', 'replacement') }));
+    const safeGranted = vi.fn(() => grantRead.promise);
+    const hooks = configuredHooks({ safeGranted });
+    hooks.register({ extensionId: 'function:window', hook: 'workflow_input', handler });
+
+    const revoke = setExtensionHookGrant('function:window', 'workflow_input', false, {
+      registry: hooks,
+      readGrants: async() => persistedGrants,
+      writeGrants: async(next) => {
+        writeStarted.resolve();
+        await writeGate.promise;
+        persistedGrants = next;
+      },
+    });
+    await writeStarted.promise;
+
+    const revokedDispatch = hooks.runFilter('workflow_input', filterPayload('host-window', 'original'));
+    writeGate.resolve();
+    await revoke;
+    grantRead.resolve(true);
+    const result = await revokedDispatch;
+
+    expect(persistedGrants['function:window'].workflow_input).toBe(false);
+    expect(result).toEqual({ value: filterPayload('host-window', 'original') });
+    expect(safeGranted).not.toHaveBeenCalled();
     expect(handler).not.toHaveBeenCalled();
   });
 
