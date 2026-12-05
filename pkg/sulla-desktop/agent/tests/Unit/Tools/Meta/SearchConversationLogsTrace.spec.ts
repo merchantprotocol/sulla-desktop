@@ -42,7 +42,7 @@ function digest(label: string, length: 32 | 64 = 64): string {
 }
 
 function traceRecord(overrides: Record<string, unknown>): Record<string, unknown> {
-  const row = {
+  const row: Record<string, unknown> = {
     eventId: digest('event-default', 64),
     threadId: 'thread_1_1',
     runId: digest('run-a'),

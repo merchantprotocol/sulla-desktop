@@ -105,8 +105,8 @@ class ChatStallTraceRecordProjector {
   ]);
   private readonly providers = new Set(['codex', 'claude-code', 'cursor', 'opencode', 'api', 'unknown']);
   private readonly statuses = new Set(['started', 'completed', 'failed', 'stopped', 'cancelled', 'timeout', 'disconnected', 'ok', 'error', 'unknown']);
-  private readonly receipts = new Set(['observed', 'unknown']);
-  private readonly providerAcks = new Set(['unknown']);
+  private readonly receipts = new Set<'observed' | 'unknown'>(['observed', 'unknown']);
+  private readonly providerAcks = new Set<'unknown'>(['unknown']);
 
   project(value: unknown, filename: string, requestedThreadId?: string): ChatStallTraceProjection | undefined {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -216,9 +216,9 @@ class ChatStallTraceRecordProjector {
     return typeof row[key] === 'string' && values.includes(row[key] as T) ? row[key] as T : false;
   }
 
-  private stringEnum(row: Record<string, unknown>, key: string, values: ReadonlySet<string>): string | undefined | false {
+  private stringEnum<T extends string>(row: Record<string, unknown>, key: string, values: ReadonlySet<T>): T | undefined | false {
     if (!(key in row)) return undefined;
-    return typeof row[key] === 'string' && values.has(row[key] as string) ? row[key] as string : false;
+    return typeof row[key] === 'string' && values.has(row[key] as T) ? row[key] as T : false;
   }
 
   private boundedInteger(row: Record<string, unknown>, key: string, max: number, min = 0): number | undefined | false {
@@ -526,7 +526,7 @@ export class SearchConversationLogsWorker extends BaseTool {
         if (key) active.set(key, episode);
       } else if (event.phase === 'stall_clear' && event.transition === 'cleared') {
         const episode = key ? active.get(key) : undefined;
-        if (!episode) continue;
+        if (!key || !episode) continue;
         episode.clearEventId = event.eventId;
         episode.clearedAt = event.ts;
         active.delete(key);
