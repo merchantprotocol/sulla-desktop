@@ -81,9 +81,7 @@ class CodexAgentPromptSmoke {
       });
       const effectivePrompt = `${ prompt.stdout }\n${ prompt.stderr }`;
       if (prompt.status !== 0) {
-        const stderrLines = String(prompt.stderr ?? '').trim().split(/\r?\n/).filter(Boolean);
-        const diagnostic = stderrLines.at(-1) ?? '';
-        throw new Error(`Codex prompt-input exited status ${ prompt.status } signal ${ prompt.signal || 'none' }${ diagnostic ? `: ${ diagnostic }` : '' }`);
+        throw new Error('Codex prompt-input failed');
       }
       for (const marker of [
         'SYNTHETIC_CODEX_HOME_AGENTS',
@@ -91,17 +89,17 @@ class CodexAgentPromptSmoke {
         'SYNTHETIC_ROLE_NO_DELEGATION',
         'This file is not authorization.',
       ]) {
-        this.stage = `prompt-marker:${ marker }`;
+        this.stage = 'prompt-marker';
         assert.ok(effectivePrompt.includes(marker), `Codex 0.174.0 prompt omitted ${ marker }`);
       }
       this.stage = 'native-instruction-preservation';
       assert.equal(this.fileSystem.readFileSync(homeAgentsPath, 'utf8'), 'SYNTHETIC_CODEX_HOME_AGENTS: keep this user file.');
       assert.equal(this.fileSystem.readFileSync(repositoryAgentsPath, 'utf8'), 'SYNTHETIC_REPOSITORY_AGENTS: preserve project rules.');
       this.output.write('Synthetic prompt discovery passed for Codex 0.174.0; no provider call or delegation was made.\n');
-    } catch (error) {
-      const detail = (error instanceof Error ? error.message : 'unknown smoke failure').replace(/[\r\n%]/g, ' ').slice(0, 200);
+    } catch {
+      const detail = 'smoke failed';
       this.output.write(`::error title=Codex prompt smoke failure::stage=${ this.stage}; ${ detail }\n`);
-      throw error;
+      throw new Error('Codex prompt smoke failed');
     } finally {
       try {
         this.stagedInstructions?.dispose();

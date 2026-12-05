@@ -186,3 +186,10 @@ RUN apk add --no-cache alpine-base busybox ca-certificates tini openssl iproute2
 LABEL org.opencontainers.image.title="sulla-desktop-linux-runtime" org.opencontainers.image.version="0.3.0"
 ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["sleep", "infinity"]
+
+# CI-only smoke target: reconstruct the guest filesystem as a normal container
+# so Docker provides an ephemeral /proc mount to codex debug prompt-input.
+FROM scratch AS codex-prompt-smoke-rootfs
+COPY --from=image /image/rootfs/ /
+COPY --from=image /image/usr/ /usr/
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
