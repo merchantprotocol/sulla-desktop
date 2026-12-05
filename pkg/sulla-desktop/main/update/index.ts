@@ -53,9 +53,13 @@ enum State {
 }
 let state: State = State.UNCONFIGURED;
 
+/** How often to re-check; the generic feed doesn't say. */
+const DEFAULT_UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
+
 let autoUpdater: AppUpdater;
 /** When we should check for updates next, and whether automatic checks are on. */
 const checkSchedule = new UpdateCheckSchedule();
+checkSchedule.setIntervalMs(DEFAULT_UPDATE_INTERVAL);
 
 let macStagingPromise: Promise<StagedMacUpdate> | undefined;
 
@@ -176,9 +180,6 @@ function stageVerifiedMacUpdate(zipPath: string, targetVersion: string): Promise
  */
 type AnyUpdateInfo = UpdateInfo & { nextUpdateTime?: number; unsupportedUpdateAvailable?: boolean };
 
-/** How often to re-check; the generic feed doesn't say. */
-const DEFAULT_UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
-
 /**
  * Return a new AppUpdater; if no update configuration is available, returns
  * undefined. The configuration is app-update.yml, which electron-builder writes
@@ -239,6 +240,8 @@ async function getUpdater(): Promise<AppUpdater | undefined> {
   updater.autoInstallOnAppQuit = false;
   updater.on('error', (error) => {
     console.debug('update: error:', error);
+    // The configured updater can retry once its failed download leaves DOWNLOADING.
+    if (state === State.DOWNLOADING) state = State.CHECKED;
     updateState.error = error;
     updateState.downloaded = false;
     window.send('update-state', updateState);
@@ -414,7 +417,7 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
  * @returns Whether the update is being installed (always false).
  */
 async function doInitialUpdateCheck(): Promise<boolean> {
-  triggerUpdateCheck();
+  await triggerUpdateCheck();
 
   return false;
 }
@@ -426,27 +429,35 @@ async function triggerUpdateCheck() {
   if (!checkSchedule.autoChecks) {
     return;
   }
-  if (state !== State.DOWNLOADING) {
-    const result = await autoUpdater.checkForUpdates();
+  // A retry after a failed startup check is eligible to transition into a download.
+  if (state === State.ERROR) state = State.CHECKED;
+  try {
+    if (state !== State.DOWNLOADING) {
+      const result = await autoUpdater.checkForUpdates();
 
-    if (!result) {
-      // App update is disabled (likely because the app is not packaged).
-      return;
+      if (!result) {
+        // App update is disabled (likely because the app is not packaged).
+        return;
+      }
+
+      const updateInfo: AnyUpdateInfo = result.updateInfo;
+      const givenTimeDelta = updateInfo.nextUpdateTime
+        ? updateInfo.nextUpdateTime - Date.now()
+        : DEFAULT_UPDATE_INTERVAL;
+
+      // Enforce at least one minute between checks, even if the server is reporting
+      // bad times.
+      checkSchedule.setIntervalMs(Math.max(givenTimeDelta, 60_000));
     }
-
-    const updateInfo: AnyUpdateInfo = result.updateInfo;
-    const givenTimeDelta = updateInfo.nextUpdateTime
-      ? updateInfo.nextUpdateTime - Date.now()
-      : DEFAULT_UPDATE_INTERVAL;
-
-    // Enforce at least one minute between checks, even if the server is reporting
-    // bad times.
-    checkSchedule.setIntervalMs(Math.max(givenTimeDelta, 60_000));
+  } finally {
+    // A transient feed or download error must not permanently disable checking.
+    // Keep the selected interval if we have one; startup failures use the default.
+    if (checkSchedule.autoChecks && state !== State.UNCONFIGURED) {
+      checkSchedule.scheduleNext(() => triggerUpdateCheck().catch((error) => {
+        console.error('Automatic update check failed:', error);
+      }));
+    }
   }
-
-  // regardless of whether we actually made the check, schedule the next check.
-
-  checkSchedule.scheduleNext(triggerUpdateCheck);
 }
 
 export { supportUpdateApi } from './UpdateManager';
