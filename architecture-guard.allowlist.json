@@ -1773,7 +1773,6 @@
     },
     "pkg/sulla-desktop/main/captureStudioTracking.ts": {
       "rules": {
-        "mutable-state": 5,
         "procedural-module": 1
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"

@@ -18,11 +18,13 @@ import { CredentialFilledWindowProtection } from '../../../../main/browserTabs/C
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
 import { CaptureStudioDisplayMediaPolicy } from '../../../../main/CaptureStudioDisplayMediaPolicy';
 import { callCaptureStudio, registerCaptureStudioRpc } from '../../../../main/captureStudioRpc';
+import { registerCaptureStudioTracking } from '../../../../main/captureStudioTracking';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/WebsiteLoginAutofillHandler';
 
 const edge = vi.hoisted(() => ({
   ipc: null as EventEmitter | null,
   handle: vi.fn(),
+  exec: vi.fn(),
   openStudio: vi.fn(),
   getSources: vi.fn(),
   tabs: [] as SyntheticTab[],
@@ -36,9 +38,10 @@ vi.mock('electron', async() => {
     webContents: { getAllWebContents: () => edge.tabs },
     BrowserWindow: { getAllWindows: () => [] },
     desktopCapturer: { getSources: edge.getSources },
-    screen: { getPrimaryDisplay: () => ({ size: { width: 10, height: 10 } }) },
+    screen: { getCursorScreenPoint: () => ({ x: 0, y: 0 }), getPrimaryDisplay: () => ({ size: { width: 10, height: 10 } }) },
   };
 });
+vi.mock('child_process', async(importOriginal) => ({ ...await importOriginal<typeof import('child_process')>(), exec: edge.exec }));
 vi.mock('@pkg/window', () => ({ openCaptureStudio: edge.openStudio }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { log: vi.fn() }, sulla: { log: vi.fn() } } }));
 vi.mock('@pkg/utils/screenRecordingPermission', () => ({
@@ -86,7 +89,10 @@ const deniedFill = { allowed: false, filled: false, accountNameSafe: false, reas
 describe('credential capture interlock', () => {
   let recorder: SyntheticRecorder;
 
-  beforeAll(() => registerCaptureStudioRpc());
+  beforeAll(() => {
+    registerCaptureStudioRpc();
+    registerCaptureStudioTracking('darwin');
+  });
   beforeEach(() => {
     edge.home = mkdtempSync(join(tmpdir(), 'credential-capture-spec-'));
     edge.getSources.mockReset().mockResolvedValue(sources());
@@ -151,6 +157,48 @@ describe('credential capture interlock', () => {
     edge.getSources.mockResolvedValueOnce(items);
     const clean = await worker['_validatedCall']({});
     for (const { name } of items) expect(clean.responseString).toContain(name);
+  });
+
+  it.each(['before', 'during'])('sends only a protected focus title in camera-only tracking if filled %s lookup', async(when) => {
+    vi.useFakeTimers();
+    const ipc = (channel: string) => edge.handle.mock.calls.find(([name]) => name === channel)![1]();
+    let complete!: (error: null, stdout: string) => void;
+    edge.exec.mockReset().mockImplementation((_command, _options, callback) => { complete = callback; });
+    const rawTitle = 'Synthetic title | 91,92,93,94';
+    const raw = `Synthetic app|${ rawTitle }|1,2,3,4`;
+    const protectedInfo = {
+      app: 'Synthetic app',
+      title: 'Protected window',
+      bounds: { x: 1, y: 2, width: 3, height: 4 },
+    };
+    const tab = when === 'before' ? fillTab() : null;
+
+    recorder.register();
+    recorder.reportRecording(true);
+    ipc('capture-studio:start-tracking');
+    try {
+      await vi.advanceTimersByTimeAsync(500);
+      if (!tab) fillTab().close();
+      complete(null, raw);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorder.send.mock.calls).toEqual([['capture-studio:window-focus', protectedInfo]]);
+      expect(edge.getSources).not.toHaveBeenCalled();
+
+      const stillProtected = tab ?? fillTab();
+      await vi.advanceTimersByTimeAsync(500);
+      complete(null, raw);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorder.send).toHaveBeenCalledOnce();
+
+      stillProtected.close();
+      await vi.advanceTimersByTimeAsync(500);
+      complete(null, raw);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorder.send.mock.lastCall).toEqual(['capture-studio:window-focus', { ...protectedInfo, title: rawTitle }]);
+    } finally {
+      ipc('capture-studio:stop-tracking');
+      recorder.stop();
+    }
   });
 
   function requestStudioSources() {
