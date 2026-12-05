@@ -11,6 +11,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { ScreenshotWorker } from '../../../tools/capture/screenshot';
 import { RecorderStartWorker } from '../../../tools/capture/recorder_start';
+import { CredentialCaptureGate } from '../../../../main/browserTabs/CredentialCaptureGate';
 import { CredentialFilledWindowProtection } from '../../../../main/browserTabs/CredentialFilledWindowProtection';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
 import { callCaptureStudio, registerCaptureStudioRpc } from '../../../../main/captureStudioRpc';
@@ -50,13 +51,14 @@ class SyntheticTab extends EventEmitter {
 
 class SyntheticRecorder extends SyntheticTab {
   readonly id = 100;
+  mainFrame = {};
   readonly send = vi.fn();
-  register() { edge.ipc!.emit('capture-studio:rpc-register', { sender: this }); }
+  register() { edge.ipc!.emit('capture-studio:rpc-register', { sender: this, senderFrame: this.mainFrame }); }
   reply(started: boolean) {
     const { rpcId } = this.send.mock.lastCall![1];
-    edge.ipc!.emit('capture-studio:rpc-reply', { sender: this }, { rpcId, ok: true, result: { started, sessionDir: '/synthetic/recording' } });
+    edge.ipc!.emit('capture-studio:rpc-reply', { sender: this, senderFrame: this.mainFrame }, { rpcId, ok: true, result: { started, sessionDir: '/synthetic/recording' } });
   }
-  stop() { edge.ipc!.emit('capture-studio:recording-state', { sender: this }, { recording: false }); }
+  stop() { edge.ipc!.emit('capture-studio:recording-state', { sender: this, senderFrame: this.mainFrame }, { recording: false }); }
 }
 
 const pixels = Buffer.from('synthetic thumbnail');
@@ -231,6 +233,26 @@ describe('credential capture interlock', () => {
     expect(CredentialFilledDocumentGuard.isTainted(tab as any)).toBe(false);
   });
 
+  it.each(['did-navigate', 'render-process-gone'])('releases a timed-out start on %s without destroying the WebContents', async(event) => {
+    vi.useFakeTimers();
+    recorder.register();
+    const gate = CredentialCaptureGate.processWide();
+    const starting = callCaptureStudio('recorder.start', {}, { timeoutMs: 10 });
+    const timedOut = expect(starting).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(11);
+    await timedOut;
+    expect(gate.canStartFill()).toBe(false);
+
+    recorder.emit('did-navigate-in-page');
+    expect(gate.canStartFill()).toBe(false);
+    recorder.emit(event);
+    expect(recorder.isDestroyed()).toBe(false);
+    expect(gate.canStartFill()).toBe(true);
+    recorder.register();
+    recorder.reply(true); // Old RPC ID must not restore the lease in the new document.
+    expect(gate.canStartFill()).toBe(true);
+  });
+
   it('does not unblock a fill when a dispatched recorder start times out', async() => {
     vi.useFakeTimers();
     recorder.register();
@@ -242,6 +264,8 @@ describe('credential capture interlock', () => {
     const timedOut = expect(starting).rejects.toThrow(/timed out/);
     await vi.advanceTimersByTimeAsync(11);
     await timedOut;
+    expect(await handler.handle(input)).toEqual(deniedFill);
+    recorder.reply(true);
     expect(await handler.handle(input)).toEqual(deniedFill);
     recorder.close();
     expect(await handler.handle(input)).toMatchObject({ reason: 'missing_url' });
