@@ -16,6 +16,7 @@ import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from './ClerkAuthority.js';
+import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountProjector.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /**
@@ -27,6 +28,7 @@ export class IntegrationAccountService {
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly humanWebsiteLoginProjector: HumanWebsiteLoginAccountProjector = new HumanWebsiteLoginAccountProjector(websiteLoginMetadata),
   ) {}
 
   /** Narrow backup-only egress: personal items, fixed field allowlist, and a bound destination. */
@@ -84,11 +86,15 @@ export class IntegrationAccountService {
     }
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
-    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string }>([keys.userId, integrationId, accountFilter ?? null]);
+    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string | null; item_type?: string }>([keys.userId, integrationId, accountFilter ?? null]);
     this.host.requireGeneration(generation);
     const active = await this.host.localStore.findActiveAccount<{ active_account_id: string | null }>(keys.userId, integrationId);
     this.host.requireGeneration(generation);
-    const availableIds = result.rows.map(item => item.integration_ref.slice(integrationId.length + 1));
+    // Human Login items have no integration_ref; they can be listed/fill-routed but must never
+    // become the default integration account. Existing agent-saved active/default behavior stays.
+    const availableIds = result.rows
+      .filter(item => typeof item.integration_ref === 'string')
+      .map(item => item.integration_ref!.slice(integrationId.length + 1));
     const configuredActive = active.rows[0]?.active_account_id;
     const decrypted = await Promise.all(result.rows.map(async item => {
       const plaintext = JSON.parse(await this.host.openItemText(
@@ -102,13 +108,23 @@ export class IntegrationAccountService {
     // Without a chosen default, never fall back to a website login limited to named agents (for
     // example one an agent saved for itself): every caller of the default would see it as theirs.
     const fallbackIds = decrypted
-      .filter(({ plaintext }) => !this.restrictedWebsiteLogin(integrationId, plaintext))
-      .map(({ item }) => item.integration_ref.slice(integrationId.length + 1));
+      .filter(({ item, plaintext }) => typeof item.integration_ref === 'string' && !this.restrictedWebsiteLogin(integrationId, plaintext))
+      .map(({ item }) => item.integration_ref!.slice(integrationId.length + 1));
     const activeAccountId = configuredActive && availableIds.includes(configuredActive)
       ? configuredActive
       : fallbackIds[0];
-    const accounts = await Promise.all(decrypted.map(async({ item, plaintext }) => {
-      const accountId = item.integration_ref.slice(integrationId.length + 1);
+    const accountEntries = await Promise.all(decrypted.map(async({ item, plaintext }) => {
+      const humanLogin = integrationId === 'website' && item.integration_ref === null &&
+        item.collection_id === null && item.item_type === 'login';
+      if (humanLogin) {
+        const accountId = this.websiteLoginMetadata.accountIdForHumanItem(item.id);
+        // Preserve an older/custom agent website account if it already occupies this reserved handle.
+        if (!accountId || availableIds.includes(accountId)) return null;
+        return this.humanWebsiteLoginProjector.project(item, plaintext, activeAccountId) ?? null;
+      }
+      const accountId = typeof item.integration_ref === 'string' ? item.integration_ref.slice(integrationId.length + 1) : null;
+      if (!accountId) return null;
+      if (!item.integration_ref) return null;
       const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
       if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&
           agentPolicy.agents.length > 0 && !agentPolicy.agents.includes(requestingAgentId)) {
@@ -140,6 +156,7 @@ export class IntegrationAccountService {
           : {}),
       };
     }));
+    const accounts = accountEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     this.host.requireGeneration(generation);
     return { integrationId, activeAccountId, accounts };
   }

@@ -11,14 +11,19 @@ import type { ItemRow } from './LocalAuthorityTypes.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { LocalVaultError } from './LocalVaultError.js';
+import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { WebsiteLoginFillEnvelopeCipher } from './WebsiteLoginFillEnvelopeCipher.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 export interface WebsiteLoginFillPreparationInput {
   accountId: string;
+  /** Trusted Desktop metadata marker; prevents an item handle from aliasing a custom agent account. */
+  humanItem?: boolean;
   publicKey: unknown;
   tabOrigin: string;
   displayNameCandidate?: string;
+  /** The main-process caller identity; required for human-item policy rechecks. */
+  agentId?: string;
 }
 
 /** Opens a website login only long enough to encrypt it for the target renderer. */
@@ -27,6 +32,7 @@ export class WebsiteLoginFillService {
     private readonly host: LocalAuthorityHost,
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
   ) {}
 
   async prepare(
@@ -42,15 +48,23 @@ export class WebsiteLoginFillService {
       if (!/^[A-Za-z0-9._-]{1,128}$/.test(accountId)) {
         throw new LocalVaultError('invalid_operation', 400, 'Website login reference is invalid');
       }
+      if (input.humanItem !== undefined && typeof input.humanItem !== 'boolean') {
+        throw new LocalVaultError('invalid_operation', 400, 'Website login reference is invalid');
+      }
 
       const keys = this.host.requireKeys();
       const generation = this.host.generation;
-      const result = await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([
-        keys.userId,
-        `website/${ accountId }`,
-      ]);
+      const humanItem = input.humanItem === true;
+      const humanItemId = humanItem ? this.websiteLoginMetadata.humanItemIdFromAccountId(accountId) : null;
+      if (humanItem && (!humanItemId || this.websiteLoginMetadata.accountIdForHumanItem(humanItemId) !== accountId)) {
+        throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+      }
+      const result = humanItemId
+        ? await this.host.itemRepository.findOwnedHumanWebsiteLogin<ItemRow>([humanItemId, keys.userId])
+        : await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([keys.userId, `website/${ accountId }`]);
       const row = result.rows[0];
-      if (!row || row.owner_user_id !== keys.userId || row.collection_id) {
+      if (!row || row.owner_user_id !== keys.userId || row.collection_id ||
+          (humanItem && (row.id.toLowerCase() !== humanItemId || row.item_type !== 'login' || row.integration_ref !== null))) {
         throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
       }
 
@@ -67,11 +81,20 @@ export class WebsiteLoginFillService {
         item = JSON.parse(plaintextText) as VaultItemPlaintext;
         plaintextText = '';
 
-        if (item.integration?.integrationId !== 'website' || item.integration.accountId !== accountId) {
-          throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
-        }
-        if (!this.websiteLoginMetadata.matchesSite(item.integration.properties?.website_url, input.tabOrigin)) {
-          throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
+        if (humanItem) {
+          const allowedLevel = this.humanWebsiteLoginPolicy.levelForFill(item.agentPolicy, input.agentId?.trim() || 'sulla', input.tabOrigin);
+          const origins = this.websiteLoginMetadata.originsFromItemUris(item.uris);
+          if (item.type !== 'login' || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
+              !origins.some(origin => this.websiteLoginMetadata.matchesSite(origin, input.tabOrigin))) {
+            throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
+          }
+        } else {
+          if (item.integration?.integrationId !== 'website' || item.integration.accountId !== accountId) {
+            throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+          }
+          if (!this.websiteLoginMetadata.matchesSite(item.integration.properties?.website_url, input.tabOrigin)) {
+            throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
+          }
         }
 
         username = BrokerCredentialFields.credentialField(item, 'username') ?? '';

@@ -8,6 +8,7 @@ import type { IntegrationService } from '../../services/IntegrationService';
 import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
+import { WebsiteAccountVisibility } from './WebsiteAccountVisibility';
 
 type VaultListIntegrationService = Pick<IntegrationService, 'initialize' | 'getAccounts' | 'getFormValues'>;
 
@@ -23,6 +24,7 @@ export class VaultListWorker extends BaseTool {
     private readonly serviceProvider: () => VaultListIntegrationService = getIntegrationService,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly websiteAccounts: WebsiteAccountVisibility = new WebsiteAccountVisibility(credentialAccess, websiteLoginMetadata),
   ) {
     super();
   }
@@ -34,9 +36,13 @@ export class VaultListWorker extends BaseTool {
 
       const accounts = await service.getAccounts('website', { strict: true });
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
+      const visibleHumanAccounts = await this.websiteAccounts.visibleHumanWebsiteAccounts(service, accounts, agentId);
+      const visibleHumanAccountIds = new Set(visibleHumanAccounts.map(account => account.account_id));
+      const eligibleAccounts = accounts.filter(account =>
+        !this.websiteAccounts.isHumanWebsiteLogin('website', account) || visibleHumanAccountIds.has(account.account_id));
       const visibleAccounts: Array<{ accountId: string | undefined; name: string; origin: string }> = [];
 
-      for (const acct of accounts) {
+      for (const acct of eligibleAccounts) {
         const formValues = await service.getFormValues('website', acct.account_id, { strict: true });
         const storedValues: Record<string, string> = {};
         for (const fv of formValues) {
@@ -59,7 +65,7 @@ export class VaultListWorker extends BaseTool {
         }
 
         visibleAccounts.push({
-          accountId: this.safeAccountIdFrom(acct.account_id),
+          accountId: this.safeAccountIdFrom(acct),
           name: this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
           origin,
         });
@@ -101,10 +107,11 @@ export class VaultListWorker extends BaseTool {
     return name;
   }
 
-  /** Only UUID handles are safe to echo; legacy IDs may contain usernames or email addresses. */
-  private safeAccountIdFrom(accountId: string): string | undefined {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(accountId)
-      ? accountId
+  /** Human item handles and legacy UUID handles are safe; other legacy IDs may contain usernames. */
+  private safeAccountIdFrom(account: { account_id: string; humanItem?: boolean }): string | undefined {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(account.account_id) ||
+      (account.humanItem === true && this.websiteLoginMetadata.isHumanItemAccountId(account.account_id))
+      ? account.account_id
       : undefined;
   }
 }

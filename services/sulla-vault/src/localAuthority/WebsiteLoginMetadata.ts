@@ -10,6 +10,56 @@ export interface WebsiteLoginSiteParts {
 }
 
 export class WebsiteLoginMetadata {
+  /** Namespaced human Login handle; metadata projection suppresses an occupied custom agent ID. */
+  accountIdForHumanItem(itemId: unknown): string | null {
+    return typeof itemId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(itemId)
+      ? `item-${ itemId.toLowerCase() }`
+      : null;
+  }
+
+  /** Returns the UUID only for a handle minted by accountIdForHumanItem. */
+  humanItemIdFromAccountId(accountId: unknown): string | null {
+    if (typeof accountId !== 'string') return null;
+    const match = /^item-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(accountId);
+    return match?.[1]?.toLowerCase() ?? null;
+  }
+
+  isHumanItemAccountId(accountId: unknown): boolean {
+    return this.humanItemIdFromAccountId(accountId) !== null;
+  }
+
+  /** Canonical, unique http(s) origins from encrypted Login item URIs; invalid values are skipped. */
+  originsFromItemUris(value: unknown): string[] {
+    if (!Array.isArray(value)) return [];
+    const origins: string[] = [];
+    for (const entry of value) {
+      const uri = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).uri : undefined;
+      const origin = this.originFrom(uri);
+      if (origin && !origins.includes(origin)) origins.push(origin);
+    }
+    return origins;
+  }
+
+  /** Parse a broker's JSON-encoded origin list, skipping malformed and non-web entries. */
+  originsFromMetadata(value: unknown): string[] {
+    let values: unknown = value;
+    if (typeof value === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(value);
+        values = Array.isArray(parsed) ? parsed : [value];
+      } catch {
+        values = [value];
+      }
+    }
+    if (!Array.isArray(values)) return [];
+    const origins: string[] = [];
+    for (const entry of values) {
+      const origin = this.originFrom(entry);
+      if (origin && !origins.includes(origin)) origins.push(origin);
+    }
+    return origins;
+  }
+
   sitePartsFrom(value: unknown): WebsiteLoginSiteParts | null {
     if (typeof value !== 'string' || !value) return null;
     try {

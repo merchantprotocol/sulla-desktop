@@ -9,6 +9,8 @@ import Logging from '@pkg/utils/logging';
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import { HumanWebsiteLoginPolicy } from '../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy.js';
+import { HumanWebsiteLoginAutofillMetadata } from './HumanWebsiteLoginAutofillMetadata.js';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
 import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
@@ -19,12 +21,14 @@ import { IsolatedWorldLoginFiller } from './IsolatedWorldLoginFiller';
 import type { IsolatedWorldFillTarget } from './IsolatedWorldLoginFiller';
 import { MainProcessFillKey } from './MainProcessFillKey';
 import { TabFillSingleFlight } from './TabFillSingleFlight';
+import { WebsiteLoginPageScripts } from './WebsiteLoginPageScripts';
 
 
 const console = Logging.sulla;
 
 export interface WebsiteLoginAutofillInput {
   accountId?:             string;
+  humanItem?:             boolean;
   tabId?:                 string;
   agentId?:               string;
   origin?:                string;
@@ -59,6 +63,9 @@ export class WebsiteLoginAutofillHandler {
     private readonly singleFlight: TabFillSingleFlight<WebsiteLoginAutofillResult> = TabFillSingleFlight.processWide(),
     private readonly isolatedFiller: IsolatedWorldLoginFiller = new IsolatedWorldLoginFiller(websiteLoginMetadata),
     private readonly fillKeyFactory: () => Promise<MainProcessFillKey> = () => MainProcessFillKey.create(),
+    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
+    private readonly humanLoginMetadata: HumanWebsiteLoginAutofillMetadata = new HumanWebsiteLoginAutofillMetadata(websiteLoginMetadata, humanWebsiteLoginPolicy),
+    private readonly pageScripts: WebsiteLoginPageScripts = new WebsiteLoginPageScripts(websiteLoginMetadata),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -67,7 +74,7 @@ export class WebsiteLoginAutofillHandler {
     if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
     // One fill per tab at a time: a duplicate concurrent request shares the running fill.
-    const requestKey = JSON.stringify([accountId, input.agentId?.trim() || 'sulla', input.origin ?? null]);
+    const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null]);
     const outcome = await this.singleFlight.run(tabId, requestKey, signal => this.fillOnce(input, accountId, tabId, signal));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
     // A fill that hung (page, vault or dialog) past the deadline: the slot is already free.
@@ -86,31 +93,55 @@ export class WebsiteLoginAutofillHandler {
       } catch {
         return this.finish(accountId, false, false, false, 'metadata_unavailable');
       }
-      const savedSite = websiteUrl?.value;
-      const savedOrigin = this.websiteLoginMetadata.originFrom(savedSite);
-      const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
-      if (!savedOrigin || !savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
+      const humanLogin = input.humanItem === true;
+      let savedSites = [websiteUrl?.value].filter((value): value is string => Boolean(value));
+      let humanPolicyValue: string | undefined;
+      if (humanLogin) {
+        try {
+          const metadata = await this.humanLoginMetadata.forAccount(service, accountId, websiteUrl?.value);
+          savedSites = metadata.savedSites;
+          humanPolicyValue = metadata.policyValue;
+        } catch {
+          return this.finish(accountId, false, false, false, 'metadata_unavailable');
+        }
+      }
+      savedSites = savedSites.filter(value => this.websiteLoginMetadata.originFrom(value) !== null);
+      if (!savedSites.length) return this.finish(accountId, false, false, false, 'missing_url');
 
       if (input.origin !== undefined) {
-        if (!this.websiteLoginMetadata.matchesSite(savedSite, input.origin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
+        if (!savedSites.some(savedSite => this.websiteLoginMetadata.matchesSite(savedSite, input.origin))) {
+          return this.finish(accountId, false, false, false, 'origin_mismatch');
+        }
       }
 
-      let accessValue: IntegrationValue | null;
-      let agentsValue: IntegrationValue | null;
-      try {
-        accessValue = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
-        agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
-      } catch {
-        // A metadata read failure must not be confused with a legacy absent allow-list.
-        return this.finish(accountId, false, false, false, 'metadata_unavailable');
+      if (humanLogin) {
+        const currentUrl = this.tabViewManager.getWebContents(tabId)?.getURL();
+        if (!currentUrl) return this.finish(accountId, true, false, false, 'tab_unavailable');
+        if (!savedSites.some(savedSite => this.websiteLoginMetadata.matchesSite(savedSite, currentUrl))) {
+          return this.finish(accountId, false, false, false, 'origin_mismatch');
+        }
+        if (!this.humanLoginMetadata.canFill(humanPolicyValue, input.agentId?.trim() || 'sulla', currentUrl)) {
+          return this.finish(accountId, false, false, false, 'policy_denied');
+        }
+      } else {
+        // Keep agent-saved website login behavior unchanged on its legacy metadata gate.
+        let accessValue: IntegrationValue | null;
+        let agentsValue: IntegrationValue | null;
+        try {
+          accessValue = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
+          agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
+        } catch {
+          // A metadata read failure must not be confused with a legacy absent allow-list.
+          return this.finish(accountId, false, false, false, 'metadata_unavailable');
+        }
+        const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
+        const level = this.credentialAccess.levelFor({
+          storedLevel: agents === null ? 'none' : accessValue?.value,
+          agentId:     input.agentId?.trim() || 'sulla',
+          agents:      agents === null ? undefined : agents,
+        });
+        if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false, false, 'policy_denied');
       }
-      const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
-      const level = this.credentialAccess.levelFor({
-        storedLevel: agents === null ? 'none' : accessValue?.value,
-        agentId:     input.agentId?.trim() || 'sulla',
-        agents:      agents === null ? undefined : agents,
-      });
-      if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false, false, 'policy_denied');
       if (!this.vaultIsUnlocked()) return this.finish(accountId, true, false, false, 'vault_locked');
 
       // The supplied assetId must identify an existing tab exactly. No active-tab or fuzzy fallback.
@@ -119,7 +150,15 @@ export class WebsiteLoginAutofillHandler {
 
       const targetUrl = webContents.getURL();
       const targetOrigin = this.websiteLoginMetadata.originFrom(targetUrl);
-      if (!targetOrigin || !this.websiteLoginMetadata.matchesSite(savedSite, targetUrl)) return this.finish(accountId, false, false, false, 'origin_mismatch');
+      const savedSite = savedSites.find(value => this.websiteLoginMetadata.matchesSite(value, targetUrl));
+      if (!targetOrigin || !savedSite) return this.finish(accountId, false, false, false, 'origin_mismatch');
+      if (humanLogin) {
+        if (!this.humanLoginMetadata.canFill(humanPolicyValue, input.agentId?.trim() || 'sulla', targetUrl)) {
+          return this.finish(accountId, false, false, false, 'policy_denied');
+        }
+      }
+      const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
+      if (!savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
       const documentGuard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
       if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
 
@@ -128,7 +167,10 @@ export class WebsiteLoginAutofillHandler {
       if (this.isInsecurePage(targetUrl)) {
         // Same as the https path (executeJavaScript wakes the view): a slept tab cannot run the fill.
         this.tabViewManager.wakeView(tabId);
-        return await this.fillFromTrustedSide(webContents as unknown as IsolatedWorldFillTarget, accountId, savedSite, savedSiteParts, targetOrigin, input.displayNameCandidate, documentGuard, signal);
+        return await this.fillFromTrustedSide(
+          webContents as unknown as IsolatedWorldFillTarget, accountId, savedSite, savedSiteParts, targetOrigin,
+          input.displayNameCandidate, documentGuard, signal, humanLogin ? input.agentId?.trim() || 'sulla' : undefined, humanLogin,
+        );
       }
 
       // The renderer creates the private half and only returns its public JWK.
@@ -137,19 +179,16 @@ export class WebsiteLoginAutofillHandler {
       const keySlot = `__sullaVaultFill_${ randomUUID().replace(/-/g, '') }`;
       let keyConsumed = false;
       try {
-        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.buildKeySetupScript(keySlot, savedSiteParts));
+        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.pageScripts.buildKeySetupScript(keySlot, savedSiteParts));
         // Non-loopback http pages never reach this path (filled from the trusted side above),
         // so a missing page key here is a fill failure, not an insecure page.
         if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
         if (!tabOrigin || !this.websiteLoginMetadata.matchesSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
-        const action = await this.brokerProvider().prepareWebsiteLoginFill(
-          accountId,
-          publicKey,
-          tabOrigin,
-          input.displayNameCandidate,
-        );
+        const action = humanLogin
+          ? await this.brokerProvider().prepareWebsiteLoginFill(accountId, publicKey, tabOrigin, input.displayNameCandidate, input.agentId?.trim() || 'sulla', true)
+          : await this.brokerProvider().prepareWebsiteLoginFill(accountId, publicKey, tabOrigin, input.displayNameCandidate);
         if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         // Do not use a key created for one page if navigation occurred while the
@@ -165,7 +204,7 @@ export class WebsiteLoginAutofillHandler {
 
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,
-          this.buildFillScript(keySlot, savedSiteParts, action),
+          this.pageScripts.buildFillScript(keySlot, savedSiteParts, action),
         );
         keyConsumed = true;
 
@@ -194,11 +233,15 @@ export class WebsiteLoginAutofillHandler {
     displayNameCandidate: string | undefined,
     documentGuard: CredentialFilledDocumentGuard,
     signal: AbortSignal,
+    agentId?: string,
+    humanItem = false,
   ): Promise<WebsiteLoginAutofillResult> {
     const fillKey = await this.fillKeyFactory();
     let credentials: { username: string; password: string } | null = null;
     try {
-      const action = await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate);
+      const action = agentId
+        ? await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate, agentId, humanItem)
+        : await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate);
       if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
       if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
 
@@ -276,114 +319,4 @@ export class WebsiteLoginAutofillHandler {
     }
   }
 
-  /** Returns a public JWK only; the private key never crosses the renderer boundary. */
-  private buildKeySetupScript(keySlot: string, savedSite: WebsiteLoginSiteParts): string {
-    const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
-    return `
-      (async function() {
-        var keySlot = ${ JSON.stringify(keySlot) };
-        var matchesSite = ${ matchesSiteSource };
-        var savedSite = ${ JSON.stringify(savedSite) };
-        try {
-          var bridge = window.sullaBridge;
-          if (!matchesSite(savedSite, {
-            protocol: window.location.protocol,
-            hostname: window.location.hostname,
-            port: window.location.port
-          }) || !window.crypto || !window.crypto.subtle ||
-              !bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return null;
-          var form = bridge.detectLoginForm();
-          if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return null;
-          var pair = await window.crypto.subtle.generateKey({
-            name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256'
-          }, false, ['encrypt', 'decrypt']);
-          Object.defineProperty(window, keySlot, { configurable: true, enumerable: false, value: pair.privateKey });
-          try {
-            return await window.crypto.subtle.exportKey('jwk', pair.publicKey);
-          } catch {
-            delete window[keySlot];
-            return null;
-          }
-        } catch {
-          return null;
-        }
-      })();
-    `;
-  }
-
-  /** Decrypts only inside the target page and returns the bridge's boolean. */
-  private buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction): string {
-    const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
-    const encryptedAction = JSON.stringify({
-      version: action.version,
-      encryptedKey: action.encryptedKey,
-      iv: action.iv,
-      ciphertext: action.ciphertext,
-    });
-    return `
-      (async function() {
-        var keySlot = ${ JSON.stringify(keySlot) };
-        var privateKey = window[keySlot];
-        var matchesSite = ${ matchesSiteSource };
-        var savedSite = ${ JSON.stringify(savedSite) };
-        try { delete window[keySlot]; } catch {}
-        var aesKey = null;
-        var wrappedKey = null;
-        var iv = null;
-        var encrypted = null;
-        var plaintextBytes = null;
-        var plaintext = '';
-        var credentials = null;
-        try {
-          if (!privateKey || !window.crypto || !window.crypto.subtle || !matchesSite(savedSite, {
-            protocol: window.location.protocol,
-            hostname: window.location.hostname,
-            port: window.location.port
-          })) return false;
-          var action = ${ encryptedAction };
-          var decode = function(value) {
-            var binary = window.atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4));
-            var bytes = new Uint8Array(binary.length);
-            for (var index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
-            return bytes;
-          };
-          wrappedKey = decode(action.encryptedKey);
-          iv = decode(action.iv);
-          encrypted = decode(action.ciphertext);
-          var rawKey = await window.crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, wrappedKey);
-          aesKey = await window.crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['decrypt']);
-          new Uint8Array(rawKey).fill(0);
-          plaintextBytes = new Uint8Array(await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv, tagLength: 128 }, aesKey, encrypted));
-          plaintext = new TextDecoder().decode(plaintextBytes);
-          credentials = JSON.parse(plaintext);
-          if (!credentials || typeof credentials.username !== 'string' || !credentials.username ||
-              typeof credentials.password !== 'string' || !credentials.password) return false;
-          var bridge = window.sullaBridge;
-          if (!bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return false;
-          var form = bridge.detectLoginForm();
-          if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return false;
-          if (typeof bridge.markCredentialField !== 'function' ||
-              !bridge.markCredentialField(form.usernameHandle) || !bridge.markCredentialField(form.passwordHandle)) return false;
-          var usernameOk = bridge.setValue(form.usernameHandle, credentials.username);
-          var passwordOk = bridge.setValue(form.passwordHandle, credentials.password);
-          return Boolean(usernameOk && passwordOk);
-        } catch {
-          return false;
-        } finally {
-          if (wrappedKey) wrappedKey.fill(0);
-          if (iv) iv.fill(0);
-          if (encrypted) encrypted.fill(0);
-          if (plaintextBytes) plaintextBytes.fill(0);
-          if (credentials && typeof credentials === 'object') {
-            credentials.username = '';
-            credentials.password = '';
-          }
-          plaintext = '';
-          credentials = null;
-          aesKey = null;
-          privateKey = null;
-        }
-      })();
-    `;
-  }
 }

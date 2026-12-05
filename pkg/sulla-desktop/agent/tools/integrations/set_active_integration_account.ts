@@ -53,7 +53,7 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
       }
 
       // The default is shared by every agent, so a website login limited to some agents can't be it.
-      if (account_type === 'website' && !await this.websiteAccounts.sharedWithEveryAgent(service, account_id)) {
+      if (account_type === 'website' && !await this.websiteAccounts.sharedWithEveryAgent(service, account_id, account.humanItem === true)) {
         return {
           successBoolean: false,
           responseString: `Account "${ account_id }" is limited to specific agents, so it can't be the default website login. Pass its account_id to vault/autofill instead.`,

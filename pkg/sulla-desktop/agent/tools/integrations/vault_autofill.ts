@@ -13,6 +13,7 @@ import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
 import { getVaultKeyService } from '../../services/VaultKeyService';
 import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import { HumanWebsiteLoginPolicy } from '../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 import { VaultAutofillRefusalText } from './VaultAutofillRefusalText';
@@ -23,6 +24,7 @@ type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents'>;
 
 interface WebsiteLoginTarget {
   accountId: string;
+  humanItem: boolean;
   accountName: string;
   origin: string;
   displayNameCandidate: string;
@@ -59,6 +61,7 @@ export class VaultAutofillWorker extends BaseTool {
     websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly refusalText: VaultAutofillRefusalText = new VaultAutofillRefusalText(),
     tabViewManager: AutofillTabViewManager = BrowserTabViewManager.getInstance(),
+    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
   ) {
     super();
     this.serviceProvider = serviceProvider;
@@ -92,6 +95,7 @@ export class VaultAutofillWorker extends BaseTool {
 
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
         accountId:            target.accountId,
+        humanItem:            target.humanItem,
         tabId:                assetId,
         agentId,
         origin:               target.origin,
@@ -127,20 +131,40 @@ export class VaultAutofillWorker extends BaseTool {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
       const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true });
-      const savedSite = urlValue?.value;
-      const origin = this.websiteLoginMetadata.originFrom(savedSite);
-      if (!origin) {
-        missingUrl = true;
+      const humanLogin = account.humanItem === true;
+      let savedSites = [urlValue?.value].filter((value): value is string => Boolean(value));
+      let humanPolicyValue: string | undefined;
+      if (humanLogin) {
+        const [websiteUrls, policy] = await Promise.all([
+          service.getIntegrationValue('website', 'website_urls', account.account_id, { strict: true }),
+          service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true }),
+        ]);
+        const origins = this.websiteLoginMetadata.originsFromMetadata(websiteUrls?.value);
+        if (websiteUrls) savedSites = origins;
+        humanPolicyValue = policy?.value;
+      }
+      const matchingSite = savedSites.find(site => !requestedSite || this.websiteLoginMetadata.matchesSite(site, requestedSite));
+      if (!matchingSite) {
+        if (!savedSites.length) {
+          missingUrl = true;
+          continue;
+        }
+        if (requestedSite) originMismatch = true;
         continue;
       }
-      if (requestedSite && !this.websiteLoginMetadata.matchesSite(savedSite, requestedSite)) {
-        originMismatch = true;
+      const origin = this.websiteLoginMetadata.originFrom(matchingSite);
+      if (!origin) {
+        missingUrl = true;
         continue;
       }
       // Choosing for the agent: skip logins it may not autofill. A named account still
       // reaches the handler, which refuses it with policy_denied.
       let callerOnly = false;
-      if (!requestedAccountId) {
+      if (humanLogin) {
+        const policyHost = requestedSite ?? tabUrl;
+        const level = this.humanWebsiteLoginPolicy.levelForFill(humanPolicyValue, agentId, policyHost);
+        if (level !== 'autofill' && level !== 'full') continue;
+      } else if (!requestedAccountId) {
         const access = await this.autofillAccess(service, account.account_id, agentId);
         if (!access.allowed) {
           notAllowed = true;
@@ -152,6 +176,7 @@ export class VaultAutofillWorker extends BaseTool {
       const candidate = typeof account.label === 'string' ? account.label.trim() : '';
       const target = {
         accountId:            account.account_id,
+        humanItem:            humanLogin,
         accountName:          this.displayNameFrom(candidate),
         origin,
         displayNameCandidate: candidate,
@@ -161,7 +186,7 @@ export class VaultAutofillWorker extends BaseTool {
       // AgentItemWriter stores exactly the creator's ID in this allow-list for its new logins.
       // Prefer those only among the same-site candidates; otherwise retain the vault's existing
       // first-eligible-account ordering.
-      if (requestedSite && callerOnly && !callerOnlyTarget) callerOnlyTarget = target;
+      if (requestedSite && callerOnly && !humanLogin && !callerOnlyTarget) callerOnlyTarget = target;
     }
 
     if (callerOnlyTarget || firstAllowedTarget) return { target: callerOnlyTarget ?? firstAllowedTarget };
