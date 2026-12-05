@@ -36,6 +36,7 @@ import { parseJson } from '../services/JsonParseService';
 import { RunActivity } from '../services/RunActivity';
 import { ProviderToolActionRecorder, TurnToolActivity } from '../services/TurnToolActivity';
 import { ToolStepRecorder } from '../services/ToolStepRecorder';
+import type { ChatStallTraceFields } from '../services/ChatStallTraceRecorder';
 import { ProviderToolTranscript, ProviderToolTranscriptSink } from './ProviderToolTranscript';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
 import { workerModelRouting } from '../services/WorkerModelRouting';
@@ -628,6 +629,25 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
   }
 
+  /** Append only allowlisted stall telemetry to this graph's thread log. */
+  protected recordChatStallTrace(state: BaseThreadState, fields: ChatStallTraceFields): void {
+    const metadata = state.metadata as any;
+    const threadId = typeof metadata.conversationId === 'string' ? metadata.conversationId
+      : typeof metadata.threadId === 'string' ? metadata.threadId : undefined;
+    if (!threadId) return;
+    const runId = typeof metadata.runId === 'string' ? metadata.runId : undefined;
+    // Child work has its own graph/run identity. Do not attach the parent's UI
+    // send identifier when the child has no canonical one of its own.
+    const clientRunId = metadata.isSubAgent === true ? undefined
+      : typeof metadata.clientRunId === 'string' ? metadata.clientRunId : undefined;
+    try {
+      const { getConversationLogger } = require('../services/ConversationLogger');
+      getConversationLogger().recordChatStallTrace({
+        threadId, ...(runId ? { runId } : {}), ...(clientRunId ? { clientRunId } : {}), ...fields,
+      }, runId);
+    } catch { /* diagnostics must never affect model execution */ }
+  }
+
   /** Lazy-init ToolExecutor. Passes a context that bridges back to this node. */
   protected get toolExecutor(): ToolExecutor {
     if (!this._toolExecutor) {
@@ -638,6 +658,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         get currentNodeRunContext() { return null }, // overridden below
         wsChatMessage:         (state, content, role, kind) => this.wsChatMessage(state, content, role, kind),
         bumpStateVersion:      (state) => this.bumpStateVersion(state),
+        recordChatStallTrace:  (state, fields) => this.recordChatStallTrace(state, fields),
       }, this.agentAwarenessPolicy);
       // Wire live currentNodeRunContext via property descriptor
       Object.defineProperty(this._toolExecutor['ctx'], 'currentNodeRunContext', {
@@ -1928,6 +1949,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       turnTiming.recordModelRoute(this.turnTimingRouteLabel.route(providerId, provider.getModel?.()));
     }
     const stepProvider = providerId.includes('codex') ? 'codex' : providerId.includes('claude') ? 'claude' : 'api';
+    const traceProvider = providerId.includes('codex') ? 'codex'
+      : providerId.includes('claude') ? 'claude-code'
+        : providerId.includes('cursor') ? 'cursor'
+          : providerId.includes('opencode') ? 'opencode' : 'api';
     metadata.toolStepProvider = stepProvider;
     const stepRunId = typeof turnTiming?.runId === 'string' ? turnTiming.runId
       : typeof metadata.runId === 'string' ? metadata.runId : require('node:crypto').randomUUID();
@@ -1953,11 +1978,22 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const providerToolActionRecorder = new ProviderToolActionRecorder(state.metadata, RunActivity);
     const toolActivity = new TurnToolActivity(state.metadata, undefined, undefined, undefined, undefined, providerToolActionRecorder);
     // Any stream event (reasoning, turn events, relayed model output) is activity too.
+    let lastTraceActivityAt = 0;
     const onLiveness = (event?: { type?: string; spanId?: string }): void => {
       if (event?.spanId && event.type === 'reasoning_start') toolStepRecorder.startReasoningSpan(event.spanId);
       else if (event?.spanId && event.type === 'reasoning_end') toolStepRecorder.finishReasoningSpan(event.spanId);
-      state.metadata.lastActivityMs = Date.now();
+      const now = Date.now();
+      state.metadata.lastActivityMs = now;
       RunActivity.touch(state.metadata);
+      // Sample provider activity instead of writing token/event volume to disk.
+      if (now - lastTraceActivityAt >= 5_000) {
+        this.recordChatStallTrace(state, {
+          phase: 'model_activity', source: 'provider_stream',
+          provider: traceProvider,
+          at: now,
+        });
+        lastTraceActivityAt = now;
+      }
     };
     const onToolEvent = (event: { toolUseId: string; toolName: string; input?: unknown; result?: unknown; error?: string; resultChars: number; isError?: boolean }): void => {
       providerToolStarted = true;
@@ -2010,7 +2046,20 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       nodeRunContext?.turnTiming?.markPreModelEnd();
       reply = await provider.chatStream(messages, {
         onToken, onActivity, onMessageBoundary: () => segments.providerBoundary(),
-        onModelRequestStart: () => RunActivity.recordActionForMetadata(state.metadata, 'request_start'),
+        onModelRequestStart: () => {
+          RunActivity.recordActionForMetadata(state.metadata, 'request_start');
+          const last = messages[messages.length - 1];
+          const callIds = last?.role === 'user' && Array.isArray(last.content)
+            ? last.content.filter((block: any) => block?.type === 'tool_result' && typeof block.tool_use_id === 'string')
+              .map((block: any) => block.tool_use_id as string)
+            : last?.role === 'tool' && typeof last.tool_call_id === 'string' ? [last.tool_call_id] : [];
+          for (const callId of [...new Set(callIds)]) {
+            this.recordChatStallTrace(state, {
+              phase: 'provider_handoff_started', callId, source: 'provider_stream',
+              provider: traceProvider,
+            });
+          }
+        },
         onFilePatch, onContextCompaction, onToolEvent, onToolStarted, onLiveness,
       }, { ...options, state, executionContext });
       TurnHopTiming.mark(state, 'provider.chatStream.end');

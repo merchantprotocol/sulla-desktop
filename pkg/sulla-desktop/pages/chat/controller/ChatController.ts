@@ -478,8 +478,17 @@ export class ChatController {
 
   // ─── Run control ────────────────────────────────────────────────
   stop(): void {
-    if (this.thread.value.remote) { this.remoteStop?.(); return }
+    if (this.thread.value.remote) {
+      if (this.remoteStop) {
+        // A trace observer must not interfere with the existing remote stop path.
+        try { this.bus.emit({ kind: 'stopRequested', threadId: this.thread.value.id }) } catch { /* diagnostics cannot break Stop */ }
+        this.remoteStop();
+      }
+      return;
+    }
     if (this.remoteDraftSelected) return;
+    // Observers snapshot live run metadata before queued sends are rewritten.
+    try { this.bus.emit({ kind: 'stopRequested', threadId: this.thread.value.id }) } catch { /* diagnostics cannot break Stop */ }
     const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering');
     this.writeQueue(this.queue.value.map(message => ({
       ...message,

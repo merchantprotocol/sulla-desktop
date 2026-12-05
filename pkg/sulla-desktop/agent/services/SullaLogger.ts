@@ -29,13 +29,15 @@ import { redactToolArgs } from '../tools/toolCardFormatters';
 
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import util from 'node:util';
 
 import { autoTitleAfterMessages } from './ConversationTitleService';
 import { TitleMessageBuffer } from './TitleMessageBuffer';
-import { FileConversationEventAppender, type ConversationEventAppender } from './ConversationEventAppender';
+import { FileConversationEventAppender, OrderedDiagnosticAppendQueue, type ConversationEventAppender } from './ConversationEventAppender';
 import { ToolCallLogWriter } from './ToolCallLogWriter';
+import { ChatStallTraceRecorder, type ChatStallTraceInput, type ChatStallTraceResult } from './ChatStallTraceRecorder';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
 
@@ -384,6 +386,8 @@ export class TopicLog {
 // ══════════════════════════════════════════════════════════════════════════════
 
 class SullaLogger extends EventEmitter {
+  private readonly chatStallTraceRecorder: ChatStallTraceRecorder;
+  private readonly diagnosticAppendQueue: OrderedDiagnosticAppendQueue;
   private readonly toolCallLogWriter = new ToolCallLogWriter(
     (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
     id => ConversationHistoryModel.getFileAssociations(id),
@@ -410,7 +414,21 @@ class SullaLogger extends EventEmitter {
     this.dir = resolveSullaLogsDir();
     this.indexPath = path.join(this.dir, 'index.log');
     this.indexJsonlPath = path.join(this.dir, 'index.jsonl');
-    fs.mkdirSync(this.dir, { recursive: true });
+    this.diagnosticAppendQueue = new OrderedDiagnosticAppendQueue(
+      this.eventAppender,
+      () => mkdir(this.dir, { recursive: true }).then(() => undefined),
+      err => globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err),
+    );
+    this.chatStallTraceRecorder = new ChatStallTraceRecorder({
+      write: (threadId, event) => {
+        // UI-originated records must resolve to the same channel-qualified file
+        // as graph events, not create a parallel diagnostics sink.
+        return this.appendDiagnosticOnly(threadId, event);
+      },
+    });
+    // Keep lazy construction free of synchronous disk I/O: a first Stop may
+    // construct this logger on its cancellation path. Each writer ensures its
+    // directory at the appropriate synchronous or asynchronous boundary.
   }
 
   // ── Topic logging ────────────────────────────────────────────────────────
@@ -459,6 +477,28 @@ class SullaLogger extends EventEmitter {
     const filePath = path.join(this.dir, `conv_${ safeId }.jsonl`);
     this.jsonlPaths.set(conversationId, filePath);
     return filePath;
+  }
+
+  /**
+   * Append payload-free diagnostics without publishing conversation activity.
+   * Stall telemetry must not emit normal `event` listeners or bump
+   * ConversationHistory activity, either of which could alter UI/run state.
+   */
+  private appendDiagnosticOnly(conversationId: string, event: ConversationEvent): boolean {
+    if (isSubconsciousConversationId(conversationId) || event.type !== 'chat_stall_trace') return false;
+    try {
+      const filePath = this.resolveFilePath(conversationId, 'sulla-desktop');
+      const jsonlPath = this.resolveJsonlPath(conversationId);
+      // Format and freeze both rows before enqueueing; later state mutation or
+      // event-object reuse cannot alter what the asynchronous writer persists.
+      return this.diagnosticAppendQueue.enqueue([
+        { filePath, contents: formatEvent(event) },
+        { filePath: jsonlPath, contents: JSON.stringify(event) + '\n' },
+      ]);
+    } catch (err) {
+      globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err);
+      return false;
+    }
   }
 
   /** Start a new conversation — writes an entry to the index. */
@@ -645,6 +685,11 @@ class SullaLogger extends EventEmitter {
   }
 
   logToolCall(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): Promise<boolean> { return this.toolCallLogWriter.write(conversationId, toolName, args, result, toolCallId) }
+
+  /** Persist only allowlisted, payload-free chat diagnostics in the existing thread log. */
+  recordChatStallTrace(input: ChatStallTraceInput, resolvedRunId?: unknown): ChatStallTraceResult {
+    return this.chatStallTraceRecorder.record(input, resolvedRunId);
+  }
 
   logLLMCall(conversationId: string, direction: 'request' | 'response', data: Record<string, unknown>): void {
     this.log(conversationId, {

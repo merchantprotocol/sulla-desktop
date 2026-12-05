@@ -15,6 +15,7 @@
 
 import { reactive, readonly } from 'vue';
 import type { AgentRowState } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { ChatStallTraceIndicator, ChatStallTraceSource } from '@pkg/agent/services/ChatStallTraceRecorder';
 
 export type ComposerGlowPulse = 'hit' | 'soft' | 'tick';
 
@@ -40,6 +41,16 @@ export interface ComposerGlowClock {
   clearTimeout(handle: unknown): void;
   setInterval(fn: () => void, ms: number): unknown;
   clearInterval(handle: unknown): void;
+}
+
+export interface ComposerGlowStallTransition {
+  indicator: ChatStallTraceIndicator;
+  transition: 'entered' | 'cleared';
+  activitySource: ChatStallTraceSource;
+  source: ChatStallTraceSource;
+  quietMs: number;
+  lastActivityAt: number;
+  at: number;
 }
 
 export const browserGlowClock: ComposerGlowClock = {
@@ -88,8 +99,13 @@ export class ComposerGlow {
   private readonly pulseTimers = new Map<ComposerGlowPulse, unknown>();
   private streamTimer: unknown = null;
   private ticker: unknown = null;
+  private lastEventSource: ChatStallTraceSource = 'unknown';
+  private reportedStalled = false;
 
-  constructor(private readonly clock: ComposerGlowClock = browserGlowClock) {}
+  constructor(
+    private readonly clock: ComposerGlowClock = browserGlowClock,
+    private readonly onStallTransition?: (transition: ComposerGlowStallTransition) => void,
+  ) {}
 
   /** Run started or ended. Idle clears all activity immediately; CSS handles the short fade. */
   setActive(active: boolean): void {
@@ -98,6 +114,7 @@ export class ComposerGlow {
     if (active) {
       this.hits = [];
       this.lastEventAt = this.clock.now();
+      this.lastEventSource = 'root_turn';
     } else {
       this.reset();
       this.clearPulses();
@@ -122,36 +139,37 @@ export class ComposerGlow {
   /** A model action: a tool call or a primary-agent step. */
   action(): void {
     if (!this.mutable.active) return;
-    this.touch(true);
+    this.touch(true, 'root_turn');
     this.flash('hit');
   }
 
   /** A sub-agent check-in: counts as activity, pulses softer. */
   checkIn(): void {
     if (!this.mutable.active) return;
-    this.touch(true);
+    this.touch(true, 'agent_activity');
     this.flash('soft');
   }
 
   toolStarted(id: string): void {
     if (!this.mutable.active) return;
     this.runningTools.set(id, this.clock.now());
-    this.action();
+    this.touch(true, 'tool_start');
+    this.flash('hit');
   }
 
   toolFinished(id: string): void {
     const startedAt = this.runningTools.get(id);
     if (startedAt === undefined) { this.action(); return; }
     this.runningTools.delete(id);
-    this.recompute();
     // Every result is a status-line event and gets the same hit as its start.
-    this.action();
+    this.touch(true, 'tool_result');
+    this.flash('hit');
   }
 
   /** One streamed batch of reply text. Throttled to the mockup's ~230 ms cadence. */
   streamed(): void {
     if (!this.mutable.active) return;
-    this.touch(false);
+    this.touch(false, 'stream');
     this.mutable.streaming = true;
     if (this.streamTimer !== null) this.clock.clearTimeout(this.streamTimer);
     this.streamTimer = this.clock.setTimeout(() => {
@@ -169,7 +187,7 @@ export class ComposerGlow {
     if (!this.mutable.active && on) return;
     if (this.streamTimer !== null) { this.clock.clearTimeout(this.streamTimer); this.streamTimer = null }
     this.mutable.streaming = on;
-    if (on) this.touch(false);
+    if (on) this.touch(false, 'stream');
   }
 
   dispose(): void {
@@ -179,9 +197,10 @@ export class ComposerGlow {
     this.ticker = null;
   }
 
-  private touch(countsAsAction: boolean): void {
+  private touch(countsAsAction: boolean, source: ChatStallTraceSource): void {
     const now = this.clock.now();
     this.lastEventAt = now;
+    this.lastEventSource = source;
     if (countsAsAction) this.hits.push(now);
     this.recompute();
   }
@@ -195,8 +214,21 @@ export class ComposerGlow {
     for (const at of this.runningTools.values()) oldestTool = Math.min(oldestTool, at);
     this.mutable.deep = this.mutable.active && now - oldestTool >= ComposerGlow.deepAfterMs;
     // Waiting on a long tool or writing a reply is not a stall.
-    this.mutable.stalled = this.mutable.active && !this.mutable.deep && !this.mutable.streaming
+    const stalled = this.mutable.active && !this.mutable.deep && !this.mutable.streaming
       && now - this.lastEventAt >= ComposerGlow.stalledAfterMs;
+    if (this.reportedStalled !== stalled) {
+      this.reportedStalled = stalled;
+      const lastActivityAt = this.lastEventAt || now;
+      try {
+        this.onStallTransition?.({
+          indicator: 'glow', transition: stalled ? 'entered' : 'cleared',
+          activitySource: this.lastEventSource,
+          source: stalled ? 'timer' : this.lastEventSource,
+          quietMs: Math.max(0, now - lastActivityAt), lastActivityAt, at: now,
+        });
+      } catch { /* diagnostics must never change glow behavior */ }
+    }
+    this.mutable.stalled = stalled;
   }
 
   private flash(pulse: ComposerGlowPulse): void {
