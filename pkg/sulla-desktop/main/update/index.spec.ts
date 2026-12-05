@@ -2,11 +2,25 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { Settings } from '@pkg/config/settings';
+import { merge as mergeSettings } from '@pkg/config/settingsImpl';
+
+import {
+  SettingsWriteIpcHandler,
+  type SettingsWriteEventBus,
+  type SettingsWriteIpcEvent,
+  type SettingsWriteIpcRegistrar,
+  type SettingsWritePatch,
+} from '../SettingsWriteIpcHandler';
+
 const updaterHarness = vi.hoisted(() => ({
   instances: [] as Array<{ emit: (event: string, ...args: unknown[]) => boolean }>,
   checkForUpdates: vi.fn(),
   resolveCheck: undefined as ((result: unknown) => void) | undefined,
-  settingsEvents: undefined as { emit: (event: string, ...args: unknown[]) => boolean } | undefined,
+  settingsEvents: undefined as {
+    emit: (event: string, ...args: unknown[]) => boolean;
+    on: (event: string, listener: (...args: any[]) => void) => unknown;
+  } | undefined,
 }));
 const timerHarness = vi.hoisted(() => ({
   entries: [] as Array<{ callback: () => unknown; delay: number; active: boolean }>,
@@ -97,7 +111,10 @@ vi.mock('@pkg/main/mainEvents', async() => {
   const { EventEmitter: NodeEventEmitter } = await import('node:events');
   const emitter = new NodeEventEmitter();
 
-  updaterHarness.settingsEvents = emitter as unknown as { emit: (event: string, ...args: unknown[]) => boolean };
+  updaterHarness.settingsEvents = emitter as unknown as {
+    emit: (event: string, ...args: unknown[]) => boolean;
+    on: (event: string, listener: (...args: any[]) => void) => unknown;
+  };
 
   return { default: emitter };
 });
@@ -114,6 +131,31 @@ vi.mock('@pkg/utils/logging', () => ({
 vi.mock('@pkg/window', () => ({ send: vi.fn() }));
 
 const RETRY_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+function registerSettingsWriteIpc(settings: Settings) {
+  let listener: ((event: SettingsWriteIpcEvent, arg: SettingsWritePatch) => void) | undefined;
+  const ipcMain: SettingsWriteIpcRegistrar = {
+    handle: (_channel, registeredListener) => {
+      listener = registeredListener;
+    },
+  };
+  const store = { merge: mergeSettings, save: vi.fn() };
+  const logger = { log: vi.fn(), error: vi.fn() };
+  const handler = new SettingsWriteIpcHandler(
+    () => settings,
+    store,
+    updaterHarness.settingsEvents as unknown as SettingsWriteEventBus,
+    logger,
+  );
+
+  handler.register(ipcMain);
+
+  return (enabled: boolean) => {
+    const event: SettingsWriteIpcEvent = { frameId: 1, sender: { sendToFrame: vi.fn() } };
+
+    listener!(event, { application: { updater: { enabled } } });
+  };
+}
 
 describe('updater retry control flow', () => {
   let setupUpdate: typeof import('./index').default | undefined;
@@ -266,18 +308,19 @@ describe('updater retry control flow', () => {
   });
 
   // risk: update availability — turning automatic updates off must not strand a startup failure in ERROR when the user re-enables checks.
-  it('restarts checks through the settings-update handler after a failed check is disabled and re-enabled', async() => {
+  it('restarts checks through settings-write IPC after a failed check is disabled and re-enabled', async() => {
     updaterHarness.checkForUpdates.mockRejectedValueOnce(new Error('temporary feed failure'));
+    const setUpdaterEnabled = registerSettingsWriteIpc({ application: { updater: { enabled: true } } } as unknown as Settings);
 
     await expect(setupUpdate!(true)).resolves.toBe(false);
     await Promise.resolve();
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(1);
     expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(1);
 
-    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: false } } });
+    setUpdaterEnabled(false);
     expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
 
-    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: true } } });
+    setUpdaterEnabled(true);
     await Promise.resolve();
 
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
@@ -286,16 +329,18 @@ describe('updater retry control flow', () => {
 
   // risk: update recovery — disabling and re-enabling auto-checks after a download error must start the next check.
   it('restarts checks after a failed download is disabled and re-enabled', async() => {
+    const setUpdaterEnabled = registerSettingsWriteIpc({ application: { updater: { enabled: true } } } as unknown as Settings);
+
     await expect(setupUpdate!(true)).resolves.toBe(false);
     const updater = updaterHarness.instances[0];
 
     expect(updater).toBeDefined();
     updater!.emit('download-progress', { percent: 25, bytesPerSecond: 100, transferred: 25, total: 100 });
     updater!.emit('error', new Error('temporary download failure'));
-    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: false } } });
+    setUpdaterEnabled(false);
     expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
 
-    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: true } } });
+    setUpdaterEnabled(true);
     await Promise.resolve();
 
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
