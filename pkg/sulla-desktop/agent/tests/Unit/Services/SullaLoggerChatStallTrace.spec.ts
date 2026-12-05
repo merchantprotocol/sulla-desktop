@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import fs from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/sulla-chat-stall-trace-unit-logs' }));
@@ -22,6 +23,13 @@ class MemoryConversationAppender implements ConversationEventAppender {
 
 describe('SullaLogger chat stall trace append', () => {
   afterEach(() => vi.restoreAllMocks());
+
+  it('constructs the lazy logger without synchronous filesystem access', () => {
+    // risk: cancellation — a cold Stop must not block on log-directory creation before aborting.
+    const mkdirSync = vi.spyOn(fs, 'mkdirSync');
+    new SullaLogger(new MemoryConversationAppender());
+    expect(mkdirSync).not.toHaveBeenCalled();
+  });
 
   it('bounds accepted diagnostic writes while a persistence operation is pending', async() => {
     // risk: resource exhaustion — stalled storage cannot grow the in-memory diagnostics queue without limit.

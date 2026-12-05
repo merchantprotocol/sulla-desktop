@@ -426,7 +426,9 @@ class SullaLogger extends EventEmitter {
         return this.appendDiagnosticOnly(threadId, event);
       },
     });
-    fs.mkdirSync(this.dir, { recursive: true });
+    // Keep lazy construction free of synchronous disk I/O: a first Stop may
+    // construct this logger on its cancellation path. Each writer ensures its
+    // directory at the appropriate synchronous or asynchronous boundary.
   }
 
   // ── Topic logging ────────────────────────────────────────────────────────
