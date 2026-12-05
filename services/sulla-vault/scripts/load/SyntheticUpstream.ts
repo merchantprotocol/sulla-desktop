@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { createServer, type Server } from 'node:https';
+import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { TLSSocket } from 'node:tls';
 
@@ -16,6 +17,7 @@ export interface SyntheticUpstreamSnapshot {
   maxRequestBodyBytes: number;
   upstreamRequestAtNs: Record<string, string>;
   tlsConnectedAtNs: Record<string, string>;
+  credentialFingerprintByRequestId: Record<string, string>;
 }
 
 /** HTTPS-only upstream that records synthetic load and emits no logs or credential material. */
@@ -29,6 +31,7 @@ export class SyntheticUpstream {
   private maxBodyBytes = 0;
   private readonly requestAtNs = new Map<string, string>();
   private readonly tlsAtNs = new Map<string, string>();
+  private readonly credentialFingerprints = new Map<string, string>();
   private readonly tlsReadyAtNs = new WeakMap<TLSSocket, bigint>();
 
   constructor(
@@ -62,6 +65,7 @@ export class SyntheticUpstream {
       maxRequestBodyBytes: this.maxBodyBytes,
       upstreamRequestAtNs: Object.fromEntries(this.requestAtNs),
       tlsConnectedAtNs: Object.fromEntries(this.tlsAtNs),
+      credentialFingerprintByRequestId: Object.fromEntries(this.credentialFingerprints),
     };
   }
 
@@ -74,6 +78,13 @@ export class SyntheticUpstream {
     this.maxBodyBytes = 0;
     this.requestAtNs.clear();
     this.tlsAtNs.clear();
+    this.credentialFingerprints.clear();
+  }
+
+  capturedLogs(): string {
+    return [...this.credentialFingerprints].map(([requestId, credentialFingerprint]) =>
+      JSON.stringify({ requestId, credentialFingerprint }),
+    ).join('\n');
   }
 
   resetPeak(): void {
@@ -91,8 +102,13 @@ export class SyntheticUpstream {
 
   private handle(request: IncomingMessage, response: ServerResponse): void {
     const requestId = request.headers['x-sulla-load-id'];
+    const authorization = request.headers.authorization;
+    const credentialFingerprint = typeof authorization === 'string'
+      ? `sha256:${ createHash('sha256').update(authorization).digest('hex') }`
+      : null;
     if (typeof requestId === 'string') {
       this.requestAtNs.set(requestId, process.hrtime.bigint().toString());
+      if (credentialFingerprint) this.credentialFingerprints.set(requestId, credentialFingerprint);
       if (this.requestAtNs.size > 10_000) {
         const oldest = this.requestAtNs.keys().next().value as string;
         this.requestAtNs.delete(oldest);
@@ -114,23 +130,24 @@ export class SyntheticUpstream {
         this.shortRequests++;
         response.statusCode = 200;
         response.setHeader('content-type', 'application/json');
-        response.end('{"ok":true}');
+        response.end(JSON.stringify({ ok: true, credentialFingerprint }));
         return;
       }
-      this.openStream(response, holdSeconds);
+      this.openStream(response, holdSeconds, credentialFingerprint);
     });
     request.once('error', () => response.destroy());
   }
 
-  private openStream(response: ServerResponse, holdSeconds: number): void {
+  private openStream(response: ServerResponse, holdSeconds: number, credentialFingerprint: string | null): void {
     this.streamRequests++;
     this.active++;
     this.maximum = Math.max(this.maximum, this.active);
     response.statusCode = 200;
     response.setHeader('content-type', 'text/event-stream; charset=utf-8');
     response.setHeader('cache-control', 'no-store');
+    if (credentialFingerprint) response.setHeader('x-synthetic-credential-fingerprint', credentialFingerprint);
     response.flushHeaders();
-    response.write('data: synthetic\n\n');
+    response.write(`data: ${ JSON.stringify({ credentialFingerprint }) }\n\n`);
 
     let closed = false;
     const finish = () => {

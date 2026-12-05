@@ -33,4 +33,26 @@ describe('bounded vault load options', () => {
     const guard = new MachineCapacityGuard(async() => 'MemTotal: 16384000 kB\nMemAvailable: 4194303 kB\n');
     await expect(guard.check()).rejects.toThrow('only 4095 MiB is available (4 GiB required)');
   });
+
+  it('passes repeatable Vault env overrides through but refuses protected database, token, TLS and mode settings', () => {
+    // risk: security — a passthrough env flag must not let a load run repoint the Vault at another database or swap its identity.
+    const parser = new LoadOptionsParser();
+    const options = parser.parse(['--vault-env', 'SULLA_VAULT_ADMISSION_MAX_INFLIGHT=8', '--vault-env=EXTRA_FLAG=a=b']);
+    expect(options.vaultEnv).toEqual({ SULLA_VAULT_ADMISSION_MAX_INFLIGHT: '8', EXTRA_FLAG: 'a=b' });
+    for (const key of ['SULLA_VAULT_DATABASE_URL', 'SULLA_VAULT_ADMIN_DATABASE_URL', 'SULLA_VAULT_BROKER_TOKEN', 'SULLA_VAULT_TLS_CERT', 'SULLA_VAULT_MODE', 'NODE_OPTIONS', 'NODE_EXTRA_CA_CERTS', 'LOADTEST_SYNTHETIC_UPSTREAM']) {
+      expect(() => parser.parse(['--vault-env', `${ key }=x`])).toThrow(`cannot override protected setting ${ key }`);
+    }
+    expect(() => parser.parse(['--vault-env', 'lower=x'])).toThrow('uppercase environment variable name');
+  });
+
+  it('only runs image-backed charters against a pinned sulla-vault image with a safe container name prefix', () => {
+    // risk: data safety — a floating tag or unprefixed run could hit a mutable image or collide with someone else's containers.
+    const parser = new LoadOptionsParser();
+    const sha = '3d8725dbe68f8e629f81bad04f9747d00a3d0bfc';
+    expect(parser.parse(['--image', `ghcr.io/merchantprotocol/sulla-vault:sha-${ sha }`, '--name-prefix', 'vcp2-smoke-job1']))
+      .toMatchObject({ expectedCommitSha: sha, namePrefix: 'vcp2-smoke-job1', bodySizesKb: [20, 350], repeats: 3, cancelCount: 100, normalBusyConcurrency: 30 });
+    expect(() => parser.parse(['--image', 'ghcr.io/merchantprotocol/sulla-vault:latest', '--name-prefix', 'vcp2-x1'])).toThrow('pinned');
+    expect(() => parser.parse(['--image', `ghcr.io/merchantprotocol/sulla-vault:sha-${ sha }`])).toThrow('--name-prefix is required');
+    expect(() => parser.parse(['--image', `ghcr.io/merchantprotocol/sulla-vault:sha-${ sha }`, '--name-prefix', 'bad name'])).toThrow('safe Docker name prefix');
+  });
 });

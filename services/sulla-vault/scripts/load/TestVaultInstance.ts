@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { randomBytes } from 'node:crypto';
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { access } from 'node:fs/promises';
 import type { Readable } from 'node:stream';
@@ -11,6 +10,10 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 
 import { Agent, fetch as undiciFetch } from 'undici';
+import { ProcessHandleReader, type ProcessHandles } from './TestAssets.js';
+import { TestVaultSetupApi } from './TestVaultSetupApi.js';
+
+export { TestVaultSetupApi };
 
 export interface SyntheticServiceIdentities {
   broker: string;
@@ -34,7 +37,27 @@ export interface TestVaultProcessStatus {
   pid: number | null;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
-  heapOom: boolean;
+  heapOom: boolean | null;
+  restartCount?: number | null;
+}
+
+export interface LoadTestVaultInstance {
+  readonly origin: string;
+  readonly pid: number | undefined;
+  start(): Promise<void>;
+  provisionSyntheticCredential(value?: string): Promise<{ principalId: string }>;
+  rotateCredential(value: string): Promise<void>;
+  revokeCredential(): Promise<void>;
+  changeCredentialPolicy(allowed: boolean): Promise<void>;
+  lock(): Promise<void>;
+  unlock(): Promise<void>;
+  readMetrics(): Promise<Record<string, unknown>>;
+  readProcessHandles(): Promise<ProcessHandles>;
+  readRequestTimings(): Promise<Record<string, string>>;
+  readTelemetryRecords(): Promise<Record<string, unknown>>;
+  readContainerLogs(): Promise<string>;
+  status(): Promise<TestVaultProcessStatus>;
+  stop(): Promise<void>;
 }
 
 const TEST_VAULT_PORT = 40_135;
@@ -43,7 +66,7 @@ const TEST_VAULT_PORT = 40_135;
 type VaultChildProcess = ChildProcessByStdio<null, Readable, Readable>;
 
 /** Owns the child service process, its empty PGlite store, synthetic setup API and shutdown. */
-export class TestVaultInstance {
+export class TestVaultInstance implements LoadTestVaultInstance {
   private child?: VaultChildProcess;
   private processId?: number;
   private output = '';
@@ -51,6 +74,8 @@ export class TestVaultInstance {
   private exitCode: number | null = null;
   private exitSignal: NodeJS.Signals | null = null;
   private adminAgent?: Agent;
+  private setupApi?: TestVaultSetupApi;
+  private readonly processHandles = new ProcessHandleReader();
   readonly identities: SyntheticServiceIdentities;
   readonly origin = `https://127.0.0.1:${ TEST_VAULT_PORT }`;
   private readonly repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -95,15 +120,17 @@ export class TestVaultInstance {
     await this.waitForReady(child);
   }
 
-  async provisionSyntheticCredential(): Promise<{ principalId: string }> {
-    const api = new TestVaultSetupApi(this.origin, this.options.vaultCertificatePem);
-    try {
-      const principalId = await api.createUserAndCredential(this.identities);
-      return { principalId };
-    } finally {
-      await api.close();
-    }
+  async provisionSyntheticCredential(value?: string): Promise<{ principalId: string }> {
+    this.setupApi = new TestVaultSetupApi(this.origin, this.options.vaultCertificatePem);
+    const principalId = await this.setupApi.createUserAndCredential(this.identities, value);
+    return { principalId };
   }
+
+  async rotateCredential(value: string): Promise<void> { await this.requireSetupApi().rotateCredential(value); }
+  async revokeCredential(): Promise<void> { await this.requireSetupApi().revokeCredential(); }
+  async changeCredentialPolicy(allowed: boolean): Promise<void> { await this.requireSetupApi().changeCredentialPolicy(allowed); }
+  async lock(): Promise<void> { await this.requireSetupApi().lock(); }
+  async unlock(): Promise<void> { await this.requireSetupApi().unlock(); }
 
   async readMetrics(): Promise<Record<string, unknown>> {
     return this.readTestRoute('/_load/metrics');
@@ -119,18 +146,29 @@ export class TestVaultInstance {
     }
   }
 
+  async readProcessHandles(): Promise<ProcessHandles> {
+    return this.pid ? this.processHandles.read(this.pid) : { fdCount: null, socketCount: null };
+  }
+
+  async readTelemetryRecords(): Promise<Record<string, unknown>> { return {}; }
+
+  async readContainerLogs(): Promise<string> { return `${ this.output }\n${ this.errorOutput }`; }
+
   async status(): Promise<TestVaultProcessStatus> {
     return {
       pid: this.pid ?? null,
       exitCode: this.exitCode,
       signal: this.exitSignal,
       heapOom: /heap out of memory|allocation failed - javascript heap out of memory/i.test(this.errorOutput),
+      restartCount: 0,
     };
   }
 
   async stop(): Promise<void> {
     const child = this.child;
     this.child = undefined;
+    await this.setupApi?.close().catch(() => undefined);
+    this.setupApi = undefined;
     if (this.adminAgent) {
       await this.adminAgent.close().catch(() => undefined);
       this.adminAgent = undefined;
@@ -206,114 +244,9 @@ export class TestVaultInstance {
       .replaceAll(this.identities.approval, '[synthetic token]').replaceAll(this.identities.files, '[synthetic token]')
       .replaceAll(this.identities.bootstrap, '[synthetic token]');
   }
-}
 
-/** Creates/unlocks the empty test vault and adds its only provider item through the public API. */
-class TestVaultSetupApi {
-  private readonly agent: Agent;
-
-  constructor(private readonly origin: string, vaultCertificate: Buffer) {
-    // Keep setup's short-lived TLS connections separate from the agent used by
-    // telemetry; closing setup must not break the later metrics sampler.
-    this.agent = new Agent({ connect: { ca: vaultCertificate } });
+  private requireSetupApi(): TestVaultSetupApi {
+    if (!this.setupApi) throw new Error('Synthetic test Vault has not been provisioned');
+    return this.setupApi;
   }
-
-  async createUserAndCredential(identities: SyntheticServiceIdentities): Promise<string> {
-    const control = this.serviceHeaders('sulla-desktop-control', identities.control);
-    const session = (await this.request('/v1/human/session', {
-      method: 'POST', headers: control, body: '{}',
-    })).body;
-    const grantUrl = new URL(session.url as string);
-    const grant = new URLSearchParams(grantUrl.hash.slice(1));
-    const csrf = String(session.csrf);
-    const exchangeResponse = await this.request('/v1/human/session/exchange', {
-      method: 'POST',
-      headers: { ...control, origin: this.origin },
-      body: JSON.stringify({ grant: grant.get('grant'), csrf }),
-    });
-    const exchange = exchangeResponse.body;
-    let cookie = exchangeResponse.cookie;
-    if (!cookie) throw new Error('Synthetic vault session exchange did not set a cookie');
-    let csrfToken = String(exchange.csrf);
-    const unlockedResponse = await this.request('/v1/human/unlock', {
-      method: 'POST',
-      headers: { cookie, origin: this.origin, 'x-csrf-token': csrfToken },
-      body: JSON.stringify({ password: randomBytes(24).toString('base64url') }),
-    });
-    cookie = unlockedResponse.cookie ?? cookie;
-    csrfToken = String(unlockedResponse.body.csrf ?? csrfToken);
-
-    const status = (await this.request('/v1/desktop/status', { method: 'GET', headers: control })).body;
-    const principalId = String(status.principalId ?? '');
-    if (!principalId) throw new Error('Synthetic vault did not return the unlocked test principal');
-    const approval = this.serviceHeaders('sulla-desktop-approval', identities.approval);
-    await this.request('/v1/broker/integrations/openai/desktop-account', {
-      method: 'PUT',
-      headers: approval,
-      body: JSON.stringify({
-        accountId: 'synthetic-load',
-        label: 'Synthetic load test account',
-        connected: true,
-        values: { api_key: 'synthetic-load-api-key' },
-      }),
-    });
-    await this.allowSyntheticAgentForCredential(cookie, csrfToken);
-    return principalId;
-  }
-
-  async close(): Promise<void> { await this.agent.close(); }
-
-  private async request(path: string, init: { method: string; headers: Record<string, string>; body?: string }): Promise<{ body: Record<string, unknown>; cookie?: string }> {
-    const response = await undiciFetch(`${ this.origin }${ path }`, {
-      ...init,
-      dispatcher: this.agent as never,
-      headers: { 'content-type': 'application/json', ...init.headers },
-    });
-    if (!response.ok) throw new Error(`Synthetic vault setup ${ path } returned HTTP ${ response.status }`);
-    const rawCookie = response.headers.get('set-cookie');
-    const cookie = rawCookie?.split(';', 1)[0];
-    const body = response.status === 204 ? {} : await response.json() as Record<string, unknown>;
-    return { body, ...(cookie ? { cookie } : {}) };
-  }
-
-  private serviceHeaders(serviceId: string, token: string): Record<string, string> {
-    return { 'x-sulla-service-id': serviceId, authorization: `Bearer ${ token }` };
-  }
-
-  private async allowSyntheticAgentForCredential(cookie: string, csrfToken: string): Promise<void> {
-    const humanHeaders = { cookie, origin: this.origin, 'x-csrf-token': csrfToken };
-    const listed = await this.request('/v1/human/items', { method: 'GET', headers: humanHeaders });
-    const items = Array.isArray(listed.body.items) ? listed.body.items as Array<Record<string, unknown>> : [];
-    const account = items.find(item => {
-      const integration = item.integration as { integrationId?: unknown; accountId?: unknown } | undefined;
-      return integration?.integrationId === 'openai' && integration.accountId === 'synthetic-load';
-    });
-    const itemId = String(account?.id ?? '');
-    const revision = Number(account?.revision);
-    if (!itemId || !Number.isSafeInteger(revision) || revision < 1) {
-      throw new Error('Synthetic API-key item was not visible through the human vault API');
-    }
-    const revealed = await this.request(`/v1/human/items/${ encodeURIComponent(itemId) }/reveal`, {
-      method: 'POST', headers: humanHeaders, body: '{}',
-    });
-    const item = revealed.body.item as Record<string, unknown> | undefined;
-    if (!item || typeof item !== 'object') throw new Error('Synthetic API-key item could not be revealed through the test session');
-    const previousPolicy = item.agentPolicy as Record<string, unknown> | undefined;
-    item.agentPolicy = {
-      ...previousPolicy,
-      mode: 'agents',
-      level: 'autofill',
-      agents: ['load-harness-agent'],
-      sites: ['api.openai.com'],
-      expiresAt: null,
-      askFirst: false,
-      allowServerAgents: false,
-    };
-    await this.request(`/v1/human/items/${ encodeURIComponent(itemId) }`, {
-      method: 'PATCH',
-      headers: humanHeaders,
-      body: JSON.stringify({ revision, item }),
-    });
-  }
-
 }

@@ -22,6 +22,7 @@ export interface StreamHeaderResult {
   failed: boolean;
   failureKind?: string;
   failureDetail?: string;
+  retryAfter?: string;
 }
 
 export interface StreamCallOutcome extends StreamHeaderResult {
@@ -143,6 +144,7 @@ export class StreamCall {
         status: response.status,
         canceled: false,
         failed: !response.ok,
+        ...(response.headers.get('retry-after') ? { retryAfter: response.headers.get('retry-after')! } : {}),
       };
       if (!response.ok) {
         let failureKind = response.headers.get('x-sulla-vault-error') ?? undefined;
