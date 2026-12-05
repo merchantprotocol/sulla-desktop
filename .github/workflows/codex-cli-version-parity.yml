@@ -4,9 +4,13 @@ name: codex-cli-version-parity
 on:
   pull_request:
     paths:
+      - 'assets/runtime/guest/Dockerfile'
+      - 'services/sulla-agent/Dockerfile'
       - 'pkg/sulla-desktop/backend/guestClis.ts'
+      - 'pkg/sulla-desktop/shared/providerCliSelection.ts'
       - 'pkg/sulla-desktop/agent/tests/Unit/ModelRouting/GuestCliVersionParity.spec.ts'
       - 'pkg/sulla-desktop/agent/tests/Unit/ModelRouting/ProviderCliSelection.spec.ts'
+      - '.vitest.codex-cli-version-parity.config.mts'
       - '.github/workflows/codex-cli-version-parity.yml'
 
 permissions:
@@ -20,32 +24,18 @@ jobs:
   synthetic-guest-and-container-parity:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    services:
-      postgres:
-        image: pgvector/pgvector:0.8.1-pg16
-        env:
-          POSTGRES_USER: sulla
-          POSTGRES_PASSWORD: sulla-ci
-          POSTGRES_DB: sulla_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U sulla -d sulla_test"
-          --health-interval 2s --health-timeout 2s --health-retries 15
-    env:
-      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22.22.0
           cache: yarn
-      - name: Install test dependencies without lifecycle scripts
+      - name: Install isolated test dependencies
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
-      - name: Run synthetic Codex stale-binary and explicit-selection fixtures
-        run: >-
-          yarn test:agent
-          pkg/sulla-desktop/agent/tests/Unit/ModelRouting/GuestCliVersionParity.spec.ts
-          pkg/sulla-desktop/agent/tests/Unit/ModelRouting/ProviderCliSelection.spec.ts
-          --reporter=default --reporter=github-actions
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000 --silent
+      - name: Run the isolated parity fixture
+        run: yarn vitest run --config .vitest.codex-cli-version-parity.config.mts

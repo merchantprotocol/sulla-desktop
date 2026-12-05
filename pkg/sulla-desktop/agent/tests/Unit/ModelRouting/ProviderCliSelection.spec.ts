@@ -3,6 +3,13 @@ import { describe, expect, it } from 'vitest';
 
 import { providerCliContainerSettings, providerCliSnapshotForSelection } from '@pkg/shared/providerCliSelection';
 
+class NativeActionsParityReceipt {
+  emit(syntheticPath: string, version: string, exec: 'image-default' | 'explicit-selection'): void {
+    const redactedVersion = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version) ? version : 'none';
+    process.stdout.write(`::notice title=Provider CLI parity fixture::synthetic-path=${ syntheticPath }; version=${ redactedVersion }; exec=${ exec }\n`);
+  }
+}
+
 describe('durable provider CLI selections', () => {
   it('captures an explicit image-default marker for every CLI provider', () => {
     const snapshot = providerCliSnapshotForSelection({});
@@ -11,6 +18,7 @@ describe('durable provider CLI selections', () => {
       opencode: { mode: 'image-default' }, cursor: { mode: 'image-default' },
     });
     expect(providerCliContainerSettings(snapshot)).toEqual({ binds: [], env: {}, pinned: [] });
+    new NativeActionsParityReceipt().emit('worker-image-default', 'none', 'image-default');
   });
 
   it('binds exact selected releases read-only and leaves other provider image defaults intact', () => {
@@ -22,6 +30,9 @@ describe('durable provider CLI selections', () => {
     ]);
     expect(result.env.PATH.startsWith('/opt/sulla-provider-clis/claude-code/2.2.0/node_modules/.bin:/opt/sulla-provider-clis/codex/0.163.0/node_modules/.bin:')).toBe(true);
     expect(snapshot.opencode).toEqual({ mode: 'image-default' });
+    const receipt = new NativeActionsParityReceipt();
+    receipt.emit('worker-codex-pin/0.163.0', '0.163.0', 'explicit-selection');
+    receipt.emit('worker-non-codex-control/claude-code/2.2.0', '2.2.0', 'explicit-selection');
   });
 
   it('rejects unrepresentable, incomplete, or corrupted snapshots instead of silently selecting the image default', () => {
