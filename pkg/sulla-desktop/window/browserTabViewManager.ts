@@ -147,7 +147,8 @@ export class BrowserTabViewManager {
   private safeFilledUrl(value: string): string {
     try {
       const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? `${ url.origin }${ url.pathname }` : url.origin;
+      // Origin only after a credential fill: a path can carry an account identifier or token.
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
     } catch {
       return '';
     }

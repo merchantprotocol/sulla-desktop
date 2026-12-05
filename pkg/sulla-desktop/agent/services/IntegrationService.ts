@@ -191,7 +191,9 @@ export class IntegrationService {
       return ipcRenderer.invoke('vault:integration-metadata', { integrationId, accountId });
     }
     const broker = configuredVaultBrokerProvider.requireConfiguredCredentialBroker();
-    return agentContext
+    // Only website logins are authorized per agent inside Vault; every other integration keeps
+    // the existing owner-scoped metadata read (Clerk uses its own ClerkClient path).
+    return agentContext && integrationId === 'website'
       ? broker.integrationMetadataForAgent(agentContext, integrationId, accountId)
       : broker.integrationMetadata(integrationId, accountId);
   }
@@ -228,7 +230,8 @@ export class IntegrationService {
   /** Get the active/default account_id for an integration */
   async getActiveAccountId(integrationId: string, options: MetadataReadOptions = {}): Promise<string> {
     if (usesContainerVaultAuthority()) {
-      if (options.strict) {
+      // Agent-scoped website reads are per caller: never share them through the integration-keyed cache.
+      if (options.strict || (options.agentContext && integrationId === 'website')) {
         const metadata = await this.getLocalMetadata(integrationId, undefined, options.agentContext);
         const accountId = this.implicitAccountId(metadata, integrationId);
         if (!accountId) throw new Error(`No local vault account is configured for ${ integrationId }`);

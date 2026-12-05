@@ -285,7 +285,8 @@ describe('credential-filled browser tool egress', () => {
     setToolState(list);
     const listed = await (list as any)._validatedCall({});
     expect(listed.responseString).toContain('Credential-filled page');
-    expect(listed.responseString).toContain('https://example.test/redirect');
+    expect(listed.responseString).toContain('https://example.test');
+    expect(listed.responseString).not.toContain('/redirect');
     expect(listed.responseString).not.toContain('synthetic-password-marker');
     expect(listed.responseString).not.toContain('auth-token');
 
@@ -317,8 +318,8 @@ describe('credential-filled browser tool egress', () => {
       });
       await vi.advanceTimersByTimeAsync(1_000);
       const response = await pending;
-      expect(response.responseString).toContain('https://example.test/submit');
-      expect(response.responseString).toContain('https://example.test/failed');
+      expect(response.responseString).toContain('https://example.test');
+      expect(response.responseString).not.toContain('/submit');
       expect(response.responseString).toContain('request_failed');
       expect(response.responseString).not.toContain('synthetic-password-marker');
       expect(response.responseString).not.toContain('auth-token');

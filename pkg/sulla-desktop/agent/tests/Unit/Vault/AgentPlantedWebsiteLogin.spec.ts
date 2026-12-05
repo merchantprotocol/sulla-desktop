@@ -758,6 +758,9 @@ describe('human-owned website Login items', () => {
     (wired.service as any).activeAccountCache.set('website', { accountId: handle, expiresAt: Date.now() + 60_000 });
     await expect(wired.service.getActiveAccountId('website', { agentContext: allowedContext }))
       .rejects.toThrow('No local vault account is configured for website');
+    // Scoped website reads bypass the integration-keyed cache entirely (never read, never written).
+    expect((wired.service as any).activeAccountCache.get('website')?.accountId).toBe(handle);
+    await expect(wired.service.getActiveAccountId('website')).rejects.toThrow('No local vault account is configured for website');
     expect((wired.service as any).activeAccountCache.has('website')).toBe(false);
     const statusWithInvalidActive = await wired.service.getConnectionStatus('website', undefined, { agentContext: allowedContext });
     expect(statusWithInvalidActive.account_id).not.toBe(handle);
@@ -1088,6 +1091,56 @@ describe('human-owned website Login items', () => {
     expect(result.result.result).toMatchObject({ filled: true });
     expect(result.tabs.filledFields.password).toBe('newest-human-password-marker');
     expect(result.result.responseString).not.toContain('newest-human-password-marker');
+  });
+
+  it('limits the agent-scoped metadata route to Clerk default and website, and hides other agents linked logins (N01, N02)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const wired = wire(store);
+    for (const [property, value] of [['website_url', HUMAN_SITE], ['username', 'synthetic-linked-user'], ['password', 'synthetic-linked-password']]) {
+      await wired.writer.setAgentIntegrationCredential('agent-service', 'synthetic-token', {
+        claims, integrationId: 'website', accountId: 'creator-only-login', property, value,
+      } as any);
+    }
+    const scoped = (agentId: string, integrationId: string, accountId?: string) => wired.accounts.integrationMetadataForAgent(
+      'desktop-service', 'synthetic-token', { sub: OWNER_ID, agent_id: agentId, pod_id: 'synthetic-pod' } as any, integrationId, accountId);
+    await expect(scoped(CREATOR_AGENT_ID, 'github')).rejects.toMatchObject({ code: 'invalid_operation' });
+    await expect(scoped(CREATOR_AGENT_ID, 'clerk', 'secondary')).rejects.toMatchObject({ code: 'invalid_operation' });
+    await expect(scoped(CREATOR_AGENT_ID, 'clerk')).rejects.toMatchObject({ code: 'invalid_operation' });
+    expect((await scoped(CREATOR_AGENT_ID, 'website')).accounts.map(account => account.accountId)).toContain('creator-only-login');
+    const other = await scoped(OTHER_AGENT_ID, 'website');
+    expect(other.accounts.map(account => account.accountId)).not.toContain('creator-only-login');
+    expect(other.activeAccountId).not.toBe('creator-only-login');
+  });
+
+  it('does not list a login whose two policy copies restrict to disjoint sites (N04)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    plant(store, HUMAN_ITEM_ID, { policy: policy({ sites: ['qa.example.test'] }) });
+    store.rows[0].agent_policy = policy({ sites: ['other.example.test'] });
+    const wired = wire(store);
+    const metadata = await wired.accounts.integrationMetadataForAgent(
+      'desktop-service', 'synthetic-token', { sub: OWNER_ID, agent_id: CREATOR_AGENT_ID, pod_id: 'synthetic-pod' } as any, 'website');
+    expect(metadata.accounts).toHaveLength(0);
+  });
+
+  it('hides a title equal to a whitespace variant of the password and marks an oversize login unusable (V13, V18)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const passphrase = 'synthetic correct horse battery';
+    store.plantHumanItem(HUMAN_ITEM_ID, null, {
+      type: 'login', name: 'synthetic   correct\thorse  battery', username: HUMAN_USERNAME, password: passphrase,
+      uris: [{ uri: HUMAN_SITE }], agentPolicy: policy(),
+    });
+    const oversizeId = '11111111-1111-4111-8111-111111111299';
+    store.plantHumanItem(oversizeId, null, {
+      type: 'login', name: 'Oversize QA login', username: HUMAN_USERNAME, password: 'x'.repeat(70_000),
+      uris: [{ uri: HUMAN_SITE }], agentPolicy: policy(),
+    });
+    const wired = wire(store);
+    const metadata = await wired.accounts.integrationMetadataForAgent(
+      'desktop-service', 'synthetic-token', { sub: OWNER_ID, agent_id: CREATOR_AGENT_ID, pod_id: 'synthetic-pod' } as any, 'website');
+    const byId = new Map(metadata.accounts.map(account => [account.accountId, account]));
+    expect(byId.get(`item-${ HUMAN_ITEM_ID }`)?.label).toBe('Website login');
+    expect(JSON.stringify(metadata)).not.toContain('correct');
+    expect(byId.get(`item-${ oversizeId }`)?.connected).toBe(false);
   });
 
   it('re-reads a changed human policy on every list and fill call', async() => {

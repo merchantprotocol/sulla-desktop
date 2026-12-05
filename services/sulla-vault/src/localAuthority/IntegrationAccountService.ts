@@ -71,6 +71,11 @@ export class IntegrationAccountService {
         (accountId !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(accountId))) {
       throw new LocalVaultError('invalid_operation', 400, 'Agent metadata reference is invalid.');
     }
+    // Agent-scoped discovery is limited to the two surfaces that authorize per agent inside
+    // Vault: Clerk's default account and website logins. Other integrations stay settings-only.
+    if (!(integrationId === 'clerk' && accountId === 'default') && integrationId !== 'website') {
+      throw new LocalVaultError('invalid_operation', 400, 'Agent metadata is available only for the Clerk default account and website logins.');
+    }
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
     if (claims?.sub !== keys.userId || typeof claims?.agent_id !== 'string' ||
@@ -137,6 +142,12 @@ export class IntegrationAccountService {
       if (!accountId) return null;
       if (integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(accountId)) return null;
       if (!item.integration_ref) return null;
+      // A linked website login limited to named agents is visible only to those agents;
+      // a malformed allow-list fails closed. Empty means every agent (Vault policy rule).
+      if (integrationId === 'website' && requestingAgentId) {
+        const allowList = this.websiteLoginMetadata.agentAllowListFrom(plaintext.integration?.properties?.agents);
+        if (allowList === null || (Array.isArray(allowList) && allowList.length > 0 && !allowList.includes(requestingAgentId))) return null;
+      }
       const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
       if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&
           agentPolicy.agents.length > 0 && !agentPolicy.agents.includes(requestingAgentId)) {
@@ -170,7 +181,9 @@ export class IntegrationAccountService {
     }));
     const accounts = accountEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     this.host.requireGeneration(generation);
-    return { integrationId, activeAccountId, accounts };
+    // A scoped caller never learns an active account it cannot see.
+    const visibleActive = !requestingAgentId || accounts.some(account => account.accountId === activeAccountId) ? activeAccountId : undefined;
+    return { integrationId, activeAccountId: visibleActive, accounts: requestingAgentId && !visibleActive ? accounts.map(account => ({ ...account, active: false })) : accounts };
   }
 
   /** A website login whose agents property names specific agents (or is malformed, so fails closed). */

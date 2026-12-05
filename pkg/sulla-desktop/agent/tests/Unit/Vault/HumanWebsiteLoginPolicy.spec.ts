@@ -86,9 +86,10 @@ describe('human website-login routing policy', () => {
     ]);
   });
 
-  it('removes query and fragment from a credential-filled URL while retaining the route', () => {
-    expect(metadata.safeFilledDocumentUrl('https://login.example.test/auth?user=synthetic&password=fixture#token'))
-      .toBe('https://login.example.test/auth');
+  it('reduces a credential-filled URL to its origin (path, query and fragment can carry credentials)', () => {
+    expect(metadata.safeFilledDocumentUrl('https://login.example.test/u/synthetic-user/auth?user=synthetic&password=fixture#token'))
+      .toBe('https://login.example.test');
+    expect(metadata.safeFilledDocumentUrl('javascript:alert(1)')).toBe('');
   });
 
   it('checks full and historical credential values before truncating an item title', () => {

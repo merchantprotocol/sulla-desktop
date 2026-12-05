@@ -86,9 +86,12 @@ export class HumanWebsiteLoginPolicy {
       this.levelForListing(encrypted, agentId),
     );
     if (level !== 'autofill' && level !== 'full') return null;
+    const host = (site: string) => this.policySiteHost(site);
     const sites = database.sites.length === 0 ? encrypted.sites
       : encrypted.sites.length === 0 ? database.sites
-        : database.sites.filter(site => encrypted.sites.includes(site));
+        : database.sites.filter(site => encrypted.sites.some(other => host(other) !== null && host(other) === host(site)));
+    // Two restricted copies with no common site allow no site; [] would read as unrestricted.
+    if (sites.length === 0 && (database.sites.length > 0 || encrypted.sites.length > 0)) return null;
     const expiries = [database.expiresAt, encrypted.expiresAt].filter((expiry): expiry is string => typeof expiry === 'string');
     const expiresAt = expiries.sort((left, right) => Date.parse(left) - Date.parse(right))[0] ?? null;
     return { mode: 'agents', level, agents: [agentId], sites, expiresAt, askFirst: false, allowServerAgents: false };

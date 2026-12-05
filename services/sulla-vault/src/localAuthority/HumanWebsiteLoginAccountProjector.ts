@@ -8,6 +8,7 @@ import type { BrokerIntegrationMetadataResponse } from '../contracts.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
+import { MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /** Projects a personal human Login into only the metadata needed for website routing. */
@@ -44,7 +45,8 @@ export class HumanWebsiteLoginAccountProjector {
     return {
       accountId,
       label: properties.account_label,
-      connected: Boolean(username && password),
+      // Same eligibility the fill envelope enforces, so an unusable entry never shadows a usable one.
+      connected: Boolean(username && password) && Buffer.byteLength(username) + Buffer.byteLength(password) <= MAX_CREDENTIAL_BYTES,
       credentialRequired: true,
       active: accountId === activeAccountId,
       revision: item.revision,
@@ -54,19 +56,21 @@ export class HumanWebsiteLoginAccountProjector {
   }
 
   private safeLabel(value: unknown, item: VaultItemPlaintext, accountId: string): string {
-    const untruncatedLabel = typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim() : '';
-    const normalized = untruncatedLabel.toLowerCase();
+    const normalize = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase();
+    const untruncatedLabel = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+    const normalized = normalize(untruncatedLabel);
+    const history = Array.isArray(item.passwordHistory) ? item.passwordHistory : [];
     const sensitiveValues = [
       BrokerCredentialFields.credentialField(item, 'username'),
       BrokerCredentialFields.credentialField(item, 'password'),
-      ...(item.passwordHistory ?? []).map(entry => entry.password),
+      ...history.map(entry => (entry && typeof entry === 'object' ? (entry as { password?: unknown }).password : undefined)),
       item.totp,
       item.notes,
-      ...(item.fields ?? []).map(field => field.value),
-      ...(item.customFields ?? []).map(field => field.value),
+      ...(Array.isArray(item.fields) ? item.fields : []).map(field => field?.value),
+      ...(Array.isArray(item.customFields) ? item.customFields : []).map(field => field?.value),
     ].filter((secret): secret is string => typeof secret === 'string' && !!secret.trim());
     if (!untruncatedLabel || normalized === accountId.toLowerCase() || untruncatedLabel.includes('@') ||
-        sensitiveValues.some(secret => normalized.includes(secret.trim().toLowerCase()))) return 'Website login';
+        sensitiveValues.some(secret => normalized.includes(normalize(secret)))) return 'Website login';
     return untruncatedLabel.slice(0, 120);
   }
 }

@@ -93,8 +93,8 @@ export class WebsiteLoginMetadata {
     if (typeof value !== 'string' || !value) return '';
     try {
       const url = new URL(value);
-      if (url.protocol !== 'http:' && url.protocol !== 'https:') return url.origin || '';
-      return `${ url.origin }${ url.pathname }`;
+      // Origin only: a path can carry an account identifier or a token after a credential fill.
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
     } catch {
       return '';
     }
