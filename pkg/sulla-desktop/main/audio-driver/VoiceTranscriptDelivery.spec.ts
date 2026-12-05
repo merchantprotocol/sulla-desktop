@@ -224,8 +224,8 @@ describe('VoiceSessionAdapter transcript delivery integration', () => {
 
     await armPtt(origin);
     origin.controller.voiceCommand('ptt-activate');
-    whisper.feedMic(speechPcm());
     await vi.advanceTimersByTimeAsync(501);
+    whisper.feedMic(speechPcm());
 
     origin.controller.voiceCommand('ptt-end');
     await flushMicrotasks();
