@@ -1543,7 +1543,9 @@ export class BrowserTabViewManager {
    * `target="_blank"` links and plain `window.open(url)` calls become Sulla
    * tabs — that is what the user expects from the embedded browser.
    *
-   * Sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
+   * Deny child opens while this document or a native popup ancestor is filled.
+   *
+   * Otherwise sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
    * `new-window`) must stay real popups. Denying them makes `window.open()`
    * return `null`, which silently breaks every popup-based federated login:
    * Google Identity Services logs "Failed to open popup window", then the
@@ -1551,8 +1553,13 @@ export class BrowserTabViewManager {
    * has no opener to postMessage the credential back to, so accounts.google.com
    * bounces through /restart → /signin/oauth → /accountchooser forever.
    */
-  private buildWindowOpenHandler() {
+  private buildWindowOpenHandler(guard: CredentialFilledDocumentGuard) {
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
+      if (guard.hasLiveCredentialFilledDocumentInOpenerChain()) {
+        console.log('[BrowserTabView] credential-filled-window-open-suppressed');
+
+        return { action: 'deny' };
+      }
       if (this.isPopupRequest(details)) {
         return {
           action:                        'allow',
@@ -1571,6 +1578,15 @@ export class BrowserTabViewManager {
             },
           },
         };
+      }
+
+      // The renderer's open-url command persists the supplied URL before a
+      // WebContents exists. Unlike a native popup, that path cannot inherit
+      // the opener guard, so don't forward a tainted URL through it.
+      if (guard.isCredentialFillTainted()) {
+        console.log('[BrowserTabView] credential-filled-window-open-suppressed');
+
+        return { action: 'deny' };
       }
 
       openUrlInApp(details.url);
@@ -1612,15 +1628,15 @@ export class BrowserTabViewManager {
     popup: Electron.BrowserWindow,
     url: string,
     ownerForPopup: () => Electron.BrowserWindow | null,
-    inheritsCredentialSensitivity = false,
+    openerGuard: CredentialFilledDocumentGuard,
   ): void {
     const popupGuard = CredentialFilledDocumentGuard.forWebContents(popup.webContents);
-    if (inheritsCredentialSensitivity) popupGuard.markCredentialFilled();
+    popupGuard.inheritCredentialTaintFrom(openerGuard);
     if (!popupGuard.isCredentialFillTainted()) console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
-    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler());
+    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(popupGuard));
     popup.webContents.on('did-create-window', (nested, details) => {
-      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, popupGuard.isCredentialFillTainted());
+      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, popupGuard);
     });
 
     popup.webContents.on('console-message', (event) => {
@@ -1652,7 +1668,9 @@ export class BrowserTabViewManager {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    wc.setWindowOpenHandler(this.buildWindowOpenHandler());
+    const credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc);
+
+    wc.setWindowOpenHandler(this.buildWindowOpenHandler(credentialGuard));
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
@@ -1660,7 +1678,7 @@ export class BrowserTabViewManager {
     wc.on('did-create-window', (popup, details) => {
       const owner = currentOwner();
       if (owner) this.configurePopupWindow(
-        popup, details.url, currentOwner, CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted(),
+        popup, details.url, currentOwner, credentialGuard,
       );
     });
 
@@ -1672,30 +1690,23 @@ export class BrowserTabViewManager {
         ? this.failedUrls.get(tabId)!
         : currentUrl;
 
-      // Update the main-process registry — it fans out to subscribers via
-      // its own onChange event. Eliminates the direct renderer IPC path
-      // and the associated "Render frame was disposed" races.
-      tabRegistry.updateMeta(tabId, {
-        url:       CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()
-          ? this.safeFilledUrl(displayUrl)
-          : displayUrl,
-        title:     CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()
-          ? 'Credential-filled page'
-          : wc.getTitle(),
+      // Both consumers can persist metadata. Project sensitive state once,
+      // before sending it to either the registry or the address bar.
+      const tainted = credentialGuard.isCredentialFillTainted();
+      const meta = {
+        url:       tainted ? this.safeFilledUrl(displayUrl) : displayUrl,
+        title:     tainted ? 'Credential-filled page' : wc.getTitle(),
         isLoading: wc.isLoading(),
-      });
+      };
 
-      // Still send the full navigation state to the main window for the
-      // address bar chrome (handles back/forward state which is not in
-      // the registry shape).
+      tabRegistry.updateMeta(tabId, meta);
+
       const owner = currentOwner();
       if (owner) safeSend(owner.webContents, 'browser-tab-view:state-update', {
         tabId,
-        url:          displayUrl,
-        title:        wc.getTitle(),
+        ...meta,
         canGoBack:    wc.navigationHistory.canGoBack(),
         canGoForward: wc.navigationHistory.canGoForward(),
-        isLoading:    wc.isLoading(),
       });
     };
 
@@ -1814,6 +1825,7 @@ export class BrowserTabViewManager {
           break;
 
         case 'view-source':
+          if (credentialGuard.isCredentialFillTainted()) break;
           wc.executeJavaScript('document.documentElement.outerHTML', true).then((html) => {
             const { BrowserWindow: BW } = require('electron');
             const win = new BW({ width: 800, height: 600, title: `Source: ${ wc.getURL() }` });
@@ -1829,6 +1841,7 @@ export class BrowserTabViewManager {
         case 'ai-translate':
         case 'ai-explain-page':
         case 'ai-screenshot':
+          if (credentialGuard.isCredentialFillTainted()) break;
           const owner = currentOwner();
           if (owner) safeSend(owner.webContents, 'browser-context-menu:ai-action', { tabId, action, ...data });
           break;

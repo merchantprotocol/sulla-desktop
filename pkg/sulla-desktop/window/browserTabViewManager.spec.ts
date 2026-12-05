@@ -10,6 +10,10 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }));
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
+vi.mock('@pkg/window', async(importOriginal) => ({
+  ...await importOriginal<typeof import('@pkg/window')>(),
+  openUrlInApp: vi.fn(),
+}));
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
@@ -31,6 +35,7 @@ import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
 import { WindowOverlayLayers } from './WindowOverlayLayers';
 import Logging from '@pkg/utils/logging';
+import { openUrlInApp } from '@pkg/window';
 
 const ownerWindow = (id: number) => ({
   id,
@@ -159,6 +164,142 @@ describe('BrowserTabViewManager window ownership', () => {
     expect(manager.destroyView).toHaveBeenCalledWith('owned');
     expect(manager.destroyView).not.toHaveBeenCalledWith('handoff');
     expect(manager.focusedTabIds.has(owner.id)).toBe(false);
+  });
+
+  it('denies new tabs and windows from a tainted opener without forwarding or logging URL detail (R5-04)', () => {
+    const owner = ownerWindow(46);
+    const webContents = Object.assign(new EventEmitter(), { ipc: new EventEmitter(), setWindowOpenHandler: vi.fn() });
+    const view = { webContents };
+    const manager = managerWith('tainted-opener', view, owner);
+    manager.ensureSession = vi.fn();
+    manager.attachListeners('tainted-opener', view);
+    const open = webContents.setWindowOpenHandler.mock.calls[0][0];
+    const url = 'https://example.test/result?token=synthetic-opener-marker';
+    const log = vi.spyOn(Logging.sulla, 'log');
+    try {
+      open({ url: 'https://example.test/normal', disposition: 'foreground-tab', features: '' });
+      expect(openUrlInApp).toHaveBeenCalledWith('https://example.test/normal');
+      vi.mocked(openUrlInApp).mockClear();
+
+      CredentialFilledDocumentGuard.forWebContents(webContents as any).markCredentialFilled();
+      for (const disposition of ['foreground-tab', 'background-tab', 'new-window']) {
+        expect(open({ url, disposition, features: '' })).toEqual({ action: 'deny' });
+      }
+      expect(openUrlInApp).not.toHaveBeenCalled();
+      expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic-opener-marker');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('blocks new tabs from already-open nested popups after the ancestor fills (R5-04)', () => {
+    const owner = ownerWindow(48);
+    const contents = () => Object.assign(new EventEmitter(), { ipc: new EventEmitter(), setWindowOpenHandler: vi.fn() });
+    const webContents = contents();
+    const view = { webContents };
+    const manager = managerWith('popup-ancestor', view, owner);
+    manager.attachListeners('popup-ancestor', view);
+    const popup = () => ({ webContents: contents(), once: vi.fn() });
+    const first = popup();
+    const nested = popup();
+    webContents.emit('did-create-window', first, { url: 'https://example.test/first' });
+    first.webContents.emit('did-create-window', nested, { url: 'https://example.test/nested' });
+    CredentialFilledDocumentGuard.forWebContents(webContents as any).markCredentialFilled();
+    const open = nested.webContents.setWindowOpenHandler.mock.calls[0][0];
+    const url = 'https://example.test/?detail=synthetic-popup-marker';
+
+    expect(open({ url, disposition: 'foreground-tab', features: '' })).toEqual({ action: 'deny' });
+    expect(openUrlInApp).not.toHaveBeenCalled();
+  });
+
+  it('allows popups after the filled document navigates but keeps the child tainted (R5-04)', () => {
+    const owner = ownerWindow(49);
+    const contents = () => Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      setWindowOpenHandler: vi.fn(),
+      getURL: () => 'https://example.test/dashboard',
+      getTitle: () => 'Dashboard',
+      isLoading: () => false,
+      navigationHistory: { canGoBack: () => true, canGoForward: () => false },
+    });
+    const webContents = contents();
+    const view = { webContents };
+    const manager = managerWith('popup-after-navigation', view, owner);
+    manager.faviconUrls = new Map();
+    manager.ensureSession = vi.fn();
+    manager.failedUrls = new Map();
+    manager.attachListeners('popup-after-navigation', view);
+
+    const open = webContents.setWindowOpenHandler.mock.calls[0][0];
+    const url = 'https://example.test/details?state=synthetic-child-marker';
+    const details = { url, disposition: 'new-window', features: 'width=400' };
+    const log = vi.spyOn(Logging.sulla, 'log');
+    try {
+      CredentialFilledDocumentGuard.forWebContents(webContents as any).markCredentialFilled();
+      expect(open(details)).toEqual({ action: 'deny' });
+      webContents.emit('did-navigate-in-page');
+      expect(open(details)).toEqual({ action: 'deny' });
+
+      webContents.emit('did-navigate');
+      expect(open(details)).toMatchObject({ action: 'allow' });
+      const child = { webContents: contents(), once: vi.fn() };
+      webContents.emit('did-create-window', child, details);
+
+      const childGuard = CredentialFilledDocumentGuard.forWebContents(child.webContents as any);
+      expect(childGuard.isCredentialFillTainted()).toBe(true);
+      expect(childGuard.isCredentialFilledDocument()).toBe(false);
+      const childOpen = child.webContents.setWindowOpenHandler.mock.calls[0][0];
+      expect(childOpen(details)).toMatchObject({ action: 'allow' });
+
+      vi.mocked(openUrlInApp).mockClear();
+      expect(open({ url, disposition: 'foreground-tab', features: '' })).toEqual({ action: 'deny' });
+      expect(openUrlInApp).not.toHaveBeenCalled();
+      expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic-child-marker');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('emits only origin and a fixed title to renderer history after credential-filled navigation (V15)', () => {
+    const send = vi.fn();
+    const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send } };
+    const webContents = Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      setWindowOpenHandler: vi.fn(),
+      getURL: vi.fn(() => 'https://example.test/login'),
+      getTitle: vi.fn(() => 'Sign in'),
+      isLoading: () => false,
+      navigationHistory: { canGoBack: () => true, canGoForward: () => false },
+    });
+    const view = { webContents };
+    const manager = managerWith('credential-history', view, owner);
+    manager.faviconUrls = new Map();
+    manager.failedUrls = new Map();
+    manager.attachListeners('credential-history', view);
+
+    webContents.emit('page-title-updated');
+    expect(send).toHaveBeenLastCalledWith('browser-tab-view:state-update', expect.objectContaining({
+      url: 'https://example.test/login', title: 'Sign in',
+    }));
+    send.mockClear();
+
+    const guard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
+    guard.markCredentialFilled();
+    webContents.getURL.mockReturnValue('https://example.test/redirect?token=synthetic-history-marker#result');
+    webContents.getTitle.mockReturnValue('title: synthetic-history-marker');
+    webContents.emit('did-navigate');
+    expect(guard.isCredentialFilledDocument()).toBe(false);
+    webContents.emit('page-title-updated');
+    webContents.emit('did-navigate-in-page');
+
+    expect(send).toHaveBeenCalledTimes(3);
+    for (const [channel, state] of send.mock.calls) {
+      expect(channel).toBe('browser-tab-view:state-update');
+      expect(state).toEqual({
+        tabId: 'credential-history', url: 'https://example.test', title: 'Credential-filled page',
+        canGoBack: true, canGoForward: false, isLoading: false,
+      });
+    }
   });
 
   it('propagates credential sensitivity into nested popups and suppresses their URL and console logs (N13)', () => {

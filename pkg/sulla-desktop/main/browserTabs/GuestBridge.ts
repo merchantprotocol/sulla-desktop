@@ -20,6 +20,7 @@
 
 import type { AgentScreenshotCapture, BeginCapture, CaptureOptions, CaptureOverlays } from './AgentScreenshotCapture';
 import { CredentialFilledDocumentGuard } from './CredentialFilledDocumentGuard';
+import { CredentialFilledPageView } from './CredentialFilledPageView';
 import { markSyntheticInput } from './syntheticInput';
 
 import type { WebContents } from 'electron';
@@ -29,10 +30,12 @@ function jsArg(value: unknown): string {
 }
 
 export class GuestBridge {
+  private readonly credentialPage: CredentialFilledPageView;
   private readonly credentialGuard: CredentialFilledDocumentGuard;
 
   constructor(private readonly wc: WebContents, public readonly assetId: string,
     private readonly screenshots: AgentScreenshotCapture, private readonly beginCapture: BeginCapture) {
+    this.credentialPage = new CredentialFilledPageView(wc);
     this.credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc);
   }
 
@@ -50,17 +53,38 @@ export class GuestBridge {
     return this.exec(`window.sullaBridge && window.sullaBridge.${ method }(${ argList })`);
   }
 
-  // ── Page info (native, no guest bridge needed) ────────────────────
+  private readPageWorld(method: string, ...args: unknown[]): Promise<unknown> {
+    return this.readDocumentContent(() => this.call(method, ...args));
+  }
+
+  private async readDocumentContent(read: () => Promise<unknown>): Promise<unknown> {
+    if (this.credentialGuard.isCredentialFilledDocument()) return undefined;
+    const generation = this.credentialGuard.getDocumentGeneration();
+    const result = await read();
+    // A fill can race the read. A navigation after that fill can clear the live
+    // flag again, so also reject results from a previous document.
+    return this.credentialGuard.isCredentialFilledDocument() ||
+      this.credentialGuard.getDocumentGeneration() !== generation ? undefined : result;
+  }
+
   async getPageTitle(): Promise<string> {
-    return String((await this.call('getPageTitle', this.credentialGuard.isCredentialFilledDocument())) || '');
+    const title = this.credentialGuard.isCredentialFillTainted() ? undefined : await this.call('getPageTitle');
+    return this.credentialGuard.isCredentialFillTainted() ? 'Credential-filled page' : String(title || '');
   }
 
   async getPageUrl(): Promise<string> {
-    return String((await this.call('getPageUrl', this.credentialGuard.isCredentialFilledDocument())) || '');
+    const url = this.credentialGuard.isCredentialFillTainted() ? undefined : await this.call('getPageUrl');
+    if (!this.credentialGuard.isCredentialFillTainted()) return String(url || '');
+    try {
+      const current = new URL(this.wc.getURL());
+      return current.protocol === 'http:' || current.protocol === 'https:' ? current.origin : '';
+    } catch {
+      return '';
+    }
   }
 
   async getPageHtml(): Promise<string> {
-    return String((await this.call('getPageHtml', this.credentialGuard.isCredentialFilledDocument())) || '');
+    return String((await this.readPageWorld('getPageHtml')) || '');
   }
 
   execInPage(code: string): Promise<unknown> {
@@ -119,28 +143,44 @@ export class GuestBridge {
 
   // ── Guest bridge methods (DOM helpers from window.sullaBridge) ────
   async getActionableMarkdown(): Promise<string> {
-    return String((await this.call('getActionableMarkdown', this.credentialGuard.isCredentialFilledDocument())) || '');
+    const markdown = await this.readPageWorld('getActionableMarkdown');
+    if (!this.credentialGuard.isCredentialFilledDocument()) return String(markdown || '');
+    const controls = await this.credentialPage.controls();
+    return controls.map(({ kind, handle, label }) => handle ? `- **${ handle }** "${ label }"` : `- ${ kind }: ${ label }`).join('\n');
   }
 
   async getDehydratedSnapshot(maxTokens?: number): Promise<{ tree?: string; stats?: Record<string, unknown> } | null> {
-    const options = {
-      ...(maxTokens !== undefined ? { maxTokens } : {}),
-      redactAllFields: this.credentialGuard.isCredentialFilledDocument(),
-    };
-    const result = await this.execInPage(
+    const options = maxTokens === undefined ? {} : { maxTokens };
+    const result = await this.readDocumentContent(() => this.execInPage(
       `window.__sulla ? window.__sulla.dehydrate(${ JSON.stringify(options) }) : null`,
-    );
-    return result && typeof result === 'object' && !Array.isArray(result)
-      ? result as { tree?: string; stats?: Record<string, unknown> }
-      : null;
+    ));
+    if (!this.credentialGuard.isCredentialFilledDocument()) {
+      return result && typeof result === 'object' && !Array.isArray(result)
+        ? result as { tree?: string; stats?: Record<string, unknown> }
+        : null;
+    }
+
+    const controls = await this.credentialPage.controls();
+    const lines: string[] = [];
+    let tokens = 0;
+    for (const { kind, handle, label } of controls) {
+      const line = handle ? `${ kind } ${ handle } "${ label }"` : `${ kind } ${ label }`;
+      const cost = Math.ceil(line.length / 4);
+      if (maxTokens !== undefined && tokens + cost > maxTokens) break;
+      tokens += cost;
+      lines.push(line);
+    }
+    return { tree: lines.join('\n'), stats: { tokens, interactiveCount: lines.length, textNodes: 0, depth: 0 } };
   }
 
   async getPageText(): Promise<string> {
-    return String((await this.call('getPageText', this.credentialGuard.isCredentialFilledDocument())) || '');
+    return String((await this.readPageWorld('getPageText')) || '');
   }
 
   async click(handle: string): Promise<boolean> {
-    return !!(await this.call('click', handle));
+    return this.credentialGuard.isCredentialFilledDocument()
+      ? this.credentialPage.click(handle)
+      : !!(await this.call('click', handle));
   }
 
   async setValue(handle: string, value: string): Promise<boolean> {
@@ -169,7 +209,7 @@ export class GuestBridge {
   async getReaderContent(maxChars?: number): Promise<{
     title: string; url: string; content: string; contentLength: number; truncated: boolean;
   } | null> {
-    const result = await this.call('getReaderContent', maxChars ?? null, this.credentialGuard.isCredentialFilledDocument());
+    const result = await this.readPageWorld('getReaderContent', maxChars ?? null);
     if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
     const r = result as Record<string, unknown>;
     return {
@@ -185,7 +225,7 @@ export class GuestBridge {
     scrollY: number; scrollHeight: number; viewportHeight: number; percent: number;
     atTop: boolean; atBottom: boolean; moreBelow: boolean; moreAbove: boolean;
   }> {
-    const result = await this.call('getScrollInfo');
+    const result = await this.readPageWorld('getScrollInfo');
     const r = (result && typeof result === 'object') ? result as Record<string, unknown> : {};
     return {
       scrollY:        Number(r.scrollY) || 0,
@@ -202,7 +242,7 @@ export class GuestBridge {
   async scrollAndCapture(direction: 'up' | 'down' = 'down'): Promise<{
     newContent: string; scrollInfo: Record<string, unknown>; noNewContent: boolean;
   }> {
-    const result = await this.call('scrollAndCapture', direction, this.credentialGuard.isCredentialFilledDocument());
+    const result = await this.readPageWorld('scrollAndCapture', direction);
     const r = (result && typeof result === 'object') ? result as Record<string, unknown> : {};
     return {
       newContent:   String(r.newContent || ''),
@@ -217,7 +257,7 @@ export class GuestBridge {
   }
 
   async searchInPage(query: string): Promise<{ matches: { index: number; context: string }[]; total: number; query: string }> {
-    const result = await this.call('searchInPage', query, this.credentialGuard.isCredentialFilledDocument());
+    const result = await this.readPageWorld('searchInPage', query);
     const r = (result && typeof result === 'object') ? result as Record<string, unknown> : {};
     return {
       matches: Array.isArray(r.matches) ? r.matches as { index: number; context: string }[] : [],
