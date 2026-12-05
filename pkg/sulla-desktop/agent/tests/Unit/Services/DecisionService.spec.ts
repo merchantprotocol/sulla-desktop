@@ -145,6 +145,18 @@ describe('DecisionService', () => {
     expect(waiterResumed).toBe(false);
   });
 
+  // risk: data loss. Only the status was stored, so answers could not be recovered.
+  it('saves the chosen answers with the decision', async() => {
+    const h = await activeInboxAnswer();
+
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answers: h.response.answers });
+    expect(h.stored.route).toBeUndefined();
+    expect(h.decisions.settle).not.toHaveBeenCalled();
+  });
+
   it('refuses an agent actor settling a Files publish approval', async() => {
     // risk: permissions — an agent or tool must never activate a Use Case without a human decision.
     const record = {
@@ -620,15 +632,4 @@ describe('a question whose asker stops waiting', () => {
     expect(db.query.mock.calls.some(([sql, params]) => /SET status = 'expired'/.test(sql) && params?.[0] === record.id)).toBe(true);
   });
 
-  // risk: data loss. Only the status was stored, so answers could not be recovered.
-  it('saves the chosen answers with the decision', async() => {
-    const h = await activeInboxAnswer();
-
-    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
-
-    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
-    expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answers: h.response.answers });
-    expect(h.stored.route).toBeUndefined();
-    expect(h.decisions.settle).not.toHaveBeenCalled();
-  });
 });
