@@ -23,7 +23,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('isolated reply theme propagation', () => {
+describe('isolated reply rendering', () => {
   it('updates the shadow scope and native color scheme when the app theme changes', async() => {
     // risk: stale dark-mode reply — embedded HTML must follow a theme toggle without rebuilding its content.
     stubShadowStylesheets();
@@ -50,7 +50,7 @@ describe('isolated reply theme propagation', () => {
     wrapper.unmount();
   });
 
-  it('opens only absolute web links in a new tab while preserving native internal links', () => {
+  it('routes only absolute web links and image-map areas to a new tab while preserving native links', () => {
     // risk: chat navigation — internal links must not route through Electron's new-window handler and replace the conversation.
     stubShadowStylesheets();
     const wrapper = mount(IsolatedHtml, {
@@ -62,6 +62,8 @@ describe('isolated reply theme propagation', () => {
           '<a href="./guide" target="_parent" rel="opener">Relative guide</a>',
           '<a href="mailto:help@example.test" target="_blank" rel="opener">Email</a>',
           '<a href="//protocol.example/article" target="_top" rel="opener">Protocol-relative article</a>',
+          '<map name="article-map"><area shape="rect" coords="0,0,10,10" href="https://example.test/map" target="_top" rel="opener"><area shape="rect" coords="10,0,20,10" href="./map-guide" target="_parent" rel="opener"></map>',
+          '<form action="/save" target="_parent"><button type="submit" formtarget="_top">Save</button></form>',
         ].join(''),
       },
     });
@@ -72,6 +74,10 @@ describe('isolated reply theme propagation', () => {
     const relative = shadow?.querySelector<HTMLAnchorElement>('a[href="./guide"]');
     const email = shadow?.querySelector<HTMLAnchorElement>('a[href="mailto:help@example.test"]');
     const protocolRelative = shadow?.querySelector<HTMLAnchorElement>('a[href="//protocol.example/article"]');
+    const imageMapExternal = shadow?.querySelector<HTMLAreaElement>('map area[href="https://example.test/map"]');
+    const imageMapRelative = shadow?.querySelector<HTMLAreaElement>('map area[href="./map-guide"]');
+    const form = shadow?.querySelector<HTMLFormElement>('form');
+    const submitButton = shadow?.querySelector<HTMLButtonElement>('button[type="submit"]');
 
     expect(https?.getAttribute('target')).toBe('_blank');
     expect(https?.getAttribute('rel')).toBe('noopener noreferrer');
@@ -82,6 +88,14 @@ describe('isolated reply theme propagation', () => {
     expect(relative?.getAttribute('href')).toBe('./guide');
     expect(email?.getAttribute('href')).toBe('mailto:help@example.test');
     expect(protocolRelative?.getAttribute('href')).toBe('//protocol.example/article');
+    expect(imageMapExternal?.getAttribute('target')).toBe('_blank');
+    expect(imageMapExternal?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(imageMapRelative?.getAttribute('href')).toBe('./map-guide');
+    expect(imageMapRelative?.getAttribute('target')).toBeNull();
+    expect(imageMapRelative?.getAttribute('rel')).toBeNull();
+    expect(form?.getAttribute('action')).toBe('/save');
+    expect(form?.getAttribute('target')).toBeNull();
+    expect(submitButton?.getAttribute('formtarget')).toBeNull();
     for (const nativeLink of [fragment, relative, email, protocolRelative]) {
       expect(nativeLink?.getAttribute('target')).toBeNull();
       expect(nativeLink?.getAttribute('rel')).toBeNull();
@@ -110,7 +124,7 @@ describe('isolated reply theme propagation', () => {
     // risk: unsafe URL scheme — sanitized script URLs and author-supplied targets must not escape the app policy.
     stubShadowStylesheets();
     const wrapper = mount(IsolatedHtml, {
-      props: { html: '<a href="javascript:alert(1)" target="_top" rel="opener">Unsafe</a>' },
+      props: { html: '<a href="javascript:alert(1)" target="_top" rel="opener">Unsafe</a><svg onload="alert(1)"><a href="https://example.test">SVG</a></svg>' },
     });
     const shadow = (wrapper.element as HTMLElement).shadowRoot;
     const unsafe = Array.from(shadow?.querySelectorAll<HTMLAnchorElement>('a') ?? [])
@@ -120,6 +134,7 @@ describe('isolated reply theme propagation', () => {
     expect(unsafe?.getAttribute('href') ?? null).toBeNull();
     expect(unsafe?.getAttribute('target') ?? null).toBeNull();
     expect(unsafe?.getAttribute('rel') ?? null).toBeNull();
+    expect(shadow?.querySelector('svg')).toBeNull();
     wrapper.unmount();
   });
 });

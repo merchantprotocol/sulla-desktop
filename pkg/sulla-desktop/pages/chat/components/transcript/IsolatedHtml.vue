@@ -39,12 +39,14 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import DOMPurify from 'dompurify';
+import { ChatLinkTargetPolicy } from '../../messages/ChatLinkTargetPolicy';
 import { ShortCellMarker } from './ShortCellMarker';
 
 const props = defineProps<{ html: string }>();
 
 const hostEl = ref<HTMLDivElement | null>(null);
 const shortCellMarker = new ShortCellMarker();
+const chatLinkTargetPolicy = new ChatLinkTargetPolicy();
 let shadow: ShadowRoot | null = null;
 let themeObserver: MutationObserver | null = null;
 // Last markup written to the shadow root. Rewriting innerHTML tears down
@@ -170,33 +172,11 @@ function render(html: string): void {
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
   });
-  // Keep sanitized links as native anchors so Electron's window-open policy
-  // can route web links to a separate in-app browser tab. Rewriting clicks
-  // here would break modifier keys, Enter, and nested anchor contents.
   const container = document.createElement('template');
   container.innerHTML = safe;
-  container.content.querySelectorAll<HTMLAnchorElement>('a').forEach((anchor) => {
-    // Never let markup choose a browsing context (for example, _top or
-    // _parent). Fragments, app-relative paths, and non-web safe schemes keep
-    // their native same-context behavior.
-    anchor.removeAttribute('target');
-    anchor.removeAttribute('rel');
-
-    const href = anchor.getAttribute('href');
-    if (!href) return;
-
-    let destination: URL;
-    try {
-      // No base URL: only absolute web URLs get the in-app new-tab behavior.
-      destination = new URL(href);
-    } catch {
-      return;
-    }
-    if (destination.protocol !== 'http:' && destination.protocol !== 'https:') return;
-
-    anchor.setAttribute('target', '_blank');
-    anchor.setAttribute('rel', 'noopener noreferrer');
-  });
+  // Preserve native activation while sharing the sanitized URL policy with
+  // ordinary Markdown replies.
+  chatLinkTargetPolicy.apply(container.content);
   const markup = container.innerHTML;
 
   if (markup === lastMarkup) {
