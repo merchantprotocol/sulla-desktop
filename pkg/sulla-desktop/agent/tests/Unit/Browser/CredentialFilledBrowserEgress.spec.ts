@@ -61,6 +61,7 @@ class SyntheticWebContents extends EventEmitter {
   readonly id = 42;
   readonly window: any;
   readonly document: any;
+  readonly credentialAttributeWrites = new Map<string, number>();
   private readonly context: Context;
   private currentUrl: URL;
 
@@ -68,7 +69,14 @@ class SyntheticWebContents extends EventEmitter {
     super();
     this.currentUrl = new URL(url);
     const parsed = parseHTML(`<html><head><title>Test sign in</title></head><body><form><label for="username">Email</label><input id="username" name="username" type="email"><label for="password">Password</label><input id="password" name="password" type="password"><textarea id="credential-textarea">${ SYNTHETIC_OTHER_FIELD }</textarea><button type="submit">Sign in</button></form></body></html>`);
-    this.window = parsed.window;
+    // Linkedom's window proxy shares globals across documents. Use a fresh VM
+    // global per tab so each guest bridge registers its own observer.
+    this.window = {
+      Event: parsed.window.Event,
+      CustomEvent: parsed.window.CustomEvent,
+      HTMLInputElement: parsed.window.HTMLInputElement,
+      HTMLTextAreaElement: parsed.window.HTMLTextAreaElement,
+    };
     this.document = parsed.document;
     this.window.window = this.window;
     this.window.document = this.document;
@@ -89,7 +97,8 @@ class SyntheticWebContents extends EventEmitter {
     const mutationObservers: Array<{ callback: (records: unknown[]) => void; filter?: string[] }> = [];
     this.window.MutationObserver = class {
       constructor(private readonly callback: (records: unknown[]) => void) {}
-      observe(_target: unknown, options: { attributeFilter?: string[] } = {}): void {
+      observe(_target: unknown, options: { attributes?: boolean; attributeFilter?: string[] } = {}): void {
+        if (!options.attributes && !options.attributeFilter) return;
         mutationObservers.push({ callback: this.callback, filter: options.attributeFilter });
       }
       disconnect(): void {}
@@ -97,11 +106,12 @@ class SyntheticWebContents extends EventEmitter {
     for (const input of Array.from(this.document.querySelectorAll('input')) as any[]) {
       input.getClientRects = () => [{ width: 120, height: 24 }];
       const setAttribute = input.setAttribute.bind(input);
-      let recursiveCredentialWrites = 0;
       input.setAttribute = (name: string, value: string) => {
         const oldValue = input.getAttribute(name);
-        if (name === 'data-sulla-credential-field' && ++recursiveCredentialWrites > 32) {
-          throw new Error('synthetic observer recurrence cap reached');
+        if (name === 'data-sulla-credential-field') {
+          const writes = (this.credentialAttributeWrites.get(input.id) ?? 0) + 1;
+          this.credentialAttributeWrites.set(input.id, writes);
+          if (writes > 32) throw new Error('synthetic observer recurrence cap reached');
         }
         setAttribute(name, value);
         for (const observer of mutationObservers) {
@@ -298,16 +308,12 @@ describe('credential-filled browser tool egress', () => {
     }));
     expect(result).toMatchObject({ allowed: true, filled: true });
 
-    const username = webContents.document.querySelector('#username');
-    const credentialAttributeWrites: string[] = [];
-    const originalSetAttribute = username.setAttribute.bind(username);
-    username.setAttribute = (name: string, value: string) => {
-      if (name === 'data-sulla-credential-field') credentialAttributeWrites.push(value);
-      return originalSetAttribute(name, value);
-    };
-    await withinDeadline(bridge.exec('window.sullaBridge.markCredentialField("@field-username")'));
-    await withinDeadline(bridge.exec('window.sullaBridge.markCredentialField("@field-username")'));
-    expect(credentialAttributeWrites).toEqual([]);
+    // Deliver the actual observed attribute event, independent of how the bridge
+    // stamped this field's handle. An observer must not enqueue a repeat.
+    expect(webContents.credentialAttributeWrites.get('username')).toBe(1);
+    expect(webContents.credentialAttributeWrites.get('password')).toBe(1);
+    await withinDeadline(bridge.exec("document.querySelector('#username').setAttribute('data-sulla-credential-field', '1')"));
+    expect(webContents.credentialAttributeWrites.get('username')).toBe(2);
 
     const snapshot = await withinDeadline(callWorker(new GetPageSnapshotWorker(), { mode: 'dehydrated' }));
     const text = await withinDeadline(callWorker(new GetPageTextWorker(), {}));
