@@ -80,7 +80,11 @@ class CodexAgentPromptSmoke {
         timeout: 30_000,
       });
       const effectivePrompt = `${ prompt.stdout }\n${ prompt.stderr }`;
-      assert.equal(prompt.status, 0, `Codex prompt-input exited status ${ prompt.status } signal ${ prompt.signal || 'none' }`);
+      if (prompt.status !== 0) {
+        const stderrLines = String(prompt.stderr ?? '').trim().split(/\r?\n/).filter(Boolean);
+        const diagnostic = stderrLines.at(-1) ?? '';
+        throw new Error(`Codex prompt-input exited status ${ prompt.status } signal ${ prompt.signal || 'none' }${ diagnostic ? `: ${ diagnostic }` : '' }`);
+      }
       for (const marker of [
         'SYNTHETIC_CODEX_HOME_AGENTS',
         'SYNTHETIC_REPOSITORY_AGENTS',
