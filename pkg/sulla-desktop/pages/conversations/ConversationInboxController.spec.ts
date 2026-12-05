@@ -111,6 +111,24 @@ function threadMessageIds(controller: ConversationInboxController, conversationI
 }
 
 describe('ConversationInboxController live refresh', () => {
+  it('consumes the first inbox response catch-up bit and reads the updated inbox before settling', async () => {
+    // risk: data accuracy; a body-free race signal in the authenticated inbox response must trigger a follow-up read
+    const initial = [message('first-1', 'conversation-synthetic-direct', ORG_A, SENDER, [RECEIVER], 'Synthetic first snapshot', '2026-12-05T10:00:00.000Z')];
+    const updated = [...initial, message('first-2', 'conversation-synthetic-direct', ORG_A, SENDER, [RECEIVER], 'Synthetic caught-up message', '2026-12-05T10:01:00.000Z')];
+    let inboxReadCount = 0;
+    const gateway = new SyntheticInboxGateway(async orgId => {
+      if (orgId !== ORG_A) return { messages: [] };
+      inboxReadCount++;
+      return { messages: inboxReadCount === 1 ? initial : updated, refreshAfterRead: inboxReadCount === 1 };
+    });
+    const harness = new ConversationInboxHarness(gateway);
+    await harness.mountWithInitialInbox();
+
+    await vi.waitFor(() => expect(threadMessageIds(harness.controller, 'conversation-synthetic-direct')).toEqual(['first-1', 'first-2']));
+    expect(inboxReadCount).toBe(2);
+    expect(gateway.inboxReads).toEqual([ORG_A, ORG_A]);
+  });
+
   it('refreshes open direct and group threads after a burst without duplicate messages or reopening', async () => {
     // risk: data accuracy; body-free invalidations must refresh the receiver's direct and group messages exactly once
     const initial = [
@@ -178,8 +196,13 @@ describe('ConversationInboxController live refresh', () => {
     harness.controller.switchOrg(ORG_B);
     expect(harness.liveEventOrganizations).toEqual([ORG_A, ORG_B]);
     await vi.waitFor(() => expect(threadMessageIds(harness.controller, 'conversation-synthetic-b')).toEqual(['b-1']));
-    oldOrgReply.resolve({ messages: [message('a-late', 'conversation-synthetic-a', ORG_A, SENDER, [RECEIVER], 'Synthetic stale A', '2026-12-05T10:02:00.000Z')] });
+    const orgBReadsBeforeStaleCatchUp = gateway.inboxReads.filter(orgId => orgId === ORG_B).length;
+    oldOrgReply.resolve({
+      messages: [message('a-late', 'conversation-synthetic-a', ORG_A, SENDER, [RECEIVER], 'Synthetic stale A', '2026-12-05T10:02:00.000Z')],
+      refreshAfterRead: true,
+    });
     await oldRefresh;
+    expect(gateway.inboxReads.filter(orgId => orgId === ORG_B)).toHaveLength(orgBReadsBeforeStaleCatchUp);
 
     const bReadsBeforeForeignEvent = gateway.inboxReads.filter(orgId => orgId === ORG_B).length;
     harness.events.emit(ORG_A);

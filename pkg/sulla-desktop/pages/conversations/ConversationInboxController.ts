@@ -138,6 +138,7 @@ export class ConversationInboxController {
     if (!this.dataState.apply(token, requestedOrg, load)) return;
     this.state.error = load.problems.join(' ');
     this.state.loading = false;
+    if (load.refreshAfterRead && this.mounted && this.state.activeOrg === requestedOrg) this.onOrganizationChanged(requestedOrg);
   }
 
   async initialize(): Promise<void> {

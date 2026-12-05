@@ -28,6 +28,39 @@ class SyntheticInboxSender implements ConversationInboxLiveEventSender {
 }
 
 describe('ConversationInboxLiveEventBridge', () => {
+  it('returns one matching-org catch-up when an event lands during the first authorized inbox read', () => {
+    // risk: data accuracy and tenant isolation; a post-snapshot event must be recovered without notifying an unbound renderer
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender = new SyntheticInboxSender();
+    const unrelatedSender = new SyntheticInboxSender();
+    const revision = bridge.beginInboxRead(sender);
+    const unrelatedRevision = bridge.beginInboxRead(unrelatedSender);
+
+    // The remote snapshot is already in flight, but membership has not yet authorized either sender.
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic' });
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic' });
+    expect(sender.deliveries).toEqual([]);
+    expect(unrelatedSender.deliveries).toEqual([]);
+
+    expect(bridge.completeAuthorizedInboxRead(sender, revision, 'org-synthetic')).toBe(true);
+    expect(bridge.completeAuthorizedInboxRead(unrelatedSender, unrelatedRevision, 'org-synthetic-other')).toBe(false);
+    // The caller returns the boolean to the authorized inbox response; no renderer event crosses this gap.
+    expect(sender.deliveries).toEqual([]);
+    expect(unrelatedSender.deliveries).toEqual([]);
+  });
+
+  it('does not request catch-up for an event from an unrelated organization', () => {
+    // risk: tenant isolation; a foreign organization's traffic must not trigger an inbox reload
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender = new SyntheticInboxSender();
+    const revision = bridge.beginInboxRead(sender);
+
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-foreign' });
+
+    expect(bridge.completeAuthorizedInboxRead(sender, revision, 'org-synthetic-authorized')).toBe(false);
+    expect(sender.deliveries).toEqual([]);
+  });
+
   it('delivers a body-free invalidation only to the sender with an authorized inbox read for that org', () => {
     // risk: tenant isolation and privacy; unrelated windows must receive nothing and event payloads must not cross IPC
     const bridge = new ConversationInboxLiveEventBridge();
@@ -86,9 +119,18 @@ describe('ConversationInboxLiveEventBridge', () => {
     bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
     expect(sender.deliveries).toHaveLength(1);
 
+    const pendingRead = bridge.beginInboxRead(sender);
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-c' });
+    bridge.unsubscribe(sender); // revoke must discard buffered catch-up before the read can finish
+    expect(bridge.completeAuthorizedInboxRead(sender, pendingRead, 'org-synthetic-c')).toBe(false);
+    expect(sender.deliveries).toHaveLength(1);
+
     const mountedRead = bridge.beginInboxRead(sender);
     bridge.completeAuthorizedInboxRead(sender, mountedRead, 'org-synthetic-b');
+    const destroyedRead = bridge.beginInboxRead(sender);
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-c' });
     sender.destroy();
+    expect(bridge.completeAuthorizedInboxRead(sender, destroyedRead, 'org-synthetic-c')).toBe(false);
     bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
     expect(sender.deliveries).toHaveLength(1);
   });

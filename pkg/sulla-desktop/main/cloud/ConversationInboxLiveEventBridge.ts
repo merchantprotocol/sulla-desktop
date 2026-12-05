@@ -16,10 +16,18 @@ interface AuthorizedInboxSubscription {
   revision: number;
 }
 
-/** Routes body-free invalidations only to renderers with a current, authorized inbox read. */
+interface PendingInboxRead {
+  revision: number;
+  changedOrgIds: Set<string>;
+}
+
+const MAX_PENDING_ORG_SCOPES = 64;
+
+/** Routes body-free invalidations and response-scoped catch-ups only after matching authorized inbox reads. */
 export class ConversationInboxLiveEventBridge {
   private readonly subscriptions = new Map<ConversationInboxLiveEventSender, AuthorizedInboxSubscription>();
   private readonly readRevisions = new Map<ConversationInboxLiveEventSender, number>();
+  private readonly pendingReads = new Map<ConversationInboxLiveEventSender, PendingInboxRead>();
   private readonly destroyedListeners = new Map<ConversationInboxLiveEventSender, () => void>();
 
   /**
@@ -31,26 +39,45 @@ export class ConversationInboxLiveEventBridge {
     if (!this.watchSender(sender)) return 0;
     const revision = (this.readRevisions.get(sender) ?? 0) + 1;
     this.readRevisions.set(sender, revision);
+    this.pendingReads.set(sender, { revision, changedOrgIds: new Set() });
     return revision;
   }
 
-  /** Call only after the authenticated main-process inbox read returns its resolved membership. */
-  completeAuthorizedInboxRead(sender: ConversationInboxLiveEventSender, revision: number, orgId: string): void {
-    if (!revision || this.readRevisions.get(sender) !== revision || sender.isDestroyed() || !this.isValidOrgId(orgId)) return;
+  /**
+   * Call only after the authenticated main-process inbox read returns its resolved membership.
+   * Returns a body-free catch-up bit when a matching event arrived before the subscription existed.
+   */
+  completeAuthorizedInboxRead(sender: ConversationInboxLiveEventSender, revision: number, orgId: string): boolean {
+    if (!revision || this.readRevisions.get(sender) !== revision) return false;
+    if (sender.isDestroyed()) { this.forgetDestroyedSender(sender); return false; }
+
+    const pendingRead = this.pendingReads.get(sender);
+    if (pendingRead?.revision === revision) this.pendingReads.delete(sender);
+    if (!this.isValidOrgId(orgId)) return false;
 
     this.removeSubscription(sender);
     this.subscriptions.set(sender, { orgId, revision });
+    return pendingRead?.revision === revision && pendingRead.changedOrgIds.has(orgId);
+  }
+
+  /** Drop buffered events after a failed read without allowing an older failure to affect a newer read. */
+  abandonInboxRead(sender: ConversationInboxLiveEventSender, revision: number): void {
+    if (!revision || this.readRevisions.get(sender) !== revision) return;
+    if (this.pendingReads.get(sender)?.revision === revision) this.pendingReads.delete(sender);
   }
 
   /** Revokes delivery on org switch/unmount; any still-pending inbox read becomes stale. */
   unsubscribe(sender: ConversationInboxLiveEventSender): void {
     if (sender.isDestroyed()) { this.forgetDestroyedSender(sender); return; }
     this.readRevisions.set(sender, (this.readRevisions.get(sender) ?? 0) + 1);
+    this.pendingReads.delete(sender);
     this.removeSubscription(sender);
   }
 
   dispatch(event: LiveEvent): void {
     if (event.topic !== 'conversations' || event.type !== 'changed' || !this.isValidOrgId(event.orgId)) return;
+
+    this.rememberPendingChange(event.orgId);
 
     for (const [sender, subscription] of this.subscriptions) {
       if (subscription.orgId !== event.orgId) continue;
@@ -77,6 +104,27 @@ export class ConversationInboxLiveEventBridge {
     this.subscriptions.delete(sender);
   }
 
+  /** Keep a bounded set while reads are in flight; completion matches it only to the resolved membership. */
+  private rememberPendingChange(orgId: string): void {
+    for (const [sender, pendingRead] of this.pendingReads) {
+      if (pendingRead.revision !== this.readRevisions.get(sender)) {
+        this.pendingReads.delete(sender);
+        continue;
+      }
+      if (sender.isDestroyed()) {
+        this.forgetDestroyedSender(sender);
+        continue;
+      }
+      // An existing same-org subscription already delivered this event directly.
+      if (this.subscriptions.get(sender)?.orgId === orgId || pendingRead.changedOrgIds.has(orgId)) continue;
+      if (pendingRead.changedOrgIds.size >= MAX_PENDING_ORG_SCOPES) {
+        const oldestOrgId = pendingRead.changedOrgIds.values().next().value;
+        if (typeof oldestOrgId === 'string') pendingRead.changedOrgIds.delete(oldestOrgId);
+      }
+      pendingRead.changedOrgIds.add(orgId);
+    }
+  }
+
   private watchSender(sender: ConversationInboxLiveEventSender): boolean {
     if (this.destroyedListeners.has(sender)) return true;
     const onDestroyed = (): void => this.forgetDestroyedSender(sender);
@@ -91,6 +139,7 @@ export class ConversationInboxLiveEventBridge {
 
   private forgetDestroyedSender(sender: ConversationInboxLiveEventSender): void {
     this.removeSubscription(sender);
+    this.pendingReads.delete(sender);
     this.readRevisions.delete(sender);
     const onDestroyed = this.destroyedListeners.get(sender);
     this.destroyedListeners.delete(sender);
