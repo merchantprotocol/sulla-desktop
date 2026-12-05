@@ -44,22 +44,6 @@ export interface ChatStallTraceWriter {
 
 export type ChatStallTraceResult = 'written' | 'duplicate' | 'invalid' | 'capped' | 'failed';
 
-const PHASES = new Set<ChatStallTracePhase>([
-  'stall_enter', 'stall_clear', 'stop_snapshot',
-  'process_started', 'runtime_exec_started',
-  'turn_started', 'turn_completed', 'turn_failed', 'turn_stopped', 'turn_timed_out', 'turn_disconnected',
-  'tool_started', 'executor_completed', 'result_queued', 'ui_result_sent', 'ui_result_not_sent',
-  'provider_handoff_started', 'model_activity', 'cli_receipt', 'provider_ack_unknown',
-  'retrying', 'process_exit', 'runtime_exec_exit', 'disconnected', 'timeout', 'result_sent', 'result_not_sent',
-]);
-const SOURCES = new Set<ChatStallTraceSource>([
-  'timer', 'root_turn', 'chat_activity', 'tool_start', 'tool_result', 'stream',
-  'agent_activity', 'user_stop', 'backend_stop', 'provider_stream', 'cli_output', 'runtime_exec', 'unknown',
-]);
-const PROVIDERS = new Set<ChatStallTraceProvider>(['codex', 'claude-code', 'cursor', 'opencode', 'api', 'unknown']);
-const INDICATORS = new Set<ChatStallTraceIndicator>(['bubble', 'glow']);
-const TRANSITIONS = new Set(['entered', 'cleared']);
-
 /**
  * A privacy-bounded adapter into the existing thread-scoped SullaLogger JSONL.
  * State is instance-local and capped so repeated renderer updates or noisy
@@ -71,6 +55,21 @@ export class ChatStallTraceRecorder {
   static readonly terminalEventReserve = 32;
   static readonly maxRememberedRuns = 256;
 
+  private readonly phases = new Set<ChatStallTracePhase>([
+    'stall_enter', 'stall_clear', 'stop_snapshot',
+    'process_started', 'runtime_exec_started',
+    'turn_started', 'turn_completed', 'turn_failed', 'turn_stopped', 'turn_timed_out', 'turn_disconnected',
+    'tool_started', 'executor_completed', 'result_queued', 'ui_result_sent', 'ui_result_not_sent',
+    'provider_handoff_started', 'model_activity', 'cli_receipt', 'provider_ack_unknown',
+    'retrying', 'process_exit', 'runtime_exec_exit', 'disconnected', 'timeout', 'result_sent', 'result_not_sent',
+  ]);
+  private readonly sources = new Set<ChatStallTraceSource>([
+    'timer', 'root_turn', 'chat_activity', 'tool_start', 'tool_result', 'stream',
+    'agent_activity', 'user_stop', 'backend_stop', 'provider_stream', 'cli_output', 'runtime_exec', 'unknown',
+  ]);
+  private readonly providers = new Set<ChatStallTraceProvider>(['codex', 'claude-code', 'cursor', 'opencode', 'api', 'unknown']);
+  private readonly indicators = new Set<ChatStallTraceIndicator>(['bubble', 'glow']);
+  private readonly transitions = new Set(['entered', 'cleared']);
   private readonly seen = new Map<string, true>();
   private readonly runCounts = new Map<string, number>();
   private readonly terminalPhases = new Set<ChatStallTracePhase>([
@@ -99,15 +98,15 @@ export class ChatStallTraceRecorder {
     const now = this.safeTimestamp(this.now(), Number.POSITIVE_INFINITY);
     if (now === undefined) return 'invalid';
     const at = this.safeTimestamp(input.at, now) ?? now;
-    const indicator = this.enumValue(input.indicator, INDICATORS);
-    const transition = this.enumValue(input.transition, TRANSITIONS);
+    const indicator = this.enumValue(input.indicator, this.indicators);
+    const transition = this.enumValue(input.transition, this.transitions);
     if ((phase === 'stall_enter' || phase === 'stall_clear') && (!indicator || !transition)) return 'invalid';
 
     const identity = runId ?? clientRunId ?? 'unknown';
     const runKey = `${hashedThreadId}:${identity}`;
-    const source = this.enumValue(input.source, SOURCES);
-    const activitySource = this.enumValue(input.activitySource, SOURCES);
-    const provider = this.enumValue(input.provider, PROVIDERS);
+    const source = this.enumValue(input.source, this.sources);
+    const activitySource = this.enumValue(input.activitySource, this.sources);
+    const provider = this.enumValue(input.provider, this.providers);
     if ((phase === 'runtime_exec_started' || phase === 'runtime_exec_exit') && source !== 'runtime_exec') return 'invalid';
     const success = typeof input.success === 'boolean' ? input.success : undefined;
     const status = this.safeStatus(input.status);
@@ -169,7 +168,7 @@ export class ChatStallTraceRecorder {
   }
 
   private safePhase(value: unknown): ChatStallTracePhase | undefined {
-    return typeof value === 'string' && PHASES.has(value as ChatStallTracePhase) ? value as ChatStallTracePhase : undefined;
+    return typeof value === 'string' && this.phases.has(value as ChatStallTracePhase) ? value as ChatStallTracePhase : undefined;
   }
 
   private enumValue<T extends string>(value: unknown, allowed: ReadonlySet<T>): T | undefined {

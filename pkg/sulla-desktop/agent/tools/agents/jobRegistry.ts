@@ -127,6 +127,8 @@ export interface AgentJobTask extends ResultTracking {
   depth?:      number;
   /** Set once the child called return_result with a contract-valid value. */
   result?:     unknown;
+  /** Immutable, parent-facing snapshot of the first accepted return, before its runner settles. */
+  acceptedResult?: AgentJobResult;
   summary?:    string;
   returnedAt?: number;
   /** Settled result persisted as soon as this task finishes. */

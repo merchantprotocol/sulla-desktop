@@ -44,6 +44,7 @@ class InMemoryAgentStateStore implements AgentStateStore {
 const JOB_ID = 'agent-job-deliver-once';
 const settlerResult: AgentJobResult = { label: 'Worker', status: 'completed', output: 'returned contract', threadId: 'worker-thread' };
 const runnerResult: AgentJobResult = { label: 'Worker', status: 'completed', output: 'runner final turn', threadId: 'worker-thread' };
+const acceptedResult: AgentJobResult = { label: 'Worker', status: 'completed', output: 'immutable accepted contract', threadId: 'worker-thread', contract: 'result', result: { answer: 42 } };
 
 /** The real AgentJobService over an in-memory row store, plus both settlement paths sharing one delivery log. */
 class DeliverOnceHarness {
@@ -127,6 +128,7 @@ describe('AgentJobService.recordTaskCompletionOnce (real service, in-memory rows
   it('persists a late runner result after stop while preserving lifecycle wake ownership', async() => {
     // risk: lifecycle/data accuracy — an aborted runner may settle after stop; its result stays durable without taking a second wake slot.
     const harness = new DeliverOnceHarness();
+    await harness.service.recordTaskReturn(JOB_ID, 0, { result: { answer: 42 }, acceptedResult, status: 'completed' });
 
     expect(await harness.service.stopJobTask(JOB_ID, 0, StopPrincipal.human(), 'requested stop')).toBe('stopped');
     expect(harness.durableTask()).toMatchObject({ status: 'stopped', parentLifecycleWakeOwner: 'lifecycle' });
@@ -135,13 +137,47 @@ describe('AgentJobService.recordTaskCompletionOnce (real service, in-memory rows
     expect(await harness.service.recordTaskCompletionOnce(JOB_ID, 0, runnerResult)).toBe(true);
 
     expect(harness.durableTask()).toMatchObject({
-      status: 'stopped', parentLifecycleWakeOwner: 'lifecycle', completion: runnerResult,
+      status: 'stopped', parentLifecycleWakeOwner: 'lifecycle', completion: acceptedResult,
     });
-    expect(harness.store.durable.get(JOB_ID)?.results[0]).toEqual(runnerResult);
+    expect(harness.store.durable.get(JOB_ID)?.results[0]).toEqual(acceptedResult);
   });
 });
 
 describe('a finished worker result reaches its parent exactly once', () => {
+  it('preserves the accepted result while the runner remains live and after a late runner failure', async() => {
+    // risk: data accuracy — provider cleanup/failure after return_result must not replace the first valid contract.
+    const harness = new DeliverOnceHarness();
+
+    await harness.service.recordTaskReturn(JOB_ID, 0, {
+      result: { answer: 42 }, summary: 'winner', status: 'completed', acceptedResult,
+    });
+    expect(harness.durableTask()).toMatchObject({ status: 'running', acceptedResult, result: { answer: 42 } });
+
+    await expect(harness.service.recordTaskReturn(JOB_ID, 0, {
+      result: { answer: -1 }, status: 'completed', acceptedResult: { ...acceptedResult, result: { answer: -1 } },
+    })).rejects.toThrow('already returned');
+
+    const lateFailure: AgentJobResult = { ...runnerResult, status: 'error', output: 'provider failed after return_result' };
+    expect(await harness.runner.settle(JOB_ID, 0, lateFailure)).toBe(true);
+    expect(harness.durableTask().completion).toEqual(acceptedResult);
+    expect(harness.delivered).toEqual([{ taskIndex: 0, results: [acceptedResult] }]);
+
+    await harness.service.completeJob(JOB_ID, [lateFailure]);
+    expect(harness.store.durable.get(JOB_ID)?.results[0]).toEqual(acceptedResult);
+    expect(harness.durableTask().completion).toEqual(acceptedResult);
+  });
+
+  it('uses the accepted snapshot during orphan/recovery settlement rather than a reconstructed late result', async() => {
+    // risk: recovery/liveness settlement must not replace or duplicate a result already offered to the parent.
+    const harness = new DeliverOnceHarness({ returnedAt: 2_000, result: { answer: 42 }, acceptedResult });
+
+    expect(await harness.settler.settle(JOB_ID, 0)).toBe(true);
+    expect(await harness.runner.settle(JOB_ID, 0, runnerResult)).toBe(false);
+
+    expect(harness.delivered).toEqual([{ taskIndex: 0, results: [acceptedResult] }]);
+    expect(harness.durableTask().completion).toEqual(acceptedResult);
+  });
+
   it('skips the runner delivery when a settler already settled the returned task', async() => {
     // risk: lifecycle — the parent receives the same worker result twice and acts on it twice (#3106 review)
     const harness = new DeliverOnceHarness({ returnedAt: 2_000, result: { ok: true } });
