@@ -8,9 +8,10 @@ import { BlockerParentNotifier } from '../../../app/Services/BlockerParentNotifi
 import type { AgentJobCheckinReceipt, AgentJobTaskTarget } from '../../../database/models/AgentJobMessagingModel';
 
 describe('BlockerParentNotifier', () => {
-  const receipt = (overrides: Partial<AgentJobTaskTarget> = {}): AgentJobCheckinReceipt => ({
+  type ReceiptTargetOverrides = Pick<Partial<AgentJobTaskTarget>, 'parentJobId'>;
+  const receipt = (overrides: ReceiptTargetOverrides = {}): AgentJobCheckinReceipt => ({
     target: {
-      jobId: 'child-job', taskIndex: 2, threadId: 'child-thread', parentJobId: 'parent-job',
+      jobId: 'child-job', taskIndex: 2, threadId: 'child-thread', jobStatus: 'running', taskStatus: 'running', parentJobId: 'parent-job',
       parentThreadId: 'parent-thread', label: 'worker', ...overrides,
     },
     checkin: { step: 'blocked', summary: 'Waiting', blockers: ['Choose the schema'], filesTouched: [], createdAt: 10 },
