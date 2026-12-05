@@ -32,11 +32,10 @@ describe('chat Markdown links', () => {
   it('preserves safe schemes and strips script URLs before navigation attributes are applied', () => {
     // risk: unsafe URL scheme — user-supplied Markdown must never create a navigable javascript URL.
     const content = parseHtml(sanitizeMarkdownHtml(
-      '<a href="javascript:alert(1)">Unsafe</a><a href="mailto:help@example.test">Email</a><a href="#details">Details</a>',
+      '<a href="javascript:alert(1)">Unsafe</a><a href="#details">Details</a>',
     ));
 
     expect(content.querySelector('a[href^="javascript:"]')).toBeNull();
-    expect(content.querySelector('a[href="mailto:help@example.test"]')?.getAttribute('target')).toBe('_blank');
     expect(content.querySelector('a[href="#details"]')?.getAttribute('href')).toBe('#details');
   });
 });

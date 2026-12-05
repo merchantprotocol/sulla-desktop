@@ -175,7 +175,25 @@ function render(html: string): void {
   // here would break modifier keys, Enter, and nested anchor contents.
   const container = document.createElement('template');
   container.innerHTML = safe;
-  container.content.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((anchor) => {
+  container.content.querySelectorAll<HTMLAnchorElement>('a').forEach((anchor) => {
+    // Never let markup choose a browsing context (for example, _top or
+    // _parent). Fragments, app-relative paths, and non-web safe schemes keep
+    // their native same-context behavior.
+    anchor.removeAttribute('target');
+    anchor.removeAttribute('rel');
+
+    const href = anchor.getAttribute('href');
+    if (!href) return;
+
+    let destination: URL;
+    try {
+      // No base URL: only absolute web URLs get the in-app new-tab behavior.
+      destination = new URL(href);
+    } catch {
+      return;
+    }
+    if (destination.protocol !== 'http:' && destination.protocol !== 'https:') return;
+
     anchor.setAttribute('target', '_blank');
     anchor.setAttribute('rel', 'noopener noreferrer');
   });

@@ -50,23 +50,45 @@ describe('isolated reply theme propagation', () => {
     wrapper.unmount();
   });
 
-  it('routes safe raw-HTML links natively without intercepting modifiers, Enter, or nested clicks', () => {
-    // risk: chat navigation — links must open separately without replacing the conversation or breaking native activation.
+  it('opens only absolute web links in a new tab while preserving native internal links', () => {
+    // risk: chat navigation — internal links must not route through Electron's new-window handler and replace the conversation.
     stubShadowStylesheets();
     const wrapper = mount(IsolatedHtml, {
       props: {
-        html: '<a href="https://example.test/article"><span>Read article</span></a><a href="#details">Jump to details</a>',
+        html: [
+          '<a href="https://example.test/article" target="_top" rel="opener"><span>Read secure article</span></a>',
+          '<a href="http://example.test/page">Read web page</a>',
+          '<a href="#details" target="_top" rel="opener">Jump to details</a>',
+          '<a href="./guide" target="_parent" rel="opener">Relative guide</a>',
+          '<a href="mailto:help@example.test" target="_blank" rel="opener">Email</a>',
+          '<a href="//protocol.example/article" target="_top" rel="opener">Protocol-relative article</a>',
+        ].join(''),
       },
     });
     const shadow = (wrapper.element as HTMLElement).shadowRoot;
-    const links = Array.from(shadow?.querySelectorAll<HTMLAnchorElement>('a[href]') ?? []);
-    const [external, fragment] = links;
+    const https = shadow?.querySelector<HTMLAnchorElement>('a[href="https://example.test/article"]');
+    const http = shadow?.querySelector<HTMLAnchorElement>('a[href="http://example.test/page"]');
+    const fragment = shadow?.querySelector<HTMLAnchorElement>('a[href="#details"]');
+    const relative = shadow?.querySelector<HTMLAnchorElement>('a[href="./guide"]');
+    const email = shadow?.querySelector<HTMLAnchorElement>('a[href="mailto:help@example.test"]');
+    const protocolRelative = shadow?.querySelector<HTMLAnchorElement>('a[href="//protocol.example/article"]');
 
-    expect(external?.getAttribute('target')).toBe('_blank');
-    expect(external?.getAttribute('rel')).toBe('noopener noreferrer');
-    expect(external?.getAttribute('href')).toBe('https://example.test/article');
+    expect(https?.getAttribute('target')).toBe('_blank');
+    expect(https?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(https?.getAttribute('href')).toBe('https://example.test/article');
+    expect(http?.getAttribute('target')).toBe('_blank');
+    expect(http?.getAttribute('rel')).toBe('noopener noreferrer');
     expect(fragment?.getAttribute('href')).toBe('#details');
-    expect(fragment?.getAttribute('target')).toBe('_blank');
+    expect(relative?.getAttribute('href')).toBe('./guide');
+    expect(email?.getAttribute('href')).toBe('mailto:help@example.test');
+    expect(protocolRelative?.getAttribute('href')).toBe('//protocol.example/article');
+    for (const nativeLink of [fragment, relative, email, protocolRelative]) {
+      expect(nativeLink?.getAttribute('target')).toBeNull();
+      expect(nativeLink?.getAttribute('rel')).toBeNull();
+    }
+    const fragmentClick = new MouseEvent('click', { bubbles: true, cancelable: true });
+    fragment?.dispatchEvent(fragmentClick);
+    expect(fragmentClick.defaultPrevented).toBe(false);
 
     for (const modifier of ['ctrlKey', 'metaKey', 'shiftKey', 'altKey'] as const) {
       const nestedClick = new MouseEvent('click', {
@@ -74,29 +96,30 @@ describe('isolated reply theme propagation', () => {
         cancelable: true,
         [modifier]: true,
       });
-      external?.querySelector('span')?.dispatchEvent(nestedClick);
+      https?.querySelector('span')?.dispatchEvent(nestedClick);
       expect(nestedClick.defaultPrevented).toBe(false);
     }
 
     const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-    external?.dispatchEvent(enter);
+    https?.dispatchEvent(enter);
     expect(enter.defaultPrevented).toBe(false);
     wrapper.unmount();
   });
 
-  it('keeps unsafe schemes non-navigable while preserving safe mail links', () => {
-    // risk: unsafe URL scheme — attacker-provided HTML must not make script URLs navigable.
+  it('keeps unsafe schemes non-navigable and removes attacker-controlled targets', () => {
+    // risk: unsafe URL scheme — sanitized script URLs and author-supplied targets must not escape the app policy.
     stubShadowStylesheets();
     const wrapper = mount(IsolatedHtml, {
-      props: { html: '<a href="javascript:alert(1)">Unsafe</a><a href="mailto:help@example.test">Email</a>' },
+      props: { html: '<a href="javascript:alert(1)" target="_top" rel="opener">Unsafe</a>' },
     });
     const shadow = (wrapper.element as HTMLElement).shadowRoot;
+    const unsafe = Array.from(shadow?.querySelectorAll<HTMLAnchorElement>('a') ?? [])
+      .find(anchor => anchor.textContent?.trim() === 'Unsafe');
 
     expect(shadow?.querySelector('a[href^="javascript:"]')).toBeNull();
-    const email = shadow?.querySelector<HTMLAnchorElement>('a[href^="mailto:"]');
-    expect(email?.getAttribute('href')).toBe('mailto:help@example.test');
-    expect(email?.getAttribute('target')).toBe('_blank');
-    expect(email?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(unsafe?.getAttribute('href') ?? null).toBeNull();
+    expect(unsafe?.getAttribute('target') ?? null).toBeNull();
+    expect(unsafe?.getAttribute('rel') ?? null).toBeNull();
     wrapper.unmount();
   });
 });
