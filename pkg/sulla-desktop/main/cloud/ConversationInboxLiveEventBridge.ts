@@ -109,7 +109,8 @@ export class ConversationInboxLiveEventBridge {
         // The sender already knows its active org. Do not retransmit org, conversation, or message IDs.
         sender.send('org-conversations:changed');
       } catch {
-        this.forgetDestroyedSender(sender, subscription.revision);
+        // A send can fail while the sender remains alive; only destruction revokes its lifecycle state.
+        if (sender.isDestroyed()) this.forgetDestroyedSender(sender, subscription.revision);
       }
     }
   }
@@ -157,7 +158,9 @@ export class ConversationInboxLiveEventBridge {
     }
   }
 
-  private forgetDestroyedSender(sender: ConversationInboxLiveEventSender): void {
+  private forgetDestroyedSender(sender: ConversationInboxLiveEventSender, expectedRevision?: number): void {
+    // A stale dispatch must not clear reads or subscriptions installed reentrantly at a newer revision.
+    if (expectedRevision !== undefined && this.readRevisions.get(sender) !== expectedRevision) return;
     this.removeSubscription(sender);
     this.pendingReads.delete(sender);
     this.readRevisions.delete(sender);

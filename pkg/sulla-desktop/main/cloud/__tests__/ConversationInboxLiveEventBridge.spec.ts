@@ -9,9 +9,20 @@ class SyntheticInboxSender implements ConversationInboxLiveEventSender {
   private destroyed = false;
   private readonly destroyListeners = new Set<() => void>();
   readonly deliveries: { channel: string; args: unknown[] }[] = [];
+  onSend: (() => void) | undefined = undefined;
+  sendFailure: Error | undefined = undefined;
 
   isDestroyed(): boolean { return this.destroyed; }
-  send(channel: string, ...args: unknown[]): void { this.deliveries.push({ channel, args }); }
+  send(channel: string, ...args: unknown[]): void {
+    const onSend = this.onSend;
+    this.onSend = undefined;
+    onSend?.();
+
+    const failure = this.sendFailure;
+    this.sendFailure = undefined;
+    if (failure) throw failure;
+    this.deliveries.push({ channel, args });
+  }
   once(event: 'destroyed', listener: () => void): this {
     if (event === 'destroyed') this.destroyListeners.add(listener);
     return this;
@@ -81,6 +92,59 @@ describe('ConversationInboxLiveEventBridge', () => {
     expect(inboxSender.deliveries).toEqual([{ channel: 'org-conversations:changed', args: [] }]);
     expect(unrelatedSender.deliveries).toEqual([]);
     expect(foreignOrgSender.deliveries).toEqual([]);
+  });
+
+  it('keeps the authorized subscription when a send fails but the sender remains alive', () => {
+    // risk: availability and tenant isolation; a transient IPC send failure must not revoke the sender's authorized scope
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender = new SyntheticInboxSender();
+    const revision = bridge.beginInboxRead(sender, 'org-synthetic');
+    bridge.completeAuthorizedInboxRead(sender, revision, 'org-synthetic');
+
+    sender.sendFailure = new Error('synthetic transient send failure');
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic' });
+    expect(sender.deliveries).toEqual([]);
+
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic' });
+    expect(sender.deliveries).toEqual([{ channel: 'org-conversations:changed', args: [] }]);
+  });
+
+  it('forgets a sender destroyed during an invalidation send failure', () => {
+    // risk: privacy and lifecycle safety; a destroyed renderer must not retain an authorized live subscription
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender = new SyntheticInboxSender();
+    const revision = bridge.beginInboxRead(sender, 'org-synthetic');
+    bridge.completeAuthorizedInboxRead(sender, revision, 'org-synthetic');
+
+    sender.onSend = () => sender.destroy();
+    sender.sendFailure = new Error('synthetic destroyed-sender send failure');
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic' });
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic' });
+
+    expect(sender.deliveries).toEqual([]);
+  });
+
+  it('preserves a newer pending read and subscription when an older send fails reentrantly', () => {
+    // risk: tenant isolation and refresh recovery; an older delivery failure must not erase a newer authorized scope
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender = new SyntheticInboxSender();
+    const revision = bridge.beginInboxRead(sender, 'org-synthetic-a');
+    bridge.completeAuthorizedInboxRead(sender, revision, 'org-synthetic-a');
+
+    let refreshAfterRead = false;
+    sender.onSend = () => {
+      const newerRevision = bridge.beginInboxRead(sender, 'org-synthetic-b');
+      bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
+      refreshAfterRead = bridge.completeAuthorizedInboxRead(sender, newerRevision, 'org-synthetic-b');
+    };
+    sender.sendFailure = new Error('synthetic reentrant send failure');
+
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-a' });
+    expect(refreshAfterRead).toBe(true);
+
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-a' });
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
+    expect(sender.deliveries).toEqual([{ channel: 'org-conversations:changed', args: [] }]);
   });
 
   it('fails closed for other event types, topics, and malformed org scopes', () => {
