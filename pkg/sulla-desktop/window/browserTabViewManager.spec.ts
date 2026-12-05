@@ -43,6 +43,7 @@ import { BrowserTabCdpIpc } from '../main/startup/BrowserTabCdpIpc';
 import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } from '../main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
+import { CredentialFilledWindowProtection } from '../main/browserTabs/CredentialFilledWindowProtection';
 import { CredentialFilledDocumentGuard } from '../main/browserTabs/CredentialFilledDocumentGuard';
 import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
@@ -55,6 +56,7 @@ const ownerWindow = (id: number) => ({
   id,
   isDestroyed: () => false,
   once: vi.fn(),
+  setContentProtection: vi.fn(),
   contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
 });
 
@@ -63,6 +65,8 @@ const managerWith = (tabId: string, view: any, owner: any) => {
   manager.agentViewports = new AgentViewportPolicy();
   manager.parkedEmulation = new ParkedViewportEmulation();
   manager.overlays = new WindowOverlayLayers();
+  manager.credentialProtection = new CredentialFilledWindowProtection();
+  if (view.webContents) manager.credentialProtection.bind(view.webContents, owner);
   manager.sleepingTabs = new Set();
   manager.views = new Map([[tabId, view]]);
   manager.owners = new Map([[tabId, owner]]);
@@ -102,6 +106,20 @@ describe('BrowserTabViewManager window ownership', () => {
     expect(view.setBounds).toHaveBeenCalledWith({ x: -1380, y: 0, width: 1280, height: 800 });
     expect(webContents.loadURL).not.toHaveBeenCalled();
     expect(webContents.reload).not.toHaveBeenCalled();
+  });
+
+  it('protects the destination before a tainted tab can be drawn in it', () => {
+    const source = ownerWindow(3);
+    const target = ownerWindow(4);
+    const page = new CaptureEdge();
+    const manager = managerWith('tainted-move', page.view, source);
+    CredentialFilledDocumentGuard.forWebContents(page.contents as any).markCredentialFilled();
+    expect(source.setContentProtection.mock.calls).toEqual([[true]]);
+
+    expect(manager.moveViewToWindow('tainted-move', target)).toBe(true);
+    expect(target.setContentProtection.mock.calls).toEqual([[true]]);
+    expect(target.setContentProtection.mock.invocationCallOrder[0]).toBeLessThan(target.contentView.addChildView.mock.invocationCallOrder[0]);
+    expect(source.setContentProtection.mock.calls).toEqual([[true], [false]]);
   });
 
   it('detaches browser tabs at shutdown and blocks transfer or visibility reconciliation', () => {
@@ -213,7 +231,7 @@ describe('BrowserTabViewManager window ownership', () => {
     const view = { webContents };
     const manager = managerWith('popup-ancestor', view, owner);
     manager.attachListeners('popup-ancestor', view);
-    const popup = () => ({ webContents: contents(), once: vi.fn() });
+    const popup = () => ({ ...ownerWindow(148), webContents: contents() });
     const first = popup();
     const nested = popup();
     webContents.emit('did-create-window', first, { url: 'https://example.test/first' });
@@ -223,6 +241,8 @@ describe('BrowserTabViewManager window ownership', () => {
     const url = 'https://example.test/?detail=synthetic-popup-marker';
 
     expect(open({ url, disposition: 'foreground-tab', features: '' })).toEqual({ action: 'deny' });
+    expect(first.setContentProtection).toHaveBeenCalledWith(true);
+    expect(nested.setContentProtection).toHaveBeenCalledWith(true);
     expect(openUrlInApp).not.toHaveBeenCalled();
   });
 
@@ -256,7 +276,7 @@ describe('BrowserTabViewManager window ownership', () => {
 
       webContents.emit('did-navigate');
       expect(open(details)).toMatchObject({ action: 'allow' });
-      const child = { webContents: contents(), once: vi.fn() };
+      const child = { ...ownerWindow(149), webContents: contents(), show: vi.fn() };
       webContents.emit('did-create-window', child, details);
 
       const childGuard = CredentialFilledDocumentGuard.forWebContents(child.webContents as any);
@@ -562,6 +582,8 @@ describe('BrowserTabViewManager window ownership', () => {
         isDestroyed: () => false,
         close: vi.fn(),
         focus: vi.fn(),
+        show: vi.fn(),
+        setContentProtection: vi.fn(),
         once: vi.fn(),
       };
       return popup as any;
@@ -572,11 +594,14 @@ describe('BrowserTabViewManager window ownership', () => {
     try {
       parentContents.emit('did-create-window', firstPopup, { url: secretUrl });
       expect(CredentialFilledDocumentGuard.forWebContents(firstPopup.webContents).isCredentialFillTainted()).toBe(true);
+      expect(firstPopup.setContentProtection).toHaveBeenCalledWith(true);
+      expect(firstPopup.setContentProtection.mock.invocationCallOrder[0]).toBeLessThan(firstPopup.show.mock.invocationCallOrder[0]);
       firstPopup.webContents.emit('console-message', { lineNumber: 9, level: 'error', message: 'synthetic-secret-marker' });
 
       const nestedPopup = popupFor();
       firstPopup.webContents.emit('did-create-window', nestedPopup, { url: secretUrl });
       expect(CredentialFilledDocumentGuard.forWebContents(nestedPopup.webContents).isCredentialFillTainted()).toBe(true);
+      expect(nestedPopup.setContentProtection).toHaveBeenCalledWith(true);
       nestedPopup.webContents.emit('console-message', { lineNumber: 10, level: 'error', message: 'nested synthetic-secret-marker' });
 
       expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic-secret-marker');
@@ -680,7 +705,7 @@ class CaptureEdge extends EventEmitter {
     debugger: this, isDestroyed: () => this.destroyed, isCrashed: () => this.crashed,
     isLoadingMainFrame: () => false, getURL: () => this.live ? 'about:blank' : '', getOSProcessId: () => 42,
     executeJavaScript: this.executeJavaScript,
-    on: this.on.bind(this),
+    on: this.on.bind(this), once: this.once.bind(this), removeListener: this.removeListener.bind(this),
     getBackgroundThrottling: () => this.throttled,
     setBackgroundThrottling: vi.fn((enabled: boolean) => { this.throttled = enabled }),
     enableDeviceEmulation: vi.fn((params: { viewSize: typeof laptop }) => { this.requireWidget(); this.emulated = params.viewSize }),
@@ -1203,6 +1228,17 @@ describe('vault popup stays above the page view', () => {
     expect(contentView.top()).toBe(vaultView);
     return { manager, owner, page, vault, vaultView, contentView };
   }
+
+  it('keeps the window protected when the vault view detaches over a credential-filled page', async() => {
+    const { owner, page, vault } = await openVaultOverPage();
+    CredentialFilledDocumentGuard.forWebContents(page.contents as any).markCredentialFilled();
+    expect(vault.hide('popup-owner', owner)).toBe(true);
+    expect(owner.setContentProtection.mock.calls).toEqual([[true]]);
+    page.destroyed = true;
+    page.emit('destroyed');
+    vault.destroyWindow(owner.id);
+    expect(owner.setContentProtection.mock.calls).toEqual([[true], [false]]);
+  });
 
   it('keeps the open vault view on top when an agent creates a background tab', async() => {
     // risk: the human's vault popup is hidden behind the page, so it never appears

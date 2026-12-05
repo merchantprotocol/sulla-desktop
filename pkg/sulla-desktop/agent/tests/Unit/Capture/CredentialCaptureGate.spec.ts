@@ -11,6 +11,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { ScreenshotWorker } from '../../../tools/capture/screenshot';
 import { RecorderStartWorker } from '../../../tools/capture/recorder_start';
+import { CredentialFilledWindowProtection } from '../../../../main/browserTabs/CredentialFilledWindowProtection';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
 import { callCaptureStudio, registerCaptureStudioRpc } from '../../../../main/captureStudioRpc';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/WebsiteLoginAutofillHandler';
@@ -129,6 +130,54 @@ describe('credential capture interlock', () => {
     expect((await starting).successBoolean).toBe(false);
     expect(recorder.send).not.toHaveBeenCalled();
     await vi.runAllTimersAsync();
+  });
+
+  it.each(['https', 'http'])('protects the window synchronously before a %s fill and until the last tainted guest is destroyed', async(scheme) => {
+    const tab = new SyntheticTab();
+    vi.spyOn(tab, 'getURL').mockReturnValue(`${ scheme }://example.test/login`);
+    Object.assign(tab, { executeJavaScriptInIsolatedWorld: vi.fn() });
+    const popup = new SyntheticTab();
+    const popupWindow = { isDestroyed: () => false, setContentProtection: vi.fn() };
+    const window = { isDestroyed: () => false, setContentProtection: vi.fn() };
+    const secondTab = new SyntheticTab();
+    const protection = new CredentialFilledWindowProtection();
+    protection.bind(tab as any, window as any);
+    protection.bind(secondTab as any, window as any);
+    CredentialFilledDocumentGuard.forWebContents(popup as any).inheritCredentialTaintFrom(CredentialFilledDocumentGuard.forWebContents(tab as any));
+    protection.bind(popup as any, popupWindow as any);
+
+    const verifyProtection = vi.fn(() => {
+      expect(window.setContentProtection.mock.calls).toEqual([[true]]);
+      expect(popupWindow.setContentProtection.mock.calls).toEqual([[true]]);
+    });
+    const executeJavaScript = vi.fn()
+      .mockResolvedValueOnce({ kty: 'RSA', alg: 'RSA-OAEP-256', n: 'AQ', e: 'AQAB' })
+      .mockImplementation(async() => { verifyProtection(); return true });
+    const values: Record<string, string> = { website_url: tab.getURL(), llm_access: 'autofill', agents: JSON.stringify([input.agentId]) };
+    const handler = new WebsiteLoginAutofillHandler(
+      () => ({
+        initialize: async() => {},
+        getIntegrationValue: async(integrationId, property, accountId) => ({ integration_id: integrationId, property, account_id: accountId ?? '', value: values[property] } as any),
+      }),
+      { getWebContents: () => tab as any, executeJavaScript, wakeView: vi.fn() },
+      () => true, undefined,
+      () => ({ prepareWebsiteLoginFill: async() => ({ version: 1, encryptedKey: 'AA', iv: 'AA', ciphertext: 'AA', accountNameSafe: true }) }),
+      undefined, undefined,
+      { fill: async() => { verifyProtection(); return 'filled' } } as any,
+      async() => ({ publicJwk: () => ({}), open: () => ({ username: 'synthetic', password: 'synthetic' }), dispose: vi.fn() } as any),
+    );
+    expect(await handler.handle(input)).toMatchObject({ filled: true });
+    expect(verifyProtection).toHaveBeenCalledOnce();
+    CredentialFilledDocumentGuard.forWebContents(secondTab as any).markCredentialFilled();
+    tab.emit('did-navigate');
+    expect(window.setContentProtection.mock.calls).toEqual([[true]]);
+    tab.close();
+    expect(window.setContentProtection.mock.calls).toEqual([[true]]);
+    secondTab.close();
+    expect(window.setContentProtection.mock.calls).toEqual([[true], [false]]);
+    expect(popupWindow.setContentProtection.mock.calls).toEqual([[true]]);
+    popup.close();
+    expect(popupWindow.setContentProtection.mock.calls).toEqual([[true], [false]]);
   });
 
   it('blocks fills during recorder startup and while recording, then resumes them after stop', async() => {

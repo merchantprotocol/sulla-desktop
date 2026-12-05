@@ -51,6 +51,7 @@ export class CredentialFilledDocumentGuard {
   private credentialFilled = false;
   /** Sticky for this WebContents: redirects can reflect credentials after the source document navigates. */
   private credentialFillTaint = false;
+  private readonly fillListeners = new Set<() => void>();
   private openerGuard?: CredentialFilledDocumentGuard;
   private scripted = false;
   private documentGeneration = 0;
@@ -126,11 +127,17 @@ export class CredentialFilledDocumentGuard {
     return this.documentGeneration;
   }
 
+  onCredentialFill(listener: () => void): () => void {
+    this.fillListeners.add(listener);
+    return () => { this.fillListeners.delete(listener) };
+  }
+
   markCredentialFilled(): void {
     CredentialFilledDocumentGuard.fillRevision++;
     this.credentialFilled = true;
     this.credentialFillTaint = true;
     this.noteCurrentCookieOrigin();
+    for (const listener of this.fillListeners) listener();
   }
 
   private noteCurrentCookieOrigin(): void {

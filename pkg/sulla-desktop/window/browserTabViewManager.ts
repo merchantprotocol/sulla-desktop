@@ -11,6 +11,7 @@ import { SullaWebRequestFixer } from '@pkg/SullaWebRequestFixer';
 import { AgentScreenshotCapture, type CapturePlacement } from '@pkg/main/browserTabs/AgentScreenshotCapture';
 import { BrowserGuestConsoleForwarder } from '@pkg/main/browserTabs/BrowserGuestConsoleForwarder';
 import { AgentViewportPolicy, type AgentViewport } from '@pkg/main/browserTabs/AgentViewportPolicy';
+import { CredentialFilledWindowProtection } from '@pkg/main/browserTabs/CredentialFilledWindowProtection';
 import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
@@ -213,7 +214,8 @@ export class BrowserTabViewManager {
   private constructor(readonly agentViewports: AgentViewportPolicy, readonly agentScreenshots: AgentScreenshotCapture,
     readonly parkedEmulation: ParkedViewportEmulation,
     /** Views (the vault popup) kept above whichever page view this manager promotes. */
-    readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console)) {}
+    readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console),
+    private readonly credentialProtection: CredentialFilledWindowProtection = new CredentialFilledWindowProtection()) {}
 
   displayDpr(window: Electron.BrowserWindow | null): number | null {
     return window && !window.isDestroyed() ? Electron.screen.getDisplayMatching(window.getBounds()).scaleFactor : null;
@@ -439,6 +441,7 @@ export class BrowserTabViewManager {
     this.parkedEmulation.apply(view.webContents, parked);
     this.views.set(tabId, view);
     this.owners.set(tabId, mainWindow);
+    this.credentialProtection.bind(view.webContents, mainWindow);
     // A hidden renderer can mount before it has layout. Never cache a
     // zero-sized human pane; until the owner supplies real layout, fall back
     // to this tab's own agent viewport rather than a second default size.
@@ -496,6 +499,7 @@ export class BrowserTabViewManager {
 
     this.stopRetry(tabId);
     (view.webContents as any).close?.();
+    this.credentialProtection.unbind(view.webContents);
     this.views.delete(tabId);
     this.owners.delete(tabId);
     this.viewHealth.delete(tabId);
@@ -538,7 +542,7 @@ export class BrowserTabViewManager {
     const parked = this.agentViewports.parked(view.webContents);
     view.setBounds(parked);
     this.parkedEmulation.apply(view.webContents, parked);
-    targetWin.contentView.addChildView(view, 0);
+    this.credentialProtection.bind(view.webContents, targetWin, () => targetWin.contentView.addChildView(view, 0));
     this.trackOwnerWindow(targetWin);
     this.owners.set(tabId, targetWin);
     this.awaitingOwnerBounds.add(tabId);
@@ -803,7 +807,7 @@ export class BrowserTabViewManager {
         try {
           // addChildView on an attached view promotes it to top of z-order;
           // on a detached view, re-attaches at top. Either way: top.
-          mainWindow.contentView.addChildView(view);
+          this.credentialProtection.bind(view.webContents, mainWindow, () => mainWindow.contentView.addChildView(view));
           promoted = true;
         } catch (err) {
           console.warn(`[BrowserTabView] reconcile attach failed tabId=${ tabId }:`, err);
@@ -829,7 +833,7 @@ export class BrowserTabViewManager {
         try {
           // Ensure still attached (no-op if already attached). Index 0 puts
           // it at the bottom of z-order so focused tab overlays cleanly.
-          mainWindow.contentView.addChildView(view, 0);
+          this.credentialProtection.bind(view.webContents, mainWindow, () => mainWindow.contentView.addChildView(view, 0));
         } catch (err) {
           console.warn(`[BrowserTabView] reconcile park failed tabId=${ tabId }:`, err);
         }
@@ -1058,7 +1062,7 @@ export class BrowserTabViewManager {
       mainWindow.contentView.removeChildView(view);
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      if (this.shuttingDown || this.views.get(tabId) !== view || this.focusedFor(mainWindow) !== tabId) return;
+      if (this.shuttingDown || this.views.get(tabId) !== view || this.ownerFor(tabId) !== mainWindow || this.focusedFor(mainWindow) !== tabId) return;
 
       const bounds = this.latestBounds.get(tabId);
       this.parkedEmulation.clear(view.webContents);
@@ -1068,11 +1072,11 @@ export class BrowserTabViewManager {
         replacement.webContents.setBackgroundThrottling(false);
         if (bounds) replacement.setBounds(bounds);
         this.views.set(tabId, replacement);
-        mainWindow.contentView.addChildView(replacement);
+        this.credentialProtection.bind(replacement.webContents, mainWindow, () => mainWindow.contentView.addChildView(replacement));
         health.recoveryStage = 'recreated';
       } else {
         if (bounds) view.setBounds(bounds);
-        mainWindow.contentView.addChildView(view);
+        this.credentialProtection.bind(view.webContents, mainWindow, () => mainWindow.contentView.addChildView(view));
         health.recoveryStage = 'reattached';
       }
       this.overlays.raiseAbove(mainWindow);
@@ -1578,6 +1582,7 @@ export class BrowserTabViewManager {
           outlivesOpener:                false,
           overrideBrowserWindowOptions:  {
             autoHideMenuBar: true,
+            ...(guard.isCredentialFillTainted() ? { show: false } : {}),
             // Deliberately no width/height here — Electron already derives
             // those from `details.features`, and hardcoding them would
             // override the size the opener asked for.
@@ -1644,9 +1649,11 @@ export class BrowserTabViewManager {
   ): void {
     const popupGuard = CredentialFilledDocumentGuard.forWebContents(popup.webContents);
     popupGuard.inheritCredentialTaintFrom(openerGuard);
+    this.credentialProtection.bind(popup.webContents, popup);
     if (!popupGuard.isCredentialFillTainted()) console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
     popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(popupGuard));
+    if (popupGuard.isCredentialFillTainted()) popup.show();
     popup.webContents.on('did-create-window', (nested, details) => {
       if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, popupGuard);
     });

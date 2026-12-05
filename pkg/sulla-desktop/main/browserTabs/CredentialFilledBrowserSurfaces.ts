@@ -13,8 +13,12 @@ export class CredentialFilledBrowserSurfaces {
     private readonly resolveContents: (id: number) => WebContents | undefined = id => webContents.fromId(id),
   ) {}
 
+  isTainted(contents: WebContents): boolean {
+    return !contents.isDestroyed?.() && CredentialFilledDocumentGuard.isTainted(contents);
+  }
+
   hasLiveTaint(): boolean {
-    return this.contents().some(wc => !wc.isDestroyed() && CredentialFilledDocumentGuard.isTainted(wc));
+    return this.contents().some(wc => this.isTainted(wc));
   }
 
   beginRead(): number | null {
