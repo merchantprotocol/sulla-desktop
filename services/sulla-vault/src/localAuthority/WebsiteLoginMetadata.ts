@@ -28,12 +28,19 @@ export class WebsiteLoginMetadata {
     return this.humanItemIdFromAccountId(accountId) !== null;
   }
 
-  /** Canonical, unique http(s) origins from encrypted Login item URIs; invalid values are skipped. */
+  /**
+   * Canonical, unique http(s) origins from encrypted Login URIs whose saved
+   * matcher can be enforced with origin-only metadata. Path-based, `never`,
+   * and unknown rules are excluded rather than widened to an origin grant.
+   */
   originsFromItemUris(value: unknown): string[] {
     if (!Array.isArray(value)) return [];
     const origins: string[] = [];
     for (const entry of value) {
-      const uri = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).uri : undefined;
+      const uriEntry = entry && typeof entry === 'object' ? entry as Record<string, unknown> : null;
+      const match = uriEntry?.match;
+      if (match !== undefined && match !== null && match !== 'default' && match !== 'domain' && match !== 'host') continue;
+      const uri = uriEntry?.uri;
       const origin = this.originFrom(uri);
       if (origin && !origins.includes(origin)) origins.push(origin);
     }
@@ -81,11 +88,30 @@ export class WebsiteLoginMetadata {
     }
   }
 
-  /** Same canonical host and effective port; HTTP and HTTPS are both permitted. */
+  /** Agent-visible page address for a document whose credentials were filled. */
+  safeFilledDocumentUrl(value: unknown): string {
+    if (typeof value !== 'string' || !value) return '';
+    try {
+      const url = new URL(value);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return url.origin || '';
+      return `${ url.origin }${ url.pathname }`;
+    } catch {
+      return '';
+    }
+  }
+
+  /** Same canonical host and effective port; HTTPS grants never downgrade to HTTP. */
   matchesSite(savedValue: unknown, tabValue: unknown): boolean {
     const savedSite = this.sitePartsFrom(savedValue);
     const tabSite = this.sitePartsFrom(tabValue);
-    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite);
+    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite, false);
+  }
+
+  /** Human-owned credentials never downgrade from a saved HTTPS URI to HTTP. */
+  matchesHumanLoginSite(savedValue: unknown, tabValue: unknown): boolean {
+    const savedSite = this.sitePartsFrom(savedValue);
+    const tabSite = this.sitePartsFrom(tabValue);
+    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite, true);
   }
 
   /** The method is closure-free so the page-side location guard uses this exact rule. */
@@ -108,13 +134,14 @@ export class WebsiteLoginMetadata {
   }
 
   /** Host and normalized port are compared identically in main and the page. */
-  private matchesSiteParts(savedValue: unknown, tabValue: unknown): boolean {
+  private matchesSiteParts(savedValue: unknown, tabValue: unknown, prohibitHttpsDowngrade: boolean): boolean {
     if (!savedValue || typeof savedValue !== 'object' || !tabValue || typeof tabValue !== 'object') return false;
     const saved = savedValue as Record<string, unknown>;
     const tab = tabValue as Record<string, unknown>;
     const savedIsWeb = saved.protocol === 'http:' || saved.protocol === 'https:';
     const tabIsWeb = tab.protocol === 'http:' || tab.protocol === 'https:';
-    return savedIsWeb && tabIsWeb && typeof saved.hostname === 'string' && typeof tab.hostname === 'string' &&
+    const downgrade = prohibitHttpsDowngrade && saved.protocol === 'https:' && tab.protocol === 'http:';
+    return !downgrade && savedIsWeb && tabIsWeb && typeof saved.hostname === 'string' && typeof tab.hostname === 'string' &&
       typeof saved.port === 'string' && typeof tab.port === 'string' &&
       saved.hostname === tab.hostname && saved.port === tab.port;
   }

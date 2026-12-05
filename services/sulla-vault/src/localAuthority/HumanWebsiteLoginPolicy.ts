@@ -27,7 +27,12 @@ export class HumanWebsiteLoginPolicy {
       }
     }
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
-    const policy = candidate as Record<string, unknown>;
+    const candidatePolicy = candidate as Record<string, unknown>;
+    const policy = { ...candidatePolicy };
+    // Schema compatibility: old policies omitted `agents`, whose schema
+    // semantics are the same as an empty allow-list. A present malformed
+    // value must still fail closed.
+    if (!Object.hasOwn(candidatePolicy, 'agents')) policy.agents = [];
     if ((policy.mode !== 'agents' && policy.mode !== 'only_me') ||
         (policy.level !== 'metadata' && policy.level !== 'autofill' && policy.level !== 'full') ||
         !Array.isArray(policy.agents) || !policy.agents.every(agent => typeof agent === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(agent)) ||
@@ -55,6 +60,40 @@ export class HumanWebsiteLoginPolicy {
     return level;
   }
 
+  /** Both persisted copies must independently grant the same operation. */
+  levelForListingFromCopies(databasePolicy: unknown, encryptedPolicy: unknown, agentId: string): HumanWebsiteLoginAccessLevel {
+    const databaseLevel = this.levelForListing(databasePolicy, agentId);
+    const encryptedLevel = this.levelForListing(encryptedPolicy, agentId);
+    return this.restrictiveLevel(databaseLevel, encryptedLevel);
+  }
+
+  levelForFillFromCopies(databasePolicy: unknown, encryptedPolicy: unknown, agentId: string, tabOrigin: unknown): HumanWebsiteLoginAccessLevel {
+    const databasePolicyValue = this.parse(databasePolicy);
+    const encryptedPolicyValue = this.parse(encryptedPolicy);
+    if (!databasePolicyValue || !encryptedPolicyValue) return 'none';
+    const databaseLevel = this.levelForFill(databasePolicyValue, agentId, tabOrigin);
+    const encryptedLevel = this.levelForFill(encryptedPolicyValue, agentId, tabOrigin);
+    return this.restrictiveLevel(databaseLevel, encryptedLevel);
+  }
+
+  /** Safe policy metadata for one already-authorized agent; never includes other agent IDs. */
+  scopedPolicyFromCopies(databasePolicy: unknown, encryptedPolicy: unknown, agentId: string): AgentPolicy | null {
+    const database = this.parse(databasePolicy);
+    const encrypted = this.parse(encryptedPolicy);
+    if (!database || !encrypted || database.askFirst || encrypted.askFirst) return null;
+    const level = this.restrictiveLevel(
+      this.levelForListing(database, agentId),
+      this.levelForListing(encrypted, agentId),
+    );
+    if (level !== 'autofill' && level !== 'full') return null;
+    const sites = database.sites.length === 0 ? encrypted.sites
+      : encrypted.sites.length === 0 ? database.sites
+        : database.sites.filter(site => encrypted.sites.includes(site));
+    const expiries = [database.expiresAt, encrypted.expiresAt].filter((expiry): expiry is string => typeof expiry === 'string');
+    const expiresAt = expiries.sort((left, right) => Date.parse(left) - Date.parse(right))[0] ?? null;
+    return { mode: 'agents', level, agents: [agentId], sites, expiresAt, askFirst: false, allowServerAgents: false };
+  }
+
   private levelFor(value: unknown, agentId: string): HumanWebsiteLoginAccessLevel {
     const policy = this.parse(value);
     return policy ? this.levelForPolicy(policy, agentId) : 'none';
@@ -66,6 +105,11 @@ export class HumanWebsiteLoginPolicy {
     // semantics widen the new human-item path. The rest of the shared gate remains authoritative.
     const decision = this.gate.allows({ ...policy, sites: [] }, { agentId, level: 'autofill' });
     return decision.allowed ? policy.level : 'none';
+  }
+
+  private restrictiveLevel(left: HumanWebsiteLoginAccessLevel, right: HumanWebsiteLoginAccessLevel): HumanWebsiteLoginAccessLevel {
+    const rank: Record<HumanWebsiteLoginAccessLevel, number> = { none: 0, metadata: 1, autofill: 2, full: 3 };
+    return rank[left] <= rank[right] ? left : right;
   }
 
   private policySiteHost(value: string): string | null {

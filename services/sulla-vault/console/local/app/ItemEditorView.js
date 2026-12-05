@@ -61,7 +61,7 @@ export class ItemEditorView {
     item.name = byId('name').value.trim(); item.favorite = byId('favorite').checked;
     item.username = byId('username').value; item.password = byId('item-password').value; item.notes = byId('notes').value;
     item.uris = origin ? [{ ...(existingUris[0] || {}), uri: origin }, ...existingUris.slice(1)] : existingUris.slice(1);
-    item.agentPolicy = { mode: byId('policy-mode').value, level: byId('policy-level').value, agents: [], sites: VaultFormat.sites(byId('policy-sites').value), expiresAt: expiry ? new Date(expiry).toISOString() : null, askFirst: byId('ask-first').checked, allowServerAgents: byId('allow-server-agents').checked };
+    item.agentPolicy = { mode: byId('policy-mode').value, level: byId('policy-level').value, agents: Array.isArray(item.agentPolicy?.agents) ? item.agentPolicy.agents : [], sites: VaultFormat.sites(byId('policy-sites').value), expiresAt: expiry ? new Date(expiry).toISOString() : null, askFirst: byId('ask-first').checked, allowServerAgents: byId('allow-server-agents').checked };
     if (type === 'integration') item.integration = { ...(item.integration || {}), integrationId: byId('integration-id').value.trim(), accountId: byId('account-id').value.trim(), properties: this.properties.read() };
     else delete item.integration;
     const customFields = this.customFields.read();

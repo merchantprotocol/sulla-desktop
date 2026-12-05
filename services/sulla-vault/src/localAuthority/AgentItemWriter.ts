@@ -244,15 +244,14 @@ export class AgentItemWriter {
       }
       const keys = this.validateAgentWriteClaims(input.claims, callerId, token);
       const humanItemId = this.websiteLoginMetadata.humanItemIdFromAccountId(accountId);
+      if (integrationId === 'website' && humanItemId) {
+        throw new LocalVaultError('policy_denied', 403, 'This website account ID is reserved for a human Login item.');
+      }
       if (integrationId === 'website' && (property === 'agents' || property === 'llm_access')) {
         throw new LocalVaultError('policy_denied', 403, 'Agents may not set website login access metadata');
       }
       const existing = await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([keys.userId, `${ integrationId }/${ accountId }`]);
       if (!existing.rowCount) {
-        if (integrationId === 'website' && humanItemId &&
-            (await this.host.itemRepository.findOwnedHumanWebsiteLogin([humanItemId, keys.userId])).rowCount) {
-          throw new LocalVaultError('policy_denied', 403, 'This website account ID is reserved for a human Login item.');
-        }
         const result = await this.createAgentIntegrationItem(keys, input, integrationId, accountId, property);
         return result;
       }

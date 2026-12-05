@@ -11,7 +11,7 @@ export class WebsiteLoginPageScripts {
   constructor(private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata()) {}
 
   /** Returns a public JWK only; the private key never crosses the renderer boundary. */
-  buildKeySetupScript(keySlot: string, savedSite: WebsiteLoginSiteParts): string {
+  buildKeySetupScript(keySlot: string, savedSite: WebsiteLoginSiteParts, humanItem = false): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     return `
       (async function() {
@@ -24,7 +24,7 @@ export class WebsiteLoginPageScripts {
             protocol: window.location.protocol,
             hostname: window.location.hostname,
             port: window.location.port
-          }) || !window.crypto || !window.crypto.subtle ||
+          }, ${ humanItem }) || !window.crypto || !window.crypto.subtle ||
               !bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return null;
           var form = bridge.detectLoginForm();
           if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return null;
@@ -46,7 +46,7 @@ export class WebsiteLoginPageScripts {
   }
 
   /** Decrypts only inside the target page and returns the bridge's boolean. */
-  buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction): string {
+  buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction, humanItem = false): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const encryptedAction = JSON.stringify({
       version: action.version,
@@ -73,7 +73,7 @@ export class WebsiteLoginPageScripts {
             protocol: window.location.protocol,
             hostname: window.location.hostname,
             port: window.location.port
-          })) return false;
+          }, ${ humanItem })) return false;
           var action = ${ encryptedAction };
           var decode = function(value) {
             var binary = window.atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4));

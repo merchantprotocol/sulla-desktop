@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { IntegrationService } from '@pkg/agent/services/IntegrationService';
+import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import { HumanWebsiteLoginPolicy } from '../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy.js';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 
@@ -19,10 +20,11 @@ export class HumanWebsiteLoginAutofillMetadata {
     service: WebsiteLoginMetadataService,
     accountId: string,
     fallbackSite?: string,
+    agentContext?: ToolExecutionContext,
   ): Promise<{ savedSites: string[]; policyValue?: string }> {
     const [websiteUrls, policy] = await Promise.all([
-      service.getIntegrationValue('website', 'website_urls', accountId, { strict: true }),
-      service.getIntegrationValue('website', 'agent_policy', accountId, { strict: true }),
+      service.getIntegrationValue('website', 'website_urls', accountId, { strict: true, agentContext }),
+      service.getIntegrationValue('website', 'agent_policy', accountId, { strict: true, agentContext }),
     ]);
     const origins = this.websiteLoginMetadata.originsFromMetadata(websiteUrls?.value);
     const candidateSites = origins.length ? origins : fallbackSite ? [fallbackSite] : [];

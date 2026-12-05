@@ -4,7 +4,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { PostgresVaultItemRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresVaultItemRepositories';
+import { PostgresVaultAuditLogRepository, PostgresVaultItemRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresVaultItemRepositories';
 import { LegacyVaultDatabase } from '../../Support/LegacyVaultHarness';
 
 const OWNER_ID = '11111111-1111-4111-8111-111111111301';
@@ -16,6 +16,7 @@ const ORG_ID = '33333333-3333-4333-8333-333333333301';
 const COLLECTION_ID = '44444444-4444-4444-8444-444444444301';
 const COLLECTION_ITEM_ID = '55555555-5555-4555-8555-555555555301';
 const FOLDER_ID = '66666666-6666-4666-8666-666666666301';
+const AGENT_CREATED_ID = '77777777-7777-4777-8777-777777777301';
 
 describe('PostgresVaultItemRepository website-login metadata query', () => {
   let database: LegacyVaultDatabase | undefined;
@@ -25,7 +26,7 @@ describe('PostgresVaultItemRepository website-login metadata query', () => {
     database = undefined;
   });
 
-  it('includes owned, active, foldered personal human logins without refs and excludes collections and trash', async() => {
+  it('includes personal human logins without refs but excludes agent-authored rows, collections, and trash', async() => {
     database = await new LegacyVaultDatabase().open();
     const db = database.db;
     const user = (id: string) => db.query(
@@ -54,11 +55,13 @@ describe('PostgresVaultItemRepository website-login metadata query', () => {
     try {
       await insertItem(HUMAN_ITEM_ID, OWNER_ID, null, null, FOLDER_ID, null, '2026-02-02T00:00:00.000Z');
       await insertItem(AGENT_ITEM_ID, OWNER_ID, null, `website/${ AGENT_ITEM_ID }`, null, null, '2026-02-01T00:00:00.000Z');
+      await insertItem(AGENT_CREATED_ID, OWNER_ID, null, null, null, null, '2026-02-03T00:00:00.000Z');
       await insertItem(TRASHED_ITEM_ID, OWNER_ID, null, null, null, '2026-12-01T00:00:00.000Z');
       await insertItem(COLLECTION_ITEM_ID, null, COLLECTION_ID, null, null);
     } finally {
       await db.query('ALTER TABLE items ENABLE TRIGGER items_change_seq');
     }
+    await new PostgresVaultAuditLogRepository(db).recordAgentCreated([OWNER_ID, AGENT_CREATED_ID, 'synthetic-pod', { agentId: 'synthetic-agent' }]);
 
     const repository = new PostgresVaultItemRepository(db);
     const all = await repository.listIntegrationMetadata<{ id: string; integration_ref: string | null }>([OWNER_ID, 'website', null]);
@@ -68,6 +71,8 @@ describe('PostgresVaultItemRepository website-login metadata query', () => {
     const accountFiltered = await repository.listIntegrationMetadata<{ id: string }>([OWNER_ID, 'website', `item-${ HUMAN_ITEM_ID }`]);
     expect(accountFiltered.rows.map(row => row.id)).toEqual([HUMAN_ITEM_ID]);
     expect((await repository.findOwnedHumanWebsiteLogin<{ id: string }>([HUMAN_ITEM_ID, OWNER_ID])).rows).toHaveLength(1);
+    expect((await repository.findOwnedHumanWebsiteLogin<{ id: string }>([AGENT_CREATED_ID, OWNER_ID])).rows).toHaveLength(0);
+    expect((await repository.listIntegrationMetadata<{ id: string }>([OWNER_ID, 'website', `item-${ AGENT_CREATED_ID }`])).rows).toHaveLength(0);
     expect((await repository.findOwnedHumanWebsiteLogin([TRASHED_ITEM_ID, OWNER_ID])).rows).toHaveLength(0);
     expect((await repository.findOwnedHumanWebsiteLogin([AGENT_ITEM_ID, OWNER_ID])).rows).toHaveLength(0);
   });

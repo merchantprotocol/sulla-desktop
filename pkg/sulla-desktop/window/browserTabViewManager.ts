@@ -9,7 +9,9 @@ import Electron, { WebContentsView } from 'electron';
 
 import { SullaWebRequestFixer } from '@pkg/SullaWebRequestFixer';
 import { AgentScreenshotCapture, type CapturePlacement } from '@pkg/main/browserTabs/AgentScreenshotCapture';
+import { BrowserGuestConsoleForwarder } from '@pkg/main/browserTabs/BrowserGuestConsoleForwarder';
 import { AgentViewportPolicy, type AgentViewport } from '@pkg/main/browserTabs/AgentViewportPolicy';
+import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { BrowserPermissionPolicy, SitePermissionStore, originOf } from '@pkg/main/browserTabs/browserPermissions';
@@ -141,6 +143,15 @@ export class BrowserTabViewManager {
   }
 
   getOwnerWindow(tabId: string): Electron.BrowserWindow | null { return this.ownerFor(tabId) }
+
+  private safeFilledUrl(value: string): string {
+    try {
+      const url = new URL(value);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? `${ url.origin }${ url.pathname }` : url.origin;
+    } catch {
+      return '';
+    }
+  }
 
   private windowForSender(sender: Electron.WebContents): Electron.BrowserWindow | null {
     try { return Electron.BrowserWindow.fromWebContents(sender) ?? null } catch { return null }
@@ -439,11 +450,8 @@ export class BrowserTabViewManager {
     // failures are visible. info/debug chatter from arbitrary websites is
     // dropped: it is noise, costs a synchronous log write per line, and can
     // carry page data we have no business persisting.
-    view.webContents.on('console-message', (event) => {
-      const { level, message, lineNumber, sourceId } = event;
-      if (level !== 'warning' && level !== 'error') return;
-      console.log(`[BrowserTabView:${ tabId }] [${ level }] ${ String(message).slice(0, 500) } (${ sourceId }:${ lineNumber })`);
-    });
+    new BrowserGuestConsoleForwarder(CredentialFilledDocumentGuard.forWebContents(view.webContents), console)
+      .attach(view.webContents, tabId);
 
     // Wire up event listeners that forward state to the renderer
     this.attachListeners(tabId, view);
@@ -1654,8 +1662,12 @@ export class BrowserTabViewManager {
       // its own onChange event. Eliminates the direct renderer IPC path
       // and the associated "Render frame was disposed" races.
       tabRegistry.updateMeta(tabId, {
-        url:       displayUrl,
-        title:     wc.getTitle(),
+        url:       CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()
+          ? this.safeFilledUrl(displayUrl)
+          : displayUrl,
+        title:     CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()
+          ? 'Credential-filled page'
+          : wc.getTitle(),
         isLoading: wc.isLoading(),
       });
 

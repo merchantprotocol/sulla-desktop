@@ -30,14 +30,15 @@ export class LocalVaultBrokerClientSupport {
   static agentMetadataRequest(
     ctx: ToolExecutionContext,
     integrationId: string,
-    accountId: string,
+    accountId?: string,
   ): { path: string; input: BrokerAgentIntegrationMetadataRequest } {
-    if (integrationId !== 'clerk' || accountId !== 'default') {
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
+        (accountId !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(accountId))) {
       throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
     }
     return {
       path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
-      input: { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), accountId },
+      input: { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), ...(accountId ? { accountId } : {}) },
     };
   }
 

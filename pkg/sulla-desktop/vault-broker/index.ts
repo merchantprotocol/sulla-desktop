@@ -205,8 +205,8 @@ export class LocalVaultBrokerClient {
     return response.json() as Promise<BrokerIntegrationMetadataResponse>;
   }
 
-  /** Clerk-only, allowlist-guarded metadata read for a verified agent caller. */
-  async integrationMetadataForAgent(ctx: ToolExecutionContext, integrationId: string, accountId: string, signal?: AbortSignal) {
+  /** Caller-scoped metadata read for a verified agent caller. */
+  async integrationMetadataForAgent(ctx: ToolExecutionContext, integrationId: string, accountId?: string, signal?: AbortSignal) {
     const { path, input } = LocalVaultBrokerClientSupport.agentMetadataRequest(ctx, integrationId, accountId);
     return (await this.request(path, 'POST', input, signal)).json() as Promise<BrokerIntegrationMetadataResponse>;
   }

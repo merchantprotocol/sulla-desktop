@@ -85,7 +85,9 @@ export class PostgresVaultItemRepository {
     return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,item_type,integration_ref
          FROM items
          WHERE id=$1 AND owner_user_id=$2 AND collection_id IS NULL AND deleted_at IS NULL
-           AND item_type='login' AND integration_ref IS NULL LIMIT 1`, values);
+           AND item_type='login' AND integration_ref IS NULL
+           AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created')
+         LIMIT 1`, values);
   }
 
   /** Agent update that also moves agent_policy (only its sites change) with the ciphertext, atomically. */
@@ -109,6 +111,9 @@ export class PostgresVaultItemRepository {
           AND (split_part(integration_ref,'/',1)=$2 OR ($2='website' AND integration_ref IS NULL AND item_type='login'))
           AND ($3::text IS NULL OR split_part(integration_ref,'/',2)=$3 OR
             ($2='website' AND integration_ref IS NULL AND item_type='login' AND ('item-' || id::text)=$3))
+          AND (integration_ref IS NOT NULL OR NOT EXISTS (
+            SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created'
+          ))
         ORDER BY updated_at DESC,id ASC`, values);
   }
 
