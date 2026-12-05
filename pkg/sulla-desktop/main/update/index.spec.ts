@@ -178,6 +178,29 @@ describe('updater retry control flow', () => {
     expect(updaterHarness.resolveCheck).toBeDefined();
   });
 
+  // risk: update reconfiguration — a stale failure must not overwrite UNCONFIGURED and block construction of the replacement updater.
+  it('ignores a failed check from before updater reconfiguration', async() => {
+    let rejectStaleCheck: ((error: Error) => void) | undefined;
+
+    updaterHarness.checkForUpdates.mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectStaleCheck = reject;
+    }));
+
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    expect(updaterHarness.instances).toHaveLength(1);
+
+    reconfigureUpdater!();
+    rejectStaleCheck!(new Error('stale feed failure'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+
+    expect(updaterHarness.instances).toHaveLength(2);
+    expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
   // risk: update lifecycle — an update/download event that races the initial check must not be overwritten by setup completion.
   it('keeps a download active when update events arrive before the startup check settles', async() => {
     updaterHarness.checkForUpdates.mockImplementation(() => {

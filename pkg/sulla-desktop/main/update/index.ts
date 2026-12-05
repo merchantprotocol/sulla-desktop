@@ -415,9 +415,11 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
  * @returns Whether the update is being installed (always false).
  */
 async function doInitialUpdateCheck(): Promise<boolean> {
-  triggerUpdateCheck().catch((error) => {
+  const updater = autoUpdater;
+
+  triggerUpdateCheck(updater).catch((error) => {
     // A startup or background check failure should be visible but must not block app startup.
-    if (state !== State.DOWNLOADING && state !== State.UPDATE_PENDING) state = State.ERROR;
+    if (updater === autoUpdater && state !== State.DOWNLOADING && state !== State.UPDATE_PENDING) state = State.ERROR;
     console.error('Automatic update check failed:', error);
   });
 
@@ -427,8 +429,8 @@ async function doInitialUpdateCheck(): Promise<boolean> {
 /**
  * Trigger an update check, and set up the timer to re-check again later.
  */
-async function triggerUpdateCheck() {
-  if (!checkSchedule.autoChecks) {
+async function triggerUpdateCheck(updater = autoUpdater) {
+  if (updater !== autoUpdater || !checkSchedule.autoChecks) {
     return;
   }
   // A retry after a failed startup check is eligible to transition into a download.
@@ -436,7 +438,9 @@ async function triggerUpdateCheck() {
   let shouldScheduleNext = true;
   try {
     if (state !== State.DOWNLOADING) {
-      const result = await autoUpdater.checkForUpdates();
+      const result = await updater.checkForUpdates();
+
+      if (updater !== autoUpdater) return;
 
       if (!result) {
         // The updater has no active check surface (usually an unpackaged build); preserve no-timer behavior.
@@ -456,8 +460,8 @@ async function triggerUpdateCheck() {
   } finally {
     // A transient feed or download error must not permanently disable checking.
     // Keep the selected interval if we have one; startup failures use the default.
-    if (shouldScheduleNext && checkSchedule.autoChecks && state !== State.UNCONFIGURED) {
-      checkSchedule.scheduleNext(() => triggerUpdateCheck().catch((error) => {
+    if (updater === autoUpdater && shouldScheduleNext && checkSchedule.autoChecks && state !== State.UNCONFIGURED) {
+      checkSchedule.scheduleNext(() => triggerUpdateCheck(updater).catch((error) => {
         console.error('Automatic update check failed:', error);
       }));
     }
