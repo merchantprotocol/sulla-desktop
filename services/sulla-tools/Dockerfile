@@ -17,6 +17,9 @@ COPY pkg/sulla-desktop/vault-broker ./pkg/sulla-desktop/vault-broker
 COPY pkg/sulla-desktop/utils ./pkg/sulla-desktop/utils
 # The catalog import check loads model discovery, which uses the Vault relay's Sulla Cloud host constant.
 COPY services/sulla-vault/src/sullaCloudRelay.ts ./services/sulla-vault/src/sullaCloudRelay.ts
+# IntegrationService (loaded by the catalog) recognizes human website-login handles with this
+# dependency-free helper shared with the Vault authority.
+COPY services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts ./services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts
 # The settings model the catalog loads imports the primary color tokens (dependency-free).
 COPY pkg/sulla-desktop/config/primaryColor.ts ./pkg/sulla-desktop/config/primaryColor.ts
 # The startup migrations share the built-in agent rename table with Desktop.
