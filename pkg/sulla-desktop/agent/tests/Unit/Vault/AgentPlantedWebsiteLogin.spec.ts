@@ -226,6 +226,7 @@ class SyntheticIsolatedLoginForm {
       get value(): string { return this.name === 'email' ? fields.username : fields.password; }
       set value(next: string) { if (this.name === 'email') fields.username = next; else fields.password = next; }
       getAttribute(): string { return ''; }
+      setAttribute(): void {}
       closest() { return form; }
       getClientRects(): unknown[] { return [{}]; }
       dispatchEvent(): boolean { return true; }
@@ -270,6 +271,8 @@ class SyntheticTabViewManager {
       },
       sullaBridge: {
         detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
+        // GuestBridgePreload marks the fields before a vault fill; the fill script refuses without it.
+        markCredentialField: () => true,
         setValue: (handle: string, value: string) => {
           if (handle === 'username') this.filledFields.username = value;
           if (handle === 'password') this.filledFields.password = value;
@@ -742,7 +745,8 @@ describe('human-owned website Login items', () => {
 
   it('refuses wrong and look-alike hosts at selection and the vault envelope boundary', async() => {
     const store = new SyntheticAgentWebsiteStore();
-    const handle = plant(store, HUMAN_ITEM_ID, { urls: [HUMAN_SITE], policy: policy() });
+    // Name the allowed agent: an empty agents list means every agent (itemSchema agentPolicyAllows).
+    const handle = plant(store, HUMAN_ITEM_ID, { urls: [HUMAN_SITE], policy: policy({ agents: [CREATOR_AGENT_ID] }) });
     const wired = wire(store);
     const wrongHost = await fillAs(wired, CREATOR_AGENT_ID, 'https://evil.example.test/sign-in', handle);
     expect(wrongHost.result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
