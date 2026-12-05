@@ -134,4 +134,32 @@ describe('ConversationInboxLiveEventBridge', () => {
     bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
     expect(sender.deliveries).toHaveLength(1);
   });
+
+  it('revokes only the matching subscription for the latest denied read', () => {
+    // risk: tenant isolation; a denial for one org or an older request must not revoke another org's authorized live scope
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender = new SyntheticInboxSender();
+    const firstRead = bridge.beginInboxRead(sender, 'org-synthetic-a');
+    bridge.completeAuthorizedInboxRead(sender, firstRead, 'org-synthetic-a');
+
+    const deniedOtherOrgRead = bridge.beginInboxRead(sender, 'org-synthetic-b');
+    bridge.rejectUnauthorizedInboxRead(sender, deniedOtherOrgRead, 'org-synthetic-b');
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-a' });
+    expect(sender.deliveries).toEqual([{ channel: 'org-conversations:changed', args: [] }]);
+
+    const staleDeniedRead = bridge.beginInboxRead(sender, 'org-synthetic-a');
+    const newerAuthorizedRead = bridge.beginInboxRead(sender, 'org-synthetic-b');
+    bridge.completeAuthorizedInboxRead(sender, newerAuthorizedRead, 'org-synthetic-b');
+    bridge.rejectUnauthorizedInboxRead(sender, staleDeniedRead, 'org-synthetic-a');
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
+    expect(sender.deliveries).toEqual([
+      { channel: 'org-conversations:changed', args: [] },
+      { channel: 'org-conversations:changed', args: [] },
+    ]);
+
+    const deniedCurrentOrgRead = bridge.beginInboxRead(sender, 'org-synthetic-b');
+    bridge.rejectUnauthorizedInboxRead(sender, deniedCurrentOrgRead, 'org-synthetic-b');
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-b' });
+    expect(sender.deliveries).toHaveLength(2);
+  });
 });

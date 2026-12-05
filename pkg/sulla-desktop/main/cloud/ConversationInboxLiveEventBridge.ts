@@ -18,6 +18,7 @@ interface AuthorizedInboxSubscription {
 
 interface PendingInboxRead {
   revision: number;
+  requestedOrgId?: string;
   changedOrgIds: Set<string>;
 }
 
@@ -34,12 +35,18 @@ export class ConversationInboxLiveEventBridge {
    * Start an inbox read before awaiting Cloud. The revision prevents an older org read from
    * restoring its subscription after a newer inbox request or an explicit renderer revoke.
    */
-  beginInboxRead(sender: ConversationInboxLiveEventSender): number {
+  beginInboxRead(sender: ConversationInboxLiveEventSender, requestedOrgId?: string): number {
     if (sender.isDestroyed()) return 0;
     if (!this.watchSender(sender)) return 0;
     const revision = (this.readRevisions.get(sender) ?? 0) + 1;
     this.readRevisions.set(sender, revision);
-    this.pendingReads.set(sender, { revision, changedOrgIds: new Set() });
+    this.pendingReads.set(sender, {
+      revision,
+      // The renderer normally supplies the selected org id. When it uses the backend's active-org default,
+      // retain the already-authorized scope so a denial cannot affect some other sender or organization.
+      requestedOrgId: this.isValidOrgId(requestedOrgId) ? requestedOrgId : this.subscriptions.get(sender)?.orgId,
+      changedOrgIds: new Set(),
+    });
     return revision;
   }
 
@@ -64,6 +71,19 @@ export class ConversationInboxLiveEventBridge {
   abandonInboxRead(sender: ConversationInboxLiveEventSender, revision: number): void {
     if (!revision || this.readRevisions.get(sender) !== revision) return;
     if (this.pendingReads.get(sender)?.revision === revision) this.pendingReads.delete(sender);
+  }
+
+  /** Revoke only the matching prior scope after the latest inbox read proves access was denied. */
+  rejectUnauthorizedInboxRead(sender: ConversationInboxLiveEventSender, revision: number, requestedOrgId?: string): void {
+    if (!revision || this.readRevisions.get(sender) !== revision) return;
+    const pendingRead = this.pendingReads.get(sender);
+    if (pendingRead?.revision !== revision) return;
+    this.pendingReads.delete(sender);
+    if (sender.isDestroyed()) { this.forgetDestroyedSender(sender); return; }
+
+    const deniedOrgId = this.isValidOrgId(requestedOrgId) ? requestedOrgId : pendingRead.requestedOrgId;
+    if (!deniedOrgId || this.subscriptions.get(sender)?.orgId !== deniedOrgId) return;
+    this.removeSubscription(sender);
   }
 
   /** Revokes delivery on org switch/unmount; any still-pending inbox read becomes stale. */

@@ -185,3 +185,44 @@ describe('OrgConversationsIpcController organization inbox catch-up', () => {
     expect(sender.send).not.toHaveBeenCalled();
   });
 });
+
+describe('OrgConversationsIpcController organization inbox authorization revocation', () => {
+  it.each([
+    ['a membership denial', () => Object.assign(new Error('synthetic membership denial'), { name: 'OrgMembershipRequiredError' }), true],
+    ['HTTP 401', () => new Error('Cloud org messaging request failed (401)'), true],
+    ['HTTP 403', () => new Error('Server org messaging request failed (403)'), true],
+    ['an organization-membership HTTP 403', () => new Error('Could not list Sulla Cloud organizations (403)'), true],
+    ['HTTP 503', () => new Error('Cloud org messaging request failed (503)'), false],
+    ['a transient network failure', () => new Error('synthetic network outage'), false],
+  ] as const)('revokes the denied org subscription only for %s and can bind it again after recovery', async(_label, makeFailure, shouldRevoke) => {
+    // risk: permissions and reliability; authorization denial must stop stale live delivery without treating outages as loss of access
+    let failure: Error | undefined;
+    const backend = {
+      loadOrgInboxMessages: vi.fn(async() => {
+        if (failure) throw failure;
+        return { membership: { orgId: 'org-synthetic-a', name: 'Synthetic A' }, messages: [] };
+      }),
+    } as unknown as OrgConversationsBackend;
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender: ConversationInboxLiveEventSender = {
+      isDestroyed: () => false,
+      send: vi.fn(),
+      once: vi.fn(),
+      removeListener: vi.fn(),
+    };
+    const ipc = new InMemoryIpc();
+    new OrgConversationsIpcController(ipc, () => backend, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, bridge).register();
+
+    await ipc.invoke('org-conversations:inbox', 'org-synthetic-a', { sender });
+    failure = makeFailure();
+    await expect(ipc.invoke('org-conversations:inbox', 'org-synthetic-a', { sender })).rejects.toBe(failure);
+
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-a' });
+    expect(sender.send).toHaveBeenCalledTimes(shouldRevoke ? 0 : 1);
+
+    failure = undefined;
+    await ipc.invoke('org-conversations:inbox', 'org-synthetic-a', { sender });
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-a' });
+    expect(sender.send).toHaveBeenCalledTimes(shouldRevoke ? 1 : 2);
+  });
+});

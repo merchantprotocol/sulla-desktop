@@ -50,11 +50,18 @@ export class OrgConversationsIpcController implements IpcController {
     private readonly channelRefs: ConversationChannelRefValidator = new ConversationChannelRefValidator(),
     private readonly profiles: Pick<ConversationServerProfileCloudClient, 'create' | 'update' | 'profileSupport'> = new ConversationServerProfileCloudClient(),
     private readonly profileRules: ConversationServerProfileRules = new ConversationServerProfileRules(),
-    private readonly inboxLiveEvents?: Pick<ConversationInboxLiveEventBridge, 'beginInboxRead' | 'completeAuthorizedInboxRead' | 'abandonInboxRead' | 'unsubscribe'>,
+    private readonly inboxLiveEvents?: Pick<ConversationInboxLiveEventBridge, 'beginInboxRead' | 'completeAuthorizedInboxRead' | 'abandonInboxRead' | 'rejectUnauthorizedInboxRead' | 'unsubscribe'>,
   ) {}
 
-  private async inboxLiveEventBridge(): Promise<Pick<ConversationInboxLiveEventBridge, 'beginInboxRead' | 'completeAuthorizedInboxRead' | 'abandonInboxRead' | 'unsubscribe'>> {
+  private async inboxLiveEventBridge(): Promise<Pick<ConversationInboxLiveEventBridge, 'beginInboxRead' | 'completeAuthorizedInboxRead' | 'abandonInboxRead' | 'rejectUnauthorizedInboxRead' | 'unsubscribe'>> {
     return this.inboxLiveEvents ?? (await import('./cloud/liveEventsClient')).conversationInboxLiveEventBridge;
+  }
+
+  private isDefinitiveInboxAuthorizationDenial(error: unknown): boolean {
+    if (!(error instanceof Error)) return false;
+    if (error.name === 'OrgMembershipRequiredError') return true;
+    return /(?:Cloud|Server) org messaging request failed \((?:401|403)\)$/.test(error.message)
+      || /Could not list Sulla Cloud organizations \((?:401|403)\)$/.test(error.message);
   }
 
   /** Org roles and invitations are keyed by the org id, which the backend resolves for the requested org. */
@@ -117,14 +124,15 @@ export class OrgConversationsIpcController implements IpcController {
     this.ipc.handle('org-conversations:directory', (_event, org?: string) => this.backend().loadOrgDirectory(org));
     this.ipc.handle('org-conversations:inbox', async(event, org?: string) => {
       const bridge = await this.inboxLiveEventBridge();
-      const revision = bridge.beginInboxRead(event.sender);
+      const revision = bridge.beginInboxRead(event.sender, org);
       try {
         const result = await this.backend().loadOrgInboxMessages(org);
         const messages = result.messages.map(message => message.data);
         const refreshAfterRead = bridge.completeAuthorizedInboxRead(event.sender, revision, result.membership.orgId);
         return { membership: result.membership, messages, refreshAfterRead };
       } catch (error) {
-        bridge.abandonInboxRead(event.sender, revision);
+        if (this.isDefinitiveInboxAuthorizationDenial(error)) bridge.rejectUnauthorizedInboxRead(event.sender, revision, org);
+        else bridge.abandonInboxRead(event.sender, revision);
         throw error;
       }
     });
