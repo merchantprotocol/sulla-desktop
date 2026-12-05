@@ -31,7 +31,21 @@ const inflight = new Map<GuestCli, Promise<void>>();
 function install(cli: GuestCli): Promise<void> {
   const packageSpec = GUEST_CLI_PACKAGES[cli];
   const pinnedVersion = packageSpec.slice(packageSpec.lastIndexOf('@') + 1);
-  const script = `command -v ${ cli } >/dev/null 2>&1 && exit 0; nice -n 10 sudo npm install --global --no-fund --no-audit ${ packageSpec } && command -v ${ cli }`;
+  // Repair only the stale npm-managed Codex; leave any other PATH selection alone.
+  const script = cli === 'codex'
+    ? `selected="$(command -v codex 2>/dev/null || true)"
+if [ -n "$selected" ]; then
+  global_prefix="$(sudo npm prefix -g 2>/dev/null || true)"
+  if [ -n "$global_prefix" ] && [ "$selected" = "$global_prefix/bin/codex" ]; then
+    version_output="$(codex --version 2>/dev/null || true)"
+    installed_version="$(printf '%s\\n' "$version_output" | grep -Eo '[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.-]+)?' | head -n 1)"
+    if [ "$installed_version" = "${ pinnedVersion }" ]; then exit 0; fi
+  else
+    exit 0
+  fi
+fi
+nice -n 10 sudo npm install --global --no-fund --no-audit ${ packageSpec } && command -v codex`
+    : `command -v ${ cli } >/dev/null 2>&1 && exit 0; nice -n 10 sudo npm install --global --no-fund --no-audit ${ packageSpec } && command -v ${ cli }`;
   firstRunTrace(cli === 'codex' ? 'codex' : 'claude', 'CLI version check/install started', { pinnedVersion });
 
   return new Promise<void>((resolve, reject) => {

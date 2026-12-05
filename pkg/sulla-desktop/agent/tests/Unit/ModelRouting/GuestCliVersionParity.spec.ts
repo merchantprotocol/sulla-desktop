@@ -31,7 +31,8 @@ class NativeActionsParityReceipt {
 class SyntheticGuestCliRunner {
   readonly root = mkdtempSync(path.join(os.tmpdir(), 'sulla-codex-parity-'));
   readonly shimBin = path.join(this.root, 'shims');
-  readonly managedBin = path.join(this.root, 'managed-bin');
+  readonly managedPrefix = path.join(this.root, 'managed-prefix');
+  readonly managedBin = path.join(this.managedPrefix, 'bin');
   readonly imageBin = path.join(this.root, 'image-bin');
   readonly customBin = path.join(this.root, 'custom-bin');
   readonly runtimePath = path.join(this.root, 'sulla-runtime-fixture');
@@ -47,8 +48,8 @@ class SyntheticGuestCliRunner {
 
   constructor() {
     for (const key of [
-      'FIXTURE_EXPECTED_PACKAGE', 'FIXTURE_MANAGED_BIN', 'FIXTURE_INSTALL_MARKER', 'FIXTURE_RUNNER_MARKER',
-      'CODEX_INVOCATION_MARKER', 'FIXTURE_REPLACEMENT_CLI', 'FIXTURE_PATH',
+      'FIXTURE_EXPECTED_PACKAGE', 'FIXTURE_MANAGED_BIN', 'FIXTURE_MANAGED_PREFIX', 'FIXTURE_INSTALL_MARKER', 'FIXTURE_RUNNER_MARKER',
+      'FIXTURE_INSTALL_FAIL', 'CODEX_INVOCATION_MARKER', 'FIXTURE_REPLACEMENT_CLI', 'FIXTURE_PATH',
     ]) {
       this.previousFixtureVariables.set(key, process.env[key]);
     }
@@ -77,22 +78,29 @@ exec "$@"
 exec "$@"
 `);
     this.writeExecutable(path.join(this.shimBin, 'npm'), `#!/bin/sh
+if [ "$1" = prefix ] && [ "$2" = -g ]; then
+  printf '%s\\n' "$FIXTURE_MANAGED_PREFIX"
+  exit 0
+fi
 printf '%s\\n' "$*" >> "$FIXTURE_INSTALL_MARKER"
 case " $* " in *"$FIXTURE_EXPECTED_PACKAGE"*) ;; *) exit 93 ;; esac
+[ "$FIXTURE_INSTALL_FAIL" = true ] && exit 94
 printf '%s' "$FIXTURE_REPLACEMENT_CLI" > "$FIXTURE_MANAGED_BIN/codex"
 chmod +x "$FIXTURE_MANAGED_BIN/codex"
 `);
 
     this.writeCli(path.join(this.managedBin, 'codex'), 'codex', '0.170.0');
     this.writeCli(path.join(this.imageBin, 'codex'), 'codex', this.versionOf(GUEST_CLI_PACKAGES.codex));
-    this.writeCli(path.join(this.managedBin, 'claude'), 'claude', this.versionOf(GUEST_CLI_PACKAGES.claude));
+    this.writeCli(path.join(this.managedBin, 'claude'), 'claude', '2.1.100');
     this.writeCli(path.join(this.imageBin, 'claude'), 'claude', this.versionOf(GUEST_CLI_PACKAGES.claude));
 
     process.env.PATH = this.buildPath();
     process.env.SULLA_RUNTIME_DIR = path.join(this.root, 'runtime-state');
     process.env.FIXTURE_EXPECTED_PACKAGE = GUEST_CLI_PACKAGES.codex;
     process.env.FIXTURE_MANAGED_BIN = this.managedBin;
+    process.env.FIXTURE_MANAGED_PREFIX = this.managedPrefix;
     process.env.FIXTURE_INSTALL_MARKER = this.installMarker;
+    process.env.FIXTURE_INSTALL_FAIL = 'false';
     process.env.FIXTURE_RUNNER_MARKER = this.runnerMarker;
     process.env.CODEX_INVOCATION_MARKER = this.execMarker;
     process.env.FIXTURE_REPLACEMENT_CLI = this.cliScript('codex', this.versionOf(GUEST_CLI_PACKAGES.codex));
@@ -140,6 +148,10 @@ esac
     mkdirSync(this.customBin, { recursive: true });
     this.writeCli(path.join(this.customBin, 'codex'), 'codex', version);
     process.env.PATH = this.buildPath();
+  }
+
+  failInstallation(): void {
+    process.env.FIXTURE_INSTALL_FAIL = 'true';
   }
 
   environment(): NodeJS.ProcessEnv {
@@ -211,6 +223,11 @@ esac
     return readFileSync(this.installMarker, 'utf8').includes(GUEST_CLI_PACKAGES.codex);
   }
 
+  installInvocationCount(): number {
+    if (!existsSync(this.installMarker)) return 0;
+    return readFileSync(this.installMarker, 'utf8').trim().split('\n').filter(Boolean).length;
+  }
+
   runnerInvocationCount(): number {
     if (!existsSync(this.runnerMarker)) return 0;
     return readFileSync(this.runnerMarker, 'utf8').trim().split('\n').filter(Boolean).length;
@@ -259,6 +276,7 @@ describe('managed guest Codex default parity', () => {
       const expectedVersion = `codex ${ fixture.pinnedVersion('codex') }`;
       expect(version === expectedVersion).toBe(true);
       expect(fixture.installWasRequested()).toBe(true);
+      expect(fixture.installInvocationCount()).toBe(1);
       expect(fixture.runnerInvocationCount()).toBe(serviceArgs ? 2 : 1);
       expect(execSelected).toBe(true);
     } finally {
@@ -280,16 +298,28 @@ describe('managed guest Codex default parity', () => {
       const claudePath = fixture.resolve('claude', environment);
       const claudeVersion = fixture.version(claudePath, environment);
       const claudeExecSelected = fixture.executeCli('claude', claudePath, environment);
-      const codexPreserved = fixture.isCustomPath(codexPath) && !fixture.installWasRequested() && codexExecSelected;
+      const codexPreserved = fixture.isCustomPath(codexPath) && fixture.installInvocationCount() === 0 && codexExecSelected;
       fixture.versionReceipt('guest-explicit-codex', codexVersion, codexPreserved ? 'preserved' : 'missing');
       const claudePreserved = fixture.isManagedPath(claudePath, 'claude');
       fixture.versionReceipt('guest-non-codex-control', claudeVersion, claudePreserved && claudeExecSelected ? 'preserved' : 'missing');
 
       expect(codexPreserved).toBe(true);
       expect(codexVersion === 'codex 9.9.9').toBe(true);
-      expect(claudeVersion === `claude ${ fixture.pinnedVersion('claude') }`).toBe(true);
+      expect(claudeVersion === 'claude 2.1.100').toBe(true);
       expect(claudePreserved).toBe(true);
       expect(fixture.runnerInvocationCount()).toBe(2);
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it('rejects when repairing a stale managed Codex fails', async() => {
+    const fixture = new SyntheticGuestCliRunner();
+    try {
+      fixture.failInstallation();
+      await expect(fixture.ensure('codex')).rejects.toThrow('Synthetic guest ensureGuestCli invocation failed');
+      expect(fixture.installInvocationCount()).toBe(1);
+      expect(fixture.runnerInvocationCount()).toBe(1);
     } finally {
       fixture.dispose();
     }
