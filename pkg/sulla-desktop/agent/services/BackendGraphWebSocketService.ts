@@ -388,8 +388,19 @@ export class BackendGraphWebSocketService {
     return receipt === 'accepted';
   }
 
+  /** A guarded status message belongs only to the exact open task/thread that was resolved upstream. */
+  private async expectedJobMessageTargetIsCurrent(threadId: string, messageMeta: Record<string, unknown>): Promise<boolean> {
+    const value = messageMeta.expectedJobTarget as { jobId?: unknown; taskIndex?: unknown; threadId?: unknown } | undefined;
+    if (value === undefined) return true;
+    if (typeof value.jobId !== 'string' || typeof value.taskIndex !== 'number' || !Number.isInteger(value.taskIndex)
+      || typeof value.threadId !== 'string' || value.threadId !== threadId) return false;
+    return AgentJobMessagingModel.isTargetCurrent({ jobId: value.jobId, taskIndex: value.taskIndex, threadId: value.threadId });
+  }
+
   /** Returns true when the wake actually dispatched a turn, false when a live run is already in flight. */
   async wakeParkedAgent(channelId: string, threadId: string, message: string, agentId?: string, messageMeta: Record<string, unknown> = {}, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<boolean> {
+    if (!(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
+    const expected = messageMeta.expectedJobTarget as { jobId?: unknown; taskIndex?: unknown } | undefined;
     // Do not await parked-state lookup before checking a live owner: that gap
     // lets a busy turn finish and schedule its own continuation before this
     // wake decides to start another graph for the same input.
@@ -407,7 +418,19 @@ export class BackendGraphWebSocketService {
 
     await waitForAutomaticAgentExecution(heartbeat?.readinessSignal ?? this.recoveryAbort.signal);
     const parked = await parkedAgentRehydrator.resolve(threadId);
-    if (!parked) throw new Error(`Thread ${ threadId } is not a parked agent job.`);
+    if (!parked) {
+      if (expected && !(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
+      throw new Error(`Thread ${ threadId } is not a parked agent job.`);
+    }
+    if (expected && (parked.job.jobId !== expected.jobId || parked.taskIndex !== expected.taskIndex)) return false;
+    if (!(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
+    if (typeof expected?.jobId === 'string' && typeof expected.taskIndex === 'number') {
+      try {
+        await agentWaitProvider.cancel(expected.jobId, expected.taskIndex);
+      } catch (error) {
+        console.warn(`[BackendGraphWS] Failed to cancel the exact parent wait for ${ expected.jobId } task ${ expected.taskIndex }:`, (error as Error).message);
+      }
+    }
     if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)
         || parked.job.jobId !== messageMeta.delegatedJobId || parked.taskIndex !== messageMeta.delegatedTaskIndex)) return false;
     // The manager is blocked inside spawn_agent's own in-process wait for its
@@ -533,7 +556,8 @@ export class BackendGraphWebSocketService {
   }
 
   /** Route durable manager messages into a live graph without acknowledging before a provider boundary. */
-  steerOrchestratorMessageIfBusy(channelId: string, threadId: string, message: string, messageMeta: Record<string, unknown> = {}): boolean {
+  async steerOrchestratorMessageIfBusy(channelId: string, threadId: string, message: string, messageMeta: Record<string, unknown> = {}): Promise<boolean> {
+    if (!(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
     const graph = GraphRegistry.get(threadId);
     if (!this.hasParentInputRun(channelId, threadId, graph?.state)) return false;
     const liveWaiter = agentJobLifecycle.hasLiveWaiter(threadId);
@@ -545,6 +569,14 @@ export class BackendGraphWebSocketService {
       this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
       { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
       [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
+    const expected = messageMeta.expectedJobTarget as { jobId?: unknown; taskIndex?: unknown } | undefined;
+    if (injected && typeof expected?.jobId === 'string' && typeof expected.taskIndex === 'number') {
+      try {
+        await agentWaitProvider.cancel(expected.jobId, expected.taskIndex);
+      } catch (error) {
+        console.warn(`[BackendGraphWS] Failed to cancel the exact parent wait for ${ expected.jobId } task ${ expected.taskIndex }:`, (error as Error).message);
+      }
+    }
     if (liveWaiter || Boolean((graph?.state.metadata as any)?.delegatedRunActive)) agentJobLifecycle.wake(threadId);
     return injected;
   }

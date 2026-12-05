@@ -8,6 +8,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const runtime = vi.hoisted(() => ({
   targetsForJob: vi.fn(async() => [{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' }]),
   queueMessage: vi.fn(async(_target: any, _message: string, messageKind = 'orchestrator') => ({ id: 'queued-message', messageKind })),
+  queueMessageForCurrentTarget: vi.fn(async() => null),
+  isTargetCurrent: vi.fn(async() => true),
   markMessagesDelivered: vi.fn(async() => undefined),
   wakeParkedAgent: vi.fn(async() => true),
   steerBusyMessage: vi.fn(() => false),
@@ -19,6 +21,8 @@ const runtime = vi.hoisted(() => ({
 vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {
   targetsForJob: runtime.targetsForJob,
   queueMessage: runtime.queueMessage,
+  queueMessageForCurrentTarget: runtime.queueMessageForCurrentTarget,
+  isTargetCurrent: runtime.isTargetCurrent,
   markMessagesDelivered: runtime.markMessagesDelivered,
 } }));
 vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: { jobs: { job: vi.fn(async() => runtime.job) }, reviewItems: {} } }));
@@ -34,12 +38,15 @@ vi.mock('../../../../tools/base', () => ({ BaseTool: class {} }));
 vi.mock('../../../../app/Services/PendingReturnedTaskMessage', () => ({ PendingReturnedTaskMessage: class {} }));
 
 import { sendJobMessage } from '../../../../tools/agents/send_job_message';
+import { BlockerParentNotifier } from '../../../../app/Services/BlockerParentNotifier';
 import { injectSteer } from '../../../../utils/steerChannel';
 
 describe('sendJobMessage', () => {
   beforeEach(() => {
     runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' }]);
     runtime.queueMessage.mockClear();
+    runtime.queueMessageForCurrentTarget.mockReset().mockResolvedValue(null);
+    runtime.isTargetCurrent.mockReset().mockResolvedValue(true);
     runtime.markMessagesDelivered.mockClear();
     runtime.wakeParkedAgent.mockReset().mockResolvedValue(true);
     runtime.steerBusyMessage.mockReset().mockReturnValue(false);
@@ -84,6 +91,43 @@ describe('sendJobMessage', () => {
       content: `[Message from orchestrator]\n${ message }`,
       metadata: expect.objectContaining({ jobMessageKind: 'orchestrator' }),
     }));
+  });
+
+  it('keeps a blocker status message out of orchestrator-direction framing', async() => {
+    // risk: instruction provenance — status-only worker reports must not be mistaken for manager instructions.
+    runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
+    const status = '[Blocker update from worker (child-job task 0)] is blocked:\n- Need a decision';
+
+    await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: status, messageKind: 'decision-fyi' });
+
+    expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), status, 'decision-fyi');
+    expect(injectSteer).toHaveBeenCalledWith(runtime.graph.state, expect.objectContaining({ content: status,
+      metadata: expect.objectContaining({ jobMessageKind: 'decision-fyi' }) }));
+  });
+
+  it('returns a raced parent rebind as status-only through the real notifier-to-message path', async() => {
+    // risk: isolation — a task rebound after parent resolution must not be queued or woken as the former parent.
+    const parent = { jobId: 'parent-job', taskIndex: 4, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' };
+    runtime.targetsForJob.mockResolvedValue([parent]);
+    runtime.queueMessageForCurrentTarget.mockResolvedValueOnce(null); // atomic DB guard observes the rebind before INSERT.
+    const notifier = new BlockerParentNotifier({ taskForThread: vi.fn(async() => parent) }, {
+      send: input => sendJobMessage(input),
+    });
+
+    await expect(notifier.notify({
+      target: { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'child-thread',
+        parentJobId: 'parent-job', parentThreadId: 'parent-thread', label: 'worker' },
+      checkin: { step: 'blocked', summary: 'Waiting', blockers: ['Need a choice'], filesTouched: [], createdAt: 10 },
+      blockersChanged: true,
+    })).resolves.toBeUndefined();
+
+    expect(runtime.queueMessageForCurrentTarget).toHaveBeenCalledWith(parent, {
+      jobId: 'parent-job', taskIndex: 4, threadId: 'parent-thread',
+    }, expect.stringContaining('[Blocker update from worker (child-job task 0)]'), 'decision-fyi');
+    expect(runtime.wakeParkedAgent).not.toHaveBeenCalled();
+    expect(runtime.cancel).not.toHaveBeenCalled();
+    expect(runtime.steerBusyMessage).not.toHaveBeenCalled();
+    expect(injectSteer).not.toHaveBeenCalled();
   });
 
   it('routes a busy parent through provider-boundary acknowledgement instead of marking the queued row delivered', async() => {

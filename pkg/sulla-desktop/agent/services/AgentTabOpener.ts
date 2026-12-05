@@ -24,6 +24,7 @@ import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
 import { getJob, type AgentJob } from '../tools/agents/jobRegistry';
 import { resolveLaunchModelPrecedence, type ModelDecision } from '../languagemodels/modelPrecedence';
 import { modelRouter } from '../languagemodels/modelRouter';
+import { AgentJobMessagingModel } from '../database/models/AgentJobMessagingModel';
 
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 
@@ -223,7 +224,10 @@ export function openHiddenTaskTab(job: AgentJob, taskIndex: number, focus: boole
 }
 
 /** Deliver a parent message to a tab child: steers a live run, else starts a turn. */
-export async function messageAgentTab(threadId: string, agentId: string, message: string, meta: Record<string, unknown>): Promise<void> {
+export async function messageAgentTab(threadId: string, agentId: string, message: string, meta: Record<string, unknown>): Promise<boolean> {
+  const expected = meta.expectedJobTarget as { jobId?: unknown; taskIndex?: unknown; threadId?: unknown } | undefined;
+  if (expected && (expected.threadId !== threadId || typeof expected.jobId !== 'string' || typeof expected.taskIndex !== 'number'
+    || !(await AgentJobMessagingModel.isTargetCurrent({ jobId: expected.jobId, taskIndex: expected.taskIndex, threadId })))) return false;
   await getWebSocketClientService().send(SULLA_DESKTOP_CHANNEL_ID, {
     type: 'inject_message',
     data: {
@@ -237,6 +241,7 @@ export async function messageAgentTab(threadId: string, agentId: string, message
       },
     },
   });
+  return true;
 }
 
 /** Stop a tab child's in-flight turn and tell the human why the tab went quiet. */

@@ -76,6 +76,34 @@ dbDescribe('AgentJobMessagingRepository', () => {
     expect(await messages.pendingMessagesForThread('message-finished-thread')).toEqual([]);
   });
 
+  it('binds guarded messages to the exact live task thread and refuses a rebound target', async() => {
+    // risk: isolation — a parent task rebinding between check-in and wake must not receive another task's status message.
+    const suffix = `guarded-message-${ randomUUID() }`;
+    const jobId = `${ suffix }-job`;
+    const oldThread = `${ suffix }-old-thread`;
+    const newThread = `${ suffix }-new-thread`;
+    const task = { agentId: 'manager', label: 'manager', prompt: 'manage', status: 'running' as const, threadId: oldThread };
+    await jobs.insertJob({ jobId, status: 'running', createdAt: Date.now(), finishedAt: null,
+      taskCount: 1, results: [], visibility: 'hidden', tasks: [task] });
+
+    const target = (await messages.targetsForJob(jobId))[0];
+    const expected = { jobId, taskIndex: 0, threadId: oldThread };
+    const queued = await messages.queueMessageForCurrentTarget(target, expected, 'worker is blocked', 'decision-fyi');
+    expect(queued?.messageKind).toBe('decision-fyi');
+    expect(await messages.pendingMessagesForThread(oldThread)).toMatchObject([{ message: 'worker is blocked', messageKind: 'decision-fyi' }]);
+    expect(await messages.isTargetCurrent(expected)).toBe(true);
+    await jobs.updateTasks(jobId, [{ ...task, threadId: newThread }]);
+
+    expect(await messages.isTargetCurrent(expected)).toBe(false);
+    expect(await messages.queueMessageForCurrentTarget(target, expected, 'stale update', 'decision-fyi')).toBeNull();
+    expect(await messages.pendingMessagesForThread(oldThread)).toEqual([]);
+    expect(await messages.pendingMessagesForThread(newThread)).toEqual([]);
+    expect(await messages.messagesForTask(jobId, 0)).toHaveLength(1);
+    const [{ delivery_thread_id: boundThread }] = await database.query<{ delivery_thread_id: string }>(
+      'SELECT delivery_thread_id FROM agent_job_messages WHERE job_id = $1', [jobId]);
+    expect(boundThread).toBe(oldThread);
+  });
+
   it('looks up live and finished tasks through the thread index and selects the newest duplicate', async() => {
     // risk: routing correctness — all task metadata must come from the exact indexed task, including terminal tasks and reused thread IDs.
     const suffix = `task-target-${ randomUUID() }`;

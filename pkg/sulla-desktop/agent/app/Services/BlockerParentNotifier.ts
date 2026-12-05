@@ -2,14 +2,14 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { AgentJobCheckinReceipt, AgentJobTaskTarget } from '../../database/models/AgentJobMessagingModel';
+import type { AgentJobCheckinReceipt, AgentJobTaskIdentity, AgentJobTaskTarget } from '../../database/models/AgentJobMessagingModel';
 
 export interface BlockerParentTaskResolver {
   taskForThread(threadId: string): Promise<AgentJobTaskTarget | null>;
 }
 
 export interface BlockerParentMessageSender {
-  send(input: { jobId: string; taskIndex: number; message: string; waitForWake: false }): Promise<{ successBoolean: boolean; responseString: string }>;
+  send(input: { jobId: string; taskIndex: number; message: string; waitForWake: false; messageKind: 'decision-fyi'; expectedTarget: AgentJobTaskIdentity }): Promise<{ successBoolean: boolean; responseString: string }>;
 }
 
 /** Routes non-empty child blocker updates and retries only to the task owning the parent thread. */
@@ -34,6 +34,8 @@ export class BlockerParentNotifier {
       taskIndex: parent.taskIndex,
       message: `[Blocker update from ${ label } (${ target.jobId } task ${ target.taskIndex })] is blocked:\n${ checkin.blockers.map(blocker => `- ${ blocker }`).join('\n') }`,
       waitForWake: false,
+      messageKind: 'decision-fyi',
+      expectedTarget: { jobId: parent.jobId, taskIndex: parent.taskIndex, threadId: parentThreadId },
     });
     if (!response.successBoolean) throw new Error(response.responseString || 'The parent task could not be notified.');
   }

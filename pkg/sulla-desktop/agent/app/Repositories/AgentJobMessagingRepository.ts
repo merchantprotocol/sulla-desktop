@@ -6,7 +6,7 @@ import * as crypto from 'crypto';
 import { Repository } from '@sulla/foundation';
 
 import { AgentJobMessage as AgentJobMessageModel } from '../Models/AgentJobMessage';
-import type { AgentJobTaskTarget, AgentJobMessage, AgentJobMessageKind, AgentJobCheckin, AgentJobCheckinReceipt, AgentJobTaskTelemetry } from '../../database/models/AgentJobMessagingModel';
+import type { AgentJobTaskTarget, AgentJobTaskIdentity, AgentJobMessage, AgentJobMessageKind, AgentJobCheckin, AgentJobCheckinReceipt, AgentJobTaskTelemetry } from '../../database/models/AgentJobMessagingModel';
 
 export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel> {
   protected readonly model = AgentJobMessageModel;
@@ -80,6 +80,53 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     return this.rowToMessage(rows[0]);
   }
 
+  /** Atomically queue a task-scoped message only while its exact open thread identity is still current. */
+  async queueMessageForCurrentTarget(target: AgentJobTaskTarget, expected: AgentJobTaskIdentity, message: string,
+    messageKind: AgentJobMessageKind = 'orchestrator'): Promise<AgentJobMessage | null> {
+    if (target.jobId !== expected.jobId || target.taskIndex !== expected.taskIndex || target.threadId !== expected.threadId || !expected.threadId) return null;
+    const id = crypto.randomUUID();
+    const rows = await this.connection.select<any>(
+      `WITH locked_job AS MATERIALIZED (
+         SELECT job_id, status, tasks
+           FROM agent_jobs
+          WHERE job_id = $2 AND status IN ('running', 'parked')
+          FOR UPDATE
+       ), current_task AS (
+         SELECT job.job_id
+           FROM locked_job job
+           CROSS JOIN LATERAL jsonb_array_elements(job.tasks) WITH ORDINALITY AS task(value, ordinality)
+          WHERE task.ordinality = $3::int + 1
+            AND task.value->>'threadId' = $6
+            AND task.value->>'status' IN ('queued', 'running', 'parked')
+       )
+       INSERT INTO agent_job_messages (id, job_id, task_index, message, message_kind, delivery_thread_id)
+       SELECT $1, current_task.job_id, $3, $4, $5, $6
+         FROM current_task
+       RETURNING *`,
+      [id, expected.jobId, expected.taskIndex, message, messageKind, expected.threadId],
+    );
+    if (!rows?.[0]) return null;
+    this.telemetryChanged();
+
+    return this.rowToMessage(rows[0]);
+  }
+
+  /** Re-check an exact live identity immediately before attempting delivery. */
+  async isTargetCurrent(expected: AgentJobTaskIdentity): Promise<boolean> {
+    if (!expected.jobId || !Number.isInteger(expected.taskIndex) || !expected.threadId) return false;
+    const rows = await this.connection.select<any>(
+      `SELECT 1
+         FROM agent_jobs j
+        WHERE j.job_id = $1
+          AND j.status IN ('running', 'parked')
+          AND (j.tasks -> $2::int)->>'threadId' = $3
+          AND (j.tasks -> $2::int)->>'status' IN ('queued', 'running', 'parked')
+        LIMIT 1`,
+      [expected.jobId, expected.taskIndex, expected.threadId],
+    );
+    return rows.length > 0;
+  }
+
   async pendingMessagesForThread(threadId: string): Promise<AgentJobMessage[]> {
     const rows = await this.connection.select<any>(
       `WITH candidate_tasks AS MATERIALIZED (
@@ -92,7 +139,9 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
          JOIN agent_job_messages m ON m.job_id = candidate.job_id AND m.task_index = candidate.task_index
          JOIN agent_jobs j ON j.job_id = candidate.job_id
         WHERE m.delivered_at IS NULL
+          AND (m.delivery_thread_id IS NULL OR m.delivery_thread_id = $1)
           AND j.status IN ('running', 'parked')
+          AND (j.tasks -> candidate.task_index)->>'threadId' = $1
           AND (j.tasks -> candidate.task_index)->>'status' IN ('queued', 'running', 'parked')
         ORDER BY m.created_at ASC`,
       [threadId],

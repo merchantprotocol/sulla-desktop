@@ -19,6 +19,9 @@ export interface AgentJobTaskTarget {
   parentJobId?:    string | null;
 }
 
+/** Stable identity required when a message must never follow a rebound task to a new thread. */
+export interface AgentJobTaskIdentity { jobId: string; taskIndex: number; threadId: string }
+
 export type AgentJobMessageKind = 'orchestrator' | 'decision' | 'decision-fyi';
 
 export interface AgentJobMessage {
@@ -58,6 +61,8 @@ export class AgentJobMessagingModel {
   static readonly taskForThread = agentJobProvider.messaging.taskForThread.bind(agentJobProvider.messaging);
   static readonly targetsForJob = agentJobProvider.messaging.targetsForJob.bind(agentJobProvider.messaging);
   static readonly queueMessage = agentJobProvider.messaging.queueMessage.bind(agentJobProvider.messaging);
+  static readonly queueMessageForCurrentTarget = agentJobProvider.messaging.queueMessageForCurrentTarget.bind(agentJobProvider.messaging);
+  static readonly isTargetCurrent = agentJobProvider.messaging.isTargetCurrent.bind(agentJobProvider.messaging);
   static readonly pendingMessagesForThread = agentJobProvider.messaging.pendingMessagesForThread.bind(agentJobProvider.messaging);
   static readonly markMessagesDelivered = agentJobProvider.messaging.markMessagesDelivered.bind(agentJobProvider.messaging);
   static readonly appendCheckin = agentJobProvider.messaging.appendCheckin.bind(agentJobProvider.messaging);

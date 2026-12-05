@@ -29,15 +29,17 @@ vi.mock('electron', () => {
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: vi.fn(() => Promise.resolve([])) } }));
 
 const progress = vi.hoisted(() => ({
-  taskForThread: vi.fn(), appendCheckin: vi.fn(), publish: vi.fn(), touch: vi.fn(), itemsForTask: vi.fn(),
+  taskForThread: vi.fn(), appendCheckin: vi.fn(), publish: vi.fn(), notifyParent: vi.fn(), touch: vi.fn(),
+  notifyPresentationChange: vi.fn(), itemsForTask: vi.fn(),
 }));
 vi.mock('@pkg/agent/database/models/AgentJobMessagingModel', () => ({
   AgentJobMessagingModel: { taskForThread: progress.taskForThread, appendCheckin: progress.appendCheckin },
 }));
 vi.mock('@pkg/agent/app/Providers/AgentJobServiceProvider', () => ({
   agentJobProvider: {
+    blockerParents: { notify: progress.notifyParent },
     blockerDecisions: { publish: progress.publish },
-    states: { touch: progress.touch },
+    states: { touch: progress.touch, notifyPresentationChange: progress.notifyPresentationChange },
     reviewItems: { itemsForTask: progress.itemsForTask },
   },
 }));
