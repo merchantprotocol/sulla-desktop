@@ -11,20 +11,17 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ConversationHistoryModel } from '../../../../database/models/ConversationHistoryModel';
-import * as sullaPaths from '../../../../utils/sullaPaths';
+import { metaToolManifests } from '../../../../tools/meta/manifests';
 import { SearchConversationLogsWorker } from '../../../../tools/meta/search_conversation_logs';
+import { ToolRegistry } from '../../../../tools/registry';
+import { toolDecisionPort, type ToolDecisionPort } from '../../../../tools/toolDecisionPort';
+import * as sullaPaths from '../../../../utils/sullaPaths';
 
 class ConversationLogsFixtureWorker extends SearchConversationLogsWorker {
   constructor(logsDir: string) {
     super({ resolveLogsDir: () => logsDir, getFileAssociations: async() => ({ log_file: null }) });
   }
 
-  run(input: Record<string, unknown>) {
-    return this._validatedCall(input);
-  }
-}
-
-class DefaultConversationLogsFixtureWorker extends SearchConversationLogsWorker {
   run(input: Record<string, unknown>) {
     return this._validatedCall(input);
   }
@@ -76,26 +73,37 @@ function traceRecord(overrides: Record<string, unknown>): Record<string, unknown
 }
 
 describe('search_conversation_logs chat-stall trace mode', () => {
-  it('uses default I/O dependencies when constructed without overrides', async() => {
-    // risk: data accuracy — no-argument production construction must search the configured log directory.
+  it('dispatches through the registered worker with default I/O dependencies', async() => {
+    // risk: data accuracy — registry construction must retain production I/O defaults without constructor overrides.
     const fixture = new ConversationLogsFixture();
     const resolveLogsDir = vi.spyOn(sullaPaths, 'resolveSullaLogsDir').mockReturnValue(fixture.logsDir);
     const getFileAssociations = vi.spyOn(ConversationHistoryModel, 'getFileAssociations').mockResolvedValue({ log_file: null });
+    const decisions: ToolDecisionPort = {
+      requiresApproval: async() => false,
+      request: async() => { throw new Error('Read-only search should not request approval.'); },
+    };
+    const resolveDecisions = vi.spyOn(toolDecisionPort, 'resolve').mockReturnValue(decisions);
     try {
       fixture.writeThreadLog('thread_1_1', [traceRecord({ eventId: 'default-constructor-event' })]);
-      const response = await new DefaultConversationLogsFixtureWorker().run({
+      const registry = new ToolRegistry();
+      registry.registerManifests(metaToolManifests.filter(manifest => manifest.name === 'search_conversation_logs'));
+      const worker = await registry.createToolForCategory('observation', 'search_conversation_logs');
+      expect(worker).toBeInstanceOf(SearchConversationLogsWorker);
+
+      const response = await worker.call({
         thread_id: 'thread_1_1',
         diagnostic_mode: 'chat_stall_trace',
       });
 
-      expect(response.successBoolean).toBe(true);
+      expect(response.success).toBe(true);
       expect(resolveLogsDir).toHaveBeenCalledOnce();
       expect(getFileAssociations).toHaveBeenCalledOnce();
       expect(getFileAssociations).toHaveBeenCalledWith('thread_1_1');
-      const result = JSON.parse(response.responseString);
+      const result = JSON.parse(response.result as string);
       expect(result.mode).toBe('chat_stall_trace');
       expect(result.timeline).toHaveLength(1);
     } finally {
+      resolveDecisions.mockRestore();
       getFileAssociations.mockRestore();
       resolveLogsDir.mockRestore();
       fixture.dispose();
