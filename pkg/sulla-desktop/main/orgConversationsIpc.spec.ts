@@ -10,16 +10,17 @@ vi.mock('@pkg/utils/logging', () => ({ default: { background: { log: vi.fn(), er
 import type { IpcListener, IpcRegistrar } from './ipc/IpcController';
 import { A2aCloudError, ConversationServersCloudClient } from './ConversationServersCloudClient';
 import { OrgConversationsIpcController, type OrgConversationsBackend } from './orgConversationsIpc';
+import { ConversationInboxLiveEventBridge, type ConversationInboxLiveEventSender } from './cloud/ConversationInboxLiveEventBridge';
 
 class InMemoryIpc implements IpcRegistrar {
   private readonly handlers = new Map<string, IpcListener>();
 
   handle(channel: string, listener: IpcListener): void { this.handlers.set(channel, listener); }
 
-  async invoke(channel: string, input: unknown): Promise<unknown> {
+  async invoke(channel: string, input: unknown, event: unknown = {}): Promise<unknown> {
     const handler = this.handlers.get(channel);
     if (!handler) throw new Error(`IPC handler not registered: ${channel}`);
-    return handler({}, input);
+    return handler(event, input);
   }
 }
 
@@ -143,5 +144,85 @@ describe('OrgConversationsIpcController server profile channels', () => {
     await expect(ipc.invoke('conversation-servers:update-profile', { serverId: 'srv-1', changes: { agentPolicy: 'free' } })).resolves.toMatchObject({ ok: true });
     expect(calls).toEqual([{ kind: 'update', input: { serverId: 'srv-1', changes: { agentPolicy: 'free' } } }]);
     await expect(ipc.invoke('conversation-servers:profile-support', undefined)).resolves.toEqual({ supported: true, status: 'supported' });
+  });
+});
+
+describe('OrgConversationsIpcController organization inbox catch-up', () => {
+  it.each([
+    { eventOrg: 'org-synthetic-a', expectedCatchUp: true },
+    { eventOrg: 'org-synthetic-b', expectedCatchUp: false },
+  ])('returns a catch-up bit only for a matching event observed before authorized subscription', async({ eventOrg, expectedCatchUp }) => {
+    // risk: data accuracy and tenant isolation; only matching-org events may schedule a renderer inbox catch-up
+    let resolveInbox!: (value: { membership: { orgId: string; name: string }; messages: { data: unknown }[] }) => void;
+    const inboxResponse = new Promise<{ membership: { orgId: string; name: string }; messages: { data: unknown }[] }>(resolve => { resolveInbox = resolve; });
+    const bridge = new ConversationInboxLiveEventBridge();
+    const backend = {
+      loadOrgInboxMessages: vi.fn(async() => {
+        const snapshot = await inboxResponse;
+        // Model a LiveEvents arrival after the remote snapshot exists but before the IPC handler binds this sender.
+        bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: eventOrg });
+        return snapshot;
+      }),
+    } as unknown as OrgConversationsBackend;
+    const sender: ConversationInboxLiveEventSender = {
+      isDestroyed: () => false,
+      send: vi.fn(),
+      once: vi.fn(),
+      removeListener: vi.fn(),
+    };
+    const ipc = new InMemoryIpc();
+    new OrgConversationsIpcController(ipc, () => backend, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, bridge).register();
+
+    const read = ipc.invoke('org-conversations:inbox', 'org-synthetic-request', { sender });
+    await vi.waitFor(() => expect(backend.loadOrgInboxMessages).toHaveBeenCalledWith('org-synthetic-request'));
+    resolveInbox({ membership: { orgId: 'org-synthetic-a', name: 'Synthetic A' }, messages: [{ data: { messageId: 'message-synthetic' } }] });
+
+    await expect(read).resolves.toEqual({
+      membership: { orgId: 'org-synthetic-a', name: 'Synthetic A' },
+      messages: [{ messageId: 'message-synthetic' }],
+      refreshAfterRead: expectedCatchUp,
+    });
+    expect(sender.send).not.toHaveBeenCalled();
+  });
+});
+
+describe('OrgConversationsIpcController organization inbox authorization revocation', () => {
+  it.each([
+    ['a membership denial', () => Object.assign(new Error('synthetic membership denial'), { name: 'OrgMembershipRequiredError' }), true],
+    ['HTTP 401', () => new Error('Cloud org messaging request failed (401)'), true],
+    ['HTTP 403', () => new Error('Server org messaging request failed (403)'), true],
+    ['an organization-membership HTTP 403', () => new Error('Could not list Sulla Cloud organizations (403)'), true],
+    ['HTTP 503', () => new Error('Cloud org messaging request failed (503)'), false],
+    ['a transient network failure', () => new Error('synthetic network outage'), false],
+  ] as const)('revokes the denied org subscription only for %s and can bind it again after recovery', async(_label, makeFailure, shouldRevoke) => {
+    // risk: permissions and reliability; authorization denial must stop stale live delivery without treating outages as loss of access
+    let failure: Error | undefined;
+    const backend = {
+      loadOrgInboxMessages: vi.fn(async() => {
+        if (failure) throw failure;
+        return { membership: { orgId: 'org-synthetic-a', name: 'Synthetic A' }, messages: [] };
+      }),
+    } as unknown as OrgConversationsBackend;
+    const bridge = new ConversationInboxLiveEventBridge();
+    const sender: ConversationInboxLiveEventSender = {
+      isDestroyed: () => false,
+      send: vi.fn(),
+      once: vi.fn(),
+      removeListener: vi.fn(),
+    };
+    const ipc = new InMemoryIpc();
+    new OrgConversationsIpcController(ipc, () => backend, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, bridge).register();
+
+    await ipc.invoke('org-conversations:inbox', 'org-synthetic-a', { sender });
+    failure = makeFailure();
+    await expect(ipc.invoke('org-conversations:inbox', 'org-synthetic-a', { sender })).rejects.toBe(failure);
+
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-a' });
+    expect(sender.send).toHaveBeenCalledTimes(shouldRevoke ? 0 : 1);
+
+    failure = undefined;
+    await ipc.invoke('org-conversations:inbox', 'org-synthetic-a', { sender });
+    bridge.dispatch({ topic: 'conversations', type: 'changed', orgId: 'org-synthetic-a' });
+    expect(sender.send).toHaveBeenCalledTimes(shouldRevoke ? 1 : 2);
   });
 });

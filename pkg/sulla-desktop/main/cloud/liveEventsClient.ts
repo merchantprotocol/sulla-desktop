@@ -5,6 +5,7 @@
 
 import { BrowserWindow } from 'electron';
 import { CLOUD_RELAY_BASE } from './cloudEndpoints';
+import { ConversationInboxLiveEventBridge } from './ConversationInboxLiveEventBridge';
 import { ConversationServersLiveEventBridge } from './ConversationServersLiveEventBridge';
 import { ConversationAgentDmLiveEventBridge } from './ConversationAgentDmLiveEventBridge';
 import { getCurrentAccessToken, getCurrentUserId, isCloudSignedIn } from '../sullaCloudAuth';
@@ -67,11 +68,12 @@ export class CloudLiveEventsClient {
 }
 
 export const conversationServersLiveEventBridge = new ConversationServersLiveEventBridge(channelId => {for(const win of BrowserWindow.getAllWindows()){try{win.webContents.send('conversation-servers:changed',{channelId})}catch{/* window gone */}}});
+export const conversationInboxLiveEventBridge = new ConversationInboxLiveEventBridge();
 export const conversationAgentDmLiveEventBridge = new ConversationAgentDmLiveEventBridge();
 
 export const CloudLiveEvents = new CloudLiveEventsClient({
   // Lazy: the background log creates its directory on import, which must not run when this module loads.
   logger:{log:(line:string)=>{void import('@pkg/utils/logging').then(({default:Logging})=>Logging.background.log(line)).catch(()=>undefined)}},
   token:getCurrentAccessToken,userId:getCurrentUserId,signedIn:isCloudSignedIn,socket:url=>new WebSocket(url),
-  dispatch:event=>{conversationServersLiveEventBridge.dispatch(event);conversationAgentDmLiveEventBridge.dispatch(event);if(event.topic==='files'&&event.id){void import('./filesSyncV1').then(({FilesSyncV1})=>FilesSyncV1.pullSoon(event.id!)).catch(()=>undefined)}else if(event.topic==='conversations'&&event.orgId){void import('@pkg/agent/services/BackendGraphWebSocketService').then(({getBackendGraphWebSocketService})=>getBackendGraphWebSocketService().onOrgLiveEvent(event.topic,event.orgId)).catch(()=>undefined)}}
+  dispatch:event=>{conversationServersLiveEventBridge.dispatch(event);conversationInboxLiveEventBridge.dispatch(event);conversationAgentDmLiveEventBridge.dispatch(event);if(event.topic==='files'&&event.id){void import('./filesSyncV1').then(({FilesSyncV1})=>FilesSyncV1.pullSoon(event.id!)).catch(()=>undefined)}else if(event.topic==='conversations'&&event.orgId){void import('@pkg/agent/services/BackendGraphWebSocketService').then(({getBackendGraphWebSocketService})=>getBackendGraphWebSocketService().onOrgLiveEvent(event.topic,event.orgId)).catch(()=>undefined)}}
 });

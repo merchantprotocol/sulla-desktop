@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { computed, reactive, ref, type ComputedRef } from 'vue';
+import { ConversationInboxReadBoundary } from './ConversationInboxReadBoundary';
 import { ConversationMemberNames } from './ConversationMemberNames';
 import { ConversationProjection, type ConversationMessageData, type ConversationThreadProjection } from './ConversationProjection';
 import { ConversationScreenStore, type LiveSnapshot, type OrgView, type PersonView } from './ConversationScreenStore';
@@ -18,6 +19,9 @@ export interface ConversationInboxIpc {
   participant(orgId: string): Promise<{ userId: string }>;
   start(request: { orgId: string; participantUserIds: string[]; kind: 'direct' | 'group' }): Promise<{ conversationId: string }>;
   send(input: { orgId: string; conversationId: string; toUserIds: string[]; text: string }): Promise<{ message: unknown }>;
+  onOrganizationChanged?(listener: (orgId: string) => void): () => void;
+  onInboxRefreshAfterRead?(listener: (orgId: string) => void): () => void;
+  setActiveOrganization?(orgId: string | null): void;
 }
 
 /** Timers behind the organization retry, injectable so tests don't wait. */
@@ -39,15 +43,23 @@ export class ConversationInboxController {
   readonly snapshot: ComputedRef<LiveSnapshot | null>;
   private readonly emptyConversations = ref<ConversationThreadProjection[]>([]);
   private readonly projection = new ConversationProjection();
-  private readonly loader: OrgConversationsLoader;
+  private readonly gateway: OrgConversationsGateway;
   private readonly retryDelays = [2_000, 5_000, 10_000, 20_000, 30_000];
   private mounted = false;
   private initializing = false;
+  private lifecycleEpoch = 0;
+  private inboxReadEpoch = 0;
+  private readonly inboxAuthorizationEpochs = new Map<string, number>();
+  private readonly deniedInboxOrgs = new Set<string>();
   private retryAttempt = 0;
   private retryTimer: number | undefined;
+  private unsubscribeOrganizationChanged: (() => void) | undefined;
+  private unsubscribeInboxRefreshAfterRead: (() => void) | undefined;
+  private pendingLiveRefreshOrg: string | undefined;
+  private liveRefreshLoop: Promise<void> | undefined;
 
   constructor(gateway: OrgConversationsGateway, private readonly ipc: ConversationInboxIpc, readonly store: ConversationScreenStore, private readonly timers: ConversationTimers) {
-    this.loader = new OrgConversationsLoader(gateway);
+    this.gateway = gateway;
     const data = this.dataState.data;
     this.threads = computed(() => {
       // A sent message can briefly sit in both the inbox and the local list; keep one copy per id.
@@ -68,12 +80,26 @@ export class ConversationInboxController {
   get data() { return this.dataState.data; }
 
   mount(): void {
-    this.mounted = true;
+    if (!this.mounted) {
+      this.mounted = true;
+      this.lifecycleEpoch++;
+      this.unsubscribeOrganizationChanged = this.ipc.onOrganizationChanged?.(orgId => this.onOrganizationChanged(orgId));
+      this.unsubscribeInboxRefreshAfterRead = this.ipc.onInboxRefreshAfterRead?.(orgId => this.onOrganizationChanged(orgId));
+      if (this.state.activeOrg) this.ipc.setActiveOrganization?.(this.state.activeOrg);
+    }
     void this.initialize();
   }
 
   unmount(): void {
     this.mounted = false;
+    this.lifecycleEpoch++;
+    this.inboxReadEpoch++;
+    this.ipc.setActiveOrganization?.(null);
+    this.unsubscribeOrganizationChanged?.();
+    this.unsubscribeOrganizationChanged = undefined;
+    this.unsubscribeInboxRefreshAfterRead?.();
+    this.unsubscribeInboxRefreshAfterRead = undefined;
+    this.pendingLiveRefreshOrg = undefined;
     this.clearRetry();
     this.store.dispose();
   }
@@ -89,14 +115,46 @@ export class ConversationInboxController {
 
   setOnline(online: boolean): void { this.state.online = online; }
 
+  /** A scoped, body-free invalidation; ignore stale/foreign orgs and refetch via the authenticated inbox gateway. */
+  private onOrganizationChanged(orgId: string): void {
+    if (!this.mounted || !orgId || orgId.length > 256 || orgId !== this.state.activeOrg) return;
+    this.pendingLiveRefreshOrg = orgId;
+    this.startLiveRefreshLoop();
+  }
+
+  private startLiveRefreshLoop(): void {
+    if (this.liveRefreshLoop) return;
+    this.liveRefreshLoop = this.drainLiveRefreshQueue()
+      .catch(cause => { this.state.error = cause instanceof Error ? cause.message : 'Could not refresh conversations'; })
+      .finally(() => {
+        this.liveRefreshLoop = undefined;
+        if (this.mounted && this.pendingLiveRefreshOrg) this.startLiveRefreshLoop();
+      });
+  }
+
+  private async drainLiveRefreshQueue(): Promise<void> {
+    while (this.mounted && this.pendingLiveRefreshOrg) {
+      const orgId = this.pendingLiveRefreshOrg;
+      this.pendingLiveRefreshOrg = undefined;
+      if (orgId !== this.state.activeOrg) continue;
+      await this.refresh();
+    }
+  }
+
   /** Loads the active org. A failed read keeps the last good data; an overtaken load writes nothing. */
   async refresh(): Promise<void> {
     const requestedOrg = this.state.activeOrg;
     if (!requestedOrg) return;
     const token = this.dataState.begin(requestedOrg);
+    const readEpoch = ++this.inboxReadEpoch;
+    const lifecycleEpoch = this.lifecycleEpoch;
+    const boundary = new ConversationInboxReadBoundary(this.gateway, requestedOrg, readEpoch);
     this.state.loading = true;
-    const load = await this.loader.load(requestedOrg);
+    const load = await new OrgConversationsLoader(boundary).load(requestedOrg);
+    if (boundary.readEpoch !== this.inboxReadEpoch || lifecycleEpoch !== this.lifecycleEpoch || requestedOrg !== this.state.activeOrg) return;
     if (!this.dataState.apply(token, requestedOrg, load)) return;
+    if (boundary.authorizationDenied) this.clearDeniedInbox(requestedOrg, readEpoch, lifecycleEpoch);
+    else if (load.messages !== undefined) this.markInboxAuthorized(requestedOrg);
     this.state.error = load.problems.join(' ');
     this.state.loading = false;
   }
@@ -117,6 +175,7 @@ export class ConversationInboxController {
       this.retryAttempt = 0;
       this.clearRetry();
       if (!this.state.activeOrg) this.state.activeOrg = this.state.organizations[0].orgId;
+      this.ipc.setActiveOrganization?.(this.state.activeOrg);
       this.state.loading = false;
       await this.refresh();
     } catch (cause) {
@@ -131,22 +190,28 @@ export class ConversationInboxController {
 
   switchOrg(orgId: string): void {
     if (orgId === this.state.activeOrg) return;
+    this.lifecycleEpoch++;
+    this.inboxReadEpoch++;
     this.state.activeOrg = orgId;
+    this.ipc.setActiveOrganization?.(orgId);
     this.emptyConversations.value = [];
     void this.refresh();
   }
 
   async send(text: string): Promise<void> {
+    const orgId = this.state.activeOrg;
     const conversationId = this.store.s.thread;
     const target = this.threads.value.find(thread => thread.id === conversationId);
-    if (!conversationId || !target || !text.trim() || this.state.sending) return;
+    if (!conversationId || !target || !text.trim() || this.state.sending || this.deniedInboxOrgs.has(orgId)) return;
+    const lifecycleEpoch = this.lifecycleEpoch;
+    const authorizationEpoch = this.inboxAuthorizationEpoch(orgId);
     this.state.sending = true;
     this.state.error = '';
     try {
-      const result = await this.ipc.send({ orgId: this.state.activeOrg, conversationId, toUserIds: target.participantIds, text: text.trim() });
-      this.dataState.addSent(result.message as ConversationMessageData);
+      const result = await this.ipc.send({ orgId, conversationId, toUserIds: target.participantIds, text: text.trim() });
+      if (this.isCurrentInboxSend(orgId, lifecycleEpoch, authorizationEpoch)) this.dataState.addSent(result.message as ConversationMessageData);
     } catch (cause) {
-      this.state.error = cause instanceof Error ? cause.message : 'Message was not sent';
+      if (this.isCurrentInboxSend(orgId, lifecycleEpoch, authorizationEpoch)) this.state.error = cause instanceof Error ? cause.message : 'Message was not sent';
     } finally {
       this.state.sending = false;
     }
@@ -209,6 +274,30 @@ export class ConversationInboxController {
       relay: views.relayState(this.cloudStatus.value, this.state.online),
       online: this.state.online,
     };
+  }
+
+  private clearDeniedInbox(orgId: string, readEpoch: number, lifecycleEpoch: number): void {
+    if (readEpoch !== this.inboxReadEpoch || lifecycleEpoch !== this.lifecycleEpoch || this.state.activeOrg !== orgId || this.data.org !== orgId) return;
+    this.deniedInboxOrgs.add(orgId);
+    this.inboxAuthorizationEpochs.set(orgId, this.inboxAuthorizationEpoch(orgId) + 1);
+    this.data.messages = [];
+    this.data.localSent = [];
+    this.data.requests = [];
+  }
+
+  private markInboxAuthorized(orgId: string): void {
+    this.deniedInboxOrgs.delete(orgId);
+  }
+
+  private inboxAuthorizationEpoch(orgId: string): number {
+    return this.inboxAuthorizationEpochs.get(orgId) ?? 0;
+  }
+
+  private isCurrentInboxSend(orgId: string, lifecycleEpoch: number, authorizationEpoch: number): boolean {
+    return this.state.activeOrg === orgId
+      && this.lifecycleEpoch === lifecycleEpoch
+      && !this.deniedInboxOrgs.has(orgId)
+      && this.inboxAuthorizationEpoch(orgId) === authorizationEpoch;
   }
 
   private scheduleRetry(): void {

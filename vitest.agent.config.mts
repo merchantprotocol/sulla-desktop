@@ -179,6 +179,11 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/main/update/index.spec.ts',
     'pkg/sulla-desktop/pages/chat/components/chrome/ModeRailTooltip.spec.ts',
     'pkg/sulla-desktop/main/modeRailTooltipWindow.spec.ts',
+    // Incoming organization inbox refresh (synthetic, no Electron window or Cloud account).
+    'pkg/sulla-desktop/pages/conversations/ConversationInboxController.spec.ts',
+    'pkg/sulla-desktop/main/orgConversationsIpc.spec.ts',
+    'pkg/sulla-desktop/main/cloud/__tests__/ConversationInboxLiveEventBridge.spec.ts',
+    'pkg/sulla-desktop/pages/conversations/ConversationInboxLiveEvents.spec.ts',
   ];
 }
 
