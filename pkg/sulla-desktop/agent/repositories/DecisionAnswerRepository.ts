@@ -72,8 +72,9 @@ export class DecisionAnswerRepository {
     ), queued AS (
       INSERT INTO agent_inbox_messages(message_id,receiver_channel,receiver_thread_id,sender,kind,body,ids,receiver_agent_id,delivered_at)
       SELECT $4,record->>'channel',$2,$9,$10,$5,$6::jsonb,
-        (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
-          ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1),
+        CASE WHEN $10::text='human' THEN (SELECT agent_id FROM eligible_origin)
+          ELSE (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
+            ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1) END,
         CASE WHEN $14='unavailable' THEN NOW() ELSE NULL END
       FROM chosen
       ON CONFLICT(message_id) DO UPDATE SET sender=EXCLUDED.sender,kind=EXCLUDED.kind,body=EXCLUDED.body,ids=EXCLUDED.ids,receiver_agent_id=EXCLUDED.receiver_agent_id,delivered_at=EXCLUDED.delivered_at,lease_owner=NULL,lease_expires_at=NULL RETURNING message_id

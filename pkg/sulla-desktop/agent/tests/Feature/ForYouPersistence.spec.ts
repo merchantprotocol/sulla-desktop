@@ -59,6 +59,35 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await decisions.finishAnswers(inputs, 'answer-a', true);
     expect((await decisions.findById('late-a'))?.answerDelivery).toBe('delivered');
   });
+  it('routes an ordinary human answer to the selected visible origin, not a newer hidden history row', async() => {
+    // risk: durable user communication — a hidden history row for the same thread must not divert a human answer from its visible chat.
+    const record = question('actor-specific-human-answer', 'actor-specific-origin-thread'); await insert(record);
+    await db.query(`INSERT INTO conversation_history(id,thread_id,agent_id,type,hidden,last_active_at) VALUES
+      ('actor-specific-origin-thread','actor-specific-origin-thread','origin-agent','chat',FALSE,'2000-01-01'),
+      ('actor-specific-hidden-chat','actor-specific-origin-thread','hidden-agent','chat',TRUE,NOW()+interval '1 hour')`);
+    const body = 'I choose the visible origin.';
+
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], body);
+
+    expect(saved).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued' });
+    expect(await db.query('SELECT receiver_agent_id,body FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([
+      { receiver_agent_id: 'origin-agent', body },
+    ]);
+    expect(await db.query('SELECT id,conversation_id,role,content FROM conversation_messages WHERE id=$1', [
+      `${ record.conversationId }:user_decision-answer:${ record.id }`,
+    ])).toEqual([{
+      id: `${ record.conversationId }:user_decision-answer:${ record.id }`,
+      conversation_id: record.conversationId,
+      role: 'user',
+      content: body,
+    }]);
+    expect(await db.query('SELECT id,message_count FROM conversation_history WHERE id=ANY($1::text[]) ORDER BY id', [
+      ['actor-specific-hidden-chat', 'actor-specific-origin-thread'],
+    ])).toEqual([
+      { id: 'actor-specific-hidden-chat', message_count: 0 },
+      { id: 'actor-specific-origin-thread', message_count: 1 },
+    ]);
+  });
   it('accepts a restarted legacy pending question through the real late-answer handler exactly once', async() => {
     // risk: durable user communication — old question cards without answerRoute metadata must survive restart and retries without duplicate transcript or wakes.
     const record = question('legacy-pending-answer', 'legacy-pending-thread', { status: 'pending', attention: 'active' });
