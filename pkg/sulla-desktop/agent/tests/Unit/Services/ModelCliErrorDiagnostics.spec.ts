@@ -587,23 +587,60 @@ describe('public model CLI lifecycle diagnostics', () => {
     expect(sink.lines.join('\n')).not.toContain('private-prompt');
     expect(sink.lines.join('\n')).not.toContain('Synthetic test request');
 
+    const usesRuntimeExec = cli === 'cursor' || cli === 'opencode';
+    const startPhase = usesRuntimeExec ? 'runtime_exec_started' : 'process_started';
+    const exitPhase = usesRuntimeExec ? 'runtime_exec_exit' : 'process_exit';
     expect(traces.records.map(record => record.phase)).toEqual([
-      'process_started', 'model_activity', 'process_exit', 'retrying',
-      'process_started', 'model_activity', 'process_exit',
+      startPhase, 'model_activity', exitPhase, 'retrying',
+      startPhase, 'model_activity', exitPhase,
     ]);
     expect(traces.records[0]).toMatchObject({
       threadId: 'thread_7_stalltrace', runId: 'canonical-run-7', clientRunId: 'client-run-7',
-      provider: cli, phase: 'process_started', source: 'unknown', status: 'started',
+      provider: cli, phase: startPhase, source: usesRuntimeExec ? 'runtime_exec' : 'unknown', status: 'started',
     });
     expect(traces.records[1]).toMatchObject({ phase: 'model_activity', source: 'cli_output' });
-    expect(traces.records[2]).toMatchObject({ phase: 'process_exit', source: 'unknown', status: 'failed', success: false });
+    expect(traces.records[2]).toMatchObject({ phase: exitPhase, source: usesRuntimeExec ? 'runtime_exec' : 'unknown', status: 'failed', success: false });
     expect(traces.records[3]).toMatchObject({ phase: 'retrying', source: 'unknown' });
-    expect(traces.records[6]).toMatchObject({ phase: 'process_exit', source: 'unknown', status: 'completed', success: true });
+    expect(traces.records[6]).toMatchObject({ phase: exitPhase, source: usesRuntimeExec ? 'runtime_exec' : 'unknown', status: 'completed', success: true });
     expect(JSON.stringify(traces.records)).not.toContain('fixture-token');
     expect(JSON.stringify(traces.records)).not.toContain('private-prompt');
     expect(JSON.stringify(traces.records)).not.toContain('Synthetic test request');
     expect(traces.records.every(record => record.provider === cli)).toBe(true);
     expect(traces.records.some(record => record.phase === 'cli_receipt' || record.phase === 'provider_ack_unknown')).toBe(false);
+    if (usesRuntimeExec) {
+      expect(traces.records.some(record => record.phase === 'process_started' || record.phase === 'process_exit')).toBe(false);
+    } else {
+      expect(traces.records.some(record => record.phase === 'runtime_exec_started' || record.phase === 'runtime_exec_exit')).toBe(false);
+    }
+  });
+
+  it.each(['cursor', 'opencode'] as const)('%s keeps remote exec failure separate from an observed provider start', async(cli) => {
+    // risk: attribution — a failed local runtime exec transport must not be reported as a remote provider process start or exit.
+    const traces = new CapturedLifecycleTraceWriter();
+    const diagnostics = new ModelCliErrorDiagnostics(() => {}, () => 1_700_000_000_000, () => `remote-failure-${ cli }`, traces);
+    const processes = new SyntheticProcessSequence([{ exitCode: 127, stderr: 'synthetic remote executable unavailable' }]);
+    vi.spyOn(childProcess, 'spawn').mockImplementation(() => processes.next() as any);
+    vi.spyOn(providerSessionStore, 'get').mockResolvedValue(undefined);
+    const messages: ChatMessage[] = [
+      { role: 'system', content: 'Synthetic test system instructions' },
+      { role: 'user', content: 'Synthetic test request' },
+    ];
+    const state = { metadata: {
+      conversationId: 'thread_9_stalltrace', threadId: 'thread_9_stalltrace', runId: 'canonical-run-9',
+      clientRunId: 'client-run-9', isSubAgent: false,
+    } } as any;
+    const service = cli === 'cursor' ? new CursorAgentService(diagnostics) : new OpenCodeService(diagnostics);
+
+    await expect(service.chatStream(messages, { onToken: (_token: string) => {} }, { conversationId: `remote-failure-${ cli }`, state }))
+      .rejects.toThrow(/CLI is not installed/);
+
+    expect(processes.processes).toHaveLength(1);
+    expect(traces.records.map(record => record.phase)).toEqual(['runtime_exec_started', 'runtime_exec_exit', 'turn_failed']);
+    expect(traces.records[0]).toMatchObject({ provider: cli, source: 'runtime_exec', status: 'started' });
+    expect(traces.records[1]).toMatchObject({ provider: cli, source: 'runtime_exec', status: 'failed', success: false });
+    expect(traces.records.some(record => record.phase === 'process_started' || record.phase === 'process_exit'
+      || record.phase === 'cli_receipt' || record.phase === 'provider_ack_unknown')).toBe(false);
+    expect(JSON.stringify(traces.records)).not.toContain('synthetic remote executable unavailable');
   });
 
   it.each(['claude-code', 'codex', 'cursor', 'opencode'] as const)('%s preserves cancellation, retry/failure, timeout and unknown exit gaps', async(cli) => {
@@ -615,44 +652,56 @@ describe('public model CLI lifecycle diagnostics', () => {
       clientRunId: 'client-run-8', isSubAgent: false,
     } };
     const run = diagnostics.start(cli, state);
+    const usesRuntimeExec = cli === 'cursor' || cli === 'opencode';
+    const startPhase = usesRuntimeExec ? 'runtime_exec_started' : 'process_started';
+    const exitPhase = usesRuntimeExec ? 'runtime_exec_exit' : 'process_exit';
+    const startRun = () => usesRuntimeExec ? run.runtimeExecStarted() : run.processStarted();
+    const exitRun = (outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown') => usesRuntimeExec
+      ? run.runtimeExecExited(outcome)
+      : run.processExited(outcome);
 
     run.beginAttempt(1);
-    run.processStarted();
+    startRun();
     run.activity();
     run.activity(); // same fixed clock: the sample must remain bounded
-    run.processExited('failed');
+    exitRun('failed');
     run.retry(new CliFaultError('process_exit', HOSTILE), 2);
 
     run.beginAttempt(2);
-    run.processStarted();
+    startRun();
     run.timeout();
-    run.processExited('timeout');
+    exitRun('timeout');
 
     run.beginAttempt(3);
-    run.processStarted();
-    run.processExited('cancelled');
+    startRun();
+    exitRun('cancelled');
     const abort = new Error(HOSTILE);
     abort.name = 'AbortError';
     run.failed(abort);
 
     run.beginAttempt(4);
-    run.processStarted();
-    run.processExited('unknown');
+    startRun();
+    exitRun('unknown');
 
     expect(traces.records.map(record => record.phase)).toEqual([
-      'process_started', 'model_activity', 'process_exit', 'retrying',
-      'process_started', 'timeout', 'process_exit',
-      'process_started', 'process_exit', 'turn_stopped',
-      'process_started', 'process_exit',
+      startPhase, 'model_activity', exitPhase, 'retrying',
+      startPhase, 'timeout', exitPhase,
+      startPhase, exitPhase, 'turn_stopped',
+      startPhase, exitPhase,
     ]);
-    expect(traces.records.filter(record => record.phase === 'process_started').every(record => record.source === 'unknown')).toBe(true);
+    expect(traces.records.filter(record => record.phase === startPhase).every(record => record.source === (usesRuntimeExec ? 'runtime_exec' : 'unknown'))).toBe(true);
     expect(traces.records.filter(record => record.phase === 'model_activity').every(record => record.source === 'cli_output')).toBe(true);
     expect(traces.records.filter(record => record.phase === 'retrying' || record.phase === 'timeout'
-      || record.phase === 'process_exit').every(record => record.source === 'unknown')).toBe(true);
-    expect(traces.records.filter(record => record.phase === 'process_exit').map(record => record.status))
+      || record.phase === exitPhase).every(record => record.source === (record.phase === exitPhase && usesRuntimeExec ? 'runtime_exec' : 'unknown'))).toBe(true);
+    expect(traces.records.filter(record => record.phase === exitPhase).map(record => record.status))
       .toEqual(['failed', 'timeout', 'stopped', 'unknown']);
-    expect(traces.records.filter(record => record.phase === 'process_exit').map(record => record.success))
+    expect(traces.records.filter(record => record.phase === exitPhase).map(record => record.success))
       .toEqual([false, false, undefined, undefined]);
+    if (usesRuntimeExec) {
+      expect(traces.records.some(record => record.phase === 'process_started' || record.phase === 'process_exit')).toBe(false);
+    } else {
+      expect(traces.records.some(record => record.phase === 'runtime_exec_started' || record.phase === 'runtime_exec_exit')).toBe(false);
+    }
     expect(traces.records.every(record => record.provider === cli
       && record.threadId === 'thread_8_stalltrace' && record.runId === 'canonical-run-8')).toBe(true);
     expect(JSON.stringify(traces.records)).not.toContain('fixture-token');

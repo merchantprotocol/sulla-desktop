@@ -5,16 +5,16 @@ import { createHash } from 'node:crypto';
 
 export type ChatStallTracePhase =
   | 'stall_enter' | 'stall_clear' | 'stop_snapshot'
-  | 'process_started'
+  | 'process_started' | 'runtime_exec_started'
   | 'turn_started' | 'turn_completed' | 'turn_failed' | 'turn_stopped' | 'turn_timed_out' | 'turn_disconnected'
   | 'tool_started' | 'executor_completed' | 'result_queued' | 'ui_result_sent' | 'ui_result_not_sent'
   | 'provider_handoff_started' | 'model_activity' | 'cli_receipt' | 'provider_ack_unknown'
-  | 'retrying' | 'process_exit' | 'disconnected' | 'timeout' | 'result_sent' | 'result_not_sent';
+  | 'retrying' | 'process_exit' | 'runtime_exec_exit' | 'disconnected' | 'timeout' | 'result_sent' | 'result_not_sent';
 
 export type ChatStallTraceIndicator = 'bubble' | 'glow';
 export type ChatStallTraceSource =
   | 'timer' | 'root_turn' | 'chat_activity' | 'tool_start' | 'tool_result' | 'stream'
-  | 'agent_activity' | 'user_stop' | 'backend_stop' | 'provider_stream' | 'cli_output' | 'unknown';
+  | 'agent_activity' | 'user_stop' | 'backend_stop' | 'provider_stream' | 'cli_output' | 'runtime_exec' | 'unknown';
 export type ChatStallTraceProvider = 'codex' | 'claude-code' | 'cursor' | 'opencode' | 'api' | 'unknown';
 
 /** Only bounded identifiers, enums and times cross into the local conversation log. */
@@ -46,15 +46,15 @@ export type ChatStallTraceResult = 'written' | 'duplicate' | 'invalid' | 'capped
 
 const PHASES = new Set<ChatStallTracePhase>([
   'stall_enter', 'stall_clear', 'stop_snapshot',
-  'process_started',
+  'process_started', 'runtime_exec_started',
   'turn_started', 'turn_completed', 'turn_failed', 'turn_stopped', 'turn_timed_out', 'turn_disconnected',
   'tool_started', 'executor_completed', 'result_queued', 'ui_result_sent', 'ui_result_not_sent',
   'provider_handoff_started', 'model_activity', 'cli_receipt', 'provider_ack_unknown',
-  'retrying', 'process_exit', 'disconnected', 'timeout', 'result_sent', 'result_not_sent',
+  'retrying', 'process_exit', 'runtime_exec_exit', 'disconnected', 'timeout', 'result_sent', 'result_not_sent',
 ]);
 const SOURCES = new Set<ChatStallTraceSource>([
   'timer', 'root_turn', 'chat_activity', 'tool_start', 'tool_result', 'stream',
-  'agent_activity', 'user_stop', 'backend_stop', 'provider_stream', 'cli_output', 'unknown',
+  'agent_activity', 'user_stop', 'backend_stop', 'provider_stream', 'cli_output', 'runtime_exec', 'unknown',
 ]);
 const PROVIDERS = new Set<ChatStallTraceProvider>(['codex', 'claude-code', 'cursor', 'opencode', 'api', 'unknown']);
 const INDICATORS = new Set<ChatStallTraceIndicator>(['bubble', 'glow']);
@@ -75,7 +75,7 @@ export class ChatStallTraceRecorder {
   private readonly runCounts = new Map<string, number>();
   private readonly terminalPhases = new Set<ChatStallTracePhase>([
     'stall_enter', 'stall_clear', 'stop_snapshot', 'turn_completed', 'turn_failed', 'turn_stopped',
-    'turn_timed_out', 'turn_disconnected', 'process_exit', 'disconnected', 'timeout', 'retrying',
+    'turn_timed_out', 'turn_disconnected', 'process_exit', 'runtime_exec_exit', 'disconnected', 'timeout', 'retrying',
   ]);
 
   constructor(
@@ -108,6 +108,7 @@ export class ChatStallTraceRecorder {
     const source = this.enumValue(input.source, SOURCES);
     const activitySource = this.enumValue(input.activitySource, SOURCES);
     const provider = this.enumValue(input.provider, PROVIDERS);
+    if ((phase === 'runtime_exec_started' || phase === 'runtime_exec_exit') && source !== 'runtime_exec') return 'invalid';
     const success = typeof input.success === 'boolean' ? input.success : undefined;
     const status = this.safeStatus(input.status);
     const quietMs = this.safeDuration(input.quietMs);

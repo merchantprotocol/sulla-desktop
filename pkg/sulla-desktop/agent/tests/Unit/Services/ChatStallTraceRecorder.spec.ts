@@ -99,6 +99,8 @@ describe('ChatStallTraceRecorder', () => {
     expect(recorder.record({ threadId: THREAD, runId: 'backend-run-1', phase: 'model_activity', at: 2_000 })).toBe('capped');
     expect(recorder.record({ threadId: THREAD, runId: 'backend-run-1', phase: 'stop_snapshot', source: 'user_stop', at: 2_001 })).toBe('written');
     expect(writer.events.at(-1)?.event.phase).toBe('stop_snapshot');
+    expect(recorder.record({ threadId: THREAD, runId: 'backend-run-1', phase: 'runtime_exec_exit', source: 'runtime_exec', status: 'failed', at: 2_002 })).toBe('written');
+    expect(writer.events.at(-1)?.event.phase).toBe('runtime_exec_exit');
   });
 
   it('shows a delay during tool execution, then snapshots Stop before any result is queued', () => {
@@ -162,6 +164,22 @@ describe('ChatStallTraceRecorder', () => {
     expect(writer.events.map(({ event }) => event.phase)).toEqual(['process_started', 'process_exit', 'disconnected']);
     expect(writer.events[0]?.event).toMatchObject({ source: 'unknown', status: 'started' });
     expect(writer.events.every(({ event }) => event.cliReceipt === 'unknown' && event.providerAck === 'unknown')).toBe(true);
+  });
+
+  it('records the local runtime exec wrapper separately from a remote provider process', () => {
+    // risk: attribution — a local Sulla runtime wrapper spawn/exit must not claim Cursor/OpenCode provider process lifecycle.
+    const { writer, recorder } = fixture();
+    const base = { threadId: THREAD, runId: 'remote-run-1', provider: 'cursor' };
+    recorder.record({ ...base, phase: 'runtime_exec_started', source: 'runtime_exec', status: 'started', at: 998 });
+    recorder.record({ ...base, phase: 'runtime_exec_exit', source: 'runtime_exec', status: 'failed', success: false, at: 999 });
+
+    expect(writer.events.map(({ event }) => event.phase)).toEqual(['runtime_exec_started', 'runtime_exec_exit']);
+    expect(writer.events[0]?.event).toMatchObject({ source: 'runtime_exec', provider: 'cursor', status: 'started' });
+    expect(writer.events[1]?.event).toMatchObject({ source: 'runtime_exec', provider: 'cursor', status: 'failed', success: false });
+    expect(writer.events.every(({ event }) => event.cliReceipt === 'unknown' && event.providerAck === 'unknown')).toBe(true);
+    expect(writer.events.some(({ event }) => event.phase === 'process_started' || event.phase === 'process_exit')).toBe(false);
+    expect(recorder.record({ ...base, phase: 'runtime_exec_started', source: 'unknown', status: 'started', at: 1_000 })).toBe('invalid');
+    expect(writer.events).toHaveLength(2);
   });
 
   it('isolates child thread rows and derives stable IDs across process instances', () => {

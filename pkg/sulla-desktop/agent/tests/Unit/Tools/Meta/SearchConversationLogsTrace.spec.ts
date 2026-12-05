@@ -74,6 +74,15 @@ describe('search_conversation_logs chat-stall trace mode', () => {
     try {
       fixture.writeThreadLog('thread_1_1', [
         traceRecord({
+          eventId: 'runtime-start', phase: 'runtime_exec_started', source: 'runtime_exec', provider: 'cursor', status: 'started',
+          ts: '2026-12-04T11:59:57.000Z',
+        }),
+        traceRecord({
+          eventId: 'runtime-failed', phase: 'runtime_exec_exit', source: 'runtime_exec', provider: 'opencode', status: 'failed', success: false,
+          ts: '2026-12-04T11:59:58.000Z',
+        }),
+        traceRecord({ eventId: 'spoof-runtime-source', phase: 'runtime_exec_exit', source: 'unknown', provider: 'cursor', status: 'failed' }),
+        traceRecord({
           eventId: 'process-start', phase: 'process_started', source: 'unknown', provider: 'codex', status: 'started',
           ts: '2026-12-04T11:59:59.000Z',
         }),
@@ -117,10 +126,15 @@ describe('search_conversation_logs chat-stall trace mode', () => {
         expect.objectContaining({ eventId: digest('run-b-enter', 64), runId: digest('run-b'), indicator: 'glow', clearEventId: digest('run-b-clear', 64) }),
       ]);
       expect(diagnostic.timeline.map((event: any) => event.eventId)).toEqual([
-        digest('process-start', 64), digest('run-a-enter', 64), digest('call-a-start', 64), digest('call-b-start', 64), digest('call-b-receipt', 64),
+        digest('runtime-start', 64), digest('runtime-failed', 64), digest('process-start', 64), digest('run-a-enter', 64), digest('call-a-start', 64), digest('call-b-start', 64), digest('call-b-receipt', 64),
         digest('call-a-result-sent', 64), digest('run-a-clear', 64), digest('run-b-enter', 64), digest('run-b-clear', 64),
       ]);
-      const processStarted = diagnostic.timeline[0];
+      expect(diagnostic.timeline.slice(0, 2)).toEqual([
+        expect.objectContaining({ phase: 'runtime_exec_started', source: 'runtime_exec', provider: 'cursor', status: 'started' }),
+        expect.objectContaining({ phase: 'runtime_exec_exit', source: 'runtime_exec', provider: 'opencode', status: 'failed', success: false }),
+      ]);
+      expect(diagnostic.timeline.slice(0, 2).every((event: any) => event.phase !== 'process_started' && event.phase !== 'process_exit')).toBe(true);
+      const processStarted = diagnostic.timeline.find((event: any) => event.phase === 'process_started');
       expect(processStarted).toMatchObject({ phase: 'process_started', source: 'unknown', provider: 'codex', status: 'started' });
       expect(processStarted).toMatchObject({ cliReceipt: 'unknown', providerAck: 'unknown' });
       const cliReceipt = diagnostic.timeline.find((event: any) => event.eventId === digest('call-b-receipt', 64));

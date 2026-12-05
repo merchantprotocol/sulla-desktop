@@ -51,9 +51,11 @@ export interface ModelCliDiagnosticRecord {
 
 export type ModelCliLifecycleTracePhase =
   | 'process_started'
+  | 'runtime_exec_started'
   | 'model_activity'
   | 'retrying'
   | 'process_exit'
+  | 'runtime_exec_exit'
   | 'turn_stopped'
   | 'turn_failed'
   | 'timeout';
@@ -64,7 +66,7 @@ export interface ModelCliLifecycleTraceRecord {
   clientRunId?: string;
   provider: ModelCliId;
   phase: ModelCliLifecycleTracePhase;
-  source: 'cli_output' | 'unknown';
+  source: 'cli_output' | 'runtime_exec' | 'unknown';
   status?: 'started' | 'completed' | 'failed' | 'stopped' | 'timeout' | 'unknown';
   success?: boolean;
   at: number;
@@ -169,6 +171,7 @@ export class ModelCliDiagnosticRun {
   private lastReason: ModelCliFailureReason = 'unknown';
   private traceStarted = false;
   private processStartedForAttempt = false;
+  private runtimeExecStartedForAttempt = false;
   private timeoutRecordedForAttempt = false;
   private lastActivityTraceAt: number | undefined;
 
@@ -199,11 +202,12 @@ export class ModelCliDiagnosticRun {
     this.attempt = Math.max(this.attempt, this.safeAttempt(attempt));
     this.currentEvidence = undefined;
     this.processStartedForAttempt = false;
+    this.runtimeExecStartedForAttempt = false;
     this.timeoutRecordedForAttempt = false;
     this.lastActivityTraceAt = undefined;
   }
 
-  /** Called only from the child process's actual `spawn` event. */
+  /** Called only from an observed provider child-process `spawn`, never its runtime wrapper. */
   processStarted(): void {
     if (this.processStartedForAttempt) return;
     this.processStartedForAttempt = true;
@@ -211,9 +215,17 @@ export class ModelCliDiagnosticRun {
     this.emitLifecycleTrace('process_started', { status: 'started' });
   }
 
+  /** Called only when the local `sulla-runtime exec` transport wrapper spawns. */
+  runtimeExecStarted(): void {
+    if (this.runtimeExecStartedForAttempt) return;
+    this.runtimeExecStartedForAttempt = true;
+    this.traceStarted = true;
+    this.emitLifecycleTrace('runtime_exec_started', { status: 'started', source: 'runtime_exec' });
+  }
+
   /** Sample output activity so long token streams never become per-token logs. */
   activity(): void {
-    if (!this.processStartedForAttempt) return;
+    if (!this.processStartedForAttempt && !this.runtimeExecStartedForAttempt) return;
     const at = this.safeTimestamp(this.now());
     if (at === 0 || (this.lastActivityTraceAt !== undefined && at - this.lastActivityTraceAt < 5_000)) return;
     this.lastActivityTraceAt = at;
@@ -229,9 +241,19 @@ export class ModelCliDiagnosticRun {
     this.processStartedForAttempt = false;
   }
 
+  /** Records the local runtime wrapper's exit without claiming the remote provider process exited. */
+  runtimeExecExited(outcome: 'completed' | 'failed' | 'cancelled' | 'timeout' | 'unknown'): void {
+    if (!this.runtimeExecStartedForAttempt) return;
+    const status = outcome === 'cancelled' ? 'stopped' : outcome;
+    const success = outcome === 'completed' ? true
+      : outcome === 'failed' || outcome === 'timeout' ? false : undefined;
+    this.emitLifecycleTrace('runtime_exec_exit', { status, source: 'runtime_exec', ...(success !== undefined ? { success } : {}) });
+    this.runtimeExecStartedForAttempt = false;
+  }
+
   /** Called only when an adapter's existing watchdog declares a run stalled. */
   timeout(): void {
-    if (!this.processStartedForAttempt || this.timeoutRecordedForAttempt) return;
+    if ((!this.processStartedForAttempt && !this.runtimeExecStartedForAttempt) || this.timeoutRecordedForAttempt) return;
     this.timeoutRecordedForAttempt = true;
     this.emitLifecycleTrace('timeout', { status: 'timeout', success: false, source: 'unknown' });
   }

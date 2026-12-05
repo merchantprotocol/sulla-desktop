@@ -333,7 +333,7 @@ export class CliAgentService extends BaseLanguageModel {
       env: { ...process.env, TERM: 'dumb' },
     });
     proc.once('spawn', () => {
-      options.diagnosticRun?.processStarted();
+      options.diagnosticRun?.runtimeExecStarted();
       callbacks.onModelRequestStart?.();
     });
 
@@ -505,7 +505,7 @@ export class CliAgentService extends BaseLanguageModel {
         rejectOnce(new CliFaultError('spawn', `${ this.spec.name } process error: ${ err.message }.${ safety }`, err, retrySafe, !retrySafe));
       });
       proc.on('close', async(code) => {
-        options.diagnosticRun?.processExited(options.signal?.aborted ? 'cancelled' : code === 0 ? 'completed' : 'failed');
+        options.diagnosticRun?.runtimeExecExited(options.signal?.aborted ? 'cancelled' : code === 0 ? 'completed' : 'failed');
         if (settled) return;
         if (stdoutBuffer.trim()) {
           processLine(stdoutBuffer);

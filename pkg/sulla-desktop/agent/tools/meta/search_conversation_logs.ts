@@ -34,11 +34,11 @@ const MAX_LIMIT = 200;
 
 type ChatStallTracePhase =
   | 'stall_enter' | 'stall_clear' | 'stop_snapshot'
-  | 'process_started'
+  | 'process_started' | 'runtime_exec_started'
   | 'turn_started' | 'turn_completed' | 'turn_failed' | 'turn_stopped' | 'turn_timed_out' | 'turn_disconnected'
   | 'tool_started' | 'executor_completed' | 'result_queued' | 'ui_result_sent' | 'ui_result_not_sent'
   | 'provider_handoff_started' | 'model_activity' | 'cli_receipt' | 'provider_ack_unknown'
-  | 'retrying' | 'process_exit' | 'disconnected' | 'timeout' | 'result_sent' | 'result_not_sent';
+  | 'retrying' | 'process_exit' | 'runtime_exec_exit' | 'disconnected' | 'timeout' | 'result_sent' | 'result_not_sent';
 
 interface ChatStallTraceProjection {
   ts: string;
@@ -93,15 +93,15 @@ class ChatStallTraceRecordProjector {
   ]);
   private readonly phases = new Set<ChatStallTracePhase>([
     'stall_enter', 'stall_clear', 'stop_snapshot',
-    'process_started',
+    'process_started', 'runtime_exec_started',
     'turn_started', 'turn_completed', 'turn_failed', 'turn_stopped', 'turn_timed_out', 'turn_disconnected',
     'tool_started', 'executor_completed', 'result_queued', 'ui_result_sent', 'ui_result_not_sent',
     'provider_handoff_started', 'model_activity', 'cli_receipt', 'provider_ack_unknown',
-    'retrying', 'process_exit', 'disconnected', 'timeout', 'result_sent', 'result_not_sent',
+    'retrying', 'process_exit', 'runtime_exec_exit', 'disconnected', 'timeout', 'result_sent', 'result_not_sent',
   ]);
   private readonly sources = new Set([
     'timer', 'root_turn', 'chat_activity', 'tool_start', 'tool_result', 'stream',
-    'agent_activity', 'user_stop', 'backend_stop', 'provider_stream', 'cli_output', 'unknown',
+    'agent_activity', 'user_stop', 'backend_stop', 'provider_stream', 'cli_output', 'runtime_exec', 'unknown',
   ]);
   private readonly providers = new Set(['codex', 'claude-code', 'cursor', 'opencode', 'api', 'unknown']);
   private readonly statuses = new Set(['started', 'completed', 'failed', 'stopped', 'cancelled', 'timeout', 'disconnected', 'ok', 'error', 'unknown']);
@@ -150,6 +150,7 @@ class ChatStallTraceRecordProjector {
     if (source === false || activitySource === false || provider === false || status === false || cliReceipt === false || providerAck === false) {
       return undefined;
     }
+    if ((phase === 'runtime_exec_started' || phase === 'runtime_exec_exit') && source !== 'runtime_exec') return undefined;
     if ((phase === 'cli_receipt') !== (cliReceipt === 'observed')) return undefined;
     if (row.success !== undefined && typeof row.success !== 'boolean') return undefined;
 
