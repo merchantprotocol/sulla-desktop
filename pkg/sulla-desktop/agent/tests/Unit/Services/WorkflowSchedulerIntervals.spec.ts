@@ -4,17 +4,15 @@
 
 import parser from 'cron-parser';
 import { afterEach, describe, expect, it } from 'vitest';
-import { FourHourSchedulePolicy } from '../../../../../../packages/workflow-engine/src/WorkflowSchedule.js';
 import { buildCronExpression, WorkflowSchedulerService } from '../../../services/WorkflowSchedulerService';
 
-const policy = new FourHourSchedulePolicy();
 const scheduler = new WorkflowSchedulerService();
 
 // risk: missed or duplicate workflow dispatch when the manager and Desktop fallback disagree on cadence.
 describe('four-hour workflow schedules', () => {
   afterEach(() => scheduler.shutdown());
 
-  it('arms a synthetic Desktop schedule on a four-hour UTC cadence', () => {
+  it('arms a synthetic Desktop schedule with its existing timezone', () => {
     const register = (scheduler as unknown as {
       registerScheduleNode: (
         workflowId: string,
@@ -38,11 +36,12 @@ describe('four-hour workflow schedules', () => {
 
     const [armed] = scheduler.getScheduledJobs();
     expect(armed.cronExpression).toBe('0 */4 * * *');
-    expect(armed.timezone).toBe('UTC');
+    expect(armed.timezone).toBe('America/Los_Angeles');
     expect(armed.nextInvocation).not.toBeNull();
     const nextFire = new Date(armed.nextInvocation!);
     expect(nextFire.getUTCMinutes()).toBe(0);
-    expect(nextFire.getUTCHours() % 4).toBe(0);
+    const localHour = Number(new Intl.DateTimeFormat('en-US', { hour: '2-digit', hourCycle: 'h23', timeZone: armed.timezone }).format(nextFire));
+    expect(localHour % 4).toBe(0);
   });
 
   it('does not arm an unsupported synthetic interval', () => {
@@ -69,15 +68,14 @@ describe('four-hour workflow schedules', () => {
     expect(scheduler.getScheduledJobs()).toEqual([]);
   });
 
-  it('keeps four-hour cadence continuous through a daylight-saving transition', () => {
-    const config = { frequency: 'every-minutes', intervalMinutes: 240, timezone: 'America/Los_Angeles' };
-    const cron = policy.cronFor(config)!;
-    const timezone = policy.timezoneFor(config, 'America/Los_Angeles');
-    const expression = parser.parseExpression(cron, { tz: timezone, currentDate: new Date('2026-03-08T07:30:00.000Z') });
-    const first = expression.next().toDate();
-    const second = expression.next().toDate();
+  it('preserves per-path timezone behavior across the spring DST transition', () => {
+    const cron = buildCronExpression({ frequency: 'every-minutes', intervalMinutes: 240 })!;
+    const timezone = 'America/Los_Angeles';
+    const previous = parser.parseExpression(cron, { tz: timezone, currentDate: new Date('2026-03-08T09:00:00.000Z') }).prev().toDate();
+    const next = parser.parseExpression(cron, { tz: timezone, currentDate: previous }).next().toDate();
 
-    expect(second.getTime() - first.getTime()).toBe(4 * 60 * 60 * 1000);
+    // Local 00:00 PST to 04:00 PDT is three elapsed hours; the existing timezone rule stays in force.
+    expect(next.getTime() - previous.getTime()).toBe(3 * 60 * 60 * 1000);
   });
 
   it('preserves existing short/calendar cron and timezone behavior and rejects unsupported intervals', () => {
@@ -88,8 +86,6 @@ describe('four-hour workflow schedules', () => {
     expect(buildCronExpression({ frequency: 'daily', minute: 7, hour: 9 })).toBe('7 9 * * *');
     expect(buildCronExpression({ frequency: 'weekly', minute: 7, hour: 9, dayOfWeek: 2 })).toBe('7 9 * * 2');
     expect(buildCronExpression({ frequency: 'monthly', minute: 7, hour: 9, dayOfMonth: 3 })).toBe('7 9 3 * *');
-    expect(policy.timezoneFor({ frequency: 'every-minutes', intervalMinutes: 15 }, 'America/Los_Angeles')).toBe('America/Los_Angeles');
-    expect(policy.timezoneFor({ frequency: 'daily' }, 'America/Los_Angeles')).toBe('America/Los_Angeles');
-    expect(policy.invalidIntervalDiagnostic({ frequency: 'every-minutes', intervalMinutes: 90 })).not.toBeNull();
+    expect(buildCronExpression({ frequency: 'every-minutes', intervalMinutes: 240 })).toBe('0 */4 * * *');
   });
 });

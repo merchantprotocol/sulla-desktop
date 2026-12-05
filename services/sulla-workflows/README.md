@@ -6,4 +6,4 @@ The manager and runner use the shared `packages/workflow-engine` and `packages/r
 
 ## Four-hour schedules
 
-`every-minutes` retains its existing 1–59 minute behavior and additionally accepts exactly 240 minutes. Four-hour schedules use `0 */4 * * *` in UTC in the manager, Desktop fallback, and existing catch-up scan, so each occurrence stays four elapsed hours apart across DST; other intervals, calendar frequencies, and their timezone behavior are unchanged. Unsupported minute intervals are skipped with a diagnostic requiring a whole number from 1 to 59 or exactly 240.
+`every-minutes` retains its existing 1–59 minute behavior and additionally accepts exactly 240 minutes (`0 */4 * * *`). It keeps each scheduler path's existing timezone resolution: the manager uses the configured timezone or UTC, the Desktop fallback uses the configured timezone or the system timezone, and catch-up continues to use the existing Desktop parser. Existing definitions, response contracts, dispatch and slot keys are unchanged. A local-time 240-minute schedule can have a 3- or 5-hour elapsed gap at a DST boundary; unsupported minute intervals are skipped with an actionable diagnostic.

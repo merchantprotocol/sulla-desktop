@@ -17,13 +17,11 @@ import schedule from 'node-schedule';
 
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
 import Logging from '@pkg/utils/logging';
-import { FourHourSchedulePolicy } from '../../../../packages/workflow-engine/src/WorkflowSchedule.js';
 
 // Persisted logger: with plain console, cron fires and scheduled-run failures
 // never reached a log file, so a routine that silently stopped running (e.g.
 // refused by singleton admission) left no trace anywhere.
 const console = Logging.background;
-const fourHourSchedulePolicy = new FourHourSchedulePolicy();
 
 // ── Types ──
 
@@ -75,10 +73,8 @@ export function buildCronExpression(config: Record<string, unknown>): string | n
 
   switch (freq) {
   case 'every-minutes': {
-    const fourHourCron = fourHourSchedulePolicy.cronFor(config);
-    if (fourHourCron) return fourHourCron;
-    if (fourHourSchedulePolicy.invalidIntervalDiagnostic(config)) return null;
     const interval = Number(config.intervalMinutes ?? 15);
+    if (interval === 240) return '0 */4 * * *';
     if (interval <= 0 || interval > 59) return null;
 
     return `*/${ interval } * * * *`;
@@ -339,13 +335,15 @@ export class WorkflowSchedulerService {
     const cronExpression = buildCronExpression(config);
 
     if (!cronExpression) {
-      const diagnostic = fourHourSchedulePolicy.invalidIntervalDiagnostic(config);
-      console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — ${ diagnostic ?? 'could not build cron from config' }`);
+      const interval = Number(config.intervalMinutes ?? 15);
+      const diagnostic = config.frequency === 'every-minutes' && (!Number.isFinite(interval) || interval <= 0 || interval > 59)
+        ? `intervalMinutes ${ String(config.intervalMinutes ?? 15) } is unsupported; use 1–59 or exactly 240`
+        : 'could not build cron from config';
+      console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — ${ diagnostic }`);
       return false;
     }
 
-    const configuredTimezone = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const timezone = fourHourSchedulePolicy.timezoneFor(config, configuredTimezone);
+    const timezone = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
     const jobKey = `${ workflowId }:${ node.id }`;
 
     const job = schedule.scheduleJob(

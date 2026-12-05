@@ -27,7 +27,6 @@ import { createWorkflowLauncher } from './launcher.js';
 import { settleUnownedRun, waitForRunnerHandshake } from './managerLifecycle.js';
 import { createPlaybookState, resolveDecision } from '../../../packages/workflow-engine/src/WorkflowPlaybook.js';
 import { workflowConcurrencyLimit } from '../../../packages/workflow-engine/src/workflowConcurrency.js';
-import { FourHourSchedulePolicy } from '../../../packages/workflow-engine/src/WorkflowSchedule.js';
 import { AbandonedRunReaper } from './AbandonedRunReaper.js';
 import { ProcessGuard } from './ProcessGuard.js';
 import { DatabaseHealthRepository } from './Repositories/DatabaseHealthRepository.js';
@@ -51,7 +50,6 @@ let schedulerLeader = false;
 const managerStartedAt = new Date();
 const guard = new ProcessGuard({ name: 'workflow-manager' }).catchCrashes();
 const databaseHealth = new DatabaseHealthRepository(pool);
-const fourHourSchedulePolicy = new FourHourSchedulePolicy();
 const abandonedRuns = new AbandonedRunReaper({
   db:               pool,
   lockPool:         advisoryLockPool,
@@ -88,11 +86,13 @@ function cronFor(configValue: Record<string, unknown>): string | null {
   const minute = Number(configValue.minute ?? 0);
   const hour = Number(configValue.hour ?? 9);
   if (frequency === 'every-minutes') {
-    const fourHourCron = fourHourSchedulePolicy.cronFor(configValue);
-    if (fourHourCron) return fourHourCron;
-    if (fourHourSchedulePolicy.invalidIntervalDiagnostic(configValue)) return null;
     const interval = Number(configValue.intervalMinutes ?? 15);
-    return interval > 0 && interval <= 59 ? `*/${ interval } * * * *` : null;
+    if (interval === 240) return '0 */4 * * *';
+    if (!Number.isFinite(interval) || interval <= 0 || interval > 59) {
+      console.warn(`[workflow-manager] Invalid every-minutes intervalMinutes ${ String(configValue.intervalMinutes ?? 15) }; use 1–59 or exactly 240`);
+      return null;
+    }
+    return `*/${ interval } * * * *`;
   }
   if (frequency === 'hourly') return `${ minute } * * * *`;
   if (frequency === 'daily') return `${ minute } ${ hour } * * *`;
@@ -354,15 +354,9 @@ async function refreshSchedules(visibleTo?: RequestIdentity): Promise<any[]> {
   for (const workflow of rows) {
     for (const node of workflow.definition?.nodes ?? []) {
       if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
-      const configValue = node.data.config ?? {};
-      const cron = cronFor(configValue);
-      if (!cron) {
-        const diagnostic = fourHourSchedulePolicy.invalidIntervalDiagnostic(configValue);
-        if (diagnostic) console.warn(`[workflow-manager] Skipping schedule ${ workflow.id }:${ node.id }: ${ diagnostic }`);
-        continue;
-      }
-      const configuredTimezone = String(configValue.timezone ?? '').trim() || 'UTC';
-      const timezone = fourHourSchedulePolicy.timezoneFor(configValue, configuredTimezone);
+      const cron = cronFor(node.data.config ?? {});
+      if (!cron) continue;
+      const timezone = String(node.data.config?.timezone ?? '').trim() || 'UTC';
       const key = `${ workflow.id }:${ node.id }`;
       const job = schedule.scheduleJob({ rule: cron, tz: timezone }, async(fireDate: Date) => {
         const triggerKey = `schedule:${ key }:${ fireDate.toISOString() }`;
@@ -395,15 +389,9 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
   for (const workflow of rows) {
     for (const node of workflow.definition?.nodes ?? []) {
       if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
-      const configValue = node.data.config ?? {};
-      const cron = cronFor(configValue);
-      if (!cron) {
-        const diagnostic = fourHourSchedulePolicy.invalidIntervalDiagnostic(configValue);
-        if (diagnostic) console.warn(`[workflow-manager] Skipping schedule ${ workflow.id }:${ node.id }: ${ diagnostic }`);
-        continue;
-      }
-      const configuredTimezone = String(configValue.timezone ?? '').trim() || 'UTC';
-      const timezone = fourHourSchedulePolicy.timezoneFor(configValue, configuredTimezone);
+      const cron = cronFor(node.data.config ?? {});
+      if (!cron) continue;
+      const timezone = String(node.data.config?.timezone ?? '').trim() || 'UTC';
       const previous = cronParser.parseExpression(cron, { tz: timezone, currentDate: now }).prev().toDate();
       if (now.getTime() - previous.getTime() > Math.min(Math.max(lookbackDays, 1), 31) * 86_400_000) continue;
       const key = `schedule:${ workflow.id }:${ node.id }:${ previous.toISOString() }`;

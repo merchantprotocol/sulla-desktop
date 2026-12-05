@@ -7,7 +7,6 @@ import parser from 'cron-parser';
 
 import { BaseTool, ToolResponse } from '../base';
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
-import { FourHourSchedulePolicy } from '../../../../packages/workflow-engine/src/WorkflowSchedule.js';
 
 /**
  * catch_up_schedules — detect and recover missed scheduled fires.
@@ -55,7 +54,6 @@ export async function runCatchUpScan(
   // fires of the same schedule are at least an hour apart, so a small grace
   // can never collapse two real fires into one.
   const FIRE_GRACE_MS = 60 * 1000;
-  const fourHourSchedulePolicy = new FourHourSchedulePolicy();
 
   const { WorkflowModel } = await import('../../database/models/WorkflowModel');
   const { WorkflowExecutionModel } = await import('../../database/models/WorkflowExecutionModel');
@@ -80,12 +78,10 @@ export async function runCatchUpScan(
       const config = node.data?.config || {};
       const cron = buildCronExpression(config);
       if (!cron) {
-        const diagnostic = fourHourSchedulePolicy.invalidIntervalDiagnostic(config);
-        lines.push(`  • ${ name } — SKIP: ${ diagnostic ?? 'could not build cron from schedule config' }`);
+        lines.push(`  • ${ name } — SKIP: could not build cron from schedule config`);
         continue;
       }
-      const configuredTimezone = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
-      const tz = fourHourSchedulePolicy.timezoneFor(config, configuredTimezone);
+      const tz = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
 
       let prevFire: Date;
       try {
