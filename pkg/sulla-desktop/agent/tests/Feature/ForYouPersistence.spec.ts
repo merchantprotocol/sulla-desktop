@@ -85,11 +85,11 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
       type: 'decision_answer_queued', id: 'decision-follow-up:legacy-pending-answer',
     }));
   });
-  it('does not treat a non-chat placeholder as an origin chat or close an unanswered card', async() => {
-    // risk: tenant/thread isolation — a thread placeholder cannot satisfy the original-chat transcript prerequisite.
+  it('does not treat the production hidden chat placeholder as a visible origin or close an unanswered card', async() => {
+    // risk: durable answer routing — migration 0128 placeholders are type=chat, so a stale hidden row must not close or misfile an ordinary answer.
     const record = question('placeholder-origin-answer', 'placeholder-origin-thread', { status: 'expired' });
     await insert(record);
-    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('placeholder-origin','placeholder-origin-thread','thread-placeholder')");
+    await db.query("INSERT INTO conversation_history(id,thread_id,type,hidden,source) VALUES('placeholder-origin-thread','placeholder-origin-thread','chat',TRUE,'thread-placeholder')");
     const send = vi.fn(async() => true);
     const queue = vi.spyOn(decisions, 'queueLateAnswer');
     const handler = new LateDecisionAnswerHandler(decisions, { find: threadId => decisions.findConversation(threadId) }, { send });
@@ -101,7 +101,38 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
 
     expect(queue).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
+    expect(await decisions.findConversation(record.conversationId)).toBeNull();
+    expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Must stay open')).toBeUndefined();
     expect(await decisions.findById(record.id)).toMatchObject({ status: 'expired', attention: 'active' });
+    expect(await db.query("SELECT id FROM conversation_messages WHERE conversation_id='placeholder-origin-thread'")).toEqual([]);
+    expect(await db.query("SELECT message_id FROM agent_inbox_messages WHERE message_id='decision-answer:placeholder-origin-answer'")).toEqual([]);
+  });
+  it('retains a stopped delegated answer in its exact production placeholder without waking it', async() => {
+    // risk: delegated custody — a stale placeholder is eligible only for explicitly bound terminal-asker retention, never runnable delivery.
+    const record = question('closed-placeholder-answer', 'closed-placeholder-thread', {
+      status: 'expired',
+      payload: { askerJobId: 'closed-placeholder-job', askerTaskIndex: '0' },
+      requestedBy: { agentId: 'worker', jobId: 'closed-placeholder-job', taskIndex: 0 },
+    });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type,hidden,source) VALUES('closed-placeholder-thread','closed-placeholder-thread','chat',TRUE,'thread-placeholder')");
+    await db.query(`INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES
+      ('closed-placeholder-job','stopped',1,'[{"threadId":"closed-placeholder-thread","agentId":"worker","status":"stopped"}]'::jsonb)`);
+    const send = vi.fn(async() => true);
+    const handler = new LateDecisionAnswerHandler(decisions, { find: (threadId, options) => decisions.findConversation(threadId, options) }, { send });
+
+    await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
+      answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({
+      settled: true, reason: 'The answer is retained in the original chat; its delegated asker cannot be restarted.',
+    });
+
+    expect(await decisions.findById(record.id)).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: [{ question: 'Choose?', selected: ['A'] }] });
+    expect(await db.query("SELECT id,conversation_id,role,content FROM conversation_messages WHERE id='closed-placeholder-thread:user_decision-answer:closed-placeholder-answer'")).toEqual([
+      { id: 'closed-placeholder-thread:user_decision-answer:closed-placeholder-answer', conversation_id: 'closed-placeholder-thread', role: 'user', content: expect.stringContaining('Answer: A') },
+    ]);
+    expect(await db.query("SELECT message_id,receiver_thread_id,receiver_agent_id,delivered_at,ids->>'decisionDelivery' AS decision_delivery FROM agent_inbox_messages WHERE message_id='decision-answer:closed-placeholder-answer'"))
+      .toMatchObject([{ message_id: 'decision-answer:closed-placeholder-answer', receiver_thread_id: 'closed-placeholder-thread', receiver_agent_id: null, decision_delivery: 'retained' }]);
+    expect(send).not.toHaveBeenCalled();
   });
   it('binds transcript JSON text parameters on PostgreSQL and preserves single exact-thread answer delivery across retry', async() => {
     // risk: durable answer delivery; a type-inference failure must not strand the decision or write into another chat.
