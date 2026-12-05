@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it } from 'vitest';
-import type { ConversationMessageData } from './ConversationProjection';
+import { ConversationProjection, type ConversationMessageData } from './ConversationProjection';
 import { ConversationDataState, OrgConversationsLoader, type OrgConversationsGateway } from './OrgConversationsData';
+import { ConversationViewBuilder } from './ConversationViewBuilder';
 
 const ORG_A = 'org-a';
 const ORG_B = 'org-b';
@@ -64,6 +65,67 @@ describe('OrgConversationsLoader', () => {
     expect(load.problems).toEqual([]);
   });
 
+  it('uses exact current-org membership names in direct and group titles, previews, and historical sender rows', async () => {
+    // risk: privacy/data accuracy; directory id placeholders must not suppress authorized membership names or leak ids/emails
+    const historicalAda = { ...message('m-ada-history', ORG_A), from: { userId: 'u-ada' }, to: [{ userId: 'u-me' }] };
+    const groupHistory = { ...message('m-group-history', ORG_A), conversationId: 'c-group', from: { userId: 'u-missing' }, to: [{ userId: 'u-me' }, { userId: 'u-ada' }], body: { text: 'group update' } };
+    const load = await new OrgConversationsLoader(gateway({
+      directory: async () => ({ directory: { people: [
+        { userId: 'u-ada', displayName: '   ', email: 'private@example.org', hiddenProfileField: 'not for display' },
+        { userId: 'u-grace', displayName: 'u-grace' },
+        { userId: 'u-email', displayName: '', email: 'private@example.org' },
+      ] } }),
+      inbox: async () => ({ messages: [
+        message('m-ada', ORG_A),
+        { ...message('m-grace', ORG_A), conversationId: 'c-grace', to: [{ userId: 'u-grace' }] },
+        historicalAda,
+        groupHistory,
+        { ...message('m-email', ORG_A), conversationId: 'c-email', to: [{ userId: 'u-email' }] },
+      ] }),
+      memberships: async () => ({ memberships: [
+        { userId: 'u-ada', role: 'admin', name: 'Ada Lovelace' },
+        { userId: 'u-grace', role: 'member', name: 'Grace Hopper' },
+        { userId: 'u-missing', role: 'member', name: 'Zoë 李' },
+        { userId: 'u-email', role: 'member', name: 'private@example.org' },
+      ] }),
+    })).load(ORG_A);
+
+    const people = load.people ?? [];
+    const threads = new ConversationProjection().project(load.messages ?? [], people, ORG_A, 'u-me');
+    const views = new ConversationViewBuilder(people, 'u-me');
+    const byId = new Map(threads.map(thread => [thread.id, views.thread(thread)]));
+    expect(byId.get('c-1')?.title).toBe('Ada Lovelace');
+    expect(byId.get('c-grace')?.title).toBe('Grace Hopper');
+    expect(byId.get('c-group')?.title).toBe('Group conversation');
+    expect(byId.get('c-group')?.latest).toBe('Zoë: group update');
+    expect(views.message(historicalAda).name).toBe('Ada Lovelace');
+    expect(views.message(groupHistory).name).toBe('Zoë 李');
+    expect(byId.get('c-email')?.title).toBe('Member');
+
+    const visiblePeople = people.map(person => views.person(person));
+    const rendered = JSON.stringify({ visiblePeople, threads: [...byId.values()], historical: views.message(historicalAda) });
+    expect(rendered).not.toContain('private@example.org');
+    expect(rendered).not.toContain('hiddenProfileField');
+    expect(visiblePeople.find(person => person.id === 'u-ada')?.name).toBe('Ada Lovelace');
+    expect(visiblePeople.find(person => person.id === 'u-missing')?.name).toBe('Zoë 李');
+  });
+
+  it('uses authorized membership names when the active org directory is unavailable', async () => {
+    // risk: privacy/availability; an unavailable directory must not force raw ids or email fallbacks into titles
+    const load = await new OrgConversationsLoader(gateway({
+      directory: async () => { throw new Error('directory unavailable'); },
+      inbox: async () => ({ messages: [{ ...message('m-grace', ORG_A), to: [{ userId: 'u-grace' }] }] }),
+      memberships: async org => {
+        expect(org).toBe(ORG_A);
+        return { memberships: [{ userId: 'u-grace', role: 'member', name: 'Grace Hopper' }] };
+      },
+    })).load(ORG_A);
+
+    const threads = new ConversationProjection().project(load.messages ?? [], load.people ?? [], ORG_A, 'u-me');
+    expect(threads[0]?.title).toBe('Grace Hopper');
+    expect(load.problems).toEqual(['Members could not be loaded (directory unavailable).']);
+  });
+
   it('turns a missing member id into a problem and never sends an empty id on', async () => {
     // risk: data accuracy; an empty sender id would author messages as nobody
     const load = await new OrgConversationsLoader(gateway({ participant: async () => ({ userId: '' }) })).load(ORG_A);
@@ -74,16 +136,30 @@ describe('OrgConversationsLoader', () => {
 });
 
 describe('ConversationDataState', () => {
+  it('uses refreshed current-org names for historical message titles and rows', () => {
+    // risk: data accuracy; a refreshed member name should relabel existing history without refetching messages
+    const state = new ConversationDataState();
+    const historical = { ...message('m-history', ORG_A), from: { userId: 'u-ada' }, to: [{ userId: 'u-me' }] };
+    state.apply(state.begin(ORG_A), ORG_A, { messages: [historical], people: [{ userId: 'u-ada', displayName: 'Old Name' }], problems: [] });
+    state.apply(state.begin(ORG_A), ORG_A, { people: [{ userId: 'u-ada', displayName: 'New Name' }], problems: [] });
+
+    const thread = new ConversationProjection().project(state.data.messages, state.data.people, ORG_A, 'u-me')[0];
+    const views = new ConversationViewBuilder(state.data.people, 'u-me');
+    expect(thread?.title).toBe('New Name');
+    expect(views.message(historical).name).toBe('New Name');
+  });
+
   it('ignores a load that a newer load has superseded', () => {
     // risk: data accuracy; an old org's reply landing late must not overwrite the org the person picked
     const state = new ConversationDataState();
     const first = state.begin(ORG_A);
     const second = state.begin(ORG_B);
 
-    expect(state.apply(first, ORG_A, { messages: [message('m-old', ORG_A)], problems: [] })).toBe(false);
-    expect(state.apply(second, ORG_B, { messages: [message('m-b', ORG_B)], problems: [] })).toBe(true);
+    expect(state.apply(first, ORG_A, { messages: [message('m-old', ORG_A)], people: [{ userId: 'u-old', displayName: 'Old org name' }], problems: [] })).toBe(false);
+    expect(state.apply(second, ORG_B, { messages: [message('m-b', ORG_B)], people: [{ userId: 'u-new', displayName: 'New org name' }], problems: [] })).toBe(true);
     expect(state.data.org).toBe(ORG_B);
     expect(state.data.messages.map(entry => entry.messageId)).toEqual(['m-b']);
+    expect(state.data.people).toEqual([{ userId: 'u-new', displayName: 'New org name' }]);
   });
 
   it('keeps the last good data for the same org when a reload fails', () => {

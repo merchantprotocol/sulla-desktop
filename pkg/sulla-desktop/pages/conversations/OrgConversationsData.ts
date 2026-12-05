@@ -4,7 +4,7 @@
 
 import { reactive } from 'vue';
 import type { ConversationMessageData } from './ConversationProjection';
-import { DirectoryPersonNormalizer, type NormalizedDirectoryPerson } from './DirectoryPersonNormalizer';
+import { DirectoryPersonNormalizer, type DirectoryMembershipPerson, type NormalizedDirectoryPerson } from './DirectoryPersonNormalizer';
 
 /** One org conversations IPC read. Each call is independent, so one failing read never blanks the others. */
 export interface OrgConversationsGateway {
@@ -51,11 +51,18 @@ export class OrgConversationsLoader {
     const problems: string[] = [];
     const load: OrgConversationLoad = { problems };
 
-    if (directory.ok) {
-      const people = listField(directory.value, ['directory', 'people']);
-      if (people) load.people = this.normalizer.withRoles(people as Record<string, unknown>[], memberships.ok ? (listField(memberships.value, ['memberships']) ?? []) as { userId?: unknown; role?: unknown }[] : []);
-      else problems.push('Members response was malformed.');
-    } else problems.push(`Members could not be loaded (${directory.error}).`);
+    const directoryPeople = directory.ok ? listField(directory.value, ['directory', 'people']) : undefined;
+    const memberRows = memberships.ok ? listField(memberships.value, ['memberships']) : undefined;
+    if (directory.ok && !directoryPeople) problems.push('Members response was malformed.');
+    if (!directory.ok) problems.push(`Members could not be loaded (${directory.error}).`);
+    // The membership endpoint is independently authorized for this org and can still name participants
+    // when the directory omits them or is temporarily unavailable. Never infer a name from email/other fields.
+    if (directoryPeople || memberRows) {
+      load.people = this.normalizer.withRoles(
+        (directoryPeople ?? []) as Record<string, unknown>[],
+        (memberRows ?? []) as DirectoryMembershipPerson[],
+      );
+    }
 
     if (inbox.ok) {
       const messages = listField(inbox.value, ['messages']);

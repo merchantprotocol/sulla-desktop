@@ -2,7 +2,11 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { ConversationMemberNames } from './ConversationMemberNames';
+
 const ROLES = ['owner', 'admin', 'member'] as const;
+
+export interface DirectoryMembershipPerson { userId?: unknown; role?: unknown; name?: unknown }
 
 /** A directory entry after normalisation: always has userId and displayName, plus the optional fields the view reads. */
 export interface NormalizedDirectoryPerson extends Record<string, unknown> {
@@ -27,18 +31,35 @@ export class DirectoryPersonNormalizer {
     return { ...raw, userId, displayName, ...(hasAgentFlag ? { agentHostOnline: agentFlag === true || agentFlag === 1 } : {}) };
   }
 
-  /** Normalises every entry and adds each member's role from the memberships read. Unknown roles are dropped. */
-  withRoles(people: readonly Record<string, unknown>[], memberships: readonly { userId?: unknown; role?: unknown }[]): NormalizedDirectoryPerson[] {
-    const roles = new Map<string, string>();
+  /**
+   * Directory displayName/name wins when usable; otherwise only the matching current-org membership's
+   * name is considered. Membership-only people are included for inbox participants the directory omits.
+   * Roles still come only from the exact membership userId, and unknown roles are dropped.
+   */
+  withRoles(people: readonly Record<string, unknown>[], memberships: readonly DirectoryMembershipPerson[]): NormalizedDirectoryPerson[] {
+    const members = new Map<string, { role?: string; name?: string }>();
     for (const member of memberships) {
-      if (typeof member.userId === 'string' && typeof member.role === 'string' && (ROLES as readonly string[]).includes(member.role)) {
-        roles.set(member.userId, member.role);
-      }
+      if (typeof member.userId !== 'string' || !member.userId) continue;
+      const existing = members.get(member.userId) ?? {};
+      const role = typeof member.role === 'string' && (ROLES as readonly string[]).includes(member.role) ? member.role : existing.role;
+      const name = existing.name ?? ConversationMemberNames.usableName(member.userId, member.name);
+      members.set(member.userId, { ...(role ? { role } : {}), ...(name ? { name } : {}) });
     }
-    return people.map(raw => {
+
+    const normalized = people.map(raw => {
       const person = this.normalize(raw);
-      const role = roles.get(person.userId);
-      return role ? { ...person, role } : person;
+      const member = members.get(person.userId);
+      const directoryName = ConversationMemberNames.usableName(person.userId, raw.displayName)
+        ?? ConversationMemberNames.usableName(person.userId, raw.name);
+      const displayName = directoryName ?? member?.name ?? person.displayName;
+      return { ...person, displayName, ...(member?.role ? { role: member.role } : {}) };
     });
+
+    const seen = new Set(normalized.map(person => person.userId));
+    for (const [userId, member] of members) {
+      if (seen.has(userId)) continue;
+      normalized.push({ userId, displayName: member.name ?? userId, ...(member.role ? { role: member.role } : {}) });
+    }
+    return normalized;
   }
 }
