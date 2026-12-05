@@ -5,6 +5,7 @@
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
+import { AgentRelatedPlan } from './agent-related-plan.mjs';
 
 class ProcessRunner {
   constructor({ spawnProcess = spawn, clock = performance, output = console } = {}) {
@@ -176,12 +177,29 @@ export class PerPrTestRunner {
       await this.runPhase('architecture-guard', () => this.processRunner.run('node', ['scripts/architecture-guard/guard.mjs'], deadline), started, deadline);
       const files = await this.runPhase('changed-file-selection', () => this.selector.select(deadline), started, deadline);
       this.output.log(`Changed files (${ files.length }): ${ files.join(', ') || '(none)' }`);
-      const selection = this.createSelection(files);
+      let selection = this.createSelection(files);
+      const planned = process.env.SULLA_AGENT_TEST_PLAN;
+      if (planned) {
+        const plan = AgentRelatedPlan.parse(planned, process.env.GITHUB_SHA);
+        if (plan.route === 'overflow') {
+          if (selection.mode !== 'related') throw new Error('Overflow plan does not match the PR selector');
+          selection = {
+            mode: 'direct',
+            source: 'overflow-plan',
+            testFiles: plan.direct,
+            args: ['run', '--config', 'vitest.agent.config.mts', ...plan.direct],
+          };
+        }
+      }
       this.output.log(`::notice title=PR-test-selection::shard=${ this.shard } testFileCount=${ selection.testFiles.length } testFileListSizeBytes=${ Buffer.byteLength(selection.testFiles.join('\n')) } changedFileCount=${ files.length } changedFileListSizeBytes=${ Buffer.byteLength(files.join('\n')) } selectionMode=${ selection.mode } selectionSource=${ selection.source ?? 'related-files' }`);
       const proofDelay = Number.parseInt(process.env.TEST_PR_BUDGET_PROOF_DELAY_MS ?? '0', 10);
       if (proofDelay > 0) await this.runPhase('budget-proof-delay', () => this.processRunner.run(process.execPath, ['-e', `setTimeout(() => {}, ${ proofDelay })`], deadline), started, deadline);
-      if (files.length > 0) {
-        this.output.log(selection.mode === 'smoke'
+      if (selection.mode === 'direct' && selection.testFiles.length === 0) {
+        this.output.log(`::notice title=PR-test-overflow-empty-direct::shard=${this.shard} capped=0 fullRequired=true`);
+      }
+      if (files.length > 0 && (selection.mode !== 'direct' || selection.testFiles.length > 0)) {
+        this.output.log(selection.mode === 'direct' ? 'Running changed and depth-one direct-importer specs.'
+          : selection.mode === 'smoke'
           ? selection.source === 'changed-specs'
             ? 'Sensitive test infrastructure changed; running every changed spec.'
             : 'Sensitive test infrastructure changed; no spec changed, running the fixed smoke set.'
