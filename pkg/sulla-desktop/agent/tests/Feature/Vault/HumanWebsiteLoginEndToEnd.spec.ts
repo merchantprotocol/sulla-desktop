@@ -753,13 +753,20 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(metadata.accounts.map(account => account.accountId)).toEqual([selected.accountId]);
   });
 
-  it.each([
+  it.each<{ restriction: string; properties: Record<string, unknown>; allowed?: boolean }>([
     { restriction: 'named-other-agent', properties: { agents: JSON.stringify([OTHER_AGENT_ID]) } },
     { restriction: 'malformed-agent-list', properties: { agents: JSON.stringify(['not a valid id']) } },
     { restriction: 'metadata-only-access', properties: { llm_access: 'metadata' } },
     { restriction: 'disabled-access', properties: { llm_access: 'none' } },
+    { restriction: 'legacy-absent-access', properties: {}, allowed: true },
+    { restriction: 'autofill-access', properties: { llm_access: 'autofill' }, allowed: true },
+    { restriction: 'full-access', properties: { llm_access: 'full' }, allowed: true },
+    { restriction: 'null-access', properties: { llm_access: null } },
+    { restriction: 'empty-access', properties: { llm_access: '' } },
+    { restriction: 'unknown-access', properties: { llm_access: 'future-grant' } },
+    { restriction: 'non-string-access', properties: { llm_access: 42 } },
     { restriction: 'disconnected', properties: { connection_status: 'disconnected' } },
-  ])('intersects the human grant with linked website restrictions: $restriction', async({ restriction, properties }) => {
+  ])('intersects the human grant with linked website restrictions: $restriction', async({ restriction, properties, allowed }) => {
     const { accounts, fill } = wire();
     const accountId = `linked-intersection-${ restriction }`;
     const item = login('Synthetic linked website login', policy({ agents: [CREATOR_AGENT_ID] }), undefined, accountId);
@@ -769,16 +776,18 @@ describe.sequential('human-created website Login agent access with real vault cr
     const metadata = await accounts.integrationMetadataForAgent(
       BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', accountId,
     );
-    expect.soft(metadata.accounts).toEqual([]);
+    expect.soft(metadata.accounts.map(account => account.accountId)).toEqual(allowed ? [accountId] : []);
 
     const keyPair = await webcrypto.subtle.generateKey({
       name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
     }, true, ['encrypt', 'decrypt']);
     const publicKey = await webcrypto.subtle.exportKey('jwk', keyPair.publicKey);
     for (const humanItem of [true, undefined]) {
-      await expect.soft(fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
+      const action = fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
         accountId, humanItem, publicKey, tabOrigin: SITE_ORIGIN, agentId: CREATOR_AGENT_ID,
-      })).rejects.toMatchObject({ code: 'policy_denied' });
+      });
+      if (allowed) await expect.soft(action).resolves.toMatchObject({ version: 1 });
+      else await expect.soft(action).rejects.toMatchObject({ code: 'policy_denied' });
     }
   });
 
