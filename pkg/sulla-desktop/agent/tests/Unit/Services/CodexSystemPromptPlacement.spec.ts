@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import builtinAgentDefinitions from '../../../builtinAgents/builtin-agents.json';
 import { CodexService } from '../../../languagemodels/CodexService';
 import { CodexSystemInstructionComposer } from '../../../languagemodels/CodexSystemInstructionComposer';
+import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('../../../languagemodels/ProviderExecutionTransport', () => ({
@@ -47,6 +48,20 @@ describe('Codex system prompt placement', () => {
     expect(systemInstructions).toContain(sharedAgents);
     expect(firstUserInput).not.toContain(agentPrompt);
     expect(firstUserInput).not.toContain(sharedAgents);
+  });
+
+  it('fails closed before allocating execution resources when shared guidance is missing', async() => {
+    // risk: permissions/privacy — fail before credentials, attachments, or a tool lease can outlive the rejected run.
+    const transportFactory = vi.mocked(getProviderExecutionTransport);
+    transportFactory.mockClear();
+    const service = new CodexService(undefined, undefined, undefined, undefined, undefined,
+      new CodexSystemInstructionComposer('/synthetic/missing-AGENTS.md', () => '')) as any;
+
+    await expect(service.runCodex([
+      { role: 'system', content: 'SYNTHETIC_ROLE_INSTRUCTIONS' },
+      { role: 'user', content: 'SYNTHETIC_USER_REQUEST' },
+    ], {}, {})).rejects.toThrow('Shared Codex AGENTS.md instructions are unavailable');
+    expect(transportFactory).not.toHaveBeenCalled();
   });
 
   it('preserves an unauthorized role boundary and native delegation pins', () => {

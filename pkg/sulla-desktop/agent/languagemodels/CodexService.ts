@@ -740,6 +740,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     if (options.state?.metadata?.supportSessionId) {
       throw new Error('Codex native tools are unavailable in remote support chat. Select a provider with scoped support tools.');
     }
+    // This is pure validation: fail before auth, attachments, or MCP leases are allocated.
+    const systemInstructions = this.composeSystemInstructions(messages);
+    if (!systemInstructions.trim()) throw new Error('Codex system instructions are unavailable for this run');
+
     TurnHopTiming.mark(options.state, 'onActivity.Preparing your turn');
     TurnHopTiming.emitProviderStart(options.state, 'codex', messages.length);
     const runPhaseStart = Date.now();
@@ -867,11 +871,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     // Primary and child instructions share one custody path: Sulla's shared
     // Codex guidance plus the exact caller-built role prompt are staged inside
     // the guest for every spawn. No repo/home AGENTS.md file is modified.
-    const systemInstructions = this.composeSystemInstructions(messages);
-    if (!systemInstructions.trim()) {
-      executionAuth?.dispose();
-      throw new Error('Codex system instructions are unavailable for this run');
-    }
     const instructionsFile = await transport.files.write({
       context:       transportContext,
       purpose:       'system-prompt',
