@@ -16,6 +16,7 @@ import { OrphanedChildResultService, type OrphanedChildJobStore } from '../../se
 import { OrphanedChildRerouter } from '../../services/OrphanedChildRerouter';
 import { contractResultOutput, contractReturnStatus, normalizeContract } from './contract';
 import { AgentResultCardBuilder, subconsciousResultModel } from '../../services/agentResults/AgentResultCardBuilder';
+import type { AcceptedCompletionRoute } from '../../app/Services/AgentCompletionRecoveryService';
 
 import type { AgentResultCardData } from '../../../shared/agentResults/AgentResultCard';
 
@@ -235,14 +236,54 @@ export class JobCompletionDelivery {
    * parent inbox's job/task key coalesces this with later runner settlement.
    */
   async deliverAccepted(job: AgentJob, taskIndex: number): Promise<boolean> {
-    const task = job.tasks[taskIndex];
-    if (!task || task.returnedAt === undefined) return false;
+    const route = await this.routeAccepted(job, taskIndex);
+    if (!route) return false;
+    if (route.duplicate) return true;
+    return enqueueAgentCompletion(route.channel, route.threadId, route.completion);
+  }
 
-    const result = task.acceptedResult ?? returnedJobResult(task, task.label || task.agentId, task.threadId ?? '');
-    return wakeParentGraph(job.parentChannel || 'sulla-desktop', job.parentThreadId, job.jobId, [result], undefined, taskIndex, undefined, {
-      acceptedResult: true,
-      queuedAtMs: task.returnedAt,
-    });
+  /** Resolves the durable accepted result to its live recipient for recovery and first delivery. */
+  async routeAccepted(job: AgentJob, taskIndex: number, acceptedResult?: AgentJobResult): Promise<AcceptedCompletionRoute | undefined> {
+    const task = job.tasks[taskIndex];
+    if (!task || task.returnedAt === undefined) return undefined;
+
+    const result = acceptedResult ?? task.acceptedResult ?? returnedJobResult(task, task.label || task.agentId, task.threadId ?? '');
+    // Accepted returns use this fast path before runner settlement, but they
+    // still need the same terminal-manager routing as ordinary completions.
+    // Otherwise an already-finished manager receives the result instead of
+    // its live ancestor, and later settlement is suppressed by inbox dedupe.
+    const orphan = await this.orphanedChildResults.capture(job, [result], taskIndex);
+    if (orphan) {
+      if (!orphan.route) return undefined;
+      const orphanResults = this.orphanedChildRerouter.results(orphan, [result]);
+      const orphanReason = `orphaned child result: job ${ job.jobId } settled after its manager became ${ orphan.notice.managerStatus }`;
+      return {
+        channel: orphan.route.channel,
+        threadId: orphan.route.threadId,
+        duplicate: orphan.duplicate,
+        completion: {
+          jobId: job.jobId,
+          taskIndex,
+          results: orphanResults,
+          failureReason: orphanReason,
+          acceptedResult: true,
+          queuedAtMs: task.returnedAt,
+        },
+      };
+    }
+
+    if (!job.parentThreadId) return undefined;
+    return {
+      channel: job.parentChannel || 'sulla-desktop',
+      threadId: job.parentThreadId,
+      completion: {
+        jobId: job.jobId,
+        taskIndex,
+        results: [result],
+        acceptedResult: true,
+        queuedAtMs: task.returnedAt,
+      },
+    };
   }
 }
 

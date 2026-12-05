@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentJob, AgentJobResult } from '../../tools/agents/jobRegistry';
-import type { PendingCompletionSource } from './AgentCompletionRecoveryService';
+import type { AcceptedCompletionRoute, PendingCompletionSource } from './AgentCompletionRecoveryService';
 
 /** Defers registry loading so completion-service construction cannot create an agent-provider import cycle. */
 export class PendingCompletionRegistrySource implements PendingCompletionSource {
@@ -18,5 +18,10 @@ export class PendingCompletionRegistrySource implements PendingCompletionSource 
     if (task.acceptedResult) return task.acceptedResult;
     const { returnedJobResult } = await import('../../tools/agents/jobDelivery');
     return returnedJobResult(task, task.label || task.agentId, task.threadId ?? '');
+  }
+
+  async routeAccepted(job: AgentJob, taskIndex: number, result: AgentJobResult): Promise<AcceptedCompletionRoute | undefined> {
+    const { agentJobProvider } = await import('../Providers/AgentJobServiceProvider');
+    return agentJobProvider.delivery.routeAccepted(job, taskIndex, result);
   }
 }
