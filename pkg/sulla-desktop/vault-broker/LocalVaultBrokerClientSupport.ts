@@ -26,19 +26,29 @@ export class LocalVaultBrokerClientSupport {
     };
   }
 
-  /** Only the saved default Clerk account may be read by an agent; the vault re-checks the allowlist. */
+  /** Agent metadata is restricted to website logins and the default Clerk account. */
   static agentMetadataRequest(
     ctx: ToolExecutionContext,
     integrationId: string,
     accountId?: string,
   ): { path: string; input: BrokerAgentIntegrationMetadataRequest } {
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
-        (accountId !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(accountId))) {
+        (accountId !== undefined && (typeof accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)))) {
       throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
+    }
+    const claims = LocalVaultBrokerClientSupport.claimsFromContext(ctx);
+    // Graph contexts may have no credential scope yet. Bind this service request
+    // to the metadata target, but never overwrite an existing caller boundary.
+    if (claims.credential_scope === undefined &&
+        (integrationId === 'website' || (integrationId === 'clerk' && accountId === 'default'))) {
+      claims.credential_scope = {
+        integration_id: integrationId,
+        ...(accountId !== undefined ? { account_id: accountId } : {}),
+      };
     }
     return {
       path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
-      input: { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), ...(accountId ? { accountId } : {}) },
+      input: { claims, ...(accountId ? { accountId } : {}) },
     };
   }
 
