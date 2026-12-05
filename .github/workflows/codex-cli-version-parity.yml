@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: codex-cli-version-parity
+
+on:
+  pull_request:
+    paths:
+      - 'assets/runtime/guest/Dockerfile'
+      - 'services/sulla-agent/Dockerfile'
+      - 'pkg/sulla-desktop/backend/guestClis.ts'
+      - 'pkg/sulla-desktop/shared/providerCliSelection.ts'
+      - 'pkg/sulla-desktop/agent/tests/Unit/ModelRouting/GuestCliVersionParity.spec.ts'
+      - 'pkg/sulla-desktop/agent/tests/Unit/ModelRouting/ProviderCliSelection.spec.ts'
+      - '.vitest.codex-cli-version-parity.config.mts'
+      - '.github/workflows/codex-cli-version-parity.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-cli-version-parity-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  synthetic-guest-and-container-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: yarn
+      - name: Install isolated test dependencies
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000 --silent
+      - name: Run the isolated parity fixture
+        run: yarn vitest run --config .vitest.codex-cli-version-parity.config.mts
