@@ -37,7 +37,9 @@ describe('OrgConversationsLoader', () => {
       directory: async () => { throw new Error("Error invoking remote method 'org-conversations:directory': Error: Broker request timed out"); },
     })).load(ORG_A);
 
-    expect(load.people).toBeUndefined();
+    const people = load.people ?? [];
+    expect(people).toMatchObject([{ userId: 'u-ada', displayName: 'u-ada', role: 'admin' }]);
+    expect(new ConversationViewBuilder(people, 'u-me').displayName('u-ada')).toBe('Member');
     expect(load.messages?.map(entry => entry.messageId)).toEqual(['m-1']);
     expect(load.userId).toBe('u-me');
     expect(load.problems).toEqual(['Members could not be loaded (Broker request timed out).']);
@@ -50,7 +52,9 @@ describe('OrgConversationsLoader', () => {
       inbox: async () => null,
     })).load(ORG_A);
 
-    expect(load.people).toBeUndefined();
+    const people = load.people ?? [];
+    expect(people).toMatchObject([{ userId: 'u-ada', displayName: 'u-ada', role: 'admin' }]);
+    expect(new ConversationViewBuilder(people, 'u-me').displayName('u-ada')).toBe('Member');
     expect(load.messages).toBeUndefined();
     expect(load.problems).toEqual(['Members response was malformed.', 'Conversations response was malformed.']);
   });
@@ -63,30 +67,79 @@ describe('OrgConversationsLoader', () => {
 
     expect(load.people?.map(person => ({ id: person.userId, role: person.role }))).toEqual([{ id: 'u-ada', role: undefined }]);
     expect(load.problems).toEqual([]);
+
+    const emptyMemberships = await new OrgConversationsLoader(gateway({
+      memberships: async () => ({ memberships: [] }),
+    })).load(ORG_A);
+    expect(emptyMemberships.people?.[0]).not.toHaveProperty('role');
   });
 
-  it('uses exact current-org membership names in direct and group titles, previews, and historical sender rows', async () => {
-    // risk: privacy/data accuracy; directory id placeholders must not suppress authorized membership names or leak ids/emails
+  it('normalizes production directory flags and only accepts known membership roles', async () => {
+    // risk: data accuracy/permissions; wire-format changes must not falsify agent state or elevate a role pill
+    const load = await new OrgConversationsLoader(gateway({
+      directory: async () => ({ directory: { people: [
+        { id: 'u-online', name: 'Grace Hopper', agent_host_active: 1 },
+        { id: 'u-offline', name: 'Alan Turing', agent_host_active: 0 },
+        { userId: 'u-bool', displayName: 'Ada', agent_host_active: true, presence: 'busy', agentName: 'Ada agent' },
+        { id: 'u-precedence', name: 'Sam', agentHostOnline: false, agent_host_active: 1 },
+        { id: 'u-no-flag', name: 'Lee' },
+        { userId: 'u-unknown-role', displayName: 'Morgan' },
+      ] } }),
+      memberships: async () => ({ memberships: [
+        { userId: 'u-online', role: 'owner' },
+        { userId: 'u-offline', role: 'admin' },
+        { userId: 'u-bool', role: 'member' },
+        { userId: 'u-precedence', role: 'member' },
+        { userId: 'u-unknown-role', role: 'superuser' },
+      ] }),
+    })).load(ORG_A);
+    const people = new Map((load.people ?? []).map(person => [person.userId, person]));
+
+    expect(people.get('u-online')).toMatchObject({ displayName: 'Grace Hopper', agentHostOnline: true, role: 'owner' });
+    expect(people.get('u-offline')).toMatchObject({ displayName: 'Alan Turing', agentHostOnline: false, role: 'admin' });
+    expect(people.get('u-bool')).toMatchObject({ displayName: 'Ada', agentHostOnline: true, presence: 'busy', agentName: 'Ada agent', role: 'member' });
+    expect(people.get('u-precedence')?.agentHostOnline).toBe(false);
+    expect(people.get('u-no-flag')).not.toHaveProperty('agentHostOnline');
+    expect(people.get('u-unknown-role')).not.toHaveProperty('role');
+  });
+
+  it('uses exact current-org membership names without exposing identifiers, emails, or hidden fields', async () => {
+    // risk: privacy/data accuracy; fallback names must be exact-org data, unique per id, and safe to render
+    const uuid = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
+    const authId = 'user_01h8m2t4x6p9k3q7v5n0b8c1d2';
     const historicalAda = { ...message('m-ada-history', ORG_A), from: { userId: 'u-ada' }, to: [{ userId: 'u-me' }] };
     const groupHistory = { ...message('m-group-history', ORG_A), conversationId: 'c-group', from: { userId: 'u-missing' }, to: [{ userId: 'u-me' }, { userId: 'u-ada' }], body: { text: 'group update' } };
     const load = await new OrgConversationsLoader(gateway({
       directory: async () => ({ directory: { people: [
+        { userId: 'u-directory', displayName: ' Canonical Directory Name ' },
         { userId: 'u-ada', displayName: '   ', email: 'private@example.org', hiddenProfileField: 'not for display' },
         { userId: 'u-grace', displayName: 'u-grace' },
+        { userId: uuid, displayName: uuid },
+        { userId: authId, displayName: authId },
+        { userId: 'u-hex', displayName: '0123456789abcdef' },
         { userId: 'u-email', displayName: '', email: 'private@example.org' },
+        { userId: 'u-exact', displayName: 'u-exact' },
       ] } }),
       inbox: async () => ({ messages: [
         message('m-ada', ORG_A),
         { ...message('m-grace', ORG_A), conversationId: 'c-grace', to: [{ userId: 'u-grace' }] },
+        { ...message('m-directory', ORG_A), conversationId: 'c-directory', to: [{ userId: 'u-directory' }] },
         historicalAda,
         groupHistory,
         { ...message('m-email', ORG_A), conversationId: 'c-email', to: [{ userId: 'u-email' }] },
       ] }),
       memberships: async () => ({ memberships: [
+        { userId: 'u-directory', role: 'owner', name: 'Membership Name Must Lose' },
         { userId: 'u-ada', role: 'admin', name: 'Ada Lovelace' },
         { userId: 'u-grace', role: 'member', name: 'Grace Hopper' },
         { userId: 'u-missing', role: 'member', name: 'Zoë 李' },
+        { userId: 'u-missing', role: 'admin', name: 'Duplicate row must not duplicate the person' },
         { userId: 'u-email', role: 'member', name: 'private@example.org' },
+        { userId: uuid, role: 'member', name: '李小龍' },
+        { userId: authId, role: 'member', name: 'Zoë 東京' },
+        { userId: 'u-grace-copy', role: 'member', name: 'Grace Hopper' },
+        { userId: 'u-exact-other', name: 'Must not match by a similar id' },
+        { userId: 'u-hex', role: 'member' },
       ] }),
     })).load(ORG_A);
 
@@ -98,9 +151,18 @@ describe('OrgConversationsLoader', () => {
     expect(byId.get('c-grace')?.title).toBe('Grace Hopper');
     expect(byId.get('c-group')?.title).toBe('Group conversation');
     expect(byId.get('c-group')?.latest).toBe('Zoë: group update');
+    expect(byId.get('c-directory')?.title).toBe('Canonical Directory Name');
+    expect(byId.get('c-email')?.title).toBe('Member');
     expect(views.message(historicalAda).name).toBe('Ada Lovelace');
     expect(views.message(groupHistory).name).toBe('Zoë 李');
-    expect(byId.get('c-email')?.title).toBe('Member');
+    expect(views.displayName(uuid)).toBe('李小龍');
+    expect(views.displayName(authId)).toBe('Zoë 東京');
+    expect(views.displayName('u-exact')).toBe('Member');
+    expect(views.displayName('u-hex')).toBe('Member');
+    expect(views.displayName('u-email')).toBe('Member');
+    expect(views.displayName('u-exact-other')).toBe('Must not match by a similar id');
+    expect(people.filter(person => person.userId === 'u-missing')).toHaveLength(1);
+    expect(people.filter(person => person.displayName === 'Grace Hopper').map(person => person.userId).sort()).toEqual(['u-grace', 'u-grace-copy']);
 
     const visiblePeople = people.map(person => views.person(person));
     const rendered = JSON.stringify({ visiblePeople, threads: [...byId.values()], historical: views.message(historicalAda) });
@@ -124,6 +186,44 @@ describe('OrgConversationsLoader', () => {
     const threads = new ConversationProjection().project(load.messages ?? [], load.people ?? [], ORG_A, 'u-me');
     expect(threads[0]?.title).toBe('Grace Hopper');
     expect(load.problems).toEqual(['Members could not be loaded (directory unavailable).']);
+  });
+
+  it('clears an org name cache on serialized authorization denial, but not on transient outages', async () => {
+    // risk: tenant isolation/privacy; denied org reads must not preserve names from the last authorized snapshot
+    const scenarios: Array<Partial<OrgConversationsGateway>> = [
+      { directory: async () => { throw new Error("Error invoking remote method 'org-conversations:directory': Error: Server org messaging request failed (403)"); } },
+      { memberships: async () => { throw new Error("Error invoking remote method 'org-conversations:memberships': Error: Organization memberships unavailable (401)"); } },
+      { directory: async () => { throw new Error("Error invoking remote method 'org-conversations:directory': Error: You are not a member of the organization \"org-a\""); } },
+    ];
+
+    for (const overrides of scenarios) {
+      const state = new ConversationDataState();
+      const initial = await new OrgConversationsLoader(gateway()).load(ORG_A);
+      state.apply(state.begin(ORG_A), ORG_A, initial);
+      expect(state.data.people.some(person => person.displayName === 'Ada Lovelace')).toBe(true);
+
+      const denied = await new OrgConversationsLoader(gateway(overrides)).load(ORG_A);
+      expect(denied.people).toEqual([]);
+      state.apply(state.begin(ORG_A), ORG_A, denied);
+      expect(state.data.people).toEqual([]);
+    }
+  });
+
+  it('retains the authorized last-good names when both org name sources have transient outages', async () => {
+    // risk: availability/data accuracy; transient transport failures must not erase a still-authorized view
+    const state = new ConversationDataState();
+    const initial = await new OrgConversationsLoader(gateway()).load(ORG_A);
+    state.apply(state.begin(ORG_A), ORG_A, initial);
+    const lastGoodPeople = state.data.people.map(person => ({ ...person }));
+
+    const outage = await new OrgConversationsLoader(gateway({
+      directory: async () => { throw new Error("Error invoking remote method 'org-conversations:directory': Error: Broker request timed out"); },
+      memberships: async () => { throw new Error("Error invoking remote method 'org-conversations:memberships': Error: Failed to fetch"); },
+    })).load(ORG_A);
+    expect(outage.people).toBeUndefined();
+    state.apply(state.begin(ORG_A), ORG_A, outage);
+
+    expect(state.data.people).toEqual(lastGoodPeople);
   });
 
   it('turns a missing member id into a problem and never sends an empty id on', async () => {

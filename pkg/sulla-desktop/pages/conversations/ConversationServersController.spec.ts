@@ -191,6 +191,39 @@ describe('ConversationServersController', () => {
     expect(authorName()).toBe('New Name');
   });
 
+  it('clears names on selected-org authorization denial, keeps transient last-good names, and clears same-org refreshes', async () => {
+    // risk: tenant isolation/privacy; cached names must be removed on auth loss but survive transient outages
+    const ipc = new FakeServersIpc();
+    const controller = new ConversationServersController(ipc, creator());
+    controller.setInboxContext('org-id', [{ userId: 'inbox-member', displayName: 'Inbox Name', role: 'member' }]);
+    await settle();
+    controller.selectServer('org');
+    await vi.waitFor(() => expect(controller.state.people).toEqual([{ userId: 'inbox-member', displayName: 'Inbox Name', role: 'member' }]));
+
+    // Same-org inbox refreshes synchronously update the selected org server's name map.
+    controller.setInboxContext('org-id', []);
+    expect(controller.state.people).toEqual([]);
+
+    const lastGood = [{ userId: 'server-member', displayName: 'Server Name', role: 'member' }];
+    ipc.directory.mockResolvedValue({ directory: { people: [{ userId: 'server-member', displayName: 'Server Name' }] } });
+    ipc.memberships.mockResolvedValue({ memberships: [{ userId: 'server-member', role: 'member', name: 'Server Name' }] });
+    controller.selectServer('second-org');
+    await vi.waitFor(() => expect(controller.state.people).toEqual(lastGood));
+
+    ipc.directory.mockRejectedValue(new Error("Error invoking remote method 'org-conversations:directory': Error: Server org messaging request failed (403)"));
+    await controller.load();
+    expect(controller.state.people).toEqual([]);
+
+    ipc.directory.mockResolvedValue({ directory: { people: [{ userId: 'server-member', displayName: 'Server Name' }] } });
+    await controller.load();
+    expect(controller.state.people).toEqual(lastGood);
+
+    ipc.directory.mockRejectedValue(new Error("Error invoking remote method 'org-conversations:directory': Error: Broker request timed out"));
+    ipc.memberships.mockRejectedValue(new Error("Error invoking remote method 'org-conversations:memberships': Error: Failed to fetch"));
+    await controller.load();
+    expect(controller.state.people).toEqual(lastGood);
+  });
+
   it('returns to the DM home with a notice when the open server disappears', async () => {
     // risk: navigation/access; a server you were removed from must close instead of showing stale channels
     const ipc = new FakeServersIpc();

@@ -31,11 +31,22 @@ export interface OrgConversationLoad {
   problems: string[];
 }
 
+/** Classifies only the authenticated-org refusals emitted by the real IPC-backed endpoints. */
+export class OrgConversationFailureClassifier {
+  isAuthorizationDenied(cause: unknown): boolean {
+    const message = describeFailure(cause);
+    return /^(?:Cloud|Server) org messaging request failed \((?:401|403)\)$/u.test(message)
+      || /^Organization memberships unavailable \((?:401|403)\)$/u.test(message)
+      || /^You are not a member of the organization ".*"$/u.test(message);
+  }
+}
+
 /** Reads the org conversations IPC and turns each reply into a load. It never throws: a failure becomes a problem. */
 export class OrgConversationsLoader {
   constructor(
     private readonly gateway: OrgConversationsGateway,
     private readonly normalizer: DirectoryPersonNormalizer = new DirectoryPersonNormalizer(),
+    private readonly failures: OrgConversationFailureClassifier = new OrgConversationFailureClassifier(),
   ) {}
 
   async load(org: string): Promise<OrgConversationLoad> {
@@ -53,11 +64,16 @@ export class OrgConversationsLoader {
 
     const directoryPeople = directory.ok ? listField(directory.value, ['directory', 'people']) : undefined;
     const memberRows = memberships.ok ? listField(memberships.value, ['memberships']) : undefined;
+    const accessDenied = (!directory.ok && this.failures.isAuthorizationDenied(directory.cause))
+      || (!memberships.ok && this.failures.isAuthorizationDenied(memberships.cause));
     if (directory.ok && !directoryPeople) problems.push('Members response was malformed.');
     if (!directory.ok) problems.push(`Members could not be loaded (${directory.error}).`);
     // The membership endpoint is independently authorized for this org and can still name participants
     // when the directory omits them or is temporarily unavailable. Never infer a name from email/other fields.
-    if (directoryPeople || memberRows) {
+    if (accessDenied) {
+      // A serialized 401/403 or explicit non-member refusal invalidates every cached name for this org.
+      load.people = [];
+    } else if (directoryPeople || memberRows) {
       load.people = this.normalizer.withRoles(
         (directoryPeople ?? []) as Record<string, unknown>[],
         (memberRows ?? []) as DirectoryMembershipPerson[],
@@ -145,11 +161,11 @@ function emptyData(org: string): ConversationData {
   return { org, people: [], invited: [], messages: [], requests: [], userId: '', localSent: [], problems: [] };
 }
 
-type Settled = { ok: true; value: unknown } | { ok: false; error: string };
+type Settled = { ok: true; value: unknown } | { ok: false; error: string; cause: unknown };
 
 async function settle(read: () => Promise<unknown>): Promise<Settled> {
   try { return { ok: true, value: await read() }; }
-  catch (cause) { return { ok: false, error: describeFailure(cause) }; }
+  catch (cause) { return { ok: false, error: describeFailure(cause), cause }; }
 }
 
 /** Reads an array at a path of an IPC reply. Returns undefined when the path does not hold an array. */

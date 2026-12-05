@@ -9,6 +9,7 @@ import { DirectoryPersonNormalizer } from './DirectoryPersonNormalizer';
 import type { ConversationNamedPerson } from './ConversationMemberNames';
 import { ConversationServersData, type ConversationChannel, type ConversationServer, type ConversationServerMember, type NotificationLevel } from './ConversationServersData';
 import type { ConversationOrganization, ConversationServersIpc, ConversationUnreadRow } from './ConversationServersIpc';
+import { OrgConversationFailureClassifier } from './OrgConversationsData';
 import type { CreateConversationServerRequest } from './components/CreateConversationServerDialog.types';
 import type { ConversationServerProfileSaveOutcome } from '../../shared/conversationServerProfileContract';
 import { ConversationRoleNormalizer } from './ConversationRoleNormalizer';
@@ -57,7 +58,11 @@ export class ConversationServersController {
   private inboxPeople: readonly ConversationNamedPerson[] = [];
   private readonly roles = new ConversationRoleNormalizer();
 
-  constructor(private readonly ipc: ConversationServersIpc, private readonly channelCreator: ConversationChannelCreator) {}
+  constructor(
+    private readonly ipc: ConversationServersIpc,
+    private readonly channelCreator: ConversationChannelCreator,
+    private readonly failures: OrgConversationFailureClassifier = new OrgConversationFailureClassifier(),
+  ) {}
 
   get server(): ConversationServer | undefined { return this.state.servers.find(item => item.id === this.state.selectedServerId); }
   get channel(): ConversationChannel | undefined { return this.state.channels.find(item => item.id === this.state.selectedChannelId); }
@@ -111,9 +116,8 @@ export class ConversationServersController {
       if (loadId !== this.latestLoad || this.state.selectedServerId !== selectedServerId) return;
       const withPreferences = await Promise.all(channels.map(item => this.withPreference(selected, item)));
       if (loadId !== this.latestLoad || this.state.selectedServerId !== selectedServerId) return;
-      this.state.people = selected.orgId && selected.orgId === this.inboxOrgId
-        ? this.inboxPeople.map(person => ({ ...person }))
-        : people;
+      if (selected.orgId && selected.orgId === this.inboxOrgId) this.state.people = this.inboxPeople.map(person => ({ ...person }));
+      else if (people) this.state.people = people;
       this.state.channels = withPreferences;
       this.state.members = members;
       if (!withPreferences.some(item => item.id === this.state.selectedChannelId)) {
@@ -243,16 +247,21 @@ export class ConversationServersController {
     }
   }
 
-  private async peopleFor(server: ConversationServer): Promise<ConversationNamedPerson[]> {
+  private async peopleFor(server: ConversationServer): Promise<ConversationNamedPerson[] | undefined> {
     if (!server.orgId) return [];
     if (server.orgId === this.inboxOrgId) return this.inboxPeople.map(person => ({ ...person }));
-    const [directory, membershipResult] = await Promise.all([
-      this.ipc.directory(server.orgId).catch(() => undefined),
-      this.ipc.memberships(server.orgId).catch(() => undefined),
+    const [directory, memberships] = await Promise.all([
+      this.ipc.directory(server.orgId).then(value => ({ ok: true as const, value }), cause => ({ ok: false as const, cause })),
+      this.ipc.memberships(server.orgId).then(value => ({ ok: true as const, value }), cause => ({ ok: false as const, cause })),
     ]);
-    const memberships = membershipResult?.memberships ?? [];
-    const rawPeople = (directory?.directory?.people ?? []).filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object');
-    return this.normalizer.withRoles(rawPeople, memberships)
+    if ((!directory.ok && this.failures.isAuthorizationDenied(directory.cause))
+      || (!memberships.ok && this.failures.isAuthorizationDenied(memberships.cause))) return [];
+    if (!directory.ok && !memberships.ok) return undefined;
+    const membershipRows = memberships.ok ? memberships.value.memberships ?? [] : [];
+    const rawPeople = directory.ok
+      ? (directory.value.directory?.people ?? []).filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object')
+      : [];
+    return this.normalizer.withRoles(rawPeople, membershipRows)
       .map(person => ({ userId: person.userId, displayName: person.displayName, role: person.role }));
   }
 
