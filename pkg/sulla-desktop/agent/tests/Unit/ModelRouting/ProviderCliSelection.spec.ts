@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import { providerCliContainerSettings, providerCliSnapshotForSelection } from '@pkg/shared/providerCliSelection';
 
 class NativeActionsParityReceipt {
-  emit(syntheticPath: string, version: string, exec: 'image-default' | 'explicit-selection'): void {
-    const redactedVersion = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version) ? version : 'none';
+  emit(syntheticPath: string, version: string, exec: 'image-default' | 'explicit-selection' | 'missing'): void {
+    const redactedVersion = version === 'none' || /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(version) ? version : 'none';
     process.stdout.write(`::notice title=Provider CLI parity fixture::synthetic-path=${ syntheticPath }; version=${ redactedVersion }; exec=${ exec }\n`);
   }
 }
@@ -13,26 +13,34 @@ class NativeActionsParityReceipt {
 describe('durable provider CLI selections', () => {
   it('captures an explicit image-default marker for every CLI provider', () => {
     const snapshot = providerCliSnapshotForSelection({});
+    const settings = providerCliContainerSettings(snapshot);
+    const imageDefault = snapshot.codex.mode === 'image-default' && settings.pinned.length === 0;
+    new NativeActionsParityReceipt().emit('worker-image-default', 'none', imageDefault ? 'image-default' : 'missing');
+
     expect(snapshot).toEqual({
       'claude-code': { mode: 'image-default' }, codex: { mode: 'image-default' },
       opencode: { mode: 'image-default' }, cursor: { mode: 'image-default' },
     });
-    expect(providerCliContainerSettings(snapshot)).toEqual({ binds: [], env: {}, pinned: [] });
-    new NativeActionsParityReceipt().emit('worker-image-default', 'none', 'image-default');
+    expect(settings).toEqual({ binds: [], env: {}, pinned: [] });
   });
 
   it('binds exact selected releases read-only and leaves other provider image defaults intact', () => {
     const snapshot = providerCliSnapshotForSelection({ 'claude-code': '2.2.0', codex: '0.163.0' });
     const result = providerCliContainerSettings(snapshot);
+    const codexVersion = snapshot.codex.mode === 'versioned' ? snapshot.codex.version : 'none';
+    const claudeVersion = snapshot['claude-code'].mode === 'versioned' ? snapshot['claude-code'].version : 'none';
+    const codexSelected = result.pinned.some(row => row.provider === 'codex' && row.version === '0.163.0');
+    const claudeSelected = result.pinned.some(row => row.provider === 'claude-code' && row.version === '2.2.0');
+    const receipt = new NativeActionsParityReceipt();
+    receipt.emit('worker-codex-pin/0.163.0', codexVersion, codexSelected ? 'explicit-selection' : 'missing');
+    receipt.emit('worker-non-codex-control/claude-code/2.2.0', claudeVersion, claudeSelected ? 'explicit-selection' : 'missing');
+
     expect(result.binds).toEqual([
       '/mnt/data/sulla/provider-clis/claude-code/2.2.0:/opt/sulla-provider-clis/claude-code/2.2.0:ro',
       '/mnt/data/sulla/provider-clis/codex/0.163.0:/opt/sulla-provider-clis/codex/0.163.0:ro',
     ]);
     expect(result.env.PATH.startsWith('/opt/sulla-provider-clis/claude-code/2.2.0/node_modules/.bin:/opt/sulla-provider-clis/codex/0.163.0/node_modules/.bin:')).toBe(true);
     expect(snapshot.opencode).toEqual({ mode: 'image-default' });
-    const receipt = new NativeActionsParityReceipt();
-    receipt.emit('worker-codex-pin/0.163.0', '0.163.0', 'explicit-selection');
-    receipt.emit('worker-non-codex-control/claude-code/2.2.0', '2.2.0', 'explicit-selection');
   });
 
   it('rejects unrepresentable, incomplete, or corrupted snapshots instead of silently selecting the image default', () => {

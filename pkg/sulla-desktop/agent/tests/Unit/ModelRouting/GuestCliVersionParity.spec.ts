@@ -150,6 +150,7 @@ esac
     try {
       await ensureGuestCli(cli);
     } catch {
+      this.receipt.emit(`guest-${ cli }-ensure`, 'none', 'missing');
       throw new Error('Synthetic guest ensureGuestCli invocation failed');
     }
   }
@@ -169,6 +170,7 @@ esac
     try {
       return execFileSync('/bin/sh', ['-c', `command -v ${ name }`], { encoding: 'utf8', env: environment }).trim();
     } catch {
+      this.receipt.emit(`guest-${ name }-path`, 'none', 'missing');
       throw new Error('Synthetic guest CLI path resolution failed');
     }
   }
@@ -177,6 +179,7 @@ esac
     try {
       return execFileSync(executablePath, ['--version'], { encoding: 'utf8', env: environment }).trim();
     } catch {
+      this.receipt.emit('guest-cli-version', 'none', 'missing');
       throw new Error('Synthetic guest CLI version command failed');
     }
   }
@@ -185,6 +188,7 @@ esac
     try {
       execFileSync(executablePath, ['exec', '--', 'synthetic-parity-task'], { encoding: 'utf8', env: environment });
     } catch {
+      this.receipt.emit(`guest-${ cli }-exec`, 'none', 'missing');
       throw new Error('Synthetic guest CLI exec failed');
     }
     if (!existsSync(this.execMarker)) return false;
@@ -195,6 +199,7 @@ esac
     try {
       execFileSync(this.runtimePath, args, { encoding: 'utf8', env: environment });
     } catch {
+      this.receipt.emit('codex-service-builder-exec', 'none', 'missing');
       throw new Error('Synthetic CodexService builder exec failed');
     }
     if (!existsSync(this.execMarker)) return false;
