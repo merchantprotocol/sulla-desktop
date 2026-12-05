@@ -317,6 +317,45 @@ describe('additive extension callback contract', () => {
     expect(result).not.toHaveProperty('denied');
   });
 
+  // risk: data integrity — an empty callback result must not replace the consumer's value with a projection.
+  it('preserves the original consumer value when a safe filter is a no-op', async() => {
+    const hooks = configuredHooks();
+    const original = filterPayload('host-1', 'original');
+    const noOp = vi.fn(async() => ({}));
+    hooks.register({ extensionId: 'function:no-op', hook: 'workflow_input', handler: noOp });
+
+    const result = await hooks.runFilter('workflow_input', original);
+
+    expect(noOp).toHaveBeenCalledTimes(1);
+    expect(result.value).toBe(original);
+    expect(result.value).toEqual({ hostId: 'host-1', label: 'original' });
+  });
+
+  // risk: data integrity/privacy — a malformed result decoder must preserve the prior valid value and not block later callbacks or leak error text.
+  it('continues after a callback result decode failure with the last valid value', async() => {
+    const audit = vi.fn();
+    const hooks = configuredHooks({ audit });
+    const decodeFailure = Object.defineProperty({}, 'value', {
+      enumerable: true,
+      get: () => { throw new Error('synthetic result decode failure') },
+    });
+    const afterDecodeFailure = vi.fn(async(payload: any) => ({ value: { hostId: payload.hostId, label: 'recovered' } }));
+    hooks.register({ extensionId: 'function:first-valid', hook: 'workflow_input', priority: 1, handler: async() => ({ value: { hostId: 'host-1', label: 'last-valid' } }) });
+    hooks.register({ extensionId: 'function:bad-decode', hook: 'workflow_input', priority: 2, handler: async() => decodeFailure });
+    hooks.register({ extensionId: 'function:after-decode-failure', hook: 'workflow_input', priority: 3, handler: afterDecodeFailure });
+
+    const result = await hooks.runFilter('workflow_input', filterPayload('host-1', 'original'));
+    const auditText = JSON.stringify(audit.mock.calls);
+    const consoleText = JSON.stringify(vi.mocked(console.info).mock.calls);
+
+    expect(result).toEqual({ value: { hostId: 'host-1', label: 'recovered' } });
+    expect(afterDecodeFailure).toHaveBeenCalledTimes(1);
+    expect(afterDecodeFailure).toHaveBeenCalledWith({ hostId: 'host-1', label: 'last-valid' }, expect.any(AbortSignal), expect.any(Object));
+    expect(audit.mock.calls.map(([event]) => event.outcome)).toEqual(['ok', 'ok', 'invalid_result', 'ok']);
+    expect(auditText).not.toContain('synthetic result decode failure');
+    expect(consoleText).not.toContain('synthetic result decode failure');
+  });
+
   // risk: data integrity — oversized or malformed replacements must not erase the last valid filter result.
   it('preserves the previous value after oversized/invalid replacements and continues the chain', async() => {
     const audit = vi.fn();

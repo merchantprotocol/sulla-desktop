@@ -100,11 +100,11 @@ export class ExtensionSafeHookDispatcher {
       for (const entry of entries) if (this.isCurrent(entry)) this.auditSafe(entry, 'invalid_payload', Date.now());
       return { value };
     }
-    value = firstProjection;
+    let lastValidValue: unknown = firstProjection;
     for (const entry of entries) {
       const revision = this.authorizationRevision(entry);
       if (!this.isCurrent(entry) || !await this.authorize(entry) || !this.isInvocationCurrent(entry, revision)) continue;
-      const isolated = this.payloadValidator.project(value, schema);
+      const isolated = this.payloadValidator.project(lastValidValue, schema);
       if (isolated === INVALID_EXTENSION_HOOK_PAYLOAD) {
         this.auditSafe(entry, 'invalid_payload', Date.now());
         continue;
@@ -112,13 +112,26 @@ export class ExtensionSafeHookDispatcher {
       const outcome = await this.invoke(entry, this.payloadValidator.freeze(isolated), schema, revision);
       if (!outcome.called || !this.isInvocationCurrent(entry, revision)) continue;
       const result = outcome.result;
-      if (!result || typeof result !== 'object' || !Object.prototype.hasOwnProperty.call(result, 'value')) continue;
-      const candidate = this.payloadValidator.project((result as { value: unknown }).value, schema);
+      if (!result || typeof result !== 'object') continue;
+      let valueDescriptor: PropertyDescriptor | undefined;
+      try {
+        valueDescriptor = Object.getOwnPropertyDescriptor(result, 'value');
+      } catch {
+        this.auditSafe(entry, 'invalid_result', Date.now());
+        continue;
+      }
+      if (!valueDescriptor) continue;
+      if (!Object.prototype.hasOwnProperty.call(valueDescriptor, 'value')) {
+        this.auditSafe(entry, 'invalid_result', Date.now());
+        continue;
+      }
+      const candidate = this.payloadValidator.project(valueDescriptor.value, schema);
       if (candidate === INVALID_EXTENSION_HOOK_PAYLOAD) {
         this.auditSafe(entry, 'invalid_result', Date.now());
         continue;
       }
-      value = this.payloadValidator.preserveImmutable(candidate, value, schema);
+      lastValidValue = this.payloadValidator.preserveImmutable(candidate, lastValidValue, schema);
+      value = lastValidValue;
     }
     return { value };
   }
