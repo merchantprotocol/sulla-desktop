@@ -89,7 +89,7 @@ function cronFor(configValue: Record<string, unknown>): string | null {
     const interval = Number(configValue.intervalMinutes ?? 15);
     if (interval === 240) return '0 */4 * * *';
     if (!Number.isFinite(interval) || interval <= 0 || interval > 59) {
-      console.warn(`[workflow-manager] Invalid every-minutes intervalMinutes ${ String(configValue.intervalMinutes ?? 15) }; use 1–59 or exactly 240`);
+      console.warn('[workflow-manager] Invalid every-minutes schedule; use a whole number from 1 to 59 or exactly 240.');
       return null;
     }
     return `*/${ interval } * * * *`;

@@ -337,7 +337,7 @@ export class WorkflowSchedulerService {
     if (!cronExpression) {
       const interval = Number(config.intervalMinutes ?? 15);
       const diagnostic = config.frequency === 'every-minutes' && (!Number.isFinite(interval) || interval <= 0 || interval > 59)
-        ? `intervalMinutes ${ String(config.intervalMinutes ?? 15) } is unsupported; use 1–59 or exactly 240`
+        ? 'intervalMinutes must be a whole number from 1 to 59 or exactly 240'
         : 'could not build cron from config';
       console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — ${ diagnostic }`);
       return false;
