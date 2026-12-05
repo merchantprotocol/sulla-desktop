@@ -10,7 +10,7 @@ import { DecisionAnswererLabel } from './DecisionAnswererLabel';
 import { DecisionAnswerDelivery } from './DecisionAnswerDelivery';
 
 export interface LateAnswerConversationRepository {
-  find(conversationId: string): Promise<{ id: string } | null>;
+  find(conversationId: string, options?: { allowHiddenPlaceholder?: boolean }): Promise<{ id: string } | null>;
 }
 
 export interface LateAnswerMessageSender {
@@ -64,16 +64,16 @@ export class LateDecisionAnswerHandler {
     const asker = await this.decisions.taskForThread?.(record.conversationId);
     const jobId = record.payload?.askerJobId ?? asker?.jobId;
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
-    const conversation = await this.conversations.find(record.conversationId);
+    const retainOnly = actor.kind === 'human' && Boolean(jobId) && (!asker || asker.jobId !== jobId
+      || (Number.isInteger(taskIndex) && asker.taskIndex !== taskIndex)
+      || !this.taskStatusPolicy.admitsOrdinaryHumanInput(asker.jobStatus, asker.taskStatus));
+    const conversation = await this.conversations.find(record.conversationId, {
+      allowHiddenPlaceholder: this.mayRetainHiddenPlaceholder(record, actor, retainOnly),
+    });
     if (!conversation) {
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'The original chat is no longer available. The question was not closed.' };
     }
     if (actor.kind === 'human') {
-      const askerJobId = jobId || asker?.jobId;
-      const expectedTaskIndex = Number.isInteger(taskIndex) ? taskIndex : asker?.taskIndex;
-      const retainOnly = Boolean(askerJobId) && (!asker || asker.jobId !== askerJobId
-        || (Number.isInteger(expectedTaskIndex) && asker.taskIndex !== expectedTaskIndex)
-        || !this.taskStatusPolicy.admitsOrdinaryHumanInput(asker.jobStatus, asker.taskStatus));
       return this.handleHumanChatAnswer(record, answers, retainOnly);
     }
     if (jobId && Number.isInteger(taskIndex) && taskIndex >= 0) return this.handleJobAnswer(record, answers, envelope, jobId, taskIndex, asker);
@@ -114,6 +114,20 @@ export class LateDecisionAnswerHandler {
     return this.sender.send(record.channel, {
       type: 'decision_answer_queued', id: DecisionAnswerDelivery.messageId(record.id), data: { decisionId: record.id },
     }).catch(() => false);
+  }
+
+  private mayRetainHiddenPlaceholder(record: DecisionRecord, actor: NonNullable<DecisionRecord['answeredBy']>, retainOnly: boolean): boolean {
+    if (!retainOnly || actor.kind !== 'human') return false;
+    const askerJobId = record.payload?.askerJobId;
+    const taskIndex = record.payload?.askerTaskIndex;
+    if (typeof askerJobId !== 'string' || !askerJobId.trim()) return false;
+    if (typeof taskIndex !== 'string' && typeof taskIndex !== 'number') return false;
+    const askerTaskIndex = Number(taskIndex);
+    if (!Number.isSafeInteger(askerTaskIndex) || askerTaskIndex < 0) return false;
+    const requestedBy = record.requestedBy;
+    if (requestedBy?.jobId && requestedBy.jobId !== askerJobId) return false;
+    if (requestedBy?.taskIndex !== undefined && requestedBy.taskIndex !== askerTaskIndex) return false;
+    return true;
   }
 
   private humanMessage(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): string {

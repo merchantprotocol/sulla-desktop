@@ -207,8 +207,12 @@ export class PendingDecisionRepository {
       FROM family WHERE decision.record->>'conversationId'=family.id AND NOT COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1`, [conversationId]);
   }
 
-  async findConversation(conversationId: string): Promise<{ id: string } | null> {
-    const rows = await this.client.query<{ id: string }>(`SELECT id FROM conversation_history WHERE type='chat' AND (thread_id=$1 OR id=$1) AND deleted_at IS NULL LIMIT 1`, [conversationId]);
+  async findConversation(conversationId: string, options: { allowHiddenPlaceholder?: boolean } = {}): Promise<{ id: string } | null> {
+    const rows = await this.client.query<{ id: string }>(`SELECT id FROM conversation_history
+      WHERE type='chat' AND (thread_id=$1 OR id=$1) AND deleted_at IS NULL
+        AND (NOT COALESCE(hidden,FALSE) OR ($2::boolean AND hidden=TRUE AND source='thread-placeholder' AND id=$1 AND thread_id=$1))
+      ORDER BY (NOT COALESCE(hidden,FALSE)) DESC,(source IS DISTINCT FROM 'thread-placeholder') DESC,last_active_at DESC NULLS LAST
+      LIMIT 1`, [conversationId, options.allowHiddenPlaceholder === true]);
     return rows[0] ?? null;
   }
 
