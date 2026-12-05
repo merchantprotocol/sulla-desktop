@@ -8,7 +8,7 @@ import { TextDecoder } from 'node:util';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn(), createItem: vi.fn() }));
+const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn(), createItem: vi.fn(), issueLocalBrokerContext: vi.fn() }));
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(), wakeView: vi.fn(), getWebContents: vi.fn() }));
 
@@ -29,6 +29,7 @@ vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(
 vi.mock('../../../../vault-broker', () => ({
   usesContainerVaultAuthority: () => true,
   configuredVaultBrokerProvider: {
+    issueLocalBrokerContext: broker.issueLocalBrokerContext,
     requireConfiguredCredentialBroker: () => ({
       integrationMetadata: broker.integrationMetadata,
       integrationMetadataForAgent: broker.integrationMetadataForAgent,
@@ -56,6 +57,12 @@ import { AgentItemWriter } from '../../../../../../services/sulla-vault/src/loca
 import { HumanItemService } from '../../../../../../services/sulla-vault/src/localAuthority/HumanItemService';
 import { IntegrationAccountService } from '../../../../../../services/sulla-vault/src/localAuthority/IntegrationAccountService';
 import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillService';
+
+import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
+import { integrationsToolManifests } from '../../../tools/integrations/manifests';
+import { toolDecisionPort } from '../../../tools/toolDecisionPort';
+import type { BaseThreadState } from '../../../nodes/Graph';
+import { buildGraphToolHandler } from '../../../../main/graphToolSurface';
 
 const OWNER_ID = '22222222-2222-4222-8222-222222222222';
 const CREATOR_AGENT_ID = 'website-owner-agent';
@@ -564,6 +571,62 @@ describe('agent logins saved with vault/create_password (A13)', () => {
     for (const response of [created, writeResult, metadata, creatorList, creatorFill.result, otherList, otherFill.result]) {
       expect(JSON.stringify(response)).not.toContain(PASSWORD);
       expect(JSON.stringify(response)).not.toContain(USERNAME);
+    }
+  });
+
+  it('never falls back to owner metadata from a contextless projected tool call (R7-04)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const { service } = wire(store);
+    await createPassword({ title: 'Synthetic creator login', username: USERNAME, password: PASSWORD, url: WEBSITE_URL });
+    const row = store.rows[0];
+    const accountId = row.integration_ref!.slice('website/'.length);
+    const tool = 'vault_list';
+    const state = { metadata: {
+      ...graphMetadata(CREATOR_AGENT_ID), wsChannel: 'unrelated-transport',
+      allowedToolNames: [tool], options: {},
+    } } as BaseThreadState;
+    const dispatch = (executionContext?: ToolExecutionContext) => buildGraphToolHandler(
+      [tool],
+      async() => {
+        const worker = new VaultListWorker(() => service);
+        worker.name = tool;
+        worker.schemaDef = integrationsToolManifests.find(entry => entry.name === tool)!.schemaDef!;
+        return worker;
+      },
+      { state, executionContext, resolveClerkCaller: async() => ({}), executionTarget: () => undefined },
+      new AgentAwarenessPolicy(),
+    );
+    const extra = { signal: new AbortController().signal };
+    const context = fixtureContext(CREATOR_AGENT_ID);
+    const approval = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
+    try {
+      const verified = dispatch(context);
+      const allowed = await verified({ tool }, extra);
+      expect(allowed.isError).toBe(false);
+      expect(allowed.content[0].text).toContain(accountId);
+
+      // A trusted graph that can obtain a context preserves functionality.
+      broker.issueLocalBrokerContext.mockResolvedValueOnce(context);
+      expect(await dispatch()({ tool }, extra)).toEqual(allowed);
+      expect(broker.issueLocalBrokerContext).toHaveBeenLastCalledWith(expect.objectContaining({
+        agentId: CREATOR_AGENT_ID,
+        threadId: CREATOR_AGENT_ID,
+        credentialScope: { integration_id: 'website' },
+      }));
+
+      // Expire the rule without changing the legacy discovery properties.
+      row.agent_policy = { ...row.agent_policy, expiresAt: '2000-01-01T00:00:00.000Z' };
+      expect((await verified({ tool }, extra)).content[0].text).not.toContain(accountId);
+
+      // Owner settings can still see the expired row; the projected tool cannot.
+      expect((await service.getAccounts('website')).map(account => account.account_id)).toEqual([accountId]);
+      broker.integrationMetadata.mockClear();
+      broker.issueLocalBrokerContext.mockRejectedValueOnce(new Error('Synthetic context issuer unavailable'));
+      const contextless = await dispatch()({ tool }, extra);
+      expect.soft(contextless).toMatchObject({ isError: true, content: [{ text: 'Unable to list website credentials.' }] });
+      expect(broker.integrationMetadata).not.toHaveBeenCalled();
+    } finally {
+      approval.mockRestore();
     }
   });
 

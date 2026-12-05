@@ -57,7 +57,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
       const metadataOptions = { strict: account_type === 'website', agentContext: this.executionContext };
       const visibleAccounts = await this.websiteAccounts.visibleAccounts(
-        service, account_type, await service.getAccounts(account_type, metadataOptions), agentId, this.executionContext,
+        service, account_type, await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' }), agentId, this.executionContext,
       );
       // Standalone human logins are not integration accounts and are offered
       // only by the website login tools, never by read_secrets.

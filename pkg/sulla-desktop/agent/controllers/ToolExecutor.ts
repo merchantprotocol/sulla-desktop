@@ -24,6 +24,7 @@ import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { throwIfAborted } from '../services/AbortService';
 import { RunActivity } from '../services/RunActivity';
 import { TurnToolActivity } from '../services/TurnToolActivity';
+import { WebsiteMetadataContextIssuer } from '../services/WebsiteMetadataContextIssuer';
 import { getWebSocketClientService } from '../services/WebSocketClientService';
 import { BaseTool } from '../tools/base';
 import { toolRegistry } from '../tools/registry';
@@ -90,6 +91,7 @@ export class ToolExecutor {
     private readonly ctx: ToolExecutorContext,
     private readonly agentAwarenessPolicy: AgentAwarenessPolicy = new AgentAwarenessPolicy(),
     private readonly clock: { now(): number } = { now: () => Date.now() },
+    private readonly websiteContexts = new WebsiteMetadataContextIssuer(),
   ) {}
 
   // --------------------------------------------------------------------------
@@ -242,7 +244,7 @@ export class ToolExecutor {
           const toolActivity = new TurnToolActivity(state.metadata);
           toolActivity.started(toolRunId, toolName);
           const result = await Promise.resolve()
-            .then(() => tool.invoke(args, state))
+            .then(() => this.invokeTool(tool, args, state))
             .finally(() => toolActivity.finished(toolRunId));
           // Long-running tools (scrape, LLM-heavy sub-calls) can take a
           // while — bump activity on return so the watchdog doesn't
@@ -300,6 +302,13 @@ export class ToolExecutor {
     }
 
     return results;
+  }
+
+  private async invokeTool(tool: Pick<BaseTool, 'invoke'>, args: unknown, state: BaseThreadState): Promise<ToolResult> {
+    if (tool instanceof BaseTool && tool.metadata.category === 'vault' && !tool.executionContext) {
+      tool.executionContext = await this.websiteContexts.issueForTool(tool.name, args, state.metadata, state.metadata.options?.abort?.signal);
+    }
+    return tool.invoke(args, state);
   }
 
   /**
@@ -399,7 +408,7 @@ export class ToolExecutor {
         args,
         started,
         outcome: Promise.resolve()
-          .then(() => tool.invoke(args, state))
+          .then(() => this.invokeTool(tool, args, state))
           .then((result: ToolResult) => ({ result }))
           .catch((err: any) => ({ error: err?.message || String(err) }))
           .finally(() => toolActivity.finished(toolRunId)),

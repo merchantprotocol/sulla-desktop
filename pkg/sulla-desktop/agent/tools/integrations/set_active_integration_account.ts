@@ -41,7 +41,7 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
 
       // Verify the account exists among the ones this agent may know about
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
-      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type, { agentContext: this.executionContext }), agentId, this.executionContext);
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type, { audience: 'agent', agentContext: this.executionContext }), agentId, this.executionContext);
       const account = accounts.find(a => a.account_id === account_id);
 
       if (!account) {

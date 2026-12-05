@@ -52,7 +52,7 @@ export class IntegrationIsEnabledWorker extends BaseTool {
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
       // Website status is derived from the scoped list, so a locked or unavailable vault must
       // surface as an error instead of a successful "Enabled: No".
-      const accounts = await service.getAccounts(account_type, { agentContext: this.executionContext, strict: account_type === 'website' });
+      const accounts = await service.getAccounts(account_type, { audience: 'agent', agentContext: this.executionContext });
       const visibleAccounts = await this.websiteAccounts.visibleAccounts(service, account_type, accounts, agentId, this.executionContext);
       const anyConnected = account_type === 'website'
         ? visibleAccounts.some(account => account.connected)

@@ -123,7 +123,7 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
     if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
 
-    const accounts = await service.getAccounts('website', { strict: true, agentContext: this.executionContext });
+    const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
     let missingUrl = false;
     let originMismatch = false;
     let notAllowed = false;
