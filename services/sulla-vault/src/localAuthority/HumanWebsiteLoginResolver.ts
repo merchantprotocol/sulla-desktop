@@ -2,8 +2,10 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { VaultItemPlaintext } from '@sulla/vault-crypto';
+import type { AgentPolicy, VaultItemPlaintext } from '@sulla/vault-crypto';
 
+import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
+import type { ItemRow } from './LocalAuthorityTypes.js';
 import { MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
@@ -12,11 +14,40 @@ interface LoginFields {
   password?: string;
 }
 
+export interface HumanWebsiteLoginListing {
+  origins: string[];
+  policy: AgentPolicy;
+  connected: boolean;
+}
+
 /** Resolves one saved login, never combining fields from two representations. */
 export class HumanWebsiteLoginResolver {
-  constructor(private readonly metadata: WebsiteLoginMetadata = new WebsiteLoginMetadata()) {}
+  constructor(
+    private readonly metadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly policy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
+  ) {}
 
-  resolve(integrationRef: string | null, item: VaultItemPlaintext, agentId: string) {
+  forListing(row: ItemRow, item: VaultItemPlaintext, agentId: string): HumanWebsiteLoginListing | null {
+    const resolved = this.resolve(row, item, agentId);
+    if (!resolved || resolved.policy.askFirst) return null;
+    return { origins: resolved.origins, policy: resolved.policy, connected: this.isComplete(resolved) };
+  }
+
+  forFill(row: ItemRow, item: VaultItemPlaintext, agentId: string, tabOrigin: string) {
+    const resolved = this.resolve(row, item, agentId);
+    if (!resolved || !this.policy.allowsOrigin(resolved.policy, tabOrigin) ||
+        !resolved.origins.some(origin => this.metadata.matchesHumanLoginSite(origin, tabOrigin))) return null;
+    return resolved;
+  }
+
+  private resolve(row: ItemRow, item: VaultItemPlaintext, agentId: string) {
+    const policy = this.policy.effectivePolicyFromCopies(row.agent_policy, item.agentPolicy, agentId);
+    if (!policy) return null;
+    const source = this.resolveSource(row.integration_ref, item, agentId);
+    return source ? { ...source, policy } : null;
+  }
+
+  private resolveSource(integrationRef: string | null, item: VaultItemPlaintext, agentId: string) {
     const top = { username: item.username, password: item.password };
     const savedOrigins = this.metadata.originsFromItemUris(item.uris);
     if (integrationRef === null) {
@@ -24,7 +55,7 @@ export class HumanWebsiteLoginResolver {
     }
 
     const integration = item.integration;
-    if (integration?.integrationId !== 'website' || !/^[A-Za-z0-9._-]{1,128}$/.test(integration.accountId) ||
+    if (integration?.integrationId !== 'website' || typeof integration.accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(integration.accountId) ||
         integrationRef !== `website/${ integration.accountId }` ||
         !this.metadata.allowsLinkedHumanAutofill(integration.properties, agentId)) return null;
 
@@ -43,7 +74,7 @@ export class HumanWebsiteLoginResolver {
     return linkedOrigin ? { ...embedded, origins: [linkedOrigin] } : null;
   }
 
-  isComplete(fields: LoginFields): boolean {
+  private isComplete(fields: LoginFields): boolean {
     return this.hasPair(fields) &&
       Buffer.byteLength(fields.username) + Buffer.byteLength(fields.password) <= MAX_CREDENTIAL_BYTES;
   }

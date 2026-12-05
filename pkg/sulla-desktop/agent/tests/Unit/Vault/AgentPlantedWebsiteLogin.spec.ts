@@ -864,6 +864,27 @@ describe('human-owned website Login items', () => {
     })).rejects.toMatchObject({ code: 'policy_denied', status: 404 });
   });
 
+  it('honors string-encoded encrypted askFirst in both listing and issuance (R6-06)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const wired = wire(store);
+    const accountId = 'item-' + HUMAN_ITEM_ID;
+    store.plantHumanItem(HUMAN_ITEM_ID, null, {
+      type: 'login', name: 'Synthetic approval login', username: HUMAN_USERNAME, password: HUMAN_PASSWORD,
+      uris: [{ uri: HUMAN_SITE }], agentPolicy: JSON.stringify({ ...policy(), askFirst: true }),
+    });
+    expect(store.rows[0].agent_policy.askFirst).toBe(false);
+    const metadata = await wired.accounts.integrationMetadataForAgent('desktop-service', 'synthetic-token', claims, 'website', accountId);
+    expect(metadata.accounts).toEqual([]);
+
+    const pair = await webcrypto.subtle.generateKey({
+      name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+    }, true, ['encrypt', 'decrypt']);
+    const publicKey = await webcrypto.subtle.exportKey('jwk', pair.publicKey);
+    await expect(wired.fill.prepare('desktop-service', 'synthetic-token', {
+      accountId, humanItem: true, agentId: CREATOR_AGENT_ID, publicKey, tabOrigin: new URL(HUMAN_SITE).origin,
+    })).rejects.toMatchObject({ code: 'approval_required' });
+  });
+
   it('refuses askFirst logins without an item-bound owner approval and keeps them out of autofill lists', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, '11111111-1111-4111-8111-111111111237', {

@@ -50,11 +50,13 @@ export class HumanWebsiteLoginPolicy {
   levelForFill(value: unknown, agentId: string, tabOrigin: unknown): HumanWebsiteLoginAccessLevel {
     const policy = this.parse(value);
     if (!policy) return 'none';
-    const level = this.levelForPolicy(policy, agentId);
-    if (level === 'none' || policy.sites.length === 0) return level;
+    return this.allowsOrigin(policy, tabOrigin) ? this.levelForPolicy(policy, agentId) : 'none';
+  }
+
+  allowsOrigin(policy: AgentPolicy, tabOrigin: unknown): boolean {
+    if (policy.sites.length === 0) return true;
     const tabHost = this.websiteLoginMetadata.sitePartsFrom(tabOrigin)?.hostname.toLowerCase();
-    if (!tabHost || !policy.sites.some(site => this.policySiteHost(site) === tabHost)) return 'none';
-    return level;
+    return !!tabHost && policy.sites.some(site => this.policySiteHost(site) === tabHost);
   }
 
   /** Both persisted copies must independently grant the same operation. */
@@ -65,22 +67,18 @@ export class HumanWebsiteLoginPolicy {
   }
 
   levelForFillFromCopies(databasePolicy: unknown, encryptedPolicy: unknown, agentId: string, tabOrigin: unknown): HumanWebsiteLoginAccessLevel {
-    const databasePolicyValue = this.parse(databasePolicy);
-    const encryptedPolicyValue = this.parse(encryptedPolicy);
-    if (!databasePolicyValue || !encryptedPolicyValue) return 'none';
-    const databaseLevel = this.levelForFill(databasePolicyValue, agentId, tabOrigin);
-    const encryptedLevel = this.levelForFill(encryptedPolicyValue, agentId, tabOrigin);
-    return this.restrictiveLevel(databaseLevel, encryptedLevel);
+    const policy = this.effectivePolicyFromCopies(databasePolicy, encryptedPolicy, agentId);
+    return policy && this.allowsOrigin(policy, tabOrigin) ? policy.level : 'none';
   }
 
-  /** Safe policy metadata for one already-authorized agent; never includes other agent IDs. */
-  scopedPolicyFromCopies(databasePolicy: unknown, encryptedPolicy: unknown, agentId: string): AgentPolicy | null {
+  /** Parse each copy once and carry the stricter decision, including approval. */
+  effectivePolicyFromCopies(databasePolicy: unknown, encryptedPolicy: unknown, agentId: string): AgentPolicy | null {
     const database = this.parse(databasePolicy);
     const encrypted = this.parse(encryptedPolicy);
-    if (!database || !encrypted || database.askFirst || encrypted.askFirst) return null;
+    if (!database || !encrypted) return null;
     const level = this.restrictiveLevel(
-      this.levelForListing(database, agentId),
-      this.levelForListing(encrypted, agentId),
+      this.levelForPolicy(database, agentId),
+      this.levelForPolicy(encrypted, agentId),
     );
     if (level !== 'autofill' && level !== 'full') return null;
     const host = (site: string) => this.policySiteHost(site);
@@ -91,7 +89,7 @@ export class HumanWebsiteLoginPolicy {
     if (sites.length === 0 && (database.sites.length > 0 || encrypted.sites.length > 0)) return null;
     const expiries = [database.expiresAt, encrypted.expiresAt].filter((expiry): expiry is string => typeof expiry === 'string');
     const expiresAt = expiries.sort((left, right) => Date.parse(left) - Date.parse(right))[0] ?? null;
-    return { mode: 'agents', level, agents: [agentId], sites, expiresAt, askFirst: false, allowServerAgents: false };
+    return { mode: 'agents', level, agents: [agentId], sites, expiresAt, askFirst: database.askFirst || encrypted.askFirst, allowServerAgents: false };
   }
 
   private levelFor(value: unknown, agentId: string): HumanWebsiteLoginAccessLevel {

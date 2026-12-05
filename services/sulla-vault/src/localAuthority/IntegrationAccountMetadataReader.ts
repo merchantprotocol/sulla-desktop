@@ -12,7 +12,7 @@ import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountProjector.js';
-import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
+import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /** Reads and projects integration metadata after the account service has authenticated the caller. */
@@ -21,7 +21,7 @@ export class IntegrationAccountMetadataReader {
     private readonly host: LocalAuthorityHost,
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly humanWebsiteLoginProjector: HumanWebsiteLoginAccountProjector = new HumanWebsiteLoginAccountProjector(websiteLoginMetadata),
-    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
+    private readonly humanWebsiteLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
   ) {}
 
   async read(
@@ -71,16 +71,7 @@ export class IntegrationAccountMetadataReader {
         if (!requestingAgentId) return null;
         const accountId = this.websiteLoginMetadata.accountIdForHumanItem(item.id);
         if (!accountId || availableIds.includes(accountId)) return null;
-        const listLevel = this.humanWebsiteLoginPolicy.levelForListingFromCopies(item.agent_policy, plaintext.agentPolicy, requestingAgentId);
-        if ((listLevel !== 'autofill' && listLevel !== 'full') ||
-            this.humanWebsiteLoginPolicy.parse(item.agent_policy)?.askFirst ||
-            this.humanWebsiteLoginPolicy.parse(plaintext.agentPolicy)?.askFirst) return null;
-        // One malformed row is skipped; it never fails the whole listing (N09).
-        try {
-          return this.humanWebsiteLoginProjector.project(item, plaintext, activeAccountId, requestingAgentId) ?? null;
-        } catch {
-          return null;
-        }
+        return this.projectHumanLogin(item, plaintext, requestingAgentId, activeAccountId);
       }
       const accountId = typeof item.integration_ref === 'string' ? item.integration_ref.slice(integrationId.length + 1) : null;
       if (!accountId) return null;
@@ -89,18 +80,7 @@ export class IntegrationAccountMetadataReader {
       // The console writes integration-backed logins as apiKey. The website link
       // and creator provenance, not the display type, select the human policy.
       if (humanOwnedWebsite && item.integration_ref.startsWith('website/')) {
-        if (!requestingAgentId || plaintext.integration?.integrationId !== 'website' ||
-            plaintext.integration.accountId !== accountId ||
-            !this.websiteLoginMetadata.allowsLinkedHumanAutofill(plaintext.integration.properties, requestingAgentId)) return null;
-        const listLevel = this.humanWebsiteLoginPolicy.levelForListingFromCopies(item.agent_policy, plaintext.agentPolicy, requestingAgentId);
-        const databasePolicy = this.humanWebsiteLoginPolicy.parse(item.agent_policy);
-        const encryptedPolicy = this.humanWebsiteLoginPolicy.parse(plaintext.agentPolicy);
-        if ((listLevel !== 'autofill' && listLevel !== 'full') || databasePolicy?.askFirst || encryptedPolicy?.askFirst) return null;
-        try {
-          return this.humanWebsiteLoginProjector.project(item, plaintext, activeAccountId, requestingAgentId) ?? null;
-        } catch {
-          return null;
-        }
+        return requestingAgentId ? this.projectHumanLogin(item, plaintext, requestingAgentId, activeAccountId) : null;
       }
       // A linked website login limited to named agents is visible only to those agents;
       // a malformed allow-list fails closed. Empty means every agent (Vault policy rule).
@@ -153,6 +133,16 @@ export class IntegrationAccountMetadataReader {
       ? activeAccountId
       : undefined;
     return { integrationId, activeAccountId: visibleActive, accounts: visibleActive ? accounts : accounts.map(account => ({ ...account, active: false })) };
+  }
+
+  private projectHumanLogin(item: ItemRow, plaintext: VaultItemPlaintext, agentId: string, activeAccountId?: string) {
+    // One malformed row is skipped; it never fails the whole listing (N09).
+    try {
+      const listing = this.humanWebsiteLoginResolver.forListing(item, plaintext, agentId);
+      return listing ? this.humanWebsiteLoginProjector.project(item, listing, activeAccountId) : null;
+    } catch {
+      return null;
+    }
   }
 
   /** A website login whose agents property names specific agents (or is malformed, so fails closed). */

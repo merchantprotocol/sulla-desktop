@@ -12,7 +12,6 @@ import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
-import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { WebsiteLoginFillEnvelopeCipher } from './WebsiteLoginFillEnvelopeCipher.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
@@ -33,7 +32,6 @@ export class WebsiteLoginFillService {
     private readonly host: LocalAuthorityHost,
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
-    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
     private readonly humanLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
   ) {}
 
@@ -96,16 +94,14 @@ export class WebsiteLoginFillService {
           if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId)) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
-          const allowedLevel = this.humanWebsiteLoginPolicy.levelForFillFromCopies(row.agent_policy, item.agentPolicy, agentId, input.tabOrigin);
-          const resolved = this.humanLoginResolver.resolve(row.integration_ref, item, agentId);
-          if (!resolved || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
-              !resolved.origins.some(origin => this.websiteLoginMetadata.matchesHumanLoginSite(origin, input.tabOrigin))) {
+          const resolved = this.humanLoginResolver.forFill(row, item, agentId, input.tabOrigin);
+          if (!resolved) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
           // askFirst has no item-bound one-use approval flow on this endpoint.
           // Report that only after the caller and destination are otherwise authorized,
           // so an unauthorized/nonexistent item has the same generic refusal.
-          if (this.humanWebsiteLoginPolicy.parse(row.agent_policy)?.askFirst || item.agentPolicy?.askFirst) {
+          if (resolved.policy.askFirst) {
             throw new LocalVaultError('approval_required', 428, 'Website login requires one-use owner approval');
           }
           username = resolved.username ?? '';
