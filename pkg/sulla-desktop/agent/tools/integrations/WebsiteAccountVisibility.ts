@@ -60,6 +60,10 @@ export class WebsiteAccountVisibility {
     return accountType === 'website' && account.humanItem === true;
   }
 
+  isStandaloneHumanWebsiteLogin(accountType: string, account: { account_id: string; humanItem?: boolean }): boolean {
+    return this.isHumanWebsiteLogin(accountType, account) && this.websiteLoginMetadata.isHumanItemAccountId(account.account_id);
+  }
+
   /** Human items always use explicit handles; only a shared agent-saved login can become the default. */
   async sharedWithEveryAgent(service: WebsiteAccountService, accountId: string, humanItem = false, agentContext?: ToolExecutionContext): Promise<boolean> {
     // Human logins are picked by their explicit item handle; they never replace the agent-saved default.

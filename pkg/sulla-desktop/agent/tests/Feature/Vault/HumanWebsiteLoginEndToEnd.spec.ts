@@ -523,8 +523,11 @@ describe.sequential('human-created website Login agent access with real vault cr
     const imported = await fixture.importBitwarden();
     expect(imported.imported).toBe(1);
     const humanItems = await fixture.humanItems();
-    expect(humanItems.find(item => item.id === saved.id)).toMatchObject({ folder: 'QA website logins' });
-    expect(humanItems.some(item => item.name === 'Bitwarden imported QA login')).toBe(true);
+    expect(humanItems.find(item => item.id === saved.id)).toMatchObject({
+      folder: 'QA website logins', agentPolicy: { mode: 'agents', level: 'autofill', agents: [] },
+    });
+    const importedItem = humanItems.find(item => item.name === 'Bitwarden imported QA login');
+    expect(importedItem).toMatchObject({ agentPolicy: { mode: 'only_me', level: 'metadata', agents: [] } });
 
     const wired = wire();
     const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', saved.accountId));
@@ -581,13 +584,12 @@ describe.sequential('human-created website Login agent access with real vault cr
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
     expect(views.accounts.responseString).toContain(saved.accountId);
-    // vault/read_secrets never surfaces a human website login (not even masked).
+    // vault/read_secrets never surfaces a standalone human website login (not even masked).
     expect(views.secrets.responseString).not.toContain(saved.accountId);
     assertNoCredentials(views.accounts);
     assertNoCredentials(views.secrets);
 
     // Imports default to Only me; once the human grants Autofill the imported Login lists and fills too.
-    const importedItem = (await fixture.humanItems()).find(item => item.name === 'Bitwarden imported QA login');
     await fixture.updatePolicy(String(importedItem!.id), policy());
     const importedHandle = 'item-' + String(importedItem!.id);
     const relisted = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
