@@ -11,9 +11,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { ScreenshotWorker } from '../../../tools/capture/screenshot';
 import { RecorderStartWorker } from '../../../tools/capture/recorder_start';
+import { CredentialFilledBrowserSurfaces } from '../../../../main/browserTabs/CredentialFilledBrowserSurfaces';
 import { CredentialCaptureGate } from '../../../../main/browserTabs/CredentialCaptureGate';
 import { CredentialFilledWindowProtection } from '../../../../main/browserTabs/CredentialFilledWindowProtection';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
+import { CaptureStudioDisplayMediaPolicy } from '../../../../main/CaptureStudioDisplayMediaPolicy';
 import { callCaptureStudio, registerCaptureStudioRpc } from '../../../../main/captureStudioRpc';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/WebsiteLoginAutofillHandler';
 
@@ -153,6 +155,32 @@ describe('credential capture interlock', () => {
     fillTab().close();
     complete(sources());
     await refused;
+  });
+
+  it('denies the native display-media selection during taint and allows it after close', async() => {
+    const session = { setDisplayMediaRequestHandler: vi.fn() };
+    new CaptureStudioDisplayMediaPolicy({ getSources: edge.getSources }, new CredentialFilledBrowserSurfaces()).register(session);
+    const [handler] = session.setDisplayMediaRequestHandler.mock.lastCall!;
+    const callback = vi.fn();
+
+    const tab = fillTab();
+    await handler({}, callback);
+    expect(callback).toHaveBeenLastCalledWith({});
+    expect(edge.getSources).not.toHaveBeenCalled();
+
+    tab.close();
+    let complete!: (value: ReturnType<typeof sources>) => void;
+    edge.getSources.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const requesting = handler({}, callback);
+    fillTab().close();
+    complete(sources());
+    await requesting;
+    expect(callback).toHaveBeenLastCalledWith({});
+
+    const cleanSources = sources();
+    edge.getSources.mockResolvedValueOnce(cleanSources);
+    await handler({}, callback);
+    expect(callback).toHaveBeenLastCalledWith({ video: cleanSources[0], audio: 'loopback', enableLocalEcho: false });
   });
 
   it('blocks fills for a UI-reported recording even when another document becomes the RPC target', () => {
