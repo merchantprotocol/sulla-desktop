@@ -60,6 +60,7 @@ import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
 import { ContainerLifecycleLostError, isContainerLifecycleLost } from '../languagemodels/cliFaultRecovery';
 import { providerSessionStore } from '../languagemodels/providerSessionStore';
 import { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
+import { waitForDiskFloor } from './AgentLaunchDiskFloor';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
 import { VaultLocked } from '../languagemodels/failures';
 import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGuard';
@@ -365,11 +366,12 @@ export async function retryWhileGuestStarting<T>(
   }
 }
 
-function guestExec(args: string[], input?: string): Promise<{ stdout: string; stderr: string }> {
+function guestExec(args: string[], input?: string, signal?: AbortSignal): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', ...args], {
       env:   { ...process.env },
       stdio: ['pipe', 'pipe', 'pipe'],
+      ...(signal ? { signal } : {}),
     });
     let stdout = '';
     let stderr = '';
@@ -1428,6 +1430,15 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     throw new AgentLaunchError('Sulla is still starting its tools', true, (error as Error)?.message ?? String(error));
   });
   log.info('[AgentContainer] Host relay ready');
+  const launchSignal = run.signal ?? run.state.metadata.options?.abort?.signal;
+  await waitForDiskFloor(launchSignal, message => log.warn(`[AgentContainer] ${ message }`), {
+    execGuest: (args, signal) => guestExec(args, undefined, signal).then(result => result.stdout),
+  });
+  if (launchSignal?.aborted) {
+    const error = new Error('Agent container lifecycle was aborted before provisioning');
+    error.name = 'AbortError';
+    throw error;
+  }
   const runtime = new GuestDockerRuntimeDriver();
   const containerName = `sulla-agent-${ safeName(run.jobId) }-${ run.taskIndex }`;
   const capabilityJti = crypto.randomUUID();
