@@ -18,12 +18,14 @@ const GROUP_MEMBER = 'user-synthetic-group-member';
 class DeferredReply<T> {
   readonly promise: Promise<T>;
   private resolveReply!: (value: T) => void;
+  private rejectReply!: (reason: unknown) => void;
 
   constructor() {
-    this.promise = new Promise(resolve => { this.resolveReply = resolve; });
+    this.promise = new Promise((resolve, reject) => { this.resolveReply = resolve; this.rejectReply = reject; });
   }
 
   resolve(value: T): void { this.resolveReply(value); }
+  reject(reason: unknown): void { this.rejectReply(reason); }
 }
 
 class SyntheticInboxEvents {
@@ -76,7 +78,7 @@ class ConversationInboxHarness {
   readonly liveEventOrganizations: (string | null)[] = [];
   readonly controller: ConversationInboxController;
 
-  constructor(gateway: OrgConversationsGateway) {
+  constructor(gateway: OrgConversationsGateway, send: ConversationInboxIpc['send'] = async () => ({ message: null })) {
     const ipc: ConversationInboxIpc = {
       organizations: async () => [
         { orgId: ORG_A, name: 'Synthetic Org A', memberCount: 3 },
@@ -84,7 +86,7 @@ class ConversationInboxHarness {
       ],
       participant: async () => ({ userId: RECEIVER }),
       start: async () => ({ conversationId: 'conversation-synthetic-new' }),
-      send: async () => ({ message: null }),
+      send: input => send(input),
       onOrganizationChanged: listener => this.events.subscribe(listener),
       onInboxRefreshAfterRead: listener => this.events.subscribeCatchUp(listener),
       setActiveOrganization: orgId => this.liveEventOrganizations.push(orgId),
@@ -222,6 +224,122 @@ describe('ConversationInboxController live refresh', () => {
     expect(harness.controller.data.messages.map(entry => entry.messageId)).toEqual(['b-1']);
     harness.controller.unmount();
     expect(harness.liveEventOrganizations).toEqual([ORG_A, ORG_B, null]);
+  });
+
+  it.each([
+    ['membership denial', () => Object.assign(new Error('You are not a member of the organization "org-synthetic-a"'), { name: 'OrgMembershipRequiredError' })],
+    ['HTTP 403', () => new Error('Cloud org messaging request failed (403)')],
+  ] as const)('clears denied org message state and ignores a send completion after %s', async (_case, createDenial) => {
+    // risk: permissions; a definitive membership denial must hide cached bodies and local sends immediately
+    const initial = [message('inbox-synthetic-1', 'conversation-synthetic-direct', ORG_A, SENDER, [RECEIVER], 'Synthetic cached body', '2026-12-05T10:00:00.000Z')];
+    const denial = createDenial();
+    let inboxReads = 0;
+    const gateway = new SyntheticInboxGateway(async orgId => {
+      if (orgId !== ORG_A) return { messages: [] };
+      inboxReads++;
+      if (inboxReads === 1) return { messages: initial };
+      throw denial;
+    });
+    const sendReply = new DeferredReply<{ message: unknown }>();
+    const harness = new ConversationInboxHarness(gateway, () => sendReply.promise);
+    await harness.mountWithInitialInbox();
+    const peopleBeforeDenial = harness.controller.data.people.map(person => person.userId);
+    harness.store.openThread('conversation-synthetic-direct');
+    harness.controller.dataState.addSent(message('local-synthetic-before-denial', 'conversation-synthetic-direct', ORG_A, RECEIVER, [SENDER], 'Synthetic local body', '2026-12-05T10:01:00.000Z'));
+    const pendingSend = harness.controller.send('Synthetic pending body');
+    await vi.waitFor(() => expect(harness.controller.state.sending).toBe(true));
+
+    await harness.controller.refresh();
+    expect(harness.controller.data.org).toBe(ORG_A);
+    expect(harness.controller.data.messages).toEqual([]);
+    expect(harness.controller.data.localSent).toEqual([]);
+    expect(harness.controller.data.requests).toEqual([]);
+    expect(harness.controller.data.people.map(person => person.userId)).toEqual(peopleBeforeDenial);
+
+    sendReply.resolve({ message: message('local-synthetic-after-denial', 'conversation-synthetic-direct', ORG_A, RECEIVER, [SENDER], 'Synthetic stale send body', '2026-12-05T10:02:00.000Z') });
+    await pendingSend;
+    expect(harness.controller.data.localSent).toEqual([]);
+    expect(threadMessageIds(harness.controller, 'conversation-synthetic-direct')).toEqual([]);
+    harness.controller.unmount();
+  });
+
+  it('keeps last-good inbox and local-send bodies on a transient read failure', async () => {
+    // risk: data accuracy; a network outage must not be mistaken for loss of org access
+    const initial = [message('inbox-synthetic-1', 'conversation-synthetic-direct', ORG_A, SENDER, [RECEIVER], 'Synthetic cached body', '2026-12-05T10:00:00.000Z')];
+    const sent = message('local-synthetic-1', 'conversation-synthetic-direct', ORG_A, RECEIVER, [SENDER], 'Synthetic sent body', '2026-12-05T10:01:00.000Z');
+    let failInbox = false;
+    const gateway = new SyntheticInboxGateway(async orgId => {
+      if (orgId !== ORG_A) return { messages: [] };
+      if (failInbox) throw new Error('synthetic temporary transport failure');
+      return { messages: initial };
+    });
+    const harness = new ConversationInboxHarness(gateway, async () => ({ message: sent }));
+    await harness.mountWithInitialInbox();
+    harness.store.openThread('conversation-synthetic-direct');
+    await harness.controller.send('Synthetic sent body');
+    failInbox = true;
+
+    await harness.controller.refresh();
+
+    expect(harness.controller.data.messages.map(entry => entry.messageId)).toEqual(['inbox-synthetic-1']);
+    expect(harness.controller.data.localSent.map(entry => entry.messageId)).toEqual(['local-synthetic-1']);
+    expect(threadMessageIds(harness.controller, 'conversation-synthetic-direct')).toEqual(['inbox-synthetic-1', 'local-synthetic-1']);
+    harness.controller.unmount();
+  });
+
+  it('does not let a stale denial from an earlier read clear the same org after a newer success', async () => {
+    // risk: authorization race; only the latest inbox read may revoke the visible org snapshot
+    const initial = [message('inbox-synthetic-old', 'conversation-synthetic-direct', ORG_A, SENDER, [RECEIVER], 'Synthetic old body', '2026-12-05T10:00:00.000Z')];
+    const latest = [message('inbox-synthetic-new', 'conversation-synthetic-direct', ORG_A, SENDER, [RECEIVER], 'Synthetic latest body', '2026-12-05T10:02:00.000Z')];
+    const delayedDenial = new DeferredReply<unknown>();
+    let inboxReads = 0;
+    const gateway = new SyntheticInboxGateway(async orgId => {
+      if (orgId !== ORG_A) return { messages: [] };
+      inboxReads++;
+      if (inboxReads === 1) return { messages: initial };
+      if (inboxReads === 2) return delayedDenial.promise;
+      return { messages: latest };
+    });
+    const harness = new ConversationInboxHarness(gateway);
+    await harness.mountWithInitialInbox();
+    const staleRefresh = harness.controller.refresh();
+    await vi.waitFor(() => expect(inboxReads).toBe(2));
+    await harness.controller.refresh();
+    expect(harness.controller.data.messages.map(entry => entry.messageId)).toEqual(['inbox-synthetic-new']);
+
+    delayedDenial.reject(Object.assign(new Error('Cloud org messaging request failed (403)'), { status: 403 }));
+    await staleRefresh;
+
+    expect(harness.controller.data.org).toBe(ORG_A);
+    expect(harness.controller.data.messages.map(entry => entry.messageId)).toEqual(['inbox-synthetic-new']);
+    expect(harness.controller.data.problems).toEqual([]);
+    harness.controller.unmount();
+  });
+
+  it('does not let a stale old-org denial clear the newly selected org', async () => {
+    // risk: tenant isolation; a denial for an old org must never clear the current org's inbox
+    const oldOrgMessage = message('inbox-synthetic-a', 'conversation-synthetic-a', ORG_A, SENDER, [RECEIVER], 'Synthetic A body', '2026-12-05T10:00:00.000Z');
+    const newOrgMessage = message('inbox-synthetic-b', 'conversation-synthetic-b', ORG_B, SENDER, [RECEIVER], 'Synthetic B body', '2026-12-05T10:01:00.000Z');
+    const delayedDenial = new DeferredReply<unknown>();
+    let orgAReads = 0;
+    const gateway = new SyntheticInboxGateway(async orgId => {
+      if (orgId === ORG_B) return { messages: [newOrgMessage] };
+      orgAReads++;
+      return orgAReads === 1 ? { messages: [oldOrgMessage] } : delayedDenial.promise;
+    });
+    const harness = new ConversationInboxHarness(gateway);
+    await harness.mountWithInitialInbox();
+    const staleRefresh = harness.controller.refresh();
+    await vi.waitFor(() => expect(orgAReads).toBe(2));
+    harness.controller.switchOrg(ORG_B);
+    await vi.waitFor(() => expect(harness.controller.data.messages.map(entry => entry.messageId)).toEqual(['inbox-synthetic-b']));
+
+    delayedDenial.reject(Object.assign(new Error('Could not list Sulla Cloud organizations (403)'), { status: 403 }));
+    await staleRefresh;
+
+    expect(harness.controller.data.org).toBe(ORG_B);
+    expect(harness.controller.data.messages.map(entry => entry.messageId)).toEqual(['inbox-synthetic-b']);
+    harness.controller.unmount();
   });
 
   it('recovers from a failed refresh on later activity and removes the subscription on unmount', async () => {
