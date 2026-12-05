@@ -55,7 +55,10 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
       // List all accounts for this integration this agent may know about
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
-      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
+      const metadataOptions = { strict: account_type === 'website', agentContext: this.executionContext };
+      const accounts = await this.websiteAccounts.visibleAccounts(
+        service, account_type, await service.getAccounts(account_type, metadataOptions), agentId, this.executionContext,
+      );
       const catalogProperties = catalogEntry.properties ?? [];
       const secretKeys = new Set(catalogProperties.filter(p => p.type === 'password').map(p => p.key));
 
@@ -77,8 +80,8 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
       for (const acct of accounts) {
         const humanWebsiteLogin = this.websiteAccounts.isHumanWebsiteLogin(account_type, acct);
-        const status = await service.getConnectionStatus(account_type, acct.account_id);
-        const formValues = await service.getFormValues(account_type, acct.account_id);
+        const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
+        const formValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
 
         // Build a map of property key -> stored value
         const storedValues: Record<string, string> = {};
