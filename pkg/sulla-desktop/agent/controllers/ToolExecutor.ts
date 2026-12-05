@@ -244,7 +244,7 @@ export class ToolExecutor {
           const toolActivity = new TurnToolActivity(state.metadata);
           toolActivity.started(toolRunId, toolName);
           const result = await Promise.resolve()
-            .then(() => this.invokeTool(tool, args, state))
+            .then(() => this.websiteContexts.invokeTool(tool, args, state))
             .finally(() => toolActivity.finished(toolRunId));
           // Long-running tools (scrape, LLM-heavy sub-calls) can take a
           // while — bump activity on return so the watchdog doesn't
@@ -302,13 +302,6 @@ export class ToolExecutor {
     }
 
     return results;
-  }
-
-  private async invokeTool(tool: Pick<BaseTool, 'invoke'>, args: unknown, state: BaseThreadState): Promise<ToolResult> {
-    if (tool instanceof BaseTool && tool.metadata.category === 'vault' && !tool.executionContext) {
-      tool.executionContext = await this.websiteContexts.issueForTool(tool.name, args, state.metadata, state.metadata.options?.abort?.signal);
-    }
-    return tool.invoke(args, state);
   }
 
   /**
@@ -408,7 +401,7 @@ export class ToolExecutor {
         args,
         started,
         outcome: Promise.resolve()
-          .then(() => this.invokeTool(tool, args, state))
+          .then(() => this.websiteContexts.invokeTool(tool, args, state))
           .then((result: ToolResult) => ({ result }))
           .catch((err: any) => ({ error: err?.message || String(err) }))
           .finally(() => toolActivity.finished(toolRunId)),

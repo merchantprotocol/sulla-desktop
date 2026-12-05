@@ -12,6 +12,19 @@ const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMeta
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(), wakeView: vi.fn(), getWebContents: vi.fn() }));
 
+vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
+vi.mock('../../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: vi.fn() }) }));
+vi.mock('../../../database/RedisClient', () => ({ redisClient: { get: async() => null } }));
+vi.mock('../../../database/models/WorkflowPendingCompletionModel', () => ({
+  WorkflowPendingCompletionModel: { findPending: async() => [] },
+}));
+vi.mock('../../../database/models/WorkflowCheckpointModel', () => ({
+  WorkflowCheckpointModel: { saveCheckpoint: async() => undefined },
+}));
+vi.mock('../../../database/models/WorkflowExecutionModel', () => ({
+  WorkflowExecutionModel: { acquireLease: async() => ({}), renewHeartbeat: async() => ({}), settle: async() => true },
+}));
+
 vi.mock('electron', () => {
   const app = { on: vi.fn(), isPackaged: false, getPath: vi.fn(() => '/tmp') };
   const safeStorage = { isEncryptionAvailable: vi.fn(() => true), decryptString: vi.fn(), encryptString: vi.fn() };
@@ -38,6 +51,9 @@ vi.mock('../../../../vault-broker', () => ({
   },
 }));
 
+import { PlaybookController } from '../../../controllers/PlaybookController';
+import { ToolRegistry, toolRegistry } from '../../../tools/registry';
+import type { WorkflowPlaybookState } from '../../../workflow/types';
 import { getIntegrationService, IntegrationService } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
@@ -627,6 +643,85 @@ describe('agent logins saved with vault/create_password (A13)', () => {
       expect(broker.integrationMetadata).not.toHaveBeenCalled();
     } finally {
       approval.mockRestore();
+    }
+  });
+
+  it('scopes a native workflow vault tool call and fails closed if the issuer is unavailable (R8-01)', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const { service } = wire(store);
+    await createPassword({ title: 'Workflow creator login', username: USERNAME, password: PASSWORD, url: WEBSITE_URL });
+    const accountId = store.rows[0].integration_ref!.slice('website/'.length);
+    expect((await service.getAccounts('website')).map(account => account.account_id)).toEqual([accountId]);
+
+    const toolName = 'vault_list';
+    const nodeId = 'website-list';
+    const registry = new ToolRegistry();
+    registry.registerManifests(integrationsToolManifests.filter(entry => entry.name === toolName));
+    const runAs = async(agentId: string) => {
+      const now = new Date().toISOString();
+      const activeWorkflow: WorkflowPlaybookState = {
+        workflowId: 'synthetic-workflow', executionId: 'synthetic-execution',
+        definition: {
+          id: 'synthetic-workflow', name: 'Synthetic workflow', description: '', version: 1,
+          createdAt: now, updatedAt: now, edges: [],
+          nodes: [{
+            id: nodeId, type: 'workflow', position: { x: 0, y: 0 },
+            data: { label: 'List logins', category: 'agent', subtype: 'tool-call', config: { toolName } },
+          }],
+        },
+        status: 'running', currentNodeIds: [nodeId], completedNodeIds: [], nodeOutputs: {}, startedAt: now,
+      };
+      const state = {
+        messages: [],
+        metadata: { ...graphMetadata(agentId), wsChannel: 'unrelated-transport', activeWorkflow, options: {} },
+      };
+      const controller = new PlaybookController<typeof state>({
+        execute: async(state) => state, getEntryPoint: () => 'input_handler', getNode: () => undefined,
+      });
+      const completed = await controller.processWorkflowPlaybook(state);
+      const receipt = (completed.metadata as typeof state.metadata & {
+        lastCompletedWorkflow: { outcome: string; nodeResults: Array<{ nodeId: string; result: string }> };
+      }).lastCompletedWorkflow;
+      expect(receipt).toMatchObject({ outcome: 'completed' });
+      return receipt.nodeResults.find(result => result.nodeId === nodeId)?.result;
+    };
+    const approval = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
+    const load = vi.spyOn(toolRegistry, 'createTool').mockImplementation(name => registry.createTool(name));
+    try {
+      broker.integrationMetadata.mockClear();
+      broker.issueLocalBrokerContext.mockReset().mockImplementation(async({ agentId }) => fixtureContext(agentId));
+      const allowed = await runAs(CREATOR_AGENT_ID);
+      expect(allowed).toContain(accountId);
+      expect(allowed).not.toContain(USERNAME);
+      expect(allowed).not.toContain(PASSWORD);
+      expect(broker.issueLocalBrokerContext).toHaveBeenLastCalledWith(expect.objectContaining({
+        agentId: CREATOR_AGENT_ID,
+        threadId: CREATOR_AGENT_ID,
+        credentialScope: { integration_id: 'website' },
+      }));
+      expect(await runAs(OTHER_AGENT_ID)).not.toContain(accountId);
+
+      // A narrower context bound before dispatch must not be replaced by the creator's.
+      load.mockImplementationOnce(async name => {
+        const worker = await registry.createTool(name);
+        worker.executionContext = { ...fixtureContext(CREATOR_AGENT_ID), credential_scope: {
+          integration_id: 'website', account_id: 'another-account',
+        } };
+        return worker;
+      });
+      broker.issueLocalBrokerContext.mockClear();
+      expect(await runAs(CREATOR_AGENT_ID)).not.toContain(accountId);
+      expect(broker.issueLocalBrokerContext).not.toHaveBeenCalled();
+
+      broker.issueLocalBrokerContext.mockRejectedValueOnce(new Error('Synthetic context issuer unavailable'));
+      broker.integrationMetadataForAgent.mockClear();
+      expect(await runAs(CREATOR_AGENT_ID)).toContain('Unable to list website credentials');
+      expect(broker.integrationMetadataForAgent).not.toHaveBeenCalled();
+      expect(broker.integrationMetadata).not.toHaveBeenCalled();
+    } finally {
+      approval.mockRestore();
+      load.mockRestore();
+      broker.issueLocalBrokerContext.mockReset();
     }
   });
 
@@ -1618,7 +1713,8 @@ describe('agent website login review fixes (#3246)', () => {
     for (const edit of [{ mode: 'only_me' as const }, { mode: 'agents' as const, level: 'metadata' as const }]) {
       await console.save(created.itemId, edit);
       const chosen = await byOrigin();
-      const reason = edit.mode === 'only_me' ? 'not_found' : 'policy_denied';
+      // The agent-scoped broker hides rows that no longer grant autofill.
+      const reason = 'not_found';
       expect(chosen.result.result).toMatchObject({ filled: false, reason });
       expect(chosen.tab.filledFields).toEqual({ username: '', password: '' });
       expect((await byAccount()).result.result).toMatchObject({ filled: false, reason });
