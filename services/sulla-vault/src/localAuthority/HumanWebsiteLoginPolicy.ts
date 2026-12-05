@@ -29,10 +29,6 @@ export class HumanWebsiteLoginPolicy {
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
     const candidatePolicy = candidate as Record<string, unknown>;
     const policy = { ...candidatePolicy };
-    // Schema compatibility: old policies omitted `agents`, whose schema
-    // semantics are the same as an empty allow-list. A present malformed
-    // value must still fail closed.
-    if (!Object.hasOwn(candidatePolicy, 'agents')) policy.agents = [];
     if ((policy.mode !== 'agents' && policy.mode !== 'only_me') ||
         (policy.level !== 'metadata' && policy.level !== 'autofill' && policy.level !== 'full') ||
         !Array.isArray(policy.agents) || !policy.agents.every(agent => typeof agent === 'string' && /^[A-Za-z0-9_.:-]{1,80}$/.test(agent)) ||

@@ -1608,16 +1608,27 @@ export class BrowserTabViewManager {
    * same window-open policy, console forwarding, and a guard so a popup can
    * never outlive the app window it belongs to.
    */
-  private configurePopupWindow(popup: Electron.BrowserWindow, url: string, ownerForPopup: () => Electron.BrowserWindow | null): void {
-    console.log(`[BrowserTabView] popup window opened url=${ url }`);
+  private configurePopupWindow(
+    popup: Electron.BrowserWindow,
+    url: string,
+    ownerForPopup: () => Electron.BrowserWindow | null,
+    inheritsCredentialSensitivity = false,
+  ): void {
+    const popupGuard = CredentialFilledDocumentGuard.forWebContents(popup.webContents);
+    if (inheritsCredentialSensitivity) popupGuard.markCredentialFilled();
+    if (!popupGuard.isCredentialFillTainted()) console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
     popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler());
     popup.webContents.on('did-create-window', (nested, details) => {
-      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup);
+      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, popupGuard.isCredentialFillTainted());
     });
 
     popup.webContents.on('console-message', (event) => {
-      console.log(`[BrowserTabView:popup@${ event.lineNumber }] [${ event.level }] ${ event.message }`);
+      if (popupGuard.isCredentialFillTainted()) {
+        console.log('[BrowserTabView] credential-filled-popup-console-event-suppressed');
+      } else {
+        console.log(`[BrowserTabView:popup@${ event.lineNumber }] [${ event.level }] ${ event.message }`);
+      }
     });
 
     const closePopup = () => {
@@ -1648,7 +1659,9 @@ export class BrowserTabViewManager {
     // session/handlers the tab views use so nested popups behave too.
     wc.on('did-create-window', (popup, details) => {
       const owner = currentOwner();
-      if (owner) this.configurePopupWindow(popup, details.url, currentOwner);
+      if (owner) this.configurePopupWindow(
+        popup, details.url, currentOwner, CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted(),
+      );
     });
 
     const sendState = () => {

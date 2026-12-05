@@ -68,7 +68,7 @@ export class IntegrationAccountService {
   ): Promise<import('../contracts.js').BrokerIntegrationMetadataResponse> {
     this.host.requireBrokerIdentity(callerId, token);
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
-        (accountId !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(accountId))) {
+        (accountId !== undefined && (typeof accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)))) {
       throw new LocalVaultError('invalid_operation', 400, 'Agent metadata reference is invalid.');
     }
     // Agent-scoped discovery is limited to the two surfaces that authorize per agent inside
@@ -76,6 +76,20 @@ export class IntegrationAccountService {
     if (!(integrationId === 'clerk' && accountId === 'default') && integrationId !== 'website') {
       throw new LocalVaultError('invalid_operation', 400, 'Agent metadata is available only for the Clerk default account and website logins.');
     }
+    const rawScope = claims?.credential_scope as unknown;
+    if (!rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope)) {
+      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
+    }
+    const scope = rawScope as BrokerClaims['credential_scope'] | undefined;
+    if (!scope || scope.integration_id !== integrationId ||
+        Object.keys(scope).some(key => key !== 'integration_id' && key !== 'account_id') ||
+        (Object.hasOwn(scope, 'account_id') && (typeof scope.account_id !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(scope.account_id)))) {
+      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
+    }
+    if (scope.account_id && accountId !== undefined && accountId !== scope.account_id) {
+      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
+    }
+    const effectiveAccountId = scope.account_id ?? accountId;
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
     if (claims?.sub !== keys.userId || typeof claims?.agent_id !== 'string' ||
@@ -83,18 +97,20 @@ export class IntegrationAccountService {
       throw new LocalVaultError('invalid_caller_identity', 403, 'Clerk metadata requires verified agent claims for the unlocked principal.');
     }
     this.host.requireGeneration(generation);
-    return this.readIntegrationMetadata(integrationId, accountId, claims.agent_id);
+    return this.readIntegrationMetadata(integrationId, effectiveAccountId, claims.agent_id, scope);
   }
 
   private async readIntegrationMetadata(
-    integrationId: string, accountFilter?: string, requestingAgentId?: string,
+    integrationId: string, accountFilter?: string, requestingAgentId?: string, credentialScope?: BrokerClaims['credential_scope'],
   ): Promise<import('../contracts.js').BrokerIntegrationMetadataResponse> {
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId)) {
       throw new LocalVaultError('invalid_operation', 400, 'Integration identifier is invalid');
     }
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
-    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string | null; item_type?: string }>([keys.userId, integrationId, accountFilter ?? null]);
+    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string | null; item_type?: string }>([
+      keys.userId, integrationId, accountFilter ?? null, credentialScope?.integration_id ?? null, credentialScope?.account_id ?? null,
+    ]);
     this.host.requireGeneration(generation);
     const active = await this.host.localStore.findActiveAccount<{ active_account_id: string | null }>(keys.userId, integrationId);
     this.host.requireGeneration(generation);
@@ -124,9 +140,8 @@ export class IntegrationAccountService {
       ? configuredActive
       : fallbackIds[0];
     const accountEntries = await Promise.all(decrypted.map(async({ item, plaintext }) => {
-      const humanLogin = integrationId === 'website' && item.integration_ref === null &&
-        item.collection_id === null && item.item_type === 'login';
-      if (humanLogin) {
+      const humanLogin = integrationId === 'website' && item.collection_id === null && item.item_type === 'login' && item.created_by_agent !== true;
+      if (humanLogin && item.integration_ref === null) {
         // Generic integration metadata is shared with settings and older
         // callers; it must never carry unscoped human item metadata to tools.
         if (!requestingAgentId) return null;
@@ -147,6 +162,18 @@ export class IntegrationAccountService {
       if (!accountId) return null;
       if (integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(accountId)) return null;
       if (!item.integration_ref) return null;
+      if (humanLogin) {
+        if (!requestingAgentId) return null;
+        const listLevel = this.humanWebsiteLoginPolicy.levelForListingFromCopies(item.agent_policy, plaintext.agentPolicy, requestingAgentId);
+        const databasePolicy = this.humanWebsiteLoginPolicy.parse(item.agent_policy);
+        const encryptedPolicy = this.humanWebsiteLoginPolicy.parse(plaintext.agentPolicy);
+        if ((listLevel !== 'autofill' && listLevel !== 'full') || databasePolicy?.askFirst || encryptedPolicy?.askFirst) return null;
+        try {
+          return this.humanWebsiteLoginProjector.project(item, plaintext, activeAccountId, requestingAgentId) ?? null;
+        } catch {
+          return null;
+        }
+      }
       // A linked website login limited to named agents is visible only to those agents;
       // a malformed allow-list fails closed. Empty means every agent (Vault policy rule).
       if (integrationId === 'website' && requestingAgentId) {
@@ -167,13 +194,16 @@ export class IntegrationAccountService {
       }
       const sourceProperties = plaintext.integration?.properties ?? {};
       const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
+      // Website login titles and integration properties can contain user-chosen text or stale
+      // credential copies. Agent-facing metadata always uses a fixed label instead.
+      if (integrationId === 'website') properties.account_label = 'Saved login';
       const explicitStatus = properties.connection_status?.toLowerCase();
       const hasCredential = Object.entries(sourceProperties)
         .some(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0);
       const credentialRequired = Object.keys(sourceProperties).some(name => CREDENTIAL_PROPERTY_PATTERN.test(name));
       return {
         accountId,
-        label: properties.account_label || accountId,
+        label: integrationId === 'website' ? 'Saved login' : properties.account_label || accountId,
         connected: explicitStatus ? ['connected', 'true'].includes(explicitStatus) : hasCredential,
         credentialRequired,
         active: accountId === activeAccountId,
@@ -191,8 +221,10 @@ export class IntegrationAccountService {
     const accounts = accountEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
     this.host.requireGeneration(generation);
     // A scoped caller never learns an active account it cannot see.
-    const visibleActive = !requestingAgentId || accounts.some(account => account.accountId === activeAccountId) ? activeAccountId : undefined;
-    return { integrationId, activeAccountId: visibleActive, accounts: requestingAgentId && !visibleActive ? accounts.map(account => ({ ...account, active: false })) : accounts };
+    const visibleActive = typeof activeAccountId === 'string' && accounts.some(account => account.accountId === activeAccountId)
+      ? activeAccountId
+      : undefined;
+    return { integrationId, activeAccountId: visibleActive, accounts: visibleActive ? accounts : accounts.map(account => ({ ...account, active: false })) };
   }
 
   /** A website login whose agents property names specific agents (or is malformed, so fails closed). */

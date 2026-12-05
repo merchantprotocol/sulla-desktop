@@ -56,17 +56,22 @@ export class WebsiteLoginFillService {
       const generation = this.host.generation;
       const humanItem = input.humanItem === true;
       const humanItemId = humanItem ? this.websiteLoginMetadata.humanItemIdFromAccountId(accountId) : null;
-      if (humanItem && (!humanItemId || this.websiteLoginMetadata.accountIdForHumanItem(humanItemId) !== accountId)) {
+      const linkedHumanRef = humanItem && !humanItemId ? `website/${ accountId }` : null;
+      if (humanItem && humanItemId && this.websiteLoginMetadata.accountIdForHumanItem(humanItemId) !== accountId) {
         throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
       }
       const result = humanItemId
         ? await this.host.itemRepository.findOwnedHumanWebsiteLogin<ItemRow>([humanItemId, keys.userId])
-        : await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([keys.userId, `website/${ accountId }`]);
+        : linkedHumanRef
+          ? await this.host.itemRepository.findOwnedLinkedHumanWebsiteLogin<ItemRow>([keys.userId, linkedHumanRef])
+          : await this.host.itemRepository.findOwnedIntegrationCredential<ItemRow>([keys.userId, `website/${ accountId }`]);
       const row = result.rows[0];
       if (!row || row.owner_user_id !== keys.userId || row.collection_id ||
-          (humanItem && (row.id.toLowerCase() !== humanItemId || row.item_type !== 'login' || row.integration_ref !== null))) {
+          (humanItem && (row.item_type !== 'login' ||
+            (humanItemId ? row.id.toLowerCase() !== humanItemId || row.integration_ref !== null : row.integration_ref !== linkedHumanRef)))) {
         throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
       }
+      const humanSavedLogin = humanItem || (row.item_type === 'login' && row.created_by_agent !== true);
 
       let item: VaultItemPlaintext | undefined;
       let plaintextText = '';
@@ -81,14 +86,20 @@ export class WebsiteLoginFillService {
         item = JSON.parse(plaintextText) as VaultItemPlaintext;
         plaintextText = '';
 
-        if (humanItem) {
+        if (humanSavedLogin) {
           const agentId = input.agentId?.trim() ?? '';
           if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId)) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
           const allowedLevel = this.humanWebsiteLoginPolicy.levelForFillFromCopies(row.agent_policy, item.agentPolicy, agentId, input.tabOrigin);
-          const origins = this.websiteLoginMetadata.originsFromItemUris(item.uris);
-          if (item.type !== 'login' || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
+          const linkedUrl = item.integration?.integrationId === 'website' && typeof item.integration.properties?.website_url === 'string'
+            ? item.integration.properties.website_url
+            : undefined;
+          const origins = [...this.websiteLoginMetadata.originsFromItemUris(item.uris),
+            ...(linkedUrl ? [linkedUrl] : [])];
+          const linkedReferenceMatches = !row.integration_ref ||
+            (item.integration?.integrationId === 'website' && item.integration.accountId === accountId && row.integration_ref === `website/${ accountId }`);
+          if (item.type !== 'login' || !linkedReferenceMatches || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
               !origins.some(origin => this.websiteLoginMetadata.matchesHumanLoginSite(origin, input.tabOrigin))) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }

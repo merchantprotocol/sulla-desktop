@@ -105,7 +105,7 @@ export class IntegrationService {
     const activeAccount = typeof activeAccountId === 'string'
       ? metadata.accounts.find(account => account.accountId === activeAccountId)
       : undefined;
-    if (typeof activeAccountId === 'string' && activeAccountId &&
+    if (typeof activeAccountId === 'string' && activeAccountId && activeAccount?.accountId === activeAccountId &&
         !this.isHumanWebsiteAccount(integrationId, activeAccountId, activeAccount?.humanItem === true)) {
       return activeAccountId;
     }

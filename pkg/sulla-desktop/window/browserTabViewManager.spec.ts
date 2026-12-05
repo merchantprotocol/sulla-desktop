@@ -25,10 +25,12 @@ import { BrowserTabCdpIpc } from '../main/startup/BrowserTabCdpIpc';
 import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } from '../main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
+import { CredentialFilledDocumentGuard } from '../main/browserTabs/CredentialFilledDocumentGuard';
 import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
 import { WindowOverlayLayers } from './WindowOverlayLayers';
+import Logging from '@pkg/utils/logging';
 
 const ownerWindow = (id: number) => ({
   id,
@@ -157,6 +159,52 @@ describe('BrowserTabViewManager window ownership', () => {
     expect(manager.destroyView).toHaveBeenCalledWith('owned');
     expect(manager.destroyView).not.toHaveBeenCalledWith('handoff');
     expect(manager.focusedTabIds.has(owner.id)).toBe(false);
+  });
+
+  it('propagates credential sensitivity into nested popups and suppresses their URL and console logs (N13)', () => {
+    const owner = ownerWindow(45);
+    const parentContents = new EventEmitter() as any;
+    parentContents.ipc = new EventEmitter();
+    parentContents.setWindowOpenHandler = vi.fn();
+    const parentView = { webContents: parentContents };
+    const manager = managerWith('credential-tab', parentView, owner);
+    const parentGuard = CredentialFilledDocumentGuard.forWebContents(parentContents);
+    parentGuard.markCredentialFilled();
+    (manager as any).attachListeners('credential-tab', parentView);
+
+    const popupFor = () => {
+      const webContents = new EventEmitter() as any;
+      webContents.setWindowOpenHandler = vi.fn();
+      const popup = {
+        webContents,
+        isDestroyed: () => false,
+        close: vi.fn(),
+        focus: vi.fn(),
+        once: vi.fn(),
+      };
+      return popup as any;
+    };
+    const firstPopup = popupFor();
+    const secretUrl = 'https://id.example.test/oauth?token=synthetic-secret-marker';
+    const log = vi.spyOn(Logging.sulla, 'log');
+    try {
+      parentContents.emit('did-create-window', firstPopup, { url: secretUrl });
+      expect(CredentialFilledDocumentGuard.forWebContents(firstPopup.webContents).isCredentialFillTainted()).toBe(true);
+      firstPopup.webContents.emit('console-message', { lineNumber: 9, level: 'error', message: 'synthetic-secret-marker' });
+
+      const nestedPopup = popupFor();
+      firstPopup.webContents.emit('did-create-window', nestedPopup, { url: secretUrl });
+      expect(CredentialFilledDocumentGuard.forWebContents(nestedPopup.webContents).isCredentialFillTainted()).toBe(true);
+      nestedPopup.webContents.emit('console-message', { lineNumber: 10, level: 'error', message: 'nested synthetic-secret-marker' });
+
+      expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic-secret-marker');
+      expect(log.mock.calls.map(([message]) => message)).toEqual([
+        '[BrowserTabView] credential-filled-popup-console-event-suppressed',
+        '[BrowserTabView] credential-filled-popup-console-event-suppressed',
+      ]);
+    } finally {
+      log.mockRestore();
+    }
   });
 });
 

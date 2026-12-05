@@ -18,6 +18,12 @@ export class GetFormValuesWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
+    if (result.bridge.isCredentialFilledDocument()) {
+      return {
+        successBoolean: false,
+        responseString: `[${ result.assetId }] Form values are unavailable on a vault-filled page.`,
+      };
+    }
     try {
       const values = await result.bridge.getFormValues();
       const entries = Object.entries(values);

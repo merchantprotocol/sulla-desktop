@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { EventEmitter } from 'node:events';
+import { webcrypto } from 'node:crypto';
+import { TextDecoder, TextEncoder } from 'node:util';
 import { createContext, runInContext, type Context } from 'node:vm';
 
 import { parseHTML } from 'linkedom';
@@ -71,6 +73,10 @@ class SyntheticWebContents extends EventEmitter {
     this.window.window = this.window;
     this.window.document = this.document;
     Object.defineProperty(this.window, 'location', { configurable: true, value: this.currentUrl });
+    this.window.crypto = webcrypto;
+    this.window.atob = globalThis.atob;
+    this.window.TextDecoder = TextDecoder;
+    this.window.TextEncoder = TextEncoder;
     this.window.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
     let currentTime = 0;
     this.window.performance = { now: () => ++currentTime };
@@ -80,8 +86,30 @@ class SyntheticWebContents extends EventEmitter {
     this.window.clearInterval = () => undefined;
     this.window.console = console;
     this.context = createContext(this.window);
+    const mutationObservers: Array<{ callback: (records: unknown[]) => void; filter?: string[] }> = [];
+    this.window.MutationObserver = class {
+      constructor(private readonly callback: (records: unknown[]) => void) {}
+      observe(_target: unknown, options: { attributeFilter?: string[] } = {}): void {
+        mutationObservers.push({ callback: this.callback, filter: options.attributeFilter });
+      }
+      disconnect(): void {}
+    };
     for (const input of Array.from(this.document.querySelectorAll('input')) as any[]) {
       input.getClientRects = () => [{ width: 120, height: 24 }];
+      const setAttribute = input.setAttribute.bind(input);
+      let recursiveCredentialWrites = 0;
+      input.setAttribute = (name: string, value: string) => {
+        const oldValue = input.getAttribute(name);
+        if (name === 'data-sulla-credential-field' && ++recursiveCredentialWrites > 32) {
+          throw new Error('synthetic observer recurrence cap reached');
+        }
+        setAttribute(name, value);
+        for (const observer of mutationObservers) {
+          if (!observer.filter || observer.filter.includes(name)) {
+            observer.callback([{ attributeName: name, oldValue, target: input }]);
+          }
+        }
+      };
     }
     runInContext(buildGuestBridgeScript(), this.context);
   }
@@ -128,6 +156,22 @@ class SyntheticFillBroker {
   }
 }
 
+class SyntheticEncryptedFillBroker {
+  async prepareWebsiteLoginFill(_accountId: string, publicJwk: JsonWebKey): Promise<any> {
+    const rsaKey = await webcrypto.subtle.importKey('jwk', publicJwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
+    const aesKey = await webcrypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+    const rawAesKey = await webcrypto.subtle.exportKey('raw', aesKey);
+    const iv = webcrypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = await webcrypto.subtle.encrypt(
+      { name: 'AES-GCM', iv }, aesKey,
+      new TextEncoder().encode(JSON.stringify({ username: SYNTHETIC_USERNAME, password: SYNTHETIC_PASSWORD })),
+    );
+    const encryptedKey = await webcrypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, rawAesKey);
+    const encode = (value: ArrayBuffer | Uint8Array) => Buffer.from(value).toString('base64url');
+    return { version: 1, encryptedKey: encode(encryptedKey), iv: encode(iv), ciphertext: encode(ciphertext), accountNameSafe: true };
+  }
+}
+
 function createHandler(webContents: SyntheticWebContents, broker: SyntheticFillBroker): WebsiteLoginAutofillHandler {
   const tabs = {
     getWebContents: (tabId: string) => tabId === TAB_ID ? webContents : null,
@@ -154,7 +198,23 @@ function createHandler(webContents: SyntheticWebContents, broker: SyntheticFillB
 }
 
 function createBridge(webContents: SyntheticWebContents): GuestBridge {
-  return new GuestBridge(webContents as any, TAB_ID, { capture: vi.fn() } as any, vi.fn() as any);
+  return new GuestBridge(webContents as any, TAB_ID, {
+    capture: vi.fn(async(contents: SyntheticWebContents) => ({
+      metadata: { fieldsRedacted: Boolean(contents.document.querySelector('[data-sulla-field-redaction]')) },
+    })),
+  } as any, vi.fn() as any);
+}
+
+async function withinDeadline<T>(operation: Promise<T>, ms = 2_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error('same-tab operation exceeded its deadline')), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer!);
+  }
 }
 
 function setToolState(worker: { setState: (state: unknown) => void }): void {
@@ -216,13 +276,56 @@ describe('credential-filled browser tool egress', () => {
     expect(outputs).not.toContain(SYNTHETIC_PASSWORD);
     expect(outputs).not.toContain(SYNTHETIC_USERNAME);
     expect(outputs).not.toContain(SYNTHETIC_OTHER_FIELD);
-    expect(form.responseString).toContain('[hidden]');
+    expect(form.successBoolean).toBe(false);
+    expect(form.responseString).toContain('Form values are unavailable on a vault-filled page.');
     expect(html).toContain('value="[hidden]"');
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_PASSWORD);
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_USERNAME);
     expect(reader?.title).not.toContain(SYNTHETIC_USERNAME);
     expect(evalJs.responseString).toContain('blocked for a document filled by the vault');
     expect(evalJs.successBoolean).toBe(false);
+  });
+
+  // risk: sign-in — the page-key fill must not starve the same renderer's bridge or expose fields.
+  it('keeps an HTTPS tab responsive after fill and refuses form-value reads immediately', async() => {
+    webContents = new SyntheticWebContents('https://example.test/login');
+    tabViewSlot.webContents = webContents;
+    bridge = createBridge(webContents);
+    bridgeSlot.bridge = bridge;
+
+    const result = await withinDeadline(createHandler(webContents, new SyntheticEncryptedFillBroker() as any).handle({
+      accountId: 'synthetic-account-id', tabId: TAB_ID, agentId: 'qa-agent', origin: 'https://example.test',
+    }));
+    expect(result).toMatchObject({ allowed: true, filled: true });
+
+    const username = webContents.document.querySelector('#username');
+    const credentialAttributeWrites: string[] = [];
+    const originalSetAttribute = username.setAttribute.bind(username);
+    username.setAttribute = (name: string, value: string) => {
+      if (name === 'data-sulla-credential-field') credentialAttributeWrites.push(value);
+      return originalSetAttribute(name, value);
+    };
+    await withinDeadline(bridge.exec('window.sullaBridge.markCredentialField("@field-username")'));
+    await withinDeadline(bridge.exec('window.sullaBridge.markCredentialField("@field-username")'));
+    expect(credentialAttributeWrites).toEqual([]);
+
+    const snapshot = await withinDeadline(callWorker(new GetPageSnapshotWorker(), { mode: 'dehydrated' }));
+    const text = await withinDeadline(callWorker(new GetPageTextWorker(), {}));
+    const markdown = await withinDeadline(bridge.getActionableMarkdown());
+    const buttonHandle = markdown.match(/\*\*(@btn-[^*]+)\*\*/)![1];
+    const click = await withinDeadline(callWorker(new ClickElementWorker(), { handle: buttonHandle }));
+    const screenshot = await withinDeadline(bridge.captureScreenshot());
+    const form = await withinDeadline(callWorker(new GetFormValuesWorker(), {}));
+
+    const safeResults = JSON.stringify({ snapshot, text, click, screenshot, form });
+    expect(safeResults).not.toContain(SYNTHETIC_USERNAME);
+    expect(safeResults).not.toContain(SYNTHETIC_PASSWORD);
+    expect(snapshot.responseString).toContain('[hidden]');
+    expect(text.responseString).not.toContain(SYNTHETIC_USERNAME);
+    expect(text.responseString).not.toContain(SYNTHETIC_PASSWORD);
+    expect(click.successBoolean).toBe(true);
+    expect(screenshot?.metadata).toMatchObject({ fieldsRedacted: true });
+    expect(form).toMatchObject({ successBoolean: false, responseString: expect.stringContaining('Form values are unavailable on a vault-filled page.') });
   });
 
   // risk: sign-in — arbitrary page code before fill could install a value-capturing listener.

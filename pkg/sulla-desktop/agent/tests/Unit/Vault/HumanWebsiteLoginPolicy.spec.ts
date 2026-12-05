@@ -27,11 +27,16 @@ describe('human website-login routing policy', () => {
     expect(access.levelForListingFromCopies(proposed, held, 'qa-agent')).toBe('none');
   });
 
-  it('normalizes an absent agent list but rejects a present malformed list', () => {
+  it('fails closed for a missing agent list and rejects a present malformed list', () => {
     const legacy = { mode: 'agents', level: 'autofill', sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
 
-    expect(access.levelForListing(legacy, 'qa-agent')).toBe('autofill');
+    expect(access.levelForListing(legacy, 'qa-agent')).toBe('none');
     expect(access.levelForListing({ ...legacy, agents: 'qa-agent' }, 'qa-agent')).toBe('none');
+  });
+
+  it('fails closed when a human-item policy is missing its level', () => {
+    const missingLevel = { mode: 'agents', agents: [], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
+    expect(access.levelForListing(missingLevel, 'qa-agent')).toBe('none');
   });
 
   it('never lets a saved HTTPS origin downgrade to HTTP, while allowing an upgrade', () => {
@@ -106,7 +111,7 @@ describe('human website-login routing policy', () => {
 
     const activeSecret = 'current-password-marker';
     const historicalSecret = 'rotated-secret-marker-804a';
-    expect(account(`${ 'x'.repeat(118) }${ activeSecret }`, [])?.properties.account_label).toBe('Website login');
-    expect(account(`old ${ historicalSecret }`, [historicalSecret])?.properties.account_label).toBe('Website login');
+    expect(account(`${ 'x'.repeat(118) }${ activeSecret }`, [])?.properties.account_label).toBe('Saved login');
+    expect(account(`old ${ historicalSecret }`, [historicalSecret])?.properties.account_label).toBe('Saved login');
   });
 });

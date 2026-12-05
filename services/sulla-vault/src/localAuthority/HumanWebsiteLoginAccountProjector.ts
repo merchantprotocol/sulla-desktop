@@ -24,9 +24,19 @@ export class HumanWebsiteLoginAccountProjector {
     activeAccountId?: string,
     requestingAgentId?: string,
   ): BrokerIntegrationMetadataResponse['accounts'][number] | null {
-    const accountId = this.websiteLoginMetadata.accountIdForHumanItem(item.id);
-    const origins = this.websiteLoginMetadata.originsFromItemUris(plaintext.uris);
-    if (!accountId || !origins.length) return null;
+    const linkedAccountId = typeof item.integration_ref === 'string' && item.integration_ref.startsWith('website/')
+      ? item.integration_ref.slice('website/'.length)
+      : '';
+    const accountId = linkedAccountId || this.websiteLoginMetadata.accountIdForHumanItem(item.id);
+    const integrationUrl = plaintext.integration?.integrationId === 'website'
+      ? plaintext.integration.properties?.website_url
+      : undefined;
+    const integrationOrigin = typeof integrationUrl === 'string' ? this.websiteLoginMetadata.originFrom(integrationUrl) : null;
+    const origins = [...new Set([
+      ...this.websiteLoginMetadata.originsFromItemUris(plaintext.uris),
+      ...(integrationOrigin ? [integrationOrigin] : []),
+    ])];
+    if (!accountId || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId) || !origins.length) return null;
 
     const policy = requestingAgentId
       ? this.humanWebsiteLoginPolicy.scopedPolicyFromCopies(item.agent_policy, plaintext.agentPolicy, requestingAgentId)
@@ -35,7 +45,7 @@ export class HumanWebsiteLoginAccountProjector {
     const username = BrokerCredentialFields.credentialField(plaintext, 'username') ?? '';
     const password = BrokerCredentialFields.credentialField(plaintext, 'password') ?? '';
     const properties: Record<string, string> = {
-      account_label: this.safeLabel(plaintext.name, plaintext, accountId),
+      account_label: 'Saved login',
       website_url: origins[0],
       website_urls: JSON.stringify(origins),
       agent_policy: policy ? JSON.stringify(policy) : 'null',
@@ -55,34 +65,4 @@ export class HumanWebsiteLoginAccountProjector {
     };
   }
 
-  private safeLabel(value: unknown, item: VaultItemPlaintext, accountId: string): string {
-    const normalize = (text: string) => text.replace(/\s+/g, ' ').trim().toLowerCase();
-    const untruncatedLabel = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
-    const normalized = normalize(untruncatedLabel);
-    // Present-but-unreadable secret containers cannot be checked, so the title is never trusted (fail closed).
-    if (!this.secretContainersReadable(item)) return 'Website login';
-    const history = Array.isArray(item.passwordHistory) ? item.passwordHistory : [];
-    const sensitiveValues = [
-      BrokerCredentialFields.credentialField(item, 'username'),
-      BrokerCredentialFields.credentialField(item, 'password'),
-      ...history.map(entry => (entry && typeof entry === 'object' ? (entry as { password?: unknown }).password : undefined)),
-      item.totp,
-      item.notes,
-      ...(Array.isArray(item.fields) ? item.fields : []).map(field => field?.value),
-      ...(Array.isArray(item.customFields) ? item.customFields : []).map(field => field?.value),
-    ].filter((secret): secret is string => typeof secret === 'string' && !!secret.trim());
-    if (!untruncatedLabel || normalized === accountId.toLowerCase() || untruncatedLabel.includes('@') ||
-        sensitiveValues.some(secret => normalized.includes(normalize(secret)))) return 'Website login';
-    return untruncatedLabel.slice(0, 120);
-  }
-
-  private secretContainersReadable(item: VaultItemPlaintext): boolean {
-    const readableList = (value: unknown, key: string) => value === undefined || value === null ||
-      (Array.isArray(value) && value.every(entry => entry !== null && typeof entry === 'object' &&
-        ((entry as Record<string, unknown>)[key] === undefined || typeof (entry as Record<string, unknown>)[key] === 'string')));
-    const optionalString = (value: unknown) => value === undefined || value === null || typeof value === 'string';
-    return readableList(item.passwordHistory, 'password') && readableList(item.fields, 'value') &&
-      readableList(item.customFields, 'value') && optionalString(item.totp) && optionalString(item.notes) &&
-      optionalString(item.username) && optionalString(item.password);
-  }
 }

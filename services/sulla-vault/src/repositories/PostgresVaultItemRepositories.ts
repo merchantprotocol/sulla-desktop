@@ -75,7 +75,8 @@ export class PostgresVaultItemRepository {
   }
 
   findOwnedIntegrationCredential<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
-    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision
+    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,item_type,integration_ref,
+           EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created') AS created_by_agent
          FROM items
          WHERE owner_user_id=$1 AND integration_ref=$2 AND deleted_at IS NULL LIMIT 1`, values);
   }
@@ -86,6 +87,16 @@ export class PostgresVaultItemRepository {
          FROM items
          WHERE id=$1 AND owner_user_id=$2 AND collection_id IS NULL AND deleted_at IS NULL
            AND item_type='login' AND integration_ref IS NULL
+           AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created')
+         LIMIT 1`, values);
+  }
+
+  /** The Desktop fill path for a human-owned linked Login; agent-created rows never qualify. */
+  findOwnedLinkedHumanWebsiteLogin<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
+    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,item_type,integration_ref
+         FROM items
+         WHERE owner_user_id=$1 AND integration_ref=$2 AND collection_id IS NULL AND deleted_at IS NULL
+           AND item_type='login'
            AND NOT EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created')
          LIMIT 1`, values);
   }
@@ -105,12 +116,16 @@ export class PostgresVaultItemRepository {
   }
 
   listIntegrationMetadata<T extends QueryResultRow = QueryResultRow>(values: unknown[], client: Queryable = this.db): Promise<QueryResult<T>> {
-    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,integration_ref,item_type,updated_at
+    return client.query<T>(`SELECT id,owner_user_id,collection_id,ciphertext,encrypted_item_key,agent_policy,revision,integration_ref,item_type,updated_at,
+           EXISTS (SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created') AS created_by_agent
          FROM items
         WHERE owner_user_id=$1 AND collection_id IS NULL AND deleted_at IS NULL
           AND (split_part(integration_ref,'/',1)=$2 OR ($2='website' AND integration_ref IS NULL AND item_type='login'))
           AND ($3::text IS NULL OR split_part(integration_ref,'/',2)=$3 OR
             ($2='website' AND integration_ref IS NULL AND item_type='login' AND ('item-' || id::text)=$3))
+          AND ($4::text IS NULL OR $2=$4)
+          AND ($5::text IS NULL OR split_part(integration_ref,'/',2)=$5 OR
+            ($2='website' AND integration_ref IS NULL AND item_type='login' AND ('item-' || id::text)=$5))
           AND (integration_ref IS NOT NULL OR NOT EXISTS (
             SELECT 1 FROM audit_log a WHERE a.item_id=items.id AND a.action='agent_vault_item_created'
           ))

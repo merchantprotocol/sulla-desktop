@@ -44,6 +44,7 @@ export interface ItemRow {
   collection_id:          string | null;
   item_type?:             string;
   integration_ref?:       string | null;
+  created_by_agent?:      boolean;
   updated_at?:            Date | string;
   ciphertext:             EncryptedEnvelope;
   encrypted_item_key:     EncryptedEnvelope;

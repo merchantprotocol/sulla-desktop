@@ -4,13 +4,15 @@
 
 import { runInNewContext } from 'node:vm';
 import { webcrypto } from 'node:crypto';
-import { TextDecoder } from 'node:util';
+import { EventEmitter } from 'node:events';
+import { TextDecoder, TextEncoder } from 'node:util';
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn() }));
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(), wakeView: vi.fn(), getWebContents: vi.fn() }));
+const browserBridgeSlot = vi.hoisted(() => ({ bridge: null as any }));
 
 vi.mock('electron', () => {
   const app = { on: vi.fn(), isPackaged: false, getPath: vi.fn(() => '/tmp') };
@@ -24,6 +26,10 @@ vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(),
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => viewManager } }));
 vi.mock('@pkg/agent/services/ExtensionService', () => ({
   getExtensionService: () => ({ initialize: async() => undefined, getExtensionIntegrations: () => [] }),
+}));
+vi.mock('../../../tools/browser/resolve_bridge', () => ({
+  resolveBridge: async(assetId: string) => ({ bridge: browserBridgeSlot.bridge, assetId }),
+  isBridgeResolved: (result: unknown) => !!result && typeof result === 'object' && 'bridge' in result,
 }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../../vault-broker', () => ({
@@ -50,6 +56,11 @@ import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/
 import type { LocalAuthorityHost } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityHost';
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 import { LegacyVaultAuthorityDriver, LegacyVaultDatabase } from '../../Support/LegacyVaultHarness';
+import { GuestBridge } from '../../../../main/browserTabs/GuestBridge';
+import { GetPageSnapshotWorker } from '../../../tools/browser/snapshot';
+import { GetPageTextWorker } from '../../../tools/browser/text';
+import { ClickElementWorker } from '../../../tools/browser/click';
+import { GetFormValuesWorker } from '../../../tools/browser/form';
 
 const HUMAN_USERNAME = 'synthetic-human-website-login-user-marker';
 const HUMAN_PASSWORD = 'synthetic-human-website-login-password-marker-unique-8d3c1a';
@@ -189,13 +200,16 @@ function policy(overrides: Partial<LoginPolicy> = {}): LoginPolicy {
   };
 }
 
-function login(name: string, agentPolicy: LoginPolicy, folder?: string): VaultItemPlaintext {
+function login(name: string, agentPolicy: LoginPolicy, folder?: string, linkedAccountId?: string): VaultItemPlaintext {
   return {
     type: 'login',
     name,
     username: HUMAN_USERNAME,
     password: HUMAN_PASSWORD,
     uris: [{ uri: SITE_URL }],
+    ...(linkedAccountId ? { integration: { integrationId: 'website', accountId: linkedAccountId, properties: {
+      website_url: SITE_URL, account_label: name, username: HUMAN_USERNAME, password: HUMAN_PASSWORD,
+    } } } : {}),
     ...(folder ? { folder } : {}),
     agentPolicy,
   };
@@ -208,8 +222,11 @@ function graphMetadata(agentId: string): Record<string, string> {
 /** The verified broker context chatCompletionsServer issues for every vault tool call in an agent session. */
 let vaultOwnerId = '';
 
-function agentContext(agentId: string): Record<string, string> {
-  return { sub: vaultOwnerId, agent_id: agentId, pod_id: 'desktop:' + agentId, thread_id: agentId };
+function agentContext(agentId: string): Record<string, any> {
+  return {
+    sub: vaultOwnerId, agent_id: agentId, pod_id: 'desktop:' + agentId, thread_id: agentId,
+    credential_scope: { integration_id: 'website' },
+  };
 }
 
 function agentClaims(agentId: string) {
@@ -232,8 +249,8 @@ function wire() {
   };
 }
 
-async function saveLogin(name: string, agentPolicy = policy(), folder?: string) {
-  const saved = await fixture.save(login(name, agentPolicy, folder));
+async function saveLogin(name: string, agentPolicy = policy(), folder?: string, linkedAccountId?: string) {
+  const saved = await fixture.save(login(name, agentPolicy, folder, linkedAccountId));
   return { ...saved, accountId: 'item-' + saved.id };
 }
 
@@ -270,8 +287,10 @@ class SyntheticTabViewManager {
   readonly scripts: string[] = [];
   readonly isolatedScripts: string[] = [];
   readonly filledFields = { username: '', password: '' };
+  continueClicked = false;
   private readonly isolatedForm: SyntheticIsolatedLoginForm;
   private readonly pageWindow: Record<string, any>;
+  private readonly webContents: any;
 
   constructor(private readonly url: string) {
     const location = new URL(url);
@@ -295,27 +314,59 @@ class SyntheticTabViewManager {
           if (handle === 'password') this.filledFields.password = value;
           return true;
         },
+        getActionableMarkdown: () => '# Page — Sign in\n## Buttons\n- **@btn-continue** "Continue" (enabled)',
+        getPageText: (redactAllFields: boolean) => redactAllFields
+          ? 'Email: [hidden]\nPassword: [hidden]\nContinue'
+          : `Email: ${ this.filledFields.username }\nPassword: ${ this.filledFields.password }\nContinue`,
+        click: (handle: string) => {
+          if (handle !== '@btn-continue') return false;
+          this.continueClicked = true;
+          return true;
+        },
+        getFormValues: () => ({ email: this.filledFields.username, password: this.filledFields.password }),
+      },
+      __sulla: {
+        dehydrate: (options: { redactAllFields?: boolean }) => ({
+          tree: JSON.stringify({ fields: options.redactAllFields
+            ? [{ name: 'email', value: '[hidden]' }, { name: 'password', value: '[hidden]' }]
+            : [{ name: 'email', value: this.filledFields.username }, { name: 'password', value: this.filledFields.password }] }),
+        }),
       },
     };
+    this.webContents = Object.assign(new EventEmitter(), {
+      id: 42,
+      getURL: () => this.url,
+      mainFrame: { origin: location.origin },
+      executeJavaScript: async(code: string) => runInNewContext(code, { window: this.pageWindow, TextDecoder, TextEncoder, URL }),
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
+        this.isolatedScripts.push(scripts[0]?.code ?? '');
+        return this.isolatedForm.run(scripts[0]?.code ?? '');
+      },
+    });
   }
 
   currentUrl(): string { return this.url; }
   wakeView(_tabId: string): void {}
 
   getWebContents(_tabId: string) {
-    return {
-      getURL: () => this.url,
-      mainFrame: { origin: new URL(this.url).origin },
-      executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
-        this.isolatedScripts.push(scripts[0].code);
-        return this.isolatedForm.run(scripts[0].code);
-      },
-    };
+    return this.webContents;
   }
 
   async executeJavaScript(_tabId: string, script: string): Promise<unknown> {
     this.scripts.push(script);
-    return runInNewContext(script, { window: this.pageWindow, TextDecoder, URL });
+    return this.webContents.executeJavaScript(script);
+  }
+}
+
+async function withinDeadline<T>(operation: Promise<T>, ms = 2_000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error('synthetic browser operation exceeded its deadline')), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer!);
   }
 }
 
@@ -456,6 +507,7 @@ afterEach(() => {
   expect(captured).not.toContain(HUMAN_USERNAME);
   restoreConsole.forEach(restore => restore());
   restoreConsole = [];
+  browserBridgeSlot.bridge = null;
   for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
 });
 
@@ -479,20 +531,21 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(metadata.accounts).toHaveLength(1);
     expect(metadata.accounts[0]).toMatchObject({
       accountId: saved.accountId,
-      label: itemName,
+      label: 'Saved login',
       humanItem: true,
     });
     assertNoCredentials(metadata);
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(listed.responseString).toContain(itemName);
+    expect(listed.responseString).toContain(saved.accountId);
     expect(listed.responseString).toContain(SITE_ORIGIN);
     expect(listed.responseString).toContain('account_id: ' + saved.accountId);
     expect(listed.responseString).not.toContain(HUMAN_USERNAME);
     expect(listed.responseString).not.toContain(HUMAN_PASSWORD);
     expect(listed.responseString).not.toContain('Bitwarden imported QA login');
 
-    const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
+    const tabs = new SyntheticTabViewManager(SITE_URL);
+    const fill = await new TestVaultAutofillWorker(wired.service, tabs, new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
     expect(fill.result).toMatchObject({ filled: true, origin: SITE_ORIGIN });
     expect(fill.responseString).not.toContain(HUMAN_PASSWORD);
@@ -500,8 +553,33 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(fill.tabs.scripts.length).toBeGreaterThanOrEqual(2);
     expect(fill.tabs.isolatedScripts).toHaveLength(0);
 
+    // Same filled renderer must keep serving the agent's browser bridge; values remain redacted.
+    const assetId = `synthetic-tab-${ assetSequence }`;
+    browserBridgeSlot.bridge = new GuestBridge(tabs.getWebContents(assetId) as any, assetId, {
+      capture: vi.fn(async() => ({ metadata: {} })),
+    } as any, vi.fn() as any);
+    const snapshotWorker = new GetPageSnapshotWorker();
+    snapshotWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
+    const snapshot = await withinDeadline((snapshotWorker as any)._validatedCall({ assetId, mode: 'dehydrated' }));
+    const textWorker = new GetPageTextWorker();
+    textWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
+    const text = await withinDeadline((textWorker as any)._validatedCall({ assetId }));
+    const clickWorker = new ClickElementWorker();
+    clickWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
+    const click = await withinDeadline((clickWorker as any)._validatedCall({ assetId, handle: '@btn-continue' }));
+    const formWorker = new GetFormValuesWorker();
+    formWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
+    const form = await withinDeadline((formWorker as any)._validatedCall({ assetId }));
+    browserBridgeSlot.bridge = null;
+
+    expect(JSON.stringify({ snapshot, text, click, form })).not.toContain(HUMAN_USERNAME);
+    expect(JSON.stringify({ snapshot, text, click, form })).not.toContain(HUMAN_PASSWORD);
+    expect(snapshot.responseString).toContain('[hidden]');
+    expect(click.successBoolean).toBe(true);
+    expect(tabs.continueClicked).toBe(true);
+    expect(form).toMatchObject({ successBoolean: false, responseString: expect.stringContaining('Form values are unavailable on a vault-filled page.') });
+
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
-    expect(views.accounts.responseString).toContain(itemName);
     expect(views.accounts.responseString).toContain(saved.accountId);
     // vault/read_secrets never surfaces a human website login (not even masked).
     expect(views.secrets.responseString).not.toContain(saved.accountId);
@@ -513,7 +591,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     await fixture.updatePolicy(String(importedItem!.id), policy());
     const importedHandle = 'item-' + String(importedItem!.id);
     const relisted = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(relisted.responseString).toContain('Bitwarden imported QA login');
+    expect(relisted.responseString).toContain(importedHandle);
     expect(relisted.responseString).toContain('account_id: ' + importedHandle);
     assertNoCredentials(relisted);
     const importedFill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
@@ -529,7 +607,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const wired = wire();
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(listed.responseString).toContain(itemName);
+    expect(listed.responseString).toContain(saved.accountId);
     expect(listed.responseString).toContain(SITE_ORIGIN);
     expect(listed.responseString).toContain('account_id: ' + saved.accountId);
 
@@ -539,7 +617,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
-    expect(views.accounts.responseString).toContain(itemName);
+    expect(views.accounts.responseString).toContain(saved.accountId);
     assertNoCredentials(listed);
     assertNoCredentials(fill.toolResponse);
     assertNoCredentials(views.accounts);
@@ -555,7 +633,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(metadata.accounts.some(account => account.accountId === saved.accountId)).toBe(false);
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(listed.responseString).not.toContain(itemName);
+    expect(listed.responseString).not.toContain(saved.accountId);
 
     const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
@@ -563,7 +641,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
-    expect(views.accounts.responseString).not.toContain(itemName);
+    expect(views.accounts.responseString).not.toContain(saved.accountId);
     assertNoCredentials(views.accounts);
     assertNoCredentials(views.secrets);
   });
@@ -574,7 +652,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const wired = wire();
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(listed.responseString).not.toContain(itemName);
+    expect(listed.responseString).not.toContain(saved.accountId);
     const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
     expect(fill.result).toMatchObject({ filled: false });
@@ -585,27 +663,67 @@ describe.sequential('human-created website Login agent access with real vault cr
     assertNoCredentials(views.secrets);
   });
 
+  it('refuses linked human website Logins when the effective policy is not an autofill grant (N11)', async() => {
+    const wired = wire();
+    const cases: Array<{ id: string; policy: LoginPolicy; missingDatabaseField?: 'agents' | 'level' }> = [
+      { id: 'linked-metadata-only', policy: policy({ level: 'metadata' }) },
+      { id: 'linked-named-other', policy: policy({ agents: [OTHER_AGENT_ID] }) },
+      { id: 'linked-expired', policy: policy({ expiresAt: '2000-01-01T00:00:00.000Z' }) },
+      { id: 'linked-missing-agents', policy: policy(), missingDatabaseField: 'agents' },
+      { id: 'linked-missing-level', policy: policy(), missingDatabaseField: 'level' },
+    ];
+
+    for (const { id, policy: itemPolicy, missingDatabaseField } of cases) {
+      const saved = await saveLogin(`Synthetic ${ id }`, itemPolicy, undefined, id);
+      if (missingDatabaseField) {
+        // Simulate a legacy/corrupt persisted policy copy without touching item ciphertext or secrets.
+        const stored = await fixture.database.db.query<{ agent_policy: Record<string, unknown> }>(
+          'SELECT agent_policy FROM items WHERE id=$1', [saved.id],
+        );
+        const databasePolicy = { ...stored.rows[0].agent_policy };
+        delete databasePolicy[missingDatabaseField];
+        await fixture.database.db.query('UPDATE items SET agent_policy=$1 WHERE id=$2', [JSON.stringify(databasePolicy), saved.id]);
+      }
+
+      const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(
+        BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', id,
+      ));
+      expect(metadata.accounts.some(account => account.accountId === id)).toBe(false);
+      assertNoCredentials(metadata);
+
+      const fill = await new TestVaultAutofillWorker(
+        wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill),
+      ).fill(CREATOR_AGENT_ID, id, SITE_URL);
+      expect(fill.result).toMatchObject({ filled: false });
+      expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
+      await expect(wired.fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
+        accountId: id, humanItem: true, publicKey: {}, tabOrigin: SITE_ORIGIN, agentId: CREATOR_AGENT_ID,
+      })).rejects.toMatchObject({ code: 'policy_denied' });
+      assertNoCredentials(fill.toolResponse);
+    }
+  });
+
   it('enforces the named-agent allow-list for both list and autofill', async() => {
     const itemName = 'Human allow-listed QA login';
     const saved = await saveLogin(itemName, policy({ agents: [CREATOR_AGENT_ID] }));
     const wired = wire();
 
     const allowedList = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(allowedList.responseString).toContain(itemName);
+    expect(allowedList.responseString).toContain(saved.accountId);
     const allowedFill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
     expect(allowedFill.result).toMatchObject({ filled: true });
     expect(allowedFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
     const otherList = recorder.record(await new TestVaultListWorker(wired.service).list(OTHER_AGENT_ID));
-    expect(otherList.responseString).not.toContain(itemName);
+    expect(otherList.responseString).not.toContain(saved.accountId);
     const otherFill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(OTHER_AGENT_ID, saved.accountId, SITE_URL);
     expect(otherFill.result).toMatchObject({ filled: false });
     expect(otherFill.tabs.filledFields).toEqual({ username: '', password: '' });
 
     const views = await agentCredentialViews(OTHER_AGENT_ID);
-    expect(views.accounts.responseString).not.toContain(itemName);
+    expect(views.accounts.responseString).not.toContain(saved.accountId);
     assertNoCredentials(allowedList);
     assertNoCredentials(allowedFill.toolResponse);
     assertNoCredentials(otherList);
@@ -619,7 +737,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const saved = await saveLogin(itemName, policy());
     const wired = wire();
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(listed.responseString).toContain(itemName);
+    expect(listed.responseString).toContain(saved.accountId);
 
     for (const url of ['https://unrelated.example.test/login', 'https://qa.example.test.evil.test/login']) {
       const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(url), new SyntheticWebsiteLoginFillBroker(wired.fill))
@@ -642,7 +760,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(snapshot.accounts.some(account => account.accountId === saved.accountId)).toBe(true);
     assertNoCredentials(snapshot);
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
-    expect(views.accounts.responseString).toContain(itemName);
+    expect(views.accounts.responseString).toContain(saved.accountId);
 
     await fixture.lock();
     expect(fixture.authority.status().unlocked).toBe(false);
@@ -686,14 +804,14 @@ describe.sequential('human-created website Login agent access with real vault cr
     const wired = wire();
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(listed.responseString).not.toContain(itemName);
+    expect(listed.responseString).not.toContain(saved.accountId);
     const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
     expect(fill.result).toMatchObject({ filled: false });
     expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
-    expect(views.accounts.responseString).not.toContain(itemName);
+    expect(views.accounts.responseString).not.toContain(saved.accountId);
     assertNoCredentials(listed);
     assertNoCredentials(fill.toolResponse);
     assertNoCredentials(views.accounts);
@@ -706,7 +824,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const wired = wire();
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect(listed.responseString).toContain(itemName);
+    expect(listed.responseString).toContain(saved.accountId);
     await fixture.updatePolicy(saved.id, policy({ mode: 'only_me', level: 'metadata' }));
 
     const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
@@ -730,7 +848,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(authorityError).toMatchObject({ code: 'policy_denied' });
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
-    expect(views.accounts.responseString).not.toContain(itemName);
+    expect(views.accounts.responseString).not.toContain(saved.accountId);
     assertNoCredentials(listed);
     assertNoCredentials(fill.toolResponse);
     assertNoCredentials(views.accounts);
