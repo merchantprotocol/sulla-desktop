@@ -38,7 +38,7 @@ export class ConversationServerViewBuilder {
     private readonly profileSummary: ConversationServerProfileSummary = new ConversationServerProfileSummary(),
   ) {}
 
-  /** Names for the selected server: org directory first, then the signed-in profile, never a raw id. */
+  /** Names for the selected server: usable org directory, exact-org membership fallback, then profile. */
   names(state: ConversationServersState, extra: readonly ConversationNamedPerson[]): ConversationMemberNames {
     return new ConversationMemberNames().add(state.people).add(extra);
   }

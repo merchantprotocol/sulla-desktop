@@ -6,13 +6,26 @@
 export interface ConversationNamedPerson { userId: string; displayName?: string; role?: string }
 
 /**
- * Resolves the name shown for a member. Sources are added best-first (org directory, membership names,
- * the signed-in profile); a later source never overwrites an earlier real name. A value that is empty or
- * only repeats the user id is not a name, so the UI falls back to "Member" instead of showing a raw id.
+ * Resolves the name shown for a member. Precedence is a usable directory displayName/name, then the
+ * current-org membership name keyed by exact userId, then the signed-in profile. A later source never
+ * overwrites an earlier real name; email, blank values and id-shaped values resolve to neutral "Member".
  */
 export class ConversationMemberNames {
   static readonly FALLBACK = 'Member';
+  private static readonly UUID_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+  private static readonly HEX_ID_NAME = /^[0-9a-f]{16,}$/iu;
+  private static readonly OPAQUE_AUTH_ID_NAME = /^(?:user|org)_[a-z0-9_-]{16,}$/iu;
+  private static readonly EMAIL_NAME = /@/u;
   private readonly names = new Map<string, string>();
+
+  /** Only a real name may be displayed: never an id-shaped value, email, or blank value. */
+  static usableName(userId: string, value: unknown): string | undefined {
+    const name = typeof value === 'string' ? value.trim() : '';
+    if (!name || name === userId.trim()
+      || this.UUID_NAME.test(name) || this.HEX_ID_NAME.test(name)
+      || this.OPAQUE_AUTH_ID_NAME.test(name) || this.EMAIL_NAME.test(name)) return undefined;
+    return name;
+  }
 
   add(people: readonly ConversationNamedPerson[]): this {
     for (const person of people) {
@@ -31,8 +44,6 @@ export class ConversationMemberNames {
   toMap(): ReadonlyMap<string, string> { return new Map(this.names); }
 
   private clean(userId: string, value: string | undefined): string {
-    const name = (value ?? '').trim();
-    if (!name || name === userId || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(name)) return '';
-    return name;
+    return ConversationMemberNames.usableName(userId, value) ?? '';
   }
 }

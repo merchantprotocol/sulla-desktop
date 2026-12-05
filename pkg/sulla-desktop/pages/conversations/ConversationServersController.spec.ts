@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ConversationServersController } from './ConversationServersController';
 import type { ConversationChannel, ConversationServer } from './ConversationServersData';
 import type { ConversationServersIpc } from './ConversationServersIpc';
+import { ConversationChannelMessagePresentation } from './ConversationChannelMessagePresentation';
+import { ConversationServerViewBuilder } from './ConversationServerViewBuilder';
 
 const publicServer: ConversationServer = { id: 'public', name: 'Public', visibility: 'public', ownerUserId: 'owner', notificationDefault: 'all' };
 const orgServer: ConversationServer = { id: 'org', name: 'Organization', visibility: 'organization', orgId: 'org-id', ownerUserId: 'owner', notificationDefault: 'all' };
@@ -105,6 +107,121 @@ describe('ConversationServersController', () => {
       { userId: 'a', displayName: 'Ada Lovelace', role: 'owner' },
       { userId: 'b', displayName: 'Grace Hopper', role: 'member' },
     ]);
+  });
+
+  it('uses matching membership names in channel member rows when directory names are unusable', async () => {
+    // risk: privacy/data accuracy; blank/id-shaped directory values must not win over current-org member names
+    const uuid = '3f2504e0-4f89-41d3-9a0c-0305e82c3301';
+    const ipc = new FakeServersIpc();
+    ipc.directory.mockResolvedValue({ directory: { people: [
+      { userId: 'u-blank', displayName: '  ', email: 'private@example.org', hiddenProfileField: 'not displayed' },
+      { userId: uuid, displayName: uuid },
+    ] } });
+    ipc.memberships.mockResolvedValue({ memberships: [
+      { userId: 'u-blank', role: 'member', name: 'Grace Hopper' },
+      { userId: uuid, role: 'admin', name: '李小龍' },
+      { userId: 'u-missing', role: 'member', name: 'Grace Hopper' },
+    ] });
+    const controller = new ConversationServersController(ipc, creator());
+    controller.setInboxContext('inbox-org', []);
+    await settle();
+    controller.selectServer('org');
+    await vi.waitFor(() => expect(controller.state.people).toHaveLength(3));
+
+    const builder = new ConversationServerViewBuilder();
+    const side = builder.side(controller.state, orgServer, controller.channel, builder.names(controller.state, []), 'viewer');
+    if (side.kind !== 'members') throw new Error('Text channels must show the member rail.');
+    const names = side.view.groups.flatMap(group => group.members.map(member => member.displayName));
+    expect([...names].sort()).toEqual(['Grace Hopper', 'Grace Hopper', '李小龍'].sort());
+    expect(JSON.stringify(side.view)).not.toContain('private@example.org');
+    expect(JSON.stringify(side.view)).not.toContain('hiddenProfileField');
+    expect(names).not.toContain(uuid);
+
+    const message = {
+      id: 'history', seq: 1, authorUserId: 'u-blank', authorAgentId: null,
+      kind: 'text' as const, body: 'History from <@u-blank>', createdAt: '2026-12-01T10:00:00.000Z',
+    };
+    const row = new ConversationChannelMessagePresentation().timeline([message], builder.names(controller.state, []).toMap(), 'viewer')
+      .find(item => item.kind === 'message');
+    if (row?.kind !== 'message') throw new Error('The channel history message must render.');
+    expect(row.authorName).toBe('Grace Hopper');
+    expect(row.segments).toContainEqual({ kind: 'mention', userId: 'u-blank', label: '@Grace Hopper' });
+  });
+
+  it('still resolves channel members from the selected org membership when its directory read fails', async () => {
+    // risk: privacy/availability; a directory outage must use only the selected server's authorized memberships
+    const ipc = new FakeServersIpc();
+    ipc.directory.mockRejectedValue(new Error('directory unavailable'));
+    ipc.memberships.mockImplementation(async orgId => ({ memberships: [
+      { userId: 'u-grace', role: 'member', name: orgId === 'org-id' ? 'Grace Hopper' : 'Wrong org name' },
+    ] }));
+    const controller = new ConversationServersController(ipc, creator());
+    controller.setInboxContext('inbox-org', []);
+    await settle();
+    controller.selectServer('org');
+    await vi.waitFor(() => expect(controller.state.people).toHaveLength(1));
+
+    const builder = new ConversationServerViewBuilder();
+    const side = builder.side(controller.state, orgServer, controller.channel, builder.names(controller.state, []), 'viewer');
+    if (side.kind !== 'members') throw new Error('Text channels must show the member rail.');
+    expect(side.view.groups.flatMap(group => group.members.map(member => member.displayName))).toContain('Grace Hopper');
+    expect(ipc.memberships).toHaveBeenCalledWith('org-id');
+    expect(JSON.stringify(side.view)).not.toContain('Wrong org name');
+  });
+
+  it('refreshes same-org member names while the selected channel stays open', async () => {
+    // risk: data accuracy; a refreshed directory must update visible channel names without leaking stale labels
+    const controller = new ConversationServersController(new FakeServersIpc(), creator());
+    controller.setInboxContext('org-id', [{ userId: 'member', displayName: 'Old Name', role: 'member' }]);
+    await settle();
+    controller.selectServer('org');
+    await vi.waitFor(() => expect(controller.state.channels).toHaveLength(2));
+    const message = { id: 'history', seq: 1, authorUserId: 'member', authorAgentId: null, kind: 'text' as const, body: 'older', createdAt: '2026-12-01T10:00:00.000Z' };
+    const authorName = () => {
+      const row = new ConversationChannelMessagePresentation().timeline([message], new ConversationServerViewBuilder().names(controller.state, []).toMap(), 'viewer')
+        .find(item => item.kind === 'message');
+      return row?.kind === 'message' ? row.authorName : '';
+    };
+    expect(authorName()).toBe('Old Name');
+
+    controller.setInboxContext('org-id', [{ userId: 'member', displayName: 'New Name', role: 'member' }]);
+
+    expect(controller.state.channels.map(item => item.id)).toEqual(['org-general', 'org-other']);
+    expect(controller.state.people).toEqual([{ userId: 'member', displayName: 'New Name', role: 'member' }]);
+    expect(authorName()).toBe('New Name');
+  });
+
+  it('clears names on selected-org authorization denial, keeps transient last-good names, and clears same-org refreshes', async () => {
+    // risk: tenant isolation/privacy; cached names must be removed on auth loss but survive transient outages
+    const ipc = new FakeServersIpc();
+    const controller = new ConversationServersController(ipc, creator());
+    controller.setInboxContext('org-id', [{ userId: 'inbox-member', displayName: 'Inbox Name', role: 'member' }]);
+    await settle();
+    controller.selectServer('org');
+    await vi.waitFor(() => expect(controller.state.people).toEqual([{ userId: 'inbox-member', displayName: 'Inbox Name', role: 'member' }]));
+
+    // Same-org inbox refreshes synchronously update the selected org server's name map.
+    controller.setInboxContext('org-id', []);
+    expect(controller.state.people).toEqual([]);
+
+    const lastGood = [{ userId: 'server-member', displayName: 'Server Name', role: 'member' }];
+    ipc.directory.mockResolvedValue({ directory: { people: [{ userId: 'server-member', displayName: 'Server Name' }] } });
+    ipc.memberships.mockResolvedValue({ memberships: [{ userId: 'server-member', role: 'member', name: 'Server Name' }] });
+    controller.selectServer('second-org');
+    await vi.waitFor(() => expect(controller.state.people).toEqual(lastGood));
+
+    ipc.directory.mockRejectedValue(new Error("Error invoking remote method 'org-conversations:directory': Error: Server org messaging request failed (403)"));
+    await controller.load();
+    expect(controller.state.people).toEqual([]);
+
+    ipc.directory.mockResolvedValue({ directory: { people: [{ userId: 'server-member', displayName: 'Server Name' }] } });
+    await controller.load();
+    expect(controller.state.people).toEqual(lastGood);
+
+    ipc.directory.mockRejectedValue(new Error("Error invoking remote method 'org-conversations:directory': Error: Broker request timed out"));
+    ipc.memberships.mockRejectedValue(new Error("Error invoking remote method 'org-conversations:memberships': Error: Failed to fetch"));
+    await controller.load();
+    expect(controller.state.people).toEqual(lastGood);
   });
 
   it('returns to the DM home with a notice when the open server disappears', async () => {

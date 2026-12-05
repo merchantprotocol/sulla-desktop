@@ -9,6 +9,7 @@ import { DirectoryPersonNormalizer } from './DirectoryPersonNormalizer';
 import type { ConversationNamedPerson } from './ConversationMemberNames';
 import { ConversationServersData, type ConversationChannel, type ConversationServer, type ConversationServerMember, type NotificationLevel } from './ConversationServersData';
 import type { ConversationOrganization, ConversationServersIpc, ConversationUnreadRow } from './ConversationServersIpc';
+import { OrgConversationFailureClassifier } from './OrgConversationsData';
 import type { CreateConversationServerRequest } from './components/CreateConversationServerDialog.types';
 import type { ConversationServerProfileSaveOutcome } from '../../shared/conversationServerProfileContract';
 import { ConversationRoleNormalizer } from './ConversationRoleNormalizer';
@@ -57,7 +58,11 @@ export class ConversationServersController {
   private inboxPeople: readonly ConversationNamedPerson[] = [];
   private readonly roles = new ConversationRoleNormalizer();
 
-  constructor(private readonly ipc: ConversationServersIpc, private readonly channelCreator: ConversationChannelCreator) {}
+  constructor(
+    private readonly ipc: ConversationServersIpc,
+    private readonly channelCreator: ConversationChannelCreator,
+    private readonly failures: OrgConversationFailureClassifier = new OrgConversationFailureClassifier(),
+  ) {}
 
   get server(): ConversationServer | undefined { return this.state.servers.find(item => item.id === this.state.selectedServerId); }
   get channel(): ConversationChannel | undefined { return this.state.channels.find(item => item.id === this.state.selectedChannelId); }
@@ -74,7 +79,11 @@ export class ConversationServersController {
   setInboxContext(orgId: string, people: readonly ConversationNamedPerson[]): void {
     this.inboxPeople = people;
     // The first call always loads: public servers fill the rail even before (or without) an organization.
-    if (this.started && orgId === this.inboxOrgId) return;
+    if (this.started && orgId === this.inboxOrgId) {
+      // A same-org directory refresh updates the open org server's names without reloading its channels.
+      if (this.server?.orgId === orgId) this.state.people = people.map(person => ({ ...person }));
+      return;
+    }
     this.started = true;
     this.inboxOrgId = orgId;
     this.clearSelection();
@@ -107,7 +116,8 @@ export class ConversationServersController {
       if (loadId !== this.latestLoad || this.state.selectedServerId !== selectedServerId) return;
       const withPreferences = await Promise.all(channels.map(item => this.withPreference(selected, item)));
       if (loadId !== this.latestLoad || this.state.selectedServerId !== selectedServerId) return;
-      this.state.people = people;
+      if (selected.orgId && selected.orgId === this.inboxOrgId) this.state.people = this.inboxPeople.map(person => ({ ...person }));
+      else if (people) this.state.people = people;
       this.state.channels = withPreferences;
       this.state.members = members;
       if (!withPreferences.some(item => item.id === this.state.selectedChannelId)) {
@@ -237,24 +247,22 @@ export class ConversationServersController {
     }
   }
 
-  private async peopleFor(server: ConversationServer): Promise<ConversationNamedPerson[]> {
+  private async peopleFor(server: ConversationServer): Promise<ConversationNamedPerson[] | undefined> {
     if (!server.orgId) return [];
     if (server.orgId === this.inboxOrgId) return this.inboxPeople.map(person => ({ ...person }));
-    try {
-      const [directory, membershipResult] = await Promise.all([this.ipc.directory(server.orgId), this.ipc.memberships(server.orgId)]);
-      const memberships = membershipResult.memberships ?? [];
-      const rawPeople = (directory.directory?.people ?? []).filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object');
-      const people: ConversationNamedPerson[] = this.normalizer.withRoles(rawPeople, memberships)
-        .map(person => ({ userId: person.userId, displayName: person.displayName, role: person.role }));
-      // Membership rows carry a name too; they cover members the directory doesn't list.
-      for (const member of memberships) {
-        if (typeof member.userId !== 'string' || people.some(person => person.userId === member.userId)) continue;
-        people.push({ userId: member.userId, displayName: typeof member.name === 'string' ? member.name : undefined, role: typeof member.role === 'string' ? member.role : undefined });
-      }
-      return people;
-    } catch {
-      return [];
-    }
+    const [directory, memberships] = await Promise.all([
+      this.ipc.directory(server.orgId).then(value => ({ ok: true as const, value }), cause => ({ ok: false as const, cause })),
+      this.ipc.memberships(server.orgId).then(value => ({ ok: true as const, value }), cause => ({ ok: false as const, cause })),
+    ]);
+    if ((!directory.ok && this.failures.isAuthorizationDenied(directory.cause))
+      || (!memberships.ok && this.failures.isAuthorizationDenied(memberships.cause))) return [];
+    if (!directory.ok && !memberships.ok) return undefined;
+    const membershipRows = memberships.ok ? memberships.value.memberships ?? [] : [];
+    const rawPeople = directory.ok
+      ? (directory.value.directory?.people ?? []).filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === 'object')
+      : [];
+    return this.normalizer.withRoles(rawPeople, membershipRows)
+      .map(person => ({ userId: person.userId, displayName: person.displayName, role: person.role }));
   }
 
   private async withPreference(server: ConversationServer, item: ConversationChannel): Promise<ConversationChannel> {
