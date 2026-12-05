@@ -424,13 +424,10 @@ export class BackendGraphWebSocketService {
     }
     if (expected && (parked.job.jobId !== expected.jobId || parked.taskIndex !== expected.taskIndex)) return false;
     if (!(await this.expectedJobMessageTargetIsCurrent(threadId, messageMeta))) return false;
-    if (typeof expected?.jobId === 'string' && typeof expected.taskIndex === 'number') {
-      try {
-        await agentWaitProvider.cancel(expected.jobId, expected.taskIndex);
-      } catch (error) {
-        console.warn(`[BackendGraphWS] Failed to cancel the exact parent wait for ${ expected.jobId } task ${ expected.taskIndex }:`, (error as Error).message);
-      }
-    }
+    // The wait provider is keyed only by job/task, not the exact thread
+    // identity. A guarded wake proves which task owns this thread, but cannot
+    // prove that a scheduled slot still belongs to this wake rather than a
+    // replacement wait created after its earlier lookup. Leave it scheduled.
     if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)
         || parked.job.jobId !== messageMeta.delegatedJobId || parked.taskIndex !== messageMeta.delegatedTaskIndex)) return false;
     // The manager is blocked inside spawn_agent's own in-process wait for its
@@ -569,14 +566,9 @@ export class BackendGraphWebSocketService {
       this.orchestratorMessageFormatter.format(message, String(messageMeta.jobMessageKind ?? '')),
       { source: 'orchestrator_job_message', inputSource: 'system', ...messageMeta },
       [String(messageMeta.jobMessageId ?? ''), ...(Array.isArray(messageMeta.jobMessageIds) ? messageMeta.jobMessageIds.map(String) : [])]);
-    const expected = messageMeta.expectedJobTarget as { jobId?: unknown; taskIndex?: unknown } | undefined;
-    if (injected && typeof expected?.jobId === 'string' && typeof expected.taskIndex === 'number') {
-      try {
-        await agentWaitProvider.cancel(expected.jobId, expected.taskIndex);
-      } catch (error) {
-        console.warn(`[BackendGraphWS] Failed to cancel the exact parent wait for ${ expected.jobId } task ${ expected.taskIndex }:`, (error as Error).message);
-      }
-    }
+    // This guarded route has an exact task/thread identity, while wait
+    // cancellation is still slot-only (job/task). Do not cancel a replacement
+    // wait whose ownership cannot be proven from that weaker key.
     if (liveWaiter || Boolean((graph?.state.metadata as any)?.delegatedRunActive)) agentJobLifecycle.wake(threadId);
     return injected;
   }
@@ -3041,11 +3033,23 @@ export class BackendGraphWebSocketService {
               console.warn('[BackendGraphWS] Failed to check for stranded orchestrator messages:', (err as Error).message);
               return [];
             });
-            if (pendingJobMessages.length) {
-              const text = pendingJobMessages.map(entry => entry.message).join('\n\n');
-              console.log(`[BackendGraphWS] ${ pendingJobMessages.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
+            // Routine blocker notices use decision-fyi and an exact queued
+            // task identity. This legacy fallback only sends one generic
+            // thread batch, so keep them durable for the worker's
+            // status-aware prompt path instead of reframing them as text.
+            // Human decision/approval FYIs have a different envelope and
+            // remain on the established delivery path.
+            const blockerStatusMessages = pendingJobMessages.filter(entry =>
+              entry.messageKind === 'decision-fyi'
+                && typeof entry.jobId === 'string' && entry.jobId.length > 0
+                && Number.isInteger(entry.taskIndex)
+                && entry.message.startsWith('[Blocker update from '));
+            const messagesForOrchestrator = pendingJobMessages.filter(entry => !blockerStatusMessages.includes(entry));
+            if (messagesForOrchestrator.length) {
+              const text = messagesForOrchestrator.map(entry => entry.message).join('\n\n');
+              console.log(`[BackendGraphWS] ${ messagesForOrchestrator.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
               this.dispatchToAgent(channelId, triggerType, `[Message from orchestrator]\n${ text }`, threadId, scopedWorkflowId, overrideAgentId, inputSource, {
-                source: 'orchestrator_job_message', jobMessageIds: pendingJobMessages.map(entry => entry.id), jobMessageThreadId: threadId,
+                source: 'orchestrator_job_message', jobMessageIds: messagesForOrchestrator.map(entry => entry.id), jobMessageThreadId: threadId,
               })
                 .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up orchestrator message:', err));
             }
