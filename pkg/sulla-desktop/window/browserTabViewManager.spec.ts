@@ -10,6 +10,10 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }));
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
+vi.mock('@pkg/window', async(importOriginal) => ({
+  ...await importOriginal<typeof import('@pkg/window')>(),
+  openUrlInApp: vi.fn(),
+}));
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
@@ -31,6 +35,7 @@ import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
 import { WindowOverlayLayers } from './WindowOverlayLayers';
 import Logging from '@pkg/utils/logging';
+import { openUrlInApp } from '@pkg/window';
 
 const ownerWindow = (id: number) => ({
   id,
@@ -159,6 +164,32 @@ describe('BrowserTabViewManager window ownership', () => {
     expect(manager.destroyView).toHaveBeenCalledWith('owned');
     expect(manager.destroyView).not.toHaveBeenCalledWith('handoff');
     expect(manager.focusedTabIds.has(owner.id)).toBe(false);
+  });
+
+  it('denies new tabs and windows from a tainted opener without forwarding or logging URL detail (R5-04)', () => {
+    const owner = ownerWindow(46);
+    const webContents = Object.assign(new EventEmitter(), { ipc: new EventEmitter(), setWindowOpenHandler: vi.fn() });
+    const view = { webContents };
+    const manager = managerWith('tainted-opener', view, owner);
+    manager.ensureSession = vi.fn();
+    manager.attachListeners('tainted-opener', view);
+    const open = webContents.setWindowOpenHandler.mock.calls[0][0];
+    const url = 'https://example.test/result?token=synthetic-opener-marker';
+    const log = vi.spyOn(Logging.sulla, 'log');
+    try {
+      open({ url: 'https://example.test/normal', disposition: 'foreground-tab', features: '' });
+      expect(openUrlInApp).toHaveBeenCalledWith('https://example.test/normal');
+      vi.mocked(openUrlInApp).mockClear();
+
+      CredentialFilledDocumentGuard.forWebContents(webContents as any).markCredentialFilled();
+      for (const disposition of ['foreground-tab', 'background-tab', 'new-window']) {
+        expect(open({ url, disposition, features: '' })).toEqual({ action: 'deny' });
+      }
+      expect(openUrlInApp).not.toHaveBeenCalled();
+      expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic-opener-marker');
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('propagates credential sensitivity into nested popups and suppresses their URL and console logs (N13)', () => {

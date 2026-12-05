@@ -1543,7 +1543,9 @@ export class BrowserTabViewManager {
    * `target="_blank"` links and plain `window.open(url)` calls become Sulla
    * tabs — that is what the user expects from the embedded browser.
    *
-   * Sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
+   * After a credential fill, deny all child opens before forwarding any URL.
+   *
+   * Otherwise sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
    * `new-window`) must stay real popups. Denying them makes `window.open()`
    * return `null`, which silently breaks every popup-based federated login:
    * Google Identity Services logs "Failed to open popup window", then the
@@ -1551,8 +1553,13 @@ export class BrowserTabViewManager {
    * has no opener to postMessage the credential back to, so accounts.google.com
    * bounces through /restart → /signin/oauth → /accountchooser forever.
    */
-  private buildWindowOpenHandler() {
+  private buildWindowOpenHandler(guard: CredentialFilledDocumentGuard) {
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
+      if (guard.isCredentialFillTainted()) {
+        console.log('[BrowserTabView] credential-filled-window-open-suppressed');
+
+        return { action: 'deny' };
+      }
       if (this.isPopupRequest(details)) {
         return {
           action:                        'allow',
@@ -1618,7 +1625,7 @@ export class BrowserTabViewManager {
     if (inheritsCredentialSensitivity) popupGuard.markCredentialFilled();
     if (!popupGuard.isCredentialFillTainted()) console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
-    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler());
+    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(popupGuard));
     popup.webContents.on('did-create-window', (nested, details) => {
       if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, popupGuard.isCredentialFillTainted());
     });
@@ -1652,7 +1659,9 @@ export class BrowserTabViewManager {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    wc.setWindowOpenHandler(this.buildWindowOpenHandler());
+    const credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc);
+
+    wc.setWindowOpenHandler(this.buildWindowOpenHandler(credentialGuard));
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
@@ -1660,7 +1669,7 @@ export class BrowserTabViewManager {
     wc.on('did-create-window', (popup, details) => {
       const owner = currentOwner();
       if (owner) this.configurePopupWindow(
-        popup, details.url, currentOwner, CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted(),
+        popup, details.url, currentOwner, credentialGuard.isCredentialFillTainted(),
       );
     });
 
