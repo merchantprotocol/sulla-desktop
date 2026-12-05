@@ -397,13 +397,12 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
   }
 
   try {
-    const result = await doInitialUpdateCheck();
-
+    // Mark the check as active before handing it off; updater events can arrive before its promise settles.
     state = State.CHECKED;
 
-    return result;
+    return await doInitialUpdateCheck();
   } catch (ex) {
-    // If the initial update check fails, don't prevent application startup.
+    // If setting up the check fails, don't prevent application startup.
     state = State.ERROR;
     console.error(`Error setting up updater:`, ex);
 
@@ -417,7 +416,11 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
  * @returns Whether the update is being installed (always false).
  */
 async function doInitialUpdateCheck(): Promise<boolean> {
-  await triggerUpdateCheck();
+  triggerUpdateCheck().catch((error) => {
+    // A startup or background check failure should be visible but must not block app startup.
+    if (state !== State.DOWNLOADING && state !== State.UPDATE_PENDING) state = State.ERROR;
+    console.error('Automatic update check failed:', error);
+  });
 
   return false;
 }
@@ -431,12 +434,14 @@ async function triggerUpdateCheck() {
   }
   // A retry after a failed startup check is eligible to transition into a download.
   if (state === State.ERROR) state = State.CHECKED;
+  let shouldScheduleNext = true;
   try {
     if (state !== State.DOWNLOADING) {
       const result = await autoUpdater.checkForUpdates();
 
       if (!result) {
-        // App update is disabled (likely because the app is not packaged).
+        // The updater has no active check surface (usually an unpackaged build); preserve no-timer behavior.
+        shouldScheduleNext = false;
         return;
       }
 
@@ -452,7 +457,7 @@ async function triggerUpdateCheck() {
   } finally {
     // A transient feed or download error must not permanently disable checking.
     // Keep the selected interval if we have one; startup failures use the default.
-    if (checkSchedule.autoChecks && state !== State.UNCONFIGURED) {
+    if (shouldScheduleNext && checkSchedule.autoChecks && state !== State.UNCONFIGURED) {
       checkSchedule.scheduleNext(() => triggerUpdateCheck().catch((error) => {
         console.error('Automatic update check failed:', error);
       }));

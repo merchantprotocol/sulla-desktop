@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const updaterHarness = vi.hoisted(() => ({
   instances: [] as Array<{ emit: (event: string, ...args: unknown[]) => boolean }>,
   checkForUpdates: vi.fn(),
+  resolveCheck: undefined as ((result: unknown) => void) | undefined,
 }));
 const timerHarness = vi.hoisted(() => ({
   entries: [] as Array<{ callback: () => unknown; delay: number; active: boolean }>,
@@ -118,6 +119,7 @@ describe('updater retry control flow', () => {
     vi.resetModules();
     updaterHarness.instances.length = 0;
     updaterHarness.checkForUpdates.mockReset().mockResolvedValue({ updateInfo: { version: '2.0.0' } });
+    updaterHarness.resolveCheck = undefined;
     timerHarness.entries.length = 0;
 
     const updaterModule = await import('./index');
@@ -136,6 +138,7 @@ describe('updater retry control flow', () => {
     updaterHarness.checkForUpdates.mockRejectedValueOnce(new Error('temporary feed failure'));
 
     await expect(setupUpdate!(true)).resolves.toBe(false);
+    await Promise.resolve();
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(1);
     const [retryTimer] = timerHarness.entries.filter(timer => timer.active);
 
@@ -158,6 +161,60 @@ describe('updater retry control flow', () => {
 
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
     expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(1);
+  });
+
+  // risk: launch availability — startup setup must stay nonblocking when the feed check is unresolved.
+  it('does not wait for the startup check promise', async() => {
+    updaterHarness.checkForUpdates.mockImplementation(() => new Promise(resolve => {
+      updaterHarness.resolveCheck = resolve;
+    }));
+
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    expect(updaterHarness.resolveCheck).toBeDefined();
+  });
+
+  // risk: update lifecycle — an update/download event that races the initial check must not be overwritten by setup completion.
+  it('keeps a download active when update events arrive before the startup check settles', async() => {
+    updaterHarness.checkForUpdates.mockImplementation(() => {
+      const updater = updaterHarness.instances[0];
+
+      expect(updater).toBeDefined();
+      updater!.emit('update-available', { version: '2.0.0' });
+      updater!.emit('download-progress', { percent: 25, bytesPerSecond: 100, transferred: 25, total: 100 });
+
+      return new Promise(resolve => {
+        updaterHarness.resolveCheck = resolve;
+      });
+    });
+
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+
+    expect(updaterHarness.resolveCheck).toBeDefined();
+    updaterHarness.resolveCheck!({ updateInfo: { version: '2.0.0' } });
+    await Promise.resolve();
+
+    const [retryTimer] = timerHarness.entries.filter(timer => timer.active);
+
+    expect(retryTimer).toBeDefined();
+    retryTimer!.active = false;
+    await retryTimer!.callback();
+
+    expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  // risk: update availability — disabled or inactive updater checks must not create an automatic retry timer.
+  it('does not start or schedule automatic checks while disabled', async() => {
+    await expect(setupUpdate!(false)).resolves.toBe(false);
+    expect(updaterHarness.checkForUpdates).not.toHaveBeenCalled();
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
+  });
+
+  // risk: disabled updater — a null check result must retain the existing no-timer behavior.
+  it('does not schedule another check when the updater returns no result', async() => {
+    updaterHarness.checkForUpdates.mockResolvedValueOnce(undefined);
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
   });
 
   // risk: update recovery — a failed in-progress download must not keep the updater in DOWNLOADING and suppress the next scheduled check.
