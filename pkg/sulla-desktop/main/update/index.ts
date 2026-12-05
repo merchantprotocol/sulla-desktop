@@ -56,7 +56,7 @@ let state: State = State.UNCONFIGURED;
 /** How often to re-check; the generic feed doesn't say. */
 const DEFAULT_UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
 
-let autoUpdater: AppUpdater;
+let autoUpdater: AppUpdater | undefined;
 /** When we should check for updates next, and whether automatic checks are on. */
 const checkSchedule = new UpdateCheckSchedule();
 checkSchedule.setIntervalMs(DEFAULT_UPDATE_INTERVAL);
@@ -88,7 +88,9 @@ Electron.ipcMain.on('update-apply', () => {
  * No-op if the updater isn't configured or updates are force-disabled.
  */
 export async function installQueuedUpdate(): Promise<void> {
-  if (!autoUpdater || process.env.SULLA_FORCE_UPDATES_ENABLED) {
+  const updater = autoUpdater;
+
+  if (!updater || process.env.SULLA_FORCE_UPDATES_ENABLED) {
     console.warn('[update] installQueuedUpdate: updater not configured or disabled');
 
     return;
@@ -140,7 +142,7 @@ export async function installQueuedUpdate(): Promise<void> {
       console.info('[update] mac installer handoff');
       Electron.app.exit(0);
     } else {
-      autoUpdater.quitAndInstall(false, true);
+      updater.quitAndInstall(false, true);
     }
   }, os.platform() !== 'darwin');
 }
@@ -336,7 +338,9 @@ mainEvent.on('settings-update', (settings: Settings) => {
 
     return;
   }
-  if ((state === State.CONFIGURED || state === State.CHECKED || state === State.ERROR) && !checkSchedule.isScheduled) {
+  const canResumeFromError = state === State.ERROR && updateState.configured && autoUpdater !== undefined;
+
+  if ((state === State.CONFIGURED || state === State.CHECKED || canResumeFromError) && !checkSchedule.isScheduled) {
     // Resume after the setting was off or a prior check failed.
     state = State.CHECKED;
     doInitialUpdateCheck().catch((err) => {
@@ -350,7 +354,7 @@ mainEvent.on('settings-update', (settings: Settings) => {
 export function reconfigureUpdater(): void {
   checkSchedule.cancel();
   autoUpdater?.removeAllListeners();
-  autoUpdater = undefined as unknown as AppUpdater;
+  autoUpdater = undefined;
   macStagingPromise = undefined;
   state = State.UNCONFIGURED;
   updateState.configured = false;
@@ -387,6 +391,9 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
       throw ex;
     }
   }
+  if (!autoUpdater) {
+    return false;
+  }
   updateState.configured = true;
   window.send('update-state', updateState);
   state = State.CONFIGURED;
@@ -417,6 +424,8 @@ export default async function setupUpdate(enabled: boolean): Promise<boolean> {
 async function doInitialUpdateCheck(): Promise<boolean> {
   const updater = autoUpdater;
 
+  if (!updater || !updateState.configured) return false;
+
   triggerUpdateCheck(updater).catch((error) => {
     // A startup or background check failure should be visible but must not block app startup.
     if (updater === autoUpdater && state !== State.DOWNLOADING && state !== State.UPDATE_PENDING) state = State.ERROR;
@@ -430,7 +439,7 @@ async function doInitialUpdateCheck(): Promise<boolean> {
  * Trigger an update check, and set up the timer to re-check again later.
  */
 async function triggerUpdateCheck(updater = autoUpdater) {
-  if (updater !== autoUpdater || !checkSchedule.autoChecks) {
+  if (!updater || updater !== autoUpdater || !updateState.configured || !checkSchedule.autoChecks) {
     return;
   }
   // A retry after a failed startup check is eligible to transition into a download.
@@ -460,7 +469,7 @@ async function triggerUpdateCheck(updater = autoUpdater) {
   } finally {
     // A transient feed or download error must not permanently disable checking.
     // Keep the selected interval if we have one; startup failures use the default.
-    if (updater === autoUpdater && shouldScheduleNext && checkSchedule.autoChecks && state !== State.UNCONFIGURED) {
+    if (updater === autoUpdater && updateState.configured && shouldScheduleNext && checkSchedule.autoChecks && state !== State.UNCONFIGURED) {
       checkSchedule.scheduleNext(() => triggerUpdateCheck(updater).catch((error) => {
         console.error('Automatic update check failed:', error);
       }));

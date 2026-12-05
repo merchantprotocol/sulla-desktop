@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import fs from 'fs';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const updaterHarness = vi.hoisted(() => ({
@@ -317,6 +319,20 @@ describe('updater retry control flow', () => {
     updaterHarness.checkForUpdates.mockResolvedValueOnce(undefined);
     await expect(setupUpdate!(true)).resolves.toBe(false);
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
+  });
+
+  // risk: update configuration — a failed configuration must not start repeated checks when settings are toggled.
+  it('does not retry a configuration failure through the settings-update listener', async() => {
+    vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw new Error('temporary updater configuration failure');
+    });
+
+    await expect(setupUpdate!(true)).rejects.toThrow('temporary updater configuration failure');
+    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: false } } });
+    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: true } } });
+
+    expect(updaterHarness.checkForUpdates).not.toHaveBeenCalled();
     expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
   });
 
