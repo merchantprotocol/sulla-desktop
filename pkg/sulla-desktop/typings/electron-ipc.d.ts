@@ -15,6 +15,7 @@ import semver from 'semver';
 
 import { SnapshotDialog, SnapshotEvent } from '@pkg/main/snapshots/types';
 import type { ChatTabActivityArgs } from '@pkg/shared/ChatTabActivity';
+import type { ModeRailTooltipRequest } from '@pkg/shared/ModeRailTooltip';
 import type { TabContextMenuRequest, TabGroupPopoverChange, TabGroupPopoverRequest, TabHoverRequest } from '@pkg/shared/TabStripPopup';
 import type { UseCaseSuggestionResponse } from '@pkg/shared/useCaseSuggestions';
 import type { Direction, RecursivePartial } from '@pkg/utils/typeUtils';
@@ -79,6 +80,8 @@ export interface SullaFileReference {
  * i.e. ipcRenderer.send() -> ipcMain.on().
  */
 export interface IpcMainEvents {
+  'mode-rail-tooltip:show': (request: ModeRailTooltipRequest) => void;
+  'mode-rail-tooltip:hide': (requestId: string) => void;
   'internal-tab-view:owner-chat-ack': (acknowledgement: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationAcknowledgement) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
   'internal-tab-view:update': (tabId: string, descriptor: unknown) => void;
