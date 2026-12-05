@@ -3,20 +3,101 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-/** Stable Extension Contract v1 hook runtime. Extensions never receive vault material. */
+import { ExtensionSafeHookDispatcher } from './ExtensionSafeHookDispatcher';
+export { isValidExtensionHookPayload } from './ExtensionHookPayloadValidator';
+
+/** Stable Extension Contract v1 hook runtime. Legacy hooks never receive vault material. */
 export const EXTENSION_HOOKS = {
   before_tool_call: 'filter', after_tool_call: 'action', before_model_call: 'filter', after_model_response: 'action',
   on_user_message: 'action', on_memory_write: 'action', on_workflow_node_start: 'action', on_workflow_node_finish: 'action',
   on_agent_job_start: 'action', on_agent_job_finish: 'action',
 } as const;
+
+/** New hooks are kept out of the v1 hook list used by existing permissions/UI consumers. */
+export const ACTION_HOOKS = {
+  on_chat_message_committed: 'action', on_agent_job_terminal: 'action',
+} as const;
+export const TRANSFORM_HOOKS = {
+  workflow_input: 'filter', tool_result_for_consumer: 'filter',
+} as const;
+export const REGISTERED_EXTENSION_HOOKS = { ...EXTENSION_HOOKS, ...ACTION_HOOKS, ...TRANSFORM_HOOKS } as const;
+
+/** Existing v1 type: intentionally unchanged for existing callers. */
 export type ExtensionHookName = keyof typeof EXTENSION_HOOKS;
+export type ActionHookName = keyof typeof ACTION_HOOKS;
+export type TransformHookName = keyof typeof TRANSFORM_HOOKS;
+export type SafeExtensionHookName = ActionHookName | TransformHookName;
+export type RegisteredExtensionHookName = ExtensionHookName | SafeExtensionHookName;
+
+/**
+ * No new public event fields have been approved yet. Keep each DTO structurally empty
+ * until its owning consumer defines and approves a field allowlist.
+ */
+export type ExtensionHookPayloads = {
+  [K in SafeExtensionHookName]: Readonly<Record<string, never>>
+};
+
 export interface HookDecision<T> { value: T; denied?: boolean; reason?: string }
-export interface HookAuditEvent { extensionId: string; hook: ExtensionHookName; outcome: 'ok'|'denied'|'error'|'timeout'|'permission_denied'; durationMs: number; timestamp: number; detail?: string }
-export interface HookRegistration<T = unknown> { extensionId: string; hook: ExtensionHookName; priority?: number; timeoutMs?: number; handler: (value: Readonly<T>) => unknown | Promise<unknown> }
-export interface HookRegistryOptions { granted?: (extensionId: string, hook: ExtensionHookName) => boolean | Promise<boolean>; audit?: (event: HookAuditEvent) => void; defaultTimeoutMs?: number }
+export interface HookAuditEvent {
+  extensionId: string;
+  hook: RegisteredExtensionHookName;
+  outcome: 'ok'|'denied'|'error'|'timeout'|'permission_denied'|'schema_denied'|'invalid_payload'|'invalid_result';
+  durationMs: number;
+  timestamp: number;
+  detail?: string;
+}
+export interface HookRegistration<T = unknown> {
+  extensionId: string;
+  hook: RegisteredExtensionHookName;
+  priority?: number;
+  timeoutMs?: number;
+  handler: (value: Readonly<T>, signal?: AbortSignal, context?: SafeHookInvocationContext) => unknown | Promise<unknown>;
+}
+
+export type HookPayloadSchemaNode =
+  | { type: 'string'; maxLength?: number; values?: readonly string[]; mutable?: boolean; optional?: boolean }
+  | { type: 'number'; integer?: boolean; mutable?: boolean; optional?: boolean }
+  | { type: 'boolean'; mutable?: boolean; optional?: boolean }
+  | { type: 'null'; mutable?: boolean; optional?: boolean }
+  | { type: 'array'; items: HookPayloadSchemaNode; maxItems?: number; mutable?: boolean; optional?: boolean }
+  | { type: 'object'; fields: Readonly<Record<string, HookPayloadSchemaNode>>; mutable?: boolean; optional?: boolean };
+export interface ExtensionHookPayloadSchema {
+  type: 'object';
+  fields: Readonly<Record<string, HookPayloadSchemaNode>>;
+  maxBytes?: number;
+}
+export interface SafeHookInvocationContext { schema: ExtensionHookPayloadSchema }
+export type ExtensionHookPayloadSchemas = Partial<Record<SafeExtensionHookName, ExtensionHookPayloadSchema>>;
+
+export interface HookRegistryOptions {
+  /** Existing v1 permission callback signature; unchanged for old hook consumers. */
+  granted?: (extensionId: string, hook: ExtensionHookName) => boolean | Promise<boolean>;
+  /** New hooks have their own exact grant check and default-deny independently of v1 callbacks. */
+  safeGranted?: (extensionId: string, hook: SafeExtensionHookName) => boolean | Promise<boolean>;
+  /** New hooks require an enabled check at every callback invocation; missing means deny. */
+  safeEnabled?: (extensionId: string, hook: SafeExtensionHookName) => boolean | Promise<boolean>;
+  /** Only explicitly configured schemas can dispatch new hooks. The production singleton has none. */
+  safeSchemas?: ExtensionHookPayloadSchemas;
+  audit?: (event: HookAuditEvent) => void;
+  defaultTimeoutMs?: number;
+}
 
 const SECRET_KEY = /(?:secret|token|password|credential|api[_-]?key|private[_-]?key|authorization|cookie)/i;
 const REDACTED = '[REDACTED]';
+
+export function isRegisteredExtensionHookName(value: unknown): value is RegisteredExtensionHookName {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(REGISTERED_EXTENSION_HOOKS, value);
+}
+export function isSafeExtensionHookName(value: unknown): value is SafeExtensionHookName {
+  return typeof value === 'string' && (Object.prototype.hasOwnProperty.call(ACTION_HOOKS, value) || Object.prototype.hasOwnProperty.call(TRANSFORM_HOOKS, value));
+}
+export function isActionHookName(value: unknown): value is ActionHookName {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(ACTION_HOOKS, value);
+}
+export function isTransformHookName(value: unknown): value is TransformHookName {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(TRANSFORM_HOOKS, value);
+}
+
 export function redactHookPayload<T>(input: T): T {
   const seen = new WeakSet<object>();
   const walk = (value: any): any => {
@@ -43,28 +124,84 @@ function restoreRedacted<T>(candidate: T, original: T): T {
   return walk(candidate, original);
 }
 
+interface RegisteredHook extends HookRegistration<any> {
+  registrationId: number;
+  declarationKey?: string;
+  leases: number;
+}
+
+/**
+ * Dispatcher for both the stable v1 contract and the new non-authorizing contract.
+ * Legacy methods retain their historical semantics; new hooks take a separate fail-closed path.
+ */
 export class HookRegistry {
-  private readonly entries = new Map<ExtensionHookName, HookRegistration[]>();
-  constructor(private readonly options: HookRegistryOptions = {}) {}
+  private entries = new Map<RegisteredExtensionHookName, RegisteredHook[]>();
+  private registrationSequence = 0;
+  private readonly safeDispatcher: ExtensionSafeHookDispatcher;
+
+  constructor(private readonly options: HookRegistryOptions = {}) {
+    this.safeDispatcher = new ExtensionSafeHookDispatcher(
+      options,
+      hook => this.entries.get(hook) ?? [],
+      entry => this.isCurrent(entry as RegisteredHook),
+    );
+  }
+
   register<T>(registration: HookRegistration<T>): () => void {
-    if (!(registration.hook in EXTENSION_HOOKS)) throw new Error(`Unknown extension hook: ${ registration.hook }`);
-    const list = this.entries.get(registration.hook) ?? [];
-    list.push(registration as HookRegistration);
-    list.sort((a, b) => (a.priority ?? 10) - (b.priority ?? 10));
-    this.entries.set(registration.hook, list);
-    return () => this.entries.set(registration.hook, list.filter(entry => entry !== registration));
+    if (!isRegisteredExtensionHookName(registration.hook)) throw new Error(`Unknown extension hook: ${ registration.hook }`);
+    const entry = this.addRegistration(this.entries, registration);
+    return this.createDisposer(entry);
   }
-  clear(): void { this.entries.clear() }
-  async runAction<T>(hook: ExtensionHookName, payload: T): Promise<void> {
-    for (const entry of this.entries.get(hook) ?? []) await this.invoke(entry, redactHookPayload(payload));
+
+  /** Atomically replace the loader snapshot after it has successfully read enabled functions. */
+  replaceAll(registrations: readonly HookRegistration[]): void {
+    const next = new Map<RegisteredExtensionHookName, RegisteredHook[]>();
+    for (const registration of registrations) {
+      if (!isRegisteredExtensionHookName(registration.hook)) throw new Error(`Unknown extension hook: ${ registration.hook }`);
+      this.addRegistration(next, registration);
+    }
+    this.entries = next;
   }
-  async runFilter<T>(hook: ExtensionHookName, initial: T): Promise<HookDecision<T>> {
+
+  clear(): void { this.entries = new Map() }
+
+  /** Invalidate pending safe-hook authorization checks after an exact grant changes. */
+  invalidateAuthorization(extensionId: string, hook: SafeExtensionHookName): void {
+    this.safeDispatcher.invalidateAuthorization(extensionId, hook);
+  }
+
+  /** Fence authorization before, during, and after a durable grant mutation. */
+  async withAuthorizationMutation<T>(
+    extensionId: string,
+    hook: SafeExtensionHookName,
+    mutation: () => Promise<T>,
+    denyWhilePending: boolean,
+  ): Promise<T> {
+    return await this.safeDispatcher.withAuthorizationMutation(extensionId, hook, mutation, denyWhilePending);
+  }
+
+  async runAction<K extends ActionHookName>(hook: K, payload: Readonly<ExtensionHookPayloads[K]>): Promise<void>;
+  async runAction<T>(hook: ExtensionHookName, payload: T): Promise<void>;
+  async runAction(hook: RegisteredExtensionHookName, payload: unknown): Promise<void> {
+    if (isActionHookName(hook)) {
+      await this.safeDispatcher.runAction(hook, payload as any);
+      return;
+    }
+    if (!Object.prototype.hasOwnProperty.call(EXTENSION_HOOKS, hook)) return;
+    for (const entry of this.entries.get(hook) ?? []) await this.invokeLegacy(entry, redactHookPayload(payload));
+  }
+
+  async runFilter<K extends TransformHookName>(hook: K, initial: Readonly<ExtensionHookPayloads[K]>): Promise<{ value: ExtensionHookPayloads[K] }>;
+  async runFilter<T>(hook: ExtensionHookName, initial: T): Promise<HookDecision<T>>;
+  async runFilter<T>(hook: RegisteredExtensionHookName, initial: T): Promise<HookDecision<T> | { value: T }> {
+    if (isTransformHookName(hook)) return await this.safeDispatcher.runFilter(hook, initial) as { value: T };
+    if (!Object.prototype.hasOwnProperty.call(EXTENSION_HOOKS, hook)) return { value: initial };
     const entries = this.entries.get(hook) ?? [];
     // Critical identity path: core data is not cloned or redacted when no hook can run.
     if (entries.length === 0) return { value: initial };
     let value = initial;
     for (const entry of entries) {
-      const outcome = await this.invoke(entry, redactHookPayload(value));
+      const outcome = await this.invokeLegacy(entry, redactHookPayload(value));
       if (!outcome.called) continue;
       const result = outcome.result as any;
       if (result?.denied === true || result?.allow === false) return { value, denied: true, reason: String(result.reason || `Denied by ${ entry.extensionId }`) };
@@ -75,11 +212,68 @@ export class HookRegistry {
     }
     return { value };
   }
-  private async invoke(entry: HookRegistration, payload: unknown): Promise<{ called: boolean; result?: unknown }> {
+
+  private addRegistration(target: Map<RegisteredExtensionHookName, RegisteredHook[]>, registration: HookRegistration<any>): RegisteredHook {
+    const list = target.get(registration.hook) ?? [];
+    const declarationKey = isSafeExtensionHookName(registration.hook) ? this.declarationKey(registration) : undefined;
+    const duplicate = declarationKey ? list.find(entry => entry.declarationKey === declarationKey) : undefined;
+    if (duplicate) {
+      duplicate.leases++;
+      return duplicate;
+    }
+    if (isSafeExtensionHookName(registration.hook)) {
+      if (registration.priority !== undefined && (!Number.isInteger(registration.priority) || registration.priority < 0)) {
+        throw new Error('Invalid extension hook priority');
+      }
+      if (registration.timeoutMs !== undefined && (!Number.isFinite(registration.timeoutMs) || registration.timeoutMs < 1)) {
+        throw new Error('Invalid extension hook timeout');
+      }
+    }
+    const entry: RegisteredHook = { ...registration, registrationId: ++this.registrationSequence, declarationKey, leases: 1 };
+    list.push(entry);
+    list.sort((left, right) => (left.priority ?? 10) - (right.priority ?? 10) || left.registrationId - right.registrationId);
+    target.set(registration.hook, list);
+    return entry;
+  }
+
+  private declarationKey(registration: HookRegistration<any>): string {
+    // A safe callback is identified only by extension+hook. The first manifest declaration
+    // wins deterministically, including its priority and timeout; later conflicts are leases.
+    return JSON.stringify([registration.extensionId, registration.hook]);
+  }
+
+  private createDisposer(entry: RegisteredHook): () => void {
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      const list = this.entries.get(entry.hook);
+      if (!list?.some(current => current.registrationId === entry.registrationId)) return;
+      if (entry.declarationKey && entry.leases > 1) {
+        entry.leases--;
+        return;
+      }
+      this.removeEntry(entry);
+    };
+  }
+
+  private removeEntry(entry: RegisteredHook): void {
+    const list = this.entries.get(entry.hook);
+    if (!list) return;
+    const next = list.filter(current => current.registrationId !== entry.registrationId);
+    if (next.length) this.entries.set(entry.hook, next);
+    else this.entries.delete(entry.hook);
+  }
+
+  private isCurrent(entry: RegisteredHook): boolean {
+    return this.entries.get(entry.hook)?.some(current => current.registrationId === entry.registrationId) === true;
+  }
+
+  private async invokeLegacy(entry: RegisteredHook, payload: unknown): Promise<{ called: boolean; result?: unknown }> {
     const started = Date.now();
     // No grant provider means no permission. The exported singleton is therefore deny-by-default.
-    if (!this.options.granted || !await this.options.granted(entry.extensionId, entry.hook)) {
-      this.audit(entry, 'permission_denied', started, 'Hook was not granted by the user');
+    if (!this.options.granted || !await this.options.granted(entry.extensionId, entry.hook as ExtensionHookName)) {
+      this.auditLegacy(entry, 'permission_denied', started, 'Hook was not granted by the user');
       return { called: false };
     }
     const timeoutMs = Math.max(1, entry.timeoutMs ?? this.options.defaultTimeoutMs ?? 1_000);
@@ -89,31 +283,55 @@ export class HookRegistry {
         Promise.resolve(entry.handler(payload as Readonly<unknown>)),
         new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('HOOK_TIMEOUT')), timeoutMs) }),
       ]);
-      this.audit(entry, (result as any)?.denied === true || (result as any)?.allow === false ? 'denied' : 'ok', started);
+      this.auditLegacy(entry, (result as any)?.denied === true || (result as any)?.allow === false ? 'denied' : 'ok', started);
       return { called: true, result };
     } catch (error) {
       const timeout = error instanceof Error && error.message === 'HOOK_TIMEOUT';
-      this.audit(entry, timeout ? 'timeout' : 'error', started, timeout ? `Exceeded ${ timeoutMs }ms` : String(error));
+      this.auditLegacy(entry, timeout ? 'timeout' : 'error', started, timeout ? `Exceeded ${ timeoutMs }ms` : String(error));
       return { called: false };
     } finally { if (timer) clearTimeout(timer) }
   }
-  private audit(entry: HookRegistration, outcome: HookAuditEvent['outcome'], started: number, detail?: string): void {
-    const event = { extensionId: entry.extensionId, hook: entry.hook, outcome, durationMs: Date.now() - started, timestamp: Date.now(), detail };
+
+  private auditSafe(entry: RegisteredHook, outcome: HookAuditEvent['outcome'], started: number): void {
+    this.audit(entry, outcome, started);
+  }
+
+  private auditLegacy(entry: RegisteredHook, outcome: HookAuditEvent['outcome'], started: number, detail?: string): void {
+    this.audit(entry, outcome, started, detail);
+  }
+
+  private audit(entry: RegisteredHook, outcome: HookAuditEvent['outcome'], started: number, detail?: string): void {
+    const event: HookAuditEvent = {
+      extensionId: entry.extensionId,
+      hook: entry.hook,
+      outcome,
+      durationMs: Date.now() - started,
+      timestamp: Date.now(),
+      detail,
+    };
     try { this.options.audit?.(event) } catch { /* audit sinks never affect core */ }
     try { console.info('[ExtensionHookAudit]', JSON.stringify(event)) } catch { /* best-effort */ }
   }
 }
 
-async function persistedGrant(extensionId: string, hook: ExtensionHookName): Promise<boolean> {
+async function persistedGrant(extensionId: string, hook: RegisteredExtensionHookName): Promise<boolean> {
   const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
   const grants = await SullaSettingsModel.get('extensionHookGrants', {});
   return grants?.[extensionId]?.[hook] === true;
 }
+
+/** Safe hooks are tied to enabled database function artifacts and fail closed on lookup errors. */
+async function persistedFunctionEnabled(extensionId: string): Promise<boolean> {
+  const prefix = 'function:';
+  if (!extensionId.startsWith(prefix) || extensionId.length === prefix.length) return false;
+  const { FunctionDefinitionModel } = await import('../database/models/MarketplaceArtifactModel');
+  return await FunctionDefinitionModel.findBySlug(extensionId.slice(prefix.length)) !== null;
+}
+
 const AUDIT_LIMIT = 500;
 const auditListeners = new Set<(event: HookAuditEvent) => void>();
-export function onExtensionHookAudit(listener: (event: HookAuditEvent) => void): () => void { auditListeners.add(listener); return () => auditListeners.delete(listener); }
+export function onExtensionHookAudit(listener: (event: HookAuditEvent) => void): () => void { auditListeners.add(listener); return () => auditListeners.delete(listener) }
 let auditWrite = Promise.resolve();
-// Batch audit writes: hooks can fire on every tool call, so persist at most once per second.
 let pendingAudit: HookAuditEvent[] = [];
 let auditTimer: ReturnType<typeof setTimeout> | undefined;
 async function persistAuditEvents(events: HookAuditEvent[]): Promise<void> {
@@ -135,14 +353,45 @@ export async function listExtensionHookAuditEvents(): Promise<HookAuditEvent[]> 
   const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
   return await SullaSettingsModel.get('extensionHookAuditEvents', []);
 }
-export const extensionHooks = new HookRegistry({ granted: persistedGrant, audit: queueAuditEvent });
+export const extensionHooks = new HookRegistry({
+  granted: persistedGrant,
+  safeGranted: persistedGrant,
+  safeEnabled: persistedFunctionEnabled,
+  audit: queueAuditEvent,
+});
+
+/** Persistence hooks are injectable so the durable mutation window can be tested without a database. */
+export interface ExtensionHookGrantDependencies {
+  registry?: Pick<HookRegistry, 'withAuthorizationMutation'>;
+  readGrants?: () => Promise<Record<string, Record<string, boolean>>>;
+  writeGrants?: (grants: Record<string, Record<string, boolean>>) => Promise<void>;
+}
 
 /** Persist the user's install/first-use decision for one extension hook. */
-export async function setExtensionHookGrant(extensionId: string, hook: ExtensionHookName, granted: boolean): Promise<void> {
-  const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
-  const grants = await SullaSettingsModel.get('extensionHookGrants', {});
-  await SullaSettingsModel.set('extensionHookGrants', {
-    ...(grants || {}),
-    [extensionId]: { ...(grants?.[extensionId] || {}), [hook]: granted },
-  }, 'json');
+export async function setExtensionHookGrant(
+  extensionId: string,
+  hook: RegisteredExtensionHookName,
+  granted: boolean,
+  dependencies: ExtensionHookGrantDependencies = {},
+): Promise<void> {
+  const readGrants = dependencies.readGrants ?? (async() => {
+    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+    return await SullaSettingsModel.get('extensionHookGrants', {});
+  });
+  const writeGrants = dependencies.writeGrants ?? (async(grants: Record<string, Record<string, boolean>>) => {
+    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+    await SullaSettingsModel.set('extensionHookGrants', grants, 'json');
+  });
+  const persist = async() => {
+    const grants = await readGrants();
+    await writeGrants({
+      ...(grants || {}),
+      [extensionId]: { ...(grants?.[extensionId] || {}), [hook]: granted },
+    });
+  };
+  if (isSafeExtensionHookName(hook)) {
+    await (dependencies.registry ?? extensionHooks).withAuthorizationMutation(extensionId, hook, persist, !granted);
+    return;
+  }
+  await persist();
 }
