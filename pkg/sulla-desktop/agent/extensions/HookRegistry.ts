@@ -16,6 +16,7 @@ export const EXTENSION_HOOKS = {
 /** New hooks are kept out of the v1 hook list used by existing permissions/UI consumers. */
 export const ACTION_HOOKS = {
   on_chat_message_committed: 'action', on_agent_job_terminal: 'action',
+  on_theme_availability_changed: 'action',
 } as const;
 export const TRANSFORM_HOOKS = {
   workflow_input: 'filter', tool_result_for_consumer: 'filter',
@@ -29,12 +30,25 @@ export type TransformHookName = keyof typeof TRANSFORM_HOOKS;
 export type SafeExtensionHookName = ActionHookName | TransformHookName;
 export type RegisteredExtensionHookName = ExtensionHookName | SafeExtensionHookName;
 
-/**
- * No new public event fields have been approved yet. Keep each DTO structurally empty
- * until its owning consumer defines and approves a field allowlist.
- */
+export interface ExtensionThemeAvailabilityPayload {
+  addedIds: readonly string[];
+  removedIds: readonly string[];
+}
+
+export const EXTENSION_THEME_AVAILABILITY_SCHEMA: ExtensionHookPayloadSchema = {
+  type: 'object',
+  fields: {
+    addedIds: { type: 'array', items: { type: 'string', maxLength: 1_100 }, maxItems: 128 },
+    removedIds: { type: 'array', items: { type: 'string', maxLength: 1_100 }, maxItems: 128 },
+  },
+  maxBytes: 16_384,
+};
+
+/** Each safe action receives only the exact fields approved by its owning consumer. */
 export type ExtensionHookPayloads = {
-  [K in SafeExtensionHookName]: Readonly<Record<string, never>>
+  [K in SafeExtensionHookName]: K extends 'on_theme_availability_changed'
+    ? Readonly<ExtensionThemeAvailabilityPayload>
+    : Readonly<Record<string, never>>
 };
 
 export interface HookDecision<T> { value: T; denied?: boolean; reason?: string }
@@ -76,7 +90,7 @@ export interface HookRegistryOptions {
   safeGranted?: (extensionId: string, hook: SafeExtensionHookName) => boolean | Promise<boolean>;
   /** New hooks require an enabled check at every callback invocation; missing means deny. */
   safeEnabled?: (extensionId: string, hook: SafeExtensionHookName) => boolean | Promise<boolean>;
-  /** Only explicitly configured schemas can dispatch new hooks. The production singleton has none. */
+  /** Only explicitly configured schemas can dispatch new hooks. */
   safeSchemas?: ExtensionHookPayloadSchemas;
   audit?: (event: HookAuditEvent) => void;
   defaultTimeoutMs?: number;
@@ -184,11 +198,23 @@ export class HookRegistry {
   async runAction<T>(hook: ExtensionHookName, payload: T): Promise<void>;
   async runAction(hook: RegisteredExtensionHookName, payload: unknown): Promise<void> {
     if (isActionHookName(hook)) {
+      // Theme availability is deliberately owner-routed; a generic action dispatch may never broadcast it.
+      if (hook === 'on_theme_availability_changed') return;
       await this.safeDispatcher.runAction(hook, payload as any);
       return;
     }
     if (!Object.prototype.hasOwnProperty.call(EXTENSION_HOOKS, hook)) return;
     for (const entry of this.entries.get(hook) ?? []) await this.invokeLegacy(entry, redactHookPayload(payload));
+  }
+
+  /** Dispatch one safe action only to its named extension; authorization remains in the safe dispatcher. */
+  async runActionForExtension(
+    hook: 'on_theme_availability_changed',
+    extensionId: string,
+    payload: Readonly<ExtensionThemeAvailabilityPayload>,
+  ): Promise<void> {
+    if (!extensionId) return;
+    await this.safeDispatcher.runActionForExtension(hook, extensionId, payload as any);
   }
 
   async runFilter<K extends TransformHookName>(hook: K, initial: Readonly<ExtensionHookPayloads[K]>): Promise<{ value: ExtensionHookPayloads[K] }>;
@@ -357,6 +383,9 @@ export const extensionHooks = new HookRegistry({
   granted: persistedGrant,
   safeGranted: persistedGrant,
   safeEnabled: persistedFunctionEnabled,
+  safeSchemas: {
+    on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA,
+  },
   audit: queueAuditEvent,
 });
 

@@ -63,7 +63,26 @@ export class ExtensionSafeHookDispatcher {
   }
 
   async runAction<K extends ActionHookName>(hook: K, payload: Readonly<ExtensionHookPayloads[K]>): Promise<void> {
-    const entries = [...this.getEntries(hook)];
+    if (hook === 'on_theme_availability_changed') return;
+    await this.dispatchAction(hook, payload);
+  }
+
+  /** Runs the same safe action pipeline, but never selects registrations belonging to another extension. */
+  async runActionForExtension(
+    hook: 'on_theme_availability_changed',
+    extensionId: string,
+    payload: Readonly<ExtensionHookPayloads['on_theme_availability_changed']>,
+  ): Promise<void> {
+    if (!extensionId) return;
+    await this.dispatchAction(hook, payload, extensionId);
+  }
+
+  private async dispatchAction<K extends ActionHookName>(
+    hook: K,
+    payload: Readonly<ExtensionHookPayloads[K]>,
+    extensionId?: string,
+  ): Promise<void> {
+    const entries = [...this.getEntries(hook)].filter(entry => extensionId === undefined || entry.extensionId === extensionId);
     if (!entries.length) return;
     const schema = this.options.safeSchemas?.[hook];
     if (!schema) {

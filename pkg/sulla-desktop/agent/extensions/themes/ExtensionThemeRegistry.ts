@@ -111,6 +111,25 @@ export class ExtensionThemeRegistry {
     return this.currentSnapshot;
   }
 
+  /** Returns whether a variant ID is syntactically owned by the supplied host registration ID. */
+  static isVariantIdForOwner(owner: string, id: string): boolean {
+    if (typeof owner !== 'string' || owner.length < 1 || owner.length > this.MAX_OWNER_ID_LENGTH || typeof id !== 'string') return false;
+    const prefix = `extension:${ this.encodeOwner(owner) }:`;
+    if (!id.startsWith(prefix)) return false;
+    const keyAndMode = id.slice(prefix.length);
+    const separator = keyAndMode.lastIndexOf(':');
+    const key = separator === -1 ? '' : keyAndMode.slice(0, separator);
+    const mode = separator === -1 ? '' : keyAndMode.slice(separator + 1);
+    return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key) && key.length <= 64 && (mode === 'light' || mode === 'dark');
+  }
+
+  /** Fixed-width UTF-16 code units make owner encoding stable and injective, including lone surrogates. */
+  static encodeOwner(owner: string): string {
+    let encoded = '';
+    for (let index = 0; index < owner.length; index += 1) encoded += owner.charCodeAt(index).toString(16).padStart(4, '0');
+    return encoded;
+  }
+
   private collectCandidates(value: unknown): Candidate[] | undefined {
     try {
       const batches = this.readDataArray(value, ExtensionThemeRegistry.MAX_BATCHES);
@@ -284,16 +303,7 @@ export class ExtensionThemeRegistry {
   }
 
   private schemeId(owner: string, key: string): string {
-    return `extension:${ this.encodeOwner(owner) }:${ key }`;
-  }
-
-  /** Fixed-width UTF-16 code units make owner encoding stable and injective, including lone surrogates. */
-  private encodeOwner(owner: string): string {
-    let encoded = '';
-    for (let index = 0; index < owner.length; index += 1) {
-      encoded += owner.charCodeAt(index).toString(16).padStart(4, '0');
-    }
-    return encoded;
+    return `extension:${ ExtensionThemeRegistry.encodeOwner(owner) }:${ key }`;
   }
 
   private compareOwners(left: string, right: string): number {
