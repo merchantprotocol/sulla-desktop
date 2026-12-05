@@ -5,9 +5,10 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { SullaWebRequestFixer } from '../../../../SullaWebRequestFixer';
+import { CredentialFilledBrowserSurfaces } from '../../../../main/browserTabs/CredentialFilledBrowserSurfaces';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
 
-vi.mock('electron', () => ({ webContents: { fromId: vi.fn() } }));
+vi.mock('electron', () => ({}));
 
 const marker = 'synthetic-request-private-marker';
 
@@ -26,7 +27,9 @@ function fixture(debug: boolean) {
         .map(event => ['on' + event, (handler: any) => hooks.set(event, handler)]),
     ),
   };
-  const fixer = new SullaWebRequestFixer(log, id => ({ 41: ordinary, 42: protectedTab }[id]) as any, debug);
+  const sources = new Map([[41, ordinary], [42, protectedTab]]);
+  const surfaces = new CredentialFilledBrowserSurfaces(() => [...sources.values()] as any, id => sources.get(id) as any);
+  const fixer = new SullaWebRequestFixer(log, surfaces, debug);
   fixer.attachToSession(session as any);
   for (const event of ['headersReceived', 'beforeSendHeaders', 'sendHeaders', 'completed', 'errorOccurred']) {
     fixer.on(event, publish);

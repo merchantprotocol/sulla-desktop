@@ -5,9 +5,9 @@
 
 import { EventEmitter } from 'events';
 
-import { webContents, type Session, type WebContents } from 'electron';
+import type { Session } from 'electron';
 
-import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
+import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
 
 // ---------------------------------------------------------------------------
 // Typed webRequest event names emitted by SullaWebRequestFixer
@@ -88,27 +88,15 @@ export class SullaWebRequestFixer extends EventEmitter {
 
   constructor(
     private readonly writeSullaWebRequestEvent: (event: SullaWebRequestLogEvent) => void,
-    private readonly resolveContents: (id: number) => WebContents | undefined = id => webContents.fromId(id),
+    private readonly surfaces = new CredentialFilledBrowserSurfaces(),
     private readonly debugLogging = process.env.SULLA_DEBUG_WEBREQUEST === '1',
   ) {
     super();
   }
 
-  private requestPrivacy(details: { webContentsId?: number; url?: string }): 'ordinary' | 'credential_filled' | 'unattributed' {
-    const id = details.webContentsId;
-    const source = typeof id === 'number' && id > 0 ? this.resolveContents(id) : undefined;
-    if (source && !source.isDestroyed()) {
-      if (!CredentialFilledDocumentGuard.isTainted(source)) return 'ordinary';
-      if (details.url) CredentialFilledDocumentGuard.noteProtectedCookieOrigin(details.url);
-      return 'credential_filled';
-    }
-    // An in-flight request can lose attribution when its tab is closed.
-    return CredentialFilledDocumentGuard.getFillRevision() > 0 ? 'unattributed' : 'ordinary';
-  }
-
   private writeEvent(event: SullaWebRequestLogEvent, details?: { webContentsId?: number }): void {
     if (!this.debugLogging) return;
-    const privacy = details ? this.requestPrivacy(details) : 'ordinary';
+    const privacy = details ? this.surfaces.requestPrivacy(details) : 'ordinary';
     if (privacy === 'credential_filled') {
       const status = event.statusCode;
       this.writeSullaWebRequestEvent({
@@ -124,7 +112,7 @@ export class SullaWebRequestFixer extends EventEmitter {
 
   private emitRequest(event: keyof WebRequestEventMap, details: { webContentsId?: number; url?: string }): void {
     // The same events feed browser/monitor_network and renderer webRequest IPC.
-    if (this.requestPrivacy(details) === 'ordinary') this.emit(event, details);
+    if (this.surfaces.requestPrivacy(details) === 'ordinary') this.emit(event, details);
   }
 
   private getUrlInfo(url: string): UrlInfo {
@@ -398,9 +386,6 @@ export class SullaWebRequestFixer extends EventEmitter {
     }, details);
   }
 
-  /**
-   *
-   */
   private shouldLogRequest(url: string): boolean {
     if (!this.debugLogging) return false;
     if (url.startsWith(SullaWebRequestFixer.CONNECTIVITY_PROBE_URL_PREFIX)) {
