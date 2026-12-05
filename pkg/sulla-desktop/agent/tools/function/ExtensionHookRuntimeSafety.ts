@@ -17,19 +17,26 @@ export class ExtensionHookFunctionRunPolicy {
     const inputPrototype = Object.getPrototypeOf(inputs);
     if (inputPrototype !== Object.prototype && inputPrototype !== null) return false;
     const ownKeys = Reflect.ownKeys(inputs);
-    if (ownKeys.some(key => typeof key !== 'string')) return false;
-    const keys = (ownKeys as string[]).sort();
+    const keys = ownKeys.filter((key): key is string => typeof key === 'string');
+    if (keys.length !== ownKeys.length) return false;
+    keys.sort();
     if (keys.length !== 2 || keys[0] !== 'hook' || keys[1] !== 'payload') return false;
-    const descriptors = Object.fromEntries(keys.map(key => [key, Object.getOwnPropertyDescriptor(inputs, key)]));
-    if (keys.some(key => !descriptors[key]?.enumerable || !Object.prototype.hasOwnProperty.call(descriptors[key], 'value'))) return false;
-    const hook = descriptors.hook.value;
+    const hookDescriptor = Object.getOwnPropertyDescriptor(inputs, 'hook');
+    const payloadDescriptor = Object.getOwnPropertyDescriptor(inputs, 'payload');
+    if (!this.isEnumerableDataProperty(hookDescriptor) || !this.isEnumerableDataProperty(payloadDescriptor)) return false;
+    const hook = hookDescriptor.value;
     if (!isSafeExtensionHookName(hook)) return false;
-    const payload = descriptors.payload.value;
+    const payload = payloadDescriptor.value;
     const schema: ExtensionHookPayloadSchema = payloadSchema ?? { type: 'object', fields: {} };
     return isValidExtensionHookPayload(payload, schema);
   }
 
   responseText(): string { return 'Extension hook callback failed' }
+
+  private isEnumerableDataProperty(descriptor: PropertyDescriptor | undefined): descriptor is PropertyDescriptor & { value: unknown } {
+    return descriptor !== undefined && descriptor.enumerable === true
+      && Object.prototype.hasOwnProperty.call(descriptor, 'value');
+  }
 }
 
 /** Validates the JSON envelopes returned by the safe-mode runtime endpoints. */

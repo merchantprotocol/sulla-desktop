@@ -21,7 +21,7 @@ interface SafeHookEntry {
   extensionId: string;
   hook: RegisteredExtensionHookName;
   timeoutMs?: number;
-  handler: (value: Readonly<unknown>, signal?: AbortSignal, context?: { schema: ExtensionHookPayloadSchema }) => unknown | Promise<unknown>;
+  handler: (value: Readonly<Record<string, unknown>>, signal?: AbortSignal, context?: { schema: ExtensionHookPayloadSchema }) => unknown | Promise<unknown>;
 }
 
 /** Owns schema validation, authorization fencing, and invocation for the new fail-closed hook API. */
@@ -148,7 +148,7 @@ export class ExtensionSafeHookDispatcher {
 
   private async invoke(
     entry: SafeHookEntry,
-    payload: unknown,
+    payload: Readonly<Record<string, unknown>>,
     schema: ExtensionHookPayloadSchema,
     revision: number,
   ): Promise<{ called: boolean; result?: unknown }> {

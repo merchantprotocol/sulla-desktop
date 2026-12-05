@@ -14,7 +14,7 @@ export const INVALID_EXTENSION_HOOK_PAYLOAD = Symbol('invalid-extension-hook-pay
 
 /** Builds independent JSON projections and enforces exact schemas and global size/depth limits. */
 export class ExtensionHookPayloadValidator {
-  project(value: unknown, schema: ExtensionHookPayloadSchema): unknown | typeof INVALID_EXTENSION_HOOK_PAYLOAD {
+  project(value: unknown, schema: ExtensionHookPayloadSchema): Record<string, unknown> | typeof INVALID_EXTENSION_HOOK_PAYLOAD {
     try {
       if (!schema || schema.type !== 'object' || !schema.fields || typeof schema.fields !== 'object') return INVALID_EXTENSION_HOOK_PAYLOAD;
       const maxBytes = schema.maxBytes === undefined ? MAX_SAFE_HOOK_BYTES : schema.maxBytes;

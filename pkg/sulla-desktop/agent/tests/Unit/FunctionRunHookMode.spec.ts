@@ -88,7 +88,11 @@ describe('hook-only structured function invocation', () => {
       slug: storedFunction.slug,
       inputs: { hook: 'on_chat_message_committed', payload: {} },
     }, { mode: 'extension-hook' });
-    const invokedBody = JSON.parse(fakes.fetch.mock.calls.find(([url]) => String(url).endsWith('/invoke'))[1].body as string);
+    const invokeCall = fakes.fetch.mock.calls.find(([url]) => String(url).endsWith('/invoke'));
+    if (!invokeCall) throw new Error('Synthetic runtime did not receive an invocation');
+    const requestInit = invokeCall[1];
+    if (!requestInit || typeof requestInit.body !== 'string') throw new Error('Synthetic invocation body was unavailable');
+    const invokedBody = JSON.parse(requestInit.body);
     const recordedText = JSON.stringify([
       fakes.historyInsert.mock.calls,
       vi.mocked(console.info).mock.calls,
