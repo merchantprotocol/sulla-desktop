@@ -34,13 +34,6 @@ interface WorkflowExecutionAttributes {
   terminal_reason:  string | null;
 }
 
-export interface WorkflowExecutionAdmission {
-  /** False means another scheduler/owner already claimed this trigger slot. */
-  admitted: boolean;
-  /** Empty when rejected as a duplicate, to avoid disclosing another owner's execution ID. */
-  executionId: string;
-}
-
 export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttributes> {
   protected readonly tableName = 'workflow_executions';
   protected readonly primaryKey = 'execution_id';
@@ -120,21 +113,12 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
    * ("recovery attempt ceiling exceeded").
    */
   static async admit(
-    params: Parameters<typeof WorkflowExecutionModel.markRunning>[0] & { triggerKey?: string },
+    params: Parameters<typeof WorkflowExecutionModel.markRunning>[0],
     options: { maxConcurrentRuns: number; supersedesExecutionId?: string },
-  ): Promise<WorkflowExecutionAdmission> {
+  ): Promise<void> {
     const maxConcurrentRuns = Math.max(1, Math.floor(options.maxConcurrentRuns));
-    return postgresClient.transaction(async(client) => {
+    await postgresClient.transaction(async(client) => {
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`workflow-admission:${ params.workflowId }`]);
-      if (params.triggerKey) {
-        const existing = (await client.query(
-          'SELECT workflow_id FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
-        )).rows[0];
-        if (existing) {
-          if (existing.workflow_id !== params.workflowId) throw new Error('Schedule trigger key conflicts with an execution from another workflow.');
-          return { admitted: false, executionId: '' };
-        }
-      }
       if (options.supersedesExecutionId) {
         await WorkflowExecutionModel.supersede(options.supersedesExecutionId, params.executionId, client);
       }
@@ -144,29 +128,7 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
       if (active.rows.length >= maxConcurrentRuns) {
         throw new Error(`Workflow has reached its ${ maxConcurrentRuns } concurrent run limit; active executions: ${ active.rows.map(row => row.execution_id).join(', ') }.`);
       }
-      if (params.triggerKey) {
-        const inserted = await client.query<{ execution_id: string }>(
-          `INSERT INTO workflow_executions
-             (execution_id, workflow_id, workflow_name, workflow_slug, status, auto_restart, trigger_input,
-              scope_task_id, scope_generation, started_at, updated_at, trigger_key)
-           VALUES ($1, $2, $3, $4, 'running', $5, $6, $7, $8, NOW(), NOW(), $9)
-           ON CONFLICT (trigger_key) WHERE trigger_key IS NOT NULL DO NOTHING
-           RETURNING execution_id`,
-          [params.executionId, params.workflowId, params.workflowName, params.workflowSlug,
-            params.autoRestart ?? true, params.triggerInput ?? null, params.scopeTaskId ?? null,
-            params.scopeGeneration ?? null, params.triggerKey],
-        );
-        if (!inserted.rowCount) {
-          const existing = (await client.query<{ workflow_id: string }>(
-            'SELECT workflow_id FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
-          )).rows[0];
-          if (existing?.workflow_id === params.workflowId) return { admitted: false, executionId: '' };
-          throw new Error('Schedule trigger key conflicted with an execution from another workflow.');
-        }
-      } else {
-        await WorkflowExecutionModel.markRunning(params, client);
-      }
-      return { admitted: true, executionId: params.executionId };
+      await WorkflowExecutionModel.markRunning(params, client);
     });
   }
 
@@ -174,7 +136,7 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
   static async admitSingleton(
     params: Parameters<typeof WorkflowExecutionModel.markRunning>[0],
     options: { supersedesExecutionId?: string } = {},
-  ): Promise<WorkflowExecutionAdmission> {
+  ): Promise<void> {
     return WorkflowExecutionModel.admit({ ...params, autoRestart: false }, { ...options, maxConcurrentRuns: 1 });
   }
 
@@ -426,14 +388,6 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
     const m = new WorkflowExecutionModel();
     m.databaseFill(row);
     return m;
-  }
-
-  /** Existence-only slot lookup for catch-up, which must not disclose foreign execution IDs. */
-  static async getTriggerKeyWorkflowId(triggerKey: string): Promise<string | null> {
-    const row = await postgresClient.queryOne<{ workflow_id: string }>(
-      'SELECT workflow_id FROM workflow_executions WHERE trigger_key = $1', [triggerKey],
-    );
-    return row?.workflow_id ?? null;
   }
 
   /**

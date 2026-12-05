@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import parser from 'cron-parser';
+
 import { BaseTool, ToolResponse } from '../base';
-import { WorkflowScheduleCatchUpService } from '../../services/WorkflowScheduleCatchUpService';
-import { WorkflowSchedulePolicy } from '../../../../../packages/workflow-engine/src/WorkflowSchedule';
+import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
+import { FourHourSchedulePolicy } from '../../../../packages/workflow-engine/src/WorkflowSchedule.js';
 
 /**
  * catch_up_schedules — detect and recover missed scheduled fires.
@@ -22,7 +24,11 @@ import { WorkflowSchedulePolicy } from '../../../../../packages/workflow-engine/
  * callback uses. Dispatch is fire-and-forget (routine runs can take
  * minutes); verify completion via the workflow_executions table.
  */
-export type CatchUpScanResult = import('../../services/WorkflowScheduleCatchUpService').WorkflowScheduleCatchUpResult;
+export interface CatchUpScanResult {
+  lines:           string[];
+  missedCount:     number;
+  dispatchedCount: number;
+}
 
 /**
  * Core catch-up scan, shared by the `catch_up_schedules` tool and the
@@ -36,21 +42,108 @@ export type CatchUpScanResult = import('../../services/WorkflowScheduleCatchUpSe
 export async function runCatchUpScan(
   input: { dryRun?: boolean; lookbackDays?: number } = {},
 ): Promise<CatchUpScanResult> {
+  const dryRun = input.dryRun === true;
+  const lookbackDays = Math.min(Math.max(Number(input.lookbackDays ?? 7), 1), 31);
+  const lookbackMs = lookbackDays * 24 * 60 * 60 * 1000;
+  const now = new Date();
+
+  // A scheduled fire can land a hair BEFORE its exact cron boundary (timer
+  // coalescing / tick granularity): e.g. a Mon-04:00 cron observed firing at
+  // 03:59:59.112 — 888ms early. Without a grace window the strict
+  // `latestStart >= prevFire` comparison reads that perfectly on-time run as
+  // "missed" and (outside dryRun) dispatches a DUPLICATE. Any two legitimate
+  // fires of the same schedule are at least an hour apart, so a small grace
+  // can never collapse two real fires into one.
+  const FIRE_GRACE_MS = 60 * 1000;
+  const fourHourSchedulePolicy = new FourHourSchedulePolicy();
+
   const { WorkflowModel } = await import('../../database/models/WorkflowModel');
   const { WorkflowExecutionModel } = await import('../../database/models/WorkflowExecutionModel');
-  const service = new WorkflowScheduleCatchUpService({
-    listProductionWorkflows: async() => await WorkflowModel.listByStatus('production') as any,
-    getTriggerKeyWorkflowId: async(triggerKey) => await WorkflowExecutionModel.getTriggerKeyWorkflowId(triggerKey),
-    hasActiveByWorkflow: async(workflowId) => await WorkflowExecutionModel.countActiveByWorkflow(workflowId) > 0,
-    dispatch: async(workflowId, triggerInput, triggerKey) => {
-      const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');
+  const { buildCronExpression } = await import('../../services/WorkflowSchedulerService');
 
-      return executeRoutine(workflowId, triggerInput, { triggerKey });
-    },
-    now: () => new Date(),
-  }, new WorkflowSchedulePolicy(), Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+  const rows: any[] = await WorkflowModel.listByStatus('production');
 
-  return service.run(input);
+  const lines: string[] = [];
+  let missedCount = 0;
+  let dispatchedCount = 0;
+
+  for (const row of rows) {
+    if (row.attributes.enabled === false) continue;
+
+    const { id, name } = row.attributes;
+    const definition = row.attributes.definition || {};
+    const nodes = Array.isArray((definition as any).nodes) ? (definition as any).nodes : [];
+
+    for (const node of nodes) {
+      if (node?.data?.category !== SCHEDULE_TRIGGER.category || node?.data?.subtype !== SCHEDULE_TRIGGER.subtype) continue;
+
+      const config = node.data?.config || {};
+      const cron = buildCronExpression(config);
+      if (!cron) {
+        const diagnostic = fourHourSchedulePolicy.invalidIntervalDiagnostic(config);
+        lines.push(`  • ${ name } — SKIP: ${ diagnostic ?? 'could not build cron from schedule config' }`);
+        continue;
+      }
+      const configuredTimezone = (config.timezone as string || '').trim() || Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const tz = fourHourSchedulePolicy.timezoneFor(config, configuredTimezone);
+
+      let prevFire: Date;
+      try {
+        prevFire = parser.parseExpression(cron, { tz, currentDate: now }).prev().toDate();
+      } catch (err) {
+        lines.push(`  • ${ name } — SKIP: cron "${ cron }" unparsable (${ (err as Error).message })`);
+        continue;
+      }
+
+      if (now.getTime() - prevFire.getTime() > lookbackMs) {
+        lines.push(`  • ${ name } — ok: last expected fire ${ prevFire.toISOString() } is outside the ${ lookbackDays }d lookback`);
+        continue;
+      }
+
+      const latest = await WorkflowExecutionModel.findLatestByWorkflow(id);
+      const latestStartRaw = latest?.attributes.started_at;
+      const latestStart = latestStartRaw ? new Date(latestStartRaw) : null;
+
+      if (latestStart && latestStart.getTime() >= prevFire.getTime() - FIRE_GRACE_MS) {
+        lines.push(`  • ${ name } — ok: fired ${ latestStart.toISOString() } (expected ${ prevFire.toISOString() })`);
+        continue;
+      }
+
+      missedCount++;
+
+      const active = await WorkflowExecutionModel.findActiveByWorkflow(id);
+      if (active) {
+        lines.push(`  • ${ name } — MISSED ${ prevFire.toISOString() } but an execution is already active (${ (active.attributes as any).execution_id }) — skipped`);
+        continue;
+      }
+
+      if (dryRun) {
+        lines.push(`  • ${ name } — MISSED: expected ${ prevFire.toISOString() }, last run ${ latestStart?.toISOString() ?? 'never' } (dry-run, not dispatched)`);
+        continue;
+      }
+
+      try {
+        // Same admission path as cron/manual. It returns once the graph is
+        // launched, or immediately after a deterministic no-work decision.
+        const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');
+
+        const result = await executeRoutine(
+          id,
+          `Catch-up: the scheduled run of "${ name }" expected at ${ prevFire.toISOString() } was missed (app offline or scheduler dormant). Run it now.`,
+        );
+        if (result.skipped) {
+          lines.push(`  • ${ name } — skipped: ${ result.skipped } (no AI started)`);
+          continue;
+        }
+        dispatchedCount++;
+        lines.push(`  • ${ name } — MISSED ${ prevFire.toISOString() } → DISPATCHED (verify via workflow_executions)`);
+      } catch (err) {
+        lines.push(`  • ${ name } — MISSED ${ prevFire.toISOString() } but dispatch failed: ${ (err as Error).message }`);
+      }
+    }
+  }
+
+  return { lines, missedCount, dispatchedCount };
 }
 
 export class CatchUpSchedulesWorker extends BaseTool {

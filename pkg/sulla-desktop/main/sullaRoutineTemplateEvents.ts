@@ -631,7 +631,7 @@ export interface RoutineExecutionResult {
   executionId:          string;
   /** Durable playbook execution id used by checkpoints and workflow_executions. */
   playbookExecutionId?: string;
-  skipped?:             'preflight_empty' | 'already_active' | 'duplicate_schedule_slot';
+  skipped?:             'preflight_empty' | 'already_active';
   workflowId:           string;
 }
 
@@ -656,8 +656,6 @@ export interface RoutineExecutionOptions {
   executionScope?:     { taskId: string; generation: number };
   /** Deterministic playbook execution id for idempotent dispatch. */
   executionId?:        string;
-  /** Trusted internal scheduled-slot key; it is never accepted through the manager HTTP request body. */
-  triggerKey?:         string;
   /** Optional lifecycle callback for trusted in-process dispatchers. */
   onStarted?:          (executionId: string) => void | Promise<void>;
   onSettled?:          (result: { executionId: string; status: 'completed' | 'failed'; error?: string; outcome?: unknown }) => void | Promise<void>;
@@ -674,27 +672,22 @@ export async function executeRoutine(
   triggerPayload?: string,
   options?: RoutineExecutionOptions,
 ): Promise<RoutineExecutionResult> {
-  // Ordinary Desktop runs are owned by the container manager when healthy.
-  // A trusted scheduled fallback with a trigger key stays on the local path so
-  // it can atomically claim the shared database slot instead of sending a
-  // caller-controlled slot key through the manager's public run API.
+  // User-triggered and scheduled Desktop runs are owned by the container
+  // manager when it is healthy. Task-scoped immutable snapshots keep the
+  // legacy path until their dispatcher contract is represented by the
+  // manager API; this is the explicit startup/compatibility fallback.
   if (!options?.definitionSnapshot && !options?.executionScope && !options?.onSettled) {
     try {
       const { getWorkflowManagerClient } = await import('@pkg/agent/services/WorkflowManagerClient');
       const manager = getWorkflowManagerClient();
-      const managerHealthy = await manager.isHealthy(true);
-      if (managerHealthy && !options?.triggerKey) {
+      if (await manager.isHealthy(true)) {
         const launched: any = options?.resumeExecutionId
           ? await manager.request('POST', `/v1/runs/${ encodeURIComponent(options.resumeExecutionId) }/resume`, {})
           : await manager.startRun({ workflowId, message: triggerPayload ?? '' });
         await options?.onStarted?.(launched.executionId);
-        return {
-          workflowId,
-          executionId: launched.executionId,
-          ...(launched.deduplicated ? { skipped: 'duplicate_schedule_slot' as const } : {}),
-        };
+        return { workflowId, executionId: launched.executionId };
       }
-      if (!managerHealthy) manager.logFallback('Run button execution');
+      manager.logFallback('Run button execution');
     } catch (error) {
       throw new Error(`Workflow manager refused run execution: ${ error instanceof Error ? error.message : String(error) }`);
     }
@@ -779,7 +772,6 @@ async function executeRoutineInternal(
         definitionSnapshot: options?.definitionSnapshot,
         executionScope:     options?.executionScope,
         executionId:        options?.executionId,
-        triggerKey:         options?.triggerKey,
         allowConcurrent:    options?.allowConcurrent,
       });
     } catch (error) {
