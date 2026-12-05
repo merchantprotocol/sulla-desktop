@@ -9,6 +9,7 @@ import type { BrokerWebsiteLoginFillAction } from '../contracts.js';
 import { MAX_CREDENTIAL_BYTES } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
+import { AgentWebsiteLoginPolicy } from './AgentWebsiteLoginPolicy.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
@@ -22,7 +23,7 @@ export interface WebsiteLoginFillPreparationInput {
   publicKey: unknown;
   tabOrigin: string;
   displayNameCandidate?: string;
-  /** The main-process caller identity; required for human-item policy rechecks. */
+  /** The main-process caller identity; required for item policy rechecks. */
   agentId?: string;
 }
 
@@ -33,6 +34,7 @@ export class WebsiteLoginFillService {
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly humanLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
+    private readonly agentWebsiteLoginPolicy: AgentWebsiteLoginPolicy = new AgentWebsiteLoginPolicy(websiteLoginMetadata),
   ) {}
 
   async prepare(
@@ -89,8 +91,8 @@ export class WebsiteLoginFillService {
         item = JSON.parse(plaintextText) as VaultItemPlaintext;
         plaintextText = '';
 
+        const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
         if (humanSavedLogin) {
-          const agentId = input.agentId?.trim() ?? '';
           if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId)) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
           }
@@ -112,6 +114,15 @@ export class WebsiteLoginFillService {
           }
           if (!this.websiteLoginMetadata.matchesSite(item.integration.properties?.website_url, input.tabOrigin)) {
             throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
+          }
+          if (row.created_by_agent === true) {
+            const policy = this.agentWebsiteLoginPolicy.resolve(row, item, agentId);
+            if (!policy || !this.agentWebsiteLoginPolicy.allowsOrigin(policy, input.tabOrigin)) {
+              throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+            }
+            if (policy.askFirst) {
+              throw new LocalVaultError('approval_required', 428, 'Website login requires one-use owner approval');
+            }
           }
           username = BrokerCredentialFields.credentialField(item, 'username') ?? '';
           password = BrokerCredentialFields.credentialField(item, 'password') ?? '';

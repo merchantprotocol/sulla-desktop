@@ -134,7 +134,7 @@ export class WebsiteLoginMetadata {
   }
 
   /** The linked account's restrictions are an additional gate, never an item grant. */
-  allowsLinkedHumanAutofill(properties: Record<string, string> | undefined, agentId: string): boolean {
+  allowsLinkedAutofill(properties: Record<string, string> | undefined, agentId: string): boolean {
     const allowList = this.agentAllowListFrom(properties?.agents);
     const access = properties?.llm_access;
     const grantsAutofill = !properties || !Object.hasOwn(properties, 'llm_access') || access === 'autofill' || access === 'full';

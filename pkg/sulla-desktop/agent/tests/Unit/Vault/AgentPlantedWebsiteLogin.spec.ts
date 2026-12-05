@@ -567,6 +567,38 @@ describe('agent logins saved with vault/create_password (A13)', () => {
     }
   });
 
+  it.each([
+    { copy: 'database', expiry: { expiresAt: '2000-01-01T00:00:00.000Z' } },
+    { copy: 'encrypted', expiry: { expiresAt: '2000-01-01T00:00:00.000Z' } },
+    { copy: 'database', expiry: { agents: [OTHER_AGENT_ID] } },
+    { copy: 'encrypted', expiry: { agents: [OTHER_AGENT_ID] } },
+  ])('enforces the $copy creator grant at listing and envelope issuance (N01: $expiry)', async({ copy, expiry }) => {
+    const store = new SyntheticAgentWebsiteStore();
+    const { accounts, service, fill } = wire(store);
+    await createPassword({ title: 'Synthetic creator login', username: USERNAME, password: PASSWORD, url: WEBSITE_URL });
+    const row = store.rows[0];
+    const accountId = row.integration_ref!.slice('website/'.length);
+    const list = () => accounts.integrationMetadataForAgent('desktop-service', 'synthetic-token', claims, 'website', accountId);
+    expect((await list()).accounts.map(account => account.accountId)).toEqual([accountId]);
+    const open = await fillAs(CREATOR_AGENT_ID, service, fill, { assetId: 'synthetic-tab', accountId });
+    expect(open.tab.filledFields).toEqual({ username: USERNAME, password: PASSWORD });
+
+    if (copy === 'database') {
+      row.agent_policy = { ...row.agent_policy, ...expiry };
+    } else {
+      const item = JSON.parse(store.plaintextById.get(row.id)!);
+      store.plaintextById.set(row.id, JSON.stringify({ ...item, agentPolicy: { ...item.agentPolicy, ...expiry } }));
+    }
+    expect.soft((await list()).accounts).toEqual([]);
+    const pair = await webcrypto.subtle.generateKey({
+      name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+    }, true, ['encrypt', 'decrypt']);
+    const publicKey = await webcrypto.subtle.exportKey('jwk', pair.publicKey);
+    await expect.soft(fill.prepare('desktop-service', 'synthetic-token', {
+      accountId, agentId: CREATOR_AGENT_ID, publicKey, tabOrigin: new URL(WEBSITE_URL).origin,
+    })).rejects.toMatchObject({ code: 'policy_denied' });
+  });
+
   // risk: sign-in — a vault-generated password and a later rotation are what autofill types, never echoed.
   it('fills the vault-generated password and the rotated password for the creator', async() => {
     const store = new SyntheticAgentWebsiteStore();

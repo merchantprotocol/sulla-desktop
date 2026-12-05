@@ -10,6 +10,7 @@ import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
+import { AgentWebsiteLoginPolicy } from './AgentWebsiteLoginPolicy.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountProjector.js';
 import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
@@ -22,6 +23,7 @@ export class IntegrationAccountMetadataReader {
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly humanWebsiteLoginProjector: HumanWebsiteLoginAccountProjector = new HumanWebsiteLoginAccountProjector(websiteLoginMetadata),
     private readonly humanWebsiteLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
+    private readonly agentWebsiteLoginPolicy: AgentWebsiteLoginPolicy = new AgentWebsiteLoginPolicy(websiteLoginMetadata),
   ) {}
 
   async read(
@@ -84,7 +86,10 @@ export class IntegrationAccountMetadataReader {
       }
       // A linked website login limited to named agents is visible only to those agents;
       // a malformed allow-list fails closed. Empty means every agent (Vault policy rule).
-      if (integrationId === 'website' && requestingAgentId) {
+      if (integrationId === 'website' && requestingAgentId && item.created_by_agent === true) {
+        const policy = this.agentWebsiteLoginPolicy.resolve(item, plaintext, requestingAgentId);
+        if (!policy || policy.askFirst) return null;
+      } else if (integrationId === 'website' && requestingAgentId) {
         const allowList = this.websiteLoginMetadata.agentAllowListFrom(plaintext.integration?.properties?.agents);
         if (allowList === null || (Array.isArray(allowList) && allowList.length > 0 && !allowList.includes(requestingAgentId))) return null;
         // Every listed agent must be a valid identifier, and the effective policy must grant agents at all.

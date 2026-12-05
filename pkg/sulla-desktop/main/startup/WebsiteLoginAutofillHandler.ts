@@ -89,11 +89,11 @@ export class WebsiteLoginAutofillHandler {
 
   private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal): Promise<WebsiteLoginAutofillResult> {
     const humanLogin = input.humanItem === true;
-    const humanAgentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
+    const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
     const matchesSavedSite = (savedSite: unknown, target: unknown) => humanLogin
       ? this.websiteLoginMetadata.matchesHumanLoginSite(savedSite, target)
       : this.websiteLoginMetadata.matchesSite(savedSite, target);
-    if (humanLogin && !/^[A-Za-z0-9_.:-]{1,80}$/.test(humanAgentId)) {
+    if (humanLogin && !/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId)) {
       return this.finish(accountId, false, false, false, 'policy_denied');
     }
     try {
@@ -132,7 +132,7 @@ export class WebsiteLoginAutofillHandler {
         if (!savedSites.some(savedSite => matchesSavedSite(savedSite, currentUrl))) {
           return this.finish(accountId, false, false, false, 'origin_mismatch');
         }
-        if (!this.humanLoginMetadata.canFill(humanPolicyValue, humanAgentId, currentUrl)) {
+        if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, currentUrl)) {
           return this.finish(accountId, false, false, false, 'policy_denied');
         }
       } else {
@@ -165,7 +165,7 @@ export class WebsiteLoginAutofillHandler {
       const savedSite = savedSites.find(value => matchesSavedSite(value, targetUrl));
       if (!targetOrigin || !savedSite) return this.finish(accountId, false, false, false, 'origin_mismatch');
       if (humanLogin) {
-        if (!this.humanLoginMetadata.canFill(humanPolicyValue, humanAgentId, targetUrl)) {
+        if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, targetUrl)) {
           return this.finish(accountId, false, false, false, 'policy_denied');
         }
       }
@@ -184,7 +184,7 @@ export class WebsiteLoginAutofillHandler {
         this.tabViewManager.wakeView(tabId);
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSite, savedSiteParts, targetOrigin,
-          input.displayNameCandidate, documentGuard, signal, humanLogin ? humanAgentId : undefined, humanLogin,
+          input.displayNameCandidate, documentGuard, signal, agentId || undefined, humanLogin,
         );
       }
 
@@ -202,9 +202,9 @@ export class WebsiteLoginAutofillHandler {
 
         const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
         if (!tabOrigin || !matchesSavedSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
-        const action = humanLogin
-          ? await this.brokerProvider().prepareWebsiteLoginFill(accountId, publicKey, tabOrigin, input.displayNameCandidate, humanAgentId, true)
-          : await this.brokerProvider().prepareWebsiteLoginFill(accountId, publicKey, tabOrigin, input.displayNameCandidate);
+        const action = await this.brokerProvider().prepareWebsiteLoginFill(
+          accountId, publicKey, tabOrigin, input.displayNameCandidate, agentId || undefined, humanLogin || undefined,
+        );
         if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         // Do not use a key created for one page if navigation occurred while the

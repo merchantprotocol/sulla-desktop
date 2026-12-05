@@ -9,7 +9,7 @@ import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 export type HumanWebsiteLoginAccessLevel = AgentAccessLevel | 'none';
 
-/** Validates and evaluates the live policy on a human-owned website Login item. */
+/** Validates and evaluates the live policy on a website Login item. */
 export class HumanWebsiteLoginPolicy {
   constructor(
     private readonly gate: AgentPolicyGate = new AgentPolicyGate(),
@@ -61,9 +61,7 @@ export class HumanWebsiteLoginPolicy {
 
   /** Both persisted copies must independently grant the same operation. */
   levelForListingFromCopies(databasePolicy: unknown, encryptedPolicy: unknown, agentId: string): HumanWebsiteLoginAccessLevel {
-    const databaseLevel = this.levelForListing(databasePolicy, agentId);
-    const encryptedLevel = this.levelForListing(encryptedPolicy, agentId);
-    return this.restrictiveLevel(databaseLevel, encryptedLevel);
+    return this.effectivePolicyFromCopies(databasePolicy, encryptedPolicy, agentId)?.level ?? 'none';
   }
 
   levelForFillFromCopies(databasePolicy: unknown, encryptedPolicy: unknown, agentId: string, tabOrigin: unknown): HumanWebsiteLoginAccessLevel {

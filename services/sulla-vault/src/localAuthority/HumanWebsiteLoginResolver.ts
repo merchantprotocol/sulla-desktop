@@ -47,7 +47,7 @@ export class HumanWebsiteLoginResolver {
     return source ? { ...source, policy } : null;
   }
 
-  private resolveSource(integrationRef: string | null, item: VaultItemPlaintext, agentId: string) {
+  private resolveSource(integrationRef: ItemRow['integration_ref'], item: VaultItemPlaintext, agentId: string) {
     const top = { username: item.username, password: item.password };
     const savedOrigins = this.metadata.originsFromItemUris(item.uris);
     if (integrationRef === null) {
@@ -57,7 +57,7 @@ export class HumanWebsiteLoginResolver {
     const integration = item.integration;
     if (integration?.integrationId !== 'website' || typeof integration.accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(integration.accountId) ||
         integrationRef !== `website/${ integration.accountId }` ||
-        !this.metadata.allowsLinkedHumanAutofill(integration.properties, agentId)) return null;
+        !this.metadata.allowsLinkedAutofill(integration.properties, agentId)) return null;
 
     const embedded = { username: integration.properties?.username, password: integration.properties?.password };
     if (this.conflict(top.username, embedded.username) || this.conflict(top.password, embedded.password)) return null;
