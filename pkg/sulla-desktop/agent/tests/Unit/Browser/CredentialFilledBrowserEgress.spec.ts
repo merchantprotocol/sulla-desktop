@@ -63,6 +63,7 @@ class SyntheticWebContents extends EventEmitter {
   readonly document: any;
   readonly credentialAttributeWrites = new Map<string, number>();
   private readonly context: Context;
+  private readonly isolatedContexts = new Map<number, Context>();
   private currentUrl: URL;
 
   constructor(url = 'http://example.test/login') {
@@ -103,8 +104,8 @@ class SyntheticWebContents extends EventEmitter {
       }
       disconnect(): void {}
     };
+    this.document.defaultView.HTMLElement.prototype.getClientRects = () => [{ width: 120, height: 24 }];
     for (const input of Array.from(this.document.querySelectorAll('input')) as any[]) {
-      input.getClientRects = () => [{ width: 120, height: 24 }];
       const setAttribute = input.setAttribute.bind(input);
       input.setAttribute = (name: string, value: string) => {
         const oldValue = input.getAttribute(name);
@@ -131,13 +132,23 @@ class SyntheticWebContents extends EventEmitter {
     return await runInContext(code, this.context);
   }
 
-  executeJavaScriptInIsolatedWorld(_worldId: number, scripts: Array<{ code: string }>): Promise<unknown> {
-    return this.executeJavaScript(scripts[0]?.code ?? 'undefined');
+  async executeJavaScriptInIsolatedWorld(worldId: number, scripts: Array<{ code: string }>): Promise<unknown> {
+    let context = this.isolatedContexts.get(worldId);
+    if (!context) {
+      const world = {
+        document: this.document, location: this.currentUrl, getComputedStyle: this.window.getComputedStyle,
+        Event: this.window.Event, InputEvent: this.window.Event, HTMLInputElement: this.window.HTMLInputElement,
+      };
+      context = createContext(Object.assign(world, { window: world }));
+      this.isolatedContexts.set(worldId, context);
+    }
+    return await runInContext(scripts[0]?.code ?? 'undefined', context);
   }
 
   navigate(url: string): void {
     this.currentUrl = new URL(url);
     Object.defineProperty(this.window, 'location', { configurable: true, value: this.currentUrl });
+    this.isolatedContexts.clear();
     this.emit('did-navigate', {}, this.currentUrl.href);
   }
 }
@@ -288,10 +299,11 @@ describe('credential-filled browser tool egress', () => {
     expect(outputs).not.toContain(SYNTHETIC_OTHER_FIELD);
     expect(form.successBoolean).toBe(false);
     expect(form.responseString).toContain('Form values are unavailable on a vault-filled page.');
-    expect(html).toContain('value="[hidden]"');
+    expect(html).toBe('');
+    expect(dehydrated.responseString).toContain('[hidden]');
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_PASSWORD);
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_USERNAME);
-    expect(reader?.title).not.toContain(SYNTHETIC_USERNAME);
+    expect(reader).toBeNull();
     expect(evalJs.responseString).toContain('blocked for a document filled by the vault');
     expect(evalJs.successBoolean).toBe(false);
   });
@@ -332,6 +344,51 @@ describe('credential-filled browser tool egress', () => {
     expect(click.successBoolean).toBe(true);
     expect(screenshot?.metadata).toMatchObject({ fieldsRedacted: true });
     expect(form).toMatchObject({ successBoolean: false, responseString: expect.stringContaining('Form values are unavailable on a vault-filled page.') });
+  });
+
+  it('keeps Continue clickable without echoing reflected text or attributes from the filled tab (R5-05)', async() => {
+    const fill = await createHandler(webContents, new SyntheticFillBroker()).handle({
+      accountId: 'synthetic-account-id', tabId: TAB_ID, agentId: 'qa-agent', origin: 'http://example.test',
+    });
+    expect(fill).toMatchObject({ allowed: true, filled: true });
+
+    const marker = 'synthetic-reflected-marker';
+    const form = webContents.document.querySelector('form');
+    form.querySelector('#password').value = '';
+    form.innerHTML = `
+      <input id="${ marker }" name="${ marker }" placeholder="${ marker }" data-sulla-handle="${ marker }">
+      <a href="/next?token=${ marker }">${ marker }</a>
+      <textarea>${ marker }</textarea><p>${ marker }</p>
+      <button type="button" data-sulla-handle="${ marker }">Continue</button>
+    `;
+    webContents.document.title = marker;
+    const button = form.querySelector('button');
+    const continued = vi.fn(() => {
+      webContents.navigate(`https://example.test/result?token=${ marker }#return`);
+    });
+    button.addEventListener('click', continued);
+
+    const snapshot = await withinDeadline(callWorker(new GetPageSnapshotWorker(), { mode: 'dehydrated' }));
+    const full = await withinDeadline(callWorker(new GetPageSnapshotWorker(), { mode: 'full' }));
+    const text = await withinDeadline(callWorker(new GetPageTextWorker(), {}));
+    for (const output of [snapshot, full, text]) {
+      expect(output.successBoolean).toBe(true);
+      expect(output.responseString).not.toContain(marker);
+      expect(output.responseString).toContain('Credential-filled page');
+    }
+    const handle = snapshot.responseString.match(/(@btn-\d+) "Continue"/)?.[1];
+    expect(handle).toBeTruthy();
+
+    // A guest-world override must not replace the trusted action snapshot or click.
+    webContents.window.__sulla.dehydrate = () => ({ tree: marker });
+    webContents.window.sullaBridge.click = () => false;
+    const clicked = await withinDeadline(callWorker(new ClickElementWorker(), { handle }));
+    expect(continued).toHaveBeenCalledOnce();
+    expect(clicked.successBoolean).toBe(true);
+    expect(clicked.responseString).toContain('**URL**: https://example.test');
+    expect(clicked.responseString).toContain('Credential-filled page');
+    expect(clicked.responseString).not.toContain('/result');
+    expect(clicked.responseString).not.toContain(marker);
   });
 
   // risk: sign-in — arbitrary page code before fill could install a value-capturing listener.
