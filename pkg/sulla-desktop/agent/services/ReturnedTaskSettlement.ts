@@ -54,14 +54,17 @@ export class ReturnedTaskSettlement {
     if (task.threadId && this.ports.hasLiveRunner(task.threadId)) return false;
 
     const threadId = task.threadId ?? '';
-    const result = this.ports.resultFor(task, task.label || task.agentId || `task-${ taskIndex }`, threadId);
+    const result = task.acceptedResult ?? this.ports.resultFor(task, task.label || task.agentId || `task-${ taskIndex }`, threadId);
     // Another settler (the live runner, the reconciler or a wake turn's end) recorded it first: it delivers, not us.
     // The CAS is atomic only within the Desktop process (in-process per-job mutation queue; only Desktop main
     // writes agent_jobs). It is not a cross-process guarantee.
     if (!await this.ports.recordTaskCompletionOnce(jobId, taskIndex, result)) return false;
     const settled = await this.ports.getJob(jobId);
     if (!settled) return true;
-    await this.ports.deliver(settled, [result], taskIndex, result.status === 'error' ? result.output : undefined);
+    const winner = settled.tasks[taskIndex]?.completion ?? settled.tasks[taskIndex]?.acceptedResult ?? result;
+    if (!settled.tasks[taskIndex]?.completionDeliveredAt && !settled.completionDeliveredAt) {
+      await this.ports.deliver(settled, [winner], taskIndex, winner.status === 'error' ? winner.output : undefined);
+    }
 
     // The runner that would have called completeJob after every sibling
     // settled is gone too, so close the job once nothing is left open.

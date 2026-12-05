@@ -15,8 +15,7 @@ export interface RunnerTaskSettlementPorts {
  * The live spawn_agent runner's settlement of one finished task. A settler
  * (ReturnedTaskSettlement, driven by the liveness reconciler, a dormant wake
  * turn's end or the startup sweep) can record and deliver the same task first.
- * Delivery is not idempotent, so only the call that wins the compare-and-set
- * delivers; the loser leaves the recorded completion and the parent alone.
+ * The durable accepted return, when present, remains the completion winner.
  */
 export class RunnerTaskSettlement {
   constructor(private readonly ports: RunnerTaskSettlementPorts) {}
@@ -25,7 +24,11 @@ export class RunnerTaskSettlement {
   async settle(jobId: string, taskIndex: number, result: AgentJobResult): Promise<boolean> {
     if (!await this.ports.recordTaskCompletionOnce(jobId, taskIndex, result)) return false;
     const job = await this.ports.getJob(jobId);
-    if (job) await this.ports.deliver(job, [result], taskIndex, result.status === 'error' ? result.output : undefined);
+    const task = job?.tasks[taskIndex];
+    const winner = task?.completion ?? task?.acceptedResult ?? result;
+    if (job && !task?.completionDeliveredAt && !job.completionDeliveredAt) {
+      await this.ports.deliver(job, [winner], taskIndex, winner.status === 'error' ? winner.output : undefined);
+    }
     return true;
   }
 }

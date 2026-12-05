@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { Service } from '@sulla/foundation';
-import type { AgentJob, AgentJobTask } from '../../tools/agents/jobRegistry';
+import type { AgentJob, AgentJobResult, AgentJobTask } from '../../tools/agents/jobRegistry';
 import { AgentCompletionInboxService } from './AgentCompletionInboxService';
 
 export interface PendingCompletionSource {
   getPendingCompletions?(): Promise<AgentJob[]>;
   pendingCompletions?(): Promise<AgentJob[]>;
+  /** Builds a parent-facing result for older accepted returns without a stored formatted snapshot. */
+  acceptedResult?(job: AgentJob, taskIndex: number): Promise<AgentJobResult | undefined>;
 }
 
 export interface CompletionRecoveryTimer {
@@ -78,34 +80,52 @@ export class AgentCompletionRecoveryService extends Service {
     const jobs = this.source.getPendingCompletions
       ? await this.source.getPendingCompletions()
       : await this.source.pendingCompletions?.() ?? [];
-    for (const job of jobs) await this.recoverJob(job, minimumAgeMs);
-  }
-
-  private async recoverJob(job: AgentJob, minimumAgeMs: number): Promise<void> {
-    if (job.status === 'stopped' || this.inFlight.has(job.jobId) || !job.parentChannel || !job.parentThreadId) return;
-    this.inFlight.add(job.jobId);
-    try {
-      job.tasks.forEach((rawTask, taskIndex) => {
-        const task = rawTask as AgentJobTask & { completionFirstDeliveredAt?: number };
-        const result = task.completion ?? job.results[taskIndex];
-        // Older persisted jobs may not have any timestamps; treat them as long-pending
-        // so an immediate startup recovery still delivers their saved completion.
-        const returnedAt = task.returnedAt ?? task.finishedAt ?? job.finishedAt ?? job.createdAt ?? 0;
-        if (result && !this.deliveryPolicy.isDelivered(job, task) && this.clock() - returnedAt >= minimumAgeMs) {
-          this.inbox.enqueue(job.parentChannel!, job.parentThreadId!, {
-            jobId: job.jobId,
-            taskIndex,
-            results: [result],
-            notice: task.completionFirstDeliveredAt
-              ? `[re-delivery: first delivered at ${new Date(task.completionFirstDeliveredAt).toISOString()}] [job state: ${job.status}]\n\n${result.output}`
-              : undefined,
-          });
+    const pending: Array<{ job: AgentJob; task: AgentJobTask & { completionFirstDeliveredAt?: number }; taskIndex: number; result: AgentJobResult; queuedAtMs: number }> = [];
+    for (const job of jobs) {
+      const hasPendingAcceptedReturn = job.tasks.some(task => task.returnedAt !== undefined && !this.deliveryPolicy.isDelivered(job, task));
+      if ((job.status === 'stopped' && !hasPendingAcceptedReturn) || this.inFlight.has(job.jobId) || !job.parentChannel || !job.parentThreadId) continue;
+      this.inFlight.add(job.jobId);
+      try {
+        for (let taskIndex = 0; taskIndex < job.tasks.length; taskIndex++) {
+          const task = job.tasks[taskIndex] as AgentJobTask & { completionFirstDeliveredAt?: number };
+          // An explicit stop still suppresses ordinary stopped-task notices,
+          // but it cannot erase a contract that was durably accepted first.
+          if (job.status === 'stopped' && task.returnedAt === undefined) continue;
+          if (this.deliveryPolicy.isDelivered(job, task)) continue;
+          const result = task.returnedAt !== undefined
+            ? task.acceptedResult ?? await this.source.acceptedResult?.(job, taskIndex) ?? task.completion ?? job.results[taskIndex]
+            : task.completion ?? job.results[taskIndex];
+          // Older persisted jobs may not have timestamps; treat them as long-pending
+          // so an immediate startup recovery still delivers their saved completion.
+          const queuedAtMs = task.returnedAt ?? task.finishedAt ?? job.finishedAt ?? job.createdAt ?? 0;
+          if (result && this.clock() - queuedAtMs >= minimumAgeMs) pending.push({ job, task, taskIndex, result, queuedAtMs });
         }
-      });
-    } catch (error) {
-      console.warn(`[AgentCompletionRecovery] delivery failed for ${ job.jobId }; will retry:`, error);
-    } finally {
-      this.inFlight.delete(job.jobId);
+      } catch (error) {
+        console.warn(`[AgentCompletionRecovery] delivery preparation failed for ${ job.jobId }; will retry:`, error);
+      } finally {
+        this.inFlight.delete(job.jobId);
+      }
     }
+
+    // After a restart, replay accepted children in the order they won durable
+    // acceptance, not task-index or aggregate-job settlement order.
+    pending.sort((left, right) => left.queuedAtMs - right.queuedAtMs || left.job.createdAt - right.job.createdAt || left.taskIndex - right.taskIndex);
+    const recipients = new Map<string, { channel: string; threadId: string }>();
+    for (const { job, task, taskIndex, result, queuedAtMs } of pending) {
+      const channel = job.parentChannel!;
+      const threadId = job.parentThreadId!;
+      this.inbox.replay(channel, threadId, {
+        jobId: job.jobId,
+        taskIndex,
+        results: [result],
+        acceptedResult: task.returnedAt !== undefined,
+        queuedAtMs,
+        notice: task.completionFirstDeliveredAt
+          ? `[re-delivery: first delivered at ${new Date(task.completionFirstDeliveredAt).toISOString()}] [job state: ${job.status}]\n\n${result.output}`
+          : undefined,
+      }, false);
+      recipients.set(`${ channel }|${ threadId }`, { channel, threadId });
+    }
+    for (const recipient of recipients.values()) this.inbox.notifyReady(recipient.channel, recipient.threadId);
   }
 }
