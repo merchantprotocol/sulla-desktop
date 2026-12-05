@@ -42,6 +42,8 @@ vi.mock('../../../../vault-broker', () => ({
   },
 }));
 
+import type { ToolExecutionContext } from '../../../tools/executionContext';
+import { LocalVaultBrokerClientSupport } from '../../../../vault-broker/LocalVaultBrokerClientSupport';
 import { IntegrationService } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
@@ -223,15 +225,21 @@ function graphMetadata(agentId: string): Record<string, string> {
 /** The verified broker context chatCompletionsServer issues for every vault tool call in an agent session. */
 let vaultOwnerId = '';
 
-function agentContext(agentId: string): Record<string, any> {
+function agentContext(
+  agentId: string,
+  scope: ToolExecutionContext['credential_scope'] = { integration_id: 'website' },
+): ToolExecutionContext {
+  const now = Math.floor(Date.now() / 1000);
   return {
-    sub: vaultOwnerId, agent_id: agentId, pod_id: 'desktop:' + agentId, thread_id: agentId,
-    credential_scope: { integration_id: 'website' },
+    v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: vaultOwnerId,
+    agent_id: agentId, pod_id: 'desktop:' + agentId, thread_id: agentId,
+    scopes: [], iat: now, exp: now + 300, jti: 'synthetic-jti', request_id: 'synthetic-request',
+    credential_scope: scope,
   };
 }
 
 function agentClaims(agentId: string) {
-  return agentContext(agentId) as unknown as { sub: string; agent_id: string; pod_id: string };
+  return agentContext(agentId);
 }
 
 function wire(projector?: HumanWebsiteLoginAccountProjector) {
@@ -241,8 +249,11 @@ function wire(projector?: HumanWebsiteLoginAccountProjector) {
   vaultOwnerId = host.requireKeys().userId;
   broker.integrationMetadata.mockReset().mockImplementation((integrationId: string, accountId?: string) =>
     accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, integrationId, accountId));
-  broker.integrationMetadataForAgent.mockReset().mockImplementation((context: { sub: string; agent_id: string; pod_id: string }, integrationId: string, accountId?: string) =>
-    accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, context, integrationId, accountId));
+  broker.integrationMetadataForAgent.mockReset().mockImplementation((context: ToolExecutionContext, integrationId: string, accountId?: string) => {
+    // Use the real Desktop request builder; only the broker transport is replaced.
+    const { input } = LocalVaultBrokerClientSupport.agentMetadataRequest(context, integrationId, accountId);
+    return accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, input.claims, integrationId, input.accountId);
+  });
   return {
     accounts,
     service: new IntegrationService(),
@@ -396,9 +407,9 @@ class SyntheticWebsiteLoginFillBroker {
 class TestVaultListWorker extends VaultListWorker {
   constructor(service: IntegrationService) { super(() => service); }
 
-  list(agentId: string) {
+  list(agentId: string, context = agentContext(agentId)) {
     this.setState({ metadata: graphMetadata(agentId) } as any);
-    this.executionContext = agentContext(agentId) as any;
+    this.executionContext = context;
     return (this as any)._validatedCall({});
   }
 }
@@ -419,7 +430,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
     ), access);
   }
 
-  fill(agentId: string, accountId: string, tabUrl: string) {
+  fill(agentId: string, accountId: string, tabUrl: string, context = agentContext(agentId)) {
     const metadata = graphMetadata(agentId);
     const assetId = 'synthetic-tab-' + String(++assetSequence);
     const existing = tabRegistry.list().find(tab => tab.assetId === assetId);
@@ -427,7 +438,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
     const caller = TabCaller.fromToolState({ metadata });
     tabRegistry.open({ assetId, origin: 'agent', url: this.tabs.currentUrl(), caller });
     this.setState({ metadata } as any);
-    this.executionContext = agentContext(agentId) as any;
+    this.executionContext = context;
     return (this as any)._validatedCall({
       assetId,
       origin: new URL(tabUrl).origin,
@@ -664,6 +675,41 @@ describe.sequential('human-created website Login agent access with real vault cr
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
     assertNoCredentials(views.accounts);
     assertNoCredentials(views.secrets);
+  });
+
+  it('lists and fills authorized graph-session logins with an empty credential scope', async() => {
+    const saved = await saveLogin('Synthetic graph-session login');
+    const wired = wire();
+    // chatCompletionsServer's vault graph fallback mints this context with an empty scope.
+    const context = agentContext(CREATOR_AGENT_ID, {});
+    const list = await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID, context);
+    expect(list.responseString).toContain(saved.accountId);
+    const filled = await new TestVaultAutofillWorker(
+      wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill),
+    ).fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL, context);
+    expect(filled.result).toMatchObject({ filled: true });
+    expect(filled.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+    expect(context.credential_scope).toEqual({});
+  });
+
+  it('binds empty graph scopes to Clerk default without overriding a signed scope', async() => {
+    const { accounts } = wire();
+    const context = agentContext(CREATOR_AGENT_ID, {});
+    const { input } = LocalVaultBrokerClientSupport.agentMetadataRequest(context, 'clerk', 'default');
+    await expect(accounts.integrationMetadataForAgent(
+      BROKER_ID, BROKER_TOKEN, input.claims, 'clerk', input.accountId,
+    )).resolves.toMatchObject({ integrationId: 'clerk' });
+
+    const saved = await saveLogin('Synthetic scoped graph-session login');
+    for (const scope of [{ integration_id: 'clerk', account_id: 'default' },
+      { integration_id: 'website', account_id: 'other-account' }, { account_id: 'other-account' }]) {
+      const { input } = LocalVaultBrokerClientSupport.agentMetadataRequest(
+        agentContext(CREATOR_AGENT_ID, scope), 'website', saved.accountId,
+      );
+      await expect(accounts.integrationMetadataForAgent(
+        BROKER_ID, BROKER_TOKEN, input.claims, 'website', input.accountId,
+      )).rejects.toMatchObject({ code: 'policy_denied' });
+    }
   });
 
   it('refuses linked human website Logins when the effective policy is not an autofill grant (N11)', async() => {

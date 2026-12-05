@@ -37,9 +37,12 @@ export class LocalVaultBrokerClientSupport {
       throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
     }
     const claims = LocalVaultBrokerClientSupport.claimsFromContext(ctx);
-    // Graph contexts may have no credential scope yet. Bind this service request
-    // to the metadata target, but never overwrite an existing caller boundary.
-    if (claims.credential_scope === undefined &&
+    // The graph fallback issues {}, while other unbound callers omit the scope.
+    // Never replace a nonempty scope, including an item or repository boundary.
+    const scope = claims.credential_scope;
+    const unbound = scope === undefined ||
+      (scope !== null && typeof scope === 'object' && !Array.isArray(scope) && Object.keys(scope).length === 0);
+    if (unbound &&
         (integrationId === 'website' || (integrationId === 'clerk' && accountId === 'default'))) {
       claims.credential_scope = {
         integration_id: integrationId,
