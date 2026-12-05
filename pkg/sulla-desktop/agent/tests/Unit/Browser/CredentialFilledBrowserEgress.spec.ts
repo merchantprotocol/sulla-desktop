@@ -73,7 +73,7 @@ class SyntheticWebContents extends EventEmitter {
     this.window.window = this.window;
     this.window.document = this.document;
     Object.defineProperty(this.window, 'location', { configurable: true, value: this.currentUrl });
-    this.window.crypto = webcrypto;
+    Object.defineProperty(this.window, 'crypto', { configurable: true, value: webcrypto });
     this.window.atob = globalThis.atob;
     this.window.TextDecoder = TextDecoder;
     this.window.TextEncoder = TextEncoder;
