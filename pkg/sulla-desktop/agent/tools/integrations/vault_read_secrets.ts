@@ -76,6 +76,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       responseString += `Accounts: ${ accounts.length }\n\n`;
 
       for (const acct of accounts) {
+        const humanWebsiteLogin = this.websiteAccounts.isHumanWebsiteLogin(account_type, acct);
         const status = await service.getConnectionStatus(account_type, acct.account_id);
         const formValues = await service.getFormValues(account_type, acct.account_id);
 
@@ -110,7 +111,10 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
           const hasValue = prop.key in storedValues;
           let displayValue = '[NOT SET]';
-          if (hasValue) {
+          if (humanWebsiteLogin && (prop.key === 'username' || prop.key === 'password')) {
+            // Full AI access still cannot turn a human Login into a plaintext read; autofill is the only credential path.
+            displayValue = '[VAULT PROTECTED — use vault/autofill tool to fill this]';
+          } else if (hasValue) {
             const raw = String(storedValues[prop.key]);
 
             // Apply LLM access restrictions

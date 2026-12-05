@@ -11,7 +11,7 @@ vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
 // This suite covers vault policy/fill behavior; caller-scoped tab access is exercised with the real registry in VaultAutofillTabAccess.spec.ts.
-vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn() } }));
+vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn(), updateMeta: vi.fn() } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
 

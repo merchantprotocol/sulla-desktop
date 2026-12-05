@@ -81,4 +81,15 @@ export class AgentCredentialAccess {
     const verified = typeof executionContext?.agent_id === 'string' ? executionContext.agent_id.trim() : '';
     return verified || resolveAgentIdentity(metadata) || 'sulla';
   }
+
+  /** Human-owned website logins never use the legacy implicit `sulla` principal. */
+  attributableAgentIdFrom(
+    metadata: AgentIdentityMetadata | null | undefined,
+    executionContext?: { agent_id?: unknown } | null,
+  ): string | null {
+    const verified = typeof executionContext?.agent_id === 'string' ? executionContext.agent_id.trim() : '';
+    if (verified) return /^[A-Za-z0-9_.:-]{1,80}$/.test(verified) ? verified : null;
+    const graphIdentity = resolveAgentIdentity(metadata);
+    return graphIdentity && /^[A-Za-z0-9_.:-]{1,80}$/.test(graphIdentity) ? graphIdentity : null;
+  }
 }

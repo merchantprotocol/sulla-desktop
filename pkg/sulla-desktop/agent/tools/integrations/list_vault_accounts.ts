@@ -39,7 +39,7 @@ export class ListIntegrationAccountsWorker extends BaseTool {
       await service.initialize();
 
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
-      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type, { agentContext: this.executionContext }), agentId, this.executionContext);
 
       if (accounts.length === 0) {
         return {

@@ -59,7 +59,7 @@ export class BrokerItemRoutes {
         identity.token,
         requiredObject(body.claims, 'claims') as unknown as BrokerClaims,
         requiredString(request.params.integrationId, 'integrationId'),
-        requiredString(body.accountId, 'accountId'),
+        body.accountId === undefined || body.accountId === null ? undefined : requiredString(body.accountId, 'accountId'),
       ));
     });
     app.post('/v1/broker/website-login/fill-action', async(request, response) => {
@@ -69,6 +69,8 @@ export class BrokerItemRoutes {
         publicKey: requiredObject(request.body.publicKey, 'publicKey'),
         tabOrigin: requiredString(request.body.tabOrigin, 'tabOrigin'),
         displayNameCandidate: typeof request.body.displayNameCandidate === 'string' ? request.body.displayNameCandidate : undefined,
+        agentId: typeof request.body.agentId === 'string' ? request.body.agentId : undefined,
+        humanItem: request.body.humanItem,
       }));
     });
     app.put('/v1/broker/integrations/:integrationId/active-account', async(request, response) => {

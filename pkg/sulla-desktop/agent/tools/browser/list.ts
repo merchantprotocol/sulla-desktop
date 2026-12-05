@@ -4,7 +4,12 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
+import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata';
+import type { TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import type { BrowserTabViewManager as BrowserTabViewManagerType } from '@pkg/window/browserTabViewManager';
 
 import { BaseTool, ToolResponse } from '../base';
 
@@ -12,10 +17,24 @@ export class ListTabsWorker extends BaseTool {
   name = '';
   description = '';
 
+  constructor(
+    private readonly tabs: Pick<TabRegistry, 'list' | 'getActiveAssetId'> = tabRegistry,
+    private readonly tabViewManager: Pick<BrowserTabViewManagerType, 'getWebContents'> = BrowserTabViewManager.getInstance(),
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+  ) { super() }
+
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
     const caller = TabCaller.fromToolState(this.state);
-    const all = tabRegistry.list(caller);
-    const activeId = tabRegistry.getActiveAssetId();
+    const all = this.tabs.list(caller).map(tab => {
+      const webContents = this.tabViewManager.getWebContents(tab.assetId);
+      if (!webContents || !CredentialFilledDocumentGuard.forWebContents(webContents).isCredentialFillTainted()) return tab;
+      return {
+        ...tab,
+        title: 'Credential-filled page',
+        url: this.websiteLoginMetadata.safeFilledDocumentUrl(webContents.getURL()),
+      };
+    });
+    const activeId = this.tabs.getActiveAssetId();
 
     if (all.length === 0) {
       return { successBoolean: true, responseString: 'No browser tabs are available to this caller.' };

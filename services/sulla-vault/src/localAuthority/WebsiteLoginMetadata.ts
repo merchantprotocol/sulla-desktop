@@ -10,6 +10,63 @@ export interface WebsiteLoginSiteParts {
 }
 
 export class WebsiteLoginMetadata {
+  /** Namespaced human Login handle; metadata projection suppresses an occupied custom agent ID. */
+  accountIdForHumanItem(itemId: unknown): string | null {
+    return typeof itemId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(itemId)
+      ? `item-${ itemId.toLowerCase() }`
+      : null;
+  }
+
+  /** Returns the UUID only for a handle minted by accountIdForHumanItem. */
+  humanItemIdFromAccountId(accountId: unknown): string | null {
+    if (typeof accountId !== 'string') return null;
+    const match = /^item-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(accountId);
+    return match?.[1]?.toLowerCase() ?? null;
+  }
+
+  isHumanItemAccountId(accountId: unknown): boolean {
+    return this.humanItemIdFromAccountId(accountId) !== null;
+  }
+
+  /**
+   * Canonical, unique http(s) origins from encrypted Login URIs whose saved
+   * matcher can be enforced with origin-only metadata. Path-based, `never`,
+   * and unknown rules are excluded rather than widened to an origin grant.
+   */
+  originsFromItemUris(value: unknown): string[] {
+    if (!Array.isArray(value)) return [];
+    const origins: string[] = [];
+    for (const entry of value) {
+      const uriEntry = entry && typeof entry === 'object' ? entry as Record<string, unknown> : null;
+      const match = uriEntry?.match;
+      if (match !== undefined && match !== null && match !== 'default' && match !== 'domain' && match !== 'host') continue;
+      const uri = uriEntry?.uri;
+      const origin = this.originFrom(uri);
+      if (origin && !origins.includes(origin)) origins.push(origin);
+    }
+    return origins;
+  }
+
+  /** Parse a broker's JSON-encoded origin list, skipping malformed and non-web entries. */
+  originsFromMetadata(value: unknown): string[] {
+    let values: unknown = value;
+    if (typeof value === 'string') {
+      try {
+        const parsed: unknown = JSON.parse(value);
+        values = Array.isArray(parsed) ? parsed : [value];
+      } catch {
+        values = [value];
+      }
+    }
+    if (!Array.isArray(values)) return [];
+    const origins: string[] = [];
+    for (const entry of values) {
+      const origin = this.originFrom(entry);
+      if (origin && !origins.includes(origin)) origins.push(origin);
+    }
+    return origins;
+  }
+
   sitePartsFrom(value: unknown): WebsiteLoginSiteParts | null {
     if (typeof value !== 'string' || !value) return null;
     try {
@@ -31,11 +88,30 @@ export class WebsiteLoginMetadata {
     }
   }
 
-  /** Same canonical host and effective port; HTTP and HTTPS are both permitted. */
+  /** Agent-visible page address for a document whose credentials were filled. */
+  safeFilledDocumentUrl(value: unknown): string {
+    if (typeof value !== 'string' || !value) return '';
+    try {
+      const url = new URL(value);
+      // Origin only: a path can carry an account identifier or a token after a credential fill.
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
+    } catch {
+      return '';
+    }
+  }
+
+  /** Same canonical host and effective port; HTTPS grants never downgrade to HTTP. */
   matchesSite(savedValue: unknown, tabValue: unknown): boolean {
     const savedSite = this.sitePartsFrom(savedValue);
     const tabSite = this.sitePartsFrom(tabValue);
-    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite);
+    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite, false);
+  }
+
+  /** Human-owned credentials never downgrade from a saved HTTPS URI to HTTP. */
+  matchesHumanLoginSite(savedValue: unknown, tabValue: unknown): boolean {
+    const savedSite = this.sitePartsFrom(savedValue);
+    const tabSite = this.sitePartsFrom(tabValue);
+    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite, true);
   }
 
   /** The method is closure-free so the page-side location guard uses this exact rule. */
@@ -58,13 +134,14 @@ export class WebsiteLoginMetadata {
   }
 
   /** Host and normalized port are compared identically in main and the page. */
-  private matchesSiteParts(savedValue: unknown, tabValue: unknown): boolean {
+  private matchesSiteParts(savedValue: unknown, tabValue: unknown, prohibitHttpsDowngrade: boolean): boolean {
     if (!savedValue || typeof savedValue !== 'object' || !tabValue || typeof tabValue !== 'object') return false;
     const saved = savedValue as Record<string, unknown>;
     const tab = tabValue as Record<string, unknown>;
     const savedIsWeb = saved.protocol === 'http:' || saved.protocol === 'https:';
     const tabIsWeb = tab.protocol === 'http:' || tab.protocol === 'https:';
-    return savedIsWeb && tabIsWeb && typeof saved.hostname === 'string' && typeof tab.hostname === 'string' &&
+    const downgrade = prohibitHttpsDowngrade && saved.protocol === 'https:' && tab.protocol === 'http:';
+    return !downgrade && savedIsWeb && tabIsWeb && typeof saved.hostname === 'string' && typeof tab.hostname === 'string' &&
       typeof saved.port === 'string' && typeof tab.port === 'string' &&
       saved.hostname === tab.hostname && saved.port === tab.port;
   }
