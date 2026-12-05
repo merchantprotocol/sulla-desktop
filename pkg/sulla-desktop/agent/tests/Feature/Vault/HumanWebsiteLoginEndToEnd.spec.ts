@@ -738,6 +738,20 @@ describe.sequential('human-created website Login agent access with real vault cr
     }
   });
 
+  it('binds an account-only website metadata scope without widening the account selector', async() => {
+    const { accounts } = wire();
+    const selected = await saveLogin('Synthetic selected login');
+    await saveLogin('Synthetic other login');
+
+    const { input } = LocalVaultBrokerClientSupport.agentMetadataRequest(
+      agentContext(CREATOR_AGENT_ID, { account_id: selected.accountId }), 'website',
+    );
+    const metadata = await accounts.integrationMetadataForAgent(
+      BROKER_ID, BROKER_TOKEN, input.claims, 'website', input.accountId,
+    );
+    expect(metadata.accounts.map(account => account.accountId)).toEqual([selected.accountId]);
+  });
+
   it.each([
     { restriction: 'named-other-agent', properties: { agents: JSON.stringify([OTHER_AGENT_ID]) } },
     { restriction: 'malformed-agent-list', properties: { agents: JSON.stringify(['not a valid id']) } },

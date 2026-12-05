@@ -37,16 +37,19 @@ export class LocalVaultBrokerClientSupport {
       throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
     }
     const claims = LocalVaultBrokerClientSupport.claimsFromContext(ctx);
-    // The graph fallback issues {}, while other unbound callers omit the scope.
-    // Never replace a nonempty scope, including an item or repository boundary.
+    // The graph fallback issues {}. Bind a missing integration while retaining
+    // any account boundary. Leave item, repository and invalid scopes for Vault to refuse.
     const scope = claims.credential_scope;
     const unbound = scope === undefined ||
-      (scope !== null && typeof scope === 'object' && !Array.isArray(scope) && Object.keys(scope).length === 0);
+      (scope !== null && typeof scope === 'object' && !Array.isArray(scope) && scope.integration_id === undefined &&
+        Object.keys(scope).every(key => key === 'account_id') &&
+        (!Object.hasOwn(scope, 'account_id') || (typeof scope.account_id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(scope.account_id))));
     if (unbound &&
         (integrationId === 'website' || (integrationId === 'clerk' && accountId === 'default'))) {
+      const boundAccountId = scope?.account_id ?? accountId;
       claims.credential_scope = {
         integration_id: integrationId,
-        ...(accountId !== undefined ? { account_id: accountId } : {}),
+        ...(boundAccountId !== undefined ? { account_id: boundAccountId } : {}),
       };
     }
     return {
