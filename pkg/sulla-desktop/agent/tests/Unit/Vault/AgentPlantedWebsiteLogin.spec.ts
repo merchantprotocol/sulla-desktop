@@ -1247,6 +1247,8 @@ describe('human-owned website Login items', () => {
       const accountList = await (listedAccounts as any)._validatedCall({ account_type: 'website' });
       const read = new IntegrationGetCredentialsWorker();
       read.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
+      // Real dispatch issues a website-scoped agent context for vault tools (R7-04).
+      read.executionContext = { agent_id: CREATOR_AGENT_ID } as any;
       const secrets = await (read as any)._validatedCall({ account_type: 'website', include_secrets: true });
       const filled = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, handle);
       const agentVisible = [list, accountList, secrets, filled.result];
