@@ -8,7 +8,10 @@ const updaterHarness = vi.hoisted(() => ({
   instances: [] as Array<{ emit: (event: string, ...args: unknown[]) => boolean }>,
   checkForUpdates: vi.fn(),
   resolveCheck: undefined as ((result: unknown) => void) | undefined,
-  settingsEvents: undefined as { emit: (event: string, ...args: unknown[]) => boolean } | undefined,
+  settingsEvents: undefined as {
+    emit: (event: string, ...args: unknown[]) => boolean;
+    removeAllListeners: () => unknown;
+  } | undefined,
 }));
 const timerHarness = vi.hoisted(() => ({
   entries: [] as Array<{ callback: () => unknown; delay: number; active: boolean }>,
@@ -99,7 +102,7 @@ vi.mock('@pkg/main/mainEvents', async() => {
   const { EventEmitter: NodeEventEmitter } = await import('node:events');
   const emitter = new NodeEventEmitter();
 
-  updaterHarness.settingsEvents = emitter as unknown as { emit: (event: string, ...args: unknown[]) => boolean };
+  updaterHarness.settingsEvents = emitter;
 
   return { default: emitter };
 });
@@ -127,7 +130,6 @@ describe('updater retry control flow', () => {
     updaterHarness.instances.length = 0;
     updaterHarness.checkForUpdates.mockReset().mockResolvedValue({ updateInfo: { version: '2.0.0' } });
     updaterHarness.resolveCheck = undefined;
-    updaterHarness.settingsEvents = undefined;
     timerHarness.entries.length = 0;
 
     const updaterModule = await import('./index');
@@ -138,6 +140,7 @@ describe('updater retry control flow', () => {
 
   afterEach(() => {
     reconfigureUpdater?.();
+    updaterHarness.settingsEvents?.removeAllListeners();
     vi.restoreAllMocks();
   });
 
@@ -325,9 +328,7 @@ describe('updater retry control flow', () => {
 
   // risk: update configuration — a failed configuration must not start repeated checks when settings are toggled.
   it('does not retry a configuration failure through the settings-update listener', async() => {
-    vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
-      throw new Error('temporary updater configuration failure');
-    });
+    vi.spyOn(fs.promises, 'readFile').mockRejectedValueOnce(new Error('temporary updater configuration failure'));
 
     await expect(setupUpdate!(true)).rejects.toThrow('temporary updater configuration failure');
     updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: false } } });
