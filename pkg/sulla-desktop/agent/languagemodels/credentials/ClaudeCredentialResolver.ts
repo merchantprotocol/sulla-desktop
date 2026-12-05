@@ -7,6 +7,7 @@ import { usesContainerVaultAuthority, type ProviderCliBridgeLease } from '../../
 import { SullaSettingsModel } from '../../database/models/SullaSettingsModel';
 import { getIntegrationService } from '../../services/IntegrationService';
 import { createGuestClaudeAuth } from '../guestClaudeBridge';
+import type { ProviderBridgeRunCorrelation } from '../ProviderBridgeRunCorrelation';
 
 import type { BaseThreadState } from '../../nodes/Graph';
 
@@ -29,6 +30,7 @@ export interface ClaudeCredentialResolveOptions {
   execution?:      boolean;
   conversationId?: string;
   state?:          BaseThreadState;
+  bridgeCorrelation?: ProviderBridgeRunCorrelation;
   /** Propagate vault metadata faults. Routing sets this; catalog and status callers leave it unset. */
   strictMetadata?: boolean;
 }
@@ -66,6 +68,7 @@ export class ClaudeCredentialResolver {
         const bridge = await createGuestClaudeAuth({
           conversationId: options.conversationId ?? `claude-${ Date.now() }`,
           state:          options.state,
+          bridgeCorrelation: options.bridgeCorrelation,
         });
         if (bridge) {
           return bridge.oauthToken
