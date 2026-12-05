@@ -68,10 +68,28 @@ describe('durable late answers', () => {
     expect(f.send.mock.calls.map(call => call[1].type)).toEqual(['decision_answer_queued']);
     expect(f.decisions.markQuestionAnswerDelivered).not.toHaveBeenCalled();
   });
-  it('re-wakes the same durable claim after a lost notification without replacing the saved answer', async() => {
+  it('does not wake again when the no-row fallback finds an already queued identical answer', async() => {
+    // risk: duplicate input — a no-row idempotency receipt must not emit a second wake for the same durable answer.
     const f = fixture(); f.decisions.queueLateAnswer.mockResolvedValue(undefined); f.decisions.findById.mockResolvedValue({ ...record, attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers });
     await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true });
-    expect(f.send).toHaveBeenCalledExactlyOnceWith(record.channel, expect.objectContaining({ type: 'decision_answer_queued', data: { decisionId: record.id } }));
+    expect(f.send).not.toHaveBeenCalled();
+  });
+  it('does not wake or close an interrupted retry unless its durable retry write wins', async() => {
+    // risk: delivery correctness — a retry whose CAS returns no row cannot wake an unclaimed interrupted answer or close its card.
+    const f = fixture(); f.decisions.queueLateAnswer.mockResolvedValue(undefined); f.decisions.findById.mockResolvedValue({ ...record, status: 'answered', attention: 'active', answerDelivery: 'interrupted', answeredBy: { kind: 'human' }, answers: response.answers });
+    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: false, reason: expect.stringContaining('changed') });
+    expect(f.send).not.toHaveBeenCalled();
+  });
+  it('wakes once after an interrupted retry wins the durable write', async() => {
+    // risk: delivery correctness — a won explicit retry must resume normal inbox delivery exactly once.
+    const f = fixture();
+    const interrupted = { ...record, status: 'answered' as const, attention: 'active' as const, answerDelivery: 'interrupted' as const,
+      answeredBy: { kind: 'human' as const }, answers: response.answers };
+    f.decisions.queueLateAnswer.mockResolvedValue({ ...interrupted, attention: 'answered' as const, answerDelivery: 'queued' as const });
+
+    await expect(f.handler.handle(interrupted, response)).resolves.toMatchObject({ settled: true });
+
+    expect(f.send).toHaveBeenCalledExactlyOnceWith(record.channel, expect.objectContaining({ type: 'decision_answer_queued' }));
   });
   it('does not report a conflicting or dismissed request as answered', async() => {
     const f = fixture(); f.decisions.queueLateAnswer.mockResolvedValue(undefined); f.decisions.findById.mockResolvedValue({ ...record, attention: 'dismissed' });

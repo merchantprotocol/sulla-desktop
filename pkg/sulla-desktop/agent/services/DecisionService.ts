@@ -588,6 +588,8 @@ export class DecisionService {
       return { settled: false, reason: 'Only the authorized holder may take that action.' };
     }
     if (actor.kind === 'human' && agentHolder && response.action === 'answered') {
+      // Current creator invariant: requestQuestion() creates routed questions durably and never registers a DecisionWaitEntry.
+      // createRequest() registers timed waiters, and no production caller supplies routed questions through that separate path.
       if (entry?.busy) return { settled: false, reason: 'Already answered, unavailable, or not this conversation.' };
       return this.escalation.answerAsHuman(record, response, answered => this.lateAnswerHandler.handle(answered, response));
     }
