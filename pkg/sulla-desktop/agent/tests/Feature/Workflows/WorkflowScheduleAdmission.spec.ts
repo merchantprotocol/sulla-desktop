@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { TestDatabase } from '../../Support/TestDatabase';
 import { activateWorkflowOnState } from '../../../tools/workflow/execute_workflow';
+import { WorkflowExecutionModel } from '../../../database/models/WorkflowExecutionModel';
 import { WorkflowScheduleSlotKey } from '../../../../../../packages/workflow-engine/src/WorkflowSchedule';
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
@@ -38,7 +39,7 @@ dbDescribe('scheduled workflow admission with real Postgres', () => {
     const workflowId = `synthetic-schedule-${ randomUUID() }`;
     const nodeId = 'schedule-240';
     const expectedAt = new Date('2026-01-01T04:00:00.000Z');
-    const triggerKey = new WorkflowScheduleSlotKey(workflowId, nodeId, expectedAt).value();
+    const triggerKey = new WorkflowScheduleSlotKey(workflowId, nodeId, expectedAt, { frequency: 'every-minutes', intervalMinutes: 240 }).value();
     triggerKeys.push(triggerKey);
     const managerExecutionId = `manager-${ randomUUID() }`;
     await postgres.query(
@@ -70,7 +71,7 @@ dbDescribe('scheduled workflow admission with real Postgres', () => {
   // risk: ownership transfer race — concurrent manager/fallback claims for one slot admit exactly one run.
   it('atomically admits only one concurrent owner for a synthetic slot', async() => {
     const workflowId = `synthetic-schedule-${ randomUUID() }`;
-    const triggerKey = new WorkflowScheduleSlotKey(workflowId, 'schedule-240', new Date('2026-01-01T08:00:00.000Z')).value();
+    const triggerKey = new WorkflowScheduleSlotKey(workflowId, 'schedule-240', new Date('2026-01-01T08:00:00.000Z'), { frequency: 'every-minutes', intervalMinutes: 240 }).value();
     triggerKeys.push(triggerKey);
     const makeState = () => ({ messages: [], metadata: {} } as any);
     const definition = {
@@ -92,5 +93,24 @@ dbDescribe('scheduled workflow admission with real Postgres', () => {
     expect(results.filter(result => result.skipped === 'duplicate_schedule_slot')).toHaveLength(1);
     expect(states.filter(state => state.metadata.activeWorkflow)).toHaveLength(1);
     expect(await database.query('SELECT execution_id FROM workflow_executions WHERE trigger_key = $1', [triggerKey])).toHaveLength(1);
+  });
+
+  // risk: workflow isolation — a key collision cannot silently deduplicate a different workflow.
+  it('rejects a colliding key from a different workflow while preserving same-workflow dedup', async() => {
+    const ownerWorkflow = 'synthetic:workflow';
+    const triggerKey = new WorkflowScheduleSlotKey(ownerWorkflow, 'schedule:1', new Date('2026-01-01T12:00:00.000Z'), { frequency: 'every-minutes', intervalMinutes: 240 }).value();
+    triggerKeys.push(triggerKey);
+    const first = await WorkflowExecutionModel.admit({
+      executionId: `owner-${ randomUUID() }`, workflowId: ownerWorkflow, workflowName: 'Synthetic owner', workflowSlug: ownerWorkflow, triggerKey,
+    }, { maxConcurrentRuns: 2 });
+    const sameWorkflowRetry = await WorkflowExecutionModel.admit({
+      executionId: `retry-${ randomUUID() }`, workflowId: ownerWorkflow, workflowName: 'Synthetic owner', workflowSlug: ownerWorkflow, triggerKey,
+    }, { maxConcurrentRuns: 2 });
+
+    expect(first).toMatchObject({ admitted: true });
+    expect(sameWorkflowRetry).toEqual({ admitted: false, executionId: '' });
+    await expect(WorkflowExecutionModel.admit({
+      executionId: `collision-${ randomUUID() }`, workflowId: 'synthetic', workflowName: 'Other workflow', workflowSlug: 'other', triggerKey,
+    }, { maxConcurrentRuns: 2 })).rejects.toThrow('another workflow');
   });
 });

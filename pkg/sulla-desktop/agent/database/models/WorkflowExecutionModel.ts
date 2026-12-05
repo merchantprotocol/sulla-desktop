@@ -128,9 +128,12 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
       await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`workflow-admission:${ params.workflowId }`]);
       if (params.triggerKey) {
         const existing = (await client.query(
-          'SELECT 1 FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
+          'SELECT workflow_id FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
         )).rows[0];
-        if (existing) return { admitted: false, executionId: '' };
+        if (existing) {
+          if (existing.workflow_id !== params.workflowId) throw new Error('Schedule trigger key conflicts with an execution from another workflow.');
+          return { admitted: false, executionId: '' };
+        }
       }
       if (options.supersedesExecutionId) {
         await WorkflowExecutionModel.supersede(options.supersedesExecutionId, params.executionId, client);
@@ -154,10 +157,10 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
             params.scopeGeneration ?? null, params.triggerKey],
         );
         if (!inserted.rowCount) {
-          const existing = (await client.query(
-            'SELECT 1 FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
+          const existing = (await client.query<{ workflow_id: string }>(
+            'SELECT workflow_id FROM workflow_executions WHERE trigger_key = $1', [params.triggerKey],
           )).rows[0];
-          if (existing) return { admitted: false, executionId: '' };
+          if (existing?.workflow_id === params.workflowId) return { admitted: false, executionId: '' };
           throw new Error('Schedule trigger key conflicted with an execution from another workflow.');
         }
       } else {
@@ -426,10 +429,11 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
   }
 
   /** Existence-only slot lookup for catch-up, which must not disclose foreign execution IDs. */
-  static async hasTriggerKey(triggerKey: string): Promise<boolean> {
-    return Boolean(await postgresClient.queryOne(
-      'SELECT 1 FROM workflow_executions WHERE trigger_key = $1', [triggerKey],
-    ));
+  static async getTriggerKeyWorkflowId(triggerKey: string): Promise<string | null> {
+    const row = await postgresClient.queryOne<{ workflow_id: string }>(
+      'SELECT workflow_id FROM workflow_executions WHERE trigger_key = $1', [triggerKey],
+    );
+    return row?.workflow_id ?? null;
   }
 
   /**

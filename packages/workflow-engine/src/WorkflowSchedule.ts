@@ -18,7 +18,7 @@ export interface WorkflowScheduleTimezoneResult {
  *
  * For every-minutes schedules, intervals up to 59 use cron minute fields as
  * before. Supported whole-hour intervals that evenly divide a day use UTC
- * boundaries (240 minutes => `0 */4 * * *`, anchored at UTC midnight), even
+ * boundaries (240 minutes => UTC midnight, then every four hours), even
  * when a workflow specifies another timezone. This keeps their elapsed cadence
  * stable across DST. Existing short and hourly/daily/weekly/monthly schedules
  * keep their configured timezone or the caller's historical default.
@@ -116,15 +116,75 @@ export class WorkflowSchedulePolicy {
   }
 }
 
+export interface WorkflowScheduleJob {
+  nextInvocation(): Date | null;
+  cancel(): boolean;
+}
+
+export interface WorkflowScheduleScheduler {
+  scheduleJob(
+    spec: { rule: string; tz: string },
+    callback: (fireDate: Date) => void | Promise<void>,
+  ): WorkflowScheduleJob | null;
+}
+
+export interface WorkflowScheduleRegistration {
+  cronExpression: string | null;
+  timezone: string | null;
+  diagnostic: string | null;
+  job: WorkflowScheduleJob | null;
+}
+
+/** Shared registration path used by the workflow manager and Desktop fallback scheduler. */
+export class WorkflowScheduleArmer {
+  constructor(
+    private readonly scheduler: WorkflowScheduleScheduler,
+    private readonly policy: WorkflowSchedulePolicy = new WorkflowSchedulePolicy(),
+  ) {}
+
+  arm(
+    config: Record<string, unknown>,
+    defaultTimezone: string,
+    callback: (fireDate: Date) => void | Promise<void>,
+  ): WorkflowScheduleRegistration {
+    const built = this.policy.build(config);
+    if (!built.cronExpression) return { cronExpression: null, timezone: null, diagnostic: built.diagnostic, job: null };
+
+    const resolved = this.policy.resolveTimezone(config, defaultTimezone);
+    if (!resolved.timezone) return { cronExpression: null, timezone: null, diagnostic: resolved.diagnostic, job: null };
+
+    const job = this.scheduler.scheduleJob({ rule: built.cronExpression, tz: resolved.timezone }, callback);
+    return {
+      cronExpression: built.cronExpression,
+      timezone: resolved.timezone,
+      diagnostic: job ? null : `Could not arm cron "${ built.cronExpression }" in timezone "${ resolved.timezone }".`,
+      job,
+    };
+  }
+}
+
 /** Stable persisted key shared by the manager scheduler, local fallback, and catch-up. */
 export class WorkflowScheduleSlotKey {
+  static registryKey(workflowId: string, nodeId: string): string {
+    return JSON.stringify([workflowId, nodeId]);
+  }
+
   constructor(
     private readonly workflowId: string,
     private readonly nodeId: string,
     private readonly scheduledAt: Date,
+    private readonly config?: Readonly<Record<string, unknown>>,
   ) {}
 
   value(): string {
-    return `schedule:${ this.workflowId }:${ this.nodeId }:${ this.scheduledAt.toISOString() }`;
+    const interval = Number(this.config?.intervalMinutes ?? 15);
+    const isNewExtendedInterval = this.config?.frequency === 'every-minutes'
+      && Number.isSafeInteger(interval) && interval > 59;
+    const legacyIdsAreUnambiguous = !this.workflowId.includes(':') && !this.nodeId.includes(':');
+    if (!isNewExtendedInterval && legacyIdsAreUnambiguous) {
+      return `schedule:${ this.workflowId }:${ this.nodeId }:${ this.scheduledAt.toISOString() }`;
+    }
+
+    return `schedule:v2:${ encodeURIComponent(this.workflowId) }:${ encodeURIComponent(this.nodeId) }:${ this.scheduledAt.toISOString() }`;
   }
 }

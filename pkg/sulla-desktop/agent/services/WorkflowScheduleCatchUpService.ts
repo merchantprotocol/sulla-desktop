@@ -29,7 +29,7 @@ export interface WorkflowScheduleRow {
 
 export interface WorkflowScheduleCatchUpPorts {
   listProductionWorkflows(): Promise<WorkflowScheduleRow[]>;
-  hasTriggerKey(triggerKey: string): Promise<boolean>;
+  getTriggerKeyWorkflowId(triggerKey: string): Promise<string | null>;
   hasActiveByWorkflow(workflowId: string): Promise<boolean>;
   dispatch(workflowId: string, triggerInput: string, triggerKey: string): Promise<{ skipped?: string } | void>;
   now(): Date;
@@ -89,10 +89,14 @@ export class WorkflowScheduleCatchUpService {
           lines.push(`  • ${ name } — ok: last expected fire ${ previousFire.toISOString() } is outside the ${ lookbackDays }d lookback`);
           continue;
         }
-        const triggerKey = new WorkflowScheduleSlotKey(id, String(node.id), previousFire).value();
-        const alreadyClaimed = await this.ports.hasTriggerKey(triggerKey);
-        if (alreadyClaimed) {
+        const triggerKey = new WorkflowScheduleSlotKey(id, String(node.id), previousFire, config).value();
+        const claimedWorkflowId = await this.ports.getTriggerKeyWorkflowId(triggerKey);
+        if (claimedWorkflowId === id) {
           lines.push(`  • ${ name } — ok: slot ${ previousFire.toISOString() } already claimed; no duplicate dispatch`);
+          continue;
+        }
+        if (claimedWorkflowId) {
+          lines.push(`  • ${ name } — skipped: schedule slot key conflicts with another workflow`);
           continue;
         }
 

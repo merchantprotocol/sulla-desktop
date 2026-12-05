@@ -16,15 +16,15 @@ function fixture(now = '2026-01-01T04:01:00.000Z') {
       frequency: 'every-minutes', intervalMinutes: 240, timezone: 'America/Los_Angeles',
     } } }] },
   } }];
-  const claimed = new Set<string>();
+  const claimed = new Map<string, string>();
   const dispatched: { workflowId: string; triggerInput: string; triggerKey: string }[] = [];
   const service = new WorkflowScheduleCatchUpService({
     listProductionWorkflows: async() => rows,
-    hasTriggerKey: async(triggerKey) => claimed.has(triggerKey),
+    getTriggerKeyWorkflowId: async(triggerKey) => claimed.get(triggerKey) ?? null,
     hasActiveByWorkflow: async() => false,
     dispatch: async(runWorkflowId, triggerInput, triggerKey) => {
       dispatched.push({ workflowId: runWorkflowId, triggerInput, triggerKey });
-      claimed.add(triggerKey);
+      claimed.set(triggerKey, runWorkflowId);
     },
     now: () => new Date(now),
   }, new WorkflowSchedulePolicy(), 'UTC');
@@ -39,7 +39,7 @@ describe('WorkflowScheduleCatchUpService', () => {
     const first = await f.service.run();
     expect(first).toMatchObject({ missedCount: 1, dispatchedCount: 1 });
     expect(f.dispatched).toHaveLength(1);
-    expect(f.dispatched[0].triggerKey).toBe('schedule:synthetic-four-hour:schedule-1:2026-01-01T04:00:00.000Z');
+    expect(f.dispatched[0].triggerKey).toBe('schedule:v2:synthetic-four-hour:schedule-1:2026-01-01T04:00:00.000Z');
     expect(f.dispatched[0].triggerInput).toContain('expected at 2026-01-01T04:00:00.000Z');
 
     const retry = await f.service.run();
@@ -51,7 +51,7 @@ describe('WorkflowScheduleCatchUpService', () => {
   // risk: owner transfer duplicate — a new owner sees a globally claimed manager slot and cannot redispatch it.
   it('does not redispatch a slot already claimed by the manager before cross-owner retry', async() => {
     const f = fixture();
-    f.claimed.add(new WorkflowScheduleSlotKey(f.workflowId, f.nodeId, new Date('2026-01-01T04:00:00.000Z')).value());
+    f.claimed.set(new WorkflowScheduleSlotKey(f.workflowId, f.nodeId, new Date('2026-01-01T04:00:00.000Z'), { frequency: 'every-minutes', intervalMinutes: 240 }).value(), f.workflowId);
     const result = await f.service.run();
 
     expect(result.dispatchedCount).toBe(0);
@@ -59,16 +59,29 @@ describe('WorkflowScheduleCatchUpService', () => {
     expect(f.dispatched).toHaveLength(0);
   });
 
+  // risk: wrong-workflow collision — a globally unique key owned by another workflow is not treated as a valid dedup.
+  it('fails closed when a colliding slot key belongs to a different workflow', async() => {
+    const f = fixture();
+    const key = new WorkflowScheduleSlotKey(f.workflowId, f.nodeId, new Date('2026-01-01T04:00:00.000Z'), { frequency: 'every-minutes', intervalMinutes: 240 }).value();
+    f.claimed.set(key, 'different-workflow');
+    const result = await f.service.run();
+
+    expect(result.dispatchedCount).toBe(0);
+    expect(result.lines.join('\n')).toContain('conflicts with another workflow');
+    expect(result.lines.join('\n')).not.toContain('different-workflow');
+    expect(f.dispatched).toHaveLength(0);
+  });
+
   // risk: timezone recovery — extended-interval catch-up uses the UTC occurrence through DST.
   it('recovers the same UTC four-hour slot regardless of the configured local timezone', async() => {
     const workflowId = 'synthetic-four-hour-dst';
-    const triggerKey = new WorkflowScheduleSlotKey(workflowId, 'schedule-1', new Date('2026-03-08T08:00:00.000Z')).value();
+    const triggerKey = new WorkflowScheduleSlotKey(workflowId, 'schedule-1', new Date('2026-03-08T08:00:00.000Z'), { frequency: 'every-minutes', intervalMinutes: 240 }).value();
     const dispatched: string[] = [];
     const service = new WorkflowScheduleCatchUpService({
       listProductionWorkflows: async() => [{ attributes: { id: workflowId, name: 'Synthetic DST schedule', definition: { nodes: [
         { id: 'schedule-1', data: { category: 'trigger', subtype: 'schedule', config: { frequency: 'every-minutes', intervalMinutes: 240, timezone: 'America/Los_Angeles' } } },
       ] } } }],
-      hasTriggerKey: async() => false,
+      getTriggerKeyWorkflowId: async() => null,
       hasActiveByWorkflow: async() => false,
       dispatch: async(_id, _input, key) => { dispatched.push(key); },
       now: () => new Date('2026-03-08T08:01:00.000Z'),
@@ -86,7 +99,7 @@ describe('WorkflowScheduleCatchUpService', () => {
       listProductionWorkflows: async() => [{ attributes: { ...({ id: f.workflowId, name: 'Bad synthetic schedule' }), definition: { nodes: [
         { id: f.nodeId, data: { category: 'trigger', subtype: 'schedule', config: { frequency: 'every-minutes', intervalMinutes: 90 } } },
       ] } } }],
-      hasTriggerKey: async() => false,
+      getTriggerKeyWorkflowId: async() => null,
       hasActiveByWorkflow: async() => false,
       dispatch: async() => { throw new Error('invalid schedule must not dispatch'); },
       now: () => new Date('2026-01-01T04:01:00.000Z'),
@@ -109,7 +122,7 @@ describe('WorkflowScheduleCatchUpService', () => {
           frequency: 'every-minutes', intervalMinutes: 240, timezone: 'UTC',
         } } }] },
       } }],
-      hasTriggerKey: async() => false,
+      getTriggerKeyWorkflowId: async() => null,
       hasActiveByWorkflow: async() => true,
       dispatch: async() => { throw new Error('active schedule must not dispatch'); },
       now: () => new Date('2026-01-01T04:01:00.000Z'),

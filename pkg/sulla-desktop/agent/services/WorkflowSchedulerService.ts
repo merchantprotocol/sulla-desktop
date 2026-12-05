@@ -17,7 +17,7 @@ import schedule from 'node-schedule';
 
 import { SCHEDULE_TRIGGER } from '@pkg/pages/editor/workflow/types';
 import Logging from '@pkg/utils/logging';
-import { WorkflowSchedulePolicy, WorkflowScheduleSlotKey } from '../../../../packages/workflow-engine/src/WorkflowSchedule';
+import { WorkflowScheduleArmer, WorkflowSchedulePolicy, WorkflowScheduleSlotKey, type WorkflowScheduleJob } from '../../../../packages/workflow-engine/src/WorkflowSchedule';
 
 // Persisted logger: with plain console, cron fires and scheduled-run failures
 // never reached a log file, so a routine that silently stopped running (e.g.
@@ -42,7 +42,7 @@ interface ScheduledWorkflowJob {
   nodeId:         string;
   cronExpression: string;
   timezone:       string;
-  job:            schedule.Job;
+  job:            WorkflowScheduleJob;
 }
 
 interface ProductionRow {
@@ -99,6 +99,9 @@ export class WorkflowSchedulerService {
   private containerOwned = false;
   private recoveryMonitor: ReturnType<typeof setInterval> | null = null;
   private readonly schedulePolicy = new WorkflowSchedulePolicy();
+  private readonly scheduleArmer = new WorkflowScheduleArmer({
+    scheduleJob: (spec, callback) => schedule.scheduleJob(spec, callback),
+  }, this.schedulePolicy);
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
@@ -324,33 +327,9 @@ export class WorkflowSchedulerService {
     node:         ScheduleNode,
   ): boolean {
     const config = node.data?.config || {};
-    const { cronExpression, diagnostic } = this.schedulePolicy.build(config);
+    const jobKey = WorkflowScheduleSlotKey.registryKey(workflowId, node.id);
 
-    if (!cronExpression) {
-      const issue = {
-        workflowId,
-        workflowName,
-        nodeId:     node.id,
-        diagnostic: diagnostic ?? 'Invalid schedule configuration.',
-      };
-      this.invalidSchedules.push(issue);
-      console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — ${ issue.diagnostic }`);
-      return false;
-    }
-
-    const defaultTimezone = this.defaultTimezone();
-    const { timezone, diagnostic: timezoneDiagnostic } = this.schedulePolicy.resolveTimezone(config, defaultTimezone);
-    if (!timezone) {
-      const issue = { workflowId, workflowName, nodeId: node.id, diagnostic: timezoneDiagnostic ?? 'Invalid schedule timezone.' };
-      this.invalidSchedules.push(issue);
-      console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — ${ issue.diagnostic }`);
-      return false;
-    }
-    const jobKey = `${ workflowId }:${ node.id }`;
-
-    const job = schedule.scheduleJob(
-      { rule: cronExpression, tz: timezone },
-      async(fireDate: Date) => {
+    const registration = this.scheduleArmer.arm(config, this.defaultTimezone(), async(fireDate: Date) => {
         console.log(`[WorkflowSchedulerService] Cron fired for workflow "${ workflowName }" (node ${ node.id })`);
         try {
           const { getModelProviderService } = await import('./ModelProviderService');
@@ -365,7 +344,7 @@ export class WorkflowSchedulerService {
           // Dynamic import — avoids a hard cycle between the scheduler
           // (agent-layer) and the routine execution helper (main-layer).
           const { executeRoutine } = await import('@pkg/main/sullaRoutineTemplateEvents');
-          const triggerKey = new WorkflowScheduleSlotKey(workflowId, node.id, fireDate).value();
+          const triggerKey = new WorkflowScheduleSlotKey(workflowId, node.id, fireDate, config).value();
           const result = await executeRoutine(workflowId, `Scheduled trigger fired for routine ${ workflowName }`, { triggerKey });
           if (result?.skipped) {
             console.log(`[WorkflowSchedulerService] Scheduled run of "${ workflowName }" skipped: ${ result.skipped }`);
@@ -373,11 +352,11 @@ export class WorkflowSchedulerService {
         } catch (err) {
           console.error(`[WorkflowSchedulerService] Failed to execute scheduled routine "${ workflowName }":`, err);
         }
-      },
-    );
+      });
 
-    if (!job) {
-      const issue = { workflowId, workflowName, nodeId: node.id, diagnostic: `Could not arm cron "${ cronExpression }" in timezone "${ timezone }".` };
+    const { cronExpression, timezone, job, diagnostic } = registration;
+    if (!job || !cronExpression || !timezone) {
+      const issue = { workflowId, workflowName, nodeId: node.id, diagnostic: diagnostic ?? 'Invalid schedule configuration.' };
       this.invalidSchedules.push(issue);
       console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — ${ issue.diagnostic }`);
       return false;

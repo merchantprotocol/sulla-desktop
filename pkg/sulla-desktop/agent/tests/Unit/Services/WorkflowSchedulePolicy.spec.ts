@@ -102,10 +102,26 @@ describe('WorkflowSchedulePolicy', () => {
   // risk: duplicate dispatch — manager, local refresh, catch-up retry, and ownership transfer use the exact slot key.
   it('generates the same durable trigger key for the same missed slot', () => {
     const scheduledAt = new Date('2026-01-01T04:00:00.000Z');
-    const fromManager = new WorkflowScheduleSlotKey('synthetic-240', 'schedule-1', scheduledAt).value();
-    const fromCatchUpRetry = new WorkflowScheduleSlotKey('synthetic-240', 'schedule-1', new Date(scheduledAt)).value();
-    expect(fromManager).toBe('schedule:synthetic-240:schedule-1:2026-01-01T04:00:00.000Z');
+    const config = { frequency: 'every-minutes', intervalMinutes: 240 };
+    const fromManager = new WorkflowScheduleSlotKey('synthetic-240', 'schedule-1', scheduledAt, config).value();
+    const fromCatchUpRetry = new WorkflowScheduleSlotKey('synthetic-240', 'schedule-1', new Date(scheduledAt), config).value();
+    expect(fromManager).toBe('schedule:v2:synthetic-240:schedule-1:2026-01-01T04:00:00.000Z');
     expect(fromCatchUpRetry).toBe(fromManager);
+  });
+
+  // risk: delimiter collision — raw workflow and node IDs cannot alias another slot.
+  it('versions delimiter-bearing IDs while preserving legacy keys for pre-existing schedules', () => {
+    const scheduledAt = new Date('2026-01-01T04:00:00.000Z');
+    const legacy = new WorkflowScheduleSlotKey('workflow-a', 'schedule-1', scheduledAt, { frequency: 'daily' }).value();
+    const legacyShort = new WorkflowScheduleSlotKey('workflow-a', 'schedule-15', scheduledAt, { frequency: 'every-minutes', intervalMinutes: 15 }).value();
+    const first = new WorkflowScheduleSlotKey('workflow:a', 'node', scheduledAt, { frequency: 'daily' }).value();
+    const second = new WorkflowScheduleSlotKey('workflow', 'a:node', scheduledAt, { frequency: 'daily' }).value();
+
+    expect(legacy).toBe('schedule:workflow-a:schedule-1:2026-01-01T04:00:00.000Z');
+    expect(legacyShort).toBe('schedule:workflow-a:schedule-15:2026-01-01T04:00:00.000Z');
+    expect(first).not.toBe(second);
+    expect(first).toContain('schedule:v2:');
+    expect(WorkflowScheduleSlotKey.registryKey('workflow:a', 'node')).not.toBe(WorkflowScheduleSlotKey.registryKey('workflow', 'a:node'));
   });
 
   // risk: backward compatibility — short/calendar schedules keep each scheduler's old default timezone.
