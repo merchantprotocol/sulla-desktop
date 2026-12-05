@@ -127,12 +127,16 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     return rows.length > 0;
   }
 
-  async pendingMessagesForThread(threadId: string): Promise<AgentJobMessage[]> {
+  async pendingMessagesForThread(threadId: string, expectedTarget?: AgentJobTaskIdentity): Promise<AgentJobMessage[]> {
+    if (expectedTarget && (expectedTarget.threadId !== threadId || !expectedTarget.jobId ||
+      !Number.isInteger(expectedTarget.taskIndex) || expectedTarget.taskIndex < 0)) return [];
+    const targetFilter = expectedTarget ? 'AND job_id = $2 AND task_index = $3' : '';
+    const bindings = expectedTarget ? [threadId, expectedTarget.jobId, expectedTarget.taskIndex] : [threadId];
     const rows = await this.connection.select<any>(
       `WITH candidate_tasks AS MATERIALIZED (
          SELECT job_id, task_index
            FROM agent_job_tasks
-          WHERE thread_id = $1 AND thread_id IS NOT NULL
+          WHERE thread_id = $1 AND thread_id IS NOT NULL ${ targetFilter }
        )
        SELECT m.*
          FROM candidate_tasks candidate
@@ -144,19 +148,40 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
           AND (j.tasks -> candidate.task_index)->>'threadId' = $1
           AND (j.tasks -> candidate.task_index)->>'status' IN ('queued', 'running', 'parked')
         ORDER BY m.created_at ASC`,
-      [threadId],
+      bindings,
     );
 
     return (rows ?? []).map(row => this.rowToMessage(row));
   }
 
-  async markMessagesDelivered(ids: string[], threadId: string): Promise<void> {
+  async markMessagesDelivered(ids: string[], threadId: string, expectedTarget?: AgentJobTaskIdentity): Promise<void> {
     if (ids.length === 0) return;
+    if (expectedTarget && (expectedTarget.threadId !== threadId || !expectedTarget.jobId ||
+      !Number.isInteger(expectedTarget.taskIndex) || expectedTarget.taskIndex < 0)) return;
+    const targetFilter = expectedTarget ? 'AND m.job_id = $3 AND m.task_index = $4' : '';
+    const bindings = expectedTarget
+      ? [ids as unknown as string, threadId, expectedTarget.jobId, expectedTarget.taskIndex]
+      : [ids as unknown as string, threadId];
     await this.connection.run(
-      `UPDATE agent_job_messages
+      `UPDATE agent_job_messages AS m
           SET delivered_at = now(), delivery_thread_id = $2
-        WHERE id = ANY($1::text[]) AND delivered_at IS NULL`,
-      [ids as unknown as string, threadId],
+        WHERE m.id = ANY($1::text[])
+          AND m.delivered_at IS NULL
+          AND (m.delivery_thread_id IS NULL OR m.delivery_thread_id = $2)
+          AND EXISTS (
+            SELECT 1
+              FROM agent_jobs j
+              JOIN agent_job_tasks current_task
+                ON current_task.job_id = m.job_id AND current_task.task_index = m.task_index
+             WHERE j.job_id = m.job_id
+               AND j.status IN ('running', 'parked')
+               AND current_task.thread_id = $2
+               AND current_task.thread_id IS NOT NULL
+               AND (j.tasks -> m.task_index)->>'threadId' = $2
+               AND (j.tasks -> m.task_index)->>'status' IN ('queued', 'running', 'parked')
+          )
+          ${ targetFilter }`,
+      bindings,
     );
     this.telemetryChanged();
   }

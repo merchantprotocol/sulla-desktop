@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { AgentJobMessage } from '../../database/models/AgentJobMessagingModel';
+import type { AgentJobMessage, AgentJobTaskIdentity } from '../../database/models/AgentJobMessagingModel';
 
 const CHECKIN_GUIDANCE = `[Worker check-ins]
 Call report_progress at each meaningful milestone and at least every ~5 minutes while working. Include blockers immediately. Check every new turn for blocks labelled "Message from orchestrator" and treat them as new direction for the current task.`;
@@ -35,6 +35,18 @@ function representedMessageIds(state: any): Set<string> {
 }
 
 class QueuedWorkerMessagePresenter {
+  forTarget(messages: AgentJobMessage[], expectedTarget?: AgentJobTaskIdentity): AgentJobMessage[] {
+    return messages.filter(message => {
+      if (expectedTarget) {
+        return message.jobId === expectedTarget.jobId && message.taskIndex === expectedTarget.taskIndex;
+      }
+      // A scoped routine blocker may only be consumed by a prompt carrying
+      // the exact delegated task identity. Human decision FYIs keep their
+      // existing thread-bound delivery when no delegated identity is present.
+      return !(message.messageKind === 'decision-fyi' && message.message.startsWith('[Blocker update from '));
+    });
+  }
+
   present(message: AgentJobMessage): string {
     return message.messageKind === 'decision' || message.messageKind === 'decision-fyi'
       ? message.message : `[Message from orchestrator]\n${ message.message }`;
@@ -47,28 +59,35 @@ export async function prepareWorkerTurnPrompt(state: any, basePrompt: string): P
   const workerGuidance = new WorkerPromptBuilder().build(state.metadata);
   const threadId = typeof state.metadata.threadId === 'string' ? state.metadata.threadId : '';
   if (!threadId) return `${ CHECKIN_GUIDANCE }\n\n${ REVIEW_GUIDANCE }\n\n${ workerGuidance }\n\n${ basePrompt }`;
+  const jobId = state.metadata.delegatedJobId;
+  const taskIndex = state.metadata.delegatedTaskIndex;
+  const expectedTarget = typeof jobId === 'string' && jobId.length > 0 &&
+    Number.isInteger(taskIndex) && taskIndex >= 0
+    ? { jobId, taskIndex, threadId }
+    : undefined;
 
   let pending: AgentJobMessage[];
   try {
     const { AgentJobMessagingModel } = await import('../../database/models/AgentJobMessagingModel');
-    pending = await AgentJobMessagingModel.pendingMessagesForThread(threadId);
+    pending = await AgentJobMessagingModel.pendingMessagesForThread(threadId, expectedTarget);
   } catch (err) {
     console.warn('[workerMessaging] queued-message read failed; continuing worker turn:', (err as Error).message);
     return `${ CHECKIN_GUIDANCE }\n\n${ REVIEW_GUIDANCE }\n\n${ workerGuidance }\n\n${ basePrompt }`;
   }
   const represented = representedMessageIds(state);
-  const fresh = pending.filter(message => !represented.has(message.id));
+  const presenter = new QueuedWorkerMessagePresenter();
+  const deliverable = presenter.forTarget(pending, expectedTarget);
+  const fresh = deliverable.filter(message => !represented.has(message.id));
 
-  if (pending.length > 0) {
+  if (deliverable.length > 0) {
     try {
       const { AgentJobMessagingModel } = await import('../../database/models/AgentJobMessagingModel');
-      await AgentJobMessagingModel.markMessagesDelivered(pending.map(message => message.id), threadId);
+      await AgentJobMessagingModel.markMessagesDelivered(deliverable.map(message => message.id), threadId, expectedTarget);
     } catch (err) {
       console.warn('[workerMessaging] delivery receipt write failed; continuing worker turn:', (err as Error).message);
     }
   }
 
-  const presenter = new QueuedWorkerMessagePresenter();
   const orchestratorMessages = fresh.map(message => presenter.present(message)).join('\n\n');
 
   return [CHECKIN_GUIDANCE, REVIEW_GUIDANCE, workerGuidance, orchestratorMessages, basePrompt].filter(Boolean).join('\n\n');

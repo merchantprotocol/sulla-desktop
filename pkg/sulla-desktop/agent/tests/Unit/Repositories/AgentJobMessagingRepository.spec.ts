@@ -90,14 +90,24 @@ dbDescribe('AgentJobMessagingRepository', () => {
     const expected = { jobId, taskIndex: 0, threadId: oldThread };
     const queued = await messages.queueMessageForCurrentTarget(target, expected, 'worker is blocked', 'decision-fyi');
     expect(queued?.messageKind).toBe('decision-fyi');
-    expect(await messages.pendingMessagesForThread(oldThread)).toMatchObject([{ message: 'worker is blocked', messageKind: 'decision-fyi' }]);
+    expect(await messages.pendingMessagesForThread(oldThread, expected)).toMatchObject([{ message: 'worker is blocked', messageKind: 'decision-fyi' }]);
+    expect(await messages.pendingMessagesForThread(oldThread, { jobId: `${ jobId }-sibling`, taskIndex: 0, threadId: oldThread })).toEqual([]);
     expect(await messages.isTargetCurrent(expected)).toBe(true);
     await jobs.updateTasks(jobId, [{ ...task, threadId: newThread }]);
 
     expect(await messages.isTargetCurrent(expected)).toBe(false);
     expect(await messages.queueMessageForCurrentTarget(target, expected, 'stale update', 'decision-fyi')).toBeNull();
     expect(await messages.pendingMessagesForThread(oldThread)).toEqual([]);
-    expect(await messages.pendingMessagesForThread(newThread)).toEqual([]);
+    const reboundIdentity = { jobId, taskIndex: 0, threadId: newThread };
+    expect(await messages.pendingMessagesForThread(newThread, reboundIdentity)).toEqual([]);
+    // The prompt read and its later receipt must both re-check the task/thread pair
+    // and the row's original delivery_thread_id after a task is rebound.
+    await messages.markMessagesDelivered([queued!.id], oldThread, expected);
+    await messages.markMessagesDelivered([queued!.id], newThread, reboundIdentity);
+    const [{ delivered_at: deliveredAt, delivery_thread_id: stillBoundThread }] = await database.query<{ delivered_at: Date | null; delivery_thread_id: string }>(
+      'SELECT delivered_at, delivery_thread_id FROM agent_job_messages WHERE id = $1', [queued!.id]);
+    expect(deliveredAt).toBeNull();
+    expect(stillBoundThread).toBe(oldThread);
     expect(await messages.messagesForTask(jobId, 0)).toHaveLength(1);
     const [{ delivery_thread_id: boundThread }] = await database.query<{ delivery_thread_id: string }>(
       'SELECT delivery_thread_id FROM agent_job_messages WHERE job_id = $1', [jobId]);

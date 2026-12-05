@@ -93,16 +93,31 @@ describe('sendJobMessage', () => {
     }));
   });
 
-  it('keeps a blocker status message out of orchestrator-direction framing', async() => {
-    // risk: instruction provenance — status-only worker reports must not be mistaken for manager instructions.
-    runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
+  it.each([
+    { taskStatus: 'running', visibility: 'hidden' },
+    { taskStatus: 'parked', visibility: 'hidden' },
+    { taskStatus: 'running', visibility: 'tab' },
+  ])('keeps a scoped blocker FYI queued for the exact next prompt boundary ($taskStatus, $visibility)', async({ taskStatus, visibility }) => {
+    // risk: recipient identity — a scoped status must not be steered, woken, injected into a tab, or acknowledged for a rebound parent.
+    runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: taskStatus === 'parked' ? 'parked' : 'running', taskStatus, threadId: 'parent-thread' }]);
+    runtime.job = { ...runtime.job, visibility };
+    runtime.queueMessageForCurrentTarget.mockResolvedValueOnce({ id: 'queued-status', messageKind: 'decision-fyi' } as any);
     const status = '[Blocker update from worker (child-job task 0)] is blocked:\n- Need a decision';
+    const expectedTarget = { jobId: 'parent-job', taskIndex: 0, threadId: 'parent-thread' };
 
-    await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: status, messageKind: 'decision-fyi' });
+    const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: status, messageKind: 'decision-fyi', expectedTarget });
 
-    expect(runtime.queueMessage).toHaveBeenCalledWith(expect.anything(), status, 'decision-fyi');
-    expect(injectSteer).toHaveBeenCalledWith(runtime.graph.state, expect.objectContaining({ content: status,
-      metadata: expect.objectContaining({ jobMessageKind: 'decision-fyi' }) }));
+    expect(runtime.queueMessageForCurrentTarget).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'parent-thread' }), expectedTarget, status, 'decision-fyi');
+    expect(runtime.queueMessage).not.toHaveBeenCalled();
+    expect(runtime.isTargetCurrent).toHaveBeenCalledWith(expectedTarget);
+    expect(runtime.steerBusyMessage).not.toHaveBeenCalled();
+    expect(runtime.wakeParkedAgent).not.toHaveBeenCalled();
+    expect(runtime.cancel).not.toHaveBeenCalled();
+    expect(runtime.markMessagesDelivered).not.toHaveBeenCalled();
+    expect(injectSteer).not.toHaveBeenCalled();
+    expect(JSON.parse(response.responseString)).toMatchObject({
+      targetedTasks: [0], deliveredLive: 0, queuedForNextBoundary: 1,
+    });
   });
 
   it('returns a raced parent rebind as status-only through the real notifier-to-message path', async() => {

@@ -105,6 +105,23 @@ export async function sendJobMessage(input: { jobId: string; taskIndex?: number;
   if (expectedTarget && (queued.length !== 1 || !queued[0].record)) {
     return statusOnly('the parent task changed before its status message could be queued');
   }
+  if (expectedTarget) {
+    // Scoped routine notices belong only in the exact task's durable mailbox.
+    // The task identity is stronger than any live steer/wake/tab recipient
+    // lookup, so let the existing prompt boundary consume the queued row.
+    if (!(await AgentJobMessagingModel.isTargetCurrent(expectedTarget))) {
+      return statusOnly('the parent task closed or changed after the status message was queued');
+    }
+    return {
+      successBoolean: true,
+      responseString: JSON.stringify({
+        jobId,
+        targetedTasks: queued.map(({ target }) => target.taskIndex),
+        deliveredLive: 0,
+        queuedForNextBoundary: queued.length,
+      }, null, 2),
+    };
+  }
   let deliveredLive = 0;
   const notWoken: Array<{ taskIndex: number; reason: string }> = [];
   const statusOnlyTargets: Array<{ taskIndex: number; reason: string }> = [];
