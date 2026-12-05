@@ -14,7 +14,7 @@ import WaitingOnYou from '@pkg/pages/chat/components/sidedock/WaitingOnYou.vue';
 import { ChatDecisions, type ChatDecisionStore } from '@pkg/pages/chat/composables/useChatDecisions';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 
-const f = vi.hoisted(() => ({ records: [] as any[], listeners: new Map<string, any>(), invoke: vi.fn() }));
+const f = vi.hoisted(() => ({ records: [] as any[], transcriptRecords: [] as any[], listeners: new Map<string, any>(), invoke: vi.fn() }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args: any[]) => f.invoke(...args), on: (name: string, fn: any) => f.listeners.set(name, fn), removeListener: (name: string) => f.listeners.delete(name) } }));
 
 const question = (id = 'q', extra: any = {}): any => ({
@@ -34,11 +34,13 @@ const mounted: any[] = [];
 
 beforeEach(() => {
   f.records = [question()];
+  f.transcriptRecords = [];
   f.listeners.clear();
   f.invoke.mockReset();
   f.invoke.mockImplementation(async(name: string, ...args: any[]) => {
     await Promise.resolve();
-    if (name === 'decisions:conversation') return structuredClone(f.records.filter(record => record.conversationId === args[0]));
+    if (name === 'decisions:conversation') return structuredClone(f.records.filter(record => record.conversationId === args[0] || record.relatedConversationIds?.includes(args[0])));
+    if (name === 'decisions:transcript') return structuredClone(f.transcriptRecords.filter(record => args[1].includes(record.id)));
     if (name === 'decisions:resolve') {
       const response = args[0];
       f.records = f.records.map(record => record.id === response.id ? { ...record, attention: response.action, answers: response.answers, answerDelivery: 'queued' } : record);
@@ -53,15 +55,17 @@ beforeEach(() => {
 });
 afterEach(() => { mounted.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers(); });
 
-async function fixture(initialMessages: any[] = []) {
+async function fixture(initialMessages: any[] = [], options: { transcriptIds?: string[]; includeDescendantHistory?: boolean } = {}) {
   const owner = ref<string | undefined>('a');
   const visible = ref(true);
   const messages = ref(initialMessages);
+  const transcriptIds = ref(options.transcriptIds ?? []);
+  const includeDescendantHistory = ref(options.includeDescendantHistory ?? false);
   let store!: ChatDecisionStore;
   const controller = { thread: ref({ id: 'ui-a' }), messages, isRunning: ref(false) };
   const component = defineComponent({
     setup() {
-      store = ChatDecisions.provide(owner);
+      store = ChatDecisions.provide(owner, transcriptIds, includeDescendantHistory);
       return () => visible.value ? h(ForYouPanel) : h('div');
     },
   });
@@ -106,6 +110,34 @@ describe('For You decision behavior', () => {
     expect(view.store.decisions.value[0].answerDelivery).toBe('queued');
   });
 
+  it('submits a linked-agent card using the same copy the panel judged answerable', async() => {
+    const linked = question('linked-old', { conversationId: 'agent-thread', relatedConversationIds: ['a'], createdAt: 10 });
+    const newerSaved = question('linked-new', {
+      conversationId: 'agent-thread', relatedConversationIds: ['a'], createdAt: 20,
+      status: 'answered', attention: 'answered',
+      answers: [{ question: 'Which environment?', selected: ['Production'] }],
+    });
+    f.records = [linked];
+    // Transcript reconciliation can find this saved duplicate even though it is
+    // absent from the panel's conversation page; both records describe the same
+    // linked agent request, but only the older one is currently displayed.
+    f.transcriptRecords = [newerSaved];
+    const view = await fixture([], { transcriptIds: ['linked-new'] });
+    const card = view.wrapper.find('[data-decision-id="linked-old"]');
+
+    expect(card.exists()).toBe(true);
+    expect(card.text()).toContain('Linked agent');
+    expect(card.text()).not.toContain('newer request');
+    await card.find('[role=radio]').trigger('click');
+    await card.find('.qc-submit').trigger('click');
+    await flushPromises();
+
+    expect(f.invoke.mock.calls.filter(call => call[0] === 'decisions:resolve')).toHaveLength(1);
+    expect(view.wrapper.get('.fy-past [data-decision-id="linked-old"]').text()).toContain('Answer queued');
+    expect(view.store.actionError('linked-old')).toBeUndefined();
+    expect(view.store.draft(linked).picks[0]).toEqual(['Staging']);
+  });
+
   it('retains the draft and actionable request after persistence rejects an answer or dismissal', async() => {
     const view = await fixture();
     const record = view.store.decisions.value[0];
@@ -119,26 +151,96 @@ describe('For You decision behavior', () => {
 
     await view.wrapper.find('.qc-submit').trigger('click');
     await flushPromises();
-    expect(view.store.actionError(record.id)).toBeTruthy();
+    expect(view.wrapper.get('[data-decision-id="q"] [role=alert]').text()).toContain('Unavailable');
     expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
     expect(view.store.decisions.value[0].attention).toBe('active');
 
-    await view.store.dismiss(record).catch(() => undefined);
+    await view.wrapper.get('.fy-dismiss').trigger('click');
+    await flushPromises();
+    expect(view.wrapper.get('[data-decision-id="q"] [role=alert]').text()).toMatch(/before dismissing/i);
     expect(f.invoke).toHaveBeenCalledWith('decisions:dismiss', 'q', 'a');
     expect(view.store.decisions.value[0].attention).toBe('active');
   });
 
-  it('never inserts the previous chat after switching during an answer save', async() => {
+  it.each([
+    ['Submit answer', '.qc-submit'],
+    ['Dismiss', '.fy-dismiss'],
+    ['Done', '.tk-pri'],
+  ])('shows a refusal on the card when it closes just before %s', async(_action, button) => {
+    const task = button === '.tk-pri';
+    const record = question('closing', task ? { questions: [{ question: 'Finish signing in', task: true, options: [{ label: 'Done' }] }] } : {});
+    f.records = [record];
     const view = await fixture();
-    let finish!: (value: any) => void;
-    f.invoke.mockImplementation((name: string) => name === 'decisions:resolve' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve([]));
+    const card = view.wrapper.get('[data-decision-id="closing"]');
+    if (!task) await card.get('[role=radio]').trigger('click');
 
-    const saving = view.store.resolve(view.store.decisions.value[0], 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]);
+    // The event changes store state synchronously, before Vue replaces the old button.
+    f.listeners.get('decisions:changed')({}, { ...record, attention: 'dismissed' });
+    await card.get(button).trigger('click');
+    await flushPromises();
+
+    expect(f.invoke.mock.calls.some(([name]) => ['decisions:resolve', 'decisions:dismiss'].includes(name))).toBe(false);
+    expect(view.wrapper.get('.fy-past').element.hasAttribute('open')).toBe(true);
+    expect(view.wrapper.get('[data-decision-id="closing"] [role=alert]').text()).toMatch(/no longer available/i);
+    if (!task) expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
+  });
+
+  it('locks out a second submit without interrupting the first save', async() => {
+    const view = await fixture();
+    await view.wrapper.get('[role=radio]').trigger('click');
+    const submit = view.wrapper.get('.qc-submit');
+    let finish!: (result: unknown) => void;
+    f.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+
+    const clicks = [submit.trigger('click'), submit.trigger('click')];
+    // A competing action can also reach the store from another surface.
+    await expect(view.store.dismiss(view.store.decisions.value[0])).rejects.toThrow(/already being saved/i);
+    await Promise.all(clicks);
+    expect(view.store.busy('q')).toBe(true);
+    expect(f.invoke.mock.calls.filter(([name]) => name === 'decisions:resolve')).toHaveLength(1);
+
+    f.records = [question('q', { attention: 'answered', answerDelivery: 'queued' })];
+    finish({ settled: true, late: true });
+    await flushPromises();
+    expect(view.wrapper.get('.fy-past [data-decision-id="q"]').text()).toContain('Answer queued');
+    expect(view.store.actionError('q')).toBeUndefined();
+  });
+
+  it('shows a refresh refusal if a transcript request is revalidating at click time', async() => {
+    const record = question();
+    f.records = [];
+    f.transcriptRecords = [record];
+    const view = await fixture([], { transcriptIds: [record.id] });
+    f.listeners.get('decisions:changed')({}, record);
+    await nextTick();
+    await view.wrapper.get('[role=radio]').trigger('click');
+
+    const refresh = view.store.refresh();
+    await view.wrapper.get('.qc-submit').trigger('click');
+    await refresh;
+    expect(view.wrapper.get('[data-decision-id="q"] [role=alert]').text()).toMatch(/refresh/i);
+    expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
+    expect(f.invoke.mock.calls.some(([name]) => name === 'decisions:resolve')).toBe(false);
+  });
+
+  it.each([true, false])('isolates a previous chat’s save (settled: %s) and preserves its draft', async(settled) => {
+    const view = await fixture();
+    const record = view.store.decisions.value[0];
+    await view.wrapper.get('[role=radio]').trigger('click');
+    let finish!: (value: unknown) => void;
+    f.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await view.wrapper.get('.qc-submit').trigger('click');
     view.owner.value = 'b';
     await flushPromises();
-    finish({ settled: true, late: true });
-    await saving;
+    finish({ settled, late: true, reason: 'Save failed in chat A' });
+    await flushPromises();
+
     expect(view.store.decisions.value).toEqual([]);
+    expect(view.store.actionError(record.id)).toBeUndefined();
+    expect(view.wrapper.find('[role=alert]').exists()).toBe(false);
+    view.owner.value = 'a';
+    await flushPromises();
+    expect(view.store.draft(record).picks[0]).toEqual(['Staging']);
   });
 
   it('opens the requested historical record without changing its durable state', async() => {
@@ -205,5 +307,30 @@ describe('For You decision behavior', () => {
     } finally {
       window.removeEventListener('chat:jump-to-message', jumped);
     }
+  });
+
+  it('resolves a caller-owned approval when the fallback store has no loaded record', async() => {
+    const record = question('decide-owned-approval', {
+      conversationId: 'decide-thread',
+      kind: 'approval',
+      status: 'pending',
+      expiresAt: Date.now() + 60_000,
+      questions: undefined,
+    });
+    let store!: ChatDecisionStore;
+    const component = defineComponent({
+      setup() {
+        store = ChatDecisions.useChatDecisions();
+        return () => h('div');
+      },
+    });
+    const wrapper = mount(component);
+    mounted.push(wrapper);
+    await flushPromises();
+
+    expect(store.decisions.value).toEqual([]);
+    await store.resolve(record, 'approved');
+
+    expect(f.invoke.mock.calls.filter(([name]) => name === 'decisions:resolve')).toHaveLength(1);
   });
 });
