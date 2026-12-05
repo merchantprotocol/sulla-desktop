@@ -70,6 +70,7 @@ export class BackgroundBrowseWorker extends BaseTool {
   }
 
   private async browse(action: string, input: any): Promise<ToolResponse> {
+    let targetGuard: CredentialFilledDocumentGuard | null = null;
     try {
       const caller = TabCaller.fromToolState(this.state);
       if (input.tabId && ['read', 'navigate', 'screenshot', 'close'].includes(action) && tabRegistry.get(input.tabId)) {
@@ -80,6 +81,10 @@ export class BackgroundBrowseWorker extends BaseTool {
       }
 
       const chrome = getChromeApi();
+      if (input.tabId && ['read', 'navigate', 'screenshot'].includes(action)) {
+        const wc = BrowserTabViewManager.getInstance().getWebContents(String(input.tabId));
+        if (wc) targetGuard = CredentialFilledDocumentGuard.forWebContents(wc);
+      }
       switch (action) {
       case 'open': {
         if (!input.url) {
@@ -120,8 +125,12 @@ export class BackgroundBrowseWorker extends BaseTool {
 
         const requestedCode = typeof input.code === 'string' ? input.code.trim() : '';
         const bridge = tabRegistry.bridge(String(input.tabId), caller);
-        const webContents = BrowserTabViewManager.getInstance().getWebContents(String(input.tabId));
-        const guard = webContents ? CredentialFilledDocumentGuard.forWebContents(webContents) : null;
+        const guard = targetGuard;
+        const projection = guard?.getCredentialFilledProjection();
+        if (projection) {
+          if (requestedCode) return this.agentScriptRefusal(String(input.tabId), 'credential_filled');
+          return { successBoolean: true, responseString: `[${ input.tabId }] ${ projection.url }\n\n${ projection.title }` };
+        }
         if (requestedCode) {
           if (bridge) {
             const decision = await bridge.authorizeAgentJavaScript();
@@ -136,13 +145,20 @@ export class BackgroundBrowseWorker extends BaseTool {
         }
 
         const results = requestedCode
-          ? await chrome.scripting.executeScript({ target: { tabId: input.tabId }, code: requestedCode }, caller)
+          ? bridge
+            ? [{ result: await bridge.execInPageStrict(requestedCode) }]
+            : await chrome.scripting.executeScript({ target: { tabId: input.tabId }, code: requestedCode }, caller)
           : bridge
             ? [{ result: `${ await bridge.getPageTitle() }\n\n${ await bridge.getPageText() }` }]
             : await chrome.scripting.executeScript({ target: { tabId: input.tabId }, code: DEFAULT_PAGE_TEXT_SCRIPT }, caller);
 
         const content = results[0]?.result as string || '';
         const safeUrl = bridge ? await bridge.getPageUrl() : '[URL omitted]';
+        const projected = guard?.getCredentialFilledProjection();
+        if (projected) {
+          if (requestedCode) return this.agentScriptRefusal(String(input.tabId), 'credential_filled');
+          return { successBoolean: true, responseString: `[${ input.tabId }] ${ projected.url }\n\n${ projected.title }` };
+        }
 
         return {
           successBoolean: true,
@@ -162,15 +178,18 @@ export class BackgroundBrowseWorker extends BaseTool {
         await new Promise(resolve => setTimeout(resolve, waitMs));
 
         const bridge = tabRegistry.bridge(String(input.tabId), caller);
+        const projection = targetGuard?.getCredentialFilledProjection();
+        if (projection) return { successBoolean: true, responseString: `[${ input.tabId }] Navigated to ${ projection.url }\n\n${ projection.title }` };
         const results = bridge
           ? [{ result: `${ await bridge.getPageTitle() }\n\n${ await bridge.getPageText() }` }]
           : await chrome.scripting.executeScript({ target: { tabId: input.tabId }, code: DEFAULT_PAGE_TEXT_SCRIPT }, caller);
 
-        const content = results[0]?.result as string || '';
+        const projected = targetGuard?.getCredentialFilledProjection();
+        const content = projected?.title ?? (results[0]?.result as string || '');
 
         return {
           successBoolean: true,
-          responseString: `[${ input.tabId }] Navigated to ${ input.url }\n\n${ content }`,
+          responseString: `[${ input.tabId }] Navigated to ${ projected?.url ?? input.url }\n\n${ content }`,
         };
       }
 
@@ -180,8 +199,7 @@ export class BackgroundBrowseWorker extends BaseTool {
         }
 
         const bridge = tabRegistry.bridge(String(input.tabId), caller);
-        const webContents = BrowserTabViewManager.getInstance().getWebContents(String(input.tabId));
-        const guard = webContents ? CredentialFilledDocumentGuard.forWebContents(webContents) : null;
+        const guard = targetGuard;
         const isTainted = () => guard?.isCredentialFillTainted() === true;
         const refusal = (): ToolResponse => ({ successBoolean: false, responseString: CREDENTIAL_SCREENSHOT_REFUSAL });
         if (isTainted()) return refusal();
@@ -257,13 +275,16 @@ export class BackgroundBrowseWorker extends BaseTool {
         return { successBoolean: false, responseString: `Unknown action: ${ action }. Use open, read, navigate, screenshot, close, or list.` };
       }
     } catch (error) {
+      if (targetGuard?.isCredentialFillTainted()) {
+        return { successBoolean: false, responseString: action === 'screenshot' ? CREDENTIAL_SCREENSHOT_REFUSAL : 'Browser content is unavailable on a vault-filled tab.' };
+      }
       return { successBoolean: false, responseString: `Background browse failed: ${ (error as Error).message }` };
     }
   }
 
   private agentScriptRefusal(tabId: string, decision: 'credential_filled' | 'password_field_filled' | 'inspection_failed' | 'allowed'): ToolResponse {
     const message = decision === 'credential_filled'
-      ? 'Arbitrary JavaScript is blocked for a document filled by the vault. Navigate or reload the page before running page code.'
+      ? 'Arbitrary JavaScript is blocked for a tab filled by the vault. Open a new tab before running page code.'
       : decision === 'password_field_filled'
         ? 'Arbitrary JavaScript is blocked while a password field has a value. Clear the field or reload the page first.'
         : 'Arbitrary JavaScript is blocked because the password-field safety check could not complete.';

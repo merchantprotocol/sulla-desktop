@@ -66,6 +66,16 @@ export class CredentialFilledDocumentGuard {
     return this.credentialFillTaint || this.openerGuard?.isCredentialFillTainted() === true;
   }
 
+  getCredentialFilledProjection(): { title: string; url: string } | null {
+    if (!this.isCredentialFillTainted()) return null;
+    let url = '';
+    try {
+      const current = new URL(this.webContents.getURL());
+      if (current.protocol === 'http:' || current.protocol === 'https:') url = current.origin;
+    } catch { /* No usable origin. */ }
+    return { title: 'Credential-filled page', url };
+  }
+
   /** A popup can still receive page-controlled detail if its opener fills later. */
   inheritCredentialTaintFrom(opener: CredentialFilledDocumentGuard): void {
     this.openerGuard = opener;

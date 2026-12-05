@@ -311,11 +311,11 @@ describe('credential-filled browser tool egress', () => {
     expect(outputs).not.toContain(SYNTHETIC_OTHER_FIELD);
     expect(form.successBoolean).toBe(false);
     expect(form.responseString).toContain('Form values are unavailable on a vault-filled page.');
-    expect(html).toBe('');
+    expect(html).toMatch(/<pre>.*?@btn-\d+/s);
     expect(dehydrated.responseString).toContain('[hidden]');
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_PASSWORD);
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_USERNAME);
-    expect(reader).toBeNull();
+    expect(reader).toMatchObject({ title: 'Credential-filled page', content: expect.stringContaining('Sign in') });
     expect(evalJs.responseString).toContain('blocked for a tab filled by the vault');
     expect(evalJs.successBoolean).toBe(false);
   });
@@ -478,6 +478,11 @@ describe('credential-filled browser tool egress', () => {
     expect(JSON.stringify(output)).not.toContain(marker);
     expect(output.snapshot?.tree).toMatch(/@btn-\d+ "Continue"/);
     expect(output.markdown).toContain('Continue');
+    expect(output.text).toContain('Continue');
+    expect(output.html).toContain('Continue');
+    expect(output.reader?.content).toContain('Continue');
+    expect(output.scroll.newContent).toContain('Continue');
+    expect((await bridge.searchInPage('Continue')).matches[0]?.context).toContain('Continue');
     expect(exec.successBoolean).toBe(false);
     expect(exec.responseString).toContain('Title: Credential-filled page');
     expect(synthesis.successBoolean).toBe(true);
@@ -494,6 +499,43 @@ describe('credential-filled browser tool egress', () => {
     expect(await fresh?.getPageText()).toContain('Orders ready for review');
     expect(await fresh?.getPageTitle()).toBe('Dashboard');
     expect(await fresh?.authorizeAgentJavaScript()).toBe('allowed');
+  });
+
+  it('projects headers and drops buffered output if a tab fills before publication (R6-03)', async() => {
+    const marker = 'synthetic-buffered-title';
+    webContents.navigate(`http://example.test/${ marker }`, `<html><head><title>${ marker }</title></head><body><article><p>${
+      'A readable synthetic article with a distinct title and a long text body. '.repeat(12)
+    }</p></article></body></html>`);
+    await callWorker(new BrowserTabWorker(), { action: 'upsert', active: false, url: 'http://example.test/login' });
+    const synthesis = new SynthesizeTabsWorker();
+    const normal = await callWorker(synthesis, { assetIds: [TAB_ID] });
+    expect(normal.responseString).toContain(`Source 1: ${ marker }`);
+    expect(normal.responseString).toContain('A readable synthetic article');
+
+    const other = new SyntheticWebContents();
+    tabViewSlot.webContents = other;
+    await callWorker(new BrowserTabWorker(), { action: 'upsert', assetId: 'other', active: false, url: 'http://example.test/other' });
+    let signalReader!: () => void;
+    let releaseReader!: () => void;
+    const started = new Promise<void>(resolve => { signalReader = resolve; });
+    other.window.sullaBridge.getPageHtml = () => '';
+    other.window.sullaBridge.getReaderContent = () => {
+      signalReader();
+      return new Promise<null>(resolve => { releaseReader = () => resolve(null); });
+    };
+    const pending = callWorker(synthesis, { assetIds: [TAB_ID, 'other'] });
+    await started;
+    // Let the first tab's extraction finish while the other tab is pending.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    bridge.markCredentialFilledDocument();
+    webContents.navigate(`http://example.test/redirect/${ marker }`);
+    releaseReader();
+
+    const projected = await pending;
+    expect(projected.successBoolean).toBe(true);
+    expect(projected.responseString).not.toContain(marker);
+    expect(projected.responseString).not.toContain('A readable synthetic article');
+    expect(projected.responseString).toContain('Source 1: Credential-filled page');
   });
 
   it.each([false, true])('discards a pending page-world read after a fill (navigation=%s)', async(navigate) => {

@@ -90,9 +90,11 @@ export class AgentScreenshotCapture {
         // result if focus won during that final part of the transaction.
         placement.assertCurrent();
         return screenshot;
+      } catch (error) {
+        assertUntainted();
+        throw error;
       } finally {
         placement.release();
-        assertUntainted();
       }
     });
   }

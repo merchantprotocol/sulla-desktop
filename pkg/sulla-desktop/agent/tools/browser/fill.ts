@@ -53,11 +53,12 @@ export class SetFieldWorker extends BaseTool {
           }
         } catch { /* */ }
 
+        const projected = result.bridge.getCredentialFilledProjection();
         const parts: string[] = [];
         parts.push(`[${ result.assetId }] Set ${ handle } = "${ value }" and submitted`);
-        parts.push(`# ${ title }`);
-        parts.push(`**URL**: ${ url }`);
-        if (tree) {
+        parts.push(`# ${ projected?.title ?? title }`);
+        parts.push(`**URL**: ${ projected?.url ?? url }`);
+        if (tree && !projected) {
           parts.push(`**Stats**: ${ stats.tokens ?? '?' } tokens | ${ stats.interactiveCount ?? '?' } interactive | depth ${ stats.depth ?? '?' }`);
           parts.push('');
           parts.push(tree);

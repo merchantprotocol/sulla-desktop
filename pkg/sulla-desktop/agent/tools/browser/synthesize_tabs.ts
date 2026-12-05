@@ -49,6 +49,10 @@ export class SynthesizeTabsWorker extends BaseTool {
       const results = await Promise.all(targetTabs.map(async(asset) => {
         const bridge = tabRegistry.bridge(asset.assetId, caller);
         if (!bridge) return { assetId: asset.assetId, bridge, title: '[unavailable]', url: '[omitted]', content: '' };
+        if (bridge.getCredentialFilledProjection()) {
+          const content = (await bridge.getPageText()).slice(0, maxCharsPerTab);
+          return { assetId: asset.assetId, bridge, title: '', url: '', content, reduced: true };
+        }
         let content = '';
         let title = await bridge.getPageTitle().catch(() => '[unavailable]');
         const url = await bridge.getPageUrl().catch(() => '[omitted]');
@@ -93,9 +97,9 @@ export class SynthesizeTabsWorker extends BaseTool {
       }));
       // A tab can become sensitive while any of the other reads are pending.
       // Check at publication, including content previously extracted from HTML.
-      const projected = results.map(({ bridge, ...result }) => {
+      const projected = results.map(({ bridge, reduced, ...result }) => {
         const page = bridge?.getCredentialFilledProjection();
-        return page ? { ...result, ...page, content: '' } : result;
+        return page ? { ...result, ...page, content: reduced ? result.content : '' } : result;
       });
 
       // Build combined response

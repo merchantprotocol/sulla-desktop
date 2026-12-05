@@ -17,6 +17,7 @@ vi.mock('@pkg/main/browserTabs/GuestBridge', () => ({ GuestBridge: class {
   constructor(_wc: unknown, readonly assetId: string) { ports.driven.push(assetId) }
   click() { return Promise.resolve(true) }
   setValue() { return Promise.resolve(true) }
+  isCredentialFillTainted() { return false }
   getCredentialFilledProjection() { return null }
   getPageTitle() { return Promise.resolve('Synthetic') }
   getPageUrl() { return Promise.resolve('https://example.test/') }
