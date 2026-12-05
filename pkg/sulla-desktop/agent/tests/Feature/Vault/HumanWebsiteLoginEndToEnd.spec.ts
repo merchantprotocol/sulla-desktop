@@ -882,14 +882,20 @@ describe.sequential('human-created website Login agent access with real vault cr
 
   it.each([
     { restriction: 'allowed', itemPolicy: policy({ agents: [CREATOR_AGENT_ID] }), code: 'allowed' },
+    { restriction: 'allowed-without-top-level-fields', itemPolicy: policy({ agents: [CREATOR_AGENT_ID] }), code: 'allowed', omitTopLevelFields: true },
     { restriction: 'metadata-only', itemPolicy: policy({ level: 'metadata' }), code: 'policy_denied' },
     { restriction: 'expired', itemPolicy: policy({ expiresAt: '2000-01-01T00:00:00.000Z' }), code: 'policy_denied' },
     { restriction: 'named-other-agent', itemPolicy: policy({ agents: [OTHER_AGENT_ID] }), code: 'policy_denied' },
     { restriction: 'ask-first', itemPolicy: policy({ askFirst: true }), code: 'approval_required' },
-  ])('enforces the human policy on a console-saved website login: $restriction', async({ restriction, itemPolicy, code }) => {
+  ])('enforces the human policy on a console-saved website login: $restriction', async({ restriction, itemPolicy, code, omitTopLevelFields }) => {
     const wired = wire();
     const accountId = `console-linked-${ restriction }`;
-    await fixture.save(consoleLinkedLogin(accountId, itemPolicy));
+    const item = consoleLinkedLogin(accountId, itemPolicy);
+    if (omitTopLevelFields) {
+      delete item.username;
+      delete item.password;
+    }
+    await fixture.save(item);
 
     const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(
       BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', accountId,

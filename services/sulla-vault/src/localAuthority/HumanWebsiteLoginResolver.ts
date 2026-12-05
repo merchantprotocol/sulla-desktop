@@ -85,7 +85,8 @@ export class HumanWebsiteLoginResolver {
   }
 
   private conflict(top: unknown, embedded: unknown): boolean {
+    // The console writes empty placeholders even when only one representation has credentials.
     return [top, embedded].some(value => value !== undefined && typeof value !== 'string') ||
-      (top !== undefined && embedded !== undefined && top !== embedded);
+      (typeof top === 'string' && top.length > 0 && typeof embedded === 'string' && embedded.length > 0 && top !== embedded);
   }
 }
