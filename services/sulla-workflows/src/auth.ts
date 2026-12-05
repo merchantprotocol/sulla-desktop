@@ -7,20 +7,11 @@ import crypto from 'node:crypto';
 
 import { config } from './config.js';
 import { pool } from './db.js';
-
 import type { NextFunction, Request, Response as ExpressResponse } from 'express';
+import type { RequestIdentity } from './identityScope.js';
 
-export interface RequestIdentity {
-  kind:           'owner' | 'runner';
-  issuer:         string;
-  subject:        string;
-  authorityId:    string | null;
-  organizationId: string | null;
-  roles:          string[];
-  groups:         string[];
-  executionId?:   string;
-  allowedTools?:  string[];
-}
+export { identityParams, identitySql } from './identityScope.js';
+export type { RequestIdentity };
 
 export interface AuthenticatedRequest extends Request {
   identity?: RequestIdentity;
@@ -87,11 +78,3 @@ export function requireMutationRole(request: AuthenticatedRequest, response: Exp
   }
   response.status(403).json({ error: 'editor_role_required' });
 }
-
-export function identityParams(identity: RequestIdentity): [string, string, string | null, string | null] {
-  return [identity.issuer, identity.subject, identity.authorityId, identity.organizationId];
-}
-
-export const identitySql = `owner_issuer=$1 AND owner_subject=$2
-  AND authority_id IS NOT DISTINCT FROM $3::uuid
-  AND organization_id IS NOT DISTINCT FROM $4::uuid`;

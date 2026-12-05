@@ -5,7 +5,7 @@
 
 import type { Pool } from 'pg';
 
-import { identityParams, identitySql, type RequestIdentity } from '../auth.js';
+import { identityParams, identitySql, type RequestIdentity } from '../identityScope.js';
 import { WorkflowConcurrencyLimitError } from '../WorkflowConcurrencyLimitError.js';
 
 export interface ManagerWorkflowRunAdmissionRepositoryInput {
@@ -29,6 +29,16 @@ export type ManagerWorkflowRunAdmissionRepositoryResult =
 /** Owns the workflow-manager execution persistence and durable-slot boundary. */
 export class ManagerWorkflowRunAdmissionRepository {
   constructor(private readonly pool: Pick<Pool, 'connect' | 'query'>) {}
+
+  async releasePreDispatchClaim(executionId: string, error: unknown): Promise<void> {
+    await this.pool.query(
+      `UPDATE workflow_executions
+          SET status='failed', trigger_key=NULL, completed_at=NOW(), terminal_at=NOW(),
+              terminal_reason='workflow_started event failed before dispatch', error=$2, updated_at=NOW()
+        WHERE execution_id=$1 AND status='running' AND runner_id IS NULL AND owner_id IS NULL`,
+      [executionId, error instanceof Error ? error.message : String(error)],
+    ).catch(releaseError => console.error('[workflow-manager] Could not release pre-dispatch schedule claim:', releaseError));
+  }
 
   async admit(input: ManagerWorkflowRunAdmissionRepositoryInput): Promise<ManagerWorkflowRunAdmissionRepositoryResult> {
     const client = await this.pool.connect();

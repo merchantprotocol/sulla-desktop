@@ -31,9 +31,12 @@ import { AbandonedRunReaper } from './AbandonedRunReaper.js';
 import { ProcessGuard } from './ProcessGuard.js';
 import { DatabaseHealthRepository } from './Repositories/DatabaseHealthRepository.js';
 import { StartupDatabaseWait } from './StartupDatabaseWait.js';
-import { WorkflowScheduleArmer, WorkflowSchedulePolicy, WorkflowScheduleSlotKey, type WorkflowScheduleJob } from '../../../packages/workflow-engine/src/WorkflowSchedule.js';
+import { WorkflowSchedulePolicy, WorkflowScheduleSlotKey } from '../../../packages/workflow-engine/src/WorkflowSchedule.js';
 import { ScheduledWorkflowRunDispatcher } from './ScheduledWorkflowRunDispatcher.js';
 import { ManagerWorkflowRunAdmissionRepository } from './Repositories/ManagerWorkflowRunAdmissionRepository.js';
+import { ManagerWorkflowRunService } from './ManagerWorkflowRunService.js';
+import { ManagerWorkflowScheduleService } from './ManagerWorkflowScheduleService.js';
+import { ManagerWorkflowScheduleRepository } from './Repositories/ManagerWorkflowScheduleRepository.js';
 
 import { issueCapabilityToken } from '../../../packages/runtime-protocol/src/capabilityToken.js';
 import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
@@ -46,7 +49,6 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const uiRoot = path.resolve(here, '../../../../ui');
 
 const launcher = createWorkflowLauncher();
-const jobs = new Map<string, { job: WorkflowScheduleJob; identity: RequestIdentity }>();
 const launches = new Map<string, Promise<string>>();
 let schedulerLeader = false;
 const managerStartedAt = new Date();
@@ -96,10 +98,6 @@ function identityFromRow(row: any, kind: 'owner' | 'runner' = 'owner'): RequestI
     groups:         [],
     executionId:    kind === 'runner' ? row.execution_id : undefined,
   };
-}
-
-function sameIdentity(left: RequestIdentity, right: RequestIdentity): boolean {
-  return identityParams(left).every((value, index) => value === identityParams(right)[index]);
 }
 
 async function boundedText(response: Response, maxBytes = 10 * 1024 * 1024): Promise<string> {
@@ -221,17 +219,10 @@ function launch(executionId: string): Promise<string> {
 
 const scheduledRunDispatcher = new ScheduledWorkflowRunDispatcher({
   emitStarted: (executionId, workflowId, workflowName) => emitEvent(executionId, workflowId, 'workflow_started', { workflowName }),
-  releasePreDispatchClaim: async(executionId, error) => {
-    await pool.query(
-      `UPDATE workflow_executions
-          SET status='failed', trigger_key=NULL, completed_at=NOW(), terminal_at=NOW(),
-              terminal_reason='workflow_started event failed before dispatch', error=$2, updated_at=NOW()
-        WHERE execution_id=$1 AND status='running' AND runner_id IS NULL AND owner_id IS NULL`,
-      [executionId, error instanceof Error ? error.message : String(error)],
-    ).catch(releaseError => console.error('[workflow-manager] Could not release pre-dispatch schedule claim:', releaseError));
-  },
+  releasePreDispatchClaim: (executionId, error) => workflowRunAdmission.releasePreDispatchClaim(executionId, error),
   launch,
 });
+const workflowRunService = new ManagerWorkflowRunService(workflowRunAdmission, scheduledRunDispatcher);
 
 async function startRun(params: {
   workflowId:                string;
@@ -277,7 +268,7 @@ async function startRun(params: {
   const state = params.playbookState ?? createPlaybookState(definition, params.message ?? '');
   const executionId = state.executionId;
   await abandonedRuns.reap(workflow.id);
-  const admission = await workflowRunAdmission.admit({
+  return workflowRunService.start({
     executionId,
     workflowId: workflow.id,
     workflowName: workflow.name,
@@ -290,89 +281,36 @@ async function startRun(params: {
     maxConcurrentRuns,
     identity,
   });
-  if (!admission.admitted) return {
-    executionId: admission.executionId,
-    runnerId: admission.runnerId ?? '',
-    deduplicated: true,
-  };
-  return scheduledRunDispatcher.dispatch(executionId, workflow.id, workflow.name);
 }
 
+const workflowScheduleRepository = new ManagerWorkflowScheduleRepository(pool);
+const workflowScheduleService = new ManagerWorkflowScheduleService(
+  workflowScheduleRepository,
+  { scheduleJob: (spec, callback) => schedule.scheduleJob(spec, callback) },
+  {
+    identityForWorkflow: workflow => identityFromRow(workflow),
+    startRun: (params, identity) => startRun(params, identity),
+    onScheduleError: (key, error) => console.error(`[workflow-manager] Schedule ${ key } failed:`, error),
+    onInvalidSchedule: (workflowId, nodeId, diagnostic) => console.warn(`[workflow-manager] Skipping schedule ${ workflowId }:${ nodeId } — ${ diagnostic }`),
+  },
+);
+
 function cancelSchedules(visibleTo?: RequestIdentity): void {
-  for (const [key, scheduled] of jobs) {
-    if (!visibleTo || sameIdentity(scheduled.identity, visibleTo)) {
-      scheduled.job.cancel();
-      jobs.delete(key);
-    }
-  }
+  workflowScheduleService.cancel(visibleTo);
 }
 
 async function refreshSchedules(visibleTo?: RequestIdentity, invalidSchedules: any[] = []): Promise<any[]> {
   if (!schedulerLeader) return [];
-  const workflowSchedulePolicy = new WorkflowSchedulePolicy();
-  const workflowScheduleArmer = new WorkflowScheduleArmer({
-    scheduleJob: (spec, callback) => schedule.scheduleJob(spec, callback),
-  }, workflowSchedulePolicy);
-  cancelSchedules(visibleTo);
-  const scheduledWorkflows = visibleTo
-    ? await pool.query(
-      `SELECT * FROM workflows WHERE status='production' AND enabled=TRUE AND location='desktop'
-         AND owner_issuer IS NOT NULL AND owner_subject IS NOT NULL AND ${ identitySql }`,
-      identityParams(visibleTo),
-    )
-    : await pool.query(
-      `SELECT * FROM workflows WHERE status='production' AND enabled=TRUE AND location='desktop'
-         AND owner_issuer IS NOT NULL AND owner_subject IS NOT NULL`,
-    );
-  const rows = scheduledWorkflows.rows;
-  const armed: any[] = [];
-  for (const workflow of rows) {
-    for (const node of workflow.definition?.nodes ?? []) {
-      if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
-      const config = node.data.config ?? {};
-      const key = WorkflowScheduleSlotKey.registryKey(workflow.id, node.id);
-      const registration = workflowScheduleArmer.arm(config, 'UTC', async(fireDate: Date) => {
-        const triggerKey = new WorkflowScheduleSlotKey(workflow.id, node.id, fireDate, config).value();
-        try {
-          await startRun({
-            workflowId:               workflow.id,
-            message:                  `Scheduled trigger ${ node.data.label ?? node.id }`,
-            triggerKey,
-          }, identityFromRow(workflow));
-        } catch (error) {
-          console.error(`[workflow-manager] Schedule ${ key } failed:`, error);
-        }
-      });
-      if (!registration.job || !registration.cronExpression || !registration.timezone) {
-        const diagnostic = registration.diagnostic ?? 'Invalid schedule configuration.';
-        invalidSchedules.push({ workflowId: workflow.id, workflowName: workflow.name, nodeId: node.id, diagnostic });
-        console.warn(`[workflow-manager] Skipping schedule ${ workflow.id }:${ node.id } — ${ diagnostic }`);
-        continue;
-      }
-      const { cronExpression: cron, timezone, job } = registration;
-      if (job) {
-        jobs.set(key, { job, identity: identityFromRow(workflow) });
-        armed.push({ workflowId: workflow.id, workflowName: workflow.name, nodeId: node.id, cronExpression: cron, timezone, nextInvocation: job.nextInvocation()?.toISOString() ?? null });
-      } else {
-        const diagnostic = `Could not arm cron "${ cron }" in timezone "${ timezone }".`;
-        invalidSchedules.push({ workflowId: workflow.id, workflowName: workflow.name, nodeId: node.id, diagnostic });
-        console.warn(`[workflow-manager] Skipping schedule ${ workflow.id }:${ node.id } — ${ diagnostic }`);
-      }
-    }
-  }
-  return armed;
+  return workflowScheduleService.refresh(visibleTo, invalidSchedules);
 }
 
 async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays = 7): Promise<any> {
   const workflowSchedulePolicy = new WorkflowSchedulePolicy();
-  const rows = (await pool.query(
-    `SELECT * FROM workflows WHERE status='production' AND enabled=TRUE AND location='desktop' AND ${ identitySql }`,
-    identityParams(identity),
-  )).rows;
+  const rows = await workflowScheduleRepository.listProductionWorkflows(identity);
   const results: any[] = [];
   const now = new Date();
   for (const workflow of rows) {
-    for (const node of workflow.definition?.nodes ?? []) {
+    for (const node of (workflow.definition?.nodes ?? []) as any[]) {
       if (node?.data?.category !== 'trigger' || node?.data?.subtype !== 'schedule') continue;
       const config = node.data.config ?? {};
       const built = workflowSchedulePolicy.build(config);
@@ -401,11 +339,9 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
       }
       if (now.getTime() - previous.getTime() > Math.min(Math.max(lookbackDays, 1), 31) * 86_400_000) continue;
       const key = new WorkflowScheduleSlotKey(workflow.id, node.id, previous, config).value();
-      const exists = await pool.query(
-        'SELECT workflow_id FROM workflow_executions WHERE trigger_key=$1', [key],
-      );
-      if (exists.rows[0]?.workflow_id === workflow.id) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'already-fired' });
-      else if (exists.rows[0]) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'invalid', error: 'Schedule trigger key conflicts with another workflow.' });
+      const existingWorkflowId = await workflowScheduleRepository.findTriggerKeyWorkflowId(key);
+      if (existingWorkflowId === workflow.id) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'already-fired' });
+      else if (existingWorkflowId) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'invalid', error: 'Schedule trigger key conflicts with another workflow.' });
       else if (dryRun) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'missed' });
       else {
         const started = await startRun({
