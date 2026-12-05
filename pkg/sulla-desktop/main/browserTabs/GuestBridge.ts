@@ -203,10 +203,10 @@ export class GuestBridge {
   }
 
   async getFormValues(): Promise<Record<string, string>> {
-    if (this.credentialGuard.isCredentialFilledDocument()) {
+    const result = await this.readPageWorld('getFormValues', false);
+    if (this.isCredentialFillTainted()) {
       throw new Error('Form values are unavailable on a vault-filled page.');
     }
-    const result = await this.call('getFormValues', this.credentialGuard.isCredentialFilledDocument());
     return (result && typeof result === 'object' && !Array.isArray(result))
       ? result as Record<string, string>
       : {};

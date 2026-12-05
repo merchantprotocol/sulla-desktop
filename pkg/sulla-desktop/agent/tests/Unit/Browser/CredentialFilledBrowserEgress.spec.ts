@@ -457,6 +457,30 @@ describe('credential-filled browser tool egress', () => {
     expect(await read).toBe('');
   });
 
+  it.each([false, true])('rejects a pending form read through a fill (navigation=%s) (R6-07)', async(navigate) => {
+    let startRead!: () => void;
+    let finishRead!: (values: Record<string, string>) => void;
+    const started = new Promise<void>((resolve) => { startRead = resolve });
+    const pending = new Promise<Record<string, string>>((resolve) => { finishRead = resolve });
+    webContents.window.sullaBridge.getFormValues = () => {
+      startRead();
+      return pending;
+    };
+
+    const result = callWorker(new GetFormValuesWorker(), {});
+    await started;
+    const bridgeResult = expect(bridge.getFormValues()).rejects.toThrow('Form values are unavailable');
+    bridge.markCredentialFilledDocument();
+    if (navigate) webContents.navigate('http://example.test/dashboard');
+    finishRead({ email: SYNTHETIC_USERNAME, other: SYNTHETIC_OTHER_FIELD });
+
+    await bridgeResult;
+    expect(await result).toMatchObject({
+      successBoolean: false,
+      responseString: `[${ TAB_ID }] Form values are unavailable on a vault-filled page.`,
+    });
+  });
+
   // risk: sign-in — arbitrary page code before fill could install a value-capturing listener.
   it('refuses vault autofill if eval_js already ran in the current document', async() => {
     const evalResult = await callWorker(new ExecInPageWorker(), { code: "window.syntheticEvalRan = true" });
