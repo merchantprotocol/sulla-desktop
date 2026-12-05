@@ -56,7 +56,14 @@ export class GraphBrowserControllerWorker extends BaseTool {
           }
           worker.setTabOwner(owner);
         }
-        return await worker.invoke(normalized, this.state);
+        // Browser workers resolve bridges independently of the tab/upsert
+        // worker. Carry the already-verified graph owner on a fresh state
+        // object, never by mutating shared graph metadata.
+        const toolState = {
+          ...this.state,
+          metadata: { ...this.state.metadata, __browserTabOwner: owner },
+        };
+        return await worker.invoke(normalized, toolState);
       } catch (error) {
         if (isOpening) tabRegistry.releaseOwnerReservation(assetId, owner);
         throw error;

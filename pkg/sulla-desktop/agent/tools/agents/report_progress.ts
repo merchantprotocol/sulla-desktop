@@ -58,7 +58,7 @@ export class ReportProgressWorker extends BaseTool {
     try {
       await agentJobProvider.blockerParents.notify(result);
     } catch {
-      agentJobProvider.states.touch();
+      agentJobProvider.states.notifyPresentationChange();
       return {
         successBoolean: false,
         responseString: 'Check-in recorded, but its blocker could not be delivered to the parent. Retry report_progress.',
@@ -66,7 +66,7 @@ export class ReportProgressWorker extends BaseTool {
       };
     }
 
-    agentJobProvider.states.touch();
+    agentJobProvider.states.notifyPresentationChange();
 
     return {
       successBoolean: true,

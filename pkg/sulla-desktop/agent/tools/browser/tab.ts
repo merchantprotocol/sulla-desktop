@@ -27,6 +27,7 @@ export class BrowserTabWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const action = String(input.action || 'upsert').trim().toLowerCase();
+    const caller = TabCaller.fromToolState(this.state, this.owner);
 
     // `document` assetType was a document-content rendering hack that lived
     // in the old asset system. Not supported in the simplified model.
@@ -40,7 +41,7 @@ export class BrowserTabWorker extends BaseTool {
         return { successBoolean: false, responseString: 'assetId is required when action is remove.' };
       }
       if (this.owner) tabRegistry.assertOwner(removeId, this.owner);
-      const closed = tabRegistry.close(removeId);
+      const closed = tabRegistry.close(removeId, caller);
       return {
         successBoolean: true,
         responseString: closed ? `Closed tab "${ removeId }"` : `Tab "${ removeId }" not found.`,
@@ -82,11 +83,14 @@ export class BrowserTabWorker extends BaseTool {
     const active = input.active === true;
     // Remember the tab as this caller's own: browser tools called without an
     // assetId act here, not on whatever the human has in front of them.
-    const caller = TabCaller.fromToolState(this.state, this.owner);
-    tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active, caller });
-    if (active) tabRegistry.requestActivation(assetId, this.owner);
+    try {
+      tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active, caller });
+    } catch (error) {
+      return { successBoolean: false, responseString: (error as Error).message };
+    }
+    if (active) tabRegistry.requestActivation(assetId, caller);
 
-    return await this.readPageState(assetId, title, url);
+    return await this.readPageState(assetId, title, url, caller);
   }
 
   /**
@@ -94,8 +98,8 @@ export class BrowserTabWorker extends BaseTool {
    * runs at document-start, so window.sullaBridge is live as soon as the
    * first executeJavaScript round-trip succeeds.
    */
-  private async readPageState(assetId: string, fallbackTitle: string, fallbackUrl: string): Promise<ToolResponse> {
-    const bridge = tabRegistry.bridge(assetId);
+  private async readPageState(assetId: string, fallbackTitle: string, fallbackUrl: string, caller: TabCaller): Promise<ToolResponse> {
+    const bridge = tabRegistry.bridge(assetId, caller);
     if (!bridge) {
       return { successBoolean: false, responseString: `Tab "${ assetId }" was not created.` };
     }
@@ -107,11 +111,8 @@ export class BrowserTabWorker extends BaseTool {
       // Try to get a dehydrated DOM tree (the agent's preferred format).
       let tree = '';
       let stats: any = {};
-      const raw = await bridge.execInPage(
-        'window.__sulla ? window.__sulla.dehydrate({ maxTokens: 4000 }) : null',
-      );
-      if (raw && typeof raw === 'object') {
-        const d = raw as any;
+      const d = await bridge.getDehydratedSnapshot(4000);
+      if (d) {
         tree = d.tree || '';
         stats = d.stats || {};
       }

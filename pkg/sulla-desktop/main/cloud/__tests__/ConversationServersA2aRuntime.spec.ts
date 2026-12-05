@@ -2,7 +2,8 @@
 // Copyright (c) 2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { describe, expect, it, vi } from 'vitest';
+import { EventEmitter } from 'events';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { A2aCloudError } from '../../ConversationServersCloudClient';
 import type { ConversationServersCloudClient } from '../../ConversationServersCloudClient';
 import { CloudOrgMembershipSource } from '../../../agent/services/OrgMembershipDirectory';
@@ -10,6 +11,8 @@ import type { AgentRegistration } from '../../../shared/conversationServerA2a';
 import { ConversationAgentRegistrar } from '../ConversationAgentRegistrar';
 import { ConversationAgentRegistrarProvider } from '../ConversationAgentRegistrarProvider';
 import { CloudOrgMembershipOrgIdSource } from '../ConversationAgentRegistrarSources';
+import { A2aWakeCatchUpService } from '../A2aWakeCatchUpService';
+import { NETWORK_RESUME_DEBOUNCE_MS, NetworkResumeMonitor } from '../networkResumeMonitor';
 import { ConversationServersA2aRegistrarFactory } from '../ConversationServersA2aRuntimeFactories';
 import {
   ConversationServersA2aRuntime,
@@ -19,6 +22,11 @@ import {
   type ConversationServersA2aRetryScheduler,
   type ConversationServersA2aRuntimeListener,
 } from '../ConversationServersA2aRuntime';
+
+afterEach(() => {
+  vi.clearAllTimers();
+  vi.useRealTimers();
+});
 
 class RuntimeEventSources implements ConversationServersA2aBridgeSource, ConversationServersA2aConnectedSource, ConversationServersA2aAgentChangeSource {
   private readonly channelListeners = new Set<(channelId: string) => void | Promise<void>>();
@@ -47,6 +55,11 @@ class RuntimeEventSources implements ConversationServersA2aBridgeSource, Convers
   }
   async notifyServersChanged(): Promise<void> { await Promise.all([...this.serversListeners].map(listener => listener())) }
   async reconnect(): Promise<void> { for (const listener of this.connectedListeners) await listener() }
+}
+
+class FakeWakePower extends EventEmitter {
+  on(event: 'resume' | 'unlock-screen', listener: () => void): this { return super.on(event, listener) }
+  removeListener(event: 'resume' | 'unlock-screen', listener: () => void): this { return super.removeListener(event, listener) }
 }
 
 class ManualRetryScheduler implements ConversationServersA2aRetryScheduler {
@@ -85,6 +98,7 @@ function createRuntime(input: {
   providerSet?: (registrar: ConversationAgentRegistrar) => void;
   listenerBuild?: () => void;
   retryScheduler?: ConversationServersA2aRetryScheduler;
+  onRegistrationsChanged?: (count: number) => void;
   logger?: Pick<Console, 'warn'> & Partial<Pick<Console, 'log'>>;
 }) {
   const provider = new ConversationAgentRegistrarProvider();
@@ -104,6 +118,7 @@ function createRuntime(input: {
     isSignedIn: input.signedIn,
     logger: input.logger ?? { warn: vi.fn(), log: vi.fn() },
     retryScheduler: input.retryScheduler,
+    onRegistrationsChanged: input.onRegistrationsChanged,
   });
 }
 
@@ -111,6 +126,7 @@ function fakeListener() {
   return {
     start: vi.fn(), stop: vi.fn(), onConnected: vi.fn(async() => undefined),
     onServersChanged: vi.fn(async() => undefined), onChannelChanged: vi.fn(async() => undefined),
+    onWakeCatchUp: vi.fn(async() => ({ channelMessagesCaughtUp: 4, dmMessagesCaughtUp: 2 })),
   };
 }
 
@@ -254,6 +270,100 @@ describe('ConversationServersA2aRuntime', () => {
     expect(listener.start).toHaveBeenCalledTimes(1);
     expect(listener.onConnected).toHaveBeenCalledTimes(1);
     signedIn = false;
+    await runtime.stop();
+  });
+
+  it('resyncs registrations and catches up DMs and channels on a device wake', async() => { // risk: delivery; messages sent while the Mac slept must be caught up immediately after wake
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const logger = { warn: vi.fn(), log: vi.fn() };
+    const registrationCounts: number[] = [];
+    const registrar = createRegistrar(async(orgId, localAgentId, displayName) => ({
+      registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active',
+    }));
+    const runtime = createRuntime({
+      registrarFactory: { create: async() => registrar }, listener, events, signedIn: () => true,
+      onRegistrationsChanged: count => registrationCounts.push(count), logger,
+    });
+
+    await runtime.start();
+    await runtime.wakeCatchUp('resume');
+
+    expect(registrationCounts).toEqual([2, 2]);
+    expect(listener.onWakeCatchUp).toHaveBeenCalledTimes(1);
+    expect(logger.log).toHaveBeenCalledWith('[A2A] Wake catch-up (resume)');
+    expect(logger.log).toHaveBeenCalledWith('[A2A] Wake catch-up result: 2 DM messages, 4 channel messages caught up');
+    await runtime.stop();
+    expect(registrationCounts.at(-1)).toBe(0);
+  });
+
+  it('starts wake catch-up within the debounce window while registration sync is still pending', async() => { // risk: delivery availability; a slow registrar must not consume the 10-second wake catch-up window
+    vi.useFakeTimers();
+    let displayName = 'Agent';
+    let refreshStarted!: () => void;
+    let releaseRefresh!: () => void;
+    const started = new Promise<void>(resolve => { refreshStarted = resolve });
+    const gate = new Promise<void>(resolve => { releaseRefresh = resolve });
+    const registrar = new ConversationAgentRegistrar({
+      registerAgent: async(orgId, localAgentId, name) => {
+        if (name === 'Renamed Agent') { refreshStarted(); await gate }
+        return { registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName: name, status: 'active' };
+      },
+      archiveAgent: async() => undefined,
+    }, {
+      listEnabledRoutableAgents: async() => [{ localAgentId: 'agent', displayName }],
+    }, { listOrgIds: async() => ['org'] });
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    const registrationChanges: number[] = [];
+    const runtime = createRuntime({
+      registrarFactory: { create: async() => registrar }, listener, events, signedIn: () => true,
+      onRegistrationsChanged: count => registrationChanges.push(count),
+    });
+    await runtime.start();
+
+    displayName = 'Renamed Agent';
+    let refreshFinished = false;
+    const refreshing = runtime.sync('servers').finally(() => { refreshFinished = true });
+    const power = new FakeWakePower();
+    const monitor = new NetworkResumeMonitor({ power, net: { isOnline: () => true } });
+    const catchUp = new A2aWakeCatchUpService(monitor, runtime);
+    try {
+      await started;
+      monitor.start();
+      catchUp.start();
+      power.emit('resume');
+      await vi.advanceTimersByTimeAsync(NETWORK_RESUME_DEBOUNCE_MS);
+
+      expect(listener.onWakeCatchUp).toHaveBeenCalledTimes(1);
+      expect(refreshFinished).toBe(false);
+      expect(NETWORK_RESUME_DEBOUNCE_MS).toBeLessThan(10_000);
+    } finally {
+      releaseRefresh();
+      catchUp.stop();
+      monitor.stop();
+      await refreshing;
+      for (let attempt = 0; attempt < 20 && registrationChanges.length < 3; attempt++) await Promise.resolve();
+      await runtime.stop();
+    }
+    expect(registrationChanges).toEqual([1, 1, 1, 0]);
+  });
+
+  it('logs a wake catch-up failure without logging a success result', async() => { // risk: observability; failed delivery must not be reported as a successful wake drain
+    const events = new RuntimeEventSources();
+    const listener = fakeListener();
+    listener.onWakeCatchUp.mockRejectedValueOnce(new Error('Cloud catch-up unavailable'));
+    const logger = { warn: vi.fn(), log: vi.fn() };
+    const registrar = createRegistrar(async(orgId, localAgentId, displayName) => ({
+      registrationId: `${ orgId }::${ localAgentId }`, orgId, ownerUserId: 'user', deviceId: 'device', localAgentId, displayName, status: 'active',
+    }));
+    const runtime = createRuntime({ registrarFactory: { create: async() => registrar }, listener, events, signedIn: () => true, logger });
+    await runtime.start();
+
+    await runtime.wakeCatchUp('resume');
+
+    expect(logger.warn).toHaveBeenCalledWith('[A2A] Wake catch-up failed (resume): Cloud catch-up unavailable');
+    expect(logger.log.mock.calls.some(([line]) => String(line).startsWith('[A2A] Wake catch-up result:'))).toBe(false);
     await runtime.stop();
   });
 

@@ -48,6 +48,42 @@ describe('Capsule composer glow', () => {
     glow.dispose();
   });
 
+  it('reports one 90-second yellow transition and clears it on the next safe activity', () => {
+    // risk: diagnostics accuracy — the logged glow transition must match its existing visible state.
+    vi.useFakeTimers();
+    const transitions: Array<{ transition: string; source: string; activitySource: string; quietMs: number; lastActivityAt: number }> = [];
+    const glow = new ComposerGlow(undefined, transition => transitions.push(transition));
+    glow.setActive(true);
+    const startedAt = Date.now();
+
+    vi.advanceTimersByTime(90_000);
+    expect(glow.state.stalled).toBe(true);
+    expect(transitions).toHaveLength(1);
+    expect(transitions[0]).toMatchObject({ transition: 'entered', source: 'timer', activitySource: 'root_turn', quietMs: 90_000, lastActivityAt: startedAt });
+
+    glow.toolStarted('call-1');
+    expect(glow.state.stalled).toBe(false);
+    expect(transitions).toHaveLength(2);
+    expect(transitions[1]).toMatchObject({ transition: 'cleared', source: 'tool_start', activitySource: 'tool_start', quietMs: 0 });
+    glow.dispose();
+  });
+
+  it('does not call a long running tool a yellow stall or let its stop create false activity', () => {
+    // risk: diagnostics accuracy — a long in-flight tool is intentionally excluded from stall state.
+    vi.useFakeTimers();
+    const transitions: unknown[] = [];
+    const glow = new ComposerGlow(undefined, transition => transitions.push(transition));
+    glow.setActive(true);
+    glow.toolStarted('call-long');
+    vi.advanceTimersByTime(90_000);
+    expect(glow.state.deep).toBe(true);
+    expect(glow.state.stalled).toBe(false);
+    expect(transitions).toEqual([]);
+    glow.setActive(false);
+    expect(transitions).toEqual([]);
+    glow.dispose();
+  });
+
   // risk: UI accuracy — the primary-color preference takes precedence, with the active theme accent as its fallback.
   it('resolves the live primary setting before falling back to the theme accent', () => {
     expect(ComposerGlow.resolveColor('#6b57c9', 'var(--accent)')).toBe('#6b57c9');

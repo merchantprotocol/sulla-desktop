@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { A2aBodyPolicy } from '../../../shared/conversationServerA2a';
 import type { AgentDmErrorCode, ChannelAgent } from '../../../shared/conversationServerA2a';
 import { A2aCloudError, ConversationServersCloudClient, type ConversationA2aPostResult, type ConversationServerSummary } from '../../../main/ConversationServersCloudClient';
+import type { ConversationServersAgentReplyCloudClient } from '../../../main/ConversationServersAgentReplyCloudClient';
 import { AgentDmCloudError } from '../../../main/cloud/AgentDmCloudError';
 import type { ConversationAgentDmsCloudClient } from '../../../main/cloud/ConversationAgentDmsCloudClient';
 import { conversationAgentRegistrarProvider, type ConversationAgentRegistrarProvider } from '../../../main/cloud/ConversationAgentRegistrarProvider';
@@ -13,12 +14,17 @@ import type { ConversationAgentRegistrar } from '../../../main/cloud/Conversatio
 import { conversationServerA2aThreadLedgerProvider, type ConversationServerA2aThreadLedgerProvider } from '../../../main/cloud/ConversationServerA2aThreadLedgerProvider';
 import type { ConversationServerA2aThreadLedgerRepository } from '../../services/ConversationServerA2aCursorRepository';
 import { LocalA2aAgentIdentity } from '../../services/LocalA2aAgentIdentity';
+import type { ConversationServersHumanThreadRepository } from '../../../main/cloud/ConversationServersHumanThreadRepository';
 import type { ToolResponse } from '../base';
 import type { AgentDirectoryCache } from './AgentDirectoryCache';
 
-export type ConversationServersCloud = Pick<ConversationServersCloudClient, 'list' | 'listChannelAgents' | 'postA2a'>;
+export type ConversationServersCloud = Pick<ConversationServersCloudClient, 'list' | 'listChannelAgents' | 'postA2a'> & Partial<Pick<ConversationServersCloudClient, 'listJoined' | 'agentReplyClient'>>;
 export type ConversationAgentDmsCloud = Pick<ConversationAgentDmsCloudClient, 'listDirectory' | 'postDm'>;
-export type ConversationAgentRegistrationLookup = Pick<ConversationAgentRegistrar, 'ensureRegistration'>;
+/** The agent's channel-thread text reply to a person (human-message path). */
+export type ConversationServersTextReplyCloud = Pick<ConversationServersAgentReplyCloudClient, 'postAgentText'>;
+/** Persisted reply grants: an agent may answer a person only in a thread it was delivered. */
+export type ConversationServersHumanReplyGrants = Pick<ConversationServersHumanThreadRepository, 'grantFor'>;
+export type ConversationAgentRegistrationLookup = Pick<ConversationAgentRegistrar, 'ensureRegistration'> & Partial<Pick<ConversationAgentRegistrar, 'registrationsAcrossOrgs'>>;
 /** v1 channel sends hold the ledger lock across the post; DM sends bind once Cloud returns the dmId. */
 export type ConversationServersThreadLedger = Pick<ConversationServerA2aThreadLedgerRepository, 'withLocalThreadBinding' | 'bindLocalThreadId'>;
 
@@ -32,14 +38,16 @@ export interface ConversationServersToolDependencies {
   uuid?: () => string;
   logger?: Pick<Console, 'warn'>;
   agentIdentity?: LocalA2aAgentIdentity;
+  textReplyCloud?: ConversationServersTextReplyCloud;
+  humanReplyGrants?: ConversationServersHumanReplyGrants;
 }
 
-type OrgServerResolution = { server?: ConversationServerSummary; refusal?: string };
+type ServerResolution = { server?: ConversationServerSummary; refusal?: string };
 /** Which conversation a refusal sentence talks about: an agent-to-agent channel (v1) or a direct message. */
 export type ConversationServersRefusalScope = 'channel' | 'dm';
 export type CallerIdentity = { localAgentId: string; localThreadId: string } | { refusal: string };
 
-/** Shared guard and presenter for the organization-only Cloud messaging tools (channel and DM paths). */
+/** Shared guard and presenter for scoped Cloud messaging tools (channel and DM paths). */
 export class ConversationServersToolSupport {
   private cloudClient: ConversationServersCloud | null;
   private readonly registrarProvider: Pick<ConversationAgentRegistrarProvider, 'get'>;
@@ -60,13 +68,22 @@ export class ConversationServersToolSupport {
     return this.cloudClient;
   }
 
-  async organizationServer(serverId: string): Promise<OrgServerResolution> {
+  async conversationServer(serverId: string): Promise<ServerResolution> {
     const normalizedServerId = serverId.trim();
-    if (!normalizedServerId) return { refusal: 'Not sent: provide an organization conversation server id.' };
-    const servers = await this.cloud().list();
-    const server = servers.find(candidate => candidate.id === normalizedServerId);
+    if (!normalizedServerId) return { refusal: 'Not sent: provide a conversation server id.' };
+    const cloud = this.cloud();
+    const servers = await cloud.list();
+    let server = servers.find(candidate => candidate.id === normalizedServerId && candidate.visibility !== 'public');
+    const alreadyJoinedPublic = servers.find(candidate => candidate.id === normalizedServerId && candidate.visibility === 'public' && candidate.joined === true);
+    if (alreadyJoinedPublic) server = alreadyJoinedPublic;
+    if (!server && cloud.listJoined) {
+      const joinedServers = await cloud.listJoined();
+      server = joinedServers.find(candidate => candidate.id === normalizedServerId && candidate.visibility === 'public' && candidate.joined === true);
+    }
     if (!server) return { refusal: 'Not sent: this conversation server was not found or you are not a member.' };
-    if (server.visibility === 'public') return { refusal: 'Not sent: cross-Desktop agent messaging is unavailable on public servers.' };
+    if (server.visibility === 'public') return server.joined === true
+      ? { server }
+      : { refusal: 'Not sent: this public conversation server has not been joined on this account.' };
     if (server.visibility !== 'organization' || !server.orgId) {
       return { refusal: 'Not sent: this conversation server is not an organization server.' };
     }
@@ -155,6 +172,10 @@ export class ConversationServersToolSupport {
     case 'no_shared_scope': return this.failure('Not sent: both agents\' owners must share an organization or server, and you and this agent\'s owner share none. Direct messages always go through an organization or server you both belong to.');
     case 'scope_required': return this.failure('Not sent: you and this agent\'s owner share more than one organization or server, so name the one this message belongs to (scopeType and scopeId from conversation_servers/list_agents).');
     case 'scope_not_found': return this.failure('Not sent: that organization or server is not one both agents\' owners belong to. Use a scope this agent is listed under in conversation_servers/list_agents.');
+    case 'not_owner': return this.failure('Not sent: only the DM\'s participants or their owners can do this.');
+    case 'not_member': return this.failure('Not sent: you are not a member of that organization or server.');
+    case 'invalid_recipient': return this.failure('Not sent: that recipient is not a valid agent for a direct message; list current agents with conversation_servers/list_agents.');
+    case 'body_length': return this.failure('Not sent: message must be 1 to 4000 characters long.');
     case 'dm_not_found':
     case 'not_found': return this.failure(scope === 'dm'
       ? 'Not sent: this direct conversation was not found, or you are not one of its agents.'
@@ -168,6 +189,8 @@ export class ConversationServersToolSupport {
         : 'Cloud is unreachable; the request was NOT confirmed. Try again after Cloud reconnects.');
     case 'unknown': return this.failure(`Not sent: Cloud refused the agent message${ httpStatus ? ` (HTTP ${ httpStatus })` : '' }.`);
     }
+    const unhandled: never = code;
+    return this.failure(`Not sent: Cloud refused the agent message${ httpStatus ? ` (HTTP ${ httpStatus })` : '' } (unhandled code: ${ unhandled }).`);
   }
 
   failure(responseString: string): ToolResponse {
@@ -176,6 +199,19 @@ export class ConversationServersToolSupport {
 
   success(value: unknown): ToolResponse {
     return { successBoolean: true, responseString: JSON.stringify(value), result: value };
+  }
+
+  textReplyCloud(): ConversationServersTextReplyCloud {
+    const client = this.dependencies.textReplyCloud ?? this.cloud().agentReplyClient;
+    if (!client) throw new Error('Agent reply Cloud client is not configured.');
+    return client;
+  }
+
+  /** Loaded lazily so the tool module does not pull the settings database in at import time. */
+  async humanReplyGrants(): Promise<ConversationServersHumanReplyGrants> {
+    if (this.dependencies.humanReplyGrants) return this.dependencies.humanReplyGrants;
+    const { ConversationServersHumanThreadRepository: Repository } = await import('../../../main/cloud/ConversationServersHumanThreadRepository');
+    return new Repository();
   }
 
   registrar(): ConversationAgentRegistrationLookup {

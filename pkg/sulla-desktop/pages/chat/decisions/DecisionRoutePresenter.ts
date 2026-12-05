@@ -78,7 +78,7 @@ export class DecisionRoutePresenter {
     const deadline = deadlineAt === undefined ? '' : this.formatTime(deadlineAt);
     const showExpiryLabel = this.actionability.shouldShowExpiryLabel(record, now);
     const holderLabel = holder ? this.entryLabel(holder) : undefined;
-    const requesterLabel = record.requestedBy?.label?.trim() || (record.requestedBy ? this.agentLabel(record.requestedBy.agentId) : this.agentLabel(record.channel || 'Sulla'));
+    const requesterLabel = record.requestedBy?.label?.trim() || this.agentLabel(record.requestedBy?.agentId || record.channel || 'Sulla');
     const answerer = record.answeredBy;
     const answererEntry = answerer?.kind === 'agent'
       ? (answerer.threadId ? this.entryForThread(record, answerer.threadId) : route?.chain.find(entry => entry.agentId === answerer.agentId))
@@ -274,6 +274,7 @@ export class DecisionRoutePresenter {
         actorLabel,
         actorInitial: this.actorInitial(actorLabel, actorKind, holder?.agentId),
         actorKind,
+        actorRole: actorKind === 'human' ? 'you' : this.actorRole(record, holder, holder?.agentId),
         actionLabel: record.kind === 'approval' ? 'expired; the command did not run' : 'expired without an answer',
       });
     }

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<!-- Sulla Desktop · https://sulladesktop.com
+     Copyright (c) 2026 Merchant Protocol LLC.
+     SPDX-License-Identifier: GPL-2.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Mode tooltip</title>
+  <style>
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: transparent; }
+    body { pointer-events: none; }
+    #tooltip {
+      box-sizing: border-box;
+      display: inline-block;
+      white-space: nowrap;
+      opacity: 0;
+      transform: translateX(-4px);
+      transition: opacity .12s ease, transform .12s ease;
+      transition-delay: 0s;
+    }
+    #tooltip.visible { opacity: 1; transform: translateX(0); }
+  </style>
+</head>
+<body>
+  <div id="tooltip" aria-hidden="true"></div>
+  <script>
+    const { ipcRenderer } = require('electron');
+    const tooltip = document.getElementById('tooltip');
+
+    ipcRenderer.on('mode-rail-tooltip:data', (_event, data) => {
+      tooltip.textContent = data.text;
+      for (const [property, value] of Object.entries(data.style)) tooltip.style[property] = value;
+      tooltip.style.border = `1px solid ${data.style.borderColor}`;
+      tooltip.classList.remove('visible');
+      requestAnimationFrame(() => tooltip.classList.add('visible'));
+    });
+  </script>
+</body>
+</html>

@@ -23,6 +23,7 @@ import { JobRuntimeRegistry } from '../../../app/Services/JobRuntimeRegistry';
 import { JobStopService } from '../../../app/Services/JobStopService';
 import { JobTaskLocator } from '../../../app/Services/JobTaskLocator';
 import { JobWrapUpService } from '../../../app/Services/JobWrapUpService';
+import { StopPrincipal } from '../../../app/ValueObjects/StopPrincipal';
 import { ReturnedTaskSettlement } from '../../../services/ReturnedTaskSettlement';
 import { RunnerTaskSettlement } from '../../../services/RunnerTaskSettlement';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../../tools/agents/jobRegistry';
@@ -55,6 +56,7 @@ class DeliverOnceHarness {
   constructor(task: Partial<AgentJobTask> = {}) {
     this.store = new InMemoryAgentStateStore([{
       jobId: JOB_ID, status: 'running', createdAt: 1_000, finishedAt: null, taskCount: 1, results: [], visibility: 'hidden',
+      parentChannel: 'sulla-desktop', parentThreadId: 'parent-thread',
       tasks: [{ agentId: 'opus-worker', label: 'Worker', prompt: 'work', status: 'running', startedAt: 1_000, threadId: 'worker-thread', ...task }],
     }]);
     // Nothing in the completion path may reach Postgres; a query here is a harness bug.
@@ -120,6 +122,22 @@ describe('AgentJobService.recordTaskCompletionOnce (real service, in-memory rows
     const harness = new DeliverOnceHarness();
     expect(await harness.service.recordTaskCompletionOnce(JOB_ID, 3, runnerResult)).toBe(false);
     expect(harness.durableTask().completion).toBeUndefined();
+  });
+
+  it('persists a late runner result after stop while preserving lifecycle wake ownership', async() => {
+    // risk: lifecycle/data accuracy — an aborted runner may settle after stop; its result stays durable without taking a second wake slot.
+    const harness = new DeliverOnceHarness();
+
+    expect(await harness.service.stopJobTask(JOB_ID, 0, StopPrincipal.human(), 'requested stop')).toBe('stopped');
+    expect(harness.durableTask()).toMatchObject({ status: 'stopped', parentLifecycleWakeOwner: 'lifecycle' });
+    expect(harness.durableTask().parentLifecycleNotices?.[0]).not.toHaveProperty('deliverAfter');
+
+    expect(await harness.service.recordTaskCompletionOnce(JOB_ID, 0, runnerResult)).toBe(true);
+
+    expect(harness.durableTask()).toMatchObject({
+      status: 'stopped', parentLifecycleWakeOwner: 'lifecycle', completion: runnerResult,
+    });
+    expect(harness.store.durable.get(JOB_ID)?.results[0]).toEqual(runnerResult);
   });
 });
 

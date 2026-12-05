@@ -30,6 +30,8 @@ import { ChromeEventImpl } from './chromeEvent';
 import type { SullaWebRequestFixer } from '@pkg/SullaWebRequestFixer';
 import type { CaptureOptions } from '@pkg/main/browserTabs/AgentScreenshotCapture';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
+import type { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { getBrowserSession } from '@pkg/main/browserTabs/browserSession';
 import Logging from '@pkg/utils/logging';
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
@@ -145,6 +147,9 @@ export class ChromeApiService implements ChromeApi {
 
   // Hidden views are not registry tabs and can never be selected in the tab strip.
   private hiddenViews = new Map<string, WebContentsView>();
+  /** Per-caller grants for hidden tabs created through agent browser tools. */
+  private readonly hiddenTabOpeners = new Map<string, Set<string>>();
+  private readonly tabAccessPolicy: TabAccessPolicy;
   /** Serializes capture and destruction for each service-owned hidden tab. */
   private hiddenTabOperationTails = new Map<string, Promise<void>>();
   // Window abstractions (windowId → tab mapping)
@@ -218,8 +223,9 @@ export class ChromeApiService implements ChromeApi {
   // Storage
   private localStorage = new SullaStorageArea('local');
 
-  private constructor(tabViewManager: BrowserTabViewManager, private readonly hiddenLayout: HiddenTabLayout) {
+  private constructor(tabViewManager: BrowserTabViewManager, private readonly hiddenLayout: HiddenTabLayout, tabAccessPolicy = new TabAccessPolicy()) {
     this.tabViewManager = tabViewManager;
+    this.tabAccessPolicy = tabAccessPolicy;
     this.bindWebRequestFixer();
     // chrome.webNavigation events and chrome.history recording were defined
     // but never attached to any tab, so neither ever fired (search_history
@@ -273,6 +279,7 @@ export class ChromeApiService implements ChromeApi {
         requestId:      String(details.id || ''),
         url:            details.url || '',
         method:         details.method || '',
+        webContentsId:  details.webContentsId,
         type:           details.resourceType,
         timeStamp:      Date.now(),
         requestHeaders: Object.entries(details.requestHeaders || {}).map(
@@ -286,6 +293,7 @@ export class ChromeApiService implements ChromeApi {
         requestId:       String(details.id || ''),
         url:             details.url || '',
         method:          details.method || '',
+        webContentsId:   details.webContentsId,
         statusCode:      details.statusCode || 0,
         type:            details.resourceType,
         timeStamp:       Date.now(),
@@ -300,6 +308,7 @@ export class ChromeApiService implements ChromeApi {
         requestId:  String(details.id || ''),
         url:        details.url || '',
         method:     details.method || '',
+        webContentsId: details.webContentsId,
         statusCode: details.statusCode || 0,
         type:       details.resourceType,
         timeStamp:  Date.now(),
@@ -311,6 +320,7 @@ export class ChromeApiService implements ChromeApi {
         requestId: String(details.id || ''),
         url:       details.url || '',
         method:    details.method || '',
+        webContentsId: details.webContentsId,
         type:      details.resourceType,
         timeStamp: Date.now(),
         error:     details.error || '',
@@ -325,7 +335,11 @@ export class ChromeApiService implements ChromeApi {
       if (!tabViewManager) {
         throw new Error('[ChromeApiService] First call must provide tabViewManager');
       }
-      ChromeApiService.instance = new ChromeApiService(tabViewManager, new HiddenTabLayout(tabViewManager.agentViewports, tabViewManager.parkedEmulation));
+      ChromeApiService.instance = new ChromeApiService(
+        tabViewManager,
+        new HiddenTabLayout(tabViewManager.agentViewports, tabViewManager.parkedEmulation),
+        new TabAccessPolicy(),
+      );
     }
 
     return ChromeApiService.instance;
@@ -361,14 +375,43 @@ export class ChromeApiService implements ChromeApi {
   // chrome.tabs
   // =========================================================================
 
+  private rememberHiddenTabCaller(tabId: string, caller?: TabCaller): void {
+    if (!caller) return;
+    const callers = this.hiddenTabOpeners.get(tabId) ?? new Set<string>();
+    callers.add(caller.key);
+    this.hiddenTabOpeners.set(tabId, callers);
+  }
+
+  private assertTabAccess(tabId: string, caller: TabCaller): void {
+    if (tabRegistry.get(tabId)) {
+      tabRegistry.assertCanAccess(tabId, caller);
+      return;
+    }
+    if (this.hiddenViews.has(tabId)) {
+      this.tabAccessPolicy.assertCanAccess(
+        { origin: 'agent' }, caller, this.hiddenTabOpeners.get(tabId) ?? new Set<string>(),
+      );
+      return;
+    }
+    throw new Error(TabAccessPolicy.refusalMessage);
+  }
+
+  private canCallerAccessHiddenTab(tabId: string, caller: TabCaller): boolean {
+    return this.tabAccessPolicy.canAccess(
+      { origin: 'agent' }, caller, this.hiddenTabOpeners.get(tabId) ?? new Set<string>(),
+    );
+  }
+
   tabs = {
-    get: async(tabId: string): Promise<ChromeTab | null> => {
-      return this.buildTabInfo(tabId);
+    get: async(tabId: string, caller?: TabCaller): Promise<ChromeTab | null> => {
+      if (caller) this.assertTabAccess(tabId, caller);
+      return this.buildTabInfo(tabId, caller);
     },
 
-    query: async(queryInfo: TabQueryInfo): Promise<ChromeTab[]> => {
-      const assets = tabRegistry.list().map(t => ({ assetId: t.assetId, title: t.title, url: t.url, isInjected: !t.isLoading }));
-      const hiddenIds = [...this.hiddenViews.keys()];
+    query: async(queryInfo: TabQueryInfo, caller?: TabCaller): Promise<ChromeTab[]> => {
+      const assets = (caller ? tabRegistry.list(caller) : tabRegistry.list())
+        .map(t => ({ assetId: t.assetId, title: t.title, url: t.url, isInjected: !t.isLoading }));
+      const hiddenIds = [...this.hiddenViews.keys()].filter(id => !caller || this.canCallerAccessHiddenTab(id, caller));
       const allTabIds = [
         ...assets.map((a) => a.assetId),
         ...hiddenIds.filter((id) => !assets.some((a) => a.assetId === id)),
@@ -377,7 +420,7 @@ export class ChromeApiService implements ChromeApi {
       const tabs: ChromeTab[] = [];
 
       for (const tabId of allTabIds) {
-        const tab = await this.buildTabInfo(tabId);
+        const tab = await this.buildTabInfo(tabId, caller);
 
         if (!tab) continue;
 
@@ -392,7 +435,7 @@ export class ChromeApiService implements ChromeApi {
       return tabs;
     },
 
-    create: async(props: TabCreateProperties): Promise<ChromeTab> => {
+    create: async(props: TabCreateProperties, caller?: TabCaller): Promise<ChromeTab> => {
       const tabId = `chrome-tab-${ ++this.tabCounter }-${ Date.now() }`;
 
       if (props.hidden) {
@@ -443,7 +486,11 @@ export class ChromeApiService implements ChromeApi {
           throw error;
         }
         this.hiddenViews.set(tabId, view);
-        view.webContents.once('destroyed', () => this.hiddenViews.delete(tabId));
+        this.rememberHiddenTabCaller(tabId, caller);
+        view.webContents.once('destroyed', () => {
+          this.hiddenViews.delete(tabId);
+          this.hiddenTabOpeners.delete(tabId);
+        });
         this.attachWebNavigationListeners(tabId, view.webContents);
         if (props.denyPopups) view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
@@ -456,14 +503,14 @@ export class ChromeApiService implements ChromeApi {
         // Go through the registry (not the view manager directly) so the tab
         // shows up in the tab strip, can be closed from the UI, and is
         // covered by the agent-tab cap. The registry creates the view.
-        tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: props.active !== false });
+        tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: props.active !== false, caller });
 
         if (props.active !== false) {
           this.tabViewManager.setFocusedTab(tabId, undefined, undefined, this.tabViewManager.getOwnerWindow(tabId));
         }
       }
 
-      const tab = await this.buildTabInfo(tabId) ?? {
+      const tab = await this.buildTabInfo(tabId, caller) ?? {
         id: tabId, url: props.url, title: '', active: !!props.active, status: 'loading' as const, hidden: !!props.hidden,
       };
 
@@ -472,7 +519,8 @@ export class ChromeApiService implements ChromeApi {
       return tab;
     },
 
-    remove: async(tabId: string): Promise<void> => {
+    remove: async(tabId: string, caller?: TabCaller): Promise<void> => {
+      if (caller) this.assertTabAccess(tabId, caller);
       if (this.hiddenViews.has(tabId)) {
         await this.withHiddenTabOperation(tabId, () => {
           const view = this.hiddenViews.get(tabId);
@@ -481,10 +529,11 @@ export class ChromeApiService implements ChromeApi {
           try { this.hiddenLayout.detach(view) } finally { view.webContents.close() }
           if (this.hiddenViews.get(tabId) === view) {
             this.hiddenViews.delete(tabId);
+            this.hiddenTabOpeners.delete(tabId);
           }
           console.log(`[ChromeApi] Removed hidden tab tabId=${ tabId }`);
         });
-      } else if (!tabRegistry.close(tabId)) {
+      } else if (!tabRegistry.close(tabId, caller)) {
         // Not registry-owned (legacy view) — tear the view down directly.
         this.tabViewManager.destroyView(tabId);
       }
@@ -492,7 +541,8 @@ export class ChromeApiService implements ChromeApi {
       this.tabRemovedEvent.emit(tabId);
     },
 
-    update: async(tabId: string, props: TabUpdateProperties): Promise<ChromeTab | null> => {
+    update: async(tabId: string, props: TabUpdateProperties, caller?: TabCaller): Promise<ChromeTab | null> => {
+      if (caller) this.assertTabAccess(tabId, caller);
       if (props.url) {
         const hiddenView = this.hiddenViews.get(tabId);
 
@@ -516,7 +566,7 @@ export class ChromeApiService implements ChromeApi {
         }
       }
 
-      const tab = await this.buildTabInfo(tabId);
+      const tab = await this.buildTabInfo(tabId, caller);
 
       if (tab) {
         this.tabUpdatedEvent.emit(tabId, { url: props.url, status: tab.status }, tab);
@@ -525,7 +575,8 @@ export class ChromeApiService implements ChromeApi {
       return tab;
     },
 
-    reload: async(tabId: string): Promise<void> => {
+    reload: async(tabId: string, caller?: TabCaller): Promise<void> => {
+      if (caller) this.assertTabAccess(tabId, caller);
       const hiddenView = this.hiddenViews.get(tabId);
 
       if (hiddenView) {
@@ -535,7 +586,8 @@ export class ChromeApiService implements ChromeApi {
       }
     },
 
-    goBack: async(tabId: string): Promise<void> => {
+    goBack: async(tabId: string, caller?: TabCaller): Promise<void> => {
+      if (caller) this.assertTabAccess(tabId, caller);
       const hiddenView = this.hiddenViews.get(tabId);
 
       if (hiddenView) {
@@ -545,7 +597,8 @@ export class ChromeApiService implements ChromeApi {
       }
     },
 
-    goForward: async(tabId: string): Promise<void> => {
+    goForward: async(tabId: string, caller?: TabCaller): Promise<void> => {
+      if (caller) this.assertTabAccess(tabId, caller);
       const hiddenView = this.hiddenViews.get(tabId);
 
       if (hiddenView) {
@@ -562,7 +615,8 @@ export class ChromeApiService implements ChromeApi {
 
   /** Keep capture and close atomic. Ordinary background browsing needs no
    * reparenting; only a tab opened windowless needs a temporary compositor. */
-  async captureHiddenTabScreenshot(tabId: string, options?: CaptureOptions) {
+  async captureHiddenTabScreenshot(tabId: string, options?: CaptureOptions, caller?: TabCaller) {
+    if (caller) this.assertTabAccess(tabId, caller);
     return this.withHiddenTabOperation(tabId, async() => {
       const view = this.hiddenViews.get(tabId);
       if (!view || view.webContents.isDestroyed()) throw new Error('Hidden tab not found');
@@ -589,8 +643,9 @@ export class ChromeApiService implements ChromeApi {
   // =========================================================================
 
   scripting = {
-    executeScript: async(injection: ScriptInjection): Promise<InjectionResult[]> => {
+    executeScript: async(injection: ScriptInjection, caller?: TabCaller): Promise<InjectionResult[]> => {
       const { tabId } = injection.target;
+      if (caller) this.assertTabAccess(tabId, caller);
       let code: string;
 
       if (injection.func) {
@@ -615,8 +670,9 @@ export class ChromeApiService implements ChromeApi {
       return [{ result }];
     },
 
-    insertCSS: async(injection: CSSInjection): Promise<void> => {
+    insertCSS: async(injection: CSSInjection, caller?: TabCaller): Promise<void> => {
       const { tabId } = injection.target;
+      if (caller) this.assertTabAccess(tabId, caller);
       // Native insertion: works before <head> exists and isn't blocked by the
       // page's Content-Security-Policy (an injected <style> tag is, on most
       // large sites) — the same guarantee chrome.scripting.insertCSS gives.
@@ -1621,10 +1677,11 @@ export class ChromeApiService implements ChromeApi {
   /**
    * Build a ChromeTab object from a tabId by checking both visible and hidden views.
    */
-  private async buildTabInfo(tabId: string): Promise<ChromeTab | null> {
+  private async buildTabInfo(tabId: string, caller?: TabCaller): Promise<ChromeTab | null> {
     const hiddenView = this.hiddenViews.get(tabId);
 
     if (hiddenView) {
+      if (caller) this.assertTabAccess(tabId, caller);
       const wc = hiddenView.webContents;
 
       return {
@@ -1641,6 +1698,7 @@ export class ChromeApiService implements ChromeApi {
     const wc = this.tabViewManager.getWebContents(tabId);
 
     if (wc) {
+      if (caller) this.assertTabAccess(tabId, caller);
       const activeAssetId = tabRegistry.getActiveAssetId();
 
       return {
@@ -1654,7 +1712,8 @@ export class ChromeApiService implements ChromeApi {
     }
 
     // Try to get info from the bridge registry (for non-WebContentsView tabs)
-    const assets = tabRegistry.list().map(t => ({ assetId: t.assetId, title: t.title, url: t.url, isInjected: !t.isLoading }));
+    const assets = (caller ? tabRegistry.list(caller) : tabRegistry.list())
+      .map(t => ({ assetId: t.assetId, title: t.title, url: t.url, isInjected: !t.isLoading }));
     const asset = assets.find((a) => a.assetId === tabId);
 
     if (asset) {

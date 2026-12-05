@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { AGENT_JOB_TASK_STATUSES, type AgentJobTaskStatus } from '../tools/agents/jobRegistry';
+import { AGENT_JOB_TASK_STATUSES, type AgentJobTaskStatus } from '../tools/agents/AgentJobTaskStatus';
 
 /** Central classification for durable delegated-task lifecycle states. */
 export class AgentJobTaskStatusPolicy {
@@ -20,5 +20,12 @@ export class AgentJobTaskStatusPolicy {
 
   isTerminal(status: AgentJobTaskStatus): boolean {
     return this.terminalStatuses.has(status);
+  }
+
+  /** A normally completed worker chat may admit ordinary human follow-up input; closed/failed tasks may not. */
+  admitsOrdinaryHumanInput(jobStatus: string, taskStatus: string): boolean {
+    if (jobStatus === 'stopped' || jobStatus === 'failed') return false;
+    if (taskStatus === 'running' || taskStatus === 'parked') return jobStatus === 'running' || jobStatus === 'parked';
+    return taskStatus === 'completed' && (jobStatus === 'running' || jobStatus === 'parked' || jobStatus === 'completed');
   }
 }

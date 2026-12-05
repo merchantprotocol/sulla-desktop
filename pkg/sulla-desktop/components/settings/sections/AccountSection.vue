@@ -44,6 +44,9 @@ const recoveryNotice = ref('');
 const remoteAccess = computed(() => !!connection.value?.preferences?.remoteAccess);
 const keepAwake = ref<{ enabled: boolean; holding: boolean } | null>(null);
 const keepAwakeBusy = ref(false);
+const a2aWakeAssertion = ref<{ enabled: boolean; holding: boolean }>({ enabled: true, holding: false });
+const a2aWakeAssertionBusy = ref(false);
+const a2aWakeAssertionError = ref('');
 const keepAwakeLine = computed(() => {
   if (!keepAwake.value?.enabled) return 'Off. Your Mac sleeps normally; phone sends wait until it wakes.';
 
@@ -129,6 +132,19 @@ async function setKeepAwake(on: boolean) {
   }
 }
 
+async function setA2aWakeAssertion(on: boolean) {
+  a2aWakeAssertionBusy.value = true;
+  cloudError.value = '';
+  try {
+    a2aWakeAssertion.value = await ipcRenderer.invoke('sulla-a2a-wake-assertion:set-enabled', on);
+    a2aWakeAssertionError.value = '';
+  } catch (err) {
+    cloudError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    a2aWakeAssertionBusy.value = false;
+  }
+}
+
 async function setRemoteAccess(on: boolean) {
   connectionBusy.value = true;
   cloudError.value = '';
@@ -164,6 +180,12 @@ onMounted(async() => {
   connection.value = await ipcRenderer.invoke('sulla-cloud-connection:get-status').catch(() => null);
   recoveryStatus.value = await ipcRenderer.invoke('sulla-cloud:recovery-key-status').catch(() => null);
   keepAwake.value = await ipcRenderer.invoke('sulla-remote-access:get-keep-awake').catch(() => null);
+  try {
+    a2aWakeAssertion.value = await ipcRenderer.invoke('sulla-a2a-wake-assertion:get-status');
+  } catch (error) {
+    a2aWakeAssertion.value = { enabled: false, holding: false };
+    a2aWakeAssertionError.value = `Could not load the wake setting: ${ error instanceof Error ? error.message : String(error) }`;
+  }
   ipcRenderer.on('sulla-cloud:recovery-key-created', onRecoveryCreated);
 });
 onBeforeUnmount(() => {
@@ -235,6 +257,20 @@ onBeforeUnmount(() => {
       </template>
 
       <template v-if="cloudStatus.signedIn">
+        <PrefRow
+          title="Keep this Mac awake so agents can answer messages"
+          subtitle="Prevents idle sleep while this Mac has active agent registrations."
+        >
+          <PrefToggle
+            :model-value="a2aWakeAssertion.enabled"
+            :disabled="a2aWakeAssertionBusy || !!a2aWakeAssertionError"
+            label="Keep this Mac awake so agents can answer messages"
+            @update:model-value="setA2aWakeAssertion"
+          />
+        </PrefRow>
+        <p v-if="a2aWakeAssertionError" class="note badc" role="alert">
+          {{ a2aWakeAssertionError }}
+        </p>
         <PrefRow
           title="Reach this Mac from the web and your phone"
           :subtitle="relayStatus.connected ? 'Phone relay connected.' : 'Phone relay waiting for your phone.'"

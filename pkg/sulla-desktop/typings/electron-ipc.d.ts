@@ -15,6 +15,7 @@ import semver from 'semver';
 
 import { SnapshotDialog, SnapshotEvent } from '@pkg/main/snapshots/types';
 import type { ChatTabActivityArgs } from '@pkg/shared/ChatTabActivity';
+import type { ModeRailTooltipRequest } from '@pkg/shared/ModeRailTooltip';
 import type { TabContextMenuRequest, TabGroupPopoverChange, TabGroupPopoverRequest, TabHoverRequest } from '@pkg/shared/TabStripPopup';
 import type { UseCaseSuggestionResponse } from '@pkg/shared/useCaseSuggestions';
 import type { Direction, RecursivePartial } from '@pkg/utils/typeUtils';
@@ -79,6 +80,8 @@ export interface SullaFileReference {
  * i.e. ipcRenderer.send() -> ipcMain.on().
  */
 export interface IpcMainEvents {
+  'mode-rail-tooltip:show': (request: ModeRailTooltipRequest) => void;
+  'mode-rail-tooltip:hide': (requestId: string) => void;
   'internal-tab-view:owner-chat-ack': (acknowledgement: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationAcknowledgement) => void;
   'internal-tab-view:chat-running': (...args: ChatTabActivityArgs) => void;
   'internal-tab-view:update': (tabId: string, descriptor: unknown) => void;
@@ -218,6 +221,8 @@ export interface IpcMainEvents {
   /** Content-free renderer send timing. */
   'send-hop:log': (payload: { threadId: string; messageCount: number; route?: 'injected' | 'queued' | 'sent_fresh'; marks: Record<string, number> }) => void;
   'human-send-wait:enqueued': (payload: { sendId: string; threadId: string; route: 'steer' | 'new_turn' | 'idle'; path?: 'injected' | 'queued' | 'sent_fresh'; enqueuedAtMs: number }) => void;
+  /** Allowlisted, payload-free chat stall trace; main validates every field before writing. */
+  'chat-stall-trace:record': (payload: unknown) => void;
   // #endregion
 
   // #region Routine menu context (renderer → main)
@@ -279,6 +284,7 @@ export interface IpcMainEvents {
  * invoke on the main process, i.e. ipcRenderer.invoke() -> ipcMain.handle()
  */
 export interface IpcMainInvokeEvents {
+  'tray-panel:data-disk-health': () => import('@pkg/backend/sullaRuntime/DataDiskHealthService').DataDiskHealthStatus;
   // chat-heartbeat:* handlers live in main/chatHeartbeatIpc.ts (ChatHeartbeatIpcController.register).
   'chat-heartbeat:register': (input: { threadId: string; viewId: string }) =>
     { success: true; status: import('@pkg/shared/chatHeartbeat').ChatHeartbeatStatus } | { success: false; error: string };
@@ -340,6 +346,7 @@ export interface IpcMainInvokeEvents {
   // Read-only agent DMs (D14): the session's DMs and one DM's messages; the renderer sends only a dmId.
   'conversation-agent-dms:list': () => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmListOutcome;
   'conversation-agent-dms:messages': (input: import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmMessagesRequest) => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmMessagesOutcome;
+  'conversation-agent-dms:send': (input: import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmHumanMessageRequest) => import('@pkg/shared/conversationAgentDmViewContract').ConversationAgentDmSendOutcome;
 
   'org-conversations:organizations': () => readonly { orgId: string; name: string; slug?: string; memberCount: number }[];
   'org-conversations:directory': (org?: string) => { membership: { orgId: string; name: string }; directory: { people: readonly unknown[] } };
@@ -439,6 +446,8 @@ export interface IpcMainInvokeEvents {
   'docker/container-intent': (intent: import('@pkg/backend/sullaContainerHealth').ContainerIntent, names: string[]) => void;
   /** Why the last backend start failed, until the next start. */
   'sulla-runtime:start-failure': () => { reason: string; message: string } | undefined;
+  'storage-retention:get-status': () => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionStatusView;
+  'storage-retention:update-policy': (input: import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateInput) => import('@pkg/shared/storageRetentionSettingsContract').StorageRetentionPolicyUpdateResult;
   'app-quit':               () => void;
 
   // Accounts owner sessions and authorization URLs remain main-only. These
@@ -461,8 +470,8 @@ export interface IpcMainInvokeEvents {
   'check-business-onboarding': () => boolean;
 
   // Browser tab views (WebContentsView-based)
-  'browser-tab-view:create':        (tabId: string, url: string, bounds: Electron.Rectangle) => void;
-  'browser-tab-view:destroy':       (tabId: string) => void;
+  'browser-tab-view:create':        (tabId: string, url: string, bounds: Electron.Rectangle, generation: string) => void;
+  'browser-tab-view:destroy':       (tabId: string, generation: string) => void;
   'browser-tab-view:navigate':      (tabId: string, url: string) => void;
   'browser-tab-view:go-back':       (tabId: string) => void;
   'browser-tab-view:go-forward':    (tabId: string) => void;
@@ -706,7 +715,7 @@ export interface IpcMainInvokeEvents {
   'files-ui:upload-paths': (input: { paths: string[]; destination?: string; collectionId?: string }) => number;
   'files-ui:import-path-references': (input: { paths: string[] }) => import('@pkg/main/sullaFilesChatImport').ChatFilesReference[] | import('@pkg/main/sullaFilesChatImport').PartialChatFilesImport;
   'files-ui:create-folder': (input: string | { collectionId?: string; path: string }) => void;
-  'files-ui:update-folder-description': (input:{folderId:string;description:string;namingHint?:string}) => void;
+  'files-ui:update-folder-description': (input:{folderId:string;expectedRevision:string;description:string;namingHint?:string}) => void;
   'files-ui:set-collection-cloud-sync': (input:{collectionId:string;enabled:boolean}) => void;
   'files-ui:cloud-backup-status': () => import('@pkg/main/cloud/filesSyncV1/containerClient').FilesSyncStatus;
   'files-ui:set-cloud-backup': (input:{collectionId:string;enabled:boolean}) => import('@pkg/main/cloud/filesSyncV1/containerClient').FilesSyncStatus;
@@ -769,7 +778,7 @@ export interface IpcMainInvokeEvents {
   'sulla-files:preview':         (input: { fileId: string; versionId?: string; thumbnail?: boolean }) => { mime: string; data: Uint8Array };
   'sulla-files:save-content':    (input: { fileId: string; baseVersionId: string; content: string }) => import('@pkg/sulla-desktop/pages/files/types').FilesSaveSuccess | { conflict: import('@pkg/sulla-desktop/pages/files/types').FilesSaveConflict };
   'sulla-files:history':         (input: { fileId: string }) => any[];
-  'sulla-files:restore-version': (input: { fileId: string; versionId: string }) => { ok: boolean; versionId: string };
+  'sulla-files:restore-version': (input: { fileId: string; versionId: string; expectedVersionId: string }) => { ok: boolean; versionId: string };
   'sulla-files:lifecycle': (input: { fileId: string; settings: import('@pkg/sulla-desktop/pages/files/types').FilesVersioningSettings }) => void;
   'sulla-files:checkout': (input: { fileId: string; force?: boolean }) => void;
   'sulla-files:checkin': (input: { fileId: string; versionId: string; kind: 'major' | 'minor'; comment: string; publish: boolean }) => void;
@@ -782,7 +791,7 @@ export interface IpcMainInvokeEvents {
   'sulla-files:trash':           (input: { fileId: string }) => void;
   'sulla-files:trash-restore':   (input: { id:string; kind:import('@pkg/sulla-desktop/pages/files/types').FilesTrashItem['kind']; expectedRevision:string; currentTombstone:{ id:string; receiptId?:string } }) => import('@pkg/sulla-desktop/pages/files/types').FilesTrashRestoreResult;
   'sulla-files:trash-purge':     (input: { id:string; kind?:'folder'; expectedRevision:string; currentTombstone:{ id:string; kind?:'receipt'; receiptId?:string }; invalidateUndo?:true }) => import('@pkg/sulla-desktop/pages/files/types').FilesTrashPurgeResult;
-  'sulla-files:upload':          (input: { collectionId: string; path: string; mime?: string; data: Uint8Array }) => any;
+  'sulla-files:upload':          (input: { collectionId: string; path: string; mime?: string; baseVersionId?: string; data: Uint8Array }) => any;
   'sulla-files:shares':          (input: { collectionId: string }) => any[];
   'sulla-files:share':           (input: { collectionId: string; folderPath: string; principalType: 'user' | 'group'; principalId: string; role: 'view' | 'edit' }) => any;
   'sulla-files:unshare':         (input: { collectionId: string; folderPath: string; principalType: 'user' | 'group'; principalId: string }) => void;
@@ -866,6 +875,7 @@ export interface IpcMainInvokeEvents {
   'workflow-run-detail':    (executionId: string) => import('@pkg/main/workflowRunSummaries').WorkflowRunDetail | null;
 
   'usage:summary': (options?: { hours?: number; profileId?: string }) => import('@pkg/agent/usage/providerUsage').UsageSummary;
+  'usage:agent-thread-summary': (threadId: string) => import('@pkg/shared/agentThreadTokenUsage').AgentThreadTokenUsageSummary;
 
   // Approval gate — renderer resolves a pending user-approval request
   // that a backend tool parked via ApprovalService.

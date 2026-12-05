@@ -29,13 +29,13 @@
 
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 
+import type { AgentJobTaskStatus } from './AgentJobTaskStatus';
 import type { AgentContractSpec } from './contract';
 import type { ResultTracking } from '../../../shared/agentResults/AgentResultCard';
 
-export type AgentJobVisibility = 'hidden' | 'tab';
+export { AGENT_JOB_TASK_STATUSES, type AgentJobTaskStatus } from './AgentJobTaskStatus';
 
-export const AGENT_JOB_TASK_STATUSES = ['queued', 'running', 'parked', 'lost', 'completed', 'blocked', 'error', 'stopped'] as const;
-export type AgentJobTaskStatus = typeof AGENT_JOB_TASK_STATUSES[number];
+export type AgentJobVisibility = 'hidden' | 'tab';
 
 export interface AgentJobResult {
   label:    string;
@@ -71,6 +71,19 @@ export interface AgentCliStallEvidence {
   cgroupMemory: { currentBytes: number | null; maxBytes: number | 'max' | null } | null;
   suspendMarks: { lastSuspendAt: string | null; lastResumeAt: string | null };
   appStartedAt: string;
+}
+
+export interface AgentParentLifecycleNotice {
+  id: string;
+  channel: string;
+  threadId: string;
+  state: 'parked' | 'blocked' | 'failed' | 'stopped' | 'paused' | 'lost' | 'unknown';
+  reason: 'scheduled-wait' | 'waiting-on-children' | 'blocked' | 'failed' | 'stopped' | 'paused' | 'lost' | 'unknown';
+  dependency?: { kind: 'live-children'; count: number };
+  generation: number;
+  createdAt: number;
+  /** A short settlement grace lets the existing completion path replace a duplicate lifecycle wake. */
+  deliverAfter?: number;
 }
 
 export interface AgentJobTask extends ResultTracking {
@@ -130,6 +143,10 @@ export interface AgentJobTask extends ResultTracking {
   stopReason?: string;
   /** Durable leaf-worker wait details while status is parked. */
   waitReason?: string;
+  /** Atomic, per-transition outbox; cleared only after the durable parent inbox accepts the notice. */
+  parentLifecycleNotices?: AgentParentLifecycleNotice[];
+  /** A stopped-task lifecycle notice owns the parent wake; late results remain persisted but do not notify twice. */
+  parentLifecycleWakeOwner?: 'lifecycle';
   /** Consecutive delegated wake turns that produced no assistant output. */
   emptyWakeCount?: number;
   wakeAt?: number;

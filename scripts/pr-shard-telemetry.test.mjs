@@ -1,0 +1,64 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import assert from 'node:assert/strict';
+import { resolve } from 'node:path';
+import { test } from 'node:test';
+import { BaseSequencer } from 'vitest/node';
+
+import { AgentShardSequencer } from './pr-shard-telemetry.mjs';
+import { PerPrTestRunner } from './test-pr.mjs';
+
+test('telemetry returns the native shard partition in native order', async() => {
+  // risk: dropping or duplicating PR coverage when recording inventory
+  const root = process.cwd();
+  const specs = Array.from({ length: 19 }, (_, i) => ({ moduleId: resolve(root, `test-${i}.spec.ts`) }));
+  const selected = [];
+  for (let index = 1; index <= 4; index++) {
+    const context = { config: { root, shard: { index, count: 4 } } };
+    const native = await new BaseSequencer(context).shard(specs);
+    const instrumented = await new AgentShardSequencer(context).shard(specs);
+    assert.deepEqual(instrumented, native);
+    instrumented.forEach((spec, i) => assert.equal(spec, native[i]));
+    selected.push(...instrumented);
+  }
+  assert.deepEqual(selected.map(spec => spec.moduleId).sort(), specs.map(spec => spec.moduleId).sort());
+});
+
+test('runner keeps selection, one deadline and exit 124 when an instrumented Vitest run times out', async() => {
+  // risk: instrumentation silently reduces the test surface or weakens the time gate
+  const priorExitCode = process.exitCode;
+  let now = 100;
+  const errors = [];
+  const calls = [];
+  const paths = ['pkg/sulla-desktop/agent/controllers/example.ts', 'pkg/sulla-desktop/agent/tests/example.spec.ts'];
+  const reporter = '--reporter=./scripts/pr-shard-telemetry.mjs';
+  const runner = new PerPrTestRunner({
+    clock: { now: () => now },
+    selector: { select: async() => paths },
+    output: { log() {}, error: message => errors.push(message) },
+    vitestArgs: ['--shard=2/4', reporter],
+    processRunner: {
+      async run(command, args, deadline) {
+        calls.push({ command, args, deadline });
+        if (command === 'yarn') {
+          now = deadline;
+          throw new Error('TEST_BUDGET_EXCEEDED');
+        }
+      },
+    },
+  });
+  try {
+    await runner.run();
+    assert.deepEqual(calls, [
+      { command: 'node', args: ['scripts/architecture-guard/guard.mjs'], deadline: 60100 },
+      { command: 'yarn', args: ['vitest', 'related', ...paths, '--run', '--config', 'vitest.agent.config.mts', '--shard=2/4', reporter], deadline: 60100 },
+    ]);
+    assert.equal(process.exitCode, 124);
+    assert.match(errors[0], /timeout phase=vitest elapsedMs=60000 remainingMs=0 budgetMs=60000/);
+  } finally {
+    process.exitCode = priorExitCode;
+  }
+});

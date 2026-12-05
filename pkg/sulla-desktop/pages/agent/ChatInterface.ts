@@ -411,7 +411,6 @@ export class ChatInterface {
       ? { ...metadata, attachments: attachments.map(a => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: a.mediaType, data: a.base64 } })) }
       : metadata;
 
-    if (humanSend) this.skipNextTranscriptTrim = true;
     if (!await this.persona.addUserMessage('', text, sendMetadata, humanSend)) throw new Error('Message could not be delivered.');
     this.schedulePersist();
   }
@@ -639,7 +638,13 @@ export class ChatInterface {
     const threadId = this.persona.getThreadId();
     if (!threadId) return;
     for (const sendId of [send.sendId, ...(send.coalescedSendIds ?? [])]) {
-      ipcRenderer.send('human-send-wait:enqueued', { ...send, sendId, coalescedSendIds: undefined, threadId });
+      ipcRenderer.send('human-send-wait:enqueued', {
+        sendId,
+        route: send.route,
+        ...(send.path ? { path: send.path } : {}),
+        enqueuedAtMs: send.enqueuedAtMs,
+        threadId,
+      });
     }
   }
 

@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { BrowserWindow, ipcMain, app, clipboard, dialog, globalShortcut, screen, shell } from 'electron';
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
+import { DataDiskHealthParser, type DataDiskHealthStatus } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 import mainEvents from '@pkg/main/mainEvents';
 import { getSullaFilesCaptureService, openScreenshotMarkup, SullaFilesCapturePathClipboardService, type CaptureResult, type ScreenshotMode, type TrayScreenshot } from '@pkg/main/sullaFilesCapture';
 import { getSullaFilesLinkService, SharingUnavailableError, type ShareMode } from '@pkg/main/sullaFilesLinkService';
@@ -41,6 +42,7 @@ interface CapturePopup {
 let capturePopup:CapturePopup | undefined;
 const captureDestinations = new SullaFilesCapturePathClipboardService(() => getSullaFilesWatcher().folder, value => clipboard.writeText(value));
 const CAPTURE_SHORTCUTS = ['CommandOrControl+Shift+5', 'CommandOrControl+Shift+U', 'CommandOrControl+Shift+S'];
+type DataDiskHealthReader = () => Promise<DataDiskHealthStatus>;
 
 function isTrustedTrayRenderer(event:Electron.IpcMainEvent | Electron.IpcMainInvokeEvent):boolean {
   return [panelWindow, preferencesWindow, capturePopup?.window]
@@ -211,7 +213,7 @@ function resizePanelForView(view:string, size?:{ width:number; height:number }):
   panelWindow.setBounds({ x: Math.round(bounds.x + (bounds.width - width) / 2), y: bounds.y, width, height }, false);
 }
 
-export function createTrayPanel(): BrowserWindow {
+export function createTrayPanel(readDataDiskHealth:DataDiskHealthReader = async() => DataDiskHealthParser.unknown()): BrowserWindow {
   if (panelWindow && !panelWindow.isDestroyed()) {
     return panelWindow;
   }
@@ -268,7 +270,7 @@ export function createTrayPanel(): BrowserWindow {
   });
 
   // ── IPC handlers (panel → main) ───────────────────────────────────────
-  registerPanelIpc();
+  registerPanelIpc(readDataDiskHealth);
   registerCaptureShortcuts();
   return panelWindow;
 }
@@ -276,9 +278,9 @@ export function createTrayPanel(): BrowserWindow {
 /**
  * Toggle panel visibility, positioning it below the tray icon bounds.
  */
-export function toggleTrayPanel(trayBounds: Electron.Rectangle): void {
+export function toggleTrayPanel(trayBounds: Electron.Rectangle, readDataDiskHealth?:DataDiskHealthReader): void {
   if (!panelWindow || panelWindow.isDestroyed()) {
-    createTrayPanel();
+    createTrayPanel(readDataDiskHealth);
   }
 
   if (panelWindow!.isVisible()) {
@@ -391,7 +393,7 @@ export function destroyTrayPanel(): void {
 
 let ipcRegistered = false;
 
-function registerPanelIpc(): void {
+function registerPanelIpc(readDataDiskHealth:DataDiskHealthReader): void {
   if (ipcRegistered) return;
   ipcRegistered = true;
 
@@ -428,6 +430,10 @@ function registerPanelIpc(): void {
   });
 
   ipcMain.handle('tray-panel:files-status', (event) => { requireTrayRenderer(event); return getSullaFilesWatcher().status() });
+  ipcMain.handle('tray-panel:data-disk-health', async(event) => {
+    requireTrayRenderer(event);
+    try { return await readDataDiskHealth() } catch { return DataDiskHealthParser.unknown() }
+  });
   ipcMain.handle('tray-panel:files-pause', (event, paused:boolean) => { requireTrayRenderer(event); return getSullaFilesWatcher().setPaused(paused === true) });
   ipcMain.handle('tray-panel:files-pause-hour', (event) => { requireTrayRenderer(event); return getSullaFilesWatcher().pauseFor(60 * 60_000) });
   ipcMain.on('tray-panel:view-change', (_event, view:string, size?:{ width:number; height:number }) => resizePanelForView(view, size));

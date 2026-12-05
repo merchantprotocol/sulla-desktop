@@ -106,7 +106,7 @@ describe('PublishApprovalCoordinator', () => {
 
   it('does not deliver duplicate terminal events and unsubscribes on dispose', async() => {
     const feed = new DecisionFeed();
-    const deliver = vi.fn(async() => true);
+    const deliver = vi.fn(async(_record: DecisionRecord, _message: string) => true);
     const subject = new PublishApprovalCoordinator(feed, { deliver }, wording);
     subject.start();
     feed.announce(decision('approved'));
@@ -138,7 +138,7 @@ describe('PublishApprovalCoordinator', () => {
   it('waits for the Files result before telling the asker about an approval', async() => {
     // risk: data accuracy — "approved" must never be reported while Files has not confirmed publication.
     const feed = new DecisionFeed();
-    const deliver = vi.fn(async() => true);
+    const deliver = vi.fn(async(_record: DecisionRecord, _message: string) => true);
     const subject = new PublishApprovalCoordinator(feed, { deliver }, wording);
     subject.start();
     feed.announce({ ...decision('approved', 'awaiting'), payload: { filesPublishRequestId: 'files-request-1', publishApprovalStatus: 'pending' } });

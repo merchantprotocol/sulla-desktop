@@ -87,8 +87,15 @@ export interface AgentStateRow extends ResultTracking {
 }
 
 export interface AgentStateSnapshot {
- /** Monotonic; increases on every state change. Renderers drop older snapshots. */
+ /** Legacy state generation retained for older Desktop and Cloud consumers. */
  version: number;
+ /**
+  * Ordering for current Desktop consumers. The sequence advances once per real
+  * projector build, so a resync can refresh presentation data within one state
+  * generation without changing the legacy version or invalidating durable reads.
+  * Optional while older Desktop/Cloud producers still send version-only snapshots.
+  */
+ revision?: { sourceGeneration: number; sequence: number };
  generatedAt: string;
  rows: AgentStateRow[];
 }

@@ -47,7 +47,7 @@ import { configureChatArtifactBookmarkSync, configureChatArtifactFilesRegistrati
 import { chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatServiceProvider';
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { IpcMessageBus } from '@pkg/agent/services/IpcMessageBus';
-import { getUsageSummary } from '@pkg/agent/usage/providerUsage';
+import { getAgentThreadTokenUsageSummary, getUsageSummary } from '@pkg/agent/usage/providerUsage';
 import { getArtifactBookmarkSync } from '@pkg/main/bookmarks/artifactBookmarkSync';
 import { bookmarkService } from '@pkg/main/bookmarks/bookmarkService';
 import { getChatArtifactFilesRegistration } from '@pkg/main/chatArtifactFilesRegistration';
@@ -172,6 +172,7 @@ export class MainIpcControllersProvider {
       async(threadId, channel) => ({ ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 0.1 }));
     this.usage = new UsageIpcController(proxy, {
       summary:            (hours, profileId) => getUsageSummary(hours, profileId),
+      agentThreadSummary: threadId => getAgentThreadTokenUsageSummary(threadId),
       activeContractorId: async() => (await import('../sullaCloudAuth')).getActiveContractorId(),
     });
     this.sullaBundle = new SullaBundleIpcController(proxy, new LazyBundleMarketplace(), log);

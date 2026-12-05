@@ -20,6 +20,9 @@ import type {
 } from '../../agent/services/AgentInbox';
 import { SilentConversationServersA2aDeliveryObserver, type ConversationServersA2aDeliveryObserver } from './ConversationServersA2aDeliveryObserver';
 import { ConversationServersA2aEchoOnlyPolicy, ConversationServersA2aRegistrarNotReadyError, type ConversationServersA2aOwnDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
+import { ConversationServersA2aChannelWatchPolicy, type ConversationServersChannelWatchPolicy } from './ConversationServersChannelWatchPolicy';
+import { BoundedCatchUpQueue } from './ConversationServersA2aCatchUpQueue';
+import { ConversationServersInboundRowClassifier, type ConversationServersHumanRowHandler } from './ConversationServersInboundRowClassifier';
 
 /** Cloud ChannelMessageDto shape, including fields returned as null on system rows. */
 export type ConversationServersA2aMessage = {
@@ -48,6 +51,10 @@ export type ConversationServersA2aMessage = {
   recipient: { registrationId: string; displayName: string | null } | null;
   /** Agent DMs only: the org/server the DM belongs to. */
   scope?: AgentDmScope | null;
+  /** Who wrote the row; absent on older Cloud DTOs (then an agent or system author). */
+  authorKind?: 'human' | 'agent' | 'system' | null;
+  /** The person's display name when Cloud sends one. */
+  authorDisplayName?: string | null;
 };
 
 export interface ConversationServersA2aMessagePage {
@@ -65,11 +72,14 @@ export interface ConversationServersA2aMessageSource {
     after: number,
     options: { includeReplies: true; limit: 100 },
   ): Promise<ConversationServersA2aMessagePage>;
+  /** Optional Cloud thread route used to recover authorship for roots predating this device's cursor. */
+  getThreadRoot?(serverId: string, channelId: string, threadRootId: string): Promise<ConversationServersA2aMessage | null>;
 }
 
 /** Structural match for ConversationServersCloudClient.list() and .channels(). */
 export interface ConversationServersA2aChannelSource {
-  list(orgId?: string): Promise<Array<{ id: string; visibility?: string }>>;
+  list(orgId?: string): Promise<Array<{ id: string; visibility?: string; orgId?: string | null; joined?: boolean }>>;
+  listJoined?(): Promise<Array<{ id: string; visibility?: string; orgId?: string | null; joined?: boolean }>>;
   channels(serverId: string): Promise<Array<{ id: string; kind: string; private?: boolean }>>;
 }
 
@@ -143,6 +153,13 @@ export interface ConversationServersA2aListenerDependencies {
   scheduler?: ConversationServersA2aScheduler;
   /** Reports every dispatched or skipped row; the agent-DM listener logs them, channels stay silent. */
   deliveryObserver?: ConversationServersA2aDeliveryObserver;
+  /** Which discovered channels are paged. Default: a2a channels only. */
+  watchPolicy?: ConversationServersChannelWatchPolicy;
+  /** Shared limiter for channel catch-ups. Defaults to four concurrent channels. */
+  catchUpQueue?: BoundedCatchUpQueue;
+  /** The human-message path; without it human rows stay display-only (the v1 behavior). */
+  humanRows?: ConversationServersHumanRowHandler;
+  rowClassifier?: ConversationServersInboundRowClassifier;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
   /** How long an empty page with Cloud's sequence ahead must persist before the gap is skipped. Default 60 s. */
@@ -150,7 +167,7 @@ export interface ConversationServersA2aListenerDependencies {
   now?: () => number;
 }
 
-interface WatchedChannel { serverId: string; channelId: string }
+interface WatchedChannel { serverId: string; channelId: string; orgId: string | null }
 interface ChannelRun { dirty: boolean; promise: Promise<void> }
 interface RetryState { task: ConversationServersA2aScheduledTask }
 interface SequenceGap { cursor: number; latestSeq: number; firstSeenAt: number }
@@ -182,6 +199,7 @@ export class ConversationServersA2aSequenceGapTracker {
   clear(key: string): void { this.gaps.delete(key) }
 }
 const DISCOVERY_RETRY_KEY = '__discovery__';
+const CHANNEL_RETRY_KEY = '__channels__';
 
 /** Explicitly marked per-message failures may be skipped; Cloud/DB/auth errors must remain retryable. */
 export class PermanentConversationServersA2aMessageError extends Error {
@@ -201,24 +219,33 @@ export class ConversationServersA2aListener {
   private readonly channelRuns = new Map<string, ChannelRun>();
   private readonly retries = new Map<string, RetryState>();
   private readonly retryAttempts = new Map<string, number>();
+  private readonly pendingChannelRetries = new Map<string, WatchedChannel>();
   private readonly retryScheduler: ConversationServersA2aScheduler;
+  private readonly catchUpQueue: BoundedCatchUpQueue;
   private readonly bodyPolicy: A2aBodyPolicy;
   private readonly ownDevicePolicy: ConversationServersA2aOwnDevicePolicy;
   private readonly delivery: ConversationServersA2aDeliveryObserver;
   private readonly sequenceGaps: ConversationServersA2aSequenceGapTracker;
+  private readonly watchPolicy: ConversationServersChannelWatchPolicy;
+  private readonly rowClassifier: ConversationServersInboundRowClassifier;
   private readonly retryBaseDelayMs: number;
   private readonly retryMaxDelayMs: number;
   private watchedChannelsCache?: Map<string, WatchedChannel>;
   private knownChannelIdsCache?: Set<string>;
   private watchedChannelsRefresh?: Promise<WatchedChannel[]>;
   private stopped = false;
+  private lastCatchUpCount = 0;
+  private lastCatchUpMessageCount = 0;
 
   constructor(private readonly dependencies: ConversationServersA2aListenerDependencies) {
     if (!dependencies.deviceId.trim()) throw new Error('A2A listener requires this device id');
     this.retryScheduler = dependencies.scheduler ?? new TimeoutConversationServersA2aScheduler();
+    this.catchUpQueue = dependencies.catchUpQueue ?? new BoundedCatchUpQueue();
     this.bodyPolicy = dependencies.bodyPolicy ?? new DefaultA2aBodyPolicy();
     this.ownDevicePolicy = dependencies.ownDevicePolicy ?? new ConversationServersA2aEchoOnlyPolicy();
     this.delivery = dependencies.deliveryObserver ?? new SilentConversationServersA2aDeliveryObserver();
+    this.watchPolicy = dependencies.watchPolicy ?? new ConversationServersA2aChannelWatchPolicy();
+    this.rowClassifier = dependencies.rowClassifier ?? new ConversationServersInboundRowClassifier();
     this.retryBaseDelayMs = Math.max(1, dependencies.retryBaseDelayMs ?? 1_000);
     this.retryMaxDelayMs = Math.max(this.retryBaseDelayMs, dependencies.retryMaxDelayMs ?? 60_000);
     this.sequenceGaps = new ConversationServersA2aSequenceGapTracker(
@@ -237,15 +264,22 @@ export class ConversationServersA2aListener {
 
   async onConnected(): Promise<void> {
     if (this.stopped) return;
+    this.lastCatchUpMessageCount = 0;
     const channels = await this.refreshWatchedChannelsWithRetry();
-    await Promise.all(channels.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
+    this.lastCatchUpCount = channels.length;
+    await this.catchUpChannels(channels);
   }
+
+  getLastCatchUpCount(): number { return this.lastCatchUpCount }
+  getLastCatchUpMessageCount(): number { return this.lastCatchUpMessageCount }
 
   /** Wiring calls this when org/server/channel membership changes. */
   async onServersChanged(): Promise<void> {
     if (this.stopped) return;
+    this.lastCatchUpMessageCount = 0;
     const channels = await this.refreshWatchedChannelsWithRetry();
-    await Promise.all(channels.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
+    this.lastCatchUpCount = channels.length;
+    await this.catchUpChannels(channels);
   }
 
   async onChannelChanged(channelId: string): Promise<void> {
@@ -255,7 +289,7 @@ export class ConversationServersA2aListener {
       ? [...this.watchedChannelsCache!.values()]
       : await this.refreshWatchedChannelsWithRetry();
     const matching = channels.filter(channel => channel.channelId === channelId);
-    await Promise.all(matching.map(channel => this.catchUpSerialized(channel.serverId, channel.channelId)));
+    await this.catchUpChannels(matching);
   }
 
   /** Cancels all pending retry timers and prevents future retry scheduling. */
@@ -264,6 +298,7 @@ export class ConversationServersA2aListener {
     for (const retry of this.retries.values()) retry.task.cancel();
     this.retries.clear();
     this.retryAttempts.clear();
+    this.pendingChannelRetries.clear();
   }
 
   private async refreshWatchedChannels(): Promise<WatchedChannel[]> {
@@ -287,25 +322,31 @@ export class ConversationServersA2aListener {
   }
 
   private async readWatchedChannels(): Promise<WatchedChannel[]> {
-    const servers = await this.dependencies.channelSource.list();
-    const perServer = await Promise.all(servers
-      .filter(server => server.visibility !== 'public')
+    const source = this.dependencies.channelSource;
+    const [servers, joinedServers] = await Promise.all([
+      source.list(),
+      source.listJoined ? source.listJoined() : Promise.resolve([]),
+    ]);
+    const accessibleServers = new Map<string, (typeof servers)[number]>();
+    for (const server of [...servers, ...joinedServers]) accessibleServers.set(server.id, server);
+    const watchedServers = [...accessibleServers.values()].filter(server => server.visibility !== 'public' || server.joined === true);
+    const perServer = await Promise.all(watchedServers
       .map(async server => {
         try {
-          return { serverId: server.id, channels: await this.dependencies.channelSource.channels(server.id) };
+          return { server, channels: await source.channels(server.id) };
         } catch {
           // A stale/removed server must not block channels from other servers.
-          return { serverId: server.id, channels: [] as Array<{ id: string; kind: string }> };
+          return { server, channels: [] as Array<{ id: string; kind: string }> };
         }
       }));
     const unique = new Map<string, WatchedChannel>();
     const knownChannelIds = new Set<string>();
-    for (const server of perServer) {
-      for (const channel of server.channels) {
+    for (const { server, channels } of perServer) {
+      for (const channel of channels) {
         knownChannelIds.add(channel.id);
-        if (channel.kind !== 'a2a') continue;
-        const key = this.channelKey(server.serverId, channel.id);
-        unique.set(key, { serverId: server.serverId, channelId: channel.id });
+        if (!this.watchPolicy.watches(server, channel)) continue;
+        const key = this.channelKey(server.id, channel.id);
+        unique.set(key, { serverId: server.id, channelId: channel.id, orgId: server.orgId ?? null });
       }
     }
     this.watchedChannelsCache = unique;
@@ -315,9 +356,29 @@ export class ConversationServersA2aListener {
 
   /** Drops a gone channel from the watched view at once, so a later change event does not read it again. */
   private forgetChannel(serverId: string, channelId: string): void {
-    this.watchedChannelsCache?.delete(this.channelKey(serverId, channelId));
+    const key = this.channelKey(serverId, channelId);
+    this.watchedChannelsCache?.delete(key);
     this.knownChannelIdsCache?.delete(channelId);
-    this.sequenceGaps.clear(this.channelKey(serverId, channelId));
+    this.sequenceGaps.clear(key);
+    this.pendingChannelRetries.delete(key);
+    this.retryAttempts.delete(key);
+    this.cancelChannelRetryIfIdle();
+  }
+
+  private async catchUpChannels(channels: ReadonlyArray<WatchedChannel>): Promise<void> {
+    const results = await this.catchUpQueue.run(channels.map(channel => () => this.stopped
+      ? Promise.resolve()
+      : this.catchUpSerialized(channel.serverId, channel.channelId)));
+    this.scheduleChannelRetry();
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failed) throw failed.reason;
+  }
+
+  private async retryPendingChannels(): Promise<void> {
+    if (this.stopped) return;
+    const channels = [...this.pendingChannelRetries.values()];
+    this.pendingChannelRetries.clear();
+    await this.catchUpChannels(channels);
   }
 
   private catchUpSerialized(serverId: string, channelId: string): Promise<void> {
@@ -334,9 +395,16 @@ export class ConversationServersA2aListener {
         await this.catchUpChannel(serverId, channelId);
       } while (run.dirty && !this.stopped);
     }).then(() => {
-      this.cancelRetry(key);
+      this.pendingChannelRetries.delete(key);
+      this.retryAttempts.delete(key);
+      this.cancelChannelRetryIfIdle();
     }).catch(error => {
-      this.scheduleRetry(key, () => { void this.catchUpSerialized(serverId, channelId).catch(() => undefined); });
+      if (!this.stopped) {
+        if (!this.pendingChannelRetries.has(key)) {
+          this.retryAttempts.set(key, (this.retryAttempts.get(key) ?? 0) + 1);
+        }
+        this.pendingChannelRetries.set(key, { serverId, channelId, orgId: null });
+      }
       throw error;
     }).finally(() => {
       if (this.channelRuns.get(key) === run) this.channelRuns.delete(key);
@@ -399,6 +467,7 @@ export class ConversationServersA2aListener {
           if (!cloudMessageId) throw new PermanentConversationServersA2aMessageError('Cloud message id was missing or oversized.');
           const skipReason = await this.processMessage(serverId, channelId, message, cloudMessageId);
           if (skipReason) this.delivery.skipped({ serverId, channelId, messageId: cloudMessageId, seq: message.seq, reason: skipReason });
+          else this.lastCatchUpMessageCount++;
         } catch (error) {
           if (!this.isPermanentMessageError(error)) throw error;
           this.delivery.skipped({ serverId, channelId, messageId: cloudMessageId ?? null, seq: message.seq, reason: error instanceof Error ? error.message : 'permanent message error' });
@@ -421,9 +490,31 @@ export class ConversationServersA2aListener {
     message: ConversationServersA2aMessage,
     cloudMessageId: string,
   ): Promise<string | null> {
-    if (message.kind !== 'a2a' && message.kind !== 'system') return `not an agent message (kind ${ String(message.kind).slice(0, 32) })`;
+    const rowKind = this.rowClassifier.classify(message);
+    if (rowKind === 'other') return `not an agent message (kind ${ String(message.kind).slice(0, 32) })`;
+    const humanRows = this.dependencies.humanRows;
+    if (message.threadRootId && (rowKind === 'human' || rowKind === 'a2a')) {
+      await this.ensureThreadRootObserved(serverId, channelId, message.threadRootId);
+    }
+    if (message.threadRootId && humanRows?.isNonDispatchingThreadRoot &&
+      await humanRows.isNonDispatchingThreadRoot(serverId, channelId, message.threadRootId)) {
+      return 'thread rooted by a non-dispatching author is display-only';
+    }
+    if (rowKind === 'agent_text') {
+      await humanRows?.observeAgentRoot(serverId, channelId, message);
+      return 'agent-authored text is display-only';
+    }
     const threadRootId = this.threadRootId(message, cloudMessageId);
-    if (message.kind === 'a2a') {
+    if (rowKind === 'human') {
+      if (!humanRows) return 'human-authored text (no human-message path on this listener)';
+      return humanRows.handle({ serverId, channelId, orgId: this.orgIdFor(serverId, channelId), message, cloudMessageId, threadRootId });
+    }
+    if (rowKind === 'a2a') {
+      await humanRows?.observeAgentRoot(serverId, channelId, message);
+      // Agent rows inside a thread a person started are display-only: no agent<->agent loop on human threads.
+      if (humanRows && message.threadRootId && await humanRows.isHumanRootedThread(serverId, channelId, message.threadRootId)) {
+        return 'agent row in a human-rooted thread is display-only';
+      }
       // The sender's echo is only bookkeeping; a local recipient executes it once when the policy allows.
       const ownDevice = message.originDeviceId === this.dependencies.deviceId;
       if (ownDevice) await this.rememberOwnEcho(serverId, channelId, threadRootId, message);
@@ -433,6 +524,22 @@ export class ConversationServersA2aListener {
     if (!this.isHopLimitStop(message)) return 'system row with no local action';
     await this.processStopNotice(serverId, channelId, threadRootId, cloudMessageId, message);
     return null;
+  }
+
+  /** First-watch baselines intentionally skip history; recover only the referenced root before routing a reply. */
+  private async ensureThreadRootObserved(serverId: string, channelId: string, threadRootId: string): Promise<void> {
+    const humanRows = this.dependencies.humanRows;
+    if (!humanRows?.hasKnownThreadRoot || !humanRows.observeThreadRoot) return;
+    if (await humanRows.hasKnownThreadRoot(serverId, channelId, threadRootId)) return;
+    const fetchRoot = this.dependencies.messageSource.getThreadRoot;
+    if (!fetchRoot) throw new Error('A2A message source cannot resolve an unknown thread root');
+    const root = await fetchRoot.call(this.dependencies.messageSource, serverId, channelId, threadRootId);
+    if (!root) throw new Error('Cloud did not return the referenced conversation thread root.');
+    await humanRows.observeThreadRoot(serverId, channelId, threadRootId, root);
+  }
+
+  private orgIdFor(serverId: string, channelId: string): string | null {
+    return this.watchedChannelsCache?.get(this.channelKey(serverId, channelId))?.orgId ?? null;
   }
 
   private async rememberOwnEcho(
@@ -739,6 +846,25 @@ export class ConversationServersA2aListener {
       retry();
     }, delayMs);
     this.retries.set(key, { task });
+  }
+
+  private scheduleChannelRetry(): void {
+    if (this.stopped || this.pendingChannelRetries.size === 0 || this.retries.has(CHANNEL_RETRY_KEY)) return;
+    const delayMs = Math.max(...[...this.pendingChannelRetries.keys()].map(key => {
+      const attempts = this.retryAttempts.get(key) ?? 1;
+      return Math.min(this.retryBaseDelayMs * (2 ** Math.min(attempts - 1, 30)), this.retryMaxDelayMs);
+    }));
+    const task = this.retryScheduler.schedule(() => {
+      this.retries.delete(CHANNEL_RETRY_KEY);
+      void this.retryPendingChannels().catch(() => undefined);
+    }, delayMs);
+    this.retries.set(CHANNEL_RETRY_KEY, { task });
+  }
+
+  private cancelChannelRetryIfIdle(): void {
+    if (this.pendingChannelRetries.size > 0) return;
+    this.retries.get(CHANNEL_RETRY_KEY)?.task.cancel();
+    this.retries.delete(CHANNEL_RETRY_KEY);
   }
 
   private cancelRetry(key: string): void {

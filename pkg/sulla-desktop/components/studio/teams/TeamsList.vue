@@ -2,6 +2,9 @@
 <template>
   <section class="teams-list" aria-label="Teams">
     <p v-if="!teams.length" class="summary">No teams to show.</p>
+    <p v-if="!editsLocked && editUnavailableReason" class="summary edit-unavailable" role="status">
+      {{ editUnavailableReason }}
+    </p>
     <article
       v-for="team in teams"
       :key="team.leadSlug"
@@ -16,7 +19,7 @@
         <span class="status" :class="status(team.leadSlug)">{{ status(team.leadSlug) }}</span>
         <span v-if="editingLead === team.leadSlug" class="editing-label">Editing</span>
         <button
-          v-else-if="!editsLocked && editor.agent(team.leadSlug)?.editVersionId && !editor.isUnrestricted(team)"
+          v-else-if="!editsLocked && editor.editAvailability(team).canEdit"
           type="button"
           :aria-label="'Edit team ' + team.leadSlug"
           @click="setEditing(team.leadSlug)"
@@ -67,7 +70,15 @@
               {{ option.label }}
             </option>
           </select>
-          <span v-else-if="editor.agent(slug)" class="model">{{ modelLabel(slug) }}</span>
+          <span
+            v-if="editor.agent(slug) && !(editingLead === team.leadSlug && editor.agent(slug)?.editVersionId && editor.models(slug).length)"
+            class="model"
+            :class="modelAvailabilityClass(slug)"
+            :title="modelTitle(slug)"
+          >{{ modelTitle(slug) }}</span>
+          <span v-else-if="modelStateText(slug)" class="model-state" :class="modelAvailabilityClass(slug)">
+            {{ modelStateText(slug) }}
+          </span>
           <div v-if="editingLead === team.leadSlug" class="member-actions">
             <button
               v-if="team.memberSlugs.length > 1"
@@ -135,6 +146,7 @@ const emit = defineEmits<{
 }>();
 
 const editor = computed(() => new TeamsListEditor(props.agents, props.modelsByAgent));
+const editUnavailableReason = computed(() => editor.value.editUnavailableReason(props.teams));
 const editingLead = ref<string | null>(null);
 const addingMember = ref(false);
 const addPicker = ref<HTMLSelectElement[]>();
@@ -153,6 +165,29 @@ function modelLabel(slug: string): string {
   const agent = editor.value.agent(slug);
 
   return agent?.modelLabel || agent?.modelId || 'Default';
+}
+
+function modelStateText(slug: string): string {
+  const agent = editor.value.agent(slug);
+
+  if (agent?.modelPending) return 'Pending (not live)';
+  if (agent?.modelAvailability === 'waiting') return 'Waiting';
+  if (agent?.modelAvailability === 'unavailable') return 'Unavailable';
+  return '';
+}
+
+function modelAvailabilityClass(slug: string): 'waiting' | 'unavailable' | undefined {
+  const agent = editor.value.agent(slug);
+
+  if (agent?.modelPending) return;
+  if (agent?.modelAvailability === 'waiting' || agent?.modelAvailability === 'unavailable') return agent.modelAvailability;
+}
+
+function modelTitle(slug: string): string {
+  const label = modelLabel(slug);
+  const state = modelStateText(slug);
+
+  return state ? `${label} · ${state}` : label;
 }
 
 function setEditing(slug: string | null) {
@@ -279,6 +314,9 @@ function clearDrag() {
 .drag-handle { cursor: grab; user-select: none; color: var(--uc-muted, var(--text-muted)); letter-spacing: -2px; }
 .cost, .model { color: var(--uc-muted, var(--text-muted)); min-width: 0; overflow-wrap: anywhere; }
 .model { flex: 0 1 auto; }
+.model.waiting, .model-state.waiting { color: var(--text-muted); background: var(--status-warning-soft); border: 1px solid var(--border-warning); border-radius: 6px; padding: 2px 6px; }
+.model.unavailable, .model-state.unavailable { color: var(--status-error); border: 1px solid var(--status-error); border-radius: 6px; padding: 2px 6px; }
+.model-state { color: var(--text-muted); font-size: 11px; }
 .status, .editing-label {
   display: inline-flex;
   align-items: center;

@@ -83,13 +83,27 @@ export class ChatHeartbeatServiceProvider {
   }
 
   async route(threadId: string, channel: string): Promise<ChatHeartbeatRoute> {
-    const task = await this.taskForThread(threadId);
-    if (!task || !this.isOpen(task.jobStatus) || !this.isOpen(task.taskStatus)) return { channel };
-    const job = await this.getJob(task.jobId);
-    if (!job || job.tasks[task.taskIndex]?.threadId !== threadId
-        || !this.isOpen(job.status) || !this.isOpen(job.tasks[task.taskIndex]?.status)) {
-      throw new Error('This delegated task is no longer open.');
+    let task: ChatHeartbeatThreadTask | null;
+    try {
+      task = await this.taskForThread(threadId);
+    } catch {
+      // The caller's authenticated thread remains valid when an older task link
+      // cannot be read. Fall back to that same thread, never another job/task.
+      console.warn('[ChatHeartbeat] could not confirm task membership; using the caller thread route');
+      return { channel };
     }
+    if (!task || !this.isOpen(task.jobStatus) || !this.isOpen(task.taskStatus)) return { channel };
+    let job: AgentJob | undefined;
+    try {
+      job = await this.getJob(task.jobId);
+    } catch {
+      console.warn('[ChatHeartbeat] could not confirm the task job; using the caller thread route');
+      return { channel };
+    }
+    if (!job || job.tasks[task.taskIndex]?.threadId !== threadId
+        || !this.isOpen(job.status) || !this.isOpen(job.tasks[task.taskIndex]?.status)) return { channel };
+    // Only a currently-open, exact thread membership gets the delegated wake
+    // path. A historical or incomplete link never sends to that stale job.
     return { channel: job.parentChannel || channel, target: { jobId: task.jobId, taskIndex: task.taskIndex } };
   }
 

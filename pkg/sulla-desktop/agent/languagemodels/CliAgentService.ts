@@ -11,6 +11,7 @@ import * as path from 'path';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
+import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun, type ModelCliId, type ModelCliProviderEvidence } from './ModelCliErrorDiagnostics';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
@@ -46,6 +47,7 @@ export interface CliAgentEventResult {
     status:    'started' | 'completed' | 'failed' | 'error' | 'cancelled';
   };
   error?: string;
+  failureEvidence?: ModelCliProviderEvidence;
 }
 
 export interface CliAgentRunContext {
@@ -57,7 +59,7 @@ export interface CliAgentRunContext {
 }
 
 export interface CliAgentSpec {
-  id:                         string;
+  id:                         ModelCliId;
   name:                       string;
   autoModel:                  string;
   missingMessage:             string;
@@ -144,7 +146,10 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
 
-  constructor(protected readonly spec: CliAgentSpec) {
+  constructor(
+    protected readonly spec: CliAgentSpec,
+    private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
+  ) {
     super({ id: spec.id, model: spec.autoModel, baseUrl: 'local-vm' });
   }
 
@@ -169,11 +174,15 @@ export class CliAgentService extends BaseLanguageModel {
   }
 
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
-    return runWithCliFaultRecovery(this.spec.name, attempt => this.runCli(attempt === 1 ? messages : recoveryMessages(messages), {}, options), {
+    const diagnostics = this.diagnostics.start(this.spec.id, options.state);
+    return diagnostics.execute(run => runWithCliFaultRecovery(this.spec.name, attempt => {
+      run.beginAttempt(attempt);
+      return this.runCli(attempt === 1 ? messages : recoveryMessages(messages), {}, { ...options, diagnosticRun: run });
+    }, {
       signal:   options.signal,
       canRetry: () => true,
-      onRetry:  (_error, attempt) => log.warn(`[${ this.spec.name }] retrying failed CLI process (attempt ${ attempt })`),
-    });
+      onRetry:  (error, attempt) => run.retry(error, attempt),
+    }));
   }
 
   protected normalizeResponse(raw: any): NormalizedResponse {
@@ -186,6 +195,7 @@ export class CliAgentService extends BaseLanguageModel {
     options: { signal?: AbortSignal; conversationId?: string; profileId?: string; usageEventId?: string; state?: BaseThreadState | any } = {},
   ): Promise<NormalizedResponse | null> {
     const started = performance.now();
+    const diagnostics = this.diagnostics.start(this.spec.id, options.state);
     const guardedCallbacks: StreamCallbacks = {
       ...callbacks,
       onToken: (token: string) => {
@@ -200,11 +210,14 @@ export class CliAgentService extends BaseLanguageModel {
       streamedText += token;
       callbacks.onToken?.(token);
     };
-    const result = await runWithCliFaultRecovery(this.spec.name, attempt => this.runCli(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, options), {
+    const result = await diagnostics.execute(run => runWithCliFaultRecovery(this.spec.name, attempt => {
+      run.beginAttempt(attempt);
+      return this.runCli(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, { ...options, diagnosticRun: run });
+    }, {
       signal:   options.signal,
       canRetry: () => true,
-      onRetry:  (_error, attempt) => log.warn(`[${ this.spec.name }] retrying failed CLI process (attempt ${ attempt })`),
-    });
+      onRetry:  (error, attempt) => run.retry(error, attempt),
+    }));
     if (streamedText) result.text = streamedText;
     const response = this.toResponse(result, Math.round(performance.now() - started));
     await this.recordMeterableTokens(response, options.profileId, options.usageEventId, this.usageEventId(messages, options, this.getModel()));
@@ -265,7 +278,7 @@ export class CliAgentService extends BaseLanguageModel {
   private async runCli(
     messages: ChatMessage[],
     callbacks: Partial<StreamCallbacks>,
-    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState },
+    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState; diagnosticRun?: ModelCliDiagnosticRun },
     retryWithoutSession = false,
   ): Promise<{ text: string; usage?: any }> {
     if (options.state?.metadata?.supportSessionId) {
@@ -319,7 +332,10 @@ export class CliAgentService extends BaseLanguageModel {
     const proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
       env: { ...process.env, TERM: 'dumb' },
     });
-    proc.once('spawn', () => callbacks.onModelRequestStart?.());
+    proc.once('spawn', () => {
+      options.diagnosticRun?.runtimeExecStarted();
+      callbacks.onModelRequestStart?.();
+    });
 
     return await new Promise((resolve, reject) => {
       const started = Date.now();
@@ -389,6 +405,7 @@ export class CliAgentService extends BaseLanguageModel {
         const verdict = liveness.verdict();
         if (verdict.kind === 'alive') return;
         if (verdict.kind === 'tool_hung') {
+          options.diagnosticRun?.timeout();
           unresolvedTool = true;
           errorMessage = `${ this.spec.name } ${ describeHungTool(verdict.tool) }, with no other activity.`;
           void stop().then(() => {
@@ -399,6 +416,7 @@ export class CliAgentService extends BaseLanguageModel {
           }, error => rejectOnce(error instanceof Error ? error : new CliFaultError('transport', String(error), error, false)));
           return;
         }
+        options.diagnosticRun?.timeout();
         errorMessage = `${ this.spec.name } stalled with no stream activity and no tool running for 15 minutes.`;
         void stop().then(() => {
           proc.removeAllListeners('error');
@@ -441,7 +459,10 @@ export class CliAgentService extends BaseLanguageModel {
             usage = event.usage;
           }
         }
-        if (event.error) errorMessage = event.error;
+        if (event.error) {
+          errorMessage = event.error;
+          if (event.failureEvidence) options.diagnosticRun?.observeProviderEvidence(event.failureEvidence);
+        }
         if (event.activity) {
           try { callbacks.onActivity?.(event.activity) } catch { /* UI callback */ }
         }
@@ -456,6 +477,7 @@ export class CliAgentService extends BaseLanguageModel {
 
       proc.stdout.on('data', chunk => {
         if (settled) return;
+        options.diagnosticRun?.activity();
         liveness.touch();
         try { callbacks.onLiveness?.() } catch { /* liveness reporting is best-effort */ }
         stdoutBuffer += chunk.toString('utf8');
@@ -483,6 +505,7 @@ export class CliAgentService extends BaseLanguageModel {
         rejectOnce(new CliFaultError('spawn', `${ this.spec.name } process error: ${ err.message }.${ safety }`, err, retrySafe, !retrySafe));
       });
       proc.on('close', async(code) => {
+        options.diagnosticRun?.runtimeExecExited(options.signal?.aborted ? 'cancelled' : code === 0 ? 'completed' : 'failed');
         if (settled) return;
         if (stdoutBuffer.trim()) {
           processLine(stdoutBuffer);
@@ -525,6 +548,7 @@ export class CliAgentService extends BaseLanguageModel {
           }
         }
         if (existingSession && !retryWithoutSession && !sawToolExecution && code !== 0 && this.spec.isResumeFailure?.(combinedError)) {
+          options.diagnosticRun?.retry(new CliFaultError('process_exit', 'CLI session resume retry'));
           void this.deleteSession(conversationId).then(() => this.runCli(messages, callbacks, options, true)).then(resolve, reject);
           return;
         }

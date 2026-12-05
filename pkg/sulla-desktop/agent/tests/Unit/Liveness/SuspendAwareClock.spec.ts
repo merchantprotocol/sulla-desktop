@@ -75,12 +75,12 @@ describe('suspend-aware worker recovery', () => {
     // risk: lifecycle — hidden graph.execute work must continue after sleep aborts its stream.
     const job = taskJob();
     const abort = new AbortService();
-    const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, options: { abort } } };
+    const graphState = { metadata: { delegatedJobId: job.jobId, delegatedTaskIndex: 0, modelDecisionTask: { jobId: job.jobId, taskIndex: 0, generation: 1, threadId: 'sleep-thread' }, runtimeRunnerActive: true, runtimeInterrupted: false, options: { abort } } };
     const resumed: Array<[string, number]> = [];
     const recovery = new HiddenAgentWakeRecovery(
       { list: async() => [job, taskJob('tab')], getJob: async jobId => jobId === job.jobId ? job : undefined },
       new HiddenAgentRunInterrupter({ get: threadId => threadId === 'sleep-thread' ? graphState : undefined }),
-      (current, index) => resumed.push([current.jobId, index]),
+      (current, index) => { resumed.push([current.jobId, index]) },
     );
 
     recovery.suspend();

@@ -31,7 +31,7 @@ class ConversationServersHttpFixture {
   readonly threadLedgerProvider = new ConversationServerA2aThreadLedgerProvider();
   readonly threadLedger = new ConversationServerA2aThreadLedgerRepository(new MemoryThreadSettings());
 
-  constructor(private readonly visibility: 'public' | 'organization' = 'organization') {
+  constructor(private readonly visibility: 'public' | 'organization' = 'organization', private readonly joinedPublic = true) {
     this.threadLedgerProvider.set(this.threadLedger);
   }
 
@@ -41,6 +41,12 @@ class ConversationServersHttpFixture {
       this.calls.push({ method, path, body });
       if (method === 'GET' && path === '/conversation-servers') {
         return new Response(JSON.stringify({ servers: [{ id: 'server-1', name: 'Test', visibility: this.visibility, orgId: this.visibility === 'organization' ? 'org-1' : undefined }] }), { status: 200 });
+      }
+      if (method === 'GET' && path === '/conversation-servers?scope=joined') {
+        const servers = this.visibility === 'public' && this.joinedPublic
+          ? [{ id: 'server-1', name: 'Test', visibility: 'public', joined: true }]
+          : [];
+        return new Response(JSON.stringify({ servers }), { status: 200 });
       }
       if (method === 'PUT' && path === '/conversation-servers/agent-registrations') {
         return new Response(JSON.stringify({ registration: {
@@ -116,18 +122,35 @@ describe('conversation_servers agent tools', () => {
     expect(String(result.result)).toContain('Sign in again');
   });
 
-  it('refuses a public server before any agent-list or post route is requested', async() => {
-    // risk: permissions; public A2A stays disabled even when a caller supplies a valid registration id
+  it('allows a caller to post in a joined public server using its active local registration', async() => {
+    // risk: delivery; public-server agent messaging must use the owner's joined scope, not an organization-only gate
     const fixture = new ConversationServersHttpFixture('public');
     const cloud = fixture.client();
     const registrar = fixture.registrar(cloud);
     const tool = fixture.sendTool(cloud, fixture.provider(registrar), () => 'unused-key');
     tool.setState({ metadata: { agentId: 'agent-local', threadId: 'local-thread' } } as any);
+    await registrar.syncAll();
+    const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
+
+    expect(result.success).toBe(true);
+    expect(fixture.calls.some(call => call.method === 'GET' && call.path === '/conversation-servers?scope=joined')).toBe(true);
+    expect(fixture.calls.find(call => call.method === 'POST')).toMatchObject({
+      path: '/conversation-servers/server-1/channels/channel-1/messages',
+      body: { agentId: 'reg-agent-local', recipientAgentId: 'reg-remote', body: 'hello', kind: 'a2a' },
+    });
+  });
+
+  it('still refuses a public server the owner has not joined', async() => {
+    // risk: permissions; a public directory listing alone must not grant access to a server
+    const fixture = new ConversationServersHttpFixture('public', false);
+    const cloud = fixture.client();
+    const tool = fixture.sendTool(cloud, fixture.provider(fixture.registrar(cloud)), () => 'unused-key');
+    tool.setState({ metadata: { agentId: 'agent-local', threadId: 'local-thread' } } as any);
+
     const result = await tool.call({ serverId: 'server-1', channelId: 'channel-1', recipientAgentId: 'reg-remote', message: 'hello' });
 
     expect(result.success).toBe(false);
-    expect(result.result).toContain('public servers');
-    expect(fixture.calls).toEqual([{ method: 'GET', path: '/conversation-servers', body: undefined }]);
+    expect(fixture.calls.some(call => call.method === 'POST')).toBe(false);
   });
 
   it.each([

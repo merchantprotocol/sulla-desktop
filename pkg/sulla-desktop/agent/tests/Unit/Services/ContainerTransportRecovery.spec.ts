@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
 import { createAgentContainerLifecycle, runAgentContainer, resetAgentContainerImageResolution, GuestAgentContainerRuntimeSupervisor } from '../../../services/AgentContainerLauncher';
@@ -21,6 +21,7 @@ import { ClerkWorker } from '../../../tools/clerk/ClerkWorker';
 import { clerkToolManifests } from '../../../tools/clerk/manifests';
 import { toolRegistry } from '../../../tools/registry';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
+import { GUEST_AGENT_WORKSPACES_ROOT } from '../../../services/GuestRuntimeTransport';
 import * as runner from '../../../tools/util/CommandRunner';
 
 import { ClerkToolSessionResolver } from '@pkg/main/ClerkToolSessionResolver';
@@ -30,31 +31,61 @@ import { configuredVaultBrokerProvider } from '@pkg/vault-broker';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
-const edges = vi.hoisted(() => ({ spawn: vi.fn() }));
+const edges = vi.hoisted(() => ({
+  spawn: vi.fn(),
+  waitForDiskFloor: vi.fn(),
+  getApiToken: vi.fn(() => 'fixture-desktop'),
+  getGuestRuntimeIdentity: vi.fn(async() => ({ uid: 1000, gid: 1000 })),
+  createGuestRuntimeDirectory: vi.fn(async() => '/fixture/work'),
+  seedContentAddressedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
+  seedDirectoryIntoGuest: vi.fn(async() => '/fixture/memory'),
+  chownGuestPaths: vi.fn(async() => {}),
+  createProviderFiles: vi.fn(async() => ({ bindMount: 'fixture', dispose: async() => {} })),
+}));
+beforeEach(() => {
+  edges.waitForDiskFloor.mockReset();
+  edges.createGuestRuntimeDirectory.mockImplementation(async() => fixtureWorkspace());
+});
 vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: edges.spawn }));
 vi.mock('electron', () => ({ default: { app: { getVersion: () => 'test', getPath: () => '/tmp' } } }));
-vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: () => 'fixture-desktop' }) }));
+vi.mock('@pkg/main/chatCompletionsServer', () => ({ getChatCompletionsServer: () => ({ getApiToken: edges.getApiToken }) }));
+vi.mock('../../../services/AgentLaunchDiskFloor', () => ({ waitForDiskFloor: edges.waitForDiskFloor }));
 vi.mock('@pkg/backend/sullaServiceImages', () => ({ resolveSullaServiceImage: () => ({ image: 'fixture:v1' }), shouldRefreshSullaServiceImage: () => false }));
 vi.mock('@pkg/main/sullaFilesMountManager', () => ({ getSullaFilesMountManager: () => ({ guestMountAvailable: () => false }) }));
 vi.mock('@pkg/main/threat-proxy', () => ({ egressEnforced: async() => false, applyCurrentEgressPolicy: async() => {} }));
 vi.mock('@pkg/agent/utils/sullaPaths', async original => ({ ...await original<object>(), resolveMemorySeedDir: () => '/fixture/seed' }));
 vi.mock('../../../services/GuestRuntimeTransport', async original => ({ ...await original<object>(),
-  getGuestRuntimeIdentity: async() => ({ uid: 1000, gid: 1000 }), createGuestRuntimeDirectory: async() => '/fixture/work',
-  seedContentAddressedDirectoryIntoGuest: async() => '/fixture/memory', seedDirectoryIntoGuest: async() => '/fixture/memory',
-  chownGuestPaths: async() => {}, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
+  getGuestRuntimeIdentity: edges.getGuestRuntimeIdentity, createGuestRuntimeDirectory: edges.createGuestRuntimeDirectory,
+  seedContentAddressedDirectoryIntoGuest: edges.seedContentAddressedDirectoryIntoGuest, seedDirectoryIntoGuest: edges.seedDirectoryIntoGuest,
+  chownGuestPaths: edges.chownGuestPaths, removeGuestPathAtomic: async() => {}, inspectGuestWorkspaceForCleanup: async() => ({ remove: true }),
 }));
 vi.mock('../../../services/GuestWorkspaceClaim', () => ({ claimGuestWorkspace: async() => ({ release: async() => {} }) }));
 vi.mock('../../../services/ContainerProviderFileTransport', () => ({
-  ContainerProviderFileTransport: { create: async() => ({ bindMount: 'fixture', dispose: async() => {} }) },
+  ContainerProviderFileTransport: { create: edges.createProviderFiles },
 }));
 vi.mock('@pkg/vault-broker', async original => ({ ...await original<object>(), usesContainerVaultAuthority: () => false }));
 vi.mock('../../../database/models/WorkFileClaimModel', () => ({ WorkFileClaimModel: { listActive: async() => [] } }));
 vi.mock('../../../database/RedisClient', () => ({ redisClient: { set: async() => {} } }));
 
+function fixtureWorkspace(): string { return `${ GUEST_AGENT_WORKSPACES_ROOT }/fixture`; }
+
 const binding = { podId: 'sulla-agent-clock-0', subject: 'owner', agentId: 'agent', threadId: 'thread', jobId: 'clock',
-  taskIndex: 0, deviceId: 'device', workspacePath: '/fixture/work' };
-const state = { metadata: { agentId: 'agent', threadId: 'thread', deviceId: 'device', userId: 'owner',
-  allowedToolNames: ['meta/ping', 'clerk_get_user'] } } as BaseThreadState;
+  taskIndex: 0, deviceId: 'device', workspacePath: fixtureWorkspace() };
+type ContainerTransportThreadState = BaseThreadState & {
+  metadata: BaseThreadState['metadata'] & { deviceId: string; userId: string };
+};
+const state: ContainerTransportThreadState = {
+  messages: [],
+  metadata: {
+    action: 'use_tools', threadId: 'thread', wsChannel: 'sulla-desktop', agentId: 'agent', deviceId: 'device', userId: 'owner',
+    llmModel: '', llmLocal: false, cycleComplete: false, waitingForUser: false, isSubAgent: false, subAgentDepth: 0,
+    options: {}, currentNodeId: '', consecutiveSameNode: 0, iterations: 0, revisionCount: 0, maxIterationsReached: false,
+    memory: { knowledgeBaseContext: '', chatSummariesContext: '' },
+    subGraph: { state: 'completed', name: 'hierarchical', prompt: '', response: '' },
+    finalSummary: '', finalState: 'running', returnTo: null,
+    allowedToolNames: ['meta/ping', 'clerk_get_user'],
+  },
+};
 const key = deriveCapabilitySigningKey('fixture-desktop');
 const host = getMCPServerHost();
 const worker = () => { const w = new ClerkWorker(); w.name = 'clerk_get_user'; return w; };
@@ -275,6 +306,49 @@ describe('launcher compatibility', () => {
     });
 });
 
+describe('launcher disk-floor ordering', () => {
+  it('does not acquire credentials, leases, workspaces, or an agent container while waiting, and aborts before provisioning', async() => {
+    const guest = guestLauncher('2');
+    const controller = new AbortController();
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve });
+    edges.waitForDiskFloor.mockClear();
+    edges.waitForDiskFloor.mockImplementationOnce(() => waiting);
+    edges.getApiToken.mockClear();
+    edges.getGuestRuntimeIdentity.mockClear();
+    edges.createGuestRuntimeDirectory.mockClear();
+    edges.seedContentAddressedDirectoryIntoGuest.mockClear();
+    edges.createProviderFiles.mockClear();
+    edges.spawn.mockClear();
+    const registerSession = vi.spyOn(host, 'registerSession');
+    const launching = createAgentContainerLifecycle({
+      kind: 'chat', jobId: 'disk-floor-wait', taskIndex: 0, state, provider: 'codex', signal: controller.signal,
+    } as never);
+    try {
+      await vi.waitFor(() => expect(edges.waitForDiskFloor).toHaveBeenCalledTimes(1));
+      expect(edges.waitForDiskFloor).toHaveBeenCalledWith(controller.signal, expect.any(Function), expect.objectContaining({ execGuest: expect.any(Function) }));
+      expect(edges.getApiToken).not.toHaveBeenCalled();
+      expect(edges.getGuestRuntimeIdentity).not.toHaveBeenCalled();
+      expect(edges.createGuestRuntimeDirectory).not.toHaveBeenCalled();
+      expect(edges.seedContentAddressedDirectoryIntoGuest).not.toHaveBeenCalled();
+      expect(edges.createProviderFiles).not.toHaveBeenCalled();
+      expect(registerSession).not.toHaveBeenCalled();
+      expect(guest.created()).toBe(false);
+
+      const preflightCommands = edges.spawn.mock.calls.length;
+      controller.abort();
+      release();
+      await expect(launching).rejects.toMatchObject({ name: 'AbortError' });
+      expect(edges.spawn).toHaveBeenCalledTimes(preflightCommands);
+      expect(guest.created()).toBe(false);
+    } finally {
+      release();
+      registerSession.mockRestore();
+      vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+    }
+  });
+});
+
 describe('launcher default transport ownership', () => {
   it.each(['persistent', 'standalone'] as const)('keeps the %s verified v2 default at launch and on real timer renewal', async kind => {
     const guest = guestLauncher('2');
@@ -362,7 +436,10 @@ async function inventory(scoped: boolean) {
   const lifecycle = 'a6d55df4-acbf-412d-baea-b91ee1f24a2a';
   const directory = '/dev/shm/sulla-agent-secrets/' + binding.podId + '-' + lifecycle;
   const runtime = { list: async() => [{ ID: 'a'.repeat(64) }], inspect: async() => ({ Name: '/' + binding.podId,
-    State: { Running: true }, Mounts: [{ Type: 'bind', Destination: '/run/secrets/sulla-agent', Source: directory }],
+    State: { Running: true }, Mounts: [
+      { Type: 'bind', Destination: '/run/secrets/sulla-agent', Source: directory },
+      { Type: 'bind', Destination: binding.workspacePath, Source: binding.workspacePath, RW: true },
+    ],
     Config: { WorkingDir: binding.workspacePath, User: '1000:1000', Labels: {
       ...(scoped ? { 'com.sulla.capability-scopes': JSON.stringify(['meta/ping', 'clerk_get_user']) } : {}),
       'com.sulla.agent.transport-version': '2', 'com.sulla.workload': 'agent', 'com.sulla.capability-jti': lifecycle,

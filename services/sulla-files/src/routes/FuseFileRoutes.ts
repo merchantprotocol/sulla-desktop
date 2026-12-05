@@ -97,7 +97,7 @@ export class FuseFileRoutes {
         // creating a file where one was deleted failed with 'A file already occupies ...'. Revive the
         // trashed row instead (insertVersion un-deletes it and appends a version; history is kept).
         const trashed = await this.writes.lockTrashedAt(client, collectionId, filePath);
-        const file = await this.versions.insert(client, { collectionId, path: filePath, ...(trashed ? { fileId: trashed.id } : {}),
+        const file = await this.versions.insert(client, { collectionId, path: filePath, ...(trashed ? { fileId: trashed.id, baseVersionId: trashed.current_version_id, reviveTrashed: true } : {}),
           mime: request.header('content-type') ?? 'application/octet-stream', bytes, staged, actor,
           createdByType: 'agent-run', createdById: actor.jobId ?? actor.agentId ?? actor.userId, message: 'Created through the Files mount' });
         await this.audit.record(request,'fuse-create',file,{versionId:file.current_version_id,publicationStatus:file.publication_status},client);

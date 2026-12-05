@@ -6,6 +6,8 @@ import type { cloudRequest } from './cloudFetch';
 import { A2A_DEVICE_HEADER, AgentDmScopeParser } from '../../shared/conversationServerA2a';
 import type {
   AgentDirectoryListing,
+  AgentDmHumanMessagePostRequest,
+  AgentDmHumanMessagePostResult,
   AgentDmMessagesPage,
   AgentDmPostRequest,
   AgentDmPostResult,
@@ -83,6 +85,13 @@ export class ConversationAgentDmsCloudClient {
     };
   }
 
+  /** Route 5: recipient-owned device confirms that a DM message was durably enqueued locally. */
+  async markDelivered(dmId: string, messageId: string): Promise<void> {
+    const path = `/conversation-servers/agent-dms/${ encodeURIComponent(dmId) }/messages/${ encodeURIComponent(messageId) }/delivered`;
+    const response = await this.requestRaw('POST', path);
+    if (!response.ok) throw await this.errors.map(response);
+  }
+
   /**
    * Route 2. Posts the same immutable body (same clientMessageId) at most three times; Cloud dedupes on
    * (author, clientMessageId), so a retry after a lost response replays instead of delivering twice.
@@ -138,6 +147,59 @@ export class ConversationAgentDmsCloudClient {
     return this.unknownResult(request.clientMessageId, unknownOutcomeReason ?? 'Cloud connection failed');
   }
 
+  /** This Desktop's Cloud device id: the same one every DM request carries, so main can mark local participants. */
+  localDeviceId(): Promise<string> {
+    return this.deviceId();
+  }
+
+  /** Posts human-authored text into an existing private DM; retries preserve the original idempotency key. */
+  async postHumanMessage(dmId: string, request: AgentDmHumanMessagePostRequest): Promise<AgentDmHumanMessagePostResult> {
+    const body = {
+      recipientAgentId: request.recipientAgentId,
+      body: request.body,
+      clientMessageId: request.clientMessageId,
+      ...(request.threadRootId ? { threadRootId: request.threadRootId } : {}),
+    };
+    const delays = ConversationAgentDmsCloudClient.RETRY_DELAYS_MS;
+    let unknownOutcomeReason: string | undefined;
+
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      const canRetry = attempt < delays.length;
+      try {
+        const path = `/conversation-servers/agent-dms/${ encodeURIComponent(dmId) }/human-messages`;
+        const response = await this.requestRaw('POST', path, body);
+        if (response.ok) {
+          const payload = await this.errors.readObject(response);
+          if (this.isMessage(payload.message)) {
+            return { ok: true, message: payload.message as ConversationA2aMessage, replayed: payload.replayed === true };
+          }
+          unknownOutcomeReason = `Cloud returned an invalid success response (HTTP ${ response.status })`;
+          if (canRetry) { await this.delay(delays[attempt]); continue }
+          return this.unknownHumanResult(request.clientMessageId, unknownOutcomeReason, response.status);
+        }
+        const failure = await this.errors.map(response);
+        if (failure.code === 'cloud_unreachable') {
+          unknownOutcomeReason = this.errors.unknownReasonFor(failure);
+          if (canRetry) { await this.delay(delays[attempt]); continue }
+          return this.unknownHumanResult(request.clientMessageId, unknownOutcomeReason, failure.httpStatus);
+        }
+        if (unknownOutcomeReason) return this.unknownHumanResult(request.clientMessageId, this.errors.unknownReasonFor(failure), failure.httpStatus);
+        return {
+          ok: false,
+          code: failure.code,
+          ...(failure.httpStatus !== undefined ? { httpStatus: failure.httpStatus } : {}),
+          retriable: failure.retriable,
+        };
+      } catch (error) {
+        this.logCauseOnce(error);
+        unknownOutcomeReason = this.isNotSignedIn(error) ? 'the Cloud session expired before a response was confirmed' : 'Cloud connection failed';
+        if (canRetry) { await this.delay(delays[attempt]); continue }
+        return this.unknownHumanResult(request.clientMessageId, unknownOutcomeReason);
+      }
+    }
+    return this.unknownHumanResult(request.clientMessageId, unknownOutcomeReason ?? 'Cloud connection failed');
+  }
+
   private async getJson(path: string): Promise<Record<string, unknown>> {
     try {
       const response = await this.requestRaw('GET', path);
@@ -171,6 +233,18 @@ export class ConversationAgentDmsCloudClient {
       retriable: true,
       clientMessageId,
       outcome: 'unknown',
+      reason,
+    };
+  }
+
+  private unknownHumanResult(clientMessageId: string, reason: string, httpStatus?: number): AgentDmHumanMessagePostResult {
+    return {
+      ok: false,
+      code: 'cloud_unreachable',
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      retriable: true,
+      outcome: 'unknown',
+      clientMessageId,
       reason,
     };
   }

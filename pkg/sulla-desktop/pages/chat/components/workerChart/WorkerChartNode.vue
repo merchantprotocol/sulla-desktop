@@ -16,6 +16,7 @@
       class="worker-chart__node"
       type="button"
       :data-agent-id="row.agent.id"
+      :data-thread-id="row.agent.usageThreadId ?? ''"
       :data-state="visualState"
       :data-depth="row.depth"
       :aria-label="ariaLabel"

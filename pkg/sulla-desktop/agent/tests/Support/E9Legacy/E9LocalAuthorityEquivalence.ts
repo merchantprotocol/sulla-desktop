@@ -70,6 +70,7 @@ export class E9StreamSink {
   start(status: number, headers: Record<string, string>): void { this.events.push({ start: { status, headers } }) }
   write(chunk: Buffer): boolean { this.events.push({ write: chunk.toString('utf8') }); return true }
   onceDrain(callback: () => void): void { callback() }
+  reserveResponseBytes(bytes: number): boolean { return Number.isSafeInteger(bytes) && bytes >= 0 }
   end(): void { this.events.push('end') }
   destroy(error: Error): void { this.events.push({ destroy: E9Normalizer.error(error) }) }
   onAbort(callback: () => void): void { this.abort = callback }

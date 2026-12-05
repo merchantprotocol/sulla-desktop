@@ -4,6 +4,7 @@ import { computed, getCurrentScope, onScopeDispose, readonly, ref, shallowReacti
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
+import { AgentStateSnapshotRevisionOrder } from '@pkg/services/agentState/AgentStateSnapshotRevisionOrder';
 import {
   ThreadAgentActivityPresenter,
   type PresentedThreadAgent,
@@ -182,13 +183,14 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
     eventBuffer.append(item);
   };
 
-  const stateEvent = (agent: PresentedThreadAgent, threadId: string, version: number, at: number): StatusRollupItem =>
-    mapper.state(agent, threadId, at, `agent-state:${threadId}:${agent.row.key}:${version}:${agent.state}`);
+  const stateEvent = (agent: PresentedThreadAgent, threadId: string, revision: string, at: number): StatusRollupItem =>
+    mapper.state(agent, threadId, at, `agent-state:${threadId}:${agent.row.key}:${revision}:${agent.state}`);
 
   const observeSnapshot = (snapshot: AgentStateSnapshot, threadId: string): PresentedThreadAgent[] => {
     const view = eventPresenter.project(snapshot, threadId, now(), sources.decisions?.value ?? []);
     const currentRows = new Map<string, PresentedThreadAgent>();
     const snapshotAt = mapper.timestamp(snapshot.generatedAt, now()) ?? now();
+    const revisionKey = AgentStateSnapshotRevisionOrder.key(snapshot);
 
     for (const agent of view.agents) {
       const { row } = agent;
@@ -206,11 +208,11 @@ export function useThreadAgentActivity(sources: ThreadAgentActivitySources): Thr
       const transitionAt = Math.max(activityAt ?? Number.NEGATIVE_INFINITY, snapshotAt);
 
       if (!snapshotPrimed || !previous) {
-        if (activityAt !== null) append(stateEvent(agent, threadId, snapshot.version, activityAt), 'backlog');
+        if (activityAt !== null) append(stateEvent(agent, threadId, revisionKey, activityAt), 'backlog');
         if (tool?.name?.trim() && toolAt !== null) append(mapper.tool(agent, threadId, tool.name.trim(), toolAt,
           `agent-tool-start:${threadId}:${row.key}:${tool.since}:${tool.name}:${snapshot.version}`, 'started', `agent:${threadId}:${row.key}:${tool.since}:${tool.name}`), 'backlog');
       } else {
-        if (stateChanged) append(stateEvent(agent, threadId, snapshot.version, transitionAt));
+        if (stateChanged) append(stateEvent(agent, threadId, revisionKey, transitionAt));
         if (toolChanged) {
           if (previousTool?.name?.trim()) {
             append(mapper.tool(previous, threadId, previousTool.name.trim(), transitionAt,

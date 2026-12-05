@@ -46,6 +46,8 @@ export class ConversationAgentDmChannelSource implements ConversationServersA2aC
   constructor(
     private readonly reader: Pick<ConversationAgentDmReader, 'listDms'>,
     private readonly baseline: ConversationAgentDmBaseline,
+    /** Optional: keeps each DM's two participants for the human-message path (who a human reply answers). */
+    private readonly participants?: { remember(dms: readonly AgentDmSummary[]): void },
   ) {}
 
   async list(): Promise<Array<{ id: string; visibility?: string }>> {
@@ -54,6 +56,7 @@ export class ConversationAgentDmChannelSource implements ConversationServersA2aC
     const live: AgentDmSummary[] = [];
     for (const dm of dms) if (!(await this.baseline.isGone(dm.dmId))) live.push(dm);
     this.listed = live;
+    this.participants?.remember(live);
     return [{ id: A2A_DM_LEDGER_SERVER_ID, visibility: 'organization' }];
   }
 

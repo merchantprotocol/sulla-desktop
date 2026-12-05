@@ -5,6 +5,7 @@
 
 import { providerUsageProvider, USAGE_PROVIDER_REGISTRY } from '../app/Providers/ProviderUsageServiceProvider';
 import type { CliUsageRecord, UsageLimitSnapshot } from '../app/Services/ProviderUsage/ProviderUsageTypes';
+import type { AgentThreadTokenUsageSummary, AgentTokenUsageSample } from '@pkg/shared/agentThreadTokenUsage';
 
 export { USAGE_PROVIDER_REGISTRY };
 export type {
@@ -18,12 +19,16 @@ export type {
   UsageProviderDefinition,
   UsageSummary,
 } from '../app/Services/ProviderUsage/ProviderUsageTypes';
+export type { AgentThreadTokenUsageSummary, AgentTokenUsageSample } from '@pkg/shared/agentThreadTokenUsage';
 
 export function recordCliUsage(
   providerId: string,
   record: Omit<CliUsageRecord, 'ts'> & { ts?: string },
 ): Promise<void> {
   return providerUsageProvider.usage.record(providerId, record);
+}
+export function recordAgentThreadTokenUsage(sample: AgentTokenUsageSample): Promise<void> {
+  return providerUsageProvider.agentThreadUsage.record(sample);
 }
 export function recordCliLimitSnapshot(providerId: string, snapshot: UsageLimitSnapshot): Promise<void> {
   return providerUsageProvider.usage.recordLimit(providerId, snapshot);
@@ -36,4 +41,7 @@ export function normalizeCodexLimitSnapshot(event: unknown): UsageLimitSnapshot 
 }
 export function getUsageSummary(hours = 24, profileId = 'default', providerFilter?: string) {
   return providerUsageProvider.usage.summary(hours, profileId, providerFilter);
+}
+export function getAgentThreadTokenUsageSummary(threadId: string): Promise<AgentThreadTokenUsageSummary> {
+  return providerUsageProvider.agentThreadUsage.summary(threadId);
 }

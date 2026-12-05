@@ -27,6 +27,8 @@ export interface ConversationMessageRowView {
   role: { text: string; tone: ConversationMessageRoleTone } | null;
   timeLabel: string;
   isoTime: string;
+  /** Agent-DM delivery receipt; absent for older Cloud DTOs and messages not sent by this user. */
+  deliveryStatus?: 'Not delivered' | 'Delivered';
   segments: readonly ConversationChannelMessageSegment[];
   reactions: readonly ConversationChannelReaction[];
   replyCount: number;

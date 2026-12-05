@@ -4,39 +4,52 @@
 
 import { AgentDmCloudError } from './cloud/AgentDmCloudError';
 import type { ConversationAgentDmsCloudClient } from './cloud/ConversationAgentDmsCloudClient';
-import { AgentDmScopeParser, type AgentDmParticipant } from '../shared/conversationServerA2a';
+import { AgentDmScopeParser, type AgentDmHumanMessagePostRequest, type AgentDmParticipant } from '../shared/conversationServerA2a';
 import {
   ConversationAgentDmIdRule,
+  ConversationAgentDmHumanMessageRequestRule,
   ConversationAgentDmPaging,
   type ConversationAgentDmEntry,
   type ConversationAgentDmFailure,
+  type ConversationAgentDmHumanMessageRequest,
   type ConversationAgentDmListOutcome,
   type ConversationAgentDmMessagesOutcome,
+  type ConversationAgentDmSendOutcome,
 } from '../shared/conversationAgentDmViewContract';
 import type { IpcController, IpcRegistrar } from './ipc/IpcController';
 
-type AgentDmReader = Pick<ConversationAgentDmsCloudClient, 'listDms' | 'dmMessages'>;
+type AgentDmReader = Pick<ConversationAgentDmsCloudClient, 'listDms' | 'dmMessages' | 'postHumanMessage' | 'localDeviceId'>;
 
 /**
- * Reads the signed-in session's agent DMs for the Conversations screen. Cloud decides which DMs the
- * session may see; nothing here accepts an org or server id, so a renderer cannot widen the listing.
+ * Reads and posts the signed-in session's agent DMs for the Conversations screen. Cloud decides which
+ * DMs the session may see and whether it may post; a renderer cannot supply an owner identity.
  */
 export class ConversationAgentDmViewService {
   constructor(
     private readonly cloud: AgentDmReader,
     private readonly scopes: AgentDmScopeParser = new AgentDmScopeParser(),
     private readonly dmIds: ConversationAgentDmIdRule = new ConversationAgentDmIdRule(),
+    private readonly sendRequests: ConversationAgentDmHumanMessageRequestRule = new ConversationAgentDmHumanMessageRequestRule(),
   ) {}
 
   async list(): Promise<ConversationAgentDmListOutcome> {
     try {
+      const summaries = await this.cloud.listDms();
+      const localDeviceId = await this.cloud.localDeviceId().catch(() => '');
       const seen = new Set<string>();
       const dms: ConversationAgentDmEntry[] = [];
-      for (const summary of await this.cloud.listDms()) {
+      for (const summary of summaries) {
         const scope = this.scopes.fromRecord(summary);
         if (!scope || seen.has(summary.dmId)) continue;
         seen.add(summary.dmId);
-        dms.push({ dmId: summary.dmId, ...scope, agents: summary.agents.filter(agent => this.isParticipant(agent)), latestSeq: summary.latestSeq });
+        const agents = summary.agents.filter(agent => this.isParticipant(agent));
+        dms.push({
+          dmId: summary.dmId,
+          ...scope,
+          agents,
+          localRegistrationIds: agents.filter(agent => localDeviceId && agent.deviceId === localDeviceId).map(agent => agent.registrationId),
+          latestSeq: summary.latestSeq,
+        });
       }
       return { ok: true, dms };
     } catch (error) {
@@ -52,6 +65,18 @@ export class ConversationAgentDmViewService {
       return { ok: true, dmId, messages: page.messages, hasMore: page.hasMore, latestSeq: page.latestSeq };
     } catch (error) {
       return { ok: false, reason: this.failure(error) };
+    }
+  }
+
+  async sendHumanMessage(value: unknown): Promise<ConversationAgentDmSendOutcome> {
+    const request = this.sendRequests.parse(value);
+    if (!request) return { ok: false, code: 'invalid_message', retriable: false };
+    try {
+      const { dmId, ...message } = request;
+      const cloudRequest: AgentDmHumanMessagePostRequest = message;
+      return await this.cloud.postHumanMessage(dmId, cloudRequest);
+    } catch {
+      return { ok: false, code: 'cloud_unreachable', retriable: true, outcome: 'unknown', clientMessageId: request.clientMessageId };
     }
   }
 
@@ -73,15 +98,15 @@ type DmChangedSubscriber = (listener: (dmId: string) => void) => () => void;
 type RendererBroadcast = (channel: string, payload: unknown) => void;
 
 /**
- * Renderer bridge for read-only agent DMs: the listing, one DM's messages, and the `agent-dms` live
- * nudge forwarded as `conversation-agent-dms:changed`. Only a dmId and a seq cursor cross from the renderer.
+ * Renderer bridge for agent DMs: session-scoped listing, message reads and human sends, plus the
+ * `agent-dms` live nudge. Human send payloads have no owner identity; Cloud derives it from auth.
  */
 export class ConversationAgentDmsIpcController implements IpcController {
   private unsubscribe: (() => void) | null = null;
 
   constructor(
     private readonly ipc: IpcRegistrar,
-    private readonly service: Pick<ConversationAgentDmViewService, 'list' | 'messages'>,
+    private readonly service: Pick<ConversationAgentDmViewService, 'list' | 'messages' | 'sendHumanMessage'>,
     private readonly onDmChanged: DmChangedSubscriber,
     private readonly broadcast: RendererBroadcast,
   ) {}
@@ -93,6 +118,7 @@ export class ConversationAgentDmsIpcController implements IpcController {
       const value = input && typeof input === 'object' ? input as Record<string, unknown> : {};
       return this.service.messages(value.dmId, value.after);
     });
+    this.ipc.handle('conversation-agent-dms:send', (_event, input: unknown) => this.service.sendHumanMessage(input));
     this.unsubscribe?.();
     this.unsubscribe = this.onDmChanged(dmId => this.broadcast('conversation-agent-dms:changed', { dmId }));
   }

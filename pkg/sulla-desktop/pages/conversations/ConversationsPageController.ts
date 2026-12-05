@@ -159,15 +159,25 @@ export class ConversationsPageController {
     };
   });
 
-  /** The open agent DM (Agent threads section of the DM home), read-only. */
+  /** The open agent DM (Agent threads section of the DM home). Its owners may type; everyone else reads along. */
   readonly agentDmPane = computed(() => {
     if (this.ui.destination !== 'home' || this.ui.section !== 'agent-threads') return null;
     const dm = this.agentDms.selected();
     const group = dm ? this.agentDmGroups.value.find(candidate => candidate.dms.some(entry => entry.dmId === dm.dmId)) : undefined;
     if (!dm || !group) return null;
-    return this.agentDmViews.pane(group, dm, this.agentDms.messagesFor(dm.dmId), {
+    const viewerUserId = this.currentUserId.value;
+    const messages = this.agentDms.messagesFor(dm.dmId);
+    return this.agentDmViews.pane(group, dm, messages, {
       loading: this.agentDms.state.messagesLoading, error: this.agentDms.state.messagesError,
       hasOlder: this.agentDms.hasOlder(dm.dmId), loadingOlder: this.agentDms.state.loadingOlder,
+      viewerUserId,
+      composer: {
+        canSend: this.agentDms.canSend(dm, viewerUserId),
+        draft: this.agentDms.draft(dm.dmId),
+        sending: this.agentDms.state.sending,
+        sendError: this.agentDms.state.sendError,
+        recipientName: this.agentDms.recipient(dm, viewerUserId)?.displayName ?? null,
+      },
     });
   });
   readonly people = computed(() => ({ people: this.dmViews.people(this.store), query: this.store.s.query, subtitle: this.store.org().name ? `Everyone in ${ this.store.org().name }` : 'Everyone in your organization' }));
@@ -264,6 +274,8 @@ export class ConversationsPageController {
     void this.agentDms.open(dmId);
   }
   loadOlderAgentDm(): void { void this.agentDms.loadOlder(); }
+  updateAgentDmDraft(body: string): void { this.agentDms.updateDraft(body); }
+  sendAgentDm(body: string): void { void this.agentDms.send(body, this.currentUserId.value); }
   retryAgentDm(): void {
     const dmId = this.agentDms.state.selectedDmId;
     if (dmId) void this.agentDms.open(dmId);

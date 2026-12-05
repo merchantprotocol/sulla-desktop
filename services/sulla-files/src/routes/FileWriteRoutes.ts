@@ -112,6 +112,30 @@ export class FileWriteRoutes {
 
   /** POST /v1/files/:id/restore, mounted after the Trash routes. */
   registerRestore(app:express.Express):void {
-    app.post('/v1/files/:id/restore', async(request:RequestWithIdentity, response, next) => { try { const file = await this.access.requireFile(request, request.params.id, 'edit'); const actor = this.access.identity(request); const authorized = await this.access.visibleVersion(request, file, String(request.body.versionId ?? '')); const source = await this.restores.liveVersion(authorized, file.id); if (!source) throw new HttpError(404, 'version not found'); const version=await this.transactions.run('restore-version',async client=>{ await lockStoredNamespace(client,file.collection_id,file.path); const current=await this.access.requireFile(request,file.id,'edit',client); if(current.current_version_id!==file.current_version_id)throw new HttpError(409,'Files version changed while preparing restore'); if(!await this.restores.lockLiveVersion(client,source.id,file.id))throw new HttpError(409,'Restore source changed'); const version = await this.restores.insertRestored(client, file.id, source.chunk_collection_id, file.current_version_id, source.manifest_hash, source.size, actor.userId, request.body.comment ?? 'Restored as a new version', actor.deviceId || 'server-web'); await this.restores.referenceManifestChunks(client, source.chunk_collection_id, source.manifest_hash); await this.restores.makeCurrent(client, file.id, version.id, source.size); await this.restores.journalRestore(client, file.collection_id, file.id, version.id); await this.audit.record(request, 'version-restore', { ...file, current_version_id: version.id }, {}, client); return version; }); response.json({ ok: true, versionId: version.id }) } catch (error) { next(error) } });
+    app.post('/v1/files/:id/restore', async(request:RequestWithIdentity, response, next) => { try {
+      const expected = request.body?.expectedVersionId;
+      if (typeof expected !== 'string' || !UUID.test(expected)) throw new HttpError(428, 'Restore requires the displayed current version');
+      const file = await this.access.requireFile(request, request.params.id, 'edit');
+      if (file.current_version_id !== expected) throw new HttpError(409, 'Files changed since you selected the restore version');
+      const actor = this.access.identity(request);
+      const source = await this.restores.liveVersion(await this.access.visibleVersion(request, file, String(request.body.versionId ?? '')), file.id);
+      if (!source) throw new HttpError(404, 'version not found');
+      const version = await this.transactions.run('restore-version', async client => {
+        await lockStoredNamespace(client, file.collection_id, file.path);
+        await this.restores.lockFile(client, file.id);
+        const current = await this.access.requireFile(request, file.id, 'edit', client);
+        if (current.current_version_id !== expected || current.path !== file.path || current.collection_id !== file.collection_id)
+          throw new HttpError(409, 'Files version changed while preparing restore');
+        if (!await this.restores.lockLiveVersion(client, source.id, file.id)) throw new HttpError(409, 'Restore source changed');
+        const version = await this.restores.insertRestored(client, file.id, source.chunk_collection_id, expected, source.manifest_hash, source.size, actor.userId,
+          request.body.comment ?? 'Restored as a new version', actor.deviceId || 'server-web');
+        await this.restores.referenceManifestChunks(client, source.chunk_collection_id, source.manifest_hash);
+        await this.restores.makeCurrent(client, file.id, version.id, source.size);
+        await this.restores.journalRestore(client, file.collection_id, file.id, version.id);
+        await this.audit.record(request, 'version-restore', { ...file, current_version_id: version.id }, {}, client);
+        return version;
+      });
+      response.json({ ok: true, versionId: version.id });
+    } catch (error) { next(error) } });
   }
 }

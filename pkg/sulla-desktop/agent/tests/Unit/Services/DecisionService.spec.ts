@@ -15,10 +15,146 @@ import { PublishApprovalCoordinator } from '../../../tools/files/PublishApproval
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 
 describe('DecisionService', () => {
+  const activeInboxAnswer = async(task?: any) => {
+    let stored: any;
+    const decisions = {
+      insert: vi.fn(async(record: any) => { stored = record }),
+      settle: vi.fn(async(_id: string, status: string, record: any) => { stored = { ...record, status }; return true }),
+    };
+    const pendingDecisions = {
+      ancestry: vi.fn(async() => []),
+      findById: vi.fn(async() => stored),
+      taskForThread: vi.fn(async() => task ?? null),
+      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string, options?: { retainOnly?: boolean }) => {
+        if (stored?.status === 'answered' && stored.answerDelivery) return undefined;
+        stored = { ...record, status: 'answered', attention: 'answered',
+          answerDelivery: options?.retainOnly ? 'unavailable' : 'queued', answeredBy: record.answeredBy ?? { kind: 'human' }, answers };
+        return stored;
+      }),
+    };
+    const wake = vi.fn(async() => true);
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any,
+      { find: vi.fn(async() => ({ id: 'origin-chat' })) }, { send: wake });
+    const service = new DecisionService(handler, {
+      decisions: decisions as any,
+      pendingDecisions: pendingDecisions as any,
+      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
+      cardTargets: { resolve: vi.fn(async(record: any) => ({ threadId: record.conversationId, channel: record.channel })) } as any,
+      cardWriter: { deliver: vi.fn(async() => true) } as any,
+    });
+    const { record, result } = await service.request({
+      kind: 'question', title: 'Pick one?', conversationId: 'origin-chat', channel: 'chat',
+      questions: [{ question: 'Which?', options: [{ label: 'A' }] }], payload: { answerRoute: 'inbox' },
+    } as any, 60_000);
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const,
+      answers: [{ question: 'Which?', selected: ['A'] }] };
+    return { service, decisions, pendingDecisions, wake, record, result, response, get stored() { return stored } };
+  };
+
   it('constructs without touching the renderer WebSocket client', () => {
     // risk: availability — decision handling must not depend on the renderer; constructing it outside the renderer must not crash or load the bus.
     expect(() => new DecisionService()).not.toThrow();
     expect(busFactory).not.toHaveBeenCalled();
+  });
+
+  it('commits an active inbox answer before resolving its waiter', async() => {
+    // risk: user communication — a crash between a normal decision settle and mailbox insertion must not lose the answer turn.
+    const h = await activeInboxAnswer();
+
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+    await expect(h.result).resolves.toMatchObject({ status: 'answered', answers: h.response.answers, answeredBy: { kind: 'human' } });
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(h.decisions.settle).not.toHaveBeenCalled();
+    expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answers: h.response.answers });
+    expect(h.wake).toHaveBeenCalledOnce();
+  });
+
+  it('accepts an identical Chat/Decide retry without emitting a second durable wake', async() => {
+    // risk: duplicate user input — a retried card submit must resolve to the saved answer without a second wake.
+    const h = await activeInboxAnswer();
+
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledTimes(2);
+    expect(h.wake).toHaveBeenCalledOnce();
+    await expect(h.result).resolves.toMatchObject({ status: 'answered', answers: h.response.answers, answeredBy: { kind: 'human' } });
+  });
+
+  it('routes a pre-inbox pending question after restart through durable chat persistence before answering it', async() => {
+    // risk: availability — a valid old question with no process waiter or route metadata must not fail with a changed-request message.
+    let stored: any = {
+      id: 'restarted-legacy-question', conversationId: 'restarted-origin', channel: 'chat', title: 'Pick?', kind: 'question',
+      status: 'pending', attention: 'active', createdAt: 1, expiresAt: 2,
+      questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
+    };
+    const pendingDecisions = {
+      findById: vi.fn(async() => stored),
+      taskForThread: vi.fn(async() => null),
+      queueLateAnswer: vi.fn(async(record: any, answers: any[]) => {
+        stored = { ...record, status: 'answered', attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers };
+        return stored;
+      }),
+    };
+    const send = vi.fn(async() => true);
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn(async() => ({ id: 'restarted-chat' })) }, { send });
+    const settle = vi.fn(async() => true);
+    const service = new DecisionService(handler, { decisions: { settle } as any, pendingDecisions: pendingDecisions as any });
+    const response = { id: stored.id, conversationId: stored.conversationId, action: 'answered' as const,
+      answers: [{ question: 'Which?', selected: ['A'] }] };
+
+    await expect(service.resolveAs({ kind: 'human' }, response)).resolves.toMatchObject({ settled: true, conversationId: stored.conversationId });
+    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: stored.id }), response.answers, expect.stringContaining('Answer: A'), { retainOnly: false });
+    expect(settle).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+    expect(stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers });
+  });
+
+  it('never sends an approval through the ordinary question-answer handler', async() => {
+    // risk: irreversible side effects/authorization — a failed approval cannot be downgraded into a user-message answer.
+    const approval = { id: 'approval-answer-attempt', conversationId: 'approval-origin', channel: 'chat', title: 'Publish?', kind: 'approval',
+      status: 'pending', attention: 'active', createdAt: 1, expiresAt: 2, payload: { toolName: 'publish_preview' } } as any;
+    const queueLateAnswer = vi.fn();
+    const lateAnswer = new LateDecisionAnswerHandler({ queueLateAnswer } as any, { find: vi.fn(async() => ({ id: 'approval-chat' })) }, { send: vi.fn() });
+    const expirePending = vi.fn(async() => undefined);
+    const service = new DecisionService(lateAnswer, {
+      decisions: { expirePending } as any, pendingDecisions: { findById: vi.fn(async() => approval) } as any,
+    });
+
+    await expect(service.resolveAs({ kind: 'human' }, {
+      id: approval.id, conversationId: approval.conversationId, action: 'answered', answers: [{ question: 'Publish?', selected: ['yes'] }],
+    })).resolves.toMatchObject({ settled: false });
+    expect(expirePending).toHaveBeenCalledWith(approval.id);
+    expect(queueLateAnswer).not.toHaveBeenCalled();
+  });
+
+  it('retains a stopped-origin answer without waking its live waiter', async() => {
+    // risk: permissions and task isolation — a stopped delegated task must not be resurrected by its saved answer.
+    const h = await activeInboxAnswer({ jobId: 'stopped-job', taskIndex: 0, jobStatus: 'stopped', taskStatus: 'stopped' });
+    let waiterResumed = false;
+    void h.result.then(() => { waiterResumed = true });
+
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+    await Promise.resolve();
+
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.anything(), h.response.answers, expect.any(String), { retainOnly: true });
+    expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: h.response.answers });
+    expect(h.wake).not.toHaveBeenCalled();
+    expect(h.decisions.settle).not.toHaveBeenCalled();
+    expect(waiterResumed).toBe(false);
+  });
+
+  // risk: data loss. Only the status was stored, so answers could not be recovered.
+  it('saves the chosen answers with the decision', async() => {
+    const h = await activeInboxAnswer();
+
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answers: h.response.answers });
+    expect(h.stored.route).toBeUndefined();
+    expect(h.decisions.settle).not.toHaveBeenCalled();
   });
 
   it('refuses an agent actor settling a Files publish approval', async() => {
@@ -329,27 +465,35 @@ describe('DecisionService', () => {
       payload: { answerRoute: 'inbox', askerJobId: 'asker-job', askerTaskIndex: '0' },
       route: { authority: 'any', holderIndex: 0, chain: [{ threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'manager', jobId: 'parent-job', taskIndex: 0, kind: 'agent' }, { threadId: 'root', channel: 'sulla-desktop', agentId: 'human', kind: 'human' }], history: [] },
     };
+    const asker = { jobId: 'asker-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'child-thread' };
+    const wake = { send: vi.fn(async() => true) };
     const jobMessages = { send: vi.fn(async() => true) };
     const pendingDecisions = {
       expireOpenDecisions: vi.fn(async() => []),
       answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => [stored]),
-      recordJobAnswer: vi.fn(async() => { stored = { ...stored, answerDelivery: 'queued' }; return stored }),
-      taskForThread: vi.fn(async() => null),
-      markJobAnswerDelivered: vi.fn(async() => { stored = { ...stored, answerDelivery: 'delivered' }; return true }),
+      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string, options?: { retainOnly?: boolean }) => {
+        stored = { ...record, status: 'answered', attention: 'answered',
+          answerDelivery: options?.retainOnly ? 'unavailable' : 'queued', answers };
+        return stored;
+      }),
+      taskForThread: vi.fn(async(threadId: string) => threadId === asker.threadId ? asker : null),
       findById: vi.fn(async() => stored),
       openRoutedQuestions: vi.fn(async() => []),
     };
-    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn() }, { send: vi.fn() }, jobMessages);
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any,
+      { find: vi.fn(async() => ({ id: 'child-thread' })) }, wake, jobMessages);
     const service = new DecisionService(handler, { pendingDecisions: pendingDecisions as any, decisions: { listRecent: vi.fn() } as any });
     const changed: any[] = [];
     service.subscribe(record => changed.push(record));
 
     await service.reconcileExpired();
 
-    expect(pendingDecisions.recordJobAnswer).toHaveBeenCalledOnce();
-    expect(jobMessages.send).toHaveBeenCalledWith('asker-job', 0, expect.any(String));
-    expect(pendingDecisions.markJobAnswerDelivered).toHaveBeenCalledWith('crash-window-answer');
-    expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'delivered' }));
+    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: 'crash-window-answer' }), stored.answers,
+      expect.stringContaining('Answer: A'), { retainOnly: false });
+    expect(wake.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', expect.objectContaining({ type: 'decision_answer_queued' }));
+    expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'queued' }));
   });
 
   it('requires an actor and resolveAs settles the same waiting outcome with attribution', async() => {
@@ -488,17 +632,4 @@ describe('a question whose asker stops waiting', () => {
     expect(db.query.mock.calls.some(([sql, params]) => /SET status = 'expired'/.test(sql) && params?.[0] === record.id)).toBe(true);
   });
 
-  // risk: data loss. Only the status was stored, so answers could not be recovered.
-  it('saves the chosen answers with the decision', async() => {
-    db.query.mockClear();
-    const service = new DecisionService();
-    const { record } = await service.request(question, 30 * 60_000);
-
-    await service.resolve({ id: record.id, conversationId: 'thread-1', action: 'answered', answers: [{ question: 'Color?', selected: ['Blue'] }] }, { kind: 'human' });
-
-    const update = db.query.mock.calls.find(([sql]) => /UPDATE human_decisions SET status = \$2, record = \$3::jsonb/.test(sql))!;
-    const saved = JSON.parse(String(update[1]?.[2]));
-    expect(saved.answers).toEqual([{ question: 'Color?', selected: ['Blue'] }]);
-    expect(saved.route).toBeUndefined();
-  });
 });

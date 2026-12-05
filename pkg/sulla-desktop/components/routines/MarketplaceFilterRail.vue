@@ -15,8 +15,8 @@
       <input
         v-model="query"
         type="search"
-        aria-label="Search use cases"
-        placeholder="Search use cases"
+        aria-label="Search abilities"
+        placeholder="Search abilities"
         @input="scheduleSearch"
       >
       <button

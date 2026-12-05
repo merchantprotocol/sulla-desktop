@@ -19,6 +19,8 @@ import { ConversationAgentDmsCloudClient } from './ConversationAgentDmsCloudClie
 import { ConversationAgentDmChannelSource, ConversationAgentDmMessageSource, type ConversationAgentDmReader } from './ConversationAgentDmSources';
 import { ConversationServersA2aCompositeListener } from './ConversationServersA2aCompositeListener';
 import { ConversationAgentDmCatchUpPoller } from './ConversationAgentDmCatchUpPoller';
+import { AgentDmDeliveryReceiptReporter } from './AgentDmDeliveryReceiptReporter';
+import { ConversationAgentDmDeliveryReceiptSink } from './ConversationAgentDmDeliveryReceiptSink';
 import { ConversationAgentDmDeliveryLog } from './ConversationServersA2aDeliveryObserver';
 import { ConversationAgentDmSameDevicePolicy } from './ConversationServersA2aOwnDevicePolicy';
 import {
@@ -28,6 +30,11 @@ import {
   type ConversationServersA2aSkipNoticeSink,
 } from './ConversationServersA2aListener';
 import type { ConversationServersCloudClient } from '../ConversationServersCloudClient';
+import { ConversationServersHumanScopeWatchPolicy } from './ConversationServersChannelWatchPolicy';
+import { ConversationServersHumanMessageDelivery, ConversationServersHumanMessageLog } from './ConversationServersHumanMessageDelivery';
+import { ConversationServersHumanThreadRepository } from './ConversationServersHumanThreadRepository';
+import { ConversationServersChannelMentionRoster, ConversationServersHumanChannelRowHandler } from './ConversationServersHumanChannelRowHandler';
+import { ConversationAgentDmHumanRowHandler, ConversationAgentDmParticipantDirectory } from './ConversationAgentDmHumanRowHandler';
 
 /** Builds registration only after DB migrations and bundled agent seeding complete. */
 export class ConversationServersA2aRegistrarFactory {
@@ -61,7 +68,7 @@ export class ConversationServersA2aListenerFactory {
 
   constructor(private readonly dependencies: {
     cloud: ConversationServersCloudClient;
-    dmCloud?: ConversationAgentDmReader;
+    dmCloud?: ConversationAgentDmReader & Pick<ConversationAgentDmsCloudClient, 'markDelivered'>;
     deviceId(): Promise<string>;
     createThreadLedger(): ConversationServerA2aThreadLedgerRepository;
     threadLedgerProvider: Pick<ConversationServerA2aThreadLedgerProvider, 'set'>;
@@ -90,19 +97,51 @@ export class ConversationServersA2aListenerFactory {
         surfaceRemoteA2aSkipNotice: async(notice: Parameters<ConversationServersA2aSkipNoticeSink['surfaceRemoteA2aSkipNotice']>[0]) => (await this.dependencies.loadBackend()).surfaceRemoteA2aSkipNotice(notice),
       },
     };
+    // Human messages (Conversations text) share one persisted reply-grant/thread-root ledger and log.
+    const humanThreads = new ConversationServersHumanThreadRepository();
+    const humanLog = new ConversationServersHumanMessageLog(logger);
+    const humanDelivery = new ConversationServersHumanMessageDelivery({
+      localRegistrations: registrar,
+      threads,
+      humanThreads,
+      inboundSink: shared.inboundSink,
+      log: humanLog,
+    });
     const channels = new ConversationServersA2aListener({
       ...shared,
-      messageSource: new ConversationServersA2aCloudMessageSource(this.dependencies.cloud),
+      messageSource: new ConversationServersA2aCloudMessageSource(this.dependencies.cloud, this.dependencies.cloud.agentReplyClient),
       channelSource: this.dependencies.cloud,
       cursors: new ConversationServerA2aCursorRepository(),
       scheduler: new TimeoutConversationServersA2aScheduler(),
+      watchPolicy: new ConversationServersHumanScopeWatchPolicy(registrar),
+      humanRows: new ConversationServersHumanChannelRowHandler({
+        roster: new ConversationServersChannelMentionRoster(registrar, this.dependencies.cloud),
+        humanThreads,
+        delivery: humanDelivery,
+        log: humanLog,
+      }),
     });
     const dmCloud = this.dependencies.dmCloud ?? new ConversationAgentDmsCloudClient();
+    const deliveryReceiptReporter = new AgentDmDeliveryReceiptReporter(dmCloud, {
+      info: message => logger.log(message),
+      warn: message => logger.warn(message),
+    });
+    const dmInboundSink = new ConversationAgentDmDeliveryReceiptSink(shared.inboundSink, deliveryReceiptReporter, deviceId);
+    const dmHumanDelivery = new ConversationServersHumanMessageDelivery({
+      localRegistrations: registrar,
+      threads,
+      humanThreads,
+      inboundSink: dmInboundSink,
+      log: humanLog,
+    });
     const dmCursors = new ConversationAgentDmCursorRepository();
+    const dmParticipants = new ConversationAgentDmParticipantDirectory();
     const dms = new ConversationServersA2aListener({
       ...shared,
+      inboundSink: dmInboundSink,
       messageSource: new ConversationAgentDmMessageSource(dmCloud, dmCursors),
-      channelSource: new ConversationAgentDmChannelSource(dmCloud, dmCursors),
+      channelSource: new ConversationAgentDmChannelSource(dmCloud, dmCursors, dmParticipants),
+      humanRows: new ConversationAgentDmHumanRowHandler({ participants: dmParticipants, humanThreads, delivery: dmHumanDelivery, log: humanLog }),
       cursors: dmCursors,
       ownDevicePolicy: new ConversationAgentDmSameDevicePolicy(registrar),
       scheduler: new TimeoutConversationServersA2aScheduler(),

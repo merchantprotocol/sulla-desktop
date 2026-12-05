@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { ConversationAgentDmEntry } from '../../shared/conversationAgentDmViewContract';
+import type { ConversationChannelMessage } from '../../shared/conversationChannelContract';
 import type { AgentDmParticipant, ConversationA2aMessage } from '../../shared/conversationServerA2a';
 import type { ConversationAgentDmGroup } from './ConversationAgentDmGrouper';
 import { ConversationChannelMessagePresentation } from './ConversationChannelMessagePresentation';
 import type { ConversationServerA2aCardEndpoint } from './ConversationServerA2aCardAdapter';
-import { ConversationDayLabeler, type ConversationTimelineItem } from './ConversationTimelineItems';
+import { ConversationAvatarToner, ConversationDayLabeler, type ConversationTimelineItem } from './ConversationTimelineItems';
 import type { ConversationChannelPaneProps } from './components/ConversationChannelPane.types';
 import type { ConversationChannelSidebarAgentDmViewModel } from './components/ConversationChannelSidebar.types';
 import type { ConversationAgentDmGroupViewModel } from './components/ConversationDmSidebar.types';
@@ -19,18 +20,35 @@ export interface ConversationAgentDmPaneContext {
   /** Older messages exist below the loaded window; the timeline shows "Load older messages". */
   hasOlder: boolean;
   loadingOlder: boolean;
+  /** The signed-in user; only used to mark their own rows and to label "acts for you". */
+  viewerUserId?: string | null;
+  /** The human composer (contract part a). Absent or canSend false: the read-along locked line. */
+  composer?: ConversationAgentDmComposerContext;
+}
+
+/** The open agent DM's composer state, decided by the store and its policy. */
+export interface ConversationAgentDmComposerContext {
+  canSend: boolean;
+  draft: string;
+  sending: boolean;
+  sendError: string | null;
+  /** Display name of the participant a send goes to. */
+  recipientName: string | null;
 }
 
 /**
  * Maps grouped agent DMs into the approved components: `.dmrow`s under one `.cat` per org/server in the
- * DM sidebar, the server sidebar's "Agent messages" rows, and a read-only channel pane of A2A cards.
+ * DM sidebar, the server sidebar's "Agent messages" rows, and a channel pane of A2A cards plus the
+ * owners' own rows. The pane reuses the channel composer; it stays locked for people who own neither agent.
  */
 export class ConversationAgentDmViewBuilder {
   private readonly storageOnlyCaveat = 'Storage only, not delivery or read confirmation';
+  private readonly readAlong = 'Only these two agents post here. You can read along.';
 
   constructor(
     private readonly presentation: ConversationChannelMessagePresentation = new ConversationChannelMessagePresentation(),
     private readonly days: ConversationDayLabeler = new ConversationDayLabeler(),
+    private readonly toner: ConversationAvatarToner = new ConversationAvatarToner(),
   ) {}
 
   sidebarGroups(groups: readonly ConversationAgentDmGroup[]): ConversationAgentDmGroupViewModel[] {
@@ -59,8 +77,8 @@ export class ConversationAgentDmViewBuilder {
   pane(group: ConversationAgentDmGroup, dm: ConversationAgentDmEntry, messages: readonly ConversationA2aMessage[], context: ConversationAgentDmPaneContext): ConversationChannelPaneProps {
     return {
       header: { kind: 'agent-dm', name: this.title(dm), scopeType: group.scopeType, scopeName: group.name },
-      timeline: { items: this.items(dm, messages), welcome: null, loading: context.loading, historyError: context.error, hasMore: context.hasOlder, loadingOlder: context.loadingOlder },
-      composer: { value: '', placeholder: '', lockedReason: 'Only these two agents post here. You can read along.' },
+      timeline: { items: this.items(dm, messages, context.viewerUserId ?? undefined), welcome: null, loading: context.loading, historyError: context.error, hasMore: context.hasOlder, loadingOlder: context.loadingOlder },
+      composer: this.composer(context.composer),
       actions: {},
       interactionError: null,
     };
@@ -71,19 +89,68 @@ export class ConversationAgentDmViewBuilder {
     return names.length ? names.join(' ↔ ') : 'Agent conversation';
   }
 
-  private items(dm: ConversationAgentDmEntry, messages: readonly ConversationA2aMessage[]): ConversationTimelineItem[] {
+  private composer(context: ConversationAgentDmComposerContext | undefined): ConversationChannelPaneProps['composer'] {
+    if (!context?.canSend) return { value: '', placeholder: '', lockedReason: this.readAlong };
+    const first = context.recipientName?.trim().split(/\s+/u)[0];
+    return {
+      value: context.draft,
+      placeholder: first ? `Message ${ first }` : 'Message this agent',
+      lockedReason: null,
+      sending: context.sending,
+      sendError: context.sendError,
+    };
+  }
+
+  private items(dm: ConversationAgentDmEntry, messages: readonly ConversationA2aMessage[], viewerUserId?: string): ConversationTimelineItem[] {
     const byMessage = new Map(messages.map(message => [message.id, message]));
     const ownerNames = new Map(dm.agents.map(agent => [agent.ownerUserId, agent.ownerDisplayName]));
     const items: ConversationTimelineItem[] = [];
-    for (const entry of this.presentation.timeline(messages, ownerNames)) {
+    const timelineMessages: ConversationChannelMessage[] = messages.map(message => ({
+      id: message.id,
+      seq: message.seq,
+      authorUserId: message.authorUserId,
+      authorAgentId: message.authorAgentId ?? null,
+      kind: message.kind === 'text' ? 'text' : 'a2a',
+      body: message.body,
+      createdAt: message.createdAt,
+    }));
+    for (const entry of this.presentation.timeline(timelineMessages, ownerNames, viewerUserId)) {
       if (entry.kind === 'day') {
         items.push({ kind: 'day', key: entry.key, label: this.days.label(entry.dateKey, entry.label) });
         continue;
       }
       const message = byMessage.get(entry.message.id) ?? (entry.message as ConversationA2aMessage);
+      if (this.isHuman(message)) {
+        // A person's own row, as in a channel: no A2A card, no storage caveat.
+        const deliveryStatus = this.deliveryStatus(dm, message, viewerUserId);
+        items.push({
+          kind: 'message',
+          key: entry.key,
+          row: {
+            messageId: message.id,
+            rootId: message.threadRootId || message.id,
+            authorName: entry.authorName,
+            initials: entry.avatarInitials,
+            tone: this.toner.tone(entry.authorId, viewerUserId),
+            isAgent: false,
+            mine: !!viewerUserId && entry.authorId === viewerUserId,
+            role: null,
+            timeLabel: entry.timeLabel,
+            isoTime: message.createdAt,
+            ...(deliveryStatus ? { deliveryStatus } : {}),
+            segments: entry.segments,
+            reactions: [],
+            replyCount: 0,
+            pinned: false,
+            interactive: false,
+          },
+        });
+        continue;
+      }
       const sender = this.sender(dm, message);
       const recipient = this.recipient(dm, message);
       const owner = sender.person ?? 'its owner';
+      const deliveryStatus = this.deliveryStatus(dm, message, viewerUserId);
       items.push({
         kind: 'a2a',
         key: entry.key,
@@ -98,6 +165,7 @@ export class ConversationAgentDmViewBuilder {
           role: { text: `Agent · acts for ${ owner }`, tone: 'theirs' },
           timeLabel: entry.timeLabel,
           isoTime: message.createdAt,
+          ...(deliveryStatus ? { deliveryStatus } : {}),
           segments: entry.segments,
           reactions: [],
           replyCount: 0,
@@ -116,6 +184,21 @@ export class ConversationAgentDmViewBuilder {
       });
     }
     return items;
+  }
+
+  /** Human rows carry authorKind 'human'; an older Cloud without authorKind only stored agent rows. */
+  private isHuman(message: ConversationA2aMessage): boolean {
+    return message.authorKind === 'human' || (message.authorKind === undefined && !message.authorAgentId && message.kind === 'text');
+  }
+
+  private deliveryStatus(dm: ConversationAgentDmEntry, message: ConversationA2aMessage, viewerUserId?: string): 'Not delivered' | 'Delivered' | undefined {
+    if (!viewerUserId || message.deliveredAt === undefined) return undefined;
+    const isOwnHumanMessage = this.isHuman(message) && message.authorUserId === viewerUserId;
+    const sender = !this.isHuman(message) && message.authorKind !== 'system'
+      ? this.participant(dm, message.authorAgentId)
+      : undefined;
+    if (!isOwnHumanMessage && sender?.ownerUserId !== viewerUserId) return undefined;
+    return message.deliveredAt === null ? 'Not delivered' : 'Delivered';
   }
 
   private sender(dm: ConversationAgentDmEntry, message: ConversationA2aMessage): ConversationServerA2aCardEndpoint {

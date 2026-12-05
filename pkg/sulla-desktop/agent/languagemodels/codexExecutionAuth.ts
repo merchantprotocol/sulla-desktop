@@ -8,6 +8,7 @@ import { getPendingCredential } from '../../main/firstRun/pendingCredentials';
 import { ensureCodexAuthFile, extractChatgptAccountId } from '../util/codexAuthFile';
 import { createGuestCodexBrokerLease } from './codexGuestBrokerLease';
 import { createCodexPendingMemoryBridge } from './codexPendingMemoryBridge';
+import { ProviderBridgeRunCorrelation } from './ProviderBridgeRunCorrelation';
 import { AuthExpired, ProviderFailure, RoutingUnavailable, legacyProviderFailure } from './failures';
 import Logging from '@pkg/utils/logging';
 
@@ -71,21 +72,13 @@ function fromLease(kind: 'container-broker-lease' | 'pending-memory-bridge', lea
 export async function resolveCodexExecutionAuth(input: {
   conversationId: string;
   state?:         BaseThreadState;
+  bridgeCorrelation?: ProviderBridgeRunCorrelation;
 }): Promise<CodexExecutionAuth> {
   const mapped = (input.state?.metadata as any)?.workerModelRoute && !(input.state?.metadata as any)?.workerModelChatOverride;
-  const turnTiming = (input.state as any)?.__turnTiming;
-  const runId = typeof turnTiming?.runId === 'string' ? turnTiming.runId : String((input.state?.metadata as any)?.runId || '') || undefined;
+  const bridgeCorrelation = input.bridgeCorrelation ?? new ProviderBridgeRunCorrelation(input.state);
   const bridgeTiming = {
-    runId,
-    turnTiming,
-    getTimingContext: () => {
-      const current = (input.state as any)?.__turnTiming;
-      const currentRunId = String(current?.runId || (input.state?.metadata as any)?.runId || runId || '');
-      return {
-        runId: currentRunId,
-        turnTiming: current ?? (currentRunId === runId ? turnTiming : undefined),
-      };
-    },
+    ...bridgeCorrelation.getTimingContext(),
+    getTimingContext: bridgeCorrelation.getTimingContext,
     logTiming: (message: string) => Logging.perf.log(message),
   };
   const pending = getPendingCredential('codex');
@@ -96,7 +89,9 @@ export async function resolveCodexExecutionAuth(input: {
       throw new RoutingUnavailable('codex', { cause: new Error('First-run Codex sign-in has no ChatGPT account routing claim') });
     }
     try {
-      const lease = await createCodexPendingMemoryBridge({ accessToken: pending.values.access_token, chatgptAccountId }, { ...input, ...bridgeTiming });
+      const lease = await createCodexPendingMemoryBridge({ accessToken: pending.values.access_token, chatgptAccountId }, {
+        conversationId: input.conversationId, state: input.state, ...bridgeTiming,
+      });
       return fromLease('pending-memory-bridge', lease);
     } catch (err) {
       if (err instanceof ProviderFailure) throw err;
@@ -106,7 +101,7 @@ export async function resolveCodexExecutionAuth(input: {
 
   if (usesContainerVaultAuthority()) {
     try {
-      const lease = await createGuestCodexBrokerLease({ ...input, ...bridgeTiming });
+      const lease = await createGuestCodexBrokerLease({ conversationId: input.conversationId, state: input.state, ...bridgeTiming });
       return fromLease('container-broker-lease', lease);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

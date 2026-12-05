@@ -35,7 +35,7 @@ const ROOT = 'Use Cases';
 const OWNER_HOME_AREA = 'sulla';
 const TYPES = ['agents', 'skills', 'workflows', 'functions', 'recipes'] as const;
 type UseCaseType = typeof TYPES[number];
-type FilesRow = { id:string; path:string; published_version_id?:string|null; publishedVersionId?:string|null; deleted_at?:string|null };
+type FilesRow = { id:string; path:string; current_version_id?:string; published_version_id?:string|null; publishedVersionId?:string|null; deleted_at?:string|null };
 type Request = (endpoint:string, init?:RequestInit) => Promise<Response>;
 
 let activeUseCaseFiles: SullaUseCaseFiles | undefined;
@@ -174,12 +174,12 @@ export class SullaUseCaseFiles {
     return files;
   }
 
-  private async ingestPublished(collectionId:string, path:string, body:Buffer):Promise<void> {
+  private async ingestPublished(collectionId:string, path:string, body:Buffer, baseVersionId?:string):Promise<void> {
     const hash = crypto.createHash('sha256').update(body).digest('hex');
     const query = new URLSearchParams({ collectionId, path });
     const payload = new ArrayBuffer(body.byteLength); new Uint8Array(payload).set(body);
     const endpoint = `/v1/local/system-areas/ingest?${ query }`;
-    const ingested = await this.requestFiles(endpoint, { method:'PUT', headers:{ 'content-type':'application/octet-stream', 'x-sulla-source-hash':hash }, body:payload });
+    const ingested = await this.requestFiles(endpoint, { method:'PUT', headers:{ 'content-type':'application/octet-stream', 'x-sulla-source-hash':hash, ...(baseVersionId ? { 'x-sulla-files-base-version':baseVersionId } : {}) }, body:payload });
     if (!ingested.ok) throw new Error(`Files request ${ endpoint } failed (${ ingested.status }): ${ await ingested.text() }`);
     const row = await ingested.json() as { id:string; current_version_id:string };
     const published = await this.requestFiles(`/v1/files/${ encodeURIComponent(row.id) }/versions/${ encodeURIComponent(row.current_version_id) }/publish`, { method:'POST', body:json({ comment:'Initial Postgres use-case export' }) });
@@ -224,7 +224,8 @@ export class SullaUseCaseFiles {
         ? { kind:'agent' as const, manifest:await (await import('./marketplace/localAgentPackages')).exportLocalAgentPackage(item.slug, { includeModelTiers:true }), files:{} }
         : await readDatabaseArtifact(item.kind, item.slug);
       for (const [name, stored] of Object.entries(this.packageFiles(artifact))) {
-        await this.ingestPublished(collectionId, `${ ROOT }/${ typeFor(item.kind) }/${ item.slug }/${ name }`, bytes(stored));
+        const path = `${ ROOT }/${ typeFor(item.kind) }/${ item.slug }/${ name }`;
+        await this.ingestPublished(collectionId, path, bytes(stored), existing.find(file => file.path === path)?.current_version_id);
       }
     }
     await postgresClient.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW(),last_error=NULL WHERE singleton=TRUE');
@@ -244,12 +245,12 @@ export class SullaUseCaseFiles {
     if (!recorded.ok) throw new Error(`Files could not record the model settings conflict (${ recorded.status })`);
     this.reportedModelConflicts.add(key);
     console.warn(`[UseCases] model mapping conflict: ${ detail }`);
-    if (Notification.isSupported()) new Notification({ title:'Use Case model settings need review', body:detail.slice(0, 240) }).show();
+    if (Notification.isSupported()) new Notification({ title:'Ability model settings need review', body:detail.slice(0, 240) }).show();
   }
 
   private async auditError(file:FilesRow|undefined, versionId:string|undefined, message:string):Promise<void> {
     await this.requestFiles('/v1/local/system-areas/audit', { method:'POST', body:json({ fileId:file?.id, versionId, action:'use-case-index-error', details:{ message } }) }).catch(() => undefined);
-    if (Notification.isSupported()) new Notification({ title:'Use Case wasn\'t activated', body:message.slice(0, 240) }).show();
+    if (Notification.isSupported()) new Notification({ title:'Ability wasn\'t activated', body:message.slice(0, 240) }).show();
   }
 
   /**

@@ -16,6 +16,7 @@ export type ChatEvent =
   | { kind: 'messageUpdated';     threadId: ThreadId; messageId: MessageId; patch: Partial<Message> }
   | { kind: 'messageRemoved';     threadId: ThreadId; messageId: MessageId }
   | { kind: 'runStateChanged';    threadId: ThreadId; from: RunState; to: RunState }
+  | { kind: 'stopRequested';      threadId: ThreadId }
   | { kind: 'artifactOpened';     threadId: ThreadId; artifactId: ArtifactId }
   | { kind: 'artifactClosed';     threadId: ThreadId; artifactId: ArtifactId }
   | { kind: 'voiceStarted';       threadId: ThreadId }

@@ -136,7 +136,7 @@
           </div>
           <div v-if="useCases.open.value" class="usecase-strip">
             <div class="usecase-strip-hd">
-              <span class="usecase-lbl">Use cases</span>
+              <span class="usecase-lbl">Abilities</span>
               <span>{{ useCases.strip.items.length }} {{ useCases.strip.items.length === 1 ? 'match' : 'matches' }}</span>
               <span class="usecase-sp" />
               <span v-if="useCases.strip.latencyMs" class="usecase-lat">{{ useCases.strip.latencyMs }} ms</span>
@@ -149,7 +149,7 @@
             </div>
             <ul
               id="usecase-list"
-              class="usecase-list" role="listbox" aria-label="Suggested use cases" @mousedown.prevent
+              class="usecase-list" role="listbox" aria-label="Suggested abilities" @mousedown.prevent
             >
               <li
                 v-for="(item, index) in useCases.strip.items"
@@ -262,6 +262,7 @@ import { defaultSlashCommands, type SlashCommand, type MentionTarget } from '../
 import { canContinue } from '../../models/RunState';
 import { AttachmentService } from '../../services/AttachmentService';
 import { VoiceSessionAdapter } from '../../services/VoiceSessionAdapter';
+import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
 import { RemoteChatSession, type RemoteChatTransport, type RemoteDevice, type RemoteModel } from '../../services/RemoteChatSession';
 import { PENDING_THREAD_RESTORE } from '../../services/ThreadDbRestore';
 import { useBrowserTabs } from '@pkg/composables/useBrowserTabs';
@@ -319,7 +320,24 @@ function updateDocumentVisibility(): void {
 // ─── Breathing glow (approved Capsule mockup) ───────────────────────
 // Driven only by events the app already emits: ChatController's run state and
 // transcript events, plus the thread's sub-agent check-ins from ChatPage.
-const { primaryColor } = usePrimaryColor(), glow = new ComposerGlow(), glowColor = computed(() => ComposerGlow.resolveColor(primaryColor.value, 'var(--accent)'));
+const { primaryColor } = usePrimaryColor();
+const traceClient = new ChatStallTraceClient(ipcRenderer);
+const glow = new ComposerGlow(undefined, transition => {
+  const lastUser = [...controller.messages.value].reverse().find(message => message.kind === 'user');
+  traceClient.record({
+    threadId: controller.thread.value.backendThreadId ?? controller.thread.value.id,
+    ...(lastUser ? { clientRunId: String(lastUser.id) } : {}),
+    phase: transition.transition === 'entered' ? 'stall_enter' : 'stall_clear',
+    indicator: transition.indicator,
+    transition: transition.transition,
+    source: transition.source,
+    activitySource: transition.activitySource,
+    quietMs: transition.quietMs,
+    lastActivityAt: transition.lastActivityAt,
+    at: transition.at,
+  });
+});
+const glowColor = computed(() => ComposerGlow.resolveColor(primaryColor.value, 'var(--accent)'));
 // Approved mockup: one breath every 4.4s while Sulla works; 7.6s while only its agents work.
 // The animation itself lives in the scoped CSS below: scoped @keyframes are renamed per
 // component, so an inline `animation:` name would never match them.

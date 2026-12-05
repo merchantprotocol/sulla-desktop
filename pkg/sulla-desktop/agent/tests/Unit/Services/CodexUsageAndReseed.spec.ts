@@ -78,7 +78,7 @@ describe('Codex usage and transcript reseeding', () => {
     const result = service.runCodex([
       { role: 'system', content: 'Synthetic run instructions.' },
       { role: 'user', content: 'Run one synthetic turn.' },
-    ], {}, { conversationId: 'conv-1', state: { metadata: { runId: 'run-1' } } });
+    ], {}, { conversationId: 'conv-1', state: { metadata: { runId: 'run-1', threadId: 'thread-1' } } });
     await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledOnce());
 
     proc.emit('spawn');

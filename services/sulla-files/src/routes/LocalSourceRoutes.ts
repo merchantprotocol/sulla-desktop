@@ -82,7 +82,7 @@ export class LocalSourceRoutes {
       const actor = this.localActor();
       const staged=await this.versions.stage(collectionId,bytes);
       const result = await mirrorSystemAreaFile(this.db, {
-        collectionId, path, manifestHash: await this.versions.manifestHashFor(collectionId, bytes),
+        collectionId, path, baseVersionId: request.header('x-sulla-files-base-version'), manifestHash: await this.versions.manifestHashFor(collectionId, bytes),
         skipSearchIndex: shouldSkipSearchIndex(request.header(SKIP_SEARCH_INDEX_HEADER), collection.system_area),
       }, {
         lockNamespace: (client, id) => lockStoredNamespace(client as pg.PoolClient, id),

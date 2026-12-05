@@ -22,8 +22,18 @@
 import { ref } from 'vue';
 
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import type { IpcMainInvokeEvents } from '@pkg/typings/electron-ipc';
 
 import type { MentionTarget } from '../models/Command';
+
+type ArtifactMentionInvokeChannel = Extract<keyof IpcMainInvokeEvents,
+  | 'routines-template-list'
+  | 'library-list-skills'
+  | 'functions-list'
+  | 'library-list-recipes'
+  | 'library-list-integrations'
+  | 'workflow-db-list'
+>;
 
 // ─── Raw shapes returned by the IPC handlers ─────────────────────
 
@@ -84,7 +94,7 @@ export class ArtifactMentionStore {
 
   constructor(private readonly ipc: Pick<typeof ipcRenderer, 'invoke' | 'on'> = ipcRenderer) {}
 
-  private async invokeSafe<T>(channel: string): Promise<T[]> {
+  private async invokeSafe<T>(channel: ArtifactMentionInvokeChannel): Promise<T[]> {
     try {
       const result = await this.ipc.invoke(channel);
       return Array.isArray(result) ? (result as T[]) : [];

@@ -18,6 +18,8 @@
         class="agent-router-rail"
         :active="activeTabMode"
         :active-sub-tab="activeSubTab"
+        :active-tab-key="route.path"
+        :native-content-active="nativeContentActive"
         :bookmarks-open="bookmarksOpen"
         :chat-files-open="chatFilesOpen"
         :rail-apps="railApps"
@@ -125,6 +127,7 @@ import { useStartupProgress } from './agent/useStartupProgress';
 import BookmarksPane from './bookmarks/BookmarksPane.vue';
 import ModeRail from './chat/components/chrome/ModeRail.vue';
 import { ConversationShellPolicy } from './conversations/ConversationShellPolicy';
+import { AgentRouterNativeContentPolicy } from './AgentRouterNativeContentPolicy';
 
 import { getHumanPresenceTracker } from '@pkg/agent/services/HumanPresenceTracker';
 import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
@@ -232,6 +235,8 @@ const openedTabIds = reactive(new Set<string>());
 // The process isolation kill switch can be flipped in localStorage without a
 // rebuild: localStorage.setItem('tabs.processPerTab', 'false'). Defaults on.
 const processPerTab = localStorage.getItem('tabs.processPerTab') !== 'false';
+const nativeContentPolicy = new AgentRouterNativeContentPolicy(processPerTab);
+const nativeContentActive = computed(() => nativeContentPolicy.isActive(route.path, browserTabs, openedTabIds));
 const internalTabElements = new Map<string, HTMLElement>();
 const internalTabObservers = new Map<string, ResizeObserver>();
 const crashedInternalTabIds = reactive(new Set<string>());

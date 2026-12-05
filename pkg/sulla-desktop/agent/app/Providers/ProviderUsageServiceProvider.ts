@@ -21,6 +21,10 @@ import {
 import { UsageWriteQueue } from '../Services/ProviderUsage/UsageWriteQueue';
 import { UsageAggregator } from '../Services/ProviderUsage/UsageAggregator';
 import { UsageSummaryBuilder } from '../Services/ProviderUsage/UsageSummaryBuilder';
+import {
+  AgentThreadTokenUsageService,
+  SettingsAgentThreadTokenUsageRepository,
+} from '../Services/ProviderUsage/AgentThreadTokenUsageService';
 import { postgresClient } from '../../database/PostgresClient';
 
 export const USAGE_PROVIDER_REGISTRY: Readonly<Record<string, UsageProviderDefinition>> = {
@@ -53,6 +57,7 @@ export const USAGE_PROVIDER_REGISTRY: Readonly<Record<string, UsageProviderDefin
 export class ProviderUsageServiceProvider {
   readonly queue = new UsageWriteQueue();
   readonly usage: ProviderUsageService;
+  readonly agentThreadUsage: AgentThreadTokenUsageService;
   readonly limits: ProviderLimitNormalizerRegistry;
   constructor() {
     const codec = new UsageRecordCodec();
@@ -73,6 +78,11 @@ export class ProviderUsageServiceProvider {
     );
     this.queue.start();
     this.usage = new ProviderUsageService(repository, this.queue, summaryBuilder, codec, USAGE_PROVIDER_REGISTRY, now);
+    this.agentThreadUsage = new AgentThreadTokenUsageService(
+      new SettingsAgentThreadTokenUsageRepository(repository),
+      this.queue,
+      pricing,
+    );
     this.limits = new ProviderLimitNormalizerRegistry([
       new ClaudeLimitNormalizer(codec, now),
       new CodexLimitNormalizer(codec, now),

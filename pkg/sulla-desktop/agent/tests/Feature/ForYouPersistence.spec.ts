@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { PostgresAgentInboxRepository } from '../../app/Repositories/PostgresAgentInboxRepository';
 import { HumanDecisionRepository } from '../../app/Repositories/HumanDecisionRepository';
 import { AgentInbox } from '../../services/AgentInbox';
+import { LateDecisionAnswerHandler } from '../../services/LateDecisionAnswerHandler';
 import { PendingDecisionRepository } from '../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../Support/TestDatabase';
 
@@ -43,6 +44,10 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(await decisions.queueLateAnswer(record, answers, 'Original answer')).toMatchObject({ attention: 'answered', answerDelivery: 'queued', answers });
     expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['B'] }], 'Changed answer')).toBeUndefined();
     expect(await db.query("SELECT body,receiver_agent_id FROM agent_inbox_messages WHERE message_id='decision-answer:late-a'")).toEqual([{ body: 'Original answer', receiver_agent_id: 'codex-luna-worker' }]);
+    const transcript = await db.query("SELECT id,conversation_id,role,content,kind,payload FROM conversation_messages WHERE id='answer-a:user_decision-answer:late-a'");
+    const canonicalHeader = await db.query("SELECT id FROM conversation_history WHERE (thread_id='answer-a' OR id='answer-a') AND deleted_at IS NULL ORDER BY (type='chat') DESC,(source IS DISTINCT FROM 'thread-placeholder') DESC,last_active_at DESC NULLS LAST LIMIT 1");
+    expect(transcript).toMatchObject([{ id: 'answer-a:user_decision-answer:late-a', conversation_id: canonicalHeader[0].id, role: 'user', content: 'Original answer', kind: 'user', payload: { id: 'user_decision-answer:late-a', kind: 'user', text: 'Original answer' } }]);
+    expect(await db.query('SELECT message_count FROM conversation_history WHERE id=$1', [canonicalHeader[0].id])).toEqual([{ message_count: 1 }]);
     expect((await decisions.findById('late-a'))?.answers).toEqual(answers);
     const queued = (await decisions.findById('late-a'))!;
     const inputs = [{ id: 'decision-answer:late-a', attempt: queued.answerAttempt! }];
@@ -54,8 +59,276 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await decisions.finishAnswers(inputs, 'answer-a', true);
     expect((await decisions.findById('late-a'))?.answerDelivery).toBe('delivered');
   });
+  it('routes an ordinary human answer to the selected visible origin, not a newer hidden history row', async() => {
+    // risk: durable user communication — a hidden history row for the same thread must not divert a human answer from its visible chat.
+    const record = question('actor-specific-human-answer', 'actor-specific-origin-thread'); await insert(record);
+    await db.query(`INSERT INTO conversation_history(id,thread_id,agent_id,type,hidden,last_active_at) VALUES
+      ('actor-specific-origin-thread','actor-specific-origin-thread','origin-agent','chat',FALSE,'2000-01-01'),
+      ('actor-specific-hidden-chat','actor-specific-origin-thread','hidden-agent','chat',TRUE,NOW()+interval '1 hour')`);
+    const body = 'I choose the visible origin.';
+
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], body);
+
+    expect(saved).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued' });
+    expect(await db.query('SELECT receiver_agent_id,body FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([
+      { receiver_agent_id: 'origin-agent', body },
+    ]);
+    expect(await db.query('SELECT id,conversation_id,role,content FROM conversation_messages WHERE id=$1', [
+      `${ record.conversationId }:user_decision-answer:${ record.id }`,
+    ])).toEqual([{
+      id: `${ record.conversationId }:user_decision-answer:${ record.id }`,
+      conversation_id: record.conversationId,
+      role: 'user',
+      content: body,
+    }]);
+    expect(await db.query('SELECT id,message_count FROM conversation_history WHERE id=ANY($1::text[]) ORDER BY id', [
+      ['actor-specific-hidden-chat', 'actor-specific-origin-thread'],
+    ])).toEqual([
+      { id: 'actor-specific-hidden-chat', message_count: 0 },
+      { id: 'actor-specific-origin-thread', message_count: 1 },
+    ]);
+  });
+  it('uses only visible same-thread metadata when the selected transcript origin has no receiver', async() => {
+    // risk: durable user communication — missing recipient metadata must not route to a hidden or unrelated agent.
+    const record = question('actor-specific-human-fallback', 'actor-specific-fallback-thread'); await insert(record);
+    await db.query(`INSERT INTO conversation_history(id,thread_id,agent_id,type,hidden,last_active_at) VALUES
+      ('actor-specific-fallback-thread','actor-specific-fallback-thread',NULL,'chat',FALSE,NOW()+interval '3 hours'),
+      ('actor-specific-fallback-visible','actor-specific-fallback-thread','fallback-agent','chat',FALSE,NOW()-interval '1 hour'),
+      ('actor-specific-fallback-hidden','actor-specific-fallback-thread','hidden-agent','chat',TRUE,NOW()+interval '4 hours'),
+      ('actor-specific-fallback-unrelated','another-thread','unrelated-agent','chat',FALSE,NOW()+interval '5 hours')`);
+    const body = 'I choose the fallback recipient.';
+
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], body);
+
+    expect(saved).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued' });
+    expect(await db.query('SELECT receiver_agent_id,body FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([
+      { receiver_agent_id: 'fallback-agent', body },
+    ]);
+    expect(await db.query('SELECT id,conversation_id,role,content FROM conversation_messages WHERE id=$1', [
+      `${ record.conversationId }:user_decision-answer:${ record.id }`,
+    ])).toEqual([{
+      id: `${ record.conversationId }:user_decision-answer:${ record.id }`,
+      conversation_id: record.conversationId,
+      role: 'user',
+      content: body,
+    }]);
+    expect(await db.query('SELECT id,message_count FROM conversation_history WHERE id=ANY($1::text[]) ORDER BY id', [[
+      'actor-specific-fallback-hidden', 'actor-specific-fallback-thread', 'actor-specific-fallback-unrelated', 'actor-specific-fallback-visible',
+    ]])).toEqual([
+      { id: 'actor-specific-fallback-hidden', message_count: 0 },
+      { id: 'actor-specific-fallback-thread', message_count: 1 },
+      { id: 'actor-specific-fallback-unrelated', message_count: 0 },
+      { id: 'actor-specific-fallback-visible', message_count: 0 },
+    ]);
+  });
+  it('accepts a restarted legacy pending question through the real late-answer handler exactly once', async() => {
+    // risk: durable user communication — old question cards without answerRoute metadata must survive restart and retries without duplicate transcript or wakes.
+    const record = question('legacy-pending-answer', 'legacy-pending-thread', { status: 'pending', attention: 'active' });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES('legacy-pending-chat','legacy-pending-thread','legacy-agent','chat')");
+    const send = vi.fn(async() => true);
+    const handler = new LateDecisionAnswerHandler(decisions, { find: threadId => decisions.findConversation(threadId) }, { send });
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const,
+      answers: [{ question: 'Choose?', selected: ['A'] }] };
+
+    await expect(handler.handle(record, response)).resolves.toMatchObject({ settled: true, late: true });
+    await expect(handler.handle(record, response)).resolves.toMatchObject({ settled: true, late: true });
+
+    const saved = await decisions.findById(record.id);
+    expect(saved).toMatchObject({ status: 'answered', answeredBy: { kind: 'human' }, answerDelivery: 'queued', answers: response.answers });
+    expect(await db.query("SELECT id,conversation_id,role,content FROM conversation_messages WHERE id='legacy-pending-thread:user_decision-answer:legacy-pending-answer'")).toEqual([
+      expect.objectContaining({ id: 'legacy-pending-thread:user_decision-answer:legacy-pending-answer', conversation_id: 'legacy-pending-chat', role: 'user',
+        content: expect.stringContaining('Answer: A') }),
+    ]);
+    expect(await db.query("SELECT message_id,receiver_thread_id FROM agent_inbox_messages WHERE message_id='decision-answer:legacy-pending-answer'")).toEqual([
+      { message_id: 'decision-answer:legacy-pending-answer', receiver_thread_id: 'legacy-pending-thread' },
+    ]);
+    expect(send).toHaveBeenCalledExactlyOnceWith('shared-channel', expect.objectContaining({
+      type: 'decision_answer_queued', id: 'decision-follow-up:legacy-pending-answer',
+    }));
+  });
+  it('does not treat the production hidden chat placeholder as a visible origin or close an unanswered card', async() => {
+    // risk: durable answer routing — migration 0128 placeholders are type=chat, so a stale hidden row must not close or misfile an ordinary answer.
+    const record = question('placeholder-origin-answer', 'placeholder-origin-thread', { status: 'expired' });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type,hidden,source) VALUES('placeholder-origin-thread','placeholder-origin-thread','chat',TRUE,'thread-placeholder')");
+    const send = vi.fn(async() => true);
+    const queue = vi.spyOn(decisions, 'queueLateAnswer');
+    const handler = new LateDecisionAnswerHandler(decisions, { find: threadId => decisions.findConversation(threadId) }, { send });
+
+    await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
+      answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({
+      settled: false, reason: 'The original chat is no longer available. The question was not closed.',
+    });
+
+    expect(queue).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(await decisions.findConversation(record.conversationId)).toBeNull();
+    expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Must stay open')).toBeUndefined();
+    expect(await decisions.findById(record.id)).toMatchObject({ status: 'expired', attention: 'active' });
+    expect(await db.query("SELECT id FROM conversation_messages WHERE conversation_id='placeholder-origin-thread'")).toEqual([]);
+    expect(await db.query("SELECT message_id FROM agent_inbox_messages WHERE message_id='decision-answer:placeholder-origin-answer'")).toEqual([]);
+  });
+  it('retains a stopped delegated answer in its exact production placeholder without waking it', async() => {
+    // risk: delegated custody — a stale placeholder is eligible only for explicitly bound terminal-asker retention, never runnable delivery.
+    const record = question('closed-placeholder-answer', 'closed-placeholder-thread', {
+      status: 'expired',
+      payload: { askerJobId: 'closed-placeholder-job', askerTaskIndex: '0' },
+      requestedBy: { agentId: 'worker', jobId: 'closed-placeholder-job', taskIndex: 0 },
+    });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type,hidden,source) VALUES('closed-placeholder-thread','closed-placeholder-thread','chat',TRUE,'thread-placeholder')");
+    await db.query(`INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES
+      ('closed-placeholder-job','stopped',1,'[{"threadId":"closed-placeholder-thread","agentId":"worker","status":"stopped"}]'::jsonb)`);
+    const send = vi.fn(async() => true);
+    const handler = new LateDecisionAnswerHandler(decisions, { find: (threadId, options) => decisions.findConversation(threadId, options) }, { send });
+
+    await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
+      answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({
+      settled: true, reason: 'The answer is retained in the original chat; its delegated asker cannot be restarted.',
+    });
+
+    expect(await decisions.findById(record.id)).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: [{ question: 'Choose?', selected: ['A'] }] });
+    expect(await db.query("SELECT id,conversation_id,role,content FROM conversation_messages WHERE id='closed-placeholder-thread:user_decision-answer:closed-placeholder-answer'")).toEqual([
+      { id: 'closed-placeholder-thread:user_decision-answer:closed-placeholder-answer', conversation_id: 'closed-placeholder-thread', role: 'user', content: expect.stringContaining('Answer: A') },
+    ]);
+    expect(await db.query("SELECT message_id,receiver_thread_id,receiver_agent_id,delivered_at,ids->>'decisionDelivery' AS decision_delivery FROM agent_inbox_messages WHERE message_id='decision-answer:closed-placeholder-answer'"))
+      .toMatchObject([{ message_id: 'decision-answer:closed-placeholder-answer', receiver_thread_id: 'closed-placeholder-thread', receiver_agent_id: null, decision_delivery: 'retained' }]);
+    expect(send).not.toHaveBeenCalled();
+  });
+  it('binds transcript JSON text parameters on PostgreSQL and preserves single exact-thread answer delivery across retry', async() => {
+    // risk: durable answer delivery; a type-inference failure must not strand the decision or write into another chat.
+    const record = question('sql-binding-regression', 'sql-binding-origin-thread', { status: 'pending', payload: { answerRoute: 'inbox' } });
+    await insert(record);
+    await db.query(`INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES
+      ('sql-binding-origin-chat','sql-binding-origin-thread','account-manager','chat'),
+      ('sql-binding-other-chat','sql-binding-other-thread','unrelated-agent','chat')`);
+
+    const answers = [{ question: 'Choose?', selected: ['B'] }];
+    const body = 'I choose option B.';
+    let capturedSql = '';
+    let capturedParams: unknown[] = [];
+    const capturingRepository = new PendingDecisionRepository({
+      query: async(sql: string, params: unknown[] = []) => {
+        capturedSql = sql;
+        capturedParams = params;
+        return [];
+      },
+    } as any);
+    await capturingRepository.queueLateAnswer(record, answers, body);
+    expect(capturedSql).toContain("jsonb_build_object('id',$16::text,'kind','user','text',$5::text");
+    expect(capturedParams).toHaveLength(18);
+
+    // Reconstruct the pre-hotfix SQL without changing any other binding or query semantics.
+    const originalSql = capturedSql.replace("'id',$16::text,'kind','user','text',$5::text", "'id',$16,'kind','user','text',$5");
+    expect(originalSql).not.toBe(capturedSql);
+    const baselineError = await db.query(originalSql, capturedParams).then(() => undefined, error => error as { code?: string; message?: string });
+    expect(baselineError).toMatchObject({ code: '42P18' });
+    expect(baselineError?.message).toContain('parameter $16');
+    expect(await db.query('SELECT status FROM human_decisions WHERE id=$1', [record.id])).toEqual([{ status: 'pending' }]);
+
+    const first = await decisions.queueLateAnswer(record, answers, body);
+    expect(first).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
+    await db.query(`UPDATE human_decisions SET record = jsonb_set(
+      jsonb_set(record,'{answerDelivery}',to_jsonb('interrupted'::text)),
+      '{attention}',to_jsonb('active'::text)) WHERE id=$1`, [record.id]);
+    const retry = await decisions.queueLateAnswer(record, answers, body);
+    expect(retry).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
+
+    const transcriptId = `${ record.conversationId }:user_decision-answer:${ record.id }`;
+    const transcript = await db.query('SELECT id,conversation_id,role,content,payload FROM conversation_messages WHERE id=$1', [transcriptId]);
+    expect(transcript).toHaveLength(1);
+    expect(transcript[0]).toMatchObject({
+      id: transcriptId,
+      conversation_id: 'sql-binding-origin-chat',
+      role: 'user',
+      content: body,
+      payload: { id: `user_decision-answer:${ record.id }`, kind: 'user', text: body },
+    });
+    expect(await db.query("SELECT count(*)::int AS count FROM conversation_messages WHERE id=$1 OR payload->>'id'=$2", [transcriptId, `user_decision-answer:${ record.id }`])).toEqual([{ count: 1 }]);
+    expect(await db.query('SELECT message_count FROM conversation_history WHERE id=$1', ['sql-binding-origin-chat'])).toEqual([{ message_count: 1 }]);
+    expect(await db.query('SELECT message_count FROM conversation_history WHERE id=$1', ['sql-binding-other-chat'])).toEqual([{ message_count: 0 }]);
+    expect(await db.query('SELECT message_id,receiver_thread_id,body FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([
+      { message_id: `decision-answer:${ record.id }`, receiver_thread_id: record.conversationId, body },
+    ]);
+    expect(await db.query('SELECT count(*)::int AS count FROM agent_inbox_messages WHERE message_id=$1 AND receiver_thread_id=$2', [`decision-answer:${ record.id }`, record.conversationId])).toEqual([{ count: 1 }]);
+    expect(await db.query('SELECT id FROM conversation_messages WHERE conversation_id=$1', ['sql-binding-other-chat'])).toEqual([]);
+  });
+  it('keeps routed-agent holder authority enforced by the unchanged answer SQL', async() => {
+    // risk: permissions/authority; a different agent thread must not settle or enqueue this answer.
+    const record = question('sql-binding-authority', 'sql-binding-agent-thread', {
+      status: 'pending',
+      payload: { answerRoute: 'inbox' },
+      answeredBy: { kind: 'agent', agentId: 'unauthorized-agent', threadId: 'sql-binding-wrong-holder' },
+      route: {
+        authority: 'any',
+        chain: [
+          { threadId: 'sql-binding-authorized-holder', channel: 'chat', agentId: 'authorized-agent', kind: 'agent' },
+          { threadId: 'sql-binding-root', channel: 'chat', agentId: 'human', kind: 'human' },
+        ],
+        holderIndex: 0,
+        holderSince: 1,
+        history: [],
+      },
+    });
+    await insert(record);
+
+    expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Should not deliver')).toBeUndefined();
+    expect(await db.query("SELECT status,record->>'answerDelivery' AS answer_delivery FROM human_decisions WHERE id=$1", [record.id])).toEqual([
+      { status: 'pending', answer_delivery: null },
+    ]);
+    expect(await db.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([]);
+  });
+  it('rejects a different thread and an approval at the ordinary question-answer write boundary', async() => {
+    // risk: permissions/tenant isolation — a stale card cannot write into another thread or downgrade an approval into a question answer.
+    const record = question('answer-boundary-guards', 'answer-boundary-origin', { status: 'pending', payload: { answerRoute: 'inbox' } });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('answer-boundary-chat','answer-boundary-origin','chat'),('answer-boundary-other','answer-boundary-other-thread','chat')");
+    const answers = [{ question: 'Choose?', selected: ['A'] }];
+
+    await expect(decisions.queueLateAnswer({ ...record, conversationId: 'answer-boundary-other-thread' }, answers, 'Wrong thread')).resolves.toBeUndefined();
+    const approval = { ...record, id: 'answer-boundary-approval', kind: 'approval' as const, payload: { answerRoute: 'inbox' } };
+    await insert(approval);
+    await expect(decisions.queueLateAnswer(approval, answers, 'Approval as answer')).resolves.toBeUndefined();
+    expect(await db.query("SELECT status,record->>'answerDelivery' AS delivery FROM human_decisions WHERE id=ANY($1::text[]) ORDER BY id", [
+      ['answer-boundary-approval', record.id],
+    ])).toEqual([
+      { status: 'pending', delivery: null }, { status: 'pending', delivery: null },
+    ]);
+    expect(await db.query("SELECT message_id FROM agent_inbox_messages WHERE message_id=ANY($1::text[])", [
+      ['decision-answer:answer-boundary-approval', 'decision-answer:answer-boundary-guards'],
+    ])).toEqual([]);
+  });
+  it('atomically retains a closed askers answer in the exact chat transcript without a runnable inbox row', async() => {
+    const record = question('closed-answer', 'stopped-thread'); await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('stopped-chat','stopped-thread','chat')");
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Retained answer', { retainOnly: true });
+    expect(saved).toMatchObject({ answerDelivery: 'unavailable', answers: [{ question: 'Choose?', selected: ['A'] }] });
+    expect(await decisions.startAnswers([{ id: 'decision-answer:closed-answer', attempt: saved!.answerAttempt! }], 'stopped-thread')).toEqual([]);
+    expect(await decisions.pendingAnswerTargets()).not.toContainEqual({ channel: record.channel, threadId: record.conversationId });
+    expect(await db.query("SELECT delivered_at,ids->>'decisionDelivery' AS decision_delivery FROM agent_inbox_messages WHERE message_id='decision-answer:closed-answer'")).toMatchObject([{ decision_delivery: 'retained' }]);
+    expect(await db.query("SELECT id,conversation_id,role,content FROM conversation_messages WHERE id='stopped-thread:user_decision-answer:closed-answer'")).toEqual([
+      expect.objectContaining({ id: 'stopped-thread:user_decision-answer:closed-answer', conversation_id: 'stopped-chat', role: 'user', content: 'Retained answer' }),
+    ]);
+  });
+  it('rechecks delegated-task eligibility at the durable claim boundary when Stop races a queued answer', async() => {
+    const record = question('stop-race-answer', 'stop-race-thread', { payload: { askerJobId: 'stop-race-job', askerTaskIndex: '0' } });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('stop-race-chat','stop-race-thread','chat')");
+    // Migration 0155 projects this tasks payload into agent_job_tasks automatically.
+    await db.query("INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES('stop-race-job','running',1,'[{\"threadId\":\"stop-race-thread\",\"status\":\"running\"}]'::jsonb)");
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Saved before stop');
+    await db.query("UPDATE agent_jobs SET status='stopped' WHERE job_id='stop-race-job'");
+    await db.query("UPDATE agent_job_tasks SET task_status='stopped' WHERE job_id='stop-race-job' AND task_index=0");
+
+    const input = { id: 'decision-answer:stop-race-answer', attempt: saved!.answerAttempt! };
+    expect(await decisions.startAnswers([input], 'stop-race-thread')).toEqual([]);
+    expect(await decisions.markQuestionAnswerUnavailable(input.id.slice('decision-answer:'.length), input.attempt, 'stop-race-thread')).toBe(true);
+    expect((await decisions.findById(record.id))?.answerDelivery).toBe('unavailable');
+  });
   it('restores an abandoned answer without replaying it, and fences an explicit retry', async() => {
     const record = question('interrupted', 'interrupted-root'); await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('interrupted-chat','interrupted-root','chat')");
     const first = (await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'saved'))!;
     const old = [{ id: 'decision-answer:interrupted', attempt: first.answerAttempt! }];
     await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'old-owner');
@@ -67,6 +340,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect((await inbox.claim({ channel: record.channel, threadId: record.conversationId }, 'new-owner')).entries).toEqual([]);
     const retry = (await decisions.queueLateAnswer(record, first.answers!, 'explicit retry'))!;
     expect(retry.answerAttempt).not.toBe(first.answerAttempt);
+    expect(await db.query("SELECT COUNT(*)::int AS count FROM conversation_messages WHERE id='interrupted-root:user_decision-answer:interrupted'")).toEqual([{ count: 1 }]);
+    expect(await db.query("SELECT message_count FROM conversation_history WHERE id='interrupted-chat'")).toEqual([{ message_count: 1 }]);
     await decisions.startAnswers([{ id: old[0].id, attempt: retry.answerAttempt! }], record.conversationId);
     await decisions.finishAnswers(old, record.conversationId, true);
     expect((await decisions.findById(record.id))?.answerDelivery).toBe('processing');
@@ -86,6 +361,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   });
   it('rolls back the decision if its matching inbox row cannot be stored', async() => {
     const record = question('bad-channel', 'failure-root', { channel: null }); await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('failure-chat','failure-root','chat')");
     await expect(decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Cannot queue')).rejects.toThrow();
     expect((await decisions.findById(record.id))?.attention).toBe('active');
   });
@@ -122,6 +398,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
   it('finds only the exact original open question, including one whose answer is queued', async() => {
     const record = question('persistent-identity', 'identity-thread', { status: 'pending', payload: { answerRoute: 'inbox' } });
     await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('identity-chat','identity-thread','chat')");
     expect((await decisions.findOpenQuestion(record))?.id).toBe(record.id);
     expect(await decisions.findOpenQuestion({ ...record, conversationId: 'another-thread' })).toBeUndefined();
     expect(await decisions.findOpenQuestion({ ...record, questions: [{ question: 'Changed context?', options: [{ label: 'A' }] }] })).toBeUndefined();
@@ -137,6 +414,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     const saved = await Promise.all(Array.from({ length: 5 }, () => decisions.queueLateAnswer(record, answers, 'Choose?: A')));
     expect(saved.filter(Boolean)).toHaveLength(1);
     expect((await decisions.findById(record.id))?.answers).toEqual(answers);
+    expect(await db.query("SELECT COUNT(*)::int AS count FROM conversation_messages WHERE id='delivery-thread:user_decision-answer:persistent-delivery'")).toEqual([{ count: 1 }]);
+    expect(await db.query("SELECT message_count FROM conversation_history WHERE id='persistent-delivery-owner'")).toEqual([{ message_count: 1 }]);
     const rows = await db.query("SELECT count(*)::int AS count FROM agent_inbox_messages WHERE message_id='decision-answer:persistent-delivery'");
     expect(rows[0].count).toBe(1);
     let running = true; const seen: string[] = [];
@@ -167,6 +446,22 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(await decisions.hasPendingForConversation(record.conversationId)).toBe(false);
     expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'A')).toBeUndefined();
     expect((await decisions.findById(record.id))?.answers).toBeUndefined();
+  });
+
+  it('admits a normally completed delegated asker as a fresh ordinary turn at the durable claim boundary', async() => {
+    const record = question('completed-answer', 'completed-thread', { payload: { askerJobId: 'completed-job', askerTaskIndex: '0' } });
+    await insert(record);
+    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('completed-chat','completed-thread','chat')");
+    // Migration 0155 projects this tasks payload into agent_job_tasks automatically.
+    await db.query("INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES('completed-job','running',1,'[{\"threadId\":\"completed-thread\",\"status\":\"running\"}]'::jsonb)");
+    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Saved answer');
+    await db.query("UPDATE agent_jobs SET status='completed' WHERE job_id='completed-job'");
+    await db.query("UPDATE agent_job_tasks SET task_status='completed' WHERE job_id='completed-job' AND task_index=0");
+
+    const input = { id: 'decision-answer:completed-answer', attempt: saved!.answerAttempt! };
+    expect(await decisions.startAnswers([input], 'completed-thread')).toEqual([input.id]);
+    await decisions.finishAnswers([input], 'completed-thread', true);
+    expect((await decisions.findById(record.id))?.answerDelivery).toBe('delivered');
   });
 
 });

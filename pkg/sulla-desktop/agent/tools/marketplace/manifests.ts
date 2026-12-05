@@ -41,6 +41,7 @@ export const marketplaceToolManifests: ToolManifest[] = [
       kind:      { type: 'string', description: KINDS_DESC },
       slug:      { type: 'string', description: 'Artifact slug.' },
       overwrite: { type: 'boolean', optional: true, description: 'Replace an existing local copy. Default false.' },
+      expected_versions: { type: 'object', optional: true, description: 'Relative filename to version ID read before editing. Required for each existing file; use files/history to identify its version.' },
     },
     operationTypes: ['create'],
     loader:         () => import('./download'),

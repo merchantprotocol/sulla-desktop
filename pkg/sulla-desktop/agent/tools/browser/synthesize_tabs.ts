@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { BaseTool, ToolResponse } from '../base';
 import { extractReadableContent } from './readability-extract';
@@ -30,9 +31,10 @@ export class SynthesizeTabsWorker extends BaseTool {
     const maxCharsPerTab = typeof input.max_chars === 'number' ? input.max_chars : 4000;
 
     try {
-      const allTabs = tabRegistry.list();
+      const caller = TabCaller.fromToolState(this.state);
+      const allTabs = tabRegistry.list(caller);
       if (allTabs.length === 0) {
-        return { successBoolean: false, responseString: 'No browser tabs open.' };
+        return { successBoolean: false, responseString: 'No browser tabs are available to this caller.' };
       }
 
       const targetTabs = requestedIds.length > 0
@@ -40,15 +42,16 @@ export class SynthesizeTabsWorker extends BaseTool {
         : allTabs.filter(t => !t.isLoading);
 
       if (targetTabs.length === 0) {
-        const available = allTabs.map(t => `  - ${ t.assetId } "${ t.title }" (${ t.url })`).join('\n');
+        const available = allTabs.map(t => `  - ${ t.assetId }`).join('\n');
         return { successBoolean: false, responseString: `No matching tabs found. Available:\n${ available }` };
       }
 
       const results = await Promise.all(targetTabs.map(async(asset) => {
-        const bridge = tabRegistry.bridge(asset.assetId);
-        if (!bridge) return { assetId: asset.assetId, title: asset.title, url: asset.url, content: '' };
+        const bridge = tabRegistry.bridge(asset.assetId, caller);
+        if (!bridge) return { assetId: asset.assetId, title: '[unavailable]', url: '[omitted]', content: '' };
         let content = '';
-        let title = asset.title;
+        let title = await bridge.getPageTitle().catch(() => '[unavailable]');
+        const url = await bridge.getPageUrl().catch(() => '[omitted]');
 
         try {
           // Try Readability first
@@ -56,7 +59,7 @@ export class SynthesizeTabsWorker extends BaseTool {
           if (html && html.length > 200) {
             const extracted = await extractReadableContent({
               html,
-              url:         asset.url,
+              url,
               extractMode: 'markdown',
             });
             if (extracted?.text && extracted.text.trim().length > 100) {
@@ -86,7 +89,7 @@ export class SynthesizeTabsWorker extends BaseTool {
           content = content.slice(0, maxCharsPerTab) + '\n\n[...truncated]';
         }
 
-        return { assetId: asset.assetId, title, url: asset.url, content };
+        return { assetId: asset.assetId, title, url, content };
       }));
 
       // Build combined response

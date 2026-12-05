@@ -39,11 +39,12 @@ export async function writeUseCaseDraft(
   const { collectionId } = await tool.agentFilesJson<{ collectionId: string }>('/v1/agent-files/use-case-collection', input);
   const collection = { id: collectionId };
   const result: UseCaseDraftFile[] = [];
+  const bases = (input as { expected_versions?:Record<string, string> } | undefined)?.expected_versions;
   for (const [name, content] of Object.entries(files)) {
     const path = `Use Cases/${ type }/${ slug }/${ name }`;
     const written = await tool.agentFilesJson<{ fileId: string; versionId: string; path: string }>('/v1/agent-files', input, {
       method: 'POST',
-      body: JSON.stringify({ collectionId: collection.id, path, content, mime: name.endsWith('.json') ? 'application/json' : name.endsWith('.yaml') || name.endsWith('.yml') ? 'text/yaml' : 'text/markdown', message: `Draft ${ type.slice(0, -1) } ${ slug }` }),
+      body: JSON.stringify({ collectionId: collection.id, path, content, expectedVersionId: bases && Object.hasOwn(bases, name) ? bases[name] : undefined, mime: name.endsWith('.json') ? 'application/json' : name.endsWith('.yaml') || name.endsWith('.yml') ? 'text/yaml' : 'text/markdown', message: `Draft ${ type.slice(0, -1) } ${ slug }` }),
     });
     result.push(written);
   }

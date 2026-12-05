@@ -2,6 +2,7 @@
 import { readonly, shallowRef, type ShallowRef } from 'vue';
 
 import { AGENT_STATE_CHANGED_EVENT, AGENT_STATE_SNAPSHOT_CHANNEL, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
+import { AgentStateSnapshotRevisionOrder } from './AgentStateSnapshotRevisionOrder';
 
 export interface AgentStateTransport {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
@@ -53,7 +54,7 @@ export class AgentStateClient {
   }
 
   apply(snapshot: AgentStateSnapshot): boolean {
-    if (!snapshot || snapshot.version <= this.state.value.version) return false;
+    if (!snapshot || AgentStateSnapshotRevisionOrder.compare(snapshot, this.state.value) <= 0) return false;
     this.state.value = snapshot;
     return true;
   }

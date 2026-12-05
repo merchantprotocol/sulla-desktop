@@ -6,6 +6,7 @@ import type { cloudRequest } from './cloud/cloudFetch';
 import { ConversationServerIdRule } from '../shared/conversationDiscoveryContract';
 import { A2A_DEVICE_HEADER } from '../shared/conversationServerA2a';
 import { A2aCloudError, ConversationServerMembershipError } from './ConversationServersCloudErrors';
+import { ConversationServersAgentReplyCloudClient } from './ConversationServersAgentReplyCloudClient';
 import { ConversationDiscoverRowProjector } from './ConversationDiscoverRowProjector';
 import type {
   ConversationA2aPostResult,
@@ -51,6 +52,7 @@ export class ConversationServersCloudClient {
   private static readonly INVITE_TOKEN = /^[0-9a-f-]{72}$/;
   private static readonly SERVER_IDS = new ConversationServerIdRule();
   private readonly loggedA2aCauses = new Set<string>();
+  readonly agentReplyClient: ConversationServersAgentReplyCloudClient;
 
   constructor(
     private readonly cloud: CloudRequester = (...args) => new LazyCloudRequester().request(...args),
@@ -58,7 +60,12 @@ export class ConversationServersCloudClient {
     private readonly delay: Delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
     private readonly logger: Pick<Console, 'warn'> = console,
     private readonly discoverRows: ConversationDiscoverRowProjector = new ConversationDiscoverRowProjector(),
-  ) {}
+  ) {
+    this.agentReplyClient = new ConversationServersAgentReplyCloudClient({
+      get: path => this.request('GET', path),
+      post: (path, body, clientMessageId) => this.postAgentReplyAtPath(path, body, clientMessageId),
+    });
+  }
 
   async list(orgId?: string): Promise<ConversationServerDto[]> {
     return this.fetchServers(orgId ? `?orgId=${encodeURIComponent(orgId)}` : '');
@@ -235,6 +242,19 @@ export class ConversationServersCloudClient {
     }
 
     return this.unknownPostResult(request.clientMessageId, unknownOutcomeReason ?? 'Cloud connection failed');
+  }
+
+  private async postAgentReplyAtPath(path: string, body: unknown, clientMessageId: string): Promise<ConversationA2aPostResult> {
+    try {
+      const response = await this.requestRaw('POST', path, body);
+      const payload = response.ok ? await this.readObject(response) : {};
+      if (response.ok && this.isConversationMessage(payload.message)) return { ok: true, message: payload.message as ConversationA2aMessage, replayed: payload.replayed === true };
+      const failure = response.ok ? null : await this.mapHttpError(response);
+      if (failure && failure.code !== 'cloud_unreachable') return this.postFailure(failure);
+      return this.unknownPostResult(clientMessageId, failure ? this.unknownReasonFor(failure) : `Cloud returned an invalid success response (HTTP ${ response.status })`, response.status);
+    } catch (error) {
+      return this.unknownPostResult(clientMessageId, this.isNotSignedIn(error) ? 'the Cloud session expired before a response was confirmed' : 'Cloud connection failed');
+    }
   }
 
   /** Existing human text send stays body-compatible with the established route. */
