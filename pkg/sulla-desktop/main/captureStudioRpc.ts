@@ -29,6 +29,9 @@
 
 import { BrowserWindow, WebContents, desktopCapturer, ipcMain, screen } from 'electron';
 
+import { CredentialCaptureGate } from './browserTabs/CredentialCaptureGate';
+import { CredentialFilledBrowserSurfaces } from './browserTabs/CredentialFilledBrowserSurfaces';
+
 import { openCaptureStudio } from '@pkg/window';
 import Logging from '@pkg/utils/logging';
 
@@ -44,6 +47,8 @@ interface PendingRpc {
   resolve: (value: unknown) => void;
   reject:  (reason: Error) => void;
   timer:   ReturnType<typeof setTimeout>;
+  sender: WebContents;
+  releaseStart?: () => void;
 }
 
 interface RpcReply {
@@ -61,7 +66,8 @@ interface CallOptions {
 }
 
 let activeContents: WebContents | null = null;
-let recordingState = false;
+const captureGate = CredentialCaptureGate.processWide();
+const browserSurfaces = new CredentialFilledBrowserSurfaces();
 const pending = new Map<string, PendingRpc>();
 const registerWaiters: Array<() => void> = [];
 
@@ -74,11 +80,11 @@ export function isCaptureStudioReady(): boolean {
 }
 
 export function getCaptureStudioRecordingState(): boolean {
-  return isCaptureStudioReady() && recordingState;
+  const contents = getCaptureStudioContents();
+  return !!contents && captureGate.isRecording(contents);
 }
 
-function setRecordingState(value: boolean): void {
-  recordingState = value;
+function broadcastRecordingState(value: boolean): void {
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed()) window.webContents.send(RECORDING_STATE, { recording: value });
   }
@@ -112,9 +118,16 @@ export async function callCaptureStudio<T = unknown>(
 
   const rpcId = `rpc_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`;
 
+  // Renderer startup/acquisition is asynchronous. Block fills from dispatch
+  // until the renderer reports a result (even if the agent's wait times out).
+  const releaseStart = command === 'recorder.start' ? captureGate.beginRecordingStart(browserSurfaces) : undefined;
+  if (releaseStart === null) {
+    return { started: false, reason: CredentialCaptureGate.blockedCapture } as T;
+  }
+
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      pending.delete(rpcId);
+      if (!releaseStart) pending.delete(rpcId);
       reject(new Error(`CaptureStudio RPC "${ command }" timed out after ${ timeoutMs }ms.`));
     }, timeoutMs);
 
@@ -122,9 +135,18 @@ export async function callCaptureStudio<T = unknown>(
       resolve: (v) => resolve(v as T),
       reject,
       timer,
+      sender: contents,
+      releaseStart,
     });
 
-    contents.send(RPC_REQUEST, { rpcId, command, params });
+    try {
+      contents.send(RPC_REQUEST, { rpcId, command, params });
+    } catch (error) {
+      pending.delete(rpcId);
+      clearTimeout(timer);
+      releaseStart?.();
+      reject(error);
+    }
   });
 }
 
@@ -157,10 +179,12 @@ export function registerCaptureStudioRpc(): void {
   });
 
   ipcMain.on(RECORDING_STATE, (event: Electron.IpcMainEvent, state: { recording?: boolean; sessionDir?: string | null }) => {
-    if (activeContents !== event.sender) return;
-    const wasRecording = recordingState;
-    setRecordingState(state?.recording === true);
-    if (wasRecording && !recordingState && state?.sessionDir) {
+    const wasRecording = captureGate.isRecording(event.sender);
+    if (activeContents !== event.sender && !wasRecording) return;
+    const recording = state?.recording === true;
+    captureGate.setRecording(event.sender, recording);
+    if (activeContents === event.sender) broadcastRecordingState(recording);
+    if (wasRecording && !recording && state?.sessionDir) {
       import('@pkg/main/sullaFilesCapture')
         .then(({ getSullaFilesCaptureService }) => getSullaFilesCaptureService().saveRecording(state.sessionDir!))
         .catch(error => console.warn('[CaptureStudioRpc] could not save recording to Files:', error));
@@ -177,12 +201,15 @@ export function registerCaptureStudioRpc(): void {
     }
     // If the renderer goes away, clear our reference + reject pending.
     event.sender.once('destroyed', () => {
+      captureGate.setRecording(event.sender, false);
       if (activeContents === event.sender) {
         activeContents = null;
-        setRecordingState(false);
+        broadcastRecordingState(false);
       }
       for (const [id, p] of pending) {
+        if (p.sender !== event.sender) continue;
         clearTimeout(p.timer);
+        p.releaseStart?.();
         p.reject(new Error('CaptureStudio window closed before reply.'));
         pending.delete(id);
       }
@@ -192,15 +219,19 @@ export function registerCaptureStudioRpc(): void {
   ipcMain.on(RPC_UNREGISTER, (event: Electron.IpcMainEvent) => {
     if (activeContents === event.sender) {
       activeContents = null;
-      setRecordingState(false);
+      broadcastRecordingState(false);
       console.log('[CaptureStudioRpc] unregistered');
     }
   });
 
-  ipcMain.on(RPC_REPLY, (_event: Electron.IpcMainEvent, reply: RpcReply) => {
+  ipcMain.on(RPC_REPLY, (event: Electron.IpcMainEvent, reply: RpcReply) => {
     if (!reply || typeof reply.rpcId !== 'string') return;
     const p = pending.get(reply.rpcId);
-    if (!p) return;
+    if (!p || p.sender !== event.sender) return;
+    if (p.releaseStart && reply.ok && (reply.result as { started?: boolean } | undefined)?.started === true) {
+      captureGate.setRecording(event.sender, true);
+    }
+    p.releaseStart?.();
     clearTimeout(p.timer);
     pending.delete(reply.rpcId);
     if (reply.ok) p.resolve(reply.result);

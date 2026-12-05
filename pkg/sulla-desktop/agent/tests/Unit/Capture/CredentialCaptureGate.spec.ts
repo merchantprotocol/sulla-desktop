@@ -1,0 +1,200 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ScreenshotWorker } from '../../../tools/capture/screenshot';
+import { RecorderStartWorker } from '../../../tools/capture/recorder_start';
+import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
+import { callCaptureStudio, registerCaptureStudioRpc } from '../../../../main/captureStudioRpc';
+import { WebsiteLoginAutofillHandler } from '../../../../main/startup/WebsiteLoginAutofillHandler';
+
+const edge = vi.hoisted(() => ({
+  ipc: null as EventEmitter | null,
+  openStudio: vi.fn(),
+  getSources: vi.fn(),
+  tabs: [] as SyntheticTab[],
+  home: '',
+}));
+
+vi.mock('electron', async() => {
+  edge.ipc = new (await import('node:events')).EventEmitter();
+  return {
+    ipcMain: Object.assign(edge.ipc, { handle: vi.fn() }),
+    webContents: { getAllWebContents: () => edge.tabs },
+    BrowserWindow: { getAllWindows: () => [] },
+    desktopCapturer: { getSources: edge.getSources },
+    screen: { getPrimaryDisplay: () => ({ size: { width: 10, height: 10 } }) },
+  };
+});
+vi.mock('@pkg/window', () => ({ openCaptureStudio: edge.openStudio }));
+vi.mock('@pkg/utils/logging', () => ({ default: { background: { log: vi.fn() }, sulla: { log: vi.fn() } } }));
+vi.mock('@pkg/utils/screenRecordingPermission', () => ({
+  ScreenRecordingPermission: class { blockedReason() { return ''; } },
+}));
+vi.mock('@pkg/agent/utils/sullaPaths', () => ({ resolveSullaHomeDir: () => edge.home }));
+
+class SyntheticTab extends EventEmitter {
+  destroyed = false;
+  isDestroyed() { return this.destroyed; }
+  getURL() { return 'https://example.test/login'; }
+  close() { this.destroyed = true; this.emit('destroyed'); }
+}
+
+class SyntheticRecorder extends SyntheticTab {
+  readonly id = 100;
+  readonly send = vi.fn();
+  register() { edge.ipc!.emit('capture-studio:rpc-register', { sender: this }); }
+  reply(started: boolean) {
+    const { rpcId } = this.send.mock.lastCall![1];
+    edge.ipc!.emit('capture-studio:rpc-reply', { sender: this }, { rpcId, ok: true, result: { started, sessionDir: '/synthetic/recording' } });
+  }
+  stop() { edge.ipc!.emit('capture-studio:recording-state', { sender: this }, { recording: false }); }
+}
+
+const pixels = Buffer.from('synthetic thumbnail');
+const sources = (id = 'screen:0') => [{
+  id, name: 'Synthetic display', thumbnail: { toPNG: () => pixels, getSize: () => ({ width: 10, height: 10 }) },
+}];
+
+function fillTab() {
+  const tab = new SyntheticTab();
+  edge.tabs.push(tab);
+  CredentialFilledDocumentGuard.forWebContents(tab as any).markCredentialFilled();
+  return tab;
+}
+
+const input = { accountId: 'synthetic-account', tabId: 'synthetic-tab', agentId: 'synthetic-agent' };
+const deniedFill = { allowed: false, filled: false, accountNameSafe: false, reason: 'screen_recording_active' };
+
+describe('credential capture interlock', () => {
+  let recorder: SyntheticRecorder;
+
+  beforeAll(() => registerCaptureStudioRpc());
+  beforeEach(() => {
+    edge.home = mkdtempSync(join(tmpdir(), 'credential-capture-spec-'));
+    edge.getSources.mockReset().mockResolvedValue(sources());
+    edge.openStudio.mockReset();
+    recorder = new SyntheticRecorder();
+  });
+  afterEach(() => {
+    recorder.close();
+    edge.tabs = [];
+    rmSync(edge.home, { recursive: true });
+    vi.useRealTimers();
+  });
+
+  it.each(['screen:0', 'window:5'])('refuses %s with a filled tab and captures normally once it closes', async(sourceId) => {
+    edge.getSources.mockResolvedValue(sources(sourceId));
+    const tab = fillTab();
+    const worker = new ScreenshotWorker();
+    expect((await worker['_validatedCall']({ sourceId })).successBoolean).toBe(false);
+    expect(edge.getSources).not.toHaveBeenCalled();
+    tab.close();
+    const result = await worker['_validatedCall']({ sourceId });
+    expect(result.successBoolean).toBe(true);
+    expect(readFileSync((result as any).screenshot.path)).toEqual(pixels);
+  });
+
+  it('drops in-flight pixels even when the filled tab closes before capture returns', async() => {
+    let complete!: (value: ReturnType<typeof sources>) => void;
+    edge.getSources.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const pending = new ScreenshotWorker()['_validatedCall']({});
+    fillTab().close();
+    complete(sources());
+    const result = await pending;
+    expect(result.successBoolean).toBe(false);
+    expect(result).not.toHaveProperty('screenshot');
+    expect(readdirSync(edge.home)).toEqual([]);
+  });
+
+  it('refuses agent recorder start on a tainted tab without opening Capture Studio', async() => {
+    fillTab();
+    expect((await new RecorderStartWorker()['_validatedCall']({ screen: 'auto' })).successBoolean).toBe(false);
+    expect(edge.openStudio).not.toHaveBeenCalled();
+  });
+
+  it('rechecks taint before dispatch if a fill occurs while Capture Studio is opening', async() => {
+    vi.useFakeTimers();
+    const starting = new RecorderStartWorker()['_validatedCall']({ screen: 'auto' });
+    expect(edge.openStudio).toHaveBeenCalledOnce();
+    fillTab();
+    recorder.register();
+    expect((await starting).successBoolean).toBe(false);
+    expect(recorder.send).not.toHaveBeenCalled();
+    await vi.runAllTimersAsync();
+  });
+
+  it('blocks fills during recorder startup and while recording, then resumes them after stop', async() => {
+    recorder.register();
+    const initialize = vi.fn(async() => {});
+    const handler = new WebsiteLoginAutofillHandler(
+      () => ({ initialize, getIntegrationValue: async() => null }),
+      {} as any, () => true,
+    );
+    const starting = new RecorderStartWorker()['_validatedCall']({ screen: 'auto' });
+    expect(recorder.send).toHaveBeenCalledOnce();
+    expect(await handler.handle(input)).toEqual(deniedFill);
+    recorder.reply(true);
+    expect((await starting).successBoolean).toBe(true);
+    expect(await handler.handle(input)).toEqual(deniedFill);
+    expect(initialize).not.toHaveBeenCalled();
+    recorder.stop();
+    expect(await handler.handle(input)).toMatchObject({ reason: 'missing_url' });
+    expect(initialize).toHaveBeenCalledOnce();
+  });
+
+  it('does not send a prepared fill to the page if recording starts during broker work', async() => {
+    recorder.register();
+    const tab = new SyntheticTab();
+    const executeJavaScript = vi.fn()
+      .mockResolvedValueOnce({ kty: 'RSA', alg: 'RSA-OAEP-256', n: 'AQ', e: 'AQAB' })
+      .mockResolvedValue(true);
+    let starting: ReturnType<typeof callCaptureStudio> | undefined;
+    const values: Record<string, string> = { website_url: tab.getURL(), llm_access: 'autofill', agents: JSON.stringify([input.agentId]) };
+    const handler = new WebsiteLoginAutofillHandler(
+      () => ({
+        initialize: async() => {},
+        getIntegrationValue: async(integrationId, property, accountId) => ({ integration_id: integrationId, property, account_id: accountId ?? '', value: values[property] } as any),
+      }),
+      { getWebContents: () => tab as any, executeJavaScript, wakeView: vi.fn() },
+      () => true, undefined,
+      () => ({
+        prepareWebsiteLoginFill: async() => {
+          starting = callCaptureStudio('recorder.start');
+          recorder.reply(true);
+          return { version: 1, encryptedKey: 'AA', iv: 'AA', ciphertext: 'AA', accountNameSafe: true };
+        },
+      }),
+    );
+    expect(await handler.handle(input)).toEqual(deniedFill);
+    await starting;
+    expect(recorder.send).toHaveBeenCalledOnce();
+    // Only page key creation and cleanup ran, not the script that applies the fill.
+    expect(executeJavaScript).toHaveBeenCalledTimes(2);
+    expect(executeJavaScript.mock.lastCall![1]).toMatch(/^delete window/);
+    expect(CredentialFilledDocumentGuard.isTainted(tab as any)).toBe(false);
+  });
+
+  it('does not unblock a fill when a dispatched recorder start times out', async() => {
+    vi.useFakeTimers();
+    recorder.register();
+    const handler = new WebsiteLoginAutofillHandler(
+      () => ({ initialize: async() => {}, getIntegrationValue: async() => null }),
+      {} as any, () => true,
+    );
+    const starting = callCaptureStudio('recorder.start', {}, { timeoutMs: 10 });
+    const timedOut = expect(starting).rejects.toThrow(/timed out/);
+    await vi.advanceTimersByTimeAsync(11);
+    await timedOut;
+    expect(await handler.handle(input)).toEqual(deniedFill);
+    recorder.close();
+    expect(await handler.handle(input)).toMatchObject({ reason: 'missing_url' });
+  });
+});
