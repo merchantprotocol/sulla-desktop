@@ -8,7 +8,7 @@ import { TextDecoder } from 'node:util';
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn() }));
+const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn() }));
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(), wakeView: vi.fn(), getWebContents: vi.fn() }));
 
@@ -29,7 +29,10 @@ vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(
 vi.mock('../../../../vault-broker', () => ({
   usesContainerVaultAuthority: () => true,
   configuredVaultBrokerProvider: {
-    requireConfiguredCredentialBroker: () => ({ integrationMetadata: broker.integrationMetadata }),
+    requireConfiguredCredentialBroker: () => ({
+      integrationMetadata:         broker.integrationMetadata,
+      integrationMetadataForAgent: broker.integrationMetadataForAgent,
+    }),
   },
 }));
 
@@ -202,11 +205,26 @@ function graphMetadata(agentId: string): Record<string, string> {
   return { agentId, wsChannel: agentId, threadId: agentId };
 }
 
+/** The verified broker context chatCompletionsServer issues for every vault tool call in an agent session. */
+let vaultOwnerId = '';
+
+function agentContext(agentId: string): Record<string, string> {
+  return { sub: vaultOwnerId, agent_id: agentId, pod_id: 'desktop:' + agentId, thread_id: agentId };
+}
+
+function agentClaims(agentId: string) {
+  return agentContext(agentId) as unknown as { sub: string; agent_id: string; pod_id: string };
+}
+
 function wire() {
   const host = fixture.authority as unknown as LocalAuthorityHost;
   const accounts = new IntegrationAccountService(host);
+  // Captured while unlocked: a context issued before a lock keeps the owner subject.
+  vaultOwnerId = host.requireKeys().userId;
   broker.integrationMetadata.mockReset().mockImplementation((integrationId: string, accountId?: string) =>
     accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, integrationId, accountId));
+  broker.integrationMetadataForAgent.mockReset().mockImplementation((context: { sub: string; agent_id: string; pod_id: string }, integrationId: string, accountId?: string) =>
+    accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, context, integrationId, accountId));
   return {
     accounts,
     service: new IntegrationService(),
@@ -328,6 +346,7 @@ class TestVaultListWorker extends VaultListWorker {
 
   list(agentId: string) {
     this.setState({ metadata: graphMetadata(agentId) } as any);
+    this.executionContext = agentContext(agentId) as any;
     return (this as any)._validatedCall({});
   }
 }
@@ -356,6 +375,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
     const caller = TabCaller.fromToolState({ metadata });
     tabRegistry.open({ assetId, origin: 'agent', url: this.tabs.currentUrl(), caller });
     this.setState({ metadata } as any);
+    this.executionContext = agentContext(agentId) as any;
     return (this as any)._validatedCall({
       assetId,
       origin: new URL(tabUrl).origin,
@@ -377,10 +397,12 @@ async function agentCredentialViews(agentId: string) {
   const metadata = graphMetadata(agentId);
   const accounts = new ListIntegrationAccountsWorker();
   accounts.setState({ metadata } as any);
+  accounts.executionContext = agentContext(agentId) as any;
   const accountResponse = recorder.record(await (accounts as any)._validatedCall({ account_type: 'website' }));
 
   const secrets = new IntegrationGetCredentialsWorker();
   secrets.setState({ metadata } as any);
+  secrets.executionContext = agentContext(agentId) as any;
   const secretResponse = recorder.record(await (secrets as any)._validatedCall({
     account_type: 'website',
     include_secrets: true,
@@ -453,7 +475,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(humanItems.some(item => item.name === 'Bitwarden imported QA login')).toBe(true);
 
     const wired = wire();
-    const metadata = recorder.record(await wired.accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, 'website', saved.accountId));
+    const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', saved.accountId));
     expect(metadata.accounts).toHaveLength(1);
     expect(metadata.accounts[0]).toMatchObject({
       accountId: saved.accountId,
@@ -481,8 +503,8 @@ describe.sequential('human-created website Login agent access with real vault cr
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
     expect(views.accounts.responseString).toContain(itemName);
     expect(views.accounts.responseString).toContain(saved.accountId);
-    expect(views.secrets.responseString).toContain(itemName);
-    expect(views.secrets.responseString).toContain('[VAULT PROTECTED');
+    // vault/read_secrets never surfaces a human website login (not even masked).
+    expect(views.secrets.responseString).not.toContain(saved.accountId);
     assertNoCredentials(views.accounts);
     assertNoCredentials(views.secrets);
 
@@ -518,7 +540,6 @@ describe.sequential('human-created website Login agent access with real vault cr
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
     expect(views.accounts.responseString).toContain(itemName);
-    expect(views.secrets.responseString).toContain('[VAULT PROTECTED');
     assertNoCredentials(listed);
     assertNoCredentials(fill.toolResponse);
     assertNoCredentials(views.accounts);
@@ -529,8 +550,9 @@ describe.sequential('human-created website Login agent access with real vault cr
     const itemName = 'Human Only-me QA login';
     const saved = await saveLogin(itemName, policy({ mode: 'only_me', level: 'metadata' }));
     const wired = wire();
-    const metadata = recorder.record(await wired.accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, 'website', saved.accountId));
-    expect(metadata.accounts[0]?.properties.llm_access).toBe('none');
+    const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', saved.accountId));
+    // Agent-scoped metadata omits a login the caller may not use, so nothing about it reaches the agent.
+    expect(metadata.accounts.some(account => account.accountId === saved.accountId)).toBe(false);
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
     expect(listed.responseString).not.toContain(itemName);
@@ -616,7 +638,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const itemName = 'Human locked QA login';
     const saved = await saveLogin(itemName, policy());
     const wired = wire();
-    const snapshot = recorder.record(await wired.accounts.integrationMetadata(BROKER_ID, BROKER_TOKEN, 'website'));
+    const snapshot = recorder.record(await wired.accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website'));
     expect(snapshot.accounts.some(account => account.accountId === saved.accountId)).toBe(true);
     assertNoCredentials(snapshot);
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
@@ -627,7 +649,7 @@ describe.sequential('human-created website Login agent access with real vault cr
 
     // The mocked broker transport replays the safe metadata it obtained from the real authority
     // before lock. That lets the real Desktop handler observe the actual locked authority state.
-    broker.integrationMetadata.mockReset().mockImplementation(async(integrationId: string, accountId?: string) => ({
+    broker.integrationMetadataForAgent.mockReset().mockImplementation(async(_context: unknown, integrationId: string, accountId?: string) => ({
       ...snapshot,
       integrationId,
       accounts: accountId
