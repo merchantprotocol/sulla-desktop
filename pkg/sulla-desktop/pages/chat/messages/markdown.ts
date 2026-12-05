@@ -12,6 +12,8 @@
 import DOMPurify from 'dompurify';
 import { marked } from 'marked';
 
+import { TranscriptLinkPolicy } from '../services/TranscriptLinkPolicy';
+
 export function renderMarkdown(markdown: string): string {
   const raw = typeof markdown === 'string' ? markdown : String(markdown || '');
   return sanitizeMarkdownHtml((marked(raw) as string) || '');
@@ -32,10 +34,7 @@ export function sanitizeMarkdownHtml(html: string): string {
   const container = document.createElement('template');
 
   container.innerHTML = sanitized;
-  container.content.querySelectorAll('a[href]').forEach((anchor) => {
-    anchor.setAttribute('target', '_blank');
-    anchor.setAttribute('rel', 'noopener noreferrer');
-  });
+  new TranscriptLinkPolicy().applyTo(container.content);
 
   return container.innerHTML;
 }
