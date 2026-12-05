@@ -82,11 +82,21 @@ export class WebsiteLoginFillService {
         plaintextText = '';
 
         if (humanItem) {
-          const allowedLevel = this.humanWebsiteLoginPolicy.levelForFill(item.agentPolicy, input.agentId?.trim() || 'sulla', input.tabOrigin);
+          const agentId = input.agentId?.trim() ?? '';
+          if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId)) {
+            throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+          }
+          const allowedLevel = this.humanWebsiteLoginPolicy.levelForFillFromCopies(row.agent_policy, item.agentPolicy, agentId, input.tabOrigin);
           const origins = this.websiteLoginMetadata.originsFromItemUris(item.uris);
           if (item.type !== 'login' || (allowedLevel !== 'autofill' && allowedLevel !== 'full') ||
-              !origins.some(origin => this.websiteLoginMetadata.matchesSite(origin, input.tabOrigin))) {
-            throw new LocalVaultError('policy_denied', 403, 'Website login is unavailable');
+              !origins.some(origin => this.websiteLoginMetadata.matchesHumanLoginSite(origin, input.tabOrigin))) {
+            throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
+          }
+          // askFirst has no item-bound one-use approval flow on this endpoint.
+          // Report that only after the caller and destination are otherwise authorized,
+          // so an unauthorized/nonexistent item has the same generic refusal.
+          if (this.humanWebsiteLoginPolicy.parse(row.agent_policy)?.askFirst || item.agentPolicy?.askFirst) {
+            throw new LocalVaultError('approval_required', 428, 'Website login requires one-use owner approval');
           }
         } else {
           if (item.integration?.integrationId !== 'website' || item.integration.accountId !== accountId) {

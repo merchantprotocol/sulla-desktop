@@ -37,7 +37,7 @@ interface VaultAutofillToolResponse extends ToolResponse {
 
 interface WebsiteLoginTargetLookup {
   target: WebsiteLoginTarget | null;
-  reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied';
+  reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied' | 'incomplete';
 }
 
 /**
@@ -89,8 +89,9 @@ export class VaultAutofillWorker extends BaseTool {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const { target, reason } = await this.findTarget(service, input, agentId, assetId);
+      const agentIdentity = this.credentialAccess.attributableAgentIdFrom((this.state as any)?.metadata, this.executionContext);
+      const agentId = agentIdentity ?? this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
+      const { target, reason } = await this.findTarget(service, input, agentId, agentIdentity, assetId);
       if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
 
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
@@ -98,6 +99,7 @@ export class VaultAutofillWorker extends BaseTool {
         humanItem:            target.humanItem,
         tabId:                assetId,
         agentId,
+        executionContext: this.executionContext,
         origin:               target.origin,
         displayNameCandidate: target.displayNameCandidate,
       });
@@ -110,7 +112,7 @@ export class VaultAutofillWorker extends BaseTool {
     }
   }
 
-  private async findTarget(service: WebsiteLoginService, input: any, agentId: string, tabId: string): Promise<WebsiteLoginTargetLookup> {
+  private async findTarget(service: WebsiteLoginService, input: any, agentId: string, agentIdentity: string | null, tabId: string): Promise<WebsiteLoginTargetLookup> {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
@@ -121,29 +123,53 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
     if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
 
-    const accounts = await service.getAccounts('website', { strict: true });
+    const accounts = await service.getAccounts('website', { strict: true, agentContext: this.executionContext });
     let missingUrl = false;
     let originMismatch = false;
     let notAllowed = false;
+    let hiddenHumanSelected = false;
     let firstAllowedTarget: WebsiteLoginTarget | null = null;
     let callerOnlyTarget: WebsiteLoginTarget | null = null;
     for (const account of accounts) {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
-      const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true });
       const humanLogin = account.humanItem === true;
-      let savedSites = [urlValue?.value].filter((value): value is string => Boolean(value));
+      if (humanLogin && !agentIdentity) {
+        if (requestedAccountId) hiddenHumanSelected = true;
+        continue;
+      }
       let humanPolicyValue: string | undefined;
       if (humanLogin) {
+        const policy = await service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true, agentContext: this.executionContext });
+        humanPolicyValue = policy?.value;
+        const policyObject = this.humanWebsiteLoginPolicy.parse(humanPolicyValue);
+        const level = this.humanWebsiteLoginPolicy.levelForListing(humanPolicyValue, agentId);
+        if (!policyObject || policyObject.askFirst || (level !== 'autofill' && level !== 'full')) {
+          if (requestedAccountId) hiddenHumanSelected = true;
+          continue;
+        }
+      }
+      // Apply caller policy before surfacing an incomplete credential result;
+      // an unauthorized handle must remain indistinguishable from a missing one.
+      if (humanLogin && !account.connected) {
+        if (requestedAccountId) return { target: null, reason: 'incomplete' };
+        continue;
+      }
+      const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true, agentContext: this.executionContext });
+      let savedSites = [urlValue?.value].filter((value): value is string => Boolean(value));
+      if (humanLogin) {
         const [websiteUrls, policy] = await Promise.all([
-          service.getIntegrationValue('website', 'website_urls', account.account_id, { strict: true }),
-          service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true }),
+          service.getIntegrationValue('website', 'website_urls', account.account_id, { strict: true, agentContext: this.executionContext }),
+          service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true, agentContext: this.executionContext }),
         ]);
         const origins = this.websiteLoginMetadata.originsFromMetadata(websiteUrls?.value);
         if (websiteUrls) savedSites = origins;
         humanPolicyValue = policy?.value;
       }
-      const matchingSite = savedSites.find(site => !requestedSite || this.websiteLoginMetadata.matchesSite(site, requestedSite));
+      const matches = (site: string, target: unknown) => humanLogin
+        ? this.websiteLoginMetadata.matchesHumanLoginSite(site, target)
+        : this.websiteLoginMetadata.matchesSite(site, target);
+      const matchingSite = savedSites.find(site => !requestedSite || matches(site, requestedSite));
       if (!matchingSite) {
         if (!savedSites.length) {
           missingUrl = true;
@@ -162,8 +188,9 @@ export class VaultAutofillWorker extends BaseTool {
       let callerOnly = false;
       if (humanLogin) {
         const policyHost = requestedSite ?? tabUrl;
+        const policyObject = this.humanWebsiteLoginPolicy.parse(humanPolicyValue);
         const level = this.humanWebsiteLoginPolicy.levelForFill(humanPolicyValue, agentId, policyHost);
-        if (level !== 'autofill' && level !== 'full') continue;
+        if (!policyObject || policyObject.askFirst || (level !== 'autofill' && level !== 'full')) continue;
       } else if (!requestedAccountId) {
         const access = await this.autofillAccess(service, account.account_id, agentId);
         if (!access.allowed) {
@@ -190,13 +217,13 @@ export class VaultAutofillWorker extends BaseTool {
     }
 
     if (callerOnlyTarget || firstAllowedTarget) return { target: callerOnlyTarget ?? firstAllowedTarget };
-    return { target: null, reason: notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
+    return { target: null, reason: hiddenHumanSelected ? 'not_found' : notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
   }
 
   /** Same metadata rule the fill handler enforces; a read failure propagates and fails closed. */
   private async autofillAccess(service: WebsiteLoginService, accountId: string, agentId: string): Promise<{ allowed: boolean; callerOnly: boolean }> {
-    const access = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
-    const agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
+    const access = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true, agentContext: this.executionContext });
+    const agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true, agentContext: this.executionContext });
     const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
     const level = this.credentialAccess.levelFor({
       storedLevel: agents === null ? 'none' : access?.value,

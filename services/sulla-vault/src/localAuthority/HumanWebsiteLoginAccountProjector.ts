@@ -7,31 +7,39 @@ import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 import type { BrokerIntegrationMetadataResponse } from '../contracts.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
+import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /** Projects a personal human Login into only the metadata needed for website routing. */
 export class HumanWebsiteLoginAccountProjector {
-  constructor(private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata()) {}
+  constructor(
+    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
+  ) {}
 
   project(
     item: ItemRow,
     plaintext: VaultItemPlaintext,
     activeAccountId?: string,
+    requestingAgentId?: string,
   ): BrokerIntegrationMetadataResponse['accounts'][number] | null {
     const accountId = this.websiteLoginMetadata.accountIdForHumanItem(item.id);
     const origins = this.websiteLoginMetadata.originsFromItemUris(plaintext.uris);
     if (!accountId || !origins.length) return null;
 
-    const policy = plaintext.agentPolicy;
+    const policy = requestingAgentId
+      ? this.humanWebsiteLoginPolicy.scopedPolicyFromCopies(item.agent_policy, plaintext.agentPolicy, requestingAgentId)
+      : null;
+    if (requestingAgentId && !policy) return null;
     const username = BrokerCredentialFields.credentialField(plaintext, 'username') ?? '';
     const password = BrokerCredentialFields.credentialField(plaintext, 'password') ?? '';
     const properties: Record<string, string> = {
       account_label: this.safeLabel(plaintext.name, plaintext, accountId),
       website_url: origins[0],
       website_urls: JSON.stringify(origins),
-      agent_policy: JSON.stringify(policy ?? null),
-      llm_access: policy?.mode === 'agents' ? String(policy.level) : 'none',
-      agents: Array.isArray(policy?.agents) ? JSON.stringify(policy.agents) : 'null',
+      agent_policy: policy ? JSON.stringify(policy) : 'null',
+      llm_access: policy ? String(policy.level) : 'none',
+      agents: policy ? JSON.stringify(policy.agents) : 'null',
     };
     return {
       accountId,
@@ -46,18 +54,19 @@ export class HumanWebsiteLoginAccountProjector {
   }
 
   private safeLabel(value: unknown, item: VaultItemPlaintext, accountId: string): string {
-    const label = typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120) : '';
-    const normalized = label.toLowerCase();
+    const untruncatedLabel = typeof value === 'string' ? value.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim() : '';
+    const normalized = untruncatedLabel.toLowerCase();
     const sensitiveValues = [
       BrokerCredentialFields.credentialField(item, 'username'),
       BrokerCredentialFields.credentialField(item, 'password'),
+      ...(item.passwordHistory ?? []).map(entry => entry.password),
       item.totp,
       item.notes,
       ...(item.fields ?? []).map(field => field.value),
       ...(item.customFields ?? []).map(field => field.value),
     ].filter((secret): secret is string => typeof secret === 'string' && !!secret.trim());
-    if (!label || normalized === accountId.toLowerCase() || label.includes('@') ||
+    if (!untruncatedLabel || normalized === accountId.toLowerCase() || untruncatedLabel.includes('@') ||
         sensitiveValues.some(secret => normalized.includes(secret.trim().toLowerCase()))) return 'Website login';
-    return label;
+    return untruncatedLabel.slice(0, 120);
   }
 }

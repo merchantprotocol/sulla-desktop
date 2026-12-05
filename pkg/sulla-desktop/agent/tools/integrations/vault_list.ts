@@ -34,16 +34,16 @@ export class VaultListWorker extends BaseTool {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const accounts = await service.getAccounts('website', { strict: true });
+      const accounts = await service.getAccounts('website', { strict: true, agentContext: this.executionContext });
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const visibleHumanAccounts = await this.websiteAccounts.visibleHumanWebsiteAccounts(service, accounts, agentId);
+      const visibleHumanAccounts = await this.websiteAccounts.visibleHumanWebsiteAccounts(service, accounts, agentId, this.executionContext);
       const visibleHumanAccountIds = new Set(visibleHumanAccounts.map(account => account.account_id));
       const eligibleAccounts = accounts.filter(account =>
         !this.websiteAccounts.isHumanWebsiteLogin('website', account) || visibleHumanAccountIds.has(account.account_id));
       const visibleAccounts: Array<{ accountId: string | undefined; name: string; origin: string }> = [];
 
       for (const acct of eligibleAccounts) {
-        const formValues = await service.getFormValues('website', acct.account_id, { strict: true });
+        const formValues = await service.getFormValues('website', acct.account_id, { strict: true, agentContext: this.executionContext });
         const storedValues: Record<string, string> = {};
         for (const fv of formValues) {
           storedValues[fv.property] = fv.value;

@@ -59,7 +59,7 @@ export class BrokerItemRoutes {
         identity.token,
         requiredObject(body.claims, 'claims') as unknown as BrokerClaims,
         requiredString(request.params.integrationId, 'integrationId'),
-        requiredString(body.accountId, 'accountId'),
+        typeof body.accountId === 'string' ? body.accountId : undefined,
       ));
     });
     app.post('/v1/broker/website-login/fill-action', async(request, response) => {

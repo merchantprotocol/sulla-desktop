@@ -17,6 +17,7 @@ import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from './ClerkAuthority.js';
 import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountProjector.js';
+import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
 /**
@@ -29,6 +30,7 @@ export class IntegrationAccountService {
     private readonly host: LocalAuthorityHost,
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly humanWebsiteLoginProjector: HumanWebsiteLoginAccountProjector = new HumanWebsiteLoginAccountProjector(websiteLoginMetadata),
+    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
   ) {}
 
   /** Narrow backup-only egress: personal items, fixed field allowlist, and a bound destination. */
@@ -56,17 +58,18 @@ export class IntegrationAccountService {
     return this.readIntegrationMetadata(integrationId, accountFilter);
   }
 
-  /** Agent-only Clerk metadata read bound to the verified Desktop context and persisted allow list. */
+  /** Caller-scoped integration metadata read bound to the verified Desktop agent context. */
   async integrationMetadataForAgent(
     callerId: string,
     token: string | undefined,
     claims: BrokerClaims,
     integrationId: string,
-    accountId: string,
+    accountId?: string,
   ): Promise<import('../contracts.js').BrokerIntegrationMetadataResponse> {
     this.host.requireBrokerIdentity(callerId, token);
-    if (integrationId !== 'clerk' || accountId !== 'default') {
-      throw new LocalVaultError('invalid_operation', 400, 'Agent metadata is available only for the Clerk default account.');
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
+        (accountId !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(accountId))) {
+      throw new LocalVaultError('invalid_operation', 400, 'Agent metadata reference is invalid.');
     }
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
@@ -108,22 +111,31 @@ export class IntegrationAccountService {
     // Without a chosen default, never fall back to a website login limited to named agents (for
     // example one an agent saved for itself): every caller of the default would see it as theirs.
     const fallbackIds = decrypted
-      .filter(({ item, plaintext }) => typeof item.integration_ref === 'string' && !this.restrictedWebsiteLogin(integrationId, plaintext))
+      .filter(({ item, plaintext }) => typeof item.integration_ref === 'string' && !this.restrictedWebsiteLogin(integrationId, plaintext) &&
+        !(integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(item.integration_ref.slice(integrationId.length + 1))))
       .map(({ item }) => item.integration_ref!.slice(integrationId.length + 1));
-    const activeAccountId = configuredActive && availableIds.includes(configuredActive)
+    const activeAccountId = configuredActive && availableIds.includes(configuredActive) &&
+      !(integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(configuredActive))
       ? configuredActive
       : fallbackIds[0];
     const accountEntries = await Promise.all(decrypted.map(async({ item, plaintext }) => {
       const humanLogin = integrationId === 'website' && item.integration_ref === null &&
         item.collection_id === null && item.item_type === 'login';
       if (humanLogin) {
+        // Generic integration metadata is shared with settings and older
+        // callers; it must never carry unscoped human item metadata to tools.
+        if (!requestingAgentId) return null;
         const accountId = this.websiteLoginMetadata.accountIdForHumanItem(item.id);
-        // Preserve an older/custom agent website account if it already occupies this reserved handle.
         if (!accountId || availableIds.includes(accountId)) return null;
-        return this.humanWebsiteLoginProjector.project(item, plaintext, activeAccountId) ?? null;
+        const listLevel = this.humanWebsiteLoginPolicy.levelForListingFromCopies(item.agent_policy, plaintext.agentPolicy, requestingAgentId);
+        if ((listLevel !== 'autofill' && listLevel !== 'full') ||
+            this.humanWebsiteLoginPolicy.parse(item.agent_policy)?.askFirst ||
+            this.humanWebsiteLoginPolicy.parse(plaintext.agentPolicy)?.askFirst) return null;
+        return this.humanWebsiteLoginProjector.project(item, plaintext, activeAccountId, requestingAgentId) ?? null;
       }
       const accountId = typeof item.integration_ref === 'string' ? item.integration_ref.slice(integrationId.length + 1) : null;
       if (!accountId) return null;
+      if (integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(accountId)) return null;
       if (!item.integration_ref) return null;
       const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
       if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&

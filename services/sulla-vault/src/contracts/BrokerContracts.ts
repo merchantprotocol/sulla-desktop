@@ -118,7 +118,7 @@ export interface BrokerIntegrationMetadataResponse {
 /** Agent-mode, caller-bound metadata read; Desktop supplies claims only after session verification. */
 export interface BrokerAgentIntegrationMetadataRequest {
   claims: BrokerClaims;
-  accountId: string;
+  accountId?: string;
 }
 
 /**

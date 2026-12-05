@@ -11,6 +11,8 @@ import { normalizeVaultCredentialValues, type VaultCredentialReadResult } from '
 import { usesContainerVaultAuthority, type BrokerIntegrationMetadataResponse, configuredVaultBrokerProvider } from '../../vault-broker';
 import { IntegrationValueModel } from '../database/models/IntegrationValueModel';
 import { getSelectBoxProvider, type SelectOption } from '../integrations/select_box';
+import type { ToolExecutionContext } from '../tools/executionContext';
+import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 
 const DEFAULT_ACCOUNT_ID = 'default';
 const INTEGRATION_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
@@ -53,6 +55,8 @@ export interface IntegrationAccount {
   connected_at?:  Date;
 }
 
+interface MetadataReadOptions { strict?: boolean; agentContext?: ToolExecutionContext }
+
 // Special properties that are not shown in forms
 const SYSTEM_PROPERTIES = ['connection_status', 'connected_at', 'last_sync_at', 'account_label'];
 const LOCAL_METADATA_PROPERTIES = new Set([
@@ -89,6 +93,25 @@ export class IntegrationService {
   private valueCallbacks: IntegrationValueCallback[] = [];
   private readonly activeAccountCache = new Map<string, { accountId: string; expiresAt: number }>();
   private readonly activeAccountInflight = new Map<string, Promise<string>>();
+
+  constructor(private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata()) {}
+
+  private isHumanWebsiteAccount(integrationId: string, accountId: string, humanItem = false): boolean {
+    return integrationId === 'website' && (humanItem || this.websiteLoginMetadata.isHumanItemAccountId(accountId));
+  }
+
+  private implicitAccountId(metadata: BrokerIntegrationMetadataResponse, integrationId: string): string | undefined {
+    const activeAccountId = metadata.activeAccountId;
+    const activeAccount = typeof activeAccountId === 'string'
+      ? metadata.accounts.find(account => account.accountId === activeAccountId)
+      : undefined;
+    if (typeof activeAccountId === 'string' && activeAccountId &&
+        !this.isHumanWebsiteAccount(integrationId, activeAccountId, activeAccount?.humanItem === true)) {
+      return activeAccountId;
+    }
+    return metadata.accounts.find(account => account.humanItem !== true &&
+      !this.isHumanWebsiteAccount(integrationId, account.accountId))?.accountId;
+  }
 
   async initialize(): Promise<void> {
     if (this.initialized) {
@@ -160,13 +183,17 @@ export class IntegrationService {
   private async getLocalMetadata(
     integrationId: string,
     accountId?: string,
+    agentContext?: ToolExecutionContext,
   ): Promise<BrokerIntegrationMetadataResponse> {
     this.validateLocalMetadataIds(integrationId, accountId);
     if (this.isRendererProcess()) {
       const { ipcRenderer } = require('electron');
       return ipcRenderer.invoke('vault:integration-metadata', { integrationId, accountId });
     }
-    return configuredVaultBrokerProvider.requireConfiguredCredentialBroker().integrationMetadata(integrationId, accountId);
+    const broker = configuredVaultBrokerProvider.requireConfiguredCredentialBroker();
+    return agentContext
+      ? broker.integrationMetadataForAgent(agentContext, integrationId, accountId)
+      : broker.integrationMetadata(integrationId, accountId);
   }
 
   private async setLocalActiveAccount(
@@ -184,9 +211,10 @@ export class IntegrationService {
   private async getLocalMetadataForSettings(
     integrationId: string,
     accountId?: string,
+    agentContext?: ToolExecutionContext,
   ): Promise<BrokerIntegrationMetadataResponse | null> {
     try {
-      return await this.getLocalMetadata(integrationId, accountId);
+      return await this.getLocalMetadata(integrationId, accountId, agentContext);
     } catch {
       // Settings/catalog discovery must remain usable before the local vault is
       // configured or unlocked. Never fall back to legacy secret-bearing rows.
@@ -198,21 +226,22 @@ export class IntegrationService {
   // ─── Account management ───────────────────────────────────────────
 
   /** Get the active/default account_id for an integration */
-  async getActiveAccountId(integrationId: string, options: { strict?: boolean } = {}): Promise<string> {
+  async getActiveAccountId(integrationId: string, options: MetadataReadOptions = {}): Promise<string> {
     if (usesContainerVaultAuthority()) {
       if (options.strict) {
-        const metadata = await this.getLocalMetadata(integrationId);
-        const accountId = metadata.activeAccountId ?? metadata.accounts[0]?.accountId;
+        const metadata = await this.getLocalMetadata(integrationId, undefined, options.agentContext);
+        const accountId = this.implicitAccountId(metadata, integrationId);
         if (!accountId) throw new Error(`No local vault account is configured for ${ integrationId }`);
         return accountId;
       }
       const cached = this.activeAccountCache.get(integrationId);
-      if (cached && cached.expiresAt > Date.now()) return cached.accountId;
+      if (cached && cached.expiresAt > Date.now() && !this.isHumanWebsiteAccount(integrationId, cached.accountId)) return cached.accountId;
+      if (cached) this.activeAccountCache.delete(integrationId);
       let pending = this.activeAccountInflight.get(integrationId);
       if (!pending) {
         pending = (async() => {
-          const metadata = await this.getLocalMetadata(integrationId);
-          const accountId = metadata.activeAccountId ?? metadata.accounts[0]?.accountId;
+          const metadata = await this.getLocalMetadata(integrationId, undefined, options.agentContext);
+          const accountId = this.implicitAccountId(metadata, integrationId);
           if (!accountId) throw new Error(`No local vault account is configured for ${ integrationId }`);
           this.activeAccountCache.set(integrationId, { accountId, expiresAt: Date.now() + 60_000 });
           return accountId;
@@ -283,11 +312,11 @@ export class IntegrationService {
    * vault reads as no accounts. `strict` lets execution tell an unavailable vault apart from a
    * missing or disconnected account (same metadata read as isAnyAccountConnected).
    */
-  async getAccounts(integrationId: string, options: { strict?: boolean } = {}): Promise<IntegrationAccount[]> {
+  async getAccounts(integrationId: string, options: MetadataReadOptions = {}): Promise<IntegrationAccount[]> {
     if (usesContainerVaultAuthority()) {
       const metadata = options.strict
-        ? await this.getLocalMetadata(integrationId)
-        : await this.getLocalMetadataForSettings(integrationId);
+        ? await this.getLocalMetadata(integrationId, undefined, options.agentContext)
+        : await this.getLocalMetadataForSettings(integrationId, undefined, options.agentContext);
       if (!metadata) {
         if (options.strict) throw new Error('Local vault metadata response is unavailable');
         return [];
@@ -472,10 +501,10 @@ export class IntegrationService {
     }
   }
 
-  async getConnectionStatus(integrationId: string, accountId?: string): Promise<IntegrationConnectionStatus> {
+  async getConnectionStatus(integrationId: string, accountId?: string, options: MetadataReadOptions = {}): Promise<IntegrationConnectionStatus> {
     if (usesContainerVaultAuthority()) {
-      const metadata = await this.getLocalMetadataForSettings(integrationId, accountId);
-      const acctId = accountId || metadata?.activeAccountId || metadata?.accounts[0]?.accountId || DEFAULT_ACCOUNT_ID;
+      const metadata = await this.getLocalMetadataForSettings(integrationId, accountId, options.agentContext);
+      const acctId = accountId || (metadata ? this.implicitAccountId(metadata, integrationId) : undefined) || DEFAULT_ACCOUNT_ID;
       const account = metadata?.accounts.find(candidate => candidate.accountId === acctId);
       return {
         integration_id: integrationId,
@@ -502,11 +531,11 @@ export class IntegrationService {
   }
 
   /** Check if ANY account for this integration is connected */
-  async isAnyAccountConnected(integrationId: string): Promise<boolean> {
+  async isAnyAccountConnected(integrationId: string, options: MetadataReadOptions = {}): Promise<boolean> {
     if (usesContainerVaultAuthority()) {
       // Execution must distinguish an unavailable vault from a disconnected account.
       // getAccounts() is a settings helper that deliberately swallows metadata errors.
-      const metadata = await this.getLocalMetadata(integrationId);
+      const metadata = await this.getLocalMetadata(integrationId, undefined, options.agentContext);
       return metadata.accounts.some(account => account.connected);
     }
     return IntegrationValueModel.existsWithPropertyValue(integrationId, 'connection_status', 'true');
@@ -549,7 +578,7 @@ export class IntegrationService {
   // ─── Form values (account-aware) ─────────────────────────────────
 
   /** Get form values for the active account (or a specific account) */
-  async getFormValues(integrationId: string, accountId?: string, options: { strict?: boolean } = {}): Promise<IntegrationValue[]> {
+  async getFormValues(integrationId: string, accountId?: string, options: MetadataReadOptions = {}): Promise<IntegrationValue[]> {
     if (usesContainerVaultAuthority()) {
       // Compatibility callers may still ask for "form" values while building
       // provider clients. Return only routing-safe metadata; credential fields
@@ -568,11 +597,11 @@ export class IntegrationService {
    * Read the non-secret configuration needed to select and route an integration.
    * Default stays usable when the vault is down. `strict` propagates that fault.
    */
-  async getMetadataValues(integrationId: string, accountId?: string, options: { strict?: boolean } = {}): Promise<IntegrationValue[]> {
+  async getMetadataValues(integrationId: string, accountId?: string, options: MetadataReadOptions = {}): Promise<IntegrationValue[]> {
     if (usesContainerVaultAuthority()) {
       const metadata = options.strict
-        ? await this.getLocalMetadata(integrationId, accountId)
-        : await this.getLocalMetadataForSettings(integrationId, accountId);
+        ? await this.getLocalMetadata(integrationId, accountId, options.agentContext)
+        : await this.getLocalMetadataForSettings(integrationId, accountId, options.agentContext);
       if (!metadata) {
         if (options.strict) throw new Error('Local vault metadata response is unavailable');
         return [];
@@ -581,7 +610,7 @@ export class IntegrationService {
         if (options.strict) throw new Error('Local vault metadata response is invalid');
         return [];
       }
-      const acctId = accountId || metadata.activeAccountId || metadata.accounts[0]?.accountId;
+      const acctId = accountId || this.implicitAccountId(metadata, integrationId);
       if (typeof acctId !== 'string' || !acctId) {
         if (options.strict) throw new Error('Local vault metadata account is unavailable');
         return [];
@@ -661,7 +690,7 @@ export class IntegrationService {
     integrationId: string,
     property: string,
     accountId?: string,
-    options: { strict?: boolean } = {},
+    options: MetadataReadOptions = {},
   ): Promise<IntegrationValue | null> {
     if (usesContainerVaultAuthority()) {
       const isHumanWebsiteMetadata = integrationId === 'website' && options.strict === true &&
