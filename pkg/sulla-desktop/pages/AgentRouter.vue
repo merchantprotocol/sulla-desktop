@@ -18,6 +18,7 @@
         class="agent-router-rail"
         :active="activeTabMode"
         :active-sub-tab="activeSubTab"
+        :active-tab-key="route.path"
         :bookmarks-open="bookmarksOpen"
         :chat-files-open="chatFilesOpen"
         :rail-apps="railApps"

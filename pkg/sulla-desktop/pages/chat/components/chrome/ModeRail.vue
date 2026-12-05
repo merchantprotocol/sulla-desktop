@@ -38,6 +38,8 @@
           :data-noir-tooltip="item.mode === 'decide' && pending.length ? `Decide · ${pending.length} waiting` : (item.tooltip ?? item.label)"
           :aria-label="item.label"
           :aria-current="isActive(item, idx) ? 'page' : undefined"
+          @pointerenter="showTooltip($event)"
+          @pointerleave="hideTooltip"
           @click="$emit('set-mode', item.mode, item.subTab)"
         >
           <span
@@ -67,6 +69,8 @@
           :data-tooltip="item.tooltip"
           :data-noir-tooltip="item.tooltip"
           :aria-label="item.tooltip"
+          @pointerenter="showTooltip($event)"
+          @pointerleave="hideTooltip"
           @click="$emit('open-extension', item)"
           @contextmenu.prevent="openExtensionMenu($event, item)"
         >
@@ -88,6 +92,8 @@
           :data-tooltip="app.tooltip"
           :data-noir-tooltip="app.tooltip"
           :aria-label="app.tooltip"
+          @pointerenter="showTooltip($event)"
+          @pointerleave="hideTooltip"
           @click="$emit('open-rail-app', app.slug)"
         >
           <span
@@ -116,6 +122,8 @@
         data-tooltip="File Explorer"
         aria-label="File Explorer"
         :aria-pressed="chatFilesOpen"
+        @pointerenter="showTooltip($event)"
+        @pointerleave="hideTooltip"
         @click="$emit('toggle-chat-files')"
       >
         <span class="icon">
@@ -135,6 +143,8 @@
         data-tooltip="Bookmarks (⌘⇧B)"
         aria-label="Bookmarks"
         :aria-pressed="bookmarksOpen"
+        @pointerenter="showTooltip($event)"
+        @pointerleave="hideTooltip"
         @click="$emit('toggle-bookmarks')"
       >
         <span class="icon">
@@ -154,6 +164,8 @@
         :data-tooltip="expanded ? 'Collapse rail' : 'Expand rail'"
         :aria-label="expanded ? 'Collapse mode rail' : 'Expand mode rail'"
         :aria-expanded="expanded"
+        @pointerenter="showTooltip($event)"
+        @pointerleave="hideTooltip"
         @click="toggleExpanded"
       >
         <span class="icon expand-icon">
@@ -179,11 +191,13 @@
 
 <script setup lang="ts">
 import DOMPurify from 'dompurify';
+import { ipcRenderer } from 'electron';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { useDecisions } from '@pkg/composables/useDecisions';
 
 import type { ComponentPublicInstance, CSSProperties } from 'vue';
+import type { ModeRailTooltipRequest, ModeRailTooltipStyle } from '@pkg/shared/ModeRailTooltip';
 
 const EXPANDED_STORAGE_KEY = 'sulla:mode-rail-expanded';
 
@@ -191,6 +205,7 @@ const { pending } = useDecisions();
 const props = defineProps<{
   active?:        string;
   activeSubTab?:  string;
+  activeTabKey?:  string;
   bookmarksOpen?: boolean;
   chatFilesOpen?: boolean;
   railApps?:      RecipeRailApp[];
@@ -236,6 +251,7 @@ const indicatorTop = ref(0);
 const indicatorHeight = ref(40);
 const indicatorVisible = ref(false);
 let resizeObserver: ResizeObserver | undefined;
+let nativeTooltipRequestId: string | undefined;
 
 const indicatorStyle = computed<CSSProperties>(() => ({
   height:    `${ indicatorHeight.value }px`,
@@ -301,6 +317,7 @@ function scheduleIndicatorUpdate(): void {
 }
 
 function toggleExpanded(): void {
+  hideTooltip();
   expanded.value = !expanded.value;
   try {
     window.localStorage.setItem(EXPANDED_STORAGE_KEY, String(expanded.value));
@@ -310,11 +327,80 @@ function toggleExpanded(): void {
   scheduleIndicatorUpdate();
 }
 
-watch(() => [props.active, props.activeSubTab], scheduleIndicatorUpdate, { flush: 'post' });
+function showTooltip(event: PointerEvent): void {
+  if (props.active !== 'browser' || expanded.value || event.pointerType === 'touch') return;
+  const button = event.currentTarget;
+
+  if (!(button instanceof HTMLButtonElement)) return;
+  const text = button.dataset.noirTooltip || button.dataset.tooltip || button.getAttribute('aria-label') || '';
+
+  if (!text) return;
+  hideTooltip();
+
+  const rect = button.getBoundingClientRect();
+  const pseudo = getComputedStyle(button, '::after');
+  const style: ModeRailTooltipStyle = {
+    color:                 pseudo.color,
+    backgroundColor:       pseudo.backgroundColor,
+    borderColor:           pseudo.borderTopColor,
+    borderRadius:          pseudo.borderTopLeftRadius,
+    boxShadow:             pseudo.boxShadow,
+    font:                  pseudo.font,
+    letterSpacing:         pseudo.letterSpacing,
+    padding:               pseudo.padding,
+    transition:            pseudo.transition,
+    transitionDelay:       pseudo.transitionDelay,
+  };
+  const dimensions = measureTooltip(text, pseudo, style);
+  const requestId = crypto.randomUUID();
+  const request: ModeRailTooltipRequest = {
+    requestId,
+    text,
+    anchor: { x: rect.right + 10, centerY: rect.top + rect.height / 2 },
+    ...dimensions,
+    style,
+  };
+
+  nativeTooltipRequestId = requestId;
+  ipcRenderer.send('mode-rail-tooltip:show', request);
+}
+
+function hideTooltip(): void {
+  if (!nativeTooltipRequestId) return;
+  ipcRenderer.send('mode-rail-tooltip:hide', nativeTooltipRequestId);
+  nativeTooltipRequestId = undefined;
+}
+
+function measureTooltip(text: string, style: CSSStyleDeclaration, tooltipStyle: ModeRailTooltipStyle): Pick<ModeRailTooltipRequest, 'width' | 'height'> {
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  const fontSize = numericCssLength(style.fontSize, 11);
+  const measuredText = context ? (context.font = tooltipStyle.font, context.measureText(text).width) : text.length * fontSize * 0.65;
+  const letterSpacing = numericCssLength(style.letterSpacing, 0);
+  const width = measuredText + Math.max(text.length - 1, 0) * letterSpacing
+    + numericCssLength(style.paddingLeft, 10) + numericCssLength(style.paddingRight, 10)
+    + numericCssLength(style.borderLeftWidth, 1) + numericCssLength(style.borderRightWidth, 1);
+  const height = fontSize * 1.2 + numericCssLength(style.paddingTop, 5) + numericCssLength(style.paddingBottom, 5)
+    + numericCssLength(style.borderTopWidth, 1) + numericCssLength(style.borderBottomWidth, 1);
+
+  return { width: Math.ceil(width), height: Math.ceil(height) };
+}
+
+function numericCssLength(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseFloat(value ?? '');
+
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+watch(() => [props.active, props.activeSubTab, props.activeTabKey, expanded.value], () => {
+  hideTooltip();
+  scheduleIndicatorUpdate();
+}, { flush: 'post' });
 
 onMounted(() => {
   scheduleIndicatorUpdate();
   window.addEventListener('resize', scheduleIndicatorUpdate);
+  window.addEventListener('blur', hideTooltip);
   if (typeof ResizeObserver !== 'undefined' && rail.value) {
     resizeObserver = new ResizeObserver(scheduleIndicatorUpdate);
     resizeObserver.observe(rail.value);
@@ -322,7 +408,9 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  hideTooltip();
   window.removeEventListener('resize', scheduleIndicatorUpdate);
+  window.removeEventListener('blur', hideTooltip);
   resizeObserver?.disconnect();
 });
 

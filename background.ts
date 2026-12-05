@@ -45,6 +45,7 @@ import * as threatProxy from '@pkg/main/threat-proxy';
 import { registerCaptureStudioTracking } from '@pkg/main/captureStudioTracking';
 import { registerMoreMenuIpc } from '@pkg/main/moreMenuWindow';
 import { registerTabContextMenuIpc } from '@pkg/main/tabContextMenuWindow';
+import { registerModeRailTooltipIpc } from '@pkg/main/modeRailTooltipWindow';
 import { registerTeleprompterIpc } from '@pkg/main/teleprompterWindow';
 import { registerCaptureStudioRpc } from '@pkg/main/captureStudioRpc';
 import { registerTeleprompterTrackingIpc } from '@pkg/main/teleprompterTracking';
@@ -866,8 +867,9 @@ async function initUI() {
     registerTeleprompterIpc();
     registerTeleprompterTrackingIpc();
     registerTabContextMenuIpc();
+    registerModeRailTooltipIpc();
     registerMoreMenuIpc();
-    console.log('[Capture Studio] Tracking + RPC + Teleprompter + TabContextMenu + MoreMenu IPC registered');
+    console.log('[Capture Studio] Tracking + RPC + Teleprompter + TabContextMenu + ModeRailTooltip + MoreMenu IPC registered');
   } catch (err) {
     console.error('[Audio Driver] Failed to initialize:', err);
   }
