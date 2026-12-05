@@ -74,6 +74,7 @@ export function buildCronExpression(config: Record<string, unknown>): string | n
   switch (freq) {
   case 'every-minutes': {
     const interval = Number(config.intervalMinutes ?? 15);
+    if (interval === 240) return '0 */4 * * *';
     if (interval <= 0 || interval > 59) return null;
 
     return `*/${ interval } * * * *`;
@@ -334,7 +335,11 @@ export class WorkflowSchedulerService {
     const cronExpression = buildCronExpression(config);
 
     if (!cronExpression) {
-      console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — could not build cron from config`);
+      const interval = Number(config.intervalMinutes ?? 15);
+      const diagnostic = config.frequency === 'every-minutes' && (!Number.isFinite(interval) || interval <= 0 || interval > 59)
+        ? 'intervalMinutes must be a whole number from 1 to 59 or exactly 240'
+        : 'could not build cron from config';
+      console.warn(`[WorkflowSchedulerService] Skipping schedule trigger "${ node.data?.label ?? node.id }" in "${ workflowName }" — ${ diagnostic }`);
       return false;
     }
 
