@@ -336,9 +336,8 @@ mainEvent.on('settings-update', (settings: Settings) => {
 
     return;
   }
-  if ((state === State.CONFIGURED || state === State.CHECKED) && !checkSchedule.isScheduled) {
-    // The setting was off when the updater was configured, or was turned
-    // off and back on: start the periodic checks now.
+  if ((state === State.CONFIGURED || state === State.CHECKED || state === State.ERROR) && !checkSchedule.isScheduled) {
+    // Resume after the setting was off or a prior check failed.
     state = State.CHECKED;
     doInitialUpdateCheck().catch((err) => {
       console.error('Automatic update check failed:', err);

@@ -6,6 +6,7 @@ const updaterHarness = vi.hoisted(() => ({
   instances: [] as Array<{ emit: (event: string, ...args: unknown[]) => boolean }>,
   checkForUpdates: vi.fn(),
   resolveCheck: undefined as ((result: unknown) => void) | undefined,
+  settingsEvents: undefined as { emit: (event: string, ...args: unknown[]) => boolean } | undefined,
 }));
 const timerHarness = vi.hoisted(() => ({
   entries: [] as Array<{ callback: () => unknown; delay: number; active: boolean }>,
@@ -94,8 +95,11 @@ vi.mock('./macSelfInstall', () => ({
 
 vi.mock('@pkg/main/mainEvents', async() => {
   const { EventEmitter: NodeEventEmitter } = await import('node:events');
+  const emitter = new NodeEventEmitter();
 
-  return { default: new NodeEventEmitter() };
+  updaterHarness.settingsEvents = emitter as unknown as { emit: (event: string, ...args: unknown[]) => boolean };
+
+  return { default: emitter };
 });
 
 vi.mock('@pkg/main/restartCoordinator', () => ({
@@ -120,6 +124,7 @@ describe('updater retry control flow', () => {
     updaterHarness.instances.length = 0;
     updaterHarness.checkForUpdates.mockReset().mockResolvedValue({ updateInfo: { version: '2.0.0' } });
     updaterHarness.resolveCheck = undefined;
+    updaterHarness.settingsEvents = undefined;
     timerHarness.entries.length = 0;
 
     const updaterModule = await import('./index');
@@ -235,5 +240,42 @@ describe('updater retry control flow', () => {
     await retryTimer!.callback();
 
     expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
+  });
+
+  // risk: update availability — turning automatic updates off must not strand a startup failure in ERROR when the user re-enables checks.
+  it('restarts checks through the settings-update handler after a failed check is disabled and re-enabled', async() => {
+    updaterHarness.checkForUpdates.mockRejectedValueOnce(new Error('temporary feed failure'));
+
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    await Promise.resolve();
+    expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(1);
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(1);
+
+    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: false } } });
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
+
+    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: true } } });
+    await Promise.resolve();
+
+    expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(1);
+  });
+
+  // risk: update recovery — disabling and re-enabling auto-checks after a download error must start the next check.
+  it('restarts checks after a failed download is disabled and re-enabled', async() => {
+    await expect(setupUpdate!(true)).resolves.toBe(false);
+    const updater = updaterHarness.instances[0];
+
+    expect(updater).toBeDefined();
+    updater!.emit('download-progress', { percent: 25, bytesPerSecond: 100, transferred: 25, total: 100 });
+    updater!.emit('error', new Error('temporary download failure'));
+    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: false } } });
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(0);
+
+    updaterHarness.settingsEvents!.emit('settings-update', { application: { updater: { enabled: true } } });
+    await Promise.resolve();
+
+    expect(updaterHarness.checkForUpdates).toHaveBeenCalledTimes(2);
+    expect(timerHarness.entries.filter(timer => timer.active)).toHaveLength(1);
   });
 });
