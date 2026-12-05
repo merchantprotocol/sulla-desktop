@@ -9,6 +9,7 @@ const fakes = vi.hoisted(() => ({
   appendCheckin: vi.fn(),
   publish: vi.fn(),
   touch: vi.fn(),
+  notifyPresentationChange: vi.fn(),
   itemsForTask: vi.fn(),
 }));
 
@@ -18,7 +19,7 @@ vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({
 vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({
   agentJobProvider: {
     blockerDecisions: { publish: fakes.publish },
-    states: { touch: fakes.touch },
+    states: { touch: fakes.touch, notifyPresentationChange: fakes.notifyPresentationChange },
     reviewItems: { itemsForTask: fakes.itemsForTask },
   },
 }));
@@ -59,7 +60,8 @@ describe('ReportProgressWorker blocker publication', () => {
     expect(returned).toBe(false);
     release();
     await expect(resultPromise).resolves.toMatchObject({ successBoolean: true });
-    expect(fakes.touch).toHaveBeenCalledOnce();
+    expect(fakes.notifyPresentationChange).toHaveBeenCalledOnce();
+    expect(fakes.touch).not.toHaveBeenCalled();
   });
 
   it('does not claim success when decision persistence fails', async() => {
@@ -70,6 +72,7 @@ describe('ReportProgressWorker blocker publication', () => {
 
     await expect(worker.run('child-thread', { summary: 'Need a choice', blockers: ['Choose the migration schema'] }))
       .resolves.toMatchObject({ successBoolean: false, errorCode: 'decision_publish_failed' });
-    expect(fakes.touch).toHaveBeenCalledOnce();
+    expect(fakes.notifyPresentationChange).toHaveBeenCalledOnce();
+    expect(fakes.touch).not.toHaveBeenCalled();
   });
 });

@@ -5,15 +5,19 @@ import { AgentActionController } from '@pkg/services/agentState/AgentActionContr
 import { AgentStateClient, type AgentStateTransport, type AgentStateWindow } from '@pkg/services/agentState/AgentStateClient';
 import { AgentTreeBuilder } from '@pkg/services/agentState/AgentTreeBuilder';
 import { AgentStateRowPresenter } from '@pkg/services/agentState/AgentStateRowPresenter';
+import { ThreadAgentActivityPresenter } from '@pkg/services/agentState/ThreadAgentActivityPresenter';
 import { StopAttributionFormatter } from '@pkg/agent/app/Formatters/StopAttributionFormatter';
 import type { AgentActionResult, AgentStateRow, AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 class FakeTransport implements AgentStateTransport {
   snapshot:         AgentStateSnapshot;
   result:           AgentActionResult = { ok: true };
+  snapshotReader?:  () => Promise<AgentStateSnapshot>;
   private listener: ((event: unknown, snapshot: AgentStateSnapshot) => void) | null = null;
   constructor(snapshot: AgentStateSnapshot) { this.snapshot = snapshot }
-  invoke(channel: string): Promise<unknown> { return Promise.resolve(channel === 'agents:state-snapshot' ? this.snapshot : this.result) }
+  invoke(channel: string): Promise<unknown> { return channel === 'agents:state-snapshot'
+    ? this.snapshotReader?.() ?? Promise.resolve(this.snapshot)
+    : Promise.resolve(this.result) }
   on(_channel: string, listener: (event: unknown, snapshot: AgentStateSnapshot) => void): unknown { this.listener = listener; return undefined }
   removeListener(): unknown { this.listener = null; return undefined }
   push(snapshot: AgentStateSnapshot): void { this.listener?.({}, snapshot) }
@@ -21,11 +25,19 @@ class FakeTransport implements AgentStateTransport {
 class FakeHost implements AgentStateWindow {
   intervalMs = 0;
   intervalHandler?: () => void;
-  document = { visibilityState: 'visible', addEventListener: (_type: string, _listener: () => void) => {}, removeEventListener: (_type: string, _listener: () => void) => {} };
-  addEventListener(_type: string, _listener: () => void): void {}
-  removeEventListener(_type: string, _listener: () => void): void {}
+  private readonly listeners = new Map<string, () => void>();
+  private readonly documentListeners = new Map<string, () => void>();
+  document = {
+    visibilityState: 'visible',
+    addEventListener: (type: string, listener: () => void) => this.documentListeners.set(type, listener),
+    removeEventListener: (type: string) => this.documentListeners.delete(type),
+  };
+  addEventListener(type: string, listener: () => void): void { this.listeners.set(type, listener) }
+  removeEventListener(type: string): void { this.listeners.delete(type) }
   setInterval(handler: () => void, ms: number): ReturnType<typeof setInterval> { this.intervalHandler = handler; this.intervalMs = ms; return 1 as unknown as ReturnType<typeof setInterval> }
   clearInterval(_handle: ReturnType<typeof setInterval>): void {}
+  trigger(type: string): void { this.listeners.get(type)?.() }
+  triggerDocument(type: string): void { this.documentListeners.get(type)?.() }
 }
 class RowFactory {
   create(key: string, rootThreadId = 'root', parentKey: string | null = null): AgentStateRow {
@@ -34,6 +46,18 @@ class RowFactory {
   }
 }
 const snapshot = (version: number, rows: AgentStateRow[]): AgentStateSnapshot => ({ version, generatedAt: '2026-11-04T20:00:00.000Z', rows });
+const revisionedSnapshot = (sourceGeneration: number, sequence: number, rows: AgentStateRow[]): AgentStateSnapshot => ({
+  version: sourceGeneration,
+  revision: { sourceGeneration, sequence },
+  generatedAt: '2026-11-04T20:00:00.000Z',
+  rows,
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(accept => { resolve = accept });
+  return { promise, resolve };
+}
 
 describe('AgentTreeBuilder', () => {
   it('nests every descendant, excludes another chat, and keeps an orphan visible', () => {
@@ -79,13 +103,52 @@ describe('AgentStateClient', () => {
     client.stop();
   });
 
-  it('applies pushes, ignores older versions, and resync restores authoritative rows after a drop', async() => {
+  it('applies pushes, ignores older revisions, and resync restores authoritative rows after a drop', async() => {
     // risk: stale operational state
     const factory = new RowFactory(); const transport = new FakeTransport(snapshot(1, [factory.create('first:0')])); const client = new AgentStateClient(transport, new FakeHost());
     await client.start(); transport.push(snapshot(3, [factory.create('pushed:0')])); transport.push(snapshot(3, [factory.create('equal:0')])); transport.push(snapshot(2, [factory.create('old:0')]));
     expect(client.snapshot.value.rows.map(row => row.key)).toEqual(['pushed:0']);
     transport.snapshot = snapshot(4, [factory.create('restored:0')]); await client.resync();
     expect(client.snapshot.value.rows.map(row => row.key)).toEqual(['restored:0']);
+    client.stop();
+  });
+
+  it('accepts a same-generation visible resync and rejects delayed IPC, push, and action snapshots', async() => {
+    // risk: an older async delivery can overwrite fresher displayed task state or a same-generation resync can be discarded.
+    const factory = new RowFactory();
+    const initial = revisionedSnapshot(11, 1, [factory.create('visible:0')]);
+    const transport = new FakeTransport(initial);
+    const host = new FakeHost();
+    const client = new AgentStateClient(transport, host);
+    await client.start();
+    const presenter = new ThreadAgentActivityPresenter();
+    expect(presenter.project(client.snapshot.value, 'root').agents[0].state).toBe('working');
+
+    const refreshedRow = { ...factory.create('visible:0'), state: 'quiet' as const, stateReason: 'No recent activity' };
+    const refreshed = revisionedSnapshot(11, 2, [refreshedRow]);
+    transport.snapshot = refreshed;
+    host.trigger('focus');
+    await client.resync();
+    expect(client.snapshot.value).toMatchObject(refreshed);
+    expect(presenter.project(client.snapshot.value, 'root').agents[0].state).toBe('quiet');
+
+    const delayedIpc = deferred<AgentStateSnapshot>();
+    transport.snapshotReader = () => delayedIpc.promise;
+    host.triggerDocument('visibilitychange');
+    const ipcPending = client.resync();
+    const latest = revisionedSnapshot(12, 1, [{
+      ...refreshedRow, state: 'done', stateReason: null, endedAt: '2026-11-04T20:00:00.000Z', canMessage: false, canStop: false,
+    }]);
+    transport.push(latest);
+    delayedIpc.resolve(refreshed);
+    await ipcPending;
+
+    transport.push(refreshed);
+    transport.result = { ok: false, stale: true, snapshot: refreshed };
+    await new AgentActionController(transport, client).message({ ...refreshedRow, canMessage: true }, 'continue');
+
+    expect(client.snapshot.value).toMatchObject(latest);
+    expect(presenter.project(client.snapshot.value, 'root').agents[0].state).toBe('done');
     client.stop();
   });
 });

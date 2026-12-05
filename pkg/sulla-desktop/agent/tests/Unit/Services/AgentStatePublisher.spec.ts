@@ -11,6 +11,8 @@ import { AgentTaskActivityProjector } from '../../../app/Services/AgentTaskActiv
 import { ToolExecutor } from '../../../controllers/ToolExecutor';
 import { RunActivity } from '../../../services/RunActivity';
 import { ActivityDiagnosticLogger } from '../../../services/ActivityDiagnosticLogger';
+import { AgentStateClient, type AgentStateTransport, type AgentStateWindow } from '@pkg/services/agentState/AgentStateClient';
+import type { AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 
 const { send, handle, removeHandler } = vi.hoisted(() => ({ send: vi.fn(), handle: vi.fn(), removeHandler: vi.fn() }));
 vi.mock('electron', () => ({
@@ -22,6 +24,7 @@ import { AgentStatePublisher } from '../../../../main/AgentStatePublisher';
 
 class PublisherStore implements AgentStateStore {
   readonly durable = new Map<string, AgentJob>();
+  jobsForProjection?: AgentStateStore['jobsForProjection'];
   constructor(jobs: AgentJob[]) { jobs.forEach(job => this.durable.set(job.jobId, structuredClone(job))); }
   async allJobs(): Promise<AgentJob[]> { return [...this.durable.values()].map(job => structuredClone(job)); }
   async job(jobId: string): Promise<AgentJob | undefined> {
@@ -46,6 +49,36 @@ class PublisherStore implements AgentStateStore {
     } }
     return found;
   }
+}
+
+class PublisherClientTransport implements AgentStateTransport {
+  private listener?: (event: unknown, snapshot: AgentStateSnapshot) => void;
+  constructor(private readonly read: () => Promise<unknown>) {}
+  invoke(channel: string): Promise<unknown> { return channel === 'agents:state-snapshot' ? this.read() : Promise.resolve({ ok: true }) }
+  on(_channel: string, listener: (event: unknown, snapshot: AgentStateSnapshot) => void): unknown { this.listener = listener; return undefined }
+  removeListener(): unknown { this.listener = undefined; return undefined }
+  push(snapshot: AgentStateSnapshot): void { this.listener?.({}, snapshot) }
+}
+
+class PublisherClientHost implements AgentStateWindow {
+  readonly documentListeners = new Map<string, () => void>();
+  readonly listeners = new Map<string, () => void>();
+  document = {
+    visibilityState: 'visible',
+    addEventListener: (type: string, listener: () => void) => this.documentListeners.set(type, listener),
+    removeEventListener: (type: string) => this.documentListeners.delete(type),
+  };
+  addEventListener(type: string, listener: () => void): void { this.listeners.set(type, listener) }
+  removeEventListener(type: string): void { this.listeners.delete(type) }
+  setInterval(_handler: () => void, _ms: number): ReturnType<typeof setInterval> { return 1 as unknown as ReturnType<typeof setInterval> }
+  clearInterval(_handle: ReturnType<typeof setInterval>): void {}
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((accept, fail) => { resolve = accept; reject = fail });
+  return { promise, resolve, reject };
 }
 
 const makeJob = (jobId: string, threadId: string, parentThreadId?: string): AgentJob => ({
@@ -92,12 +125,11 @@ describe('AgentStatePublisher', () => {
     await requested;
     await vi.advanceTimersByTimeAsync(10);
     expect(read).toHaveBeenCalledTimes(2);
-    expect(send).toHaveBeenCalledTimes(2);
-    expect(send.mock.calls[1][1].version).toBe(states.version);
+    expect(send.mock.calls.map(call => call[1].version)).toEqual([1, states.version]);
     publisher.dispose();
   });
 
-  it('retries an older IPC snapshot when the change arrived before publish started', async() => {
+  it('publishes an older IPC snapshot with its captured revision before retrying the latest', async() => {
     vi.useFakeTimers();
     const states = new AgentStateService(new PublisherStore([]), { jobs: new Map() }, () => 1);
     const projector = new AgentStateProjector(states, { latest: async() => null });
@@ -115,6 +147,191 @@ describe('AgentStatePublisher', () => {
     await vi.advanceTimersByTimeAsync(10);
     expect(read).toHaveBeenCalledTimes(2);
     expect(send.mock.calls.map(call => call[1].version)).toEqual([1, states.version]);
+    expect(send.mock.calls.map(call => call[1].revision)).toEqual([
+      undefined,
+      { sourceGeneration: states.version, sequence: 1 },
+    ]);
+    publisher.dispose();
+  });
+
+  it('publishes an old IPC read honestly then sends one fresh trailing snapshot after a durable write', async() => {
+    // risk: relabeling old rows as current misleads renderer ordering and hides a durable transition.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(10_000));
+    const initial = makeJob('publish-race', 'publish-race-thread');
+    const store = new PublisherStore([initial]);
+    const pendingRead = deferred<AgentJob[]>();
+    const durableReads = vi.fn()
+      .mockImplementationOnce(() => pendingRead.promise)
+      .mockImplementation(async() => [...store.durable.values()].map(job => structuredClone(job)));
+    store.jobsForProjection = durableReads;
+    const states = new AgentStateService(store, { jobs: new Map() }, () => 10_000);
+    const projector = new AgentStateProjector(states, { latest: async() => null }, () => Date.now());
+    const publisher = new AgentStatePublisher(states, projector, 10);
+    publisher.register();
+    const initialGeneration = states.version;
+    const ipcRead = handle.mock.calls.at(-1)![1] as () => Promise<AgentStateSnapshot>;
+    const ipcPending = ipcRead();
+    await vi.waitFor(() => expect(durableReads).toHaveBeenCalledOnce());
+
+    await states.transition(initial.jobId, 0, { status: 'parked' });
+    const currentGeneration = states.version;
+    await vi.advanceTimersByTimeAsync(10);
+    expect(durableReads).toHaveBeenCalledOnce();
+
+    pendingRead.resolve([structuredClone(initial)]);
+    const staleIpc = await ipcPending;
+    expect(staleIpc.revision).toEqual({ sourceGeneration: initialGeneration, sequence: 1 });
+    expect(staleIpc.rows[0].state).toBe('working');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][1]).toMatchObject({
+      version: initialGeneration,
+      revision: { sourceGeneration: initialGeneration, sequence: 1 },
+      rows: [expect.objectContaining({ jobId: initial.jobId, state: 'working' })],
+    });
+
+    await vi.advanceTimersByTimeAsync(10);
+    expect(durableReads).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1]).toMatchObject({
+      version: currentGeneration,
+      revision: { sourceGeneration: currentGeneration, sequence: 2 },
+      rows: [expect.objectContaining({ jobId: initial.jobId, state: 'parked' })],
+    });
+    publisher.dispose();
+  });
+
+  it('republishes a transient change during enrichment without rereading durable jobs', async() => {
+    // risk: same-generation presentation changes are lost or cause one unnecessary database read each second.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(20_000));
+    const store = new PublisherStore([makeJob('transient-publish', 'transient-thread')]);
+    const durableReads = vi.spyOn(store, 'jobsForList');
+    const states = new AgentStateService(store, { jobs: new Map() }, () => 20_000);
+    const pendingTelemetry = deferred<Record<string, Record<number, null>>>();
+    const latestForJobs = vi.fn().mockReturnValueOnce(pendingTelemetry.promise).mockResolvedValue({});
+    const projector = new AgentStateProjector(states, { latest: async() => null, latestForJobs }, () => Date.now());
+    const publisher = new AgentStatePublisher(states, projector, 10);
+    publisher.register();
+    const ipcRead = handle.mock.calls.at(-1)![1] as () => Promise<AgentStateSnapshot>;
+    const ipcPending = ipcRead();
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledOnce());
+    const initialGeneration = states.version;
+
+    states.notifyPresentationChange();
+    const currentGeneration = states.version;
+    await vi.advanceTimersByTimeAsync(10);
+    pendingTelemetry.resolve({});
+    const first = await ipcPending;
+    expect(first.revision?.sourceGeneration).toBe(initialGeneration);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][1]).toMatchObject({
+      version: initialGeneration,
+      revision: { sourceGeneration: initialGeneration, sequence: 1 },
+    });
+
+    await vi.advanceTimersByTimeAsync(10);
+    expect(latestForJobs).toHaveBeenCalledTimes(2);
+    expect(durableReads).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1]).toMatchObject({
+      version: currentGeneration,
+      revision: { sourceGeneration: currentGeneration, sequence: 2 },
+    });
+    publisher.dispose();
+  });
+
+  it('publishes increasing revisions through slow builds, then settles on one latest push without extra durable reads', async() => {
+    // risk: transient activity that outpaces serial projection builds starves every renderer push.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(25_000));
+    const store = new PublisherStore([makeJob('starving-publisher', 'starving-thread')]);
+    const durableReads = vi.spyOn(store, 'jobsForList');
+    const states = new AgentStateService(store, { jobs: new Map() }, () => 25_000);
+    const telemetry = [deferred<Record<string, Record<number, null>>>(), deferred<Record<string, Record<number, null>>>(), deferred<Record<string, Record<number, null>>>()];
+    let telemetryIndex = 0;
+    const latestForJobs = vi.fn(() => telemetry[telemetryIndex++].promise);
+    const projector = new AgentStateProjector(states, { latest: async() => null, latestForJobs }, () => Date.now());
+    const publisher = new AgentStatePublisher(states, projector, 10);
+    publisher.register();
+
+    states.notifyPresentationChange();
+    const firstGeneration = states.version;
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledTimes(1));
+    states.notifyPresentationChange();
+    const secondGeneration = states.version;
+    telemetry[0].resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][1].revision).toEqual({ sourceGeneration: firstGeneration, sequence: 1 });
+
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledTimes(2));
+    states.notifyPresentationChange();
+    const latestGeneration = states.version;
+    telemetry[1].resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1][1].revision).toEqual({ sourceGeneration: secondGeneration, sequence: 2 });
+
+    await vi.advanceTimersByTimeAsync(10);
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledTimes(3));
+    telemetry[2].resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls[2][1].revision).toEqual({ sourceGeneration: latestGeneration, sequence: 3 });
+    expect(send.mock.calls.map(call => call[1].revision.sourceGeneration)).toEqual([
+      firstGeneration, secondGeneration, latestGeneration,
+    ]);
+    expect(durableReads).toHaveBeenCalledOnce();
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(latestForJobs).toHaveBeenCalledTimes(3);
+    expect(durableReads).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    publisher.dispose();
+  });
+
+  it('shares overlapping IPC subscribers and serves staggered visible resyncs from the durable cache', async() => {
+    // risk: multiple windows multiply agent_jobs reads despite one current projection cache.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(30_000));
+    const store = new PublisherStore([makeJob('subscriber-cache', 'subscriber-thread')]);
+    const durableReads = vi.spyOn(store, 'jobsForList');
+    const states = new AgentStateService(store, { jobs: new Map() }, () => 30_000);
+    const pendingTelemetry = deferred<Record<string, Record<number, null>>>();
+    const latestForJobs = vi.fn().mockReturnValueOnce(pendingTelemetry.promise).mockResolvedValue({});
+    const projector = new AgentStateProjector(states, { latest: async() => null, latestForJobs }, () => Date.now());
+    const publisher = new AgentStatePublisher(states, projector, 10);
+    publisher.register();
+    const ipcRead = handle.mock.calls.at(-1)![1] as () => Promise<AgentStateSnapshot>;
+    const firstTransport = new PublisherClientTransport(ipcRead);
+    const secondTransport = new PublisherClientTransport(ipcRead);
+    const first = new AgentStateClient(firstTransport, new PublisherClientHost());
+    const second = new AgentStateClient(secondTransport, new PublisherClientHost());
+
+    const firstStart = first.start();
+    const secondStart = second.start();
+    await vi.waitFor(() => expect(latestForJobs).toHaveBeenCalledOnce());
+    expect(durableReads).toHaveBeenCalledOnce();
+    pendingTelemetry.resolve({});
+    await Promise.all([firstStart, secondStart]);
+    expect(first.snapshot.value.revision).toEqual(second.snapshot.value.revision);
+
+    await first.resync();
+    const firstStaggered = first.snapshot.value;
+    await second.resync();
+    expect(firstStaggered.revision).toEqual({ sourceGeneration: states.version, sequence: 2 });
+    expect(second.snapshot.value.revision).toEqual({ sourceGeneration: states.version, sequence: 3 });
+    expect(latestForJobs).toHaveBeenCalledTimes(3);
+    expect(durableReads).toHaveBeenCalledOnce();
+
+    first.stop();
+    second.stop();
     publisher.dispose();
   });
 
@@ -162,7 +379,9 @@ describe('AgentStatePublisher', () => {
     vi.setSystemTime(new Date(10_000));
     const activity = RunActivity;
     const jobId = 'meter-job-s1-test';
-    const states = new AgentStateService(new PublisherStore([makeJob(jobId, 'worker-thread')]), { jobs: new Map() });
+    const store = new PublisherStore([makeJob(jobId, 'worker-thread')]);
+    const durableReads = vi.spyOn(store, 'jobsForList');
+    const states = new AgentStateService(store, { jobs: new Map() });
     const taskActivity = new AgentTaskActivityProjector(activity, () => Date.now());
     const projector = new AgentStateProjector(states, { latest: async() => null }, () => Date.now(), {}, taskActivity);
     const publisher = new AgentStatePublisher(states, projector, 10, activity, 1_000);
@@ -204,6 +423,7 @@ describe('AgentStatePublisher', () => {
     const secondRow = send.mock.calls[1][1].rows.find((row: any) => row.jobId === jobId);
     expect(secondRow.actionCount).toBe(6);
     expect(secondRow.lastAction.label).toBe('bash');
+    expect(durableReads).toHaveBeenCalledTimes(1);
     publisher.dispose();
     activity.end(`${ jobId }#0`);
   });
