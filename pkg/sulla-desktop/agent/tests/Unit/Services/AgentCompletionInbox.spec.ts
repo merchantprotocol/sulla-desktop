@@ -38,19 +38,24 @@ describe('AgentCompletionInbox', () => {
     // risk: orchestration correctness — contracts must not interrupt an active model loop.
     const inbox = new AgentCompletionInbox();
     let parentRunning = true;
-    const batches: number[][] = [];
+    let activatedTurns = 0;
+    const batches: string[][] = [];
     inbox.registerIdleDispatcher((channel, threadId) => {
       if (parentRunning) return;
-      batches.push(inbox.take(channel, threadId).map(entry => entry.taskIndex));
+      activatedTurns++;
+      batches.push(inbox.take(channel, threadId).map(entry => entry.results[0].label));
     });
 
-    inbox.enqueue('sulla-desktop', 'parent', { jobId: 'job-1', taskIndex: 0, results: [result('one')] });
-    inbox.enqueue('sulla-desktop', 'parent', { jobId: 'job-1', taskIndex: 1, results: [result('two')] });
+    // B's enqueue continuation wins the race, but A was durably accepted first.
+    inbox.enqueue('sulla-desktop', 'parent', { jobId: 'job-1', taskIndex: 1, results: [result('B')], acceptedResult: true, queuedAtMs: 20 });
+    inbox.enqueue('sulla-desktop', 'parent', { jobId: 'job-1', taskIndex: 0, results: [result('A')], acceptedResult: true, queuedAtMs: 10 });
     expect(batches).toEqual([]);
+    expect(activatedTurns).toBe(0);
 
     parentRunning = false;
     inbox.notifyReady('sulla-desktop', 'parent');
-    expect(batches).toEqual([[0, 1]]);
+    expect(batches).toEqual([['A', 'B']]);
+    expect(activatedTurns).toBe(1);
   });
 
   it('dispatches held contracts after an errored or aborted run', () => {
@@ -78,8 +83,10 @@ describe('AgentCompletionInbox', () => {
     expect(enqueueAgentCompletion('sulla-desktop', 'parent', { jobId: 'job-1', taskIndex: 0, results: [result('one')] })).toBe(true);
     expect(enqueueAgentCompletion('sulla-desktop', 'parent', { jobId: 'job-1', taskIndex: 0, results: [result('one')] })).toBe(false);
     expect(enqueueAgentCompletion('sulla-desktop', 'parent', { jobId: 'job-1', taskIndex: 1, results: [result('two')] })).toBe(true);
+    // The same child index in another job is a distinct contract identity.
+    expect(enqueueAgentCompletion('sulla-desktop', 'parent', { jobId: 'job-2', taskIndex: 0, results: [result('other-job')] })).toBe(true);
 
-    expect(takeAgentCompletions('sulla-desktop', 'parent').map(entry => entry.taskIndex)).toEqual([0, 1]);
+    expect(takeAgentCompletions('sulla-desktop', 'parent').map(entry => `${ entry.jobId }#${ entry.taskIndex }`)).toEqual(['job-1#0', 'job-1#1', 'job-2#0']);
     expect(takeAgentCompletions('sulla-desktop', 'parent')).toEqual([]);
 
   });

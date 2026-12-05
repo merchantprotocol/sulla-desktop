@@ -22,7 +22,9 @@ class MemoryDecisionStore {
   readonly deliveredJobAnswers: Array<{ jobId: string; taskIndex: number; message: string }> = [];
   failOpenRoutedQuestionsOnce = false;
   refuseNextJobAnswer = false;
+  refuseNextLateAnswer = false;
   lateChatAnswers: DecisionRecord[] = [];
+  lateChatMessages: Array<{ conversationId: string; body: string }> = [];
 
   put(record: DecisionRecord): void { this.records.set(record.id, structuredClone(record)) }
   async insert(record: DecisionRecord): Promise<void> { this.put(record) }
@@ -37,23 +39,33 @@ class MemoryDecisionStore {
   async ancestry(): Promise<string[]> { return [] }
   async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> { return this.askerTask?.threadId === threadId ? this.askerTask : null }
   async expireOpenDecisions(): Promise<DecisionRecord[]> { return [] }
-  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined> {
+  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string, options: { retainOnly?: boolean } = {}): Promise<DecisionRecord | undefined> {
+    if (this.refuseNextLateAnswer) { this.refuseNextLateAnswer = false; return undefined }
     const current = this.records.get(record.id);
     const route = current?.route;
     const actor = record.answeredBy ?? { kind: 'human' as const };
-    if (!current || current.answerDelivery || (!['pending', 'expired'].includes(current.status) && current.status !== 'answered') ||
+    const statusAllowsAnswer = current?.status === 'expired' ||
+      (['pending', 'deferred'].includes(current?.status ?? '') && (actor.kind === 'human' || current?.payload?.answerRoute === 'inbox')) ||
+      (current?.status === 'answered' && current.answerDelivery === 'interrupted' && current.attention === 'active' && actor.kind === 'human') ||
+      (current?.status === 'answered' && current.answerDelivery == null && current.answeredBy?.kind === actor.kind && JSON.stringify(current.answers) === JSON.stringify(answers));
+    const observedHolder = record.route?.chain[record.route.holderIndex];
+    if (!current || current.answerDelivery || !statusAllowsAnswer ||
       (current.status !== 'answered' && !['active', undefined].includes(current.attention)) ||
-      (current.status === 'answered' && (current.answeredBy?.kind !== actor.kind || JSON.stringify(current.answers) !== JSON.stringify(answers)))) return undefined;
+      (current.status === 'answered' && current.answerDelivery !== 'interrupted' && (current.answeredBy?.kind !== actor.kind || JSON.stringify(current.answers) !== JSON.stringify(answers))) ||
+      (actor.kind === 'human' && observedHolder?.kind === 'agent' && (!route || route.authority !== 'any' || route.holderIndex !== record.route?.holderIndex ||
+        route.chain[route.holderIndex]?.threadId !== observedHolder.threadId))) return undefined;
     if (actor.kind === 'agent' && (!route || route.authority !== 'any' || route.chain[route.holderIndex]?.threadId !== actor.threadId)) return undefined;
     const history: DecisionRouteHistoryEntry = {
       threadId: actor.kind === 'agent' ? actor.threadId ?? '' : route?.chain.at(-1)?.threadId ?? current.conversationId,
       agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human', action: 'answered', at: this.records.size,
       ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}),
     };
-    const answered = { ...current, attention: 'answered' as const, answerDelivery: 'queued' as const,
-      answeredBy: actor, answers, ...(route && current.status !== 'answered' ? { route: { ...route, history: [...route.history, history] } } : {}) };
+    const answered = { ...current, status: 'answered' as const, attention: 'answered' as const,
+      answerDelivery: options.retainOnly ? 'unavailable' as const : 'queued' as const, answeredBy: actor, answers,
+      ...(route && current.status !== 'answered' ? { route: { ...route, history: [...route.history, history] } } : {}) };
     this.put(answered);
     this.lateChatAnswers.push(structuredClone(answered));
+    this.lateChatMessages.push({ conversationId: current.conversationId, body });
     return structuredClone(answered);
   }
   async recordJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined> {
@@ -333,7 +345,7 @@ describe('DecisionEscalationService', () => {
       answers: [{ question: 'Which route?', selected: ['B'] }],
     });
     expect(harness.askerMessages).toEqual([{
-      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('[Decision answered by coding-manager]'),
+      jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('[Decision answered by agent coding-manager]'),
     }]);
   });
 
@@ -487,8 +499,8 @@ describe('DecisionEscalationService', () => {
     await expect(passed.result).resolves.toMatchObject({ status: 'answered', answeredBy: { kind: 'human' } });
   });
 
-  it('lets the human override an agent-held persistent question and delivers it once to the delegated asker', async() => {
-    // risk: concurrency — a human answer must win the durable holder CAS, wake the original asker once, and reject a stale agent answer.
+  it('lets the human override an agent-held persistent question as ordinary input exactly once', async() => {
+    // risk: concurrency — a human answer must win the durable holder CAS, persist the chat input once, and reject a stale agent answer.
     const chain = [agent('parent', 'manager', 'parent-job'), human];
     const harness = new EscalationHarness(new FixedRouteResolver(chain));
     harness.store.askerTask = { jobId: 'asker-job', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'asker',
@@ -500,32 +512,54 @@ describe('DecisionEscalationService', () => {
     await expect(harness.decisions.resolve({ id: requested.record.id, conversationId: 'asker', action: 'answered',
       answers: [{ question: 'Which?', selected: ['A'] }] }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
     const answered = (await harness.store.findById(requested.record.id))!;
-    expect(answered).toMatchObject({ status: 'answered', answeredBy: { kind: 'human' }, answerDelivery: 'delivered', answers: [{ question: 'Which?', selected: ['A'] }] });
+    expect(answered).toMatchObject({ status: 'answered', answeredBy: { kind: 'human' }, answerDelivery: 'queued', answers: [{ question: 'Which?', selected: ['A'] }] });
     expect(answered.route?.history).toEqual([expect.objectContaining({ threadId: 'root-chat', agentId: 'human', action: 'answered' })]);
-    expect(harness.store.settleCalls).toEqual([{ id: requested.record.id, actor: { kind: 'human' }, status: 'answered' }]);
-    expect(harness.askerMessages).toEqual([{ jobId: 'asker-job', taskIndex: 2,
-      message: '[Decision answered by your human]\nWhich option?\nWhich?: A' }]);
+    expect(harness.store.settleCalls).toEqual([]);
+    expect(harness.store.lateChatMessages).toEqual([{ conversationId: 'asker',
+      body: '[Decision answered by your human]\n\nWhich option?\n\nWhich?\nOptions:\n1. A\n2. B\nAnswer: A' }]);
+    expect(harness.chatAnswerWakes).toEqual([{ channel: 'chat', type: 'decision_answer_queued' }]);
+    expect(harness.askerMessages).toEqual([]);
 
     await expect(harness.decisions.answerAsAgent('parent', requested.record.id, 'answer', [{ question: 'Which?', selected: ['B'] }]))
       .resolves.toMatchObject({ settled: false });
-    expect(harness.askerMessages).toHaveLength(1);
-    expect(harness.store.settleCalls).toHaveLength(1);
+    expect(harness.askerMessages).toHaveLength(0);
+    expect(harness.store.settleCalls).toHaveLength(0);
   });
 
-  it('does not claim a human override was delivered when the asker mailbox rejects it', async() => {
-    // risk: user communication — a settled answer with no durable mailbox row must not be reported as delivered.
+  it('keeps a routed question open when the durable original-chat write fails', async() => {
+    // risk: data accuracy — a card cannot close after a failed answer transcript write.
     const chain = [agent('parent', 'manager', 'parent-job'), human];
     const harness = new EscalationHarness(new FixedRouteResolver(chain));
     harness.store.askerTask = { jobId: 'asker-job', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'asker',
       parentThreadId: 'parent', parentChannel: 'chat', agentId: 'asker-agent' };
     const requested = await harness.decisions.requestQuestion({ conversationId: 'asker', channel: 'chat', title: 'Which option?',
       questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] });
-    harness.store.refuseNextJobAnswer = true;
+    harness.store.refuseNextLateAnswer = true;
 
     await expect(harness.decisions.resolve({ id: requested.record.id, conversationId: 'asker', action: 'answered',
       answers: [{ question: 'Which?', selected: ['A'] }] }, { kind: 'human' }))
       .resolves.toMatchObject({ settled: false, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' });
-    expect((await harness.store.findById(requested.record.id))?.status).toBe('answered');
+    expect((await harness.store.findById(requested.record.id))?.status).toBe('pending');
+    expect(harness.store.settleCalls).toEqual([]);
+    expect(harness.askerMessages).toHaveLength(0);
+    expect(harness.chatAnswerWakes).toHaveLength(0);
+  });
+
+  it('records a stopped delegated asker answer in its original chat without waking or reviving the job', async() => {
+    // risk: permission/lifecycle — a closed asker keeps the answer but must not be restarted by a human reply.
+    const harness = new EscalationHarness(new FixedRouteResolver([agent('parent', 'manager', 'parent-job'), human]));
+    harness.store.askerTask = { jobId: 'stopped-asker-job', taskIndex: 0, jobStatus: 'stopped', taskStatus: 'stopped', threadId: 'asker',
+      parentThreadId: 'parent', parentChannel: 'chat', agentId: 'asker-agent' };
+    const requested = await harness.decisions.requestQuestion({ conversationId: 'asker', channel: 'chat', title: 'Which option?',
+      questions: [{ question: 'Which?', options: [{ label: 'A' }] }] });
+
+    await expect(harness.decisions.resolve({ id: requested.record.id, conversationId: 'asker', action: 'answered',
+      answers: [{ question: 'Which?', selected: ['A'] }] }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+    expect(await harness.store.findById(requested.record.id)).toMatchObject({
+      status: 'answered', answerDelivery: 'unavailable', answeredBy: { kind: 'human' }, answers: [{ question: 'Which?', selected: ['A'] }],
+    });
+    expect(harness.store.lateChatMessages).toHaveLength(1);
+    expect(harness.chatAnswerWakes).toHaveLength(0);
     expect(harness.askerMessages).toHaveLength(0);
   });
 
