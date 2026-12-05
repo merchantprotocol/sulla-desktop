@@ -17,6 +17,11 @@ import { GetPageSnapshotWorker } from '../../../tools/browser/snapshot';
 import { GetPageTextWorker } from '../../../tools/browser/text';
 import { BrowserTabWorker } from '../../../tools/browser/tab';
 import { ClickElementWorker } from '../../../tools/browser/click';
+import { ScreenshotWorker } from '../../../tools/browser/screenshot';
+import { MoveMouseWorker } from '../../../tools/browser/hover';
+import { ClickCoordinatesWorker } from '../../../tools/browser/click_at';
+import { saveScreenshot } from '../../../tools/browser/screenshot_store';
+import { SynthesizeTabsWorker } from '../../../tools/browser/synthesize_tabs';
 import { SetFieldWorker } from '../../../tools/browser/fill';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
 import { BrowserGuestConsoleForwarder } from '../../../../main/browserTabs/BrowserGuestConsoleForwarder';
@@ -306,12 +311,12 @@ describe('credential-filled browser tool egress', () => {
     expect(outputs).not.toContain(SYNTHETIC_OTHER_FIELD);
     expect(form.successBoolean).toBe(false);
     expect(form.responseString).toContain('Form values are unavailable on a vault-filled page.');
-    expect(html).toBe('');
+    expect(html).toMatch(/<pre>.*?@btn-\d+/s);
     expect(dehydrated.responseString).toContain('[hidden]');
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_PASSWORD);
     expect(JSON.stringify(runtimeLoginFields)).not.toContain(SYNTHETIC_USERNAME);
-    expect(reader).toBeNull();
-    expect(evalJs.responseString).toContain('blocked for a document filled by the vault');
+    expect(reader).toMatchObject({ title: 'Credential-filled page', content: expect.stringContaining('Sign in') });
+    expect(evalJs.responseString).toContain('blocked for a tab filled by the vault');
     expect(evalJs.successBoolean).toBe(false);
   });
 
@@ -339,7 +344,7 @@ describe('credential-filled browser tool egress', () => {
     const markdown = await withinDeadline(bridge.getActionableMarkdown());
     const buttonHandle = markdown.match(/\*\*(@btn-[^*]+)\*\*/)![1];
     const click = await withinDeadline(callWorker(new ClickElementWorker(), { handle: buttonHandle }));
-    const screenshot = await withinDeadline(bridge.captureScreenshot());
+    const screenshot = await withinDeadline(callWorker(new ScreenshotWorker(), {}));
     const form = await withinDeadline(callWorker(new GetFormValuesWorker(), {}));
 
     const safeResults = JSON.stringify({ snapshot, text, click, screenshot, form });
@@ -349,7 +354,7 @@ describe('credential-filled browser tool egress', () => {
     expect(text.responseString).not.toContain(SYNTHETIC_USERNAME);
     expect(text.responseString).not.toContain(SYNTHETIC_PASSWORD);
     expect(click.successBoolean).toBe(true);
-    expect(screenshot?.metadata).toMatchObject({ fieldsRedacted: true });
+    expect(screenshot).toMatchObject({ successBoolean: false, responseString: 'Screenshots are unavailable on a vault-filled tab.' });
     expect(form).toMatchObject({ successBoolean: false, responseString: expect.stringContaining('Form values are unavailable on a vault-filled page.') });
   });
 
@@ -398,19 +403,139 @@ describe('credential-filled browser tool egress', () => {
     expect(clicked.responseString).not.toContain(marker);
   });
 
-  it('restores page text and the normal snapshot after credential-filled navigation without releasing metadata', async() => {
+  it('denies raw captures and skips annotation evaluation on a tainted redirect (R6-02)', async() => {
+    const capture = vi.fn();
+    bridge = new GuestBridge(webContents as any, TAB_ID, { capture } as any, vi.fn());
+    bridgeSlot.bridge = bridge;
+    bridge.markCredentialFilledDocument();
+    webContents.navigate('http://example.test/redirect', '<button>synthetic-reflected-label</button>');
+    const execute = vi.spyOn(webContents, 'executeJavaScript');
+
+    for (const worker of [new ScreenshotWorker(), new ClickCoordinatesWorker(), new MoveMouseWorker()]) {
+      expect(await callWorker(worker, { x: 1, y: 1, annotate: true })).toMatchObject({
+        successBoolean: false, responseString: 'Screenshots are unavailable on a vault-filled tab.',
+      });
+    }
+    await expect(bridge.captureScreenshot()).rejects.toThrow('Screenshots are unavailable');
+    expect(await bridge.annotateElements()).toEqual([]);
+    expect(execute).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+  });
+
+  it('drops screenshot pixels during a fill and rechecks before persisting (R6-02)', async() => {
+    let startCapture!: () => void;
+    let complete!: (screenshot: any) => void;
+    const started = new Promise<void>((resolve) => { startCapture = resolve });
+    const capture = vi.fn(() => {
+      startCapture();
+      return new Promise<any>((resolve) => { complete = resolve });
+    });
+    bridge = new GuestBridge(webContents as any, TAB_ID, { capture } as any, vi.fn());
+    const pending = expect(bridge.captureScreenshot()).rejects.toThrow('Screenshots are unavailable');
+    await started;
+    bridge.markCredentialFilledDocument();
+    webContents.navigate('http://example.test/result');
+    complete({ base64: 'synthetic-pixels' });
+    await pending;
+
+    // Separately exercise a fill after capture returned, while building the tool result.
+    const clean = new SyntheticWebContents();
+    bridge = createBridge(clean);
+    bridgeSlot.bridge = bridge;
+    clean.window.sullaBridge.getPageTitle = () => {
+      bridge.markCredentialFilledDocument();
+      return 'synthetic-reflected-title';
+    };
+    const result = await callWorker(new ScreenshotWorker(), { grid: false });
+    expect(result).toMatchObject({ successBoolean: false, responseString: 'Screenshots are unavailable on a vault-filled tab.' });
+    expect(saveScreenshot).not.toHaveBeenCalled();
+  });
+
+  it('keeps content and eval restricted through redirects while a fresh agent tab reads normally (R6-03)', async() => {
+    const marker = 'synthetic-redirect-reflection';
+    const open = await callWorker(new BrowserTabWorker(), { action: 'upsert', url: 'http://example.test/login', active: false });
+    expect(open.successBoolean).toBe(true);
     const fill = await createHandler(webContents, new SyntheticFillBroker()).handle({
       accountId: 'synthetic-account-id', tabId: TAB_ID, agentId: 'qa-agent', origin: 'http://example.test',
     });
     expect(fill).toMatchObject({ allowed: true, filled: true });
 
-    webContents.navigate('http://example.test/dashboard?state=synthetic-state#home',
-      '<html><head><title>Private dashboard title</title></head><body><main><p>Orders ready for review</p><button>Open orders</button></main></body></html>');
+    webContents.navigate(`http://example.test/${ marker }?state=${ marker }`,
+      `<html><head><title>${ marker }</title></head><body><main><p>${ marker.repeat(15) }</p><button>Continue</button></main></body></html>`);
 
-    expect.soft(await bridge.getPageText()).toContain('Orders ready for review');
-    expect.soft((await bridge.getDehydratedSnapshot())?.tree).toContain('Orders ready for review');
+    const exec = await callWorker(new ExecInPageWorker(), { code: 'document.title' });
+    const synthesis = await callWorker(new SynthesizeTabsWorker(), { assetIds: [TAB_ID] });
+    const output = {
+      text: await bridge.getPageText(),
+      html: await bridge.getPageHtml(),
+      reader: await bridge.getReaderContent(),
+      search: await bridge.searchInPage(marker.slice(0, 10)),
+      scroll: await bridge.scrollAndCapture(),
+      snapshot: await bridge.getDehydratedSnapshot(),
+      markdown: await bridge.getActionableMarkdown(),
+      exec, synthesis,
+    };
+    expect(JSON.stringify(output)).not.toContain(marker);
+    expect(output.snapshot?.tree).toMatch(/@btn-\d+ "Continue"/);
+    expect(output.markdown).toContain('Continue');
+    expect(output.text).toContain('Continue');
+    expect(output.html).toContain('Continue');
+    expect(output.reader?.content).toContain('Continue');
+    expect(output.scroll.newContent).toContain('Continue');
+    expect((await bridge.searchInPage('Continue')).matches[0]?.context).toContain('Continue');
+    expect(exec.successBoolean).toBe(false);
+    expect(exec.responseString).toContain('Title: Credential-filled page');
+    expect(synthesis.successBoolean).toBe(true);
+    expect(synthesis.responseString).toContain('Source 1: Credential-filled page');
     expect(await bridge.getPageUrl()).toBe('http://example.test');
-    expect(await bridge.getPageTitle()).toBe('Credential-filled page');
+
+    tabViewSlot.webContents = new SyntheticWebContents('http://example.test/dashboard',
+      '<html><head><title>Dashboard</title></head><body><main><p>Orders ready for review</p></main></body></html>');
+    const freshId = 'fresh-agent-tab';
+    expect((await callWorker(new BrowserTabWorker(), {
+      action: 'upsert', assetId: freshId, url: 'http://example.test/dashboard', active: false,
+    })).successBoolean).toBe(true);
+    const fresh = tabRegistry.bridge(freshId, new TabCaller('synthetic-browser-egress'));
+    expect(await fresh?.getPageText()).toContain('Orders ready for review');
+    expect(await fresh?.getPageTitle()).toBe('Dashboard');
+    expect(await fresh?.authorizeAgentJavaScript()).toBe('allowed');
+  });
+
+  it('projects headers and drops buffered output if a tab fills before publication (R6-03)', async() => {
+    const marker = 'synthetic-buffered-title';
+    webContents.navigate(`http://example.test/${ marker }`, `<html><head><title>${ marker }</title></head><body><article><p>${
+      'A readable synthetic article with a distinct title and a long text body. '.repeat(12)
+    }</p></article></body></html>`);
+    await callWorker(new BrowserTabWorker(), { action: 'upsert', active: false, url: 'http://example.test/login' });
+    const synthesis = new SynthesizeTabsWorker();
+    const normal = await callWorker(synthesis, { assetIds: [TAB_ID] });
+    expect(normal.responseString).toContain(`Source 1: ${ marker }`);
+    expect(normal.responseString).toContain('A readable synthetic article');
+
+    const other = new SyntheticWebContents();
+    tabViewSlot.webContents = other;
+    await callWorker(new BrowserTabWorker(), { action: 'upsert', assetId: 'other', active: false, url: 'http://example.test/other' });
+    let signalReader!: () => void;
+    let releaseReader!: () => void;
+    const started = new Promise<void>(resolve => { signalReader = resolve; });
+    other.window.sullaBridge.getPageHtml = () => '';
+    other.window.sullaBridge.getReaderContent = () => {
+      signalReader();
+      return new Promise<null>(resolve => { releaseReader = () => resolve(null); });
+    };
+    const pending = callWorker(synthesis, { assetIds: [TAB_ID, 'other'] });
+    await started;
+    // Let the first tab's extraction finish while the other tab is pending.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    bridge.markCredentialFilledDocument();
+    webContents.navigate(`http://example.test/redirect/${ marker }`);
+    releaseReader();
+
+    const projected = await pending;
+    expect(projected.successBoolean).toBe(true);
+    expect(projected.responseString).not.toContain(marker);
+    expect(projected.responseString).not.toContain('A readable synthetic article');
+    expect(projected.responseString).toContain('Source 1: Credential-filled page');
   });
 
   it.each([false, true])('discards a pending page-world read after a fill (navigation=%s)', async(navigate) => {
@@ -424,6 +549,30 @@ describe('credential-filled browser tool egress', () => {
     finishRead('synthetic-reflected-content');
 
     expect(await read).toBe('');
+  });
+
+  it.each([false, true])('rejects a pending form read through a fill (navigation=%s) (R6-07)', async(navigate) => {
+    let startRead!: () => void;
+    let finishRead!: (values: Record<string, string>) => void;
+    const started = new Promise<void>((resolve) => { startRead = resolve });
+    const pending = new Promise<Record<string, string>>((resolve) => { finishRead = resolve });
+    webContents.window.sullaBridge.getFormValues = () => {
+      startRead();
+      return pending;
+    };
+
+    const result = callWorker(new GetFormValuesWorker(), {});
+    await started;
+    const bridgeResult = expect(bridge.getFormValues()).rejects.toThrow('Form values are unavailable');
+    bridge.markCredentialFilledDocument();
+    if (navigate) webContents.navigate('http://example.test/dashboard');
+    finishRead({ email: SYNTHETIC_USERNAME, other: SYNTHETIC_OTHER_FIELD });
+
+    await bridgeResult;
+    expect(await result).toMatchObject({
+      successBoolean: false,
+      responseString: `[${ TAB_ID }] Form values are unavailable on a vault-filled page.`,
+    });
   });
 
   // risk: sign-in — arbitrary page code before fill could install a value-capturing listener.
@@ -448,16 +597,18 @@ describe('credential-filled browser tool egress', () => {
     expect(guard.isCredentialFillTainted()).toBe(true);
     expect(guard.authorizeAgentJavaScript(false)).toBe('credential_filled');
 
-    guard.clearForNewDocument();
-    expect(guard.authorizeAgentJavaScript(false)).toBe('allowed');
-    expect(guard.isScriptedDocument()).toBe(true);
-
-    webContents.emit('did-navigate-in-page', {}, 'http://example.test/login#section');
-    expect(guard.isScriptedDocument()).toBe(true);
+    const unfilled = new SyntheticWebContents();
+    const unfilledGuard = CredentialFilledDocumentGuard.forWebContents(unfilled as any);
+    expect(unfilledGuard.authorizeAgentJavaScript(false)).toBe('allowed');
+    unfilled.emit('did-navigate-in-page', {}, 'http://example.test/login#section');
+    expect(unfilledGuard.isScriptedDocument()).toBe(true);
+    unfilled.navigate('http://example.test/next-document');
+    expect(unfilledGuard.isScriptedDocument()).toBe(false);
     webContents.navigate('http://example.test/next-document');
     expect(guard.isCredentialFilledDocument()).toBe(false);
     expect(guard.isCredentialFillTainted()).toBe(true);
     expect(guard.isScriptedDocument()).toBe(false);
+    expect(guard.authorizeAgentJavaScript(false)).toBe('credential_filled');
   });
 
   it('suppresses guest console message and source URL after a fill, including a redirect', () => {

@@ -8,6 +8,8 @@ import { WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
+vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: (sender: { owner?: unknown }) => sender.owner ?? null }));
+vi.mock('@pkg/main/eventLoopLagMonitor', () => ({ eventLoopLagMonitor: { start: vi.fn() } }));
 vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }));
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
 vi.mock('@pkg/window', async(importOriginal) => ({
@@ -25,6 +27,7 @@ vi.mock('electron', () => {
   };
 });
 
+import { BrowserTabViewIpc } from '../main/startup/BrowserTabViewIpc';
 import { BrowserTabCdpIpc } from '../main/startup/BrowserTabCdpIpc';
 import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } from '../main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
@@ -257,6 +260,144 @@ describe('BrowserTabViewManager window ownership', () => {
       expect(JSON.stringify(log.mock.calls)).not.toContain('synthetic-child-marker');
     } finally {
       log.mockRestore();
+    }
+  });
+
+  it('binds menu handoff to the checked source, frame and document (R6-04)', async() => {
+    const send = vi.fn();
+    const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send } };
+    const wc = Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      mainFrame: {},
+      setWindowOpenHandler: vi.fn(),
+      getURL: () => 'https://example.test/start',
+      executeJavaScript: vi.fn(async() => {}),
+      navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+    });
+    const view = { webContents: wc };
+    const manager = managerWith('source', view, owner);
+    manager.faviconUrls = new Map();
+    manager.failedUrls = new Map();
+    manager.attachListeners('source', view);
+    const arm = () => wc.emit('context-menu', {}, {
+      selectionText: 'native selection', linkURL: 'https://example.test/destination',
+    });
+    const invoke = async(data: object, senderFrame = wc.mainFrame) => {
+      wc.ipc.emit('browser-tab-view:bridge-event', { senderFrame }, { type: 'context-menu-action', data });
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    arm();
+    await invoke({ action: 'ai-explain-page', tabId: 'other-tab' });
+    expect(send).not.toHaveBeenCalled();
+
+    arm();
+    await invoke({ action: 'ai-explain-page' }, {});
+    expect(send).not.toHaveBeenCalled();
+    await invoke({ action: 'ai-ask', text: 'untrusted override', targetId: 'not-the-source' });
+    expect(send).toHaveBeenLastCalledWith('browser-context-menu:ai-action', {
+      action: 'ai-ask', tabId: 'source', text: 'native selection',
+    });
+    send.mockClear();
+
+    arm();
+    await invoke({ action: 'open-link-tab', url: 'https://example.test/destination' });
+    expect(send).toHaveBeenLastCalledWith('browser-context-menu:ai-action', {
+      action: 'open-link-tab', tabId: 'source', url: 'https://example.test/destination',
+    });
+    send.mockClear();
+
+    const guard = CredentialFilledDocumentGuard.forWebContents(wc as any);
+    arm();
+    guard.clearForNewDocument();
+    await invoke({ action: 'ai-screenshot' });
+    expect(send).not.toHaveBeenCalled();
+
+    for (const action of ['ai-explain-page', 'ai-screenshot', 'ai-ask', 'open-link-tab']) {
+      arm();
+      guard.markCredentialFilled();
+      await invoke({ action, url: 'https://example.test/destination' });
+    }
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the actual renderer text and capture targets before returning data (R6-04)', async() => {
+    const owner = ownerWindow(48);
+    const wc = new EventEmitter();
+    const manager = managerWith('target', { webContents: wc }, owner);
+    const instance = vi.spyOn(BrowserTabViewManager, 'getInstance').mockReturnValue(manager);
+    manager.wakeView = vi.fn();
+    manager.executeJavaScript = vi.fn(async() => 'public text');
+    manager.agentScreenshots = { capturePane: vi.fn(async() => ({ base64: 'public-image' })) };
+    const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
+    const ctx = { ipc: { handle: (name: string, cb: (...args: any[]) => Promise<unknown>) => handlers.set(name, cb) } } as any;
+    try {
+      await new BrowserTabViewIpc().register(ctx);
+      await new BrowserTabCdpIpc().register(ctx);
+      const sender = { sender: { owner } };
+      const text = () => handlers.get('browser-tab-view:exec-js')!(sender, 'target', 'document.body.innerText');
+      const capture = () => handlers.get('browser-tab:capture-screenshot')!(sender, {}, 'target');
+      expect(await text()).toBe('public text');
+      expect(await capture()).toEqual({ base64: 'public-image' });
+
+      let finishText!: (text: string) => void;
+      let finishCapture!: (image: { base64: string }) => void;
+      manager.executeJavaScript.mockImplementationOnce(() => new Promise(resolve => { finishText = resolve; }));
+      manager.agentScreenshots.capturePane.mockImplementationOnce(() => new Promise(resolve => { finishCapture = resolve; }));
+      const pendingText = text();
+      const pendingCapture = capture();
+      await vi.waitFor(() => expect(finishCapture).toBeDefined());
+      CredentialFilledDocumentGuard.forWebContents(wc as any).markCredentialFilled();
+      wc.emit('did-navigate');
+      finishText('synthetic-reflected-page-text');
+      finishCapture({ base64: 'synthetic-reflected-image' });
+
+      expect.soft(await pendingText).toBeUndefined();
+      expect.soft(await pendingCapture).toBeNull();
+      expect(await text()).toBeUndefined();
+      expect(await capture()).toBeNull();
+      expect(manager.executeJavaScript).toHaveBeenCalledTimes(2);
+      expect(manager.agentScreenshots.capturePane).toHaveBeenCalledTimes(2);
+    } finally {
+      instance.mockRestore();
+    }
+  });
+
+  it('logs fixed failure codes with no reflected URL, error or menu action (R6-05)', async() => {
+    const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send: vi.fn() } };
+    const marker = 'synthetic-failure-reflection';
+    const url = `https://example.test/${ marker }`;
+    const webContents = Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      mainFrame: {},
+      setWindowOpenHandler: vi.fn(),
+      getURL: () => url,
+      loadURL: vi.fn(async() => {}),
+      executeJavaScript: vi.fn(async() => {}),
+      navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+    });
+    const view = { webContents };
+    const manager = managerWith('credential-failure', view, owner);
+    manager.failedUrls = new Map();
+    manager.acceptedCertHosts = new Set();
+    manager.startRetry = vi.fn();
+    manager.attachListeners('credential-failure', view);
+    const warn = vi.spyOn(Logging.sulla, 'warn').mockImplementation(() => {});
+    try {
+      CredentialFilledDocumentGuard.forWebContents(webContents as any).markCredentialFilled();
+      webContents.emit('certificate-error', {}, url, marker, {}, vi.fn());
+      webContents.emit('did-fail-load', {}, -2, marker, url, true);
+      webContents.emit('context-menu', {}, {});
+      webContents.ipc.emit('browser-tab-view:bridge-event', { senderFrame: webContents.mainFrame }, {
+        type: 'context-menu-action', data: { action: marker },
+      });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(warn.mock.calls).toEqual([
+        ['[BrowserTabView] credential-filled-certificate-error'],
+        ['[BrowserTabView] credential-filled-load-failed'],
+        ['[BrowserTabView] unknown-context-menu-action'],
+      ]);
+    } finally {
+      warn.mockRestore();
     }
   });
 

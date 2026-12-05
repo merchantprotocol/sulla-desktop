@@ -16,14 +16,19 @@ interface SafeControl {
   label: string;
 }
 
-/** Reduced action view for live credential-filled documents. The DOM is untrusted, including its
+/** Reduced action view for credential-fill-tainted tabs. The DOM is untrusted, including its
  * stamped handles and labels. Never call a page-world serializer for this view. */
 export class CredentialFilledPageView {
   constructor(private readonly webContents: WebContents) {}
 
-  async controls(): Promise<SafeControl[]> {
-    const result = await this.run('null');
+  async controls(scrollDirection?: 'up' | 'down'): Promise<SafeControl[]> {
+    const result = await this.run('null', scrollDirection);
     return Array.isArray(result) ? result as SafeControl[] : [];
+  }
+
+  async markdown(scrollDirection?: 'up' | 'down'): Promise<string> {
+    const controls = await this.controls(scrollDirection);
+    return controls.map(({ kind, handle, label }) => handle ? `- **${ handle }** "${ label }"` : `- ${ kind }: ${ label }`).join('\n');
   }
 
   async click(handle: string): Promise<boolean> {
@@ -31,7 +36,7 @@ export class CredentialFilledPageView {
     return (await this.run(JSON.stringify(handle))) === true;
   }
 
-  private async run(handle: string): Promise<unknown> {
+  private async run(handle: string, scrollDirection?: 'up' | 'down'): Promise<unknown> {
     try {
       return await this.webContents.executeJavaScriptInIsolatedWorld(WORLD_ID, [{ code: `
         (() => {
@@ -51,6 +56,9 @@ export class CredentialFilledPageView {
             el.click();
             return true;
           }
+
+          const scroll = ${ scrollDirection === 'up' ? -1 : scrollDirection === 'down' ? 1 : 0 };
+          if (scroll) globalThis.scrollBy?.({ top: scroll * globalThis.innerHeight, behavior: 'instant' });
 
           // Only release fixed vocabulary, never text copied from the page.
           const labels = ${ JSON.stringify(LABELS) };

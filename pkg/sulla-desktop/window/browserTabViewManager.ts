@@ -562,7 +562,11 @@ export class BrowserTabViewManager {
 
     if (wc) {
       wc.loadURL(url).catch((err) => {
-        console.error(`[BrowserTabView] navigateTo failed for tabId=${ tabId }:`, err);
+        if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
+          console.warn('[BrowserTabView] credential-filled-navigation-failed');
+        } else {
+          console.error(`[BrowserTabView] navigateTo failed for tabId=${ tabId }:`, err);
+        }
       });
     }
   }
@@ -1099,6 +1103,10 @@ export class BrowserTabViewManager {
     try {
       return await wc.executeJavaScript(code, true);
     } catch (err) {
+      if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
+        console.warn('[BrowserTabView] credential-filled-script-failed');
+        return undefined;
+      }
       const message = err instanceof Error ? err.message : String(err);
 
       console.error(`[BrowserTabViewManager] executeJavaScript failed for tab ${ tabId }: ${ message }`);
@@ -1170,7 +1178,11 @@ export class BrowserTabViewManager {
 
     if (wc) {
       wc.loadURL(originalUrl).catch((err) => {
-        console.error(`[BrowserTabView] acceptCertificate reload failed:`, err);
+        if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
+          console.warn('[BrowserTabView] credential-filled-certificate-reload-failed');
+        } else {
+          console.error('[BrowserTabView] acceptCertificate reload failed:', err);
+        }
       });
     }
   }
@@ -1745,12 +1757,14 @@ export class BrowserTabViewManager {
     // The injected menu reports clicks through __sullaBridgeEmit, which the
     // page itself can also call. Only honour an action while a menu Sulla
     // actually opened (from a native right-click) is live, and only once.
-    let contextMenuArmedUntil = 0;
+    let armedMenu: {
+      until: number; generation: number; frame: Electron.WebFrameMain; owner: Electron.BrowserWindow;
+      linkURL: string; srcURL: string; selectionText: string;
+    } | undefined;
 
     wc.on('context-menu', (_event, params) => {
       const owner = currentOwner();
       if (!owner || owner.isDestroyed()) return;
-      contextMenuArmedUntil = Date.now() + CONTEXT_MENU_ARM_MS;
 
       const ctx = {
         tabId,
@@ -1768,28 +1782,43 @@ export class BrowserTabViewManager {
         pageURL:               wc.getURL(),
       };
 
+      const frame = wc.mainFrame;
+      armedMenu = {
+        until: Date.now() + CONTEXT_MENU_ARM_MS,
+        generation: credentialGuard.getDocumentGeneration(),
+        frame,
+        owner,
+        linkURL: ctx.linkURL,
+        srcURL: ctx.srcURL,
+        selectionText: ctx.selectionText,
+      };
+
       const script = buildContextMenuInjection(ctx);
 
       wc.executeJavaScript(script, true).catch((err) => {
-        console.error('[BrowserTabView] context menu injection failed:', err);
+        if (credentialGuard.isCredentialFillTainted()) {
+          console.warn('[BrowserTabView] credential-filled-context-menu-injection-failed');
+        } else {
+          console.error('[BrowserTabView] context menu injection failed:', err);
+        }
       });
     });
 
     // Handle context menu actions from the injected Shadow DOM menu.
     // The menu calls __sullaBridgeEmit('context-menu-action', payload)
     // which arrives here via the preload's ipcRenderer.send().
-    wc.ipc.on('browser-tab-view:bridge-event', (_event: Electron.IpcMainEvent, msg: { type: string; data: any }) => {
-      if (msg.type === 'sulla:view-scroll-heartbeat') {
+    wc.ipc.on('browser-tab-view:bridge-event', (event: Electron.IpcMainEvent, msg: { type: string; data: any }) => {
+      if (msg?.type === 'sulla:view-scroll-heartbeat') {
         this.handleScrollHeartbeat(tabId, msg.data?.moved === true);
         return;
       }
-      if (msg.type !== 'context-menu-action') return;
-      if (Date.now() > contextMenuArmedUntil) {
-        console.warn(`[BrowserTabView] ignored context-menu action without an open menu tabId=${ tabId }`);
-
-        return;
-      }
-      contextMenuArmedUntil = 0;
+      if (msg?.type !== 'context-menu-action') return;
+      const menu = armedMenu;
+      if (!menu || !event.senderFrame || event.senderFrame !== menu.frame) return;
+      armedMenu = undefined;
+      const isCurrentMenu = () => this.getWebContents(tabId) === wc && wc.mainFrame === menu.frame &&
+        currentOwner() === menu.owner && credentialGuard.getDocumentGeneration() === menu.generation;
+      if (Date.now() > menu.until || !isCurrentMenu()) return;
       const { action, ...data } = msg.data || {};
 
       // Always remove the menu element first to avoid it interfering
@@ -1797,6 +1826,7 @@ export class BrowserTabViewManager {
       wc.executeJavaScript(
         'var m=document.querySelector("sulla-context-menu");if(m)m.remove();', true,
       ).catch(() => {}).then(() => {
+        if (!isCurrentMenu()) return;
         switch (action) {
         case 'copy': wc.copy(); break;
         case 'cut': wc.cut(); break;
@@ -1827,6 +1857,7 @@ export class BrowserTabViewManager {
         case 'view-source':
           if (credentialGuard.isCredentialFillTainted()) break;
           wc.executeJavaScript('document.documentElement.outerHTML', true).then((html) => {
+            if (!isCurrentMenu() || credentialGuard.isCredentialFillTainted()) return;
             const { BrowserWindow: BW } = require('electron');
             const win = new BW({ width: 800, height: 600, title: `Source: ${ wc.getURL() }` });
 
@@ -1834,20 +1865,35 @@ export class BrowserTabViewManager {
           }).catch(() => {});
           break;
 
-        // AI actions — forward to renderer
+        // Renderer routing is always bound to the source WebContents. Build
+        // action-specific payloads; never forward guest routing fields.
         case 'open-link-tab':
         case 'ai-ask':
         case 'ai-summarize':
         case 'ai-translate':
         case 'ai-explain-page':
-        case 'ai-screenshot':
-          if (credentialGuard.isCredentialFillTainted()) break;
-          const owner = currentOwner();
-          if (owner) safeSend(owner.webContents, 'browser-context-menu:ai-action', { tabId, action, ...data });
+        case 'ai-screenshot': {
+          if (credentialGuard.isCredentialFillTainted() || 'tabId' in data) break;
+          const fields: { url?: string; text?: string; lang?: string } = {};
+          if (action === 'open-link-tab') {
+            if (typeof data.url !== 'string' || !data.url ||
+              (data.url !== menu.linkURL && data.url !== menu.srcURL)) break;
+            fields.url = data.url;
+          }
+          if (action === 'ai-ask' || action === 'ai-summarize' || action === 'ai-translate') {
+            if (!menu.selectionText) break;
+            fields.text = menu.selectionText;
+          }
+          if (action === 'ai-translate') {
+            if (!['Spanish', 'French', 'German', 'Japanese', 'Chinese', 'Portuguese'].includes(data.lang)) break;
+            fields.lang = data.lang;
+          }
+          safeSend(menu.owner.webContents, 'browser-context-menu:ai-action', { ...fields, tabId, action });
           break;
+        }
 
         default:
-          console.warn(`[BrowserTabView] Unknown context menu action: ${ action }`);
+          console.warn('[BrowserTabView] unknown-context-menu-action');
         }
       });
     });
@@ -1874,7 +1920,11 @@ export class BrowserTabViewManager {
 
       wc.loadURL(`data:text/html;charset=utf-8,${ encodeURIComponent(certPage) }`).catch(() => {});
       this.failedUrls.set(tabId, url);
-      console.warn(`[BrowserTabView] certificate-error tabId=${ tabId } error=${ error } url=${ redactUrl(url) }`);
+      if (credentialGuard.isCredentialFillTainted()) {
+        console.warn('[BrowserTabView] credential-filled-certificate-error');
+      } else {
+        console.warn(`[BrowserTabView] certificate-error tabId=${ tabId } error=${ error } url=${ redactUrl(url) }`);
+      }
     });
 
     // Intercept the "Proceed anyway" action from the certificate warning page.
@@ -1974,7 +2024,11 @@ export class BrowserTabViewManager {
       const errorPage = buildErrorPage(validatedURL, errorCode, errorDescription);
 
       wc.loadURL(`data:text/html;charset=utf-8,${ encodeURIComponent(errorPage) }`).catch(() => {});
-      console.warn(`[BrowserTabView] did-fail-load tabId=${ tabId } code=${ errorCode } desc=${ errorDescription } url=${ redactUrl(validatedURL) }`);
+      if (credentialGuard.isCredentialFillTainted()) {
+        console.warn('[BrowserTabView] credential-filled-load-failed');
+      } else {
+        console.warn(`[BrowserTabView] did-fail-load tabId=${ tabId } code=${ errorCode } desc=${ errorDescription } url=${ redactUrl(validatedURL) }`);
+      }
 
       // Start polling — check every 5 seconds if the site is back up
       this.startRetry(tabId, validatedURL);
