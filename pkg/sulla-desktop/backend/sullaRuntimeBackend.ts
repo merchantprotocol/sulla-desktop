@@ -1439,6 +1439,9 @@ export default class SullaRuntimeBackend extends events.EventEmitter implements 
         volumes: [vaultTlsBind(), filesTlsBind(true), 'sulla-vault-data:/var/lib/sulla-vault'],
         restart: 'unless-stopped',
         mem_limit: '768m',
+        // CPU weight, not a limit: only matters when the VM is saturated. Every agent model, tool
+        // and git call goes through the vault, so it gets 4x the default 1024 that agent containers get.
+        cpu_shares: 4096,
         // Node is otherwise PID 1 here and never reaps orphans. BusyBox wget
         // forks an ssl_client helper for every HTTPS healthcheck; when it is
         // orphaned it becomes a zombie under Node, one every 10s (~8,600/day).
