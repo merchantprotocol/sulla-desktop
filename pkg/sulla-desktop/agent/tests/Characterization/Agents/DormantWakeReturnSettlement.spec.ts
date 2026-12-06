@@ -61,7 +61,11 @@ dbDescribe('dormant parked worker that returns during a timer wake (real Postgre
     const accepted = inbox.takeAgentCompletions('sulla-desktop', 'orchestrator-thread');
     expect(accepted).toHaveLength(1);
     expect(accepted[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
-    expect(accepted[0].results[0].result).toEqual({ summary: 'all 11 PRs merged; staging deployed' });
+    expect(accepted[0].results[0].result).toEqual({
+      status: 'completed',
+      summary: 'all 11 PRs merged; staging deployed',
+      output: { summary: 'all 11 PRs merged; staging deployed' },
+    });
     await lifecycle.agentJobLifecycle.endDormantWakeTurn(job.jobId, 0);
 
     const settled = await registry.getJob(job.jobId);
