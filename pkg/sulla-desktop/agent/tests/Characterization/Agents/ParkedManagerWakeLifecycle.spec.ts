@@ -9,6 +9,7 @@ import { TestDatabase } from '../../Support/TestDatabase';
 import { ReportProgressWorker } from '../../../tools/agents/report_progress';
 import { sendJobMessage } from '../../../tools/agents/send_job_message';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
+import { ReturnAgentTabContractWorker } from '../../../tools/chat/return_contract';
 import { CheckAgentJobsWorker } from '../../../tools/agents/check_agent_jobs';
 import { buildSubagentDirectoryContext } from '../../../services/SubagentDirectory';
 
@@ -25,6 +26,13 @@ class CheckAgentJobsHarness extends CheckAgentJobsWorker {
 }
 
 class ReturnResultHarness extends ReturnResultWorker {
+  runHarness(threadId: string, input: unknown) {
+    this.setState({ metadata: { threadId } } as any);
+    return this._validatedCall(input);
+  }
+}
+
+class ReturnContractAliasHarness extends ReturnAgentTabContractWorker {
   runHarness(threadId: string, input: unknown) {
     this.setState({ metadata: { threadId } } as any);
     return this._validatedCall(input);
@@ -119,6 +127,130 @@ dbDescribe('parked manager wake, replay and restart lifecycle (real Postgres)', 
     const queued = inbox.takeAgentCompletions('coding-manager', 'wake-a-manager-thread');
     expect(queued).toHaveLength(1);
     expect(queued[0].jobId).toBe(child.jobId);
+  });
+
+  it('hands one accepted parallel result to its parent while runner and sibling remain held live', async() => {
+    // risk: orchestration liveness — a slow runner or sibling must not delay an already accepted contract.
+    const job = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'first', prompt: 'first', status: 'running', threadId: 'immediate-first-thread', spawnMode: 'async' },
+      { agentId: 'codex-sol-worker', label: 'sibling', prompt: 'second', status: 'running', threadId: 'immediate-sibling-thread', spawnMode: 'async' },
+    ], 'sulla-desktop', 'immediate-parent-thread');
+    let releaseRunner!: () => void;
+    let releaseSibling!: () => void;
+    let runnerSettled = false;
+    let siblingSettled = false;
+    const runnerBarrier = new Promise<void>(resolve => { releaseRunner = resolve; });
+    const siblingBarrier = new Promise<void>(resolve => { releaseSibling = resolve; });
+    const wakeHints: string[] = [];
+    inbox.registerCompletionIdleDispatcher((channel, threadId) => wakeHints.push(`${ channel }/${ threadId }`));
+    const returnCall = new ReturnResultHarness().runHarness('immediate-first-thread', { result: { accepted: 'first-result' } });
+    // Model the runner's post-return cleanup and the sibling execution with explicit
+    // barriers: neither lifecycle can settle before the parent receipt assertions.
+    const runner = (async() => { await returnCall; await runnerBarrier; runnerSettled = true; })();
+    const sibling = (async() => { await siblingBarrier; siblingSettled = true; })();
+
+    try {
+      const returned = await returnCall;
+      const queued = inbox.takeAgentCompletions('sulla-desktop', 'immediate-parent-thread');
+      const persisted = await registry.getJob(job.jobId);
+
+      expect(returned.successBoolean).toBe(true);
+      expect(wakeHints).toEqual(['sulla-desktop/immediate-parent-thread']);
+      expect(queued).toHaveLength(1);
+      expect(queued[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
+      expect(queued[0].results[0].result).toEqual({ accepted: 'first-result' });
+      expect(runnerSettled).toBe(false);
+      expect(siblingSettled).toBe(false);
+      expect(persisted?.tasks.map(task => task.status)).toEqual(['running', 'running']);
+      expect(persisted?.tasks[0].completion).toBeUndefined();
+      expect(persisted?.tasks[0].acceptedResult?.result).toEqual({ accepted: 'first-result' });
+    } finally {
+      // The barriers are released only after the parent receipt assertions above.
+      releaseRunner();
+      releaseSibling();
+      await Promise.all([runner, sibling]);
+    }
+  });
+
+  it('offers the first sequential child result without advancing its queued successor', async() => {
+    // risk: scheduling correctness — the result handoff must not settle the running task or advance the sequential runner itself.
+    const job = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'first', prompt: 'first', status: 'running', threadId: 'sequential-first-thread' },
+      { agentId: 'codex-sol-worker', label: 'second', prompt: 'second', status: 'queued', threadId: 'sequential-second-thread' },
+    ], 'sulla-desktop', 'sequential-parent-thread');
+
+    const returned = await new ReturnResultHarness().runHarness('sequential-first-thread', { result: { accepted: 'first' } });
+    const queued = inbox.takeAgentCompletions('sulla-desktop', 'sequential-parent-thread');
+    const persisted = await registry.getJob(job.jobId);
+
+    expect(returned.successBoolean).toBe(true);
+    expect(queued).toHaveLength(1);
+    expect(queued[0].taskIndex).toBe(0);
+    expect(persisted?.tasks.map(task => task.status)).toEqual(['running', 'queued']);
+    expect(persisted?.status).toBe('running');
+  });
+
+  it('uses the same immediate path through the return_contract alias, including tab settlement', async() => {
+    // risk: compatibility routing — the legacy shell-facing alias must not regress to waiting for runner settlement.
+    const tab = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'tab worker', prompt: 'return', status: 'running', threadId: 'immediate-tab-thread' },
+    ], 'sulla-desktop', 'immediate-tab-parent', { visibility: 'tab' });
+
+    const returned = await new ReturnContractAliasHarness().runHarness('immediate-tab-thread', { result: { accepted: true } });
+    const queued = inbox.takeAgentCompletions('sulla-desktop', 'immediate-tab-parent');
+    const settled = await registry.getJob(tab.jobId);
+
+    expect(returned.successBoolean).toBe(true);
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({ jobId: tab.jobId, taskIndex: 0, acceptedResult: true });
+    expect(queued[0].results[0].result).toEqual({ accepted: true });
+    expect(settled?.status).toBe('completed');
+  });
+
+  it('keeps authorization and schema rejection ahead of the accepted-result handoff', async() => {
+    // risk: permission/data integrity — invalid child ownership or payloads must never enter the parent inbox.
+    const owned = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'owner', prompt: 'p', status: 'running', threadId: 'auth-owner-thread' },
+    ], 'sulla-desktop', 'auth-parent-thread');
+    const unauthorized = await new ReturnResultHarness().runHarness('not-owner-thread', { result: { ok: true } });
+    expect(unauthorized.successBoolean).toBe(false);
+    expect((await registry.getJob(owned.jobId))?.tasks[0].returnedAt).toBeUndefined();
+
+    const strict = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'strict', prompt: 'p', status: 'running', threadId: 'schema-owner-thread',
+        contract: { name: 'strict', schema: { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } }, additionalProperties: false } } },
+    ], 'sulla-desktop', 'schema-parent-thread');
+    const invalid = await new ReturnResultHarness().runHarness('schema-owner-thread', { result: { wrong: true } });
+    expect(invalid.successBoolean).toBe(false);
+    expect((await registry.getJob(strict.jobId))?.tasks[0].returnedAt).toBeUndefined();
+    expect(inbox.takeAgentCompletions('sulla-desktop', 'auth-parent-thread')).toEqual([]);
+    expect(inbox.takeAgentCompletions('sulla-desktop', 'schema-parent-thread')).toEqual([]);
+  });
+
+  it('replays the durable accepted winner after runner stop/restart and coalesces later settlement', async() => {
+    // risk: crash/recovery correctness — runner stop after acceptance must not erase the winner or replay it twice.
+    const job = await registry.createJob([
+      { agentId: 'codex-sol-worker', label: 'recovered', prompt: 'work', status: 'running', threadId: 'accepted-recovery-thread' },
+    ], 'recovery-parent', 'accepted-recovery-parent-thread');
+    const returned = await new ReturnResultHarness().runHarness('accepted-recovery-thread', { result: { winner: 'accepted' } });
+    expect(returned.successBoolean).toBe(true);
+    expect(inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread')).toHaveLength(1);
+    expect(await registry.stopJobTask(job.jobId, 0, StopPrincipal.human(), 'runner stopped after return')).toBe('stopped');
+
+    // A crash after enqueue and an ensuing runner stop, but before graph acknowledgement,
+    // loses only process-local inbox state; the accepted task record remains replayable.
+    inbox.clearCompletionInboxes();
+    await recovery.recoverPendingAgentCompletions();
+    const replayed = inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread');
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0]).toMatchObject({ jobId: job.jobId, taskIndex: 0, acceptedResult: true });
+    expect(replayed[0].results[0].result).toEqual({ winner: 'accepted' });
+
+    const lateFailure = { label: 'recovered', status: 'error' as const, output: 'runner failed after return', threadId: 'accepted-recovery-thread' };
+    await registry.completeJob(job.jobId, [lateFailure]);
+    await jobDelivery.deliverJobCompletion(await registry.getJob(job.jobId) as any, [lateFailure]);
+    expect((await registry.getJob(job.jobId))?.results[0].result).toEqual({ winner: 'accepted' });
+    expect(inbox.takeAgentCompletions('recovery-parent', 'accepted-recovery-parent-thread')).toEqual([]);
   });
 
   it('b) delivers a completion wake exactly once, and redelivers once if the turn never consumed it', async() => {

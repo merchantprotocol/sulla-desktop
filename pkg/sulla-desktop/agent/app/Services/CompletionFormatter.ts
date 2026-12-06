@@ -41,6 +41,11 @@ export class CompletionFormatter extends Service {
       const contract = result.contract && result.contract !== 'result' ? ` · contract ${ result.contract }` : '';
       return `### ${ result.label } [${ result.status.toUpperCase() }]${ contract }\n${ result.output }`;
     }).join('\n\n---\n\n');
+    if (entry.acceptedResult) {
+      return `[sub-agent task ${ entry.taskIndex } contract accepted for job ${ entry.jobId }]\n\n` +
+        'This is an individual child result; the runner and any sibling tasks continue on their existing lifecycle.\n\n' +
+        formatted;
+    }
     return `[sub-agent job ${ entry.jobId } complete — ${ entry.results.length } result(s)]\n\n` +
       'These are the results returned by the sub-agent(s) you launched. ' +
       'Continue your orchestration using them (do NOT call check_agent_jobs for this job — the results are below):\n\n' +

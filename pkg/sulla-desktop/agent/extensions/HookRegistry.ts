@@ -152,7 +152,7 @@ export interface HookRegistryOptions {
   safeGranted?: (extensionId: string, hook: SafeExtensionHookName) => boolean | Promise<boolean>;
   /** New hooks require an enabled check at every callback invocation; missing means deny. */
   safeEnabled?: (extensionId: string, hook: SafeExtensionHookName) => boolean | Promise<boolean>;
-  /** Only explicitly configured schemas can dispatch new hooks. */
+  /** Only explicitly configured schemas can dispatch new hooks; the singleton configures only the approved theme schemas. */
   safeSchemas?: ExtensionHookPayloadSchemas;
   audit?: (event: HookAuditEvent) => void;
   defaultTimeoutMs?: number;
