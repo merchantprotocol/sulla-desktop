@@ -79,12 +79,43 @@ export class BrokerStreamSender {
         if (error) reject(error);
         else resolve();
       };
+      const safeFailure = (error: unknown): Error => error instanceof LocalVaultError
+        ? error
+        : new LocalVaultError('upstream_failed', 502, 'Broker upstream stream failed', 'upstream_stream_failed');
+      const fail = (error: unknown, request?: ClientRequest, response?: IncomingMessage) => {
+        if (settled) return;
+        const failure = safeFailure(error);
+        const detail = failure as Error & { code?: unknown; reason?: unknown };
+        const safeToken = (value: unknown): string | undefined =>
+          typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(value) ? value : undefined;
+        const stage = outputStarted ? 'mid_stream' : 'before_output';
+        console.warn(`[VaultBroker] ${ JSON.stringify({
+          callId: timeline?.callId ?? 'unknown',
+          code: safeToken(detail.code) ?? 'upstream_failed',
+          ...(safeToken(detail.reason) ? { reason: safeToken(detail.reason) } : {}),
+          stage,
+        }) }`);
+        timeline?.fail(failure);
+        abortController.abort(failure);
+        if (outputStarted) {
+          sink.destroy(failure);
+          settle();
+        } else {
+          settle(failure);
+        }
+        if (response && !response.destroyed) response.destroy(failure);
+        const upstreamRequest = request ?? current;
+        if (upstreamRequest) this.host.inFlight.delete(upstreamRequest);
+        if (upstreamRequest && !upstreamRequest.destroyed) upstreamRequest.destroy(failure);
+      };
       abortClient = () => {
         if (aborted) return;
         aborted = true;
         if (!signal?.aborted) timeline?.markClientAbort();
         abortController.abort();
+        if (current) this.host.inFlight.delete(current);
         current?.destroy(new LocalVaultError('upstream_failed', 499, 'Broker client disconnected'));
+        settle();
       };
       sink.onAbort(abortClient);
       signal?.addEventListener('abort', abortClient, { once: true });
@@ -112,19 +143,14 @@ export class BrokerStreamSender {
           if (aborted) request.destroy(new LocalVaultError('upstream_failed', 499, 'Broker client disconnected'));
         },
         onError: (_request, safe) => {
-          abortController.abort();
-          if (aborted) { settle(); return; }
-          timeline?.fail(safe);
-          if (outputStarted) {
-            sink.destroy(safe);
-            settle();
-          } else {
-            settle(safe);
-          }
+          if (aborted || settled) { settle(); return; }
+          fail(safe, _request);
         },
         onResponse: (request, response) => {
+          // A response has arrived, so retrying this request could duplicate a provider operation.
+          started = true;
           if (prepared.generation !== this.host.generation) {
-            response.destroy(new LocalVaultError('vault_locked', 423, 'Vault locked during request'));
+            fail(new LocalVaultError('vault_locked', 423, 'Vault locked during request'), request, response);
             return;
           }
           const hasCredentials = prepared.secrets.length > 0;
@@ -135,8 +161,7 @@ export class BrokerStreamSender {
               status: response.statusCode, location,
             })) {
               if (hasCredentials && (BrokerCredentialFields.redact(location, prepared.secrets) !== location || BrokerCredentialFields.hasUnsupportedTextEncoding(location))) {
-                response.resume();
-                request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing redirect cannot be inspected safely', 'response_uninspectable'));
+                fail(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing redirect cannot be inspected safely', 'response_uninspectable'), request, response);
                 return;
               }
               response.resume();
@@ -148,14 +173,12 @@ export class BrokerStreamSender {
               settle();
               return;
             }
-            response.resume();
-            request.destroy(new LocalVaultError('redirect_denied', 403, 'Broker redirects are disabled'));
+            fail(new LocalVaultError('redirect_denied', 403, 'Broker redirects are disabled'), request, response);
             return;
           }
           const contentEncoding = String(response.headers['content-encoding'] ?? 'identity').toLowerCase();
           if (hasCredentials && contentEncoding && contentEncoding !== 'identity') {
-            response.resume();
-            request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Compressed upstream stream cannot be inspected safely', 'upstream_compressed'));
+            fail(new LocalVaultError('invalid_upstream_response', 502, 'Compressed upstream stream cannot be inspected safely', 'upstream_compressed'), request, response);
             return;
           }
           const rawContentType = String(response.headers['content-type'] ?? '');
@@ -170,20 +193,17 @@ export class BrokerStreamSender {
             const mediaType = this.diagnosticMediaType(contentType, prepared.secrets);
             const charset = /(?:^|;)\s*charset\s*=\s*["']?([^;"']+)/i.exec(rawContentType)?.[1]?.trim().toLowerCase();
             if (charset && !['utf-8', 'utf8'].includes(charset)) {
-              response.resume();
-              request.destroy(new LocalVaultError('invalid_upstream_response', 502, `Credential-bearing response representation cannot be inspected safely (media type: ${ mediaType }, non-UTF-8 charset)`, 'upstream_charset_unsupported'));
+              fail(new LocalVaultError('invalid_upstream_response', 502, `Credential-bearing response representation cannot be inspected safely (media type: ${ mediaType }, non-UTF-8 charset)`, 'upstream_charset_unsupported'), request, response);
               return;
             }
             credentialFormat = this.credentialStreamFormat(contentType, prepared, headers);
             if (!credentialFormat) {
-              response.resume();
-              request.destroy(new LocalVaultError('invalid_upstream_response', 502, `Credential-bearing response representation is unsupported (media type: ${ mediaType })`, 'upstream_media_type_unsupported'));
+              fail(new LocalVaultError('invalid_upstream_response', 502, `Credential-bearing response representation is unsupported (media type: ${ mediaType })`, 'upstream_media_type_unsupported'), request, response);
               return;
             }
           }
           if (!binary && !bodyless && contentType && !contentType.startsWith('text/') && !contentType.includes('json') && !contentType.includes('event-stream') && !contentType.includes('ndjson')) {
-            response.resume();
-            request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Streaming adapter requires a textual upstream response', 'upstream_media_type_unsupported'));
+            fail(new LocalVaultError('invalid_upstream_response', 502, 'Streaming adapter requires a textual upstream response', 'upstream_media_type_unsupported'), request, response);
             return;
           }
           const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
@@ -195,7 +215,6 @@ export class BrokerStreamSender {
             if (hasCredentials && BrokerCredentialFields.hasUnsupportedTextEncoding(value)) continue;
             outputHeaders[name] = structural ? value : BrokerCredentialFields.redact(value, prepared.secrets);
           }
-          started = true;
           timeline?.setStatus(response.statusCode ?? 502);
           const credentialGuard: CredentialResponseChunkGuard | undefined = byteGuard ?? (credentialFormat
             ? new CredentialStreamResponseGuard(
@@ -214,8 +233,7 @@ export class BrokerStreamSender {
             reservedInspectionBytes = this.credentialJsonInspectionReservationBytes(declaredJsonBytes);
             if (!sink.reserveResponseBytes(reservedInspectionBytes)) {
               // Whole-body JSON has not sent downstream headers yet, so reject cleanly and ask the caller to retry.
-              response.destroy();
-              request.destroy(this.jsonInspectionBusyError());
+              fail(this.jsonInspectionBusyError(), request, response);
               return;
             }
           }
@@ -244,9 +262,7 @@ export class BrokerStreamSender {
             this.host.inFlight.delete(request);
             settle();
           }).catch(error => {
-            timeline?.fail(error);
-            const failure = error instanceof Error ? error : new Error('Broker response stream failed');
-            request.destroy(failure);
+            fail(error, request, response);
           });
         },
       });

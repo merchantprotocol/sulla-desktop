@@ -15,6 +15,7 @@ export type CredentialStreamFormat = 'json' | 'text' | 'ndjson' | 'event-stream'
 export class CredentialStreamResponseGuard {
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
   private readonly matcher?: CredentialTextMatcher;
+  private readonly variants: readonly string[];
   private jsonBuffer?: Buffer;
   private jsonLength = 0;
   private pendingFrame = '';
@@ -26,8 +27,9 @@ export class CredentialStreamResponseGuard {
     private readonly maxBytes: number,
     private readonly maxFrameBytes = MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
   ) {
+    this.variants = BrokerCredentialFields.responseCredentialVariants(secrets);
     if (format === 'json') this.jsonBuffer = Buffer.allocUnsafe(maxBytes);
-    else this.matcher = new CredentialTextMatcher(secrets);
+    else if (format === 'text') this.matcher = new CredentialTextMatcher(secrets);
   }
 
   push(chunk: Buffer): Buffer[] {
@@ -74,7 +76,7 @@ export class CredentialStreamResponseGuard {
     if (this.format === 'text') return [...this.scan(finalText), ...this.flushMatcher()];
     this.pendingFrame += finalText;
     const frames = this.format === 'ndjson' ? this.consumeNdjson(true) : this.consumeEventStream(true);
-    return [...frames, ...this.flushMatcher()];
+    return frames;
   }
 
   private consumeNdjson(final: boolean): Buffer[] {
@@ -93,12 +95,12 @@ export class CredentialStreamResponseGuard {
   }
 
   private scanJsonLine(line: string, ending: string): Buffer[] {
-    if (!line.trim()) return this.scan(`${ line }${ ending }`);
+    if (!line.trim()) return this.emitFrame(`${ line }${ ending }`);
     if (Buffer.byteLength(line, 'utf8') > this.maxFrameBytes) throw this.unsupported('Credential-bearing JSON frame exceeded the inspection bound');
     let safe: string;
     try { safe = BrokerCredentialFields.scrubJsonResponse(line, this.secrets, this.maxFrameBytes); }
     catch { throw this.unsupported('Credential-bearing JSON frame could not be inspected safely'); }
-    return this.scan(`${ safe }${ ending }`, false);
+    return this.emitFrame(`${ safe }${ ending }`);
   }
 
   private consumeEventStream(final: boolean): Buffer[] {
@@ -159,7 +161,8 @@ export class CredentialStreamResponseGuard {
         safeLines.push(BrokerCredentialFields.redact(line, [...this.secrets]));
       }
     }
-    return this.scan(`${ safeLines.join('\n') }${ ending }`, false);
+    const safeFrame = `${ safeLines.join('\n') }${ ending }`;
+    return this.emitFrame(safeFrame);
   }
 
   private eventDataValue(line: string): string | undefined {
@@ -180,6 +183,18 @@ export class CredentialStreamResponseGuard {
   private flushMatcher(): Buffer[] {
     const safe = this.matcher?.finish() ?? '';
     return safe ? [Buffer.from(safe, 'utf8')] : [];
+  }
+
+  /**
+   * A complete frame has already been fully inspected, so emit it now instead of holding its tail
+   * for a later frame. The full-variant check matches the old matcher's guarantee within the frame;
+   * secrets split across network chunks never reach here because incomplete frames stay pending.
+   */
+  private emitFrame(value: string): Buffer[] {
+    if (this.variants.some(variant => value.includes(variant))) {
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
+    }
+    return value ? [Buffer.from(value, 'utf8')] : [];
   }
 
   private releaseJsonBuffer(): void {
