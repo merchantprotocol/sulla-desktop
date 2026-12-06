@@ -28,7 +28,6 @@ COPY pkg/sulla-desktop/shared/agentJobNames.ts ./pkg/sulla-desktop/shared/agentJ
 # the rest of shared/ and main/ stay out of the container.
 COPY pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts ./pkg/sulla-desktop/shared/providerCliUpdateAuthority.ts
 COPY pkg/sulla-desktop/shared/filesReferences.ts ./pkg/sulla-desktop/shared/filesReferences.ts
-COPY pkg/sulla-desktop/shared/agentJobNames.ts ./pkg/sulla-desktop/shared/agentJobNames.ts
 # Preserve the root ESM package boundary for TypeScript imported from pkg/.
 # Without it, tsx loads those modules as CommonJS and named imports fail.
 COPY package.json ./package.json
@@ -43,6 +42,8 @@ RUN find /app -name node_modules -prune -o -type d ! -perm -005 -exec chmod a+rx
   && find /app -name node_modules -prune -o -type f ! -perm -004 -exec chmod a+r {} +
 USER node
 RUN test -r services/sulla-tools/package.json && test -r services/sulla-tools/src/index.ts
+# Load the real ESM entrypoint as the runtime user, stopping before any network connections.
+RUN env -u SULLA_DATABASE_URL NODE_ENV=production node --import tsx --input-type=module -e "try { await import('./services/sulla-tools/src/index.ts'); throw new Error('Expected tools startup configuration validation'); } catch (error) { if (error.message !== 'SULLA_DATABASE_URL is required') throw error; }"
 # Keep the container authority inert even as Desktop's first-run module evolves.
 RUN ./node_modules/.bin/tsx -e "import('/app/pkg/sulla-desktop/main/firstRun/pendingCredentials.ts').then(m=>{if(m.getPendingCredential('grok')!==undefined||m.hasPendingCredential('grok'))process.exit(1)})"
 # Import the real catalog entrypoint so every manifest/registry dependency must
