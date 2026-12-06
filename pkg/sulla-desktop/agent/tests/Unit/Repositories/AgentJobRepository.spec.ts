@@ -9,7 +9,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
 import { AgentJobChildrenQuery } from '../../../app/Repositories/AgentJobChildrenQuery';
 import { AgentJobRetentionRepository } from '../../../app/Repositories/AgentJobRetentionRepository';
-import type { AgentJob } from '../../../tools/agents/jobRegistry';
+import { JobRecoveryService } from '../../../app/Services/JobRecoveryService';
+import { JobRuntimeRegistry } from '../../../app/Services/JobRuntimeRegistry';
+import { JobTaskLocator } from '../../../app/Services/JobTaskLocator';
+import { OrphanedChildResultService } from '../../../services/OrphanedChildResultService';
+import type { AgentJob, AgentJobResult } from '../../../tools/agents/jobRegistry';
 import { TestDatabase } from '../../Support/TestDatabase';
 import { up as normalizeTasks } from '../../../database/migrations/0155_normalize_agent_job_tasks';
 
@@ -546,6 +550,50 @@ dbDescribe('AgentJobRepository', () => {
     expect(await repository.pendingCompletions(1)).toHaveLength(1);
     await repository.markCompletionDelivered('poll-stale');
     expect((await repository.pendingCompletions()).map(item => item.jobId)).not.toContain('poll-stale');
+  });
+
+  it('resolves overlapping persisted task threads by exact parent job and task index', async() => {
+    // risk: a newer unrelated task with a reused thread ID must not hide or replace the persisted parent.
+    const threadId = 'overlapping-persisted-task-thread';
+    const exactParent = job('overlap-exact-parent', 100);
+    exactParent.parentChannel = 'root-channel';
+    exactParent.parentThreadId = 'overlap-root-thread';
+    exactParent.tasks[0] = { ...exactParent.tasks[0], threadId, status: 'error' };
+    await repository.insertJob(exactParent);
+    await repository.fail(exactParent.jobId, 'manager failed', exactParent.tasks);
+
+    const newerParent = job('overlap-newer-owner', 200);
+    newerParent.parentChannel = 'other-channel';
+    newerParent.parentThreadId = 'other-root-thread';
+    newerParent.tasks[0] = { ...newerParent.tasks[0], threadId, status: 'running' };
+    await repository.insertJob(newerParent);
+
+    const child = job('overlap-accepted-child', 300);
+    child.parentChannel = 'manager-channel';
+    child.parentThreadId = threadId;
+    child.parentJobId = exactParent.jobId;
+    child.parentTaskIndex = 0;
+    child.tasks[0] = { ...child.tasks[0], threadId: 'overlap-child-thread', returnedAt: 300 };
+    await repository.insertJob(child);
+    await database.query('UPDATE agent_jobs SET parent_job_id = $2, parent_task_index = $3 WHERE job_id = $1', [child.jobId, exactParent.jobId, 0]);
+
+    expect((await repository.findByTaskThread(threadId))?.jobId).toBe(newerParent.jobId);
+    const locator = new JobTaskLocator(repository, new JobRuntimeRegistry(), new JobRecoveryService(repository));
+    const routing = new OrphanedChildResultService({
+      findPersistedTaskByIdentity: (jobId, taskIndex, expectedThreadId) => locator.findPersistedTaskByIdentity(jobId, taskIndex, expectedThreadId),
+      hasPersistedTaskThread: expectedThreadId => locator.hasPersistedTaskThread(expectedThreadId),
+      findPersistedParentLineage: jobId => repository.parentLineage(jobId),
+      appendOrphanNotice: (jobId, notice) => repository.appendOrphanNotice(jobId, notice),
+    });
+    const accepted: AgentJobResult = { label: 'worker', status: 'completed', output: 'persisted answer', threadId: 'overlap-child-thread' };
+
+    const resolution = await routing.resolve(child, [accepted], 0);
+
+    expect(resolution).toMatchObject({
+      kind: 'orphaned',
+      route: { channel: 'root-channel', threadId: 'overlap-root-thread' },
+      capture: { manager: { jobId: exactParent.jobId } },
+    });
   });
 
   it('keeps a live descendant visible through a terminal parent older than the display window', async() => {

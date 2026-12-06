@@ -4,11 +4,11 @@
 
 import { AgentCompletionInboxService } from '../Services/AgentCompletionInboxService';
 import { AgentCompletionRecoveryService } from '../Services/AgentCompletionRecoveryService';
-import { CompletionFormatter } from '../Services/CompletionFormatter';
+import { CompletionFormatter, COMPLETION_RESULT_LIMIT } from '../Services/CompletionFormatter';
 import { CompletionIdleDispatcher } from '../Services/CompletionIdleDispatcher';
 import { PendingCompletionRegistrySource } from '../Services/PendingCompletionRegistrySource';
 
-export const COMPLETION_RESULT_LIMIT = 8_000;
+export { COMPLETION_RESULT_LIMIT } from '../Services/CompletionFormatter';
 
 export class AgentCompletionServiceProvider {
   readonly inbox: AgentCompletionInboxService;

@@ -228,9 +228,13 @@ async findTaskByThread(threadId: string): Promise<{ job: AgentJob; taskIndex: nu
   return this.taskLocator.findTaskByThread(threadId);
 }
 
-/** Persisted lineage reads are used for routing so a stale cache cannot redirect accepted results. */
-async findPersistedTaskByThread(threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined> {
-  return this.taskLocator.findPersistedTaskByThread(threadId);
+/** Persisted lineage reads use the recorded job/task identity, then validate its thread. */
+async findPersistedTaskByIdentity(jobId: string, taskIndex: number, threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined> {
+  return this.taskLocator.findPersistedTaskByIdentity(jobId, taskIndex, threadId);
+}
+
+async hasPersistedTaskThread(threadId: string): Promise<boolean> {
+  return this.taskLocator.hasPersistedTaskThread(threadId);
 }
 
 async findPersistedParentLineage(jobId: string): Promise<PersistedAgentJobLineage | undefined> {

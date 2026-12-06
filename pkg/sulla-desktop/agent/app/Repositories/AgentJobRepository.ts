@@ -544,6 +544,14 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     return row ? this.map(row) : undefined;
   }
 
+  /** Checks thread ownership without selecting an arbitrary owner when IDs overlap. */
+  async hasTaskThread(threadId: string): Promise<boolean> {
+    const row = await this.connection.first(`SELECT EXISTS (
+      SELECT 1 FROM agent_job_tasks WHERE thread_id = $1
+    ) AS present`, [threadId]);
+    return row?.present === true || row?.present === 't';
+  }
+
   /** Reads the normalized persisted parent-task relationship, bypassing hot-cache snapshots. */
   async parentLineage(jobId: string): Promise<PersistedAgentJobLineage | undefined> {
     const row = await this.connection.first(`SELECT parent_channel, parent_thread_id, parent_job_id, parent_task_index

@@ -12,7 +12,8 @@ export interface PersistedParentLineage {
 }
 
 export interface OrphanedChildJobStore {
-  findPersistedTaskByThread(threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined>;
+  findPersistedTaskByIdentity(jobId: string, taskIndex: number, threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined>;
+  hasPersistedTaskThread(threadId: string): Promise<boolean>;
   findPersistedParentLineage(jobId: string): Promise<PersistedParentLineage | undefined>;
   appendOrphanNotice(jobId: string, notice: OrphanedChildNotice): Promise<boolean>;
 }
@@ -43,12 +44,9 @@ export class OrphanedChildResultService {
     const persistedChild = await this.withPersistedLineage(child);
     if (!persistedChild?.parentThreadId) return { kind: 'unavailable' };
 
-    let parentOwner = await this.jobs.findPersistedTaskByThread(persistedChild.parentThreadId);
-    if (!this.parentMatches(persistedChild, parentOwner)) {
-      return parentOwner || !this.isRootParent(persistedChild)
-        ? { kind: 'unavailable' }
-        : { kind: 'direct', route: this.routeFor(persistedChild) };
-    }
+    const parent = await this.findPersistedParent(persistedChild);
+    if (!parent.matches) return { kind: 'unavailable' };
+    let parentOwner = parent.owner;
     if (!parentOwner) return { kind: 'direct', route: this.routeFor(persistedChild) };
 
     const terminalManagers: OrphanedTerminalManager[] = [];
@@ -82,19 +80,20 @@ export class OrphanedChildResultService {
         recordedAt: this.clock(),
       };
       // Audit persistence is deliberately independent from delivery. A duplicate notice must not
-      // suppress a retry whose inbox insertion or wake failed after this write succeeded.
-      await this.jobs.appendOrphanNotice(manager.jobId, notice);
+      // suppress a retry whose inbox insertion or wake failed after this write succeeded, and a
+      // cache-refresh failure after the audit write must not suppress an eligible ancestor route.
+      try {
+        await this.jobs.appendOrphanNotice(manager.jobId, notice);
+      } catch (error) {
+        console.warn(`[OrphanedChildResultService] audit append/refresh failed for ${ manager.jobId }; continuing route:`, error);
+      }
       terminalManagers.push({ job: manager, taskIndex: parentOwner.taskIndex, jobStatus: manager.status, taskStatus: managerTask.status });
       firstNotice ??= notice;
       firstManager ??= manager;
 
-      if (!manager.parentThreadId) return { kind: 'unavailable', capture: this.capture(firstNotice, firstManager, terminalManagers) };
-      const nextOwner = await this.jobs.findPersistedTaskByThread(manager.parentThreadId);
-      if (!this.parentMatches(manager, nextOwner)) {
-        return !nextOwner && this.isRootParent(manager)
-          ? { kind: 'orphaned', route: this.routeFor(manager), capture: this.capture(firstNotice, firstManager, terminalManagers) }
-          : { kind: 'unavailable', capture: this.capture(firstNotice, firstManager, terminalManagers) };
-      }
+      const nextParent = await this.findPersistedParent(manager);
+      if (!nextParent.matches) return { kind: 'unavailable', capture: this.capture(firstNotice, firstManager, terminalManagers) };
+      const nextOwner = nextParent.owner;
       if (!nextOwner) return { kind: 'orphaned', route: this.routeFor(manager), capture: this.capture(firstNotice, firstManager, terminalManagers) };
 
       currentJob = manager;
@@ -120,11 +119,18 @@ export class OrphanedChildResultService {
     };
   }
 
-  private parentMatches(job: AgentJob, owner: { job: AgentJob; taskIndex: number } | undefined): boolean {
-    if (job.parentJobId === null && job.parentTaskIndex === null) return owner === undefined;
-    if (job.parentJobId === null || job.parentTaskIndex === null || job.parentJobId === undefined || job.parentTaskIndex === undefined) return false;
+  private async findPersistedParent(job: AgentJob): Promise<{ owner?: { job: AgentJob; taskIndex: number }; matches: boolean }> {
+    if (!job.parentThreadId) return { matches: false };
+    if (this.isRootParent(job)) {
+      return { matches: !(await this.jobs.hasPersistedTaskThread(job.parentThreadId)) };
+    }
+    if (!job.parentJobId || job.parentTaskIndex === null || job.parentTaskIndex === undefined) return { matches: false };
+    const owner = await this.jobs.findPersistedTaskByIdentity(job.parentJobId, job.parentTaskIndex, job.parentThreadId);
     const task = owner?.job.tasks[owner.taskIndex];
-    return Boolean(owner && task && task.threadId === job.parentThreadId && owner.job.jobId === job.parentJobId && owner.taskIndex === job.parentTaskIndex);
+    return {
+      owner,
+      matches: Boolean(owner && task && owner.job.jobId === job.parentJobId && owner.taskIndex === job.parentTaskIndex && task.threadId === job.parentThreadId),
+    };
   }
 
   private isRootParent(job: AgentJob): boolean {

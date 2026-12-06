@@ -5,6 +5,8 @@
 import { Service } from '@sulla/foundation';
 import type { PendingCompletion } from './AgentCompletionInboxService';
 
+export const COMPLETION_RESULT_LIMIT = 8_000;
+
 export class CompletionFormatter extends Service {
   constructor(private readonly resultLimit: number) {
     super();
@@ -36,7 +38,7 @@ export class CompletionFormatter extends Service {
       const notice = deliveryNote ? `${ deliveryNote }\n\n` : '';
       return `[sub-agent task ${ entry.taskIndex } contract accepted for job ${ entry.jobId }]\n\n` +
         'This is an individual child result; the runner and any sibling tasks continue on their existing lifecycle.\n\n' +
-        notice + audit + formatted;
+        formatted + (notice || audit ? `\n\n${ notice }${ audit }` : '');
     }
     if (entry.terminal?.status === 'stopped') {
       const stoppedBy = entry.terminal.stoppedBy === 'human'

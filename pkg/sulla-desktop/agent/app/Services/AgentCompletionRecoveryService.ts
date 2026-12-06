@@ -90,12 +90,13 @@ export class AgentCompletionRecoveryService extends Service {
       : await this.source.pendingCompletions?.() ?? [];
     const pending: Array<{ job: AgentJob; task: AgentJobTask & { completionFirstDeliveredAt?: number }; taskIndex: number; result: AgentJobResult; queuedAtMs: number }> = [];
     for (const job of jobs) {
-      const hasPendingAcceptedReturn = job.tasks.some(task => task.returnedAt !== undefined && !this.deliveryPolicy.isDelivered(job, task));
+      const hasPendingAcceptedReturn = job.tasks.some(task => task?.returnedAt !== undefined && !this.deliveryPolicy.isDelivered(job, task));
       if ((job.status === 'stopped' && !hasPendingAcceptedReturn) || this.inFlight.has(job.jobId) || !job.parentChannel || !job.parentThreadId) continue;
       this.inFlight.add(job.jobId);
       try {
         for (let taskIndex = 0; taskIndex < job.tasks.length; taskIndex++) {
-          const task = job.tasks[taskIndex] as AgentJobTask & { completionFirstDeliveredAt?: number };
+          const task = job.tasks[taskIndex] as (AgentJobTask & { completionFirstDeliveredAt?: number }) | null | undefined;
+          if (!task) continue;
           // An explicit stop still suppresses ordinary stopped-task notices,
           // but it cannot erase a contract that was durably accepted first.
           if (job.status === 'stopped' && task.returnedAt === undefined) continue;

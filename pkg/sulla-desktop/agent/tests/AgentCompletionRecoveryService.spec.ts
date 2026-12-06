@@ -59,6 +59,31 @@ describe('AgentCompletionRecoveryService', () => {
     expect(entries.every(entry => entry.acceptedResult)).toBe(true);
   });
 
+  it('replays later accepted task slots without compacting sparse persisted arrays', async() => {
+    // risk: a null task slot must not abort recovery or shift a later contract to the wrong task index.
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const first = result('sparse first');
+    const later = result('sparse later');
+    const source = {
+      getPendingCompletions: vi.fn().mockResolvedValue([{
+        jobId: 'job-sparse-recovery', status: 'running', createdAt: 1, finishedAt: null, taskCount: 3,
+        tasks: [
+          { status: 'running', returnedAt: 10, acceptedResult: first },
+          null,
+          { status: 'running', returnedAt: 20, acceptedResult: later },
+        ],
+        results: [first, null, later], parentChannel: 'parent', parentThreadId: 'thread',
+      }]),
+    };
+    const recovery = new AgentCompletionRecoveryService(source as any, inbox, undefined, () => 100);
+
+    await recovery.recover();
+
+    const entries = inbox.take('parent', 'thread');
+    expect(entries.map(entry => entry.taskIndex)).toEqual([0, 2]);
+    expect(entries.map(entry => entry.results[0].output)).toEqual(['sparse first', 'sparse later']);
+  });
+
   it('reissues a missed wake hint from the immutable accepted result without duplicating its inbox entry', async() => {
     // risk: a wake is only a hint — a dropped dispatch must be recoverable without losing or duplicating the durable winner.
     let wakeHints = 0;
