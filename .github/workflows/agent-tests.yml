@@ -429,7 +429,6 @@ jobs:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
       - name: Provision pinned Electron binary for full runtime specs
-        if: github.event_name != 'pull_request'
         run: |
           if ! env -u ELECTRON_SKIP_BINARY_DOWNLOAD node node_modules/electron/install.js >/dev/null 2>&1; then
             echo "::error title=Electron provisioning failed::The pinned Electron binary installer did not complete."
