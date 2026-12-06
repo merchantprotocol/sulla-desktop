@@ -56,6 +56,8 @@ export interface ExtensionThemeContributionLease {
 
 export const EXTENSION_THEME_AVAILABILITY_SCHEMA: ExtensionHookPayloadSchema = {
   type: 'object',
+  // Theme availability is the only safe action whose valid event may carry 128 IDs per direction.
+  maxArrayItems: 128,
   fields: {
     addedIds: { type: 'array', items: { type: 'string', maxLength: 1_100 }, maxItems: 128 },
     removedIds: { type: 'array', items: { type: 'string', maxLength: 1_100 }, maxItems: 128 },
@@ -141,6 +143,8 @@ export interface ExtensionHookPayloadSchema {
   type: 'object';
   fields: Readonly<Record<string, HookPayloadSchemaNode>>;
   maxBytes?: number;
+  /** Defaults to the global 64-item ceiling; only trusted schemas may opt into a larger bound. */
+  maxArrayItems?: number;
 }
 export interface SafeHookInvocationContext { schema: ExtensionHookPayloadSchema }
 export type ExtensionHookPayloadSchemas = Partial<Record<SafeExtensionHookName, ExtensionHookPayloadSchema>>;

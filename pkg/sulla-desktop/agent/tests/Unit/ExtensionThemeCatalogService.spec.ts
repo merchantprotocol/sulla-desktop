@@ -16,10 +16,12 @@ import {
   EXTENSION_THEME_AVAILABILITY_SCHEMA,
   EXTENSION_THEME_CONTRIBUTIONS_SCHEMA,
   HookRegistry,
+  isValidExtensionHookPayload,
   revokeAllExtensionHookGrants,
   setExtensionHookGrant,
   type ExtensionThemeContributionPayload,
   type ExtensionThemeAvailabilityPayload,
+  type ExtensionHookPayloadSchema,
 } from '../../extensions/HookRegistry';
 
 const colors: ThemePaletteColors = {
@@ -34,6 +36,17 @@ const colors: ThemePaletteColors = {
 
 function palette(key: string, label: string) {
   return { key, label, variants: [{ mode: 'light', colors: { ...colors } }] };
+}
+
+function dualModePalette(key: string, label: string) {
+  return {
+    key,
+    label,
+    variants: [
+      { mode: 'light', colors: { ...colors } },
+      { mode: 'dark', colors: { ...colors } },
+    ],
+  };
 }
 
 class InMemoryThemeContributorRepository implements ExtensionThemeContributorRepository {
@@ -792,6 +805,93 @@ describe('headless extension theme catalog service', () => {
     expect(Object.isFrozen(deliveredPayloads[0])).toBe(true);
     expect(grantChecks).toEqual([owner, owner]);
     expect(enabledChecks).toEqual([owner, owner, owner]);
+  });
+
+  it('delivers complete 64-ID and 128-ID owner-only deltas while denying a revoked owner', async() => {
+    // risk: permissions — large valid theme deltas must reach only the exact granted owner, never an unrelated or revoked extension.
+    const owner = 'function:a';
+    const other = 'function:b';
+    const enabled = new Set([owner, other]);
+    const granted = new Set([owner, other]);
+    const deliveries: Array<{ extensionId: string; payload: Readonly<ExtensionThemeAvailabilityPayload> }> = [];
+    const paletteValidator = new ThemePaletteValidator();
+    const registry = new ExtensionThemeRegistry(paletteValidator);
+    const extensions: EnabledThemeExtension[] = [{ slug: 'a', manifest: { themes: [] } }];
+    const repository = new InMemoryThemeContributorRepository(extensions);
+    const hooks = new HookRegistry({
+      safeGranted: async(extensionId, hook) => hook === 'on_theme_availability_changed' && granted.has(extensionId),
+      safeEnabled: async(extensionId) => enabled.has(extensionId),
+      safeSchemas: {
+        on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA,
+        theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA,
+      },
+    });
+    for (const extensionId of [owner, other]) {
+      hooks.register({
+        extensionId,
+        hook: 'on_theme_availability_changed',
+        handler: async(payload) => { deliveries.push({ extensionId, payload }); },
+      });
+    }
+    hooks.register({
+      extensionId: owner,
+      hook: 'theme_contributions',
+      handler: async(payload) => ({ value: payload }),
+    });
+
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(hooks),
+      hooks,
+      paletteValidator,
+    );
+    const ownerId = ExtensionThemeRegistry.encodeOwner(owner);
+    const themesFor = (count: number) => Array.from({ length: count }, (_value, index) => {
+      const suffix = String(index).padStart(2, '0');
+      return dualModePalette(`theme-${ suffix }`, `Theme ${ suffix }`);
+    });
+    const expectedIdsFor = (count: number) => Array.from({ length: count }, (_value, index) => {
+      const suffix = String(index).padStart(2, '0');
+      return ['light', 'dark'].map(mode => `extension:${ ownerId }:theme-${ suffix }:${ mode }`);
+    }).flat().sort();
+
+    repository.replace([{ slug: 'a', manifest: { themes: themesFor(32) } }]);
+    await service.rebuild();
+    expect(deliveries).toEqual([{
+      extensionId: owner,
+      payload: { addedIds: expectedIdsFor(32), removedIds: [] },
+    }]);
+    expect(deliveries[0].payload.addedIds).toHaveLength(64);
+
+    repository.replace([]);
+    await service.rebuild();
+    deliveries.splice(0);
+
+    repository.replace([{ slug: 'a', manifest: { themes: themesFor(64) } }]);
+    await service.rebuild();
+    expect(deliveries).toEqual([{
+      extensionId: owner,
+      payload: { addedIds: expectedIdsFor(64), removedIds: [] },
+    }]);
+    expect(deliveries[0].payload.addedIds).toHaveLength(128);
+
+    granted.delete(owner);
+    repository.replace([]);
+    deliveries.splice(0);
+    await service.rebuild();
+    expect(deliveries).toEqual([]);
+  });
+
+  it('retains the 64-item limit for generic safe-hook payload arrays', () => {
+    // risk: safety — the theme-only size exception must not widen unrelated callback payloads.
+    const genericSchema: ExtensionHookPayloadSchema = {
+      type: 'object',
+      fields: { ids: { type: 'array', items: { type: 'string' }, maxItems: 128 } },
+    };
+
+    expect(isValidExtensionHookPayload({ ids: Array.from({ length: 64 }, (_value, index) => `id-${ index }`) }, genericSchema)).toBe(true);
+    expect(isValidExtensionHookPayload({ ids: Array.from({ length: 65 }, (_value, index) => `id-${ index }`) }, genericSchema)).toBe(false);
   });
 
   it('drops pending owner dispatches after grant mutation and stale registration replacement', async() => {

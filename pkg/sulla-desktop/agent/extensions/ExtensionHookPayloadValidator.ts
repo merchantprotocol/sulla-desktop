@@ -8,6 +8,7 @@ import type { ExtensionHookPayloadSchema, HookPayloadSchemaNode } from './HookRe
 const MAX_SAFE_HOOK_DEPTH = 8;
 const MAX_SAFE_HOOK_NODES = 256;
 const MAX_SAFE_HOOK_ARRAY_ITEMS = 64;
+const MAX_SAFE_HOOK_ARRAY_ITEMS_CEILING = 128;
 const MAX_SAFE_HOOK_STRING_LENGTH = 4_096;
 const MAX_SAFE_HOOK_BYTES = 16_384;
 export const INVALID_EXTENSION_HOOK_PAYLOAD = Symbol('invalid-extension-hook-payload');
@@ -18,9 +19,11 @@ export class ExtensionHookPayloadValidator {
     try {
       if (!schema || schema.type !== 'object' || !schema.fields || typeof schema.fields !== 'object') return INVALID_EXTENSION_HOOK_PAYLOAD;
       const maxBytes = schema.maxBytes === undefined ? MAX_SAFE_HOOK_BYTES : schema.maxBytes;
+      const maxArrayItems = schema.maxArrayItems ?? MAX_SAFE_HOOK_ARRAY_ITEMS;
       if (!Number.isInteger(maxBytes) || maxBytes < 1) return INVALID_EXTENSION_HOOK_PAYLOAD;
+      if (!Number.isInteger(maxArrayItems) || maxArrayItems < 1 || maxArrayItems > MAX_SAFE_HOOK_ARRAY_ITEMS_CEILING) return INVALID_EXTENSION_HOOK_PAYLOAD;
       if (Object.keys(schema.fields).some(key => !key || key === '__proto__' || key === 'constructor' || key === 'prototype')) return INVALID_EXTENSION_HOOK_PAYLOAD;
-      const state = { nodes: 0, seen: new WeakSet<object>() };
+      const state = { nodes: 0, seen: new WeakSet<object>(), maxArrayItems };
       const result = this.cloneObject(value, schema.fields, state, 0);
       if (result === INVALID_EXTENSION_HOOK_PAYLOAD) return INVALID_EXTENSION_HOOK_PAYLOAD;
       const encoded = JSON.stringify(result);
@@ -66,7 +69,7 @@ export class ExtensionHookPayloadValidator {
   private cloneObject(
     value: unknown,
     fields: Readonly<Record<string, HookPayloadSchemaNode>>,
-    state: { nodes: number; seen: WeakSet<object> },
+    state: { nodes: number; seen: WeakSet<object>; maxArrayItems: number },
     depth: number,
   ): Record<string, unknown> | typeof INVALID_EXTENSION_HOOK_PAYLOAD {
     if (!value || typeof value !== 'object' || Array.isArray(value) || depth > MAX_SAFE_HOOK_DEPTH || !this.isPlainObject(value)) return INVALID_EXTENSION_HOOK_PAYLOAD;
@@ -95,7 +98,7 @@ export class ExtensionHookPayloadValidator {
   private cloneNode(
     value: unknown,
     schema: HookPayloadSchemaNode,
-    state: { nodes: number; seen: WeakSet<object> },
+    state: { nodes: number; seen: WeakSet<object>; maxArrayItems: number },
     depth: number,
   ): unknown | typeof INVALID_EXTENSION_HOOK_PAYLOAD {
     if (depth > MAX_SAFE_HOOK_DEPTH) return INVALID_EXTENSION_HOOK_PAYLOAD;
@@ -112,7 +115,7 @@ export class ExtensionHookPayloadValidator {
       case 'boolean': return typeof value === 'boolean' ? value : INVALID_EXTENSION_HOOK_PAYLOAD;
       case 'null': return value === null ? null : INVALID_EXTENSION_HOOK_PAYLOAD;
       case 'array': {
-        if (!Array.isArray(value) || value.length > Math.min(MAX_SAFE_HOOK_ARRAY_ITEMS, schema.maxItems ?? MAX_SAFE_HOOK_ARRAY_ITEMS)) return INVALID_EXTENSION_HOOK_PAYLOAD;
+        if (!Array.isArray(value) || value.length > Math.min(state.maxArrayItems, schema.maxItems ?? state.maxArrayItems)) return INVALID_EXTENSION_HOOK_PAYLOAD;
         if (Reflect.ownKeys(value).length !== value.length + 1 || Object.keys(value).length !== value.length) return INVALID_EXTENSION_HOOK_PAYLOAD;
         if (state.seen.has(value)) return INVALID_EXTENSION_HOOK_PAYLOAD;
         state.seen.add(value);
