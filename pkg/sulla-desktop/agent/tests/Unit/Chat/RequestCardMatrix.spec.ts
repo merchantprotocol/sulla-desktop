@@ -74,6 +74,7 @@ import { PublishApprovalRouter } from '@pkg/agent/tools/files/PublishApprovalRou
 import { WorkflowHumanInputRequester } from '@pkg/agent/workflow/WorkflowHumanInputRequester';
 import { createMessageDispatcher } from '@pkg/agent/database/models/MessageDispatcher';
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
+import InlineTextPreview from '@pkg/pages/chat/components/files/inline/InlineTextPreview.vue';
 import Transcript from '@pkg/pages/chat/components/transcript/Transcript.vue';
 import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import ToolQuestion from '@pkg/pages/chat/components/tool/ToolQuestion.vue';
@@ -554,8 +555,10 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
     // The card can reload or remount; every read must still name the exact requested version.
     expect(world.desktop.fileVersionReads.length).toBeGreaterThan(0);
     expect(world.desktop.fileVersionReads.every(read => read.fileId === 'file-1' && read.versionId === 'version-1')).toBe(true);
-    // Markdown is inserted with v-html in the real preview body, so assert that rendered display seam.
-    expect(cards[0].get('.inline-markdown-body').element.textContent).toContain('A real, loadable Files version.');
+    const preview = cards[0].findComponent(InlineTextPreview);
+    expect(preview.exists()).toBe(true);
+    expect(preview.props('kind')).toBe('markdown');
+    expect(preview.props('content')).toBe('# Matrix draft\n\nA real, loadable Files version.\n');
   }
   expect(kind.open(cards[0])).toBe(true);
   expect(other.cards(row.id)).toHaveLength(0);
