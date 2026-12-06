@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 
 import { HumanWebsiteLoginAccountProjector } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginAccountProjector';
+import { HumanWebsiteLoginResolver } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginResolver';
 import { HumanWebsiteLoginPolicy } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy';
 import { WebsiteLoginMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata';
 import { IsolatedWorldLoginFiller } from '../../../../main/startup/IsolatedWorldLoginFiller';
@@ -27,11 +28,28 @@ describe('human website-login routing policy', () => {
     expect(access.levelForListingFromCopies(proposed, held, 'qa-agent')).toBe('none');
   });
 
-  it('normalizes an absent agent list but rejects a present malformed list', () => {
+  it('allows a legacy absent agent list without overriding a restriction in either copy', () => {
     const legacy = { mode: 'agents', level: 'autofill', sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
+    const restricted = policy({ agents: ['other-agent'] });
+    const origin = 'https://bank.example.test';
 
     expect(access.levelForListing(legacy, 'qa-agent')).toBe('autofill');
-    expect(access.levelForListing({ ...legacy, agents: 'qa-agent' }, 'qa-agent')).toBe('none');
+    expect(access.levelForFillFromCopies(legacy, legacy, 'qa-agent', origin)).toBe('autofill');
+    for (const [database, encrypted] of [[legacy, restricted], [restricted, legacy]]) {
+      expect(access.levelForListingFromCopies(database, encrypted, 'qa-agent')).toBe('none');
+      expect(access.levelForFillFromCopies(database, encrypted, 'qa-agent', origin)).toBe('none');
+    }
+    for (const agents of ['qa-agent', null, undefined, [false]]) {
+      const malformed = { ...legacy, agents };
+      expect(access.levelForListingFromCopies(legacy, malformed, 'qa-agent')).toBe('none');
+      expect(access.levelForFillFromCopies(malformed, legacy, 'qa-agent', origin)).toBe('none');
+    }
+  });
+
+  it('fails closed when a human-item policy is missing its level or has an invalid mode', () => {
+    const missingLevel = { mode: 'agents', sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
+    expect(access.levelForListing(missingLevel, 'qa-agent')).toBe('none');
+    expect(access.levelForListing({ ...missingLevel, mode: 'unknown', level: 'autofill' }, 'qa-agent')).toBe('none');
   });
 
   it('never lets a saved HTTPS origin downgrade to HTTP, while allowing an upgrade', () => {
@@ -93,20 +111,20 @@ describe('human website-login routing policy', () => {
   });
 
   it('checks full and historical credential values before truncating an item title', () => {
-    const projector = new HumanWebsiteLoginAccountProjector(metadata, access);
-    const account = (name: string, history: string[]) => projector.project(
-      { id: '11111111-1111-4111-8111-111111111111', agent_policy: policy(), item_type: 'login' } as any,
-      {
+    const projector = new HumanWebsiteLoginAccountProjector(metadata);
+    const resolver = new HumanWebsiteLoginResolver(metadata, access);
+    const account = (name: string, history: string[]) => {
+      const row = { id: '11111111-1111-4111-8111-111111111111', agent_policy: policy(), item_type: 'login', integration_ref: null } as any;
+      const listing = resolver.forListing(row, {
         type: 'login', name, username: 'synthetic-user@example.test', password: 'current-password-marker',
         passwordHistory: history.map(password => ({ password })), uris: [{ uri: 'https://login.example.test' }], agentPolicy: policy(),
-      } as any,
-      undefined,
-      'qa-agent',
-    );
+      } as any, 'qa-agent');
+      return listing && projector.project(row, listing);
+    };
 
     const activeSecret = 'current-password-marker';
     const historicalSecret = 'rotated-secret-marker-804a';
-    expect(account(`${ 'x'.repeat(118) }${ activeSecret }`, [])?.properties.account_label).toBe('Website login');
-    expect(account(`old ${ historicalSecret }`, [historicalSecret])?.properties.account_label).toBe('Website login');
+    expect(account(`${ 'x'.repeat(118) }${ activeSecret }`, [])?.properties.account_label).toBe('Saved login');
+    expect(account(`old ${ historicalSecret }`, [historicalSecret])?.properties.account_label).toBe('Saved login');
   });
 });

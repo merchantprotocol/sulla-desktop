@@ -52,7 +52,7 @@ export class IntegrationIsEnabledWorker extends BaseTool {
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
       // Website status is derived from the scoped list, so a locked or unavailable vault must
       // surface as an error instead of a successful "Enabled: No".
-      const accounts = await service.getAccounts(account_type, { agentContext: this.executionContext, strict: account_type === 'website' });
+      const accounts = await service.getAccounts(account_type, { audience: 'agent', agentContext: this.executionContext });
       const visibleAccounts = await this.websiteAccounts.visibleAccounts(service, account_type, accounts, agentId, this.executionContext);
       const anyConnected = account_type === 'website'
         ? visibleAccounts.some(account => account.connected)
@@ -71,9 +71,13 @@ Active account: ${ activeAccountId }
 Connected at: ${ status.connected_at ? new Date(status.connected_at).toLocaleString() : 'Never' }
 Last sync at: ${ status.last_sync_at ? new Date(status.last_sync_at).toLocaleString() : 'Never' }`;
 
-      if (visibleAccounts.length > 1) {
+      if (visibleAccounts.length > 1 || (account_type === 'website' && visibleAccounts.some(account => account.humanItem === true))) {
         responseString += `\n\nAccounts (${ visibleAccounts.length }):`;
         for (const acct of visibleAccounts) {
+          if (this.websiteAccounts.isHumanWebsiteLogin(account_type, acct)) {
+            responseString += `\n- ${ await this.websiteAccounts.humanAccountSummary(service, acct, this.executionContext) }`;
+            continue;
+          }
           const marker = acct.active ? ' ★ ACTIVE' : '';
           responseString += `\n- ${ acct.label } (${ acct.account_id }) | ${ acct.connected ? 'Connected' : 'Disconnected' }${ marker }`;
         }
@@ -84,7 +88,7 @@ Last sync at: ${ status.last_sync_at ? new Date(status.last_sync_at).toLocaleStr
         responseString,
       };
     } catch (error) {
-      if (error instanceof Error) {
+      if (account_type !== 'website' && error instanceof Error) {
         return {
           successBoolean: false,
           responseString: `Error checking integration status: ${ error.message }`,

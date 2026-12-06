@@ -10,6 +10,7 @@ import { VaultOpenSignal } from './VaultOpenSignal';
 import type { WindowOverlayLayer } from './WindowOverlayLayers';
 import { VaultRendererFactory, type CreatedVaultView } from './VaultRendererFactory';
 
+import { WindowContentProtection } from '@pkg/main/WindowContentProtection';
 import { VAULT_HTTPS_ORIGIN } from '@pkg/main/vaultTls';
 import { vaultThemeCss } from '@pkg/shared/vaultTheme';
 
@@ -78,6 +79,8 @@ type VaultStorageCleanup = 'abandoned view' | 'released view' | 'discarded view'
 /** Dedicated human-only vault view. It is never registered as a browser tab. */
 export class VaultViewManager implements WindowOverlayLayer {
   private readonly windows = new Map<number, VaultWindowState>();
+
+  constructor(private readonly protection: WindowContentProtection = WindowContentProtection.processWide()) {}
 
   private stateFor(window: Electron.BrowserWindow): VaultWindowState {
     let state = this.windows.get(window.id);
@@ -411,8 +414,13 @@ export class VaultViewManager implements WindowOverlayLayer {
     }
     view.setBounds({ x: x + (hostBounds?.x ?? 0), y: y + (hostBounds?.y ?? 0), width, height });
     if (!state.attached || raised) {
-      if (!state.attached) window.setContentProtection(true);
-      window.contentView.addChildView(view);
+      this.protection.acquire(window, state);
+      try {
+        window.contentView.addChildView(view);
+      } catch (error) {
+        if (!state.attached) this.protection.release(window, state);
+        throw error;
+      }
       state.attached = true;
     }
   }
@@ -420,8 +428,8 @@ export class VaultViewManager implements WindowOverlayLayer {
   private detachView(state: VaultWindowState): void {
     if (state.attached && state.view && !state.window.isDestroyed()) {
       state.window.contentView.removeChildView(state.view);
-      state.window.setContentProtection(false);
     }
+    this.protection.release(state.window, state);
     state.attached = false;
   }
 

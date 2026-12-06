@@ -133,6 +133,19 @@ export class WebsiteLoginMetadata {
     }
   }
 
+  /** The linked account's restrictions are an additional gate, never an item grant. */
+  allowsLinkedAutofill(properties: Record<string, string> | undefined, agentId: string): boolean {
+    const allowList = this.agentAllowListFrom(properties?.agents);
+    const access = properties?.llm_access;
+    const grantsAutofill = !properties || !Object.hasOwn(properties, 'llm_access') || access === 'autofill' || access === 'full';
+    const rawStatus = properties?.connection_status;
+    const status = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : rawStatus;
+    return allowList !== null &&
+      (!allowList?.length || (allowList.includes(agentId) && allowList.every(id => /^[A-Za-z0-9_.:-]{1,80}$/.test(id)))) &&
+      grantsAutofill &&
+      (status === undefined || status === '' || status === 'connected' || status === 'true');
+  }
+
   /** Host and normalized port are compared identically in main and the page. */
   private matchesSiteParts(savedValue: unknown, tabValue: unknown, prohibitHttpsDowngrade: boolean): boolean {
     if (!savedValue || typeof savedValue !== 'object' || !tabValue || typeof tabValue !== 'object') return false;

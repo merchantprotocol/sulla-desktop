@@ -26,19 +26,35 @@ export class LocalVaultBrokerClientSupport {
     };
   }
 
-  /** Only the saved default Clerk account may be read by an agent; the vault re-checks the allowlist. */
+  /** Agent metadata is restricted to website logins and the default Clerk account. */
   static agentMetadataRequest(
     ctx: ToolExecutionContext,
     integrationId: string,
     accountId?: string,
   ): { path: string; input: BrokerAgentIntegrationMetadataRequest } {
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
-        (accountId !== undefined && !/^[A-Za-z0-9._-]{1,128}$/.test(accountId))) {
+        (accountId !== undefined && (typeof accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)))) {
       throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
+    }
+    const claims = LocalVaultBrokerClientSupport.claimsFromContext(ctx);
+    // The graph fallback issues {}. Bind a missing integration while retaining
+    // any account boundary. Leave item, repository and invalid scopes for Vault to refuse.
+    const scope = claims.credential_scope;
+    const unbound = scope === undefined ||
+      (scope !== null && typeof scope === 'object' && !Array.isArray(scope) && scope.integration_id === undefined &&
+        Object.keys(scope).every(key => key === 'account_id') &&
+        (!Object.hasOwn(scope, 'account_id') || (typeof scope.account_id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(scope.account_id))));
+    if (unbound &&
+        (integrationId === 'website' || (integrationId === 'clerk' && accountId === 'default'))) {
+      const boundAccountId = scope?.account_id ?? accountId;
+      claims.credential_scope = {
+        integration_id: integrationId,
+        ...(boundAccountId !== undefined ? { account_id: boundAccountId } : {}),
+      };
     }
     return {
       path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
-      input: { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), ...(accountId ? { accountId } : {}) },
+      input: { claims, ...(accountId ? { accountId } : {}) },
     };
   }
 

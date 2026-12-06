@@ -8,6 +8,7 @@ import Logging from '@pkg/utils/logging';
 
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
+import { CredentialCaptureGate } from '@pkg/main/browserTabs/CredentialCaptureGate';
 import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { tabRegistry, type TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
@@ -44,7 +45,7 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
-  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable' | 'page_scripted' | 'approval_required';
+  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable' | 'page_scripted' | 'approval_required' | 'screen_recording_active';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -71,6 +72,7 @@ export class WebsiteLoginAutofillHandler {
     private readonly humanLoginMetadata: HumanWebsiteLoginAutofillMetadata = new HumanWebsiteLoginAutofillMetadata(websiteLoginMetadata, humanWebsiteLoginPolicy),
     private readonly pageScripts: WebsiteLoginPageScripts = new WebsiteLoginPageScripts(websiteLoginMetadata),
     private readonly tabs: Pick<TabRegistry, 'updateMeta'> = tabRegistry,
+    private readonly captureGate = CredentialCaptureGate.processWide(),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -88,12 +90,13 @@ export class WebsiteLoginAutofillHandler {
   }
 
   private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal): Promise<WebsiteLoginAutofillResult> {
+    if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
     const humanLogin = input.humanItem === true;
-    const humanAgentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
+    const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
     const matchesSavedSite = (savedSite: unknown, target: unknown) => humanLogin
       ? this.websiteLoginMetadata.matchesHumanLoginSite(savedSite, target)
       : this.websiteLoginMetadata.matchesSite(savedSite, target);
-    if (humanLogin && !/^[A-Za-z0-9_.:-]{1,80}$/.test(humanAgentId)) {
+    if (humanLogin && !/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId)) {
       return this.finish(accountId, false, false, false, 'policy_denied');
     }
     try {
@@ -132,7 +135,7 @@ export class WebsiteLoginAutofillHandler {
         if (!savedSites.some(savedSite => matchesSavedSite(savedSite, currentUrl))) {
           return this.finish(accountId, false, false, false, 'origin_mismatch');
         }
-        if (!this.humanLoginMetadata.canFill(humanPolicyValue, humanAgentId, currentUrl)) {
+        if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, currentUrl)) {
           return this.finish(accountId, false, false, false, 'policy_denied');
         }
       } else {
@@ -165,7 +168,7 @@ export class WebsiteLoginAutofillHandler {
       const savedSite = savedSites.find(value => matchesSavedSite(value, targetUrl));
       if (!targetOrigin || !savedSite) return this.finish(accountId, false, false, false, 'origin_mismatch');
       if (humanLogin) {
-        if (!this.humanLoginMetadata.canFill(humanPolicyValue, humanAgentId, targetUrl)) {
+        if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, targetUrl)) {
           return this.finish(accountId, false, false, false, 'policy_denied');
         }
       }
@@ -184,7 +187,7 @@ export class WebsiteLoginAutofillHandler {
         this.tabViewManager.wakeView(tabId);
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSite, savedSiteParts, targetOrigin,
-          input.displayNameCandidate, documentGuard, signal, humanLogin ? humanAgentId : undefined, humanLogin,
+          input.displayNameCandidate, documentGuard, signal, agentId || undefined, humanLogin,
         );
       }
 
@@ -202,9 +205,9 @@ export class WebsiteLoginAutofillHandler {
 
         const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
         if (!tabOrigin || !matchesSavedSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
-        const action = humanLogin
-          ? await this.brokerProvider().prepareWebsiteLoginFill(accountId, publicKey, tabOrigin, input.displayNameCandidate, humanAgentId, true)
-          : await this.brokerProvider().prepareWebsiteLoginFill(accountId, publicKey, tabOrigin, input.displayNameCandidate);
+        const action = await this.brokerProvider().prepareWebsiteLoginFill(
+          accountId, publicKey, tabOrigin, input.displayNameCandidate, agentId || undefined, humanLogin || undefined,
+        );
         if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         // Do not use a key created for one page if navigation occurred while the
@@ -215,6 +218,7 @@ export class WebsiteLoginAutofillHandler {
         if (signal.aborted) return this.finish(accountId, true, false, false, 'fill_failed');
 
         if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
+        if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
         // Mark before the renderer receives the fill action. This closes the
         // eval_js race while the page is applying the credential.
         documentGuard.markCredentialFilled();
@@ -285,6 +289,7 @@ export class WebsiteLoginAutofillHandler {
       if (!credentials) return this.finish(accountId, true, false, false, 'fill_failed');
 
       if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
+      if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
       documentGuard.markCredentialFilled();
       this.tabs.updateMeta(tabId, {
         url: this.websiteLoginMetadata.safeFilledDocumentUrl(target.getURL()),

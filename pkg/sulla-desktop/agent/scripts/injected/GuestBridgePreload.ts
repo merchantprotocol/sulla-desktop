@@ -105,7 +105,11 @@ export function buildGuestBridgeScript(): string {
   function rememberCredentialField(el) {
     if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(String(el.tagName || '').toUpperCase())) return;
     knownCredentialFields.add(el);
-    try { el.setAttribute('data-sulla-credential-field', '1'); } catch (_) {}
+    // This attribute is observed below. Rewriting the same value from the
+    // observer callback would queue another MutationRecord forever in Chromium.
+    try {
+      if (el.getAttribute('data-sulla-credential-field') !== '1') el.setAttribute('data-sulla-credential-field', '1');
+    } catch (_) {}
   }
   function isPasswordField(el) {
     if (!el || String(el.tagName || '').toUpperCase() !== 'INPUT') return false;

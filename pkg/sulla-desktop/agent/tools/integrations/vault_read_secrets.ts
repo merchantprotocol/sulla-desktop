@@ -55,7 +55,13 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
       // List all accounts for this integration this agent may know about
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
-      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
+      const metadataOptions = { strict: account_type === 'website', agentContext: this.executionContext };
+      const visibleAccounts = await this.websiteAccounts.visibleAccounts(
+        service, account_type, await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' }), agentId, this.executionContext,
+      );
+      // Standalone human logins are not integration accounts and are offered
+      // only by the website login tools, never by read_secrets.
+      const accounts = visibleAccounts.filter(account => !this.websiteAccounts.isStandaloneHumanWebsiteLogin(account_type, account));
       const catalogProperties = catalogEntry.properties ?? [];
       const secretKeys = new Set(catalogProperties.filter(p => p.type === 'password').map(p => p.key));
 
@@ -76,9 +82,13 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       responseString += `Accounts: ${ accounts.length }\n\n`;
 
       for (const acct of accounts) {
-        const humanWebsiteLogin = this.websiteAccounts.isHumanWebsiteLogin(account_type, acct);
-        const status = await service.getConnectionStatus(account_type, acct.account_id);
-        const formValues = await service.getFormValues(account_type, acct.account_id);
+        if (this.websiteAccounts.isHumanWebsiteLogin(account_type, acct)) {
+          const summary = await this.websiteAccounts.humanAccountSummary(service, acct, this.executionContext);
+          responseString += `--- Account: ${ summary } ---\n[VAULT PROTECTED — use vault/autofill with the site origin]\n\n`;
+          continue;
+        }
+        const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
+        const formValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
 
         // Build a map of property key -> stored value
         const storedValues: Record<string, string> = {};
@@ -111,10 +121,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
           const hasValue = prop.key in storedValues;
           let displayValue = '[NOT SET]';
-          if (humanWebsiteLogin && (prop.key === 'username' || prop.key === 'password')) {
-            // Full AI access still cannot turn a human Login into a plaintext read; autofill is the only credential path.
-            displayValue = '[VAULT PROTECTED — use vault/autofill tool to fill this]';
-          } else if (hasValue) {
+          if (hasValue) {
             const raw = String(storedValues[prop.key]);
 
             // Apply LLM access restrictions
@@ -152,7 +159,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
         responseString,
       };
     } catch (error) {
-      if (error instanceof Error) {
+      if (account_type !== 'website' && error instanceof Error) {
         return {
           successBoolean: false,
           responseString: `Error retrieving integration credentials: ${ error.message }`,

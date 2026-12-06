@@ -17,6 +17,7 @@ import path from 'node:path';
 
 import { nativeImage } from 'electron';
 
+import { CREDENTIAL_SCREENSHOT_REFUSAL } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import type { CapturedScreenshot, CaptureMetadata } from '@pkg/main/browserTabs/AgentScreenshotCapture';
 import paths from '@pkg/utils/paths';
 
@@ -46,7 +47,8 @@ function newAssetId(): string {
   return `ss_${ crypto.randomBytes(8).toString('hex') }`;
 }
 
-export async function saveScreenshot({ base64, mediaType, metadata }: CapturedScreenshot): Promise<ScreenshotRef> {
+export async function saveScreenshot({ base64, mediaType, metadata }: CapturedScreenshot, isTainted = () => false): Promise<ScreenshotRef> {
+  if (isTainted()) throw new Error(CREDENTIAL_SCREENSHOT_REFUSAL);
   ensureDir();
 
   const assetId = newAssetId();
@@ -66,11 +68,18 @@ export async function saveScreenshot({ base64, mediaType, metadata }: CapturedSc
     throw new Error(`Browser returned an unexpected screenshot size: ${ width }×${ height }`);
   }
 
-  await fs.promises.writeFile(fullPath, buf);
   const thumbBuf = width > THUMBNAIL_WIDTH
     ? img.resize({ width: THUMBNAIL_WIDTH, quality: 'good' }).toJPEG(THUMBNAIL_QUALITY)
     : img.toJPEG(THUMBNAIL_QUALITY);
-  await fs.promises.writeFile(thumbPath, thumbBuf);
+  try {
+    await fs.promises.writeFile(fullPath, buf);
+    if (isTainted()) throw new Error(CREDENTIAL_SCREENSHOT_REFUSAL);
+    await fs.promises.writeFile(thumbPath, thumbBuf);
+    if (isTainted()) throw new Error(CREDENTIAL_SCREENSHOT_REFUSAL);
+  } catch (error) {
+    await Promise.allSettled([fs.promises.unlink(fullPath), fs.promises.unlink(thumbPath)]);
+    throw error;
+  }
 
   return {
     ...metadata,

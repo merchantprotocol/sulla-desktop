@@ -104,7 +104,7 @@ export class VaultAutofillWorker extends BaseTool {
         displayNameCandidate: target.displayNameCandidate,
       });
 
-      const accountName = result.accountNameSafe ? target.accountName : 'Website login';
+      const accountName = target.humanItem ? 'Saved login' : result.accountNameSafe ? target.accountName : 'Website login';
       const fillReason = result.reason ?? (result.allowed ? undefined : 'policy_denied');
       return this.response(result.filled, accountName, target.origin, fillReason);
     } catch {
@@ -123,7 +123,7 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
     if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
 
-    const accounts = await service.getAccounts('website', { strict: true, agentContext: this.executionContext });
+    const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
     let missingUrl = false;
     let originMismatch = false;
     let notAllowed = false;
@@ -200,7 +200,7 @@ export class VaultAutofillWorker extends BaseTool {
         callerOnly = access.callerOnly;
       }
 
-      const candidate = typeof account.label === 'string' ? account.label.trim() : '';
+      const candidate = !humanLogin && typeof account.label === 'string' ? account.label.trim() : '';
       const target = {
         accountId:            account.account_id,
         humanItem:            humanLogin,
@@ -249,9 +249,12 @@ export class VaultAutofillWorker extends BaseTool {
   ): VaultAutofillToolResponse {
     const result = { filled, accountName, origin };
     const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
+    const nextStep = filled
+      ? ' This tab stays restricted after sign-in: use its listed buttons (e.g. Continue) to finish, then open the site in a new tab to keep working.'
+      : '';
     return {
       successBoolean: filled,
-      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }`,
+      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ nextStep }`,
       result: reason ? { ...result, reason } : result,
       // Callers (ToolExecutor, the relay tunnel) show error text first; the structured result is not readable there.
       ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin) }),

@@ -56,6 +56,7 @@ export interface IntegrationAccount {
 }
 
 interface MetadataReadOptions { strict?: boolean; agentContext?: ToolExecutionContext }
+interface AccountListOptions extends MetadataReadOptions { audience?: 'agent' }
 
 // Special properties that are not shown in forms
 const SYSTEM_PROPERTIES = ['connection_status', 'connected_at', 'last_sync_at', 'account_label'];
@@ -105,7 +106,7 @@ export class IntegrationService {
     const activeAccount = typeof activeAccountId === 'string'
       ? metadata.accounts.find(account => account.accountId === activeAccountId)
       : undefined;
-    if (typeof activeAccountId === 'string' && activeAccountId &&
+    if (typeof activeAccountId === 'string' && activeAccountId && activeAccount?.accountId === activeAccountId &&
         !this.isHumanWebsiteAccount(integrationId, activeAccountId, activeAccount?.humanItem === true)) {
       return activeAccountId;
     }
@@ -189,16 +190,17 @@ export class IntegrationService {
     agentContext?: ToolExecutionContext,
   ): Promise<BrokerIntegrationMetadataResponse> {
     this.validateLocalMetadataIds(integrationId, accountId);
+    // Website agent reads must never use the owner-scoped renderer IPC or broker route.
+    if (agentContext && integrationId === 'website') {
+      if (this.isRendererProcess()) throw new Error('Agent website metadata is unavailable in the renderer.');
+      return configuredVaultBrokerProvider.requireConfiguredCredentialBroker()
+        .integrationMetadataForAgent(agentContext, integrationId, accountId);
+    }
     if (this.isRendererProcess()) {
       const { ipcRenderer } = require('electron');
       return ipcRenderer.invoke('vault:integration-metadata', { integrationId, accountId });
     }
-    const broker = configuredVaultBrokerProvider.requireConfiguredCredentialBroker();
-    // Only website logins are authorized per agent inside Vault; every other integration keeps
-    // the existing owner-scoped metadata read (Clerk uses its own ClerkClient path).
-    return agentContext && integrationId === 'website'
-      ? broker.integrationMetadataForAgent(agentContext, integrationId, accountId)
-      : broker.integrationMetadata(integrationId, accountId);
+    return configuredVaultBrokerProvider.requireConfiguredCredentialBroker().integrationMetadata(integrationId, accountId);
   }
 
   private async setLocalActiveAccount(
@@ -315,20 +317,26 @@ export class IntegrationService {
 
   /**
    * List all accounts for an integration. By default this is a settings helper: an unavailable
-   * vault reads as no accounts. `strict` lets execution tell an unavailable vault apart from a
-   * missing or disconnected account (same metadata read as isAnyAccountConnected).
+   * vault reads as no accounts. Agent tools explicitly select the agent audience: website reads
+   * then require a verified caller and use strict, caller-scoped metadata. Settings reads stay
+   * owner-scoped when no caller is supplied.
    */
-  async getAccounts(integrationId: string, options: MetadataReadOptions = {}): Promise<IntegrationAccount[]> {
+  async getAccounts(integrationId: string, options: AccountListOptions = {}): Promise<IntegrationAccount[]> {
+    const agentWebsiteRead = options.audience === 'agent' && integrationId === 'website';
+    if (agentWebsiteRead && !options.agentContext?.agent_id?.trim()) {
+      throw new Error('Website account metadata requires a verified agent execution context.');
+    }
+    const strict = options.strict || agentWebsiteRead;
     if (usesContainerVaultAuthority()) {
-      const metadata = options.strict
+      const metadata = strict
         ? await this.getLocalMetadata(integrationId, undefined, options.agentContext)
         : await this.getLocalMetadataForSettings(integrationId, undefined, options.agentContext);
       if (!metadata) {
-        if (options.strict) throw new Error('Local vault metadata response is unavailable');
+        if (strict) throw new Error('Local vault metadata response is unavailable');
         return [];
       }
       if (!Array.isArray(metadata.accounts)) {
-        if (options.strict) throw new Error('Local vault metadata response is invalid');
+        if (strict) throw new Error('Local vault metadata response is invalid');
         return [];
       }
       return metadata.accounts.map(account => ({

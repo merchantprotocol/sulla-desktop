@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events';
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { LocalVaultBrokerClientSupport } from '../../../../vault-broker/LocalVaultBrokerClientSupport';
 import { BrokerCredentialFields } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerCredentialFields';
 import { BrokerExecutionService } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerExecutionService';
 import { BrokerRequestPreparer } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerRequestPreparer';
@@ -789,7 +790,12 @@ describe('Clerk guarded egress', () => {
         },
       ],
     };
-    const agentMetadata = vi.fn(() => Promise.resolve(metadata));
+    const agentMetadata = vi.fn((ctx: typeof context, integrationId: string, accountId: string) => {
+      const { path, input } = LocalVaultBrokerClientSupport.agentMetadataRequest(ctx, integrationId, accountId);
+      expect(path).toBe('/v1/broker/integrations/clerk/agent-metadata');
+      expect(input.claims.credential_scope).toEqual({ integration_id: 'clerk', account_id: 'default' });
+      return Promise.resolve(metadata);
+    });
     const ports = (f.client as unknown as { ports: { broker: Record<string, unknown> } }).ports;
     ports.broker.integrationMetadataForAgent = agentMetadata;
     const result = await f.client.config(f.caller, 'production');
@@ -805,13 +811,13 @@ describe('Clerk guarded egress', () => {
     const f = integrationAccountFixture([]);
     f.item.agent_policy = { ...policy, agents: ['allowed-agent'] } as any;
 
-    await expect((f.service as any).integrationMetadataForAgent('broker', 'fixture-token', claims, 'clerk', 'default'))
+    await expect((f.service as any).integrationMetadataForAgent('broker', 'fixture-token', { ...claims, credential_scope: context.credential_scope }, 'clerk', 'default'))
       .rejects.toMatchObject({ code: 'clerk_agent_not_allowed', status: 403 });
   });
 
   it('E-A6: an allowed caller receives the same safe Clerk metadata as the trusted settings read', async() => {
     const f = integrationAccountFixture([]);
-    const claims = { sub: context.sub, agent_id: 'test-agent', pod_id: 'test-pod' };
+    const claims = { sub: context.sub, agent_id: 'test-agent', pod_id: 'test-pod', credential_scope: context.credential_scope };
 
     const trusted = await f.service.integrationMetadata('broker', 'fixture-token', 'clerk', 'default');
     const agent = await (f.service as any).integrationMetadataForAgent('broker', 'fixture-token', claims, 'clerk', 'default');

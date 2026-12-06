@@ -34,7 +34,7 @@ export class VaultListWorker extends BaseTool {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const accounts = await service.getAccounts('website', { strict: true, agentContext: this.executionContext });
+      const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
       const visibleHumanAccounts = await this.websiteAccounts.visibleHumanWebsiteAccounts(service, accounts, agentId, this.executionContext);
       const visibleHumanAccountIds = new Set(visibleHumanAccounts.map(account => account.account_id));
@@ -66,7 +66,7 @@ export class VaultListWorker extends BaseTool {
 
         visibleAccounts.push({
           accountId: this.safeAccountIdFrom(acct),
-          name: this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
+          name: acct.humanItem === true ? 'Saved login' : this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
           origin,
         });
       }
@@ -107,10 +107,10 @@ export class VaultListWorker extends BaseTool {
     return name;
   }
 
-  /** Human item handles and legacy UUID handles are safe; other legacy IDs may contain usernames. */
+  /** Human linked IDs are private, even if they happen to look like a UUID. */
   private safeAccountIdFrom(account: { account_id: string; humanItem?: boolean }): string | undefined {
-    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(account.account_id) ||
-      (account.humanItem === true && this.websiteLoginMetadata.isHumanItemAccountId(account.account_id))
+    if (account.humanItem === true) return this.websiteAccounts.humanAccountId(account);
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(account.account_id)
       ? account.account_id
       : undefined;
   }

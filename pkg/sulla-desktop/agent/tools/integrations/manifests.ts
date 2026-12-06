@@ -105,7 +105,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:           'vault_list',
-    description:    'List the saved website logins this agent may autofill: safe name, site origin, and account_id only (never usernames or passwords). Pass account_id to vault/autofill to select a login. Includes website logins this agent saved with vault/create_password or vault/generate_password and a url. For API key items, use vault/list_api_keys and vault/request.',
+    description:    'List the saved website logins this agent may autofill: safe name and site origin (never usernames or passwords). Linked human logins omit their account ID; use the site origin with vault/autofill. Pass an account_id where shown to select a login. Includes website logins this agent saved with vault/create_password or vault/generate_password and a url. For API key items, use vault/list_api_keys and vault/request.',
     category:       'vault',
     schemaDef:      {},
     operationTypes: ['read'],
