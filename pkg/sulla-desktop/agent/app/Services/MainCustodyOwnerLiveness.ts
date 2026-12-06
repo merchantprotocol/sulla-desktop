@@ -17,7 +17,7 @@ export class MainStrandedOwnerDetector implements StrandedOwnerDetectorPort {
   async isStranded(owner:CustodyOwner):Promise<boolean>{
     const located=await this.locator.findTaskByThread(owner.threadId);
     if(!located||!['completed','blocked','error','stopped','lost'].includes(located.job.tasks[located.taskIndex].status))return false;
-    return (await this.jobs.openChildrenForThread(owner.threadId)) > 0;
+    return (await this.jobs.openChildrenForTask(located.job.jobId, located.taskIndex)) > 0;
   }
 }
 

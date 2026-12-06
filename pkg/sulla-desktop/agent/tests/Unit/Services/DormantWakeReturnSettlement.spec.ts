@@ -51,7 +51,7 @@ function job(tasks: AgentJobTask[], status: AgentJob['status'] = 'running'): Age
 
 function lifecycle(store: MemoryJobs, liveRunnerThreads: string[] = []) {
   const settlement = store.settlement(liveRunnerThreads);
-  return new AgentJobLifecycleService({ openChildrenForThread: () => Promise.resolve(0) }, (jobId, taskIndex) => store.park(jobId, taskIndex), vi.fn(), (jobId, taskIndex) => settlement.settle(jobId, taskIndex));
+  return new AgentJobLifecycleService({ openChildrenForTask: () => Promise.resolve(0) }, (jobId, taskIndex) => store.park(jobId, taskIndex), vi.fn(), (jobId, taskIndex) => settlement.settle(jobId, taskIndex));
 }
 
 describe('dormant wake turn that calls return_result', () => {
@@ -107,7 +107,7 @@ describe('dormant wake turn that calls return_result', () => {
   it('re-parks instead of throwing out of the dispatch finally block when settlement fails', async() => {
     // risk: an exception here skips the rest of dispatchToAgent's cleanup (abort keys, inbox flush)
     const store = new MemoryJobs([job([task({ status: 'running', returnedAt: 1_000, result: {} })])]);
-    const service = new AgentJobLifecycleService({ openChildrenForThread: () => Promise.resolve(0) }, (jobId, taskIndex) => store.park(jobId, taskIndex), vi.fn(), () => Promise.reject(new Error('db down')));
+    const service = new AgentJobLifecycleService({ openChildrenForTask: () => Promise.resolve(0) }, (jobId, taskIndex) => store.park(jobId, taskIndex), vi.fn(), () => Promise.reject(new Error('db down')));
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     await expect(service.endDormantWakeTurn('agent-job-merge-train', 0)).resolves.toBeUndefined();

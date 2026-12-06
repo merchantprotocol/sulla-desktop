@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentJob } from '../../tools/agents/jobRegistry';
+import { AgentLineageIndex } from './AgentLineageIndex';
 
 interface AgentLineageReadStore {
   lineageForParentThread?(parentThreadId: string, limit?: number, includeReports?: boolean): Promise<AgentJob[]>;
@@ -34,19 +35,7 @@ export class AgentLineageReadCache {
       return read;
     }
     const jobs = await this.store.jobsForList(100, true, includeReports);
-    const threadIds = new Set([parentThreadId]);
-    const descendants: AgentJob[] = [];
-    let added = true;
-    while (added) {
-      added = false;
-      for (const job of jobs) {
-        if (descendants.includes(job) || !job.parentThreadId || !threadIds.has(job.parentThreadId)) continue;
-        descendants.push(job);
-        for (const task of job.tasks) if (task.threadId) threadIds.add(task.threadId);
-        added = true;
-      }
-    }
-    return descendants.sort((a, b) => a.createdAt - b.createdAt);
+    return new AgentLineageIndex(jobs).descendants(parentThreadId);
   }
 
   private async readLineage(parentThreadId: string, includeReports: boolean): Promise<AgentJob[]> {

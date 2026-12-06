@@ -37,6 +37,14 @@ export class AgentJobRetentionRepository extends Repository<AgentJobModel> {
         AND NOT EXISTS (
           SELECT 1 FROM agent_jobs child
           WHERE child.parent_job_id = job.job_id
+            AND child.parent_identity_state IN ('validated', 'legacy_inferred')
+            AND EXISTS (SELECT 1 FROM agent_job_tasks owner_task
+              WHERE owner_task.job_id = child.parent_job_id AND owner_task.task_index = child.parent_task_index
+                AND owner_task.thread_id = child.parent_identity_thread_id)
+            AND (child.parent_identity_state = 'validated' OR (
+              SELECT COUNT(*) = 1 FROM agent_job_tasks unique_owner
+              WHERE unique_owner.thread_id = child.parent_identity_thread_id
+            ))
             AND (child.status IN ('running', 'parked')
               OR (child.completion_delivered_at IS NULL
                 AND child.parent_channel IS NOT NULL AND child.parent_thread_id IS NOT NULL))
@@ -44,6 +52,14 @@ export class AgentJobRetentionRepository extends Repository<AgentJobModel> {
         AND NOT EXISTS (
           SELECT 1 FROM agent_jobs parent
           WHERE parent.job_id = job.parent_job_id AND parent.status IN ('running', 'parked')
+            AND job.parent_identity_state IN ('validated', 'legacy_inferred')
+            AND EXISTS (SELECT 1 FROM agent_job_tasks owner_task
+              WHERE owner_task.job_id = job.parent_job_id AND owner_task.task_index = job.parent_task_index
+                AND owner_task.thread_id = job.parent_identity_thread_id)
+            AND (job.parent_identity_state = 'validated' OR (
+              SELECT COUNT(*) = 1 FROM agent_job_tasks unique_owner
+              WHERE unique_owner.thread_id = job.parent_identity_thread_id
+            ))
         )
       ORDER BY job.finished_at, job.job_id
       LIMIT $2

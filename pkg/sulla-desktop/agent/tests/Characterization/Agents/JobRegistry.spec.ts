@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { StopPrincipal } from '../../../app/ValueObjects/StopPrincipal';
+import { SpawnParentIdentityResolver } from '../../../app/ValueObjects/AuthenticatedParentTaskIdentity';
 
 import { TestDatabase } from '../../Support/TestDatabase';
 import { CheckAgentJobsWorker } from '../../../tools/agents/check_agent_jobs';
@@ -184,12 +185,17 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
       { agentId: 'unused', label: 'unused', prompt: 'work', status: 'running', threadId: `fleet-unused-${ stamp }` },
       { agentId: 'manager-a', label: 'manager-a', prompt: 'work', status: 'running', threadId: `fleet-manager-a-${ stamp }` },
     ], 'sulla-desktop', rootA, { parentAgentId: 'sulla' });
+    const parentIdentity = new SpawnParentIdentityResolver();
+    const workerAIdentity = parentIdentity.resolve({ subAgentDepth: 1, delegatedJobId: managerA.jobId,
+      delegatedTaskIndex: 1, threadId: `fleet-manager-a-${ stamp }` })!;
     const workerA = await registry.createJob([
       { agentId: 'worker-a', label: 'worker-a', prompt: 'work', status: 'running', threadId: `fleet-worker-a-${ stamp }` },
-    ], 'codex-sol-worker', `fleet-manager-a-${ stamp }`, { parentAgentId: 'manager-a' });
+    ], 'codex-sol-worker', `fleet-manager-a-${ stamp }`, { parentAgentId: 'manager-a', parentIdentity: workerAIdentity });
+    const grandchildAIdentity = parentIdentity.resolve({ subAgentDepth: 2, delegatedJobId: workerA.jobId,
+      delegatedTaskIndex: 0, threadId: `fleet-worker-a-${ stamp }` })!;
     const grandchildA = await registry.createJob([
       { agentId: 'grandchild-a', label: 'grandchild-a', prompt: 'work', status: 'running', threadId: `fleet-grandchild-a-${ stamp }` },
-    ], 'codex-sol-worker', `fleet-worker-a-${ stamp }`, { parentAgentId: 'worker-a' });
+    ], 'codex-sol-worker', `fleet-worker-a-${ stamp }`, { parentAgentId: 'worker-a', parentIdentity: grandchildAIdentity });
     const managerB = await registry.createJob([
       { agentId: 'manager-b', label: 'manager-b', prompt: 'work', status: 'running', threadId: `fleet-manager-b-${ stamp }` },
     ], 'sulla-desktop', rootB, { parentAgentId: 'sulla' });
@@ -276,13 +282,18 @@ dbDescribe('agent job lifecycle with real Postgres', () => {
       { agentId: 'manager-a', label: 'manager-a', prompt: 'own', status: 'running', threadId: `rollup-manager-a-${ stamp }` },
       { agentId: 'manager-b', label: 'manager-b', prompt: 'own', status: 'running', threadId: `rollup-manager-b-${ stamp }` },
     ], 'sulla-desktop', root);
+    const parentIdentity = new SpawnParentIdentityResolver();
+    const workerIdentity = parentIdentity.resolve({ subAgentDepth: 1, delegatedJobId: manager.jobId,
+      delegatedTaskIndex: 0, threadId: `rollup-manager-a-${ stamp }` })!;
     const worker = await registry.createJob([
       { agentId: 'worker', label: 'worker', prompt: 'work', status: 'running', threadId: `rollup-worker-${ stamp }` },
-    ], 'coding-manager', `rollup-manager-a-${ stamp }`);
+    ], 'coding-manager', `rollup-manager-a-${ stamp }`, { parentIdentity: workerIdentity });
     await messaging.AgentJobMessagingModel.appendCheckin(`rollup-worker-${ stamp }`, { step: 'blocked', summary: 'waiting', blockers: ['dependency'] });
+    const grandchildIdentity = parentIdentity.resolve({ subAgentDepth: 2, delegatedJobId: worker.jobId,
+      delegatedTaskIndex: 0, threadId: `rollup-worker-${ stamp }` })!;
     const grandchild = await registry.createJob([
       { agentId: 'grandchild', label: 'grandchild', prompt: 'work', status: 'running', threadId: `rollup-grandchild-${ stamp }` },
-    ], 'codex-sol-worker', `rollup-worker-${ stamp }`);
+    ], 'codex-sol-worker', `rollup-worker-${ stamp }`, { parentIdentity: grandchildIdentity });
     await registry.recordTaskCompletion(grandchild.jobId, 0, { label: 'grandchild', status: 'completed', output: 'done', threadId: `rollup-grandchild-${ stamp }` });
 
     const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');

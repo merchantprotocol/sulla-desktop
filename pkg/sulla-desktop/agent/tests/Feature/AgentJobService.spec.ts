@@ -6,6 +6,7 @@ import { AgentLivenessReconciler } from '../../app/Services/AgentLivenessReconci
 import { AgentTaskActivityProjector } from '../../app/Services/AgentTaskActivityProjector';
 import { StopPrincipal } from '../../app/ValueObjects/StopPrincipal';
 import { AgentStateProjector } from '../../app/Services/AgentStateProjector';
+import { SpawnParentIdentityResolver } from '../../app/ValueObjects/AuthenticatedParentTaskIdentity';
 import { AgentContainerRuntimeRegistry, type AgentContainerRuntimeBinding } from '../../services/AgentContainerRuntimeRegistry';
 import { TestDatabase } from '../Support/TestDatabase';
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
@@ -78,8 +79,11 @@ dbDescribe('AgentJobService state machine with real Postgres', () => {
   it('stops a manager and every open descendant idempotently without changing terminal rows', async() => {
     // risk: stopped managers leave workers producing irreversible side effects
     const root = await registry.createJob([{ agentId: 'manager', label: 'manager', prompt: 'x', status: 'running', threadId: 'manager-thread' }]);
-    const child = await registry.createJob([{ agentId: 'worker', label: 'worker', prompt: 'x', status: 'running', threadId: 'worker-thread' }], 'manager', 'manager-thread');
-    const grandchild = await registry.createJob([{ agentId: 'sub', label: 'sub', prompt: 'x', status: 'running', threadId: 'sub-thread' }], 'worker', 'worker-thread');
+    const identity = new SpawnParentIdentityResolver();
+    const childIdentity = identity.resolve({ subAgentDepth: 1, delegatedJobId: root.jobId, delegatedTaskIndex: 0, threadId: 'manager-thread' })!;
+    const child = await registry.createJob([{ agentId: 'worker', label: 'worker', prompt: 'x', status: 'running', threadId: 'worker-thread' }], 'manager', 'manager-thread', { parentIdentity: childIdentity });
+    const grandchildIdentity = identity.resolve({ subAgentDepth: 2, delegatedJobId: child.jobId, delegatedTaskIndex: 0, threadId: 'worker-thread' })!;
+    const grandchild = await registry.createJob([{ agentId: 'sub', label: 'sub', prompt: 'x', status: 'running', threadId: 'sub-thread' }], 'worker', 'worker-thread', { parentIdentity: grandchildIdentity });
     const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
     const versions: number[] = []; const unsubscribe = agentJobProvider.states.onChange(version => versions.push(version));
     expect((await agentJobProvider.states.descendants('manager-thread')).map(job => job.jobId)).toEqual([child.jobId, grandchild.jobId]);
@@ -260,7 +264,10 @@ dbDescribe('AgentJobService state machine with real Postgres', () => {
   it('preserves concurrent descendant updates while cascade stop records attribution', async() => {
     // risk: a manager kill loses stopped-task attribution or a concurrent worker update
     const root = await registry.createJob([{ agentId: 'manager', label: 'manager', prompt: 'x', status: 'running', threadId: 'cascade-race-manager' }]);
-    const child = await registry.createJob([{ agentId: 'worker', label: 'worker', prompt: 'x', status: 'running', threadId: 'cascade-race-worker' }], 'manager', 'cascade-race-manager');
+    const childIdentity = new SpawnParentIdentityResolver().resolve({ subAgentDepth: 1, delegatedJobId: root.jobId,
+      delegatedTaskIndex: 0, threadId: 'cascade-race-manager' })!;
+    const child = await registry.createJob([{ agentId: 'worker', label: 'worker', prompt: 'x', status: 'running', threadId: 'cascade-race-worker' }],
+      'manager', 'cascade-race-manager', { parentIdentity: childIdentity });
     const { agentJobProvider } = await import('../../app/Providers/AgentJobServiceProvider');
     const original = agentJobProvider.jobs.replaceState.bind(agentJobProvider.jobs);
     let release!: () => void; const paused = new Promise<void>(resolve => { release = resolve });

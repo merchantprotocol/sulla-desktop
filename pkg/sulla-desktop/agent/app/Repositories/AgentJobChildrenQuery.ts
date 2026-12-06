@@ -12,6 +12,14 @@ export class AgentJobChildrenQuery {
     const rows = await this.connection.select(`SELECT EXISTS (
       SELECT 1 FROM agent_jobs child
       WHERE child.parent_job_id = $1 AND child.parent_task_index = $2
+        AND child.parent_identity_state IN ('validated', 'legacy_inferred')
+        AND EXISTS (SELECT 1 FROM agent_job_tasks owner_task
+          WHERE owner_task.job_id = child.parent_job_id AND owner_task.task_index = child.parent_task_index
+            AND owner_task.thread_id = child.parent_identity_thread_id)
+        AND (child.parent_identity_state = 'validated' OR (
+          SELECT COUNT(*) = 1 FROM agent_job_tasks owner_task
+          WHERE owner_task.thread_id = child.parent_identity_thread_id
+        ))
         AND child.status IN ('running', 'parked')
         AND EXISTS (
           SELECT 1 FROM jsonb_array_elements(child.tasks) AS child_task(value)

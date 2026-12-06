@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { resultTracking, type ResultActivityRecord } from '../../../shared/agentResults/AgentResultCard';
 
-import type { AgentJob, AgentJobTask, AgentParentLifecycleNotice } from '../../tools/agents/jobRegistry';
+import type { AgentJob, AgentJobTask, AgentParentLifecycleNotice, CreateJobOptions } from '../../tools/agents/jobRegistry';
 import type { AgentJobFailureObserver } from './AgentJobFailureLogger';
 import { AgentParentLifecycleTransitionCapture } from './AgentParentLifecycleTransitionCapture';
 import { AgentLineageReadCache } from './AgentLineageReadCache';
@@ -22,7 +22,7 @@ export interface AgentStateStore {
   liveJobs?(): Promise<AgentJob[]>;
   /** Compact running/parked roster projection; unlike UI lists it retains dismissed live jobs. */
   jobsForRoster?(): Promise<AgentJob[]>;
-  jobsForParentThread?(parentThreadId: string): Promise<AgentJob[]>;
+  jobsForParentThread?(parentThreadId: string, parentIdentity?: CreateJobOptions['parentIdentity']): Promise<AgentJob[]>;
   lineageForParentThread?(parentThreadId: string, limit?: number, includeReports?: boolean): Promise<AgentJob[]>;
   job(jobId: string): Promise<AgentJob | undefined>;
   allJobs?(): Promise<AgentJob[]>;
@@ -158,12 +158,13 @@ export class AgentStateService {
   /** Bounded refresh of the running/parked working set. */
   async refreshLive(): Promise<AgentJob[]> { await this.ready(); return this.refreshLiveUnsafe(); }
   /** Visible jobs launched from one conversation: one indexed read, never the whole table. */
-  async jobsForParentThread(parentThreadId: string): Promise<AgentJob[]> {
+  async jobsForParentThread(parentThreadId: string, parentIdentity?: CreateJobOptions['parentIdentity']): Promise<AgentJob[]> {
     await this.ready();
     const jobs = this.store.jobsForParentThread
-      ? await this.store.jobsForParentThread(parentThreadId)
+      ? parentIdentity ? await this.store.jobsForParentThread(parentThreadId, parentIdentity) : await this.store.jobsForParentThread(parentThreadId)
       : (await this.store.jobsForList(100, true)).filter(job => job.parentThreadId === parentThreadId);
-    return jobs.map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt);
+    return jobs.map(job => this.withDerivedStatus(job)).filter(job => !job.dismissedAt)
+      .filter(job => this.matchesParentIdentity(job, parentIdentity));
   }
 
   async resultTrackingForParentThread(owner: string): Promise<ResultActivityRecord[]> {
@@ -365,6 +366,17 @@ export class AgentStateService {
     // terminal here, and persisting it with finished_at NULL leaves history rows that never finished.
     const finishedAt = status === 'running' || status === 'parked' || job.finishedAt != null ? job.finishedAt : this.terminalFinishedAt(job);
     return status === job.status && finishedAt === job.finishedAt ? job : { ...job, status, finishedAt };
+  }
+  private matchesParentIdentity(job: AgentJob, parentIdentity?: CreateJobOptions['parentIdentity']): boolean {
+    if (!parentIdentity) {
+      return ['unbound', 'legacy_unbound', undefined].includes(job.parentIdentityState)
+        && job.parentJobId == null && job.parentTaskIndex == null && !job.parentIdentityThreadId;
+    }
+    return ['validated', 'legacy_inferred'].includes(job.parentIdentityState ?? '')
+      && job.parentThreadId === parentIdentity.threadId
+      && job.parentJobId === parentIdentity.jobId
+      && job.parentTaskIndex === parentIdentity.taskIndex
+      && job.parentIdentityThreadId === parentIdentity.threadId;
   }
   /** The latest task finish time is when the job actually ended; the clock covers tasks without one. */
   private terminalFinishedAt(job: AgentJob): number {

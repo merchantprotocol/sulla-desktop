@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
 import type { AgentJobTask } from '../../../tools/agents/jobRegistry';
+import { AuthenticatedParentTaskIdentity } from '../../../app/ValueObjects/AuthenticatedParentTaskIdentity';
 
 class AgentJobSqlCapture {
   readonly statements: string[] = [];
@@ -35,15 +36,20 @@ describe('AgentJobRepository read projections', () => {
 
     await repository.liveJobs();
     await repository.jobsForParentThread('parent-thread');
+    await repository.jobsForParentThread('manager-task-thread', new AuthenticatedParentTaskIdentity('manager-job', 2, 'manager-task-thread'));
     await repository.jobsForStorageAuthority();
     await repository.cascadeJobs('root-job');
 
-    const [live, parent, storageAuthority, cascade] = capture.normalized();
+    const [live, parent, boundParent, storageAuthority, cascade] = capture.normalized();
     expect(live).toMatch(/WHERE status IN \('running', 'parked'\)/);
     expect(live).toMatch(/LIMIT 1000/);
     expect(parent).toMatch(/WHERE parent_thread_id = \$1 AND dismissed_at IS NULL/);
     expect(parent).toMatch(/LIMIT 100/);
     expect(parent).toMatch(/ORDER BY created_at DESC LIMIT 100\) bounded ORDER BY created_at ASC/);
+    expect(boundParent).toMatch(/parent_job_id = \$2 AND parent_task_index = \$3/);
+    expect(boundParent).toMatch(/parent_identity_thread_id = \$4/);
+    expect(boundParent).toMatch(/parent_identity_state IN \('validated', 'legacy_inferred'\)/);
+    expect(boundParent).toMatch(/COUNT\(\*\) = 1/);
     expect(storageAuthority).toMatch(/SELECT job_id, status, created_at, finished_at, task_count, results, tasks/);
     expect(storageAuthority).toMatch(/FROM agent_jobs ORDER BY created_at ASC/);
     expect(storageAuthority).not.toMatch(/LIMIT|status IN \('running', 'parked'\)/);

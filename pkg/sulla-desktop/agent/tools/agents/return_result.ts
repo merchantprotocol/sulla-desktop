@@ -62,7 +62,7 @@ export class ReturnResultWorker extends BaseTool {
     // A manager owns its children until they settle or are explicitly stopped.
     // Returning here would make its thread terminal and strand every later
     // child completion, so parking is expressed only by ending the turn.
-    const runningChildren = await agentJobProvider.service.openChildrenForThread(threadId);
+    const runningChildren = await agentJobProvider.service.openChildrenForTask(job.jobId, taskIndex);
     if (runningChildren > 0) {
       return {
         successBoolean: false,

@@ -28,6 +28,7 @@
  */
 
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
+import type { AuthenticatedParentTaskIdentity } from '../../app/ValueObjects/AuthenticatedParentTaskIdentity';
 
 import type { AgentJobTaskStatus } from './AgentJobTaskStatus';
 import type { AgentContractSpec } from './contract';
@@ -186,6 +187,8 @@ export interface AgentJob {
   /** Normalized relational parent task identity populated by persistence. */
   parentJobId?: string | null;
   parentTaskIndex?: number | null;
+  parentIdentityThreadId?: string | null;
+  parentIdentityState?: 'validated' | 'legacy_inferred' | 'legacy_unbound' | 'unbound' | 'invalid';
   visibility?: AgentJobVisibility;
   projectTaskIds?: string[];
   completionDeliveredAt?: number | null;
@@ -202,6 +205,8 @@ export interface AgentJob {
 export interface CreateJobOptions {
   visibility?:    AgentJobVisibility;
   parentAgentId?: string;
+  /** Bound by SpawnAgentWorker from its runtime-owned delegated task markers. */
+  parentIdentity?: AuthenticatedParentTaskIdentity;
   /** Explicit label used to make a spawn retry idempotent; absent means no dedupe. */
   dedupeLabel?: string;
 }
