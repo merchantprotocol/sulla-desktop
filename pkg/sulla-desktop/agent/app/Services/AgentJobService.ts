@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { Service, type Clock } from '@sulla/foundation';
-import { AgentJobRepository } from '../Repositories/AgentJobRepository';
+import { AgentJobRepository, type PersistedAgentJobLineage } from '../Repositories/AgentJobRepository';
 import type { AgentStateService } from './AgentStateService';
 import { AgentModelStatusRegistry } from '../../services/AgentModelStatusRegistry';
 import { JobIdGenerator } from './JobIdGenerator';
@@ -226,6 +226,19 @@ async getPendingCompletions(): Promise<AgentJob[]> {
  */
 async findTaskByThread(threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined> {
   return this.taskLocator.findTaskByThread(threadId);
+}
+
+/** Persisted lineage reads use the recorded job/task identity, then validate its thread. */
+async findPersistedTaskByIdentity(jobId: string, taskIndex: number, threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined> {
+  return this.taskLocator.findPersistedTaskByIdentity(jobId, taskIndex, threadId);
+}
+
+async hasPersistedTaskThread(threadId: string): Promise<boolean> {
+  return this.taskLocator.hasPersistedTaskThread(threadId);
+}
+
+async findPersistedParentLineage(jobId: string): Promise<PersistedAgentJobLineage | undefined> {
+  return this.repository.parentLineage(jobId);
 }
 
 /** Delegation depth of a thread: 0 for a top-level chat, else its task depth. */

@@ -42,6 +42,21 @@ export class JobTaskLocator extends Service {
     return undefined;
   }
 
+  /** Reads the exact persisted job/task identity and verifies it still owns the expected thread. */
+  async findPersistedTaskByIdentity(jobId: string, taskIndex: number, threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined> {
+    if (!jobId || !Number.isInteger(taskIndex) || taskIndex < 0 || !threadId) return undefined;
+    await this.recovery.ensureHydrated();
+    const persisted = await this.repository.job(jobId);
+    return persisted?.tasks[taskIndex]?.threadId === threadId ? { job: persisted, taskIndex } : undefined;
+  }
+
+  /** Root-thread collision check; avoids choosing a newest task owner as a proxy for lineage. */
+  async hasPersistedTaskThread(threadId: string): Promise<boolean> {
+    if (!threadId) return false;
+    await this.recovery.ensureHydrated();
+    return this.repository.hasTaskThread(threadId);
+  }
+
   private findCachedTaskByThread(threadId: string): { job: AgentJob; taskIndex: number } | undefined {
     let found: { job: AgentJob; taskIndex: number } | undefined;
     for (const job of this.runtime.jobs.values()) {
