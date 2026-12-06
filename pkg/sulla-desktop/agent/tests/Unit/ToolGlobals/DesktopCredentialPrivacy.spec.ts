@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import fs, { closeSync, constants, existsSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -127,6 +128,100 @@ describe('native desktop credential privacy', () => {
       responseString: 'agent-desktop returned an invalid response.',
     });
   });
+
+  it.each(['fifo', 'symlink'])('refuses a %s screenshot destination without writing through it', async(kind) => {
+    const { call } = setup();
+    const fallback = edge.runCommand.getMockImplementation()!;
+    const directory = mkdtempSync(join(tmpdir(), 'desktop-destination-'));
+    const path = join(directory, 'out.png');
+    const regular = join(directory, 'regular');
+    let reader: number | undefined;
+    try {
+      if (kind === 'fifo') {
+        execFileSync('mkfifo', [path]);
+        // A nonblocking reader keeps the old synchronous writer from hanging the
+        // entire test process when we deliberately run against that regression.
+        reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+      } else {
+        writeFileSync(regular, 'unchanged');
+        symlinkSync(regular, path);
+      }
+      edge.runCommand.mockImplementation(async(binary, args) => args[2] === 'screenshot'
+        ? reply({ data: Buffer.from('synthetic pixels').toString('base64'), format: 'png' })
+        : fallback(binary, args));
+
+      expect((await call('screenshot', { app: 'Calculator', path })).successBoolean).toBe(false);
+      if (kind === 'symlink') expect(readFileSync(regular, 'utf8')).toBe('unchanged');
+    } finally {
+      if (reader !== undefined) closeSync(reader);
+      rmSync(directory, { recursive: true });
+    }
+  }, 2_000);
+
+  it.each(['writeFile', 'rename'] as const)('discards pixels if a fill changes the revision during %s', async(operation) => {
+    const { call, guard, page } = setup();
+    const fallback = edge.runCommand.getMockImplementation()!;
+    const directory = mkdtempSync(join(tmpdir(), 'desktop-write-privacy-'));
+    const path = join(directory, 'out.png');
+    const markFill = () => {
+      guard.markCredentialFilled();
+      page.destroyed = true;
+      page.emit('destroyed');
+    };
+    const write = fs.promises.writeFile.bind(fs.promises);
+    const rename = fs.promises.rename.bind(fs.promises);
+    const io = operation === 'writeFile'
+      ? vi.spyOn(fs.promises, 'writeFile').mockImplementationOnce(async(...args) => { await write(...args); markFill(); })
+      : vi.spyOn(fs.promises, 'rename').mockImplementationOnce(async(...args) => { await rename(...args); markFill(); });
+    edge.runCommand.mockImplementation(async(binary, args) => args[2] === 'screenshot'
+      ? reply({ data: Buffer.from('synthetic pixels').toString('base64'), format: 'png' })
+      : fallback(binary, args));
+
+    try {
+      expect(await call('screenshot', { app: 'Calculator', path })).toEqual({ successBoolean: false, responseString: refusal });
+      expect(readdirSync(directory)).toEqual([]);
+    } finally {
+      io.mockRestore();
+      rmSync(directory, { recursive: true });
+    }
+  }, 2_000);
+
+  it('bounds a stalled screenshot write and never publishes its destination', async() => {
+    const { call } = setup();
+    const fallback = edge.runCommand.getMockImplementation()!;
+    const directory = mkdtempSync(join(tmpdir(), 'desktop-write-timeout-'));
+    const path = join(directory, 'out.png');
+    let enteredWrite!: () => void;
+    let finishWrite!: () => void;
+    let finishCleanup!: () => void;
+    const started = new Promise<void>(resolve => { enteredWrite = resolve; });
+    const stalled = new Promise<void>(resolve => { finishWrite = resolve; });
+    const cleaned = new Promise<void>(resolve => { finishCleanup = resolve; });
+    const write = vi.spyOn(fs.promises, 'writeFile').mockImplementationOnce(() => { enteredWrite(); return stalled; });
+    const rm = fs.promises.rm.bind(fs.promises);
+    const cleanup = vi.spyOn(fs.promises, 'rm').mockImplementationOnce(async(...args) => { await rm(...args); finishCleanup(); });
+    edge.runCommand.mockImplementation(async(binary, args) => args[2] === 'screenshot'
+      ? reply({ data: Buffer.from('synthetic pixels').toString('base64'), format: 'png' })
+      : fallback(binary, args));
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const pending = call('screenshot', { app: 'Calculator', path });
+      await started;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await pending).toEqual({ successBoolean: false, responseString: 'Desktop screenshot failed.' });
+      expect(existsSync(path)).toBe(false);
+      finishWrite();
+      await cleaned;
+      expect(readdirSync(directory)).toEqual([]);
+    } finally {
+      finishWrite();
+      vi.useRealTimers();
+      write.mockRestore();
+      cleanup.mockRestore();
+      rmSync(directory, { recursive: true });
+    }
+  }, 2_000);
 
   it.each([alias, 'Calculator'].flatMap(app => [false, true].map(racesFill => ({ app, racesFill }))))('only writes pixels after authorization ($app, fill during capture: $racesFill)', async({ app, racesFill }) => {
     const { call, guard, page } = setup();

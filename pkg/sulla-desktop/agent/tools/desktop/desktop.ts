@@ -19,6 +19,7 @@ const REF_RE = /^@[a-z0-9]+:e\d+$/;
 const SESSION = 'sulla-desktop';
 // agent-desktop bounds native PNGs at 64 MiB; a no-path result transports them as base64.
 const INLINE_SCREENSHOT_LIMIT = 90 * 1024 * 1024;
+const SCREENSHOT_WRITE_TIMEOUT_MS = 5_000;
 
 /** Compatibility shim; policy state is owned by DesktopTargetPolicy. */
 export function isBlockedDesktopTarget(value: unknown): boolean {
@@ -58,7 +59,7 @@ async function audit(tool: string, app: string | undefined, action: string, succ
   } catch (error) { console.warn('[desktop audit] insert failed:', error); }
 }
 
-async function run(args: string[], timeoutMs = 15_000, maxOutputChars = 500_000): Promise<{ response: ToolResponse; parsed?: any }> {
+async function runParsed(args: string[], timeoutMs: number, maxOutputChars: number): Promise<{ response?: ToolResponse; parsed?: any }> {
   const result = await runCommand(binaryPath(), ['--session', SESSION, ...args], { timeoutMs, maxOutputChars });
   if (result.exitCode === 127) return { response: { successBoolean: false, responseString: 'agent-desktop is unavailable. Install it on PATH or restore the bundled binary.' } };
   let parsed: any;
@@ -66,7 +67,12 @@ async function run(args: string[], timeoutMs = 15_000, maxOutputChars = 500_000)
   if (typeof parsed?.ok !== 'boolean') {
     return { response: { successBoolean: false, responseString: 'agent-desktop returned an invalid response.' } };
   }
-  return { response: { successBoolean: parsed.ok, responseString: JSON.stringify(parsed) }, parsed };
+  return { parsed };
+}
+
+async function run(args: string[], timeoutMs = 15_000, maxOutputChars = 500_000): Promise<{ response: ToolResponse; parsed?: any }> {
+  const { response, parsed } = await runParsed(args, timeoutMs, maxOutputChars);
+  return { response: response ?? { successBoolean: parsed.ok, responseString: JSON.stringify(parsed) }, parsed };
 }
 
 export class DesktopWorker extends BaseTool {
@@ -115,13 +121,66 @@ export class DesktopWorker extends BaseTool {
     return { own: apps.some(item => !Number.isInteger(item.pid) || this.targetPolicy.isOwnProcess(item)) };
   }
 
-  private publishScreenshot(parsed: any, out: string): ToolResponse {
-    const { data: pixels, ...metadata } = parsed.data;
+  private async regularOrMissing(destination: string): Promise<boolean> {
     try {
-      fs.writeFileSync(out, Buffer.from(pixels, 'base64'));
+      return (await fs.promises.lstat(destination)).isFile();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+      throw error;
+    }
+  }
+
+  private async publishScreenshot(parsed: any, out: string, canPublish: () => boolean): Promise<ToolResponse> {
+    const { data: pixels, ...metadata } = parsed.data;
+    const failed = { successBoolean: false, responseString: 'Desktop screenshot failed.' };
+    const interrupted = () => canPublish() ? failed : refusal();
+    const controller = new AbortController();
+    const destination = path.resolve(out);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<ToolResponse>(resolve => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(interrupted());
+      }, SCREENSHOT_WRITE_TIMEOUT_MS);
+    });
+    const isCurrent = () => !controller.signal.aborted && canPublish();
+    const write = async(): Promise<ToolResponse> => {
+      let stagingDirectory: string | undefined;
+      let published = false;
+      try {
+        if (!await this.regularOrMissing(destination)) return failed;
+        if (!isCurrent()) return interrupted();
+
+        // Write privately on the same filesystem. Never open the caller's path:
+        // even if swapped after lstat, rename cannot follow a symlink or write to a FIFO.
+        stagingDirectory = await fs.promises.mkdtemp(path.join(path.dirname(destination), '.sulla-screenshot-'));
+        if (!isCurrent()) return interrupted();
+        const stagingFile = path.join(stagingDirectory, 'capture.png');
+        await fs.promises.writeFile(stagingFile, Buffer.from(pixels, 'base64'), {
+          flag: 'wx', mode: 0o600, signal: controller.signal,
+        });
+        if (!isCurrent()) return interrupted();
+        if (!await this.regularOrMissing(destination)) return failed;
+        if (!isCurrent()) return interrupted();
+        await fs.promises.rename(stagingFile, destination);
+        published = true;
+      } catch {
+        return interrupted();
+      } finally {
+        if (stagingDirectory) await fs.promises.rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
+      }
+
+      // A fill (even one already cleared) can happen during the final filesystem operations.
+      if (!isCurrent()) {
+        if (published) await fs.promises.unlink(destination).catch(() => {});
+        return interrupted();
+      }
       return { successBoolean: true, responseString: JSON.stringify({ ...parsed, data: { ...metadata, path: out } }) };
-    } catch {
-      return { successBoolean: false, responseString: 'Desktop screenshot failed.' };
+    };
+    try {
+      return await Promise.race([write(), timeout]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -194,7 +253,7 @@ export class DesktopWorker extends BaseTool {
         const out = validateText(input.path, 'path') ?? path.join(os.tmpdir(), `sulla-desktop-${ Date.now() }.png`);
         args.push('screenshot', '--app', target); flag(args, '--window-id', validateText(input.window_id, 'window_id'));
         // Don't let the helper write pixels before main rechecks the fill revision.
-        const { parsed } = await run(args, 15_000, INLINE_SCREENSHOT_LIMIT);
+        const { parsed } = await runParsed(args, 15_000, INLINE_SCREENSHOT_LIMIT);
         if (parsed?.ok && parsed.data?.format === 'png' && typeof parsed.data.data === 'string') {
           screenshot = { parsed, out };
           response = { successBoolean: true, responseString: '' };
@@ -225,7 +284,7 @@ export class DesktopWorker extends BaseTool {
     } catch (error) { response = { successBoolean: false, responseString: (error as Error).message }; }
     await audit(tool, auditedApp, action, response.successBoolean, Date.now() - started);
     if (readDenied() || ownReadDenied()) return refusal();
-    if (screenshot) return this.publishScreenshot(screenshot.parsed, screenshot.out);
+    if (screenshot) return this.publishScreenshot(screenshot.parsed, screenshot.out, () => !readDenied() && !ownReadDenied());
     if (refs) this.rememberSnapshotRefs(refs.parsed, refs.app, refs.windowId);
     return response;
   }
