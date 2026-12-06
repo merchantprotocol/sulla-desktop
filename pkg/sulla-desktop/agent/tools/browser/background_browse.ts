@@ -71,7 +71,7 @@ export class BackgroundBrowseWorker extends BaseTool {
 
   private async browse(action: string, input: any): Promise<ToolResponse> {
     try {
-      const caller = TabCaller.fromToolState(this.state);
+      const caller = TabCaller.fromToolState(this.state, undefined, this.executionContext);
       if (input.tabId && ['read', 'navigate', 'screenshot', 'close'].includes(action) && tabRegistry.get(input.tabId)) {
         // background_browse is intended for hidden service tabs, but ChromeApi
         // can also resolve a visible TabRegistry id. Apply the same boundary
@@ -86,7 +86,7 @@ export class BackgroundBrowseWorker extends BaseTool {
           return { successBoolean: false, responseString: '"url" is required for open action.' };
         }
 
-        const tab = await chrome.tabs.create({ url: input.url, hidden: true, viewport: input.viewport }, caller);
+        const tab = await chrome.tabs.create({ url: input.url, hidden: true, denyPopups: true, viewport: input.viewport }, caller);
 
         // Wait for page to load
         const waitMs = input.waitMs || 3000;

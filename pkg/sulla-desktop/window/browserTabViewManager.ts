@@ -360,7 +360,7 @@ export class BrowserTabViewManager {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
-  createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow: Electron.BrowserWindow | null = this.activeAgentWindow(), viewport?: AgentViewport): void {
+  createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow: Electron.BrowserWindow | null = this.activeAgentWindow(), viewport?: AgentViewport, backgroundOnly = false): void {
     // Idempotent: if the view already exists, just navigate (if URL changed)
     // and cache the new bounds. Actual attach/visibility state is driven
     // exclusively by `focusedTabId` via reconcileVisibility.
@@ -446,7 +446,7 @@ export class BrowserTabViewManager {
     });
 
     // Wire up event listeners that forward state to the renderer
-    this.attachListeners(tabId, view);
+    this.attachListeners(tabId, view, backgroundOnly);
     this.trackOwnerWindow(mainWindow);
     for (const listener of this.viewCreatedListeners) {
       try {
@@ -1628,11 +1628,18 @@ export class BrowserTabViewManager {
     popup.once('ready-to-show', () => popup.focus());
   }
 
-  private attachListeners(tabId: string, view: WebContentsView): void {
+  private attachListeners(tabId: string, view: WebContentsView, backgroundOnly: boolean): void {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    wc.setWindowOpenHandler(this.buildWindowOpenHandler());
+    // A parked page can run script or receive synthetic clicks, but it
+    // must not route window.open/target=_blank into foreground UI.
+    const openWindow = this.buildWindowOpenHandler();
+    wc.setWindowOpenHandler(details => {
+      const owner = currentOwner();
+      if (backgroundOnly || !owner || this.focusedFor(owner) !== tabId) return { action: 'deny' };
+      return openWindow(details);
+    });
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
@@ -1712,7 +1719,7 @@ export class BrowserTabViewManager {
 
     wc.on('context-menu', (_event, params) => {
       const owner = currentOwner();
-      if (!owner || owner.isDestroyed()) return;
+      if (!owner || owner.isDestroyed() || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc, Date.now())) return;
       contextMenuArmedUntil = Date.now() + CONTEXT_MENU_ARM_MS;
 
       const ctx = {
