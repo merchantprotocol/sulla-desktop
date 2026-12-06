@@ -82,7 +82,11 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       responseString += `Accounts: ${ accounts.length }\n\n`;
 
       for (const acct of accounts) {
-        const humanWebsiteLogin = this.websiteAccounts.isHumanWebsiteLogin(account_type, acct);
+        if (this.websiteAccounts.isHumanWebsiteLogin(account_type, acct)) {
+          const summary = await this.websiteAccounts.humanAccountSummary(service, acct, this.executionContext);
+          responseString += `--- Account: ${ summary } ---\n[VAULT PROTECTED — use vault/autofill with the site origin]\n\n`;
+          continue;
+        }
         const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
         const formValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
 
@@ -117,10 +121,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
           const hasValue = prop.key in storedValues;
           let displayValue = '[NOT SET]';
-          if (humanWebsiteLogin && (prop.key === 'username' || prop.key === 'password')) {
-            // Full AI access still cannot turn a human Login into a plaintext read; autofill is the only credential path.
-            displayValue = '[VAULT PROTECTED — use vault/autofill tool to fill this]';
-          } else if (hasValue) {
+          if (hasValue) {
             const raw = String(storedValues[prop.key]);
 
             // Apply LLM access restrictions
@@ -158,7 +159,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
         responseString,
       };
     } catch (error) {
-      if (error instanceof Error) {
+      if (account_type !== 'website' && error instanceof Error) {
         return {
           successBoolean: false,
           responseString: `Error retrieving integration credentials: ${ error.message }`,

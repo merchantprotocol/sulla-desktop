@@ -104,7 +104,7 @@ export class VaultAutofillWorker extends BaseTool {
         displayNameCandidate: target.displayNameCandidate,
       });
 
-      const accountName = result.accountNameSafe ? target.accountName : 'Website login';
+      const accountName = target.humanItem ? 'Saved login' : result.accountNameSafe ? target.accountName : 'Website login';
       const fillReason = result.reason ?? (result.allowed ? undefined : 'policy_denied');
       return this.response(result.filled, accountName, target.origin, fillReason);
     } catch {
@@ -200,7 +200,7 @@ export class VaultAutofillWorker extends BaseTool {
         callerOnly = access.callerOnly;
       }
 
-      const candidate = typeof account.label === 'string' ? account.label.trim() : '';
+      const candidate = !humanLogin && typeof account.label === 'string' ? account.label.trim() : '';
       const target = {
         accountId:            account.account_id,
         humanItem:            humanLogin,

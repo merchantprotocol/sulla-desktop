@@ -50,12 +50,18 @@ export class ListIntegrationAccountsWorker extends BaseTool {
 
       let responseString = `Accounts for "${ account_type }" (${ accounts.length }):\n`;
       for (const acct of accounts) {
+        if (this.websiteAccounts.isHumanWebsiteLogin(account_type, acct)) {
+          responseString += `- ${ await this.websiteAccounts.humanAccountSummary(service, acct, this.executionContext) }\n`;
+          continue;
+        }
         const activeMarker = acct.active ? ' ★ ACTIVE' : '';
         const connStatus = acct.connected ? 'Connected' : 'Disconnected';
         responseString += `- ${ acct.label } (account_id: "${ acct.account_id }") | ${ connStatus }${ activeMarker }\n`;
       }
 
       responseString += `\nTo switch accounts, use vault/set_active_account with account_type and account_id.`;
+
+      if (account_type === 'website') responseString += '\nUse vault/autofill with the site origin for human-saved logins.';
 
       return {
         successBoolean: true,
@@ -64,7 +70,7 @@ export class ListIntegrationAccountsWorker extends BaseTool {
     } catch (error) {
       return {
         successBoolean: false,
-        responseString: `Error listing accounts: ${ error instanceof Error ? error.message : 'Unknown error' }`,
+        responseString: `Error listing accounts: ${ account_type !== 'website' && error instanceof Error ? error.message : 'Unable to list accounts' }`,
       };
     }
   }

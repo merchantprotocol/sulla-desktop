@@ -45,10 +45,22 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
       const account = accounts.find(a => a.account_id === account_id);
 
       if (!account) {
-        const available = accounts.map(a => `${ a.account_id } (${ a.label })`).join(', ');
+        const available = await Promise.all(accounts.map(a => this.websiteAccounts.isHumanWebsiteLogin(account_type, a)
+          ? this.websiteAccounts.humanAccountSummary(service, a, this.executionContext)
+          : `${ a.account_id } (${ a.label })`));
+        // An unknown website ID may be a private legacy handle. Don't echo it.
+        const requested = account_type === 'website' ? 'Website account' : `Account "${ account_id }"`;
         return {
           successBoolean: false,
-          responseString: `Account "${ account_id }" not found for integration "${ account_type }". Available accounts: ${ available || 'none' }`,
+          responseString: `${ requested } not found for integration "${ account_type }". Available accounts: ${ available.join(', ') || 'none' }`,
+        };
+      }
+
+      if (this.websiteAccounts.isHumanWebsiteLogin(account_type, account)) {
+        const summary = await this.websiteAccounts.humanAccountSummary(service, account, this.executionContext);
+        return {
+          successBoolean: false,
+          responseString: `${ summary } can't be the default website login. Use vault/autofill with the site origin instead.`,
         };
       }
 
@@ -69,7 +81,7 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
     } catch (error) {
       return {
         successBoolean: false,
-        responseString: `Error setting active account: ${ error instanceof Error ? error.message : 'Unknown error' }`,
+        responseString: `Error setting active account: ${ account_type !== 'website' && error instanceof Error ? error.message : 'Unable to set active account' }`,
       };
     }
   }

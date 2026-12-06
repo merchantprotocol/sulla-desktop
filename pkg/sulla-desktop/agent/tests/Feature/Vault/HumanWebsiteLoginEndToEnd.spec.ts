@@ -51,6 +51,8 @@ import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill'
 import { VaultListWorker } from '../../../tools/integrations/vault_list';
 import { IntegrationGetCredentialsWorker } from '../../../tools/integrations/vault_read_secrets';
 import { ListIntegrationAccountsWorker } from '../../../tools/integrations/list_vault_accounts';
+import { IntegrationIsEnabledWorker } from '../../../tools/integrations/integration_is_enabled';
+import { SetActiveIntegrationAccountWorker } from '../../../tools/integrations/set_active_integration_account';
 import { VAULT_FILL_WORLD_ID } from '../../../../main/startup/IsolatedWorldLoginFiller';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { TabCaller } from '../../../../main/browserTabs/TabCaller';
@@ -276,7 +278,7 @@ async function saveLogin(name: string, agentPolicy = policy(), folder?: string, 
 }
 
 /** Real console payload with synthetic DOM fields and integration form values. */
-function consoleLinkedLogin(accountId: string, agentPolicy: LoginPolicy): VaultItemPlaintext {
+function consoleLinkedLogin(accountId: string, agentPolicy: LoginPolicy, siteUrl = SITE_URL): VaultItemPlaintext {
   const values: Record<string, string> = {
     'item-type': 'integration',
     'integration-id': 'website',
@@ -293,7 +295,7 @@ function consoleLinkedLogin(accountId: string, agentPolicy: LoginPolicy): VaultI
     { editingItem: { agentPolicy } },
     { read: () => [] },
     { read: () => ({
-      username: HUMAN_USERNAME, password: HUMAN_PASSWORD, website_url: SITE_URL, llm_access: 'autofill', agents: '[]',
+      username: HUMAN_USERNAME, password: HUMAN_PASSWORD, website_url: siteUrl, llm_access: 'autofill', agents: '[]',
     }) },
     {},
   );
@@ -458,7 +460,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
     ), access);
   }
 
-  fill(agentId: string, accountId: string, tabUrl: string, context = agentContext(agentId)) {
+  fill(agentId: string, accountId: string | undefined, tabUrl: string, context = agentContext(agentId)) {
     const metadata = graphMetadata(agentId);
     const assetId = 'synthetic-tab-' + String(++assetSequence);
     const existing = tabRegistry.list().find(tab => tab.assetId === assetId);
@@ -796,6 +798,47 @@ describe.sequential('human-created website Login agent access with real vault cr
     }
   });
 
+  it('never publishes a username embedded in a linked human account ID and fills by origin', async() => {
+    const origin = 'https://linked.example.test';
+    const url = origin + '/login';
+    const accountId = `httpslinkedexampletest-${ HUMAN_USERNAME }`;
+    const saved = await fixture.save(consoleLinkedLogin(accountId, policy({ level: 'full', sites: ['linked.example.test'] }), url));
+    try {
+      const wired = wire();
+      const fill = await new TestVaultAutofillWorker(
+        wired.service, new SyntheticTabViewManager(url), new SyntheticWebsiteLoginFillBroker(wired.fill),
+      ).fill(CREATOR_AGENT_ID, undefined, url);
+      expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+      expect.soft(fill.result).toMatchObject({ filled: true, accountName: 'Saved login', origin });
+
+      // Exercise the multi-account status view as well as its default-account summary.
+      await saveLogin('Another synthetic login');
+      const call = async(worker: ListIntegrationAccountsWorker | IntegrationGetCredentialsWorker | IntegrationIsEnabledWorker | SetActiveIntegrationAccountWorker, input = {}) => {
+        worker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
+        worker.executionContext = agentContext(CREATOR_AGENT_ID);
+        return recorder.record(await worker['_validatedCall']({ account_type: 'website', ...input }));
+      };
+      const views = {
+        list: await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID),
+        accounts: await call(new ListIntegrationAccountsWorker()),
+        summary: await call(new IntegrationGetCredentialsWorker()),
+        includeSecrets: await call(new IntegrationGetCredentialsWorker(), { include_secrets: true }),
+        enabled: await call(new IntegrationIsEnabledWorker()),
+        setActive: await call(new SetActiveIntegrationAccountWorker(), { account_id: accountId }),
+        unknownActive: await call(new SetActiveIntegrationAccountWorker(), { account_id: 'synthetic-unknown' }),
+      };
+      for (const [name, view] of Object.entries(views)) {
+        expect.soft(view.successBoolean, name).toBe(name !== 'setActive' && name !== 'unknownActive');
+        expect.soft(view.responseString, name).toContain(origin);
+        expect.soft(JSON.stringify(view), name).not.toContain(HUMAN_USERNAME);
+        expect.soft(JSON.stringify(view), name).not.toContain(HUMAN_PASSWORD);
+      }
+      assertNoCredentials(fill.toolResponse);
+    } finally {
+      await fixture.trash(saved.id);
+    }
+  });
+
   it('refuses linked human website Logins when the effective policy is not an autofill grant (N11)', async() => {
     const wired = wire();
     const cases: Array<{ id: string; policy: LoginPolicy; missingDatabaseField?: 'level' }> = [
@@ -970,8 +1013,10 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(updated.item.name).toBe('Renamed synthetic login');
     expect.soft(updated.item.username ?? '').toBe(topLevelUsername);
 
-    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
-    expect.soft(listed.responseString.includes(accountId)).toBe(allowed);
+    const scope = agentContext(CREATOR_AGENT_ID, { integration_id: 'website', account_id: accountId });
+    const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID, scope));
+    expect.soft(listed.responseString).not.toContain(accountId);
+    expect.soft(listed.responseString.includes(SITE_ORIGIN)).toBe(allowed);
     const filled = await new TestVaultAutofillWorker(
       wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill),
     ).fill(CREATOR_AGENT_ID, accountId, SITE_URL);

@@ -64,9 +64,20 @@ export class WebsiteAccountVisibility {
     return this.isHumanWebsiteLogin(accountType, account) && this.websiteLoginMetadata.isHumanItemAccountId(account.account_id);
   }
 
-  /** Human items always use explicit handles; only a shared agent-saved login can become the default. */
+  /** Only standalone human item handles are opaque; a linked ID can embed a username. */
+  humanAccountId(account: { account_id: string }): string | undefined {
+    return this.websiteLoginMetadata.isHumanItemAccountId(account.account_id) ? account.account_id : undefined;
+  }
+
+  async humanAccountSummary(service: WebsiteAccountService, account: { account_id: string }, agentContext?: ToolExecutionContext): Promise<string> {
+    const { website_url } = await this.accessValues(service, account.account_id, agentContext);
+    const origin = this.websiteLoginMetadata.originFrom(website_url);
+    const id = this.humanAccountId(account);
+    return `Saved login${ origin ? `: ${ origin }` : '' }${ id ? ` (account_id: "${ id }")` : '' }`;
+  }
+
+  /** Human logins are selected via autofill, never used as the agent-saved default. */
   async sharedWithEveryAgent(service: WebsiteAccountService, accountId: string, humanItem = false, agentContext?: ToolExecutionContext): Promise<boolean> {
-    // Human logins are picked by their explicit item handle; they never replace the agent-saved default.
     if (humanItem) return false;
     const agents = this.websiteLoginMetadata.agentAllowListFrom((await this.accessValues(service, accountId, agentContext)).agents);
     return agents === undefined || (Array.isArray(agents) && agents.length === 0);
