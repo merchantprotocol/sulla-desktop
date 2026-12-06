@@ -61,6 +61,7 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
 vi.mock('@pkg/pages/agent/ChatInterface', () => ({ ChatInterface: class {} }));
 
 import { DecisionService } from '@pkg/agent/services/DecisionService';
+import { DecisionAnswerDelivery } from '@pkg/agent/services/DecisionAnswerDelivery';
 import { DecisionChatCardWriter, type DecisionCardOutbox } from '@pkg/agent/services/DecisionChatCardWriter';
 import type { DecisionCardBackfillStore } from '@pkg/agent/services/DecisionCardBackfill';
 import type { DecisionChatCard } from '@pkg/agent/services/DecisionChatCard';
@@ -73,6 +74,7 @@ import { PublishApprovalRouter } from '@pkg/agent/tools/files/PublishApprovalRou
 import { WorkflowHumanInputRequester } from '@pkg/agent/workflow/WorkflowHumanInputRequester';
 import { createMessageDispatcher } from '@pkg/agent/database/models/MessageDispatcher';
 import type { ChatMessage } from '@pkg/agent/database/registry/AgentPersonaRegistry';
+import InlineTextPreview from '@pkg/pages/chat/components/files/inline/InlineTextPreview.vue';
 import Transcript from '@pkg/pages/chat/components/transcript/Transcript.vue';
 import ToolApproval from '@pkg/pages/chat/components/tool/ToolApproval.vue';
 import ToolQuestion from '@pkg/pages/chat/components/tool/ToolQuestion.vue';
@@ -120,6 +122,17 @@ class InMemoryDecisionDatabase {
       for (let job = this.jobs.get(threadId); job; job = this.jobs.get(job.parent)) chain.push(job.parent);
       return chain;
     },
+    openPublishApprovalsForFile: async(fileId: string) => [...this.rows.values()]
+      .filter(row => {
+        const payload = row.payload ?? {};
+        const publishRequestId = payload.filesPublishRequestId;
+        const stillOpen = ['pending', 'deferred'].includes(row.status) ||
+          (row.status === 'approved' && payload.publishApprovalStatus === 'failed');
+        return stillOpen && row.kind === 'approval' && typeof publishRequestId === 'string' && publishRequestId.length > 0 &&
+          payload.fileId === fileId;
+      })
+      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
+      .map(row => structuredClone(row)),
     cardHop: async(threadId: string) => {
       const job = this.jobs.get(threadId);
       return job ? { visible: job.visible, parentThreadId: job.parent, parentChannel: this.jobs.get(job.parent)?.channel ?? DESKTOP } : null;
@@ -195,6 +208,9 @@ class Desktop {
   readonly db = new InMemoryDecisionDatabase();
   /** Every websocket message the card writer sent: { channel, message }. */
   readonly sent: { channel: string; message: any }[] = [];
+  /** The durable answer-wake event sent after a human reply is saved. */
+  readonly answerNotifications: { channel: string; message: { type: string; id?: string; data: Record<string, unknown> } }[] = [];
+  readonly fileVersionReads: { fileId?: string; versionId?: string }[] = [];
   readonly service: DecisionService;
   private readonly unsubscribe: () => void;
 
@@ -202,7 +218,9 @@ class Desktop {
     const writer = new DecisionChatCardWriter(this.db.outbox, async() => ({
       send: async(channel: string, message: unknown) => { this.sent.push({ channel, message }); return true },
     }));
-    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true },
+    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(id: string) => ({ id }) }, {
+      send: async(channel, message) => { this.answerNotifications.push({ channel, message }); return true },
+    },
       { send: async(jobId: string, taskIndex: number, body: string) => { this.db.mailbox.push({ jobId, taskIndex, body }); return true } });
     this.service = new DecisionService(lateAnswers, {
       decisions:         this.db.decisions as any,
@@ -231,6 +249,14 @@ class Desktop {
     if (channel === 'decisions:resolve') return clone(await this.service.resolve(args[0] as DecisionResponse, { kind: 'human' }));
     if (channel === 'decisions:dismiss') return clone(await this.service.dismiss(args[0], args[1]));
     if (channel === 'decisions:list') return clone(await this.service.list());
+    if (channel === 'sulla-files:metadata') return { id: 'file-1', path: 'Use Cases/skills/matrix/SKILL.md' };
+    if (channel === 'sulla-files:history') return [{ id: 'version-1', deleted: false }];
+    if (channel === 'files-ui:reference-content') {
+      const request = args[0] as { fileId?: string; versionId?: string } | undefined;
+      this.fileVersionReads.push({ fileId: request?.fileId, versionId: request?.versionId });
+      if (request?.fileId !== 'file-1' || request.versionId !== 'version-1') return undefined;
+      return { mime: 'text/markdown', data: Array.from(new TextEncoder().encode('# Matrix draft\n\nA real, loadable Files version.\n')) };
+    }
     return undefined;
   }
 
@@ -443,10 +469,15 @@ const KINDS: Kind[] = [
   {
     name: 'Files publish approval', component: ToolApproval,
     ask: (desktop, asker) => new PublishHarness(desktop.service, { threadId: asker, wsChannel: DESKTOP }).run(),
-    answerInChat: async card => { await card.get('button.approve').trigger('click') },
+    answerInChat: async card => { await card.get('button.pa-btn[data-primary]').trigger('click') },
     answerInDecide: (decide, record) => decide.submit(record, 'approved'),
     settled: { status: 'approved', attention: 'answered' },
-    open: card => card.find('button.approve').exists(),
+    open: card => {
+      const approve = card.find('button.pa-btn[data-primary]');
+      return approve.exists()
+        && approve.attributes('disabled') === undefined
+        && approve.attributes('aria-disabled') !== 'true';
+    },
   },
 ];
 
@@ -514,9 +545,23 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
   expect(world.desktop.db.cards.get(row.id)).toMatchObject({ threadId: requester.cardChat, channel: DESKTOP, delivered: true });
 
   await chat.wrapper!.vm.$nextTick();
+  // Settle the lazy card import before flushing its exact-version Files IPC reads.
+  await vi.dynamicImportSettled();
+  await chat.wrapper!.vm.$nextTick();
+  await flushPromises();
+  await chat.wrapper!.vm.$nextTick();
   const cards = chat.cards(row.id);
   expect(cards).toHaveLength(1);
   expect(chat.wrapper!.findAllComponents(kind.component as any).some(card => card.element === cards[0].element)).toBe(true);
+  if (kind.name === 'Files publish approval') {
+    // The card can reload or remount; every read must still name the exact requested version.
+    expect(world.desktop.fileVersionReads.length).toBeGreaterThan(0);
+    expect(world.desktop.fileVersionReads.every(read => read.fileId === 'file-1' && read.versionId === 'version-1')).toBe(true);
+    const preview = cards[0].findComponent(InlineTextPreview);
+    expect(preview.exists()).toBe(true);
+    expect(preview.props('kind')).toBe('markdown');
+    expect(preview.props('content')).toBe('# Matrix draft\n\nA real, loadable Files version.\n');
+  }
   expect(kind.open(cards[0])).toBe(true);
   expect(other.cards(row.id)).toHaveLength(0);
   return { chat, other, row, card: cards[0], asked };
@@ -538,8 +583,20 @@ describe('every request is an answerable chat card and a Decide row', () => {
         const [after] = chat.cards(row.id);
         expect(chat.cards(row.id)).toHaveLength(1);
         expect(kind.open(after)).toBe(false);
-        // A delegated asker hears the answer through its own job mailbox, once.
-        if (requester.asker !== 'root' && kind.component !== ToolApproval) expect(world.desktop.db.mailbox).toHaveLength(1);
+        // A delegated answer is durably queued and wakes the original thread once; BackendGraphWebSocketService drains that queue into the job inbox.
+        if (requester.asker !== 'root' && kind.component !== ToolApproval) {
+          const answer = world.desktop.db.rows.get(row.id)!;
+          const notification = world.desktop.answerNotifications.filter(item => item.message.data.decisionId === row.id);
+          const expectedJobId = requester.asker === 'worker-under-tab' ? 'job-tab-worker' : 'job-root-worker';
+
+          expect(answer.answerDelivery).toBe('queued');
+          expect(answer.payload).toMatchObject({ askerJobId: expectedJobId, askerTaskIndex: '0' });
+          expect(notification).toHaveLength(1);
+          expect(notification[0]).toMatchObject({
+            channel: DESKTOP,
+            message: { type: 'decision_answer_queued', id: DecisionAnswerDelivery.messageId(row.id), data: { decisionId: row.id } },
+          });
+        }
       });
 
       it(`${ kind.name } from a ${ requester.name }: settling on Decide settles the chat card live`, async() => {

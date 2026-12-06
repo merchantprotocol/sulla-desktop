@@ -59,6 +59,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     (instance as any).resumeContexts = new Map();
     (instance as any).readinessWaits = new Map();
     (instance as any).dispatchedRuns = new Set();
+    (instance as any).activeCompletionConsumptions = new Map();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
   }
@@ -94,9 +95,11 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
 
     const instance = bareInstance();
     const dispatchSpy = vi.spyOn(instance as any, 'dispatchToAgent');
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.a dispatch-before');
     await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch([entry]), threadId, undefined, 'coding-manager', 'system', {
       source: 'sub_agent_completion', completionEntries: [entry],
     });
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.a dispatch-after');
 
     expect(dispatchSpy).toHaveBeenCalledTimes(1); // no follow-up turn re-handing the same result
     expect((await registry.getJob(jobId))?.tasks[0].completionDeliveredAt).toBeTruthy(); // durable ack kept
@@ -123,13 +126,19 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
         source: 'sub_agent_completion', completionEntries: entries,
       });
     });
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.b dispatch-before');
     await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch([entry]), threadId, undefined, 'coding-manager', 'system', {
       source: 'sub_agent_completion', completionEntries: [entry],
     });
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.b dispatch-after');
     expect(calls).toBe(1); // no immediate re-run of the failing turn
 
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.b retry-observation-before');
     await vi.waitFor(() => expect(calls).toBe(2), { timeout: 5_000, interval: 25 });
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.b retry-observation-after');
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.b idle-observation-before');
     await vi.waitFor(() => expect(instance.hasActiveRun(channelId, threadId)).toBe(false), { timeout: 2_000, interval: 10 });
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.b idle-observation-after');
     expect(dispatchSpy).toHaveBeenCalledTimes(2);
     expect(dispatchSpy.mock.calls[1][7]).toMatchObject({ source: 'sub_agent_completion', completionEntries: [expect.objectContaining({ jobId })] });
     expect((await registry.getJob(jobId))?.tasks[0].completionDeliveredAt).toBeTruthy();
@@ -143,18 +152,23 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     fakeGraph(threadId, async() => undefined);
     inbox.enqueueAgentCompletion(channelId, threadId, entry);
     const claimed = inbox.takeAgentCompletions(channelId, threadId); // what handleCompletionWake does
+    console.info(`::notice title=CI_DIAG::CompletionDeliverOnce.c claimed-count=${ claimed.length }`);
     expect(claimed).toHaveLength(1);
 
     const instance = bareInstance();
     const liveAbort = new AbortService();
     (instance as any).activeAborts.set(`${ channelId }|${ threadId }`, liveAbort);
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.c dispatch-before');
     const receipt = await (instance as any).dispatchToAgent(channelId, 'sulla-desktop', inbox.formatCompletionBatch(claimed), threadId, undefined, 'coding-manager', 'system', {
       source: 'sub_agent_completion', completionEntries: claimed,
     });
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.c dispatch-after');
 
     expect(receipt).toBe('deferred');
     expect(liveAbort.aborted).toBe(false);
-    expect(inbox.takeAgentCompletions(channelId, threadId)).toEqual([expect.objectContaining({ jobId: entry.jobId, taskIndex: 0 })]);
+    const queued = inbox.takeAgentCompletions(channelId, threadId);
+    console.info(`::notice title=CI_DIAG::CompletionDeliverOnce.c queued-count=${ queued.length }`);
+    expect(queued).toEqual([expect.objectContaining({ jobId: entry.jobId, taskIndex: 0 })]);
   });
   it('d) the busy drain drops a stale stall but preserves a same-task return', async() => {
     // risk: job/task-only dedupe can discard a terminal return in favor of its obsolete advisory.
@@ -176,9 +190,13 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
       batches.push({ text: message.content, entries: message.metadata.completionEntries });
     });
     inbox.completionInboxStore.registerStallValidator(async() => false);
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.d turn-before');
     await (instance as any).executeReadyTurn(channelId, 'sulla-desktop', 'current parent turn', threadId,
       undefined, 'coding-manager', 'system');
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.d turn-after');
+    console.info('::notice title=CI_DIAG::CompletionDeliverOnce.d batch-observation-before');
     await vi.waitFor(() => expect(batches).toHaveLength(2));
+    console.info(`::notice title=CI_DIAG::CompletionDeliverOnce.d batch-count=${ batches.length }`);
     expect(batches[1].text).toContain('real child return');
     expect(batches[1].text).not.toContain('obsolete-stall');
     expect(batches[1].entries).toEqual([entry]);

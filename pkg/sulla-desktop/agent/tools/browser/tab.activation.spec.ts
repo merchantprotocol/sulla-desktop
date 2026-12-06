@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 const registry = vi.hoisted(() => ({ open: vi.fn(), requestActivation: vi.fn(), bridge: vi.fn(() => null) }));
 vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: registry }));
 import { BrowserTabWorker } from './tab';
@@ -21,6 +22,10 @@ describe('browser tool activation intent', () => {
     worker.setTabOwner(owner);
     await worker.run({ assetId: 'qa', url: 'https://example.com', active: true });
     expect(registry.open).toHaveBeenLastCalledWith(expect.objectContaining({ assetId: 'qa', owner }));
-    expect(registry.requestActivation).toHaveBeenCalledWith('qa', owner);
+    expect(registry.requestActivation).toHaveBeenCalledOnce();
+    const [assetId, caller] = registry.requestActivation.mock.calls[0] as [string, TabCaller];
+    expect(assetId).toBe('qa');
+    expect(caller).toBeInstanceOf(TabCaller);
+    expect(caller.owner).toEqual(owner);
   });
 });

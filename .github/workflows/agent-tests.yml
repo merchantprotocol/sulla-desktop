@@ -428,6 +428,16 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
+      - name: Provision pinned Electron binary for full runtime specs
+        run: |
+          if ! env -u ELECTRON_SKIP_BINARY_DOWNLOAD node node_modules/electron/install.js >/dev/null 2>&1; then
+            echo "::error title=Electron provisioning failed::The pinned Electron binary installer did not complete."
+            exit 1
+          fi
+          if ! node -e 'const fs = require("node:fs"); const executable = require("electron"); if (typeof executable !== "string" || !fs.existsSync(executable) || !fs.statSync(executable).isFile()) process.exit(1); fs.accessSync(executable, fs.constants.X_OK)' >/dev/null 2>&1; then
+            echo "::error title=Electron binary unavailable::The installed Electron package did not resolve to an executable binary."
+            exit 1
+          fi
       - name: Install BusyBox for guest disk characterization
         run: |
           for attempt in 1 2 3; do
