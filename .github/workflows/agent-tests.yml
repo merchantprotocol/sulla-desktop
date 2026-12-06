@@ -1,448 +1,109 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Agent-runtime specs (OOP rebuild plan §11): real collaborators, real Postgres.
 name: agent-tests
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
-    inputs:
-      write_baseline:
-        description: >-
-          Regenerate .github/typecheck-baseline/{agent,main,renderer}.txt
-          from this ref's actual tsc output and commit them back to this
-          branch, instead of gating. Use after merging main into a branch
-          whose typecheck job needs fresh "pre-existing on main" baselines.
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: agent-tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: qa-immediate-child-contracts-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  # `typecheck` semantically type-checks three entry graphs (agent runtime,
-  # main/preload, renderer) with real `tsc` diagnostics, not `--noCheck`
-  # syntax parsing. ubuntu-latest gives this public repo a 16 GB runner, so
-  # each graph gets a 12 GB heap (NODE_OPTIONS=--max-old-space-size=12288).
-  # Do not cache TypeScript build info: every run performs a clean tsc pass
-  # against the checked-out source. Each graph is allowed to finish even if
-  # an earlier graph fails; the final step reports all graph outcomes.
-  # A graph with pre-existing errors on main is still checked, not skipped:
-  # .github/scripts/typecheck-gate.mjs diffs that step's tsc output against
-  # .github/typecheck-baseline/<graph>.txt and fails only on errors NOT
-  # already in the baseline. A baseline entry is a count per (file, TS
-  # code, normalized message) fingerprint, not a line number, so an
-  # unrelated edit that shifts an existing error's line doesn't trip the
-  # gate; see .github/scripts/typecheck-gate.mjs for the fingerprint
-  # rules. To refresh a branch's baselines after accepting new
-  # pre-existing errors on purpose (e.g. merging main, or widening a
-  # graph's include set), run this workflow via "Run workflow" on that
-  # branch with write_baseline: true — it regenerates all three files
-  # from that ref's real tsc output and commits them back automatically.
-  # Equivalent by hand: node .github/scripts/typecheck-gate.mjs --project
-  # <tsconfig> --baseline .github/typecheck-baseline/<graph>.txt
-  # --write-baseline -- --pretty false, then commit
-  # the rewritten file. Runs in parallel with `agent-tests`, which stays
-  # the job that actually runs the specs.
-  typecheck:
-    name: typecheck
+  immediate-child-contracts:
     runs-on: ubuntu-latest
-    timeout-minutes: 25  # three tsc graphs take ~13 min plus install; 15 cancelled runs before the gate could report
-    # write access is only exercised by the write-baseline steps below,
-    # which are themselves gated on workflow_dispatch + write_baseline=true.
-    # A pull_request-triggered run never reaches them.
-    permissions:
-      contents: write
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: sulla
+          POSTGRES_PASSWORD: sulla-ci
+          POSTGRES_DB: sulla_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sulla -d sulla_test"
+          --health-interval 2s --health-timeout 2s --health-retries 15
     env:
-      WRITE_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.write_baseline && 'true' || 'false' }}
+      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
+      TARGET_SHA: ddd5e6be5101fa7de8bd3f08eae78fa87f3e223b
     steps:
       - uses: actions/checkout@v4
-        id: checkout
         with:
-          # Full history so typecheck-gate.mjs can find the merge base with the PR's base
-          # branch and list the PR's own errors before pre-existing ones elsewhere.
           fetch-depth: 0
+          persist-credentials: false
+      - name: Prove QA ref provenance and scope
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$TARGET_SHA" HEAD
+          test "$(git diff --name-only "$TARGET_SHA"..HEAD)" = ".github/workflows/agent-tests.yml"
+          printf '{"target_sha":"%s","qa_sha":"%s","only_change":".github/workflows/agent-tests.yml"}\n' "$TARGET_SHA" "$(git rev-parse HEAD)" | tee qa-provenance.json
       - uses: actions/setup-node@v4
-        id: setup-node
         with:
           node-version: 22.22.0
           cache: yarn
-      - name: Typecheck gate script specs
-        id: gate-specs
-        if: env.WRITE_BASELINE == 'false'
-        continue-on-error: true
-        run: node --test .github/scripts/typecheck-gate.test.mjs
-      - name: Install dependencies (no lifecycle scripts, no Electron download)
-        id: dependencies
+      - name: Restore exact dependency tree
+        id: dependency-cache
+        uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
+      - name: Install dependencies on cache miss
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
         run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
-      - name: Agent shard telemetry regression specs
-        if: env.WRITE_BASELINE == 'false'
-        run: node --test scripts/pr-shard-telemetry.test.mjs scripts/agent-related-plan.test.mjs
-      - name: Type-check agent runtime graph
-        id: typecheck-agent
-        if: env.WRITE_BASELINE == 'false'
+      - name: Run bounded Immediate child contract acceptance specs
+        id: acceptance
         continue-on-error: true
-        env:
-          NODE_OPTIONS: --max-old-space-size=12288
         run: |
-          start=$(date +%s)
-          if node .github/scripts/typecheck-gate.mjs --project tsconfig.agent-runtime-check.json --baseline .github/typecheck-baseline/agent.txt -- --pretty false; then
-            status=0
-          else
-            status=$?
-          fi
-          duration=$(( $(date +%s) - start ))
-          echo "duration_seconds=$duration" >> "$GITHUB_OUTPUT"
-          exit "$status"
-      - name: Type-check main and preload production graphs
-        id: typecheck-main
-        if: env.WRITE_BASELINE == 'false'
-        continue-on-error: true
-        env:
-          NODE_OPTIONS: --max-old-space-size=12288
+          yarn vitest run --config vitest.agent.config.mts --reporter=default --reporter=junit --outputFile=qa-immediate-child-contracts.xml \
+            pkg/sulla-desktop/agent/tests/AgentCompletionRecoveryService.spec.ts \
+            pkg/sulla-desktop/agent/tests/Characterization/Agents/DormantWakeReturnSettlement.spec.ts \
+            pkg/sulla-desktop/agent/tests/Characterization/Agents/ParkedManagerWakeLifecycle.spec.ts \
+            pkg/sulla-desktop/agent/tests/Characterization/Agents/ParkedManagerInProcessWake.spec.ts \
+            pkg/sulla-desktop/agent/tests/Unit/Liveness/DelegatedCompletionHandoff.spec.ts \
+            pkg/sulla-desktop/agent/tests/Unit/Liveness/RunnerSettlementDeliverOnce.spec.ts \
+            pkg/sulla-desktop/agent/tests/Unit/Services/AgentCompletionInbox.spec.ts \
+            pkg/sulla-desktop/agent/tests/Unit/Services/FailedManagerCompletionRerouter.spec.ts \
+            pkg/sulla-desktop/agent/tests/Unit/jobDelivery.spec.ts
+      - name: Write synthetic scenario manifest
+        if: always()
         run: |
-          start=$(date +%s)
-          if node .github/scripts/typecheck-gate.mjs --project tsconfig.typecheck.json --baseline .github/typecheck-baseline/main.txt -- --pretty false; then
-            status=0
-          else
-            status=$?
-          fi
-          duration=$(( $(date +%s) - start ))
-          echo "duration_seconds=$duration" >> "$GITHUB_OUTPUT"
-          exit "$status"
-      - name: Type-check renderer production graphs
-        id: typecheck-renderer
-        if: env.WRITE_BASELINE == 'false'
-        continue-on-error: true
-        env:
-          NODE_OPTIONS: --max-old-space-size=12288
-        run: |
-          start=$(date +%s)
-          if node .github/scripts/typecheck-gate.mjs --project tsconfig.renderer-check.json --baseline .github/typecheck-baseline/renderer.txt -- --pretty false; then
-            status=0
-          else
-            status=$?
-          fi
-          duration=$(( $(date +%s) - start ))
-          echo "duration_seconds=$duration" >> "$GITHUB_OUTPUT"
-          exit "$status"
-      - name: Compile production agent bundle
-        id: agent-bundle
-        if: env.WRITE_BASELINE == 'false'
-        env:
-          NODE_OPTIONS: --max-old-space-size=12288
-        run: node scripts/ts-wrapper.js scripts/check-agent-production-bundle.ts
-      - name: Regenerate agent runtime baseline
-        id: baseline-agent
-        if: env.WRITE_BASELINE == 'true'
-        continue-on-error: true
-        env:
-          NODE_OPTIONS: --max-old-space-size=12288
-        run: >-
-          node .github/scripts/typecheck-gate.mjs
-          --project tsconfig.agent-runtime-check.json
-          --baseline .github/typecheck-baseline/agent.txt
-          --write-baseline
-          --
-          --pretty false
-      - name: Regenerate main and preload baseline
-        id: baseline-main
-        if: env.WRITE_BASELINE == 'true'
-        continue-on-error: true
-        env:
-          NODE_OPTIONS: --max-old-space-size=12288
-        run: >-
-          node .github/scripts/typecheck-gate.mjs
-          --project tsconfig.typecheck.json
-          --baseline .github/typecheck-baseline/main.txt
-          --write-baseline
-          --
-          --pretty false
-      - name: Regenerate renderer baseline
-        id: baseline-renderer
-        if: env.WRITE_BASELINE == 'true'
-        continue-on-error: true
-        env:
-          NODE_OPTIONS: --max-old-space-size=12288
-        run: >-
-          node .github/scripts/typecheck-gate.mjs
-          --project tsconfig.renderer-check.json
-          --baseline .github/typecheck-baseline/renderer.txt
-          --write-baseline
-          --
-          --pretty false
-      - name: Commit regenerated baselines
-        if: >-
-          env.WRITE_BASELINE == 'true' &&
-          steps.baseline-agent.outcome == 'success' &&
-          steps.baseline-main.outcome == 'success' &&
-          steps.baseline-renderer.outcome == 'success'
-        run: |
-          git config user.name "sulla-ci[bot]"
-          git config user.email "sulla-ci[bot]@users.noreply.github.com"
-          git add .github/typecheck-baseline/agent.txt .github/typecheck-baseline/main.txt .github/typecheck-baseline/renderer.txt
-          if git diff --cached --quiet; then
-            echo "No baseline changes to commit."
-          else
-            git commit -m "ci: regenerate typecheck baselines from $(git rev-parse --short HEAD)"
-            git push origin HEAD:${{ github.ref_name }}
-          fi
-      - name: Fail typecheck job after reporting every graph
+          cat > qa-scenarios.json <<'JSON'
+          {"fixture":"synthetic-only","scenarios":["idle-or-parked parent wakes while returning runner and sibling remain live","busy parent queues contracts in arrival order until next eligible turn","first accepted result wins across retry, late runner failure, recovery and restart","sequential parallel tab parked and recovered delivery","wrong-target isolation and orphan rerouting","sparse aggregate task indexes and per-task deduplication","authentication and invalid-contract rejection"]}
+          JSON
+      - name: Publish exact failing scenarios
         if: always()
         env:
-          WRITE_BASELINE: ${{ env.WRITE_BASELINE }}
-          CHECKOUT: ${{ steps.checkout.outcome }}
-          NODE_SETUP: ${{ steps.setup-node.outcome }}
-          DEPENDENCIES: ${{ steps.dependencies.outcome }}
-          AGENT_GRAPH: ${{ steps.typecheck-agent.outcome }}
-          AGENT_DURATION: ${{ steps.typecheck-agent.outputs.duration_seconds }}
-          MAIN_GRAPH: ${{ steps.typecheck-main.outcome }}
-          MAIN_DURATION: ${{ steps.typecheck-main.outputs.duration_seconds }}
-          RENDERER_GRAPH: ${{ steps.typecheck-renderer.outcome }}
-          RENDERER_DURATION: ${{ steps.typecheck-renderer.outputs.duration_seconds }}
-          BUNDLE: ${{ steps.agent-bundle.outcome }}
-          GATE_SPECS: ${{ steps.gate-specs.outcome }}
-          BASELINE_AGENT: ${{ steps.baseline-agent.outcome }}
-          BASELINE_MAIN: ${{ steps.baseline-main.outcome }}
-          BASELINE_RENDERER: ${{ steps.baseline-renderer.outcome }}
+          ACCEPTANCE_OUTCOME: ${{ steps.acceptance.outcome }}
         run: |
-          if [[ "$WRITE_BASELINE" == "true" ]]; then
-            outcomes="checkout=$CHECKOUT setup=$NODE_SETUP install=$DEPENDENCIES agent=$BASELINE_AGENT main=$BASELINE_MAIN renderer=$BASELINE_RENDERER"
-            if [[ "$CHECKOUT" != "success" || "$NODE_SETUP" != "success" || "$DEPENDENCIES" != "success" || "$BASELINE_AGENT" != "success" || "$BASELINE_MAIN" != "success" || "$BASELINE_RENDERER" != "success" ]]; then
-              echo "::error title=Typecheck baseline graph outcomes::$outcomes"
-              exit 1
-            fi
-            echo "::notice title=Typecheck baseline graph outcomes::$outcomes"
-          else
-            outcomes="checkout=$CHECKOUT setup=$NODE_SETUP install=$DEPENDENCIES agent=$AGENT_GRAPH(${AGENT_DURATION}s) main=$MAIN_GRAPH(${MAIN_DURATION}s) renderer=$RENDERER_GRAPH(${RENDERER_DURATION}s) bundle=$BUNDLE gate-specs=$GATE_SPECS"
-            if [[ "$CHECKOUT" != "success" || "$NODE_SETUP" != "success" || "$DEPENDENCIES" != "success" || "$AGENT_GRAPH" != "success" || "$MAIN_GRAPH" != "success" || "$RENDERER_GRAPH" != "success" || "$BUNDLE" != "success" || "$GATE_SPECS" != "success" ]]; then
-              echo "::error title=Typecheck graph outcomes::$outcomes"
-              exit 1
-            fi
-            echo "::notice title=Typecheck graph outcomes::$outcomes"
-          fi
-
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      should_run: ${{ steps.classify.outputs.should_run }}
-      needs_busybox: ${{ steps.classify.outputs.needs_busybox }}
-    steps:
-      - uses: actions/checkout@v4
+          node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          const path = 'qa-immediate-child-contracts.xml';
+          if (!fs.existsSync(path)) {
+            console.error('::error title=Acceptance evidence missing::JUnit report was not produced');
+            process.exit(1);
+          }
+          const xml = fs.readFileSync(path, 'utf8');
+          const failures = [...xml.matchAll(/<testcase[^>]*name="([^"]+)"[^>]*>[\s\S]*?<failure([^>]*)>/g)]
+            .map(([, name, attrs]) => ({ name, type: attrs.match(/type="([^"]+)"/)?.[1] || 'assertion-failure' }));
+          const suite = xml.match(/<testsuites[^>]*tests="([^"]+)"[^>]*failures="([^"]+)"[^>]*errors="([^"]+)"[^>]*time="([^"]+)"/);
+          const counts = suite ? `tests=${suite[1]} failures=${suite[2]} errors=${suite[3]} time=${suite[4]}` : `outcome=${process.env.ACCEPTANCE_OUTCOME}`;
+          console.log(`::notice title=Immediate child contract acceptance::${counts}`);
+          for (const failure of failures.slice(0, 20)) console.error(`::error title=${failure.name}::${failure.type}`);
+          if (process.env.ACCEPTANCE_OUTCOME !== 'success') process.exit(1);
+          NODE
+      - name: Upload bounded acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          fetch-depth: 0
-      - name: Classify changed paths
-        id: classify
-        env:
-          TEST_PR_BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || 'HEAD^' }}
-        run: node scripts/agent-test-ci-gate.mjs
-      - name: Selection unit tests
-        run: node --test scripts/agent-test-selection.test.mjs
-
-  agent-related-plan:
-    needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      route: ${{ steps.plan.outputs.route }}
-      manifest: ${{ steps.plan.outputs.manifest }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.0
-          cache: yarn
-      - name: Restore exact dependency tree
-        id: dependency-cache
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
-      - name: Install dependencies on cache miss
-        if: steps.dependency-cache.outputs.cache-hit != 'true'
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
-      - name: Resolve same-SHA related inventory
-        id: plan
-        env:
-          TEST_PR_BASE_REF: HEAD^1
-        run: timeout --kill-after=5s 60s node scripts/agent-related-ci.mjs plan
-
-  # Each PR shard has its own hard 60-second test budget (enforced inside
-  # scripts/test-pr.mjs itself, which exits 124 on overrun). The final
-  # `agent-tests` aggregator below preserves the required branch-protection
-  # check name while making any failed shard fail the aggregate.
-  agent-tests-shards:
-    name: agent-tests shard ${{ matrix.shard }}
-    needs: [changes, agent-related-plan]
-    if: github.event_name == 'pull_request' && needs.changes.outputs.should_run == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    services:
-      postgres:
-        image: pgvector/pgvector:0.8.1-pg16
-        env:
-          POSTGRES_USER: sulla
-          POSTGRES_PASSWORD: sulla-ci
-          POSTGRES_DB: sulla_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U sulla -d sulla_test"
-          --health-interval 2s --health-timeout 2s --health-retries 15
-    env:
-      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.0
-          cache: yarn
-      - name: Restore exact dependency tree
-        id: dependency-cache
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
-      - name: Install dependencies on cache miss
-        if: steps.dependency-cache.outputs.cache-hit != 'true'
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
-      - name: Install BusyBox for guest disk characterization
-        if: needs.changes.outputs.needs_busybox == 'true'
-        run: sudo apt-get update && sudo apt-get install -y busybox
-      - name: Per-PR agent runtime specs (hard 60-second test budget)
-        env:
-          TEST_PR_BASE_REF: HEAD^1
-          SULLA_PR_SHARD_TELEMETRY: '1'
-          SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
-          SULLA_AGENT_TEST_LANE: direct
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
-
-  # Keep the exact required status-check name despite the shard matrix above.
-  agent-tests:
-    name: agent-tests
-    needs: [changes, agent-related-plan, agent-tests-shards, agent-tests-full]
-    if: >-
-      always() && github.event_name == 'pull_request' &&
-      needs.changes.result == 'success' &&
-      needs.changes.outputs.should_run == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.0
-      - name: Require all PR shards and any declared overflow
-        env:
-          PLAN_RESULT: ${{ needs.agent-related-plan.result }}
-          SHARDS_RESULT: ${{ needs.agent-tests-shards.result }}
-          FULL_RESULT: ${{ needs.agent-tests-full.result }}
-          SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
-          OVERFLOW_COVERED: ${{ needs.agent-tests-full.outputs.covered }}
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node --input-type=module -e '
-            import { AgentRelatedPlan } from "./scripts/agent-related-plan.mjs";
-            const env = process.env;
-            const plan = AgentRelatedPlan.parse(env.SULLA_AGENT_TEST_PLAN, env.GITHUB_SHA);
-            AgentRelatedPlan.requireSuccess({
-              plan, planResult: env.PLAN_RESULT, shardsResult: env.SHARDS_RESULT,
-              fullResult: env.FULL_RESULT, covered: env.OVERFLOW_COVERED,
-            });
-          '
-
-  # Full run on push to main (and manual dispatch): yarn test:agent runs the
-  # whole agent-runtime suite, plus the same guaranteed cache-miss install and
-  # Postgres startup as the PR job. The suite has grown from 89-123s
-  # (#1959/#1964/#1968) to 856 files / 5,851 tests: measured on main bbd2213
-  # (diag run 46313476416) the vitest step took 694s and the whole job 807s,
-  # with no hung file (every file that started also finished). The old 10-minute
-  # limit cancelled it mid-run on ec6b044 and ea485fa, so it never reported
-  # a result. 25 minutes is the measured 13.5 minutes plus ~85% headroom for
-  # runner variance and suite growth; a genuinely hung spec is still bounded
-  # by vitest's testTimeout/hookTimeout and, failing that, by this limit.
-  # The guest-disk characterization spec always runs here, so BusyBox is
-  # always installed, independent of the changed-file classification.
-  agent-tests-full:
-    needs: [changes, agent-related-plan]
-    if: >-
-      always() && !cancelled() && needs.changes.result == 'success' &&
-      (github.event_name != 'pull_request' || (
-        needs.agent-related-plan.result == 'success' &&
-        needs.agent-related-plan.outputs.route == 'overflow'
-      ))
-    outputs:
-      covered: ${{ steps.overflow.outputs.covered }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    services:
-      postgres:
-        image: pgvector/pgvector:0.8.1-pg16
-        env:
-          POSTGRES_USER: sulla
-          POSTGRES_PASSWORD: sulla-ci
-          POSTGRES_DB: sulla_test
-        ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U sulla -d sulla_test"
-          --health-interval 2s --health-timeout 2s --health-retries 15
-    env:
-      SULLA_TEST_DATABASE_URL: postgres://sulla:sulla-ci@127.0.0.1:5432/sulla_test
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.22.0
-          cache: yarn
-      - name: Restore exact dependency tree
-        id: dependency-cache
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: agent-tests-${{ runner.os }}-node-${{ hashFiles('yarn.lock') }}
-      - name: Install dependencies on cache miss
-        if: steps.dependency-cache.outputs.cache-hit != 'true'
-        env:
-          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-        run: yarn install --frozen-lockfile --ignore-scripts --network-timeout 600000
-      - name: Install BusyBox for guest disk characterization
-        run: |
-          for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y busybox; then
-              exit 0
-            fi
-            if [ "$attempt" -lt 3 ]; then sleep $((attempt * 5)); fi
-          done
-          exit 1
-      - name: Full agent runtime specs on main or dispatch
-        if: github.event_name != 'pull_request'
-        run: yarn test:agent --reporter=default --reporter=github-actions
-      - name: Require full related selection on this PR revision
-        id: overflow
-        if: github.event_name == 'pull_request'
-        env:
-          SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
-        run: node scripts/agent-related-ci.mjs full
+          name: immediate-child-contracts-${{ github.sha }}
+          path: |
+            qa-provenance.json
+            qa-scenarios.json
+            qa-immediate-child-contracts.xml
+          if-no-files-found: warn
+          retention-days: 14
