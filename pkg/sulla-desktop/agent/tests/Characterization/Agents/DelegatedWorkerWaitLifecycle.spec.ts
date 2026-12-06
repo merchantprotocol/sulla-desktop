@@ -71,9 +71,18 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
       return { graph, state };
     }) as any);
     vi.spyOn(GraphRegistry, 'get').mockImplementation((id: string) => id === threadId ? { graph, state } as any : null);
-    const response = JSON.parse((await new SpawnHarness().runHarness({
+    console.info('::notice title=CI_DIAG::DelegatedWorkerWaitLifecycle phase=spawn-before');
+    const spawnResult = await new SpawnHarness().runHarness({
       tasks: [{ agentId: 'codex-sol-worker', label: 'waiter', prompt: 'wait repeatedly', contract: { name: 'wait-result', schema: { type: 'object', required: ['ok'], properties: { ok: { type: 'boolean' } }, additionalProperties: false } } }], async: true,
-    })).responseString!);
+    });
+    if (spawnResult.successBoolean) {
+      console.info('::notice title=CI_DIAG::DelegatedWorkerWaitLifecycle stage=spawn-success-before-parse');
+    } else {
+      console.info('::error title=CI_DIAG::DelegatedWorkerWaitLifecycle stage=spawn-failure-before-parse');
+    }
+    expect(spawnResult.successBoolean, 'CI_DIAG:spawn-failure-before-parse').toBe(true);
+    const response = JSON.parse(spawnResult.responseString!);
+    console.info('::notice title=CI_DIAG::DelegatedWorkerWaitLifecycle phase=spawn-response-parsed');
     return { jobId: response.jobId as string, graph, state, threadId: () => threadId };
   };
 
