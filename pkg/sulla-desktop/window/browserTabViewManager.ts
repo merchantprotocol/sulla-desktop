@@ -1632,7 +1632,14 @@ export class BrowserTabViewManager {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    wc.setWindowOpenHandler(this.buildWindowOpenHandler());
+    // Parked pages and synthetic clicks must not open foreground UI.
+    // A tab the human selects follows the normal popup policy.
+    const openWindow = this.buildWindowOpenHandler();
+    wc.setWindowOpenHandler(details => {
+      const owner = currentOwner();
+      if (!owner || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc)) return { action: 'deny' };
+      return openWindow(details);
+    });
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
@@ -1712,7 +1719,7 @@ export class BrowserTabViewManager {
 
     wc.on('context-menu', (_event, params) => {
       const owner = currentOwner();
-      if (!owner || owner.isDestroyed()) return;
+      if (!owner || owner.isDestroyed() || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc, Date.now())) return;
       contextMenuArmedUntil = Date.now() + CONTEXT_MENU_ARM_MS;
 
       const ctx = {

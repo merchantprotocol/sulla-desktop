@@ -13,7 +13,7 @@ export class ListTabsWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
-    const caller = TabCaller.fromToolState(this.state);
+    const caller = TabCaller.fromToolState(this.state, undefined, this.executionContext);
     const all = tabRegistry.list(caller);
     const activeId = tabRegistry.getActiveAssetId();
 

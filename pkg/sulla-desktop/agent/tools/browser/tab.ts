@@ -27,7 +27,7 @@ export class BrowserTabWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const action = String(input.action || 'upsert').trim().toLowerCase();
-    const caller = TabCaller.fromToolState(this.state, this.owner);
+    const caller = TabCaller.fromToolState(this.state, this.owner, this.executionContext);
 
     // `document` assetType was a document-content rendering hack that lived
     // in the old asset system. Not supported in the simplified model.
@@ -60,7 +60,7 @@ export class BrowserTabWorker extends BaseTool {
     // Derive a stable assetId when the caller doesn't supply one, scoped
     // by thread so parallel threads don't collide and repeated upserts in
     // the same thread reuse the tab.
-    const threadScope = (this.state?.metadata?.threadId || 'default').toString().slice(-8);
+    const threadScope = caller.threadId.slice(-8);
     const deriveIdFromUrl = (u: string): string => {
       try {
         const parsed = new URL(u);
@@ -78,9 +78,8 @@ export class BrowserTabWorker extends BaseTool {
 
     const title = typeof input.title === 'string' && input.title.trim().length > 0 ? input.title.trim() : 'Website';
 
-    // Only an explicit active:true may take the human's active tab; anything
-    // else opens or navigates in the background without relabelling it.
-    const active = input.active === true;
+    const wantsActivation = input.active === true;
+    const active = wantsActivation && caller.canTakeForeground;
     // Remember the tab as this caller's own: browser tools called without an
     // assetId act here, not on whatever the human has in front of them.
     try {
@@ -90,7 +89,11 @@ export class BrowserTabWorker extends BaseTool {
     }
     if (active) tabRegistry.requestActivation(assetId, caller);
 
-    return await this.readPageState(assetId, title, url, caller);
+    const result = await this.readPageState(assetId, title, url, caller);
+    if (wantsActivation && !active && result.successBoolean) {
+      result.responseString = `Tab upserted in the background: active:true is only available to a top-level Desktop chat agent.\n\n${ result.responseString }`;
+    }
+    return result;
   }
 
   /**

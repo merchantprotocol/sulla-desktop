@@ -31,7 +31,7 @@ export class SynthesizeTabsWorker extends BaseTool {
     const maxCharsPerTab = typeof input.max_chars === 'number' ? input.max_chars : 4000;
 
     try {
-      const caller = TabCaller.fromToolState(this.state);
+      const caller = TabCaller.fromToolState(this.state, undefined, this.executionContext);
       const allTabs = tabRegistry.list(caller);
       if (allTabs.length === 0) {
         return { successBoolean: false, responseString: 'No browser tabs are available to this caller.' };

@@ -8,7 +8,7 @@ import type { ToolManifest } from '../registry';
 export const uiToolManifests: ToolManifest[] = [
   {
     name:        'open_tab',
-    description: 'Open or focus a built-in Sulla Desktop view (Use Cases, vault, integrations, routines, history, secretary, chat, document, browser, files, agents, decide, preferences, docker). Use this when the user asks to "open" or "show me" a section of the app. For external URLs or extension web UIs (e.g. Twenty CRM at localhost:30207), use browser/tab instead.',
+    description: 'Open or focus a built-in Sulla Desktop view (Use Cases, vault, integrations, routines, history, secretary, chat, document, browser, files, agents, decide, preferences, docker). Refused for delegated jobs; only top-level Desktop chat agents can use it. Use this when the user asks to "open" or "show me" a section of the app. For external URLs or extension web UIs (e.g. Twenty CRM at localhost:30207), use browser/tab instead.',
     category:    'ui',
     schemaDef:   {
       mode: {

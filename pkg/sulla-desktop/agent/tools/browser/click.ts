@@ -20,7 +20,7 @@ export class ClickElementWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { handle } = input;
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state, undefined, this.executionContext));
     if (!isBridgeResolved(result)) return result;
 
     try {

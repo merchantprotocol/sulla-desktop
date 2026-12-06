@@ -6,11 +6,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ports = vi.hoisted(() => {
   const send = vi.fn();
-  return { send, driven: [] as string[], window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } } };
+  const focus = vi.fn();
+  const getFocusedTab = vi.fn((): string | null => null);
+  const getActiveAgentWindow = vi.fn();
+  const webContents = { isDestroyed: () => false, isLoading: () => false, once: vi.fn(), send };
+  const window = { isDestroyed: () => false, webContents, focus };
+  getActiveAgentWindow.mockReturnValue(window);
+  return { send, focus, getFocusedTab, getActiveAgentWindow, driven: [] as string[], window };
 });
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
   createView: vi.fn(), destroyView: vi.fn(), wakeView: vi.fn(), setAgentViewport: vi.fn(),
-  getWebContents: () => ({ loadURL: () => Promise.resolve() }), getOwnerWindow: () => ports.window,
+  getWebContents: () => ({ loadURL: () => Promise.resolve() }), getOwnerWindow: () => ports.window, getFocusedTab: ports.getFocusedTab,
 }) } }));
 vi.mock('@pkg/main/browserTabs/GuestBridge', () => ({ GuestBridge: class {
   // Records which tab a tool actually drove.
@@ -26,6 +32,8 @@ vi.mock('@pkg/main/browserTabs/GuestBridge', () => ({ GuestBridge: class {
   execInPage() { return Promise.resolve(null) }
   getPageText() { return Promise.resolve('Synthetic page body') }
 } }));
+vi.mock('@pkg/window/agentWindows', () => ({ getActiveAgentWindow: () => ports.getActiveAgentWindow() }));
+vi.mock('@pkg/window', () => ({ openDocker: vi.fn(), openPreferences: vi.fn() }));
 
 import { tabRegistry, type TabOwner } from '@pkg/main/browserTabs/TabRegistry';
 import { BrowserTabWorker } from './tab';
@@ -35,7 +43,11 @@ import { ListTabsWorker } from './list';
 import { GetPageTextWorker } from './text';
 import { SynthesizeTabsWorker } from './synthesize_tabs';
 import { browserToolManifests } from './manifests';
+import { openDocker, openPreferences } from '@pkg/window';
+import { UiOpenTabWorker } from '../ui/open_tab';
+import { uiToolManifests } from '../ui/manifests';
 import type { ToolResponse } from '../base';
+import type { ToolExecutionContext } from '../executionContext';
 
 const tabSchema = browserToolManifests.find(m => m.name === 'tab')!.schemaDef;
 
@@ -43,6 +55,13 @@ const tabSchema = browserToolManifests.find(m => m.name === 'tab')!.schemaDef;
 class ParsedTabWorker extends BrowserTabWorker {
   constructor() { super(); this.schemaDef = tabSchema }
   run(raw: unknown) { return this._validatedCall(this.parseInput(raw)) }
+}
+class ParsedOpenTabWorker extends UiOpenTabWorker {
+  constructor() { super(); this.schemaDef = uiToolManifests.find(m => m.name === 'open_tab')!.schemaDef }
+  run(raw: unknown, state: any) {
+    this.setState(state);
+    return this._validatedCall(this.parseInput(raw));
+  }
 }
 class ListProbe extends ListTabsWorker {
   async output() { return (await this._validatedCall({})).responseString }
@@ -60,11 +79,12 @@ class SynthesizeProbe extends SynthesizeTabsWorker {
 
 /** An agent running in its own thread (null: no session), optionally bound to a graph owner. */
 class AgentProbe {
-  constructor(private readonly threadId: string | null, private readonly owner?: TabOwner) {}
+  constructor(private readonly threadId: string | null, private readonly owner?: TabOwner, private readonly delegated = false) {}
   private bind<T extends { setState(state: any): void }>(tool: T): T {
     tool.setState({ metadata: {
-      ...(this.threadId === null ? {} : { threadId: this.threadId }),
+      ...(this.threadId === null ? {} : { threadId: this.threadId, desktopChatVisible: true }),
       ...(this.owner ? { __browserTabOwner: this.owner } : {}),
+      ...(this.delegated ? { isSubAgent: true, delegatedJobId: `job-${ this.threadId }`, delegatedTaskIndex: 0 } : {}),
     } });
     return tool;
   }
@@ -117,6 +137,14 @@ class FillProbe extends SetFieldWorker {
   run(input: Record<string, unknown>) { return this._validatedCall(input) }
 }
 
+function verifiedExecution(threadId: string, jobId: string): ToolExecutionContext {
+  return {
+    v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: 'user', agent_id: 'agent', pod_id: 'pod',
+    thread_id: threadId, job_id: jobId, task_index: 0, scopes: ['*'],
+    iat: 1, exp: 9999999999, jti: 'jti', request_id: 'request',
+  };
+}
+
 const activations = () => ports.send.mock.calls.filter(([channel]) => channel === 'tabs:request-activation');
 
 describe('browser/tab background opens', () => {
@@ -125,9 +153,20 @@ describe('browser/tab background opens', () => {
     // The human is looking at their own tab.
     tabRegistry.open({ assetId: 'human', url: 'https://human.test/', origin: 'user' });
     ports.send.mockClear();
+    ports.focus.mockClear();
+    ports.getActiveAgentWindow.mockClear();
   });
 
-  it.each([false, 'false'])('opens a new tab with active=%j without taking the active tab', async(active) => {
+  it('opens a new tab in the background when active is omitted', async() => {
+    // risk: the schema default silently transfers the human's view to agent work
+    const result = await new AgentProbe('agent-open').openTabWithSchemaDefault('bg', 'https://example.test/a');
+    expect(result.successBoolean).toBe(true);
+    expect(activations()).toHaveLength(0);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(await new ListProbeWithCaller('agent-open').labelOf('bg')).not.toContain('(active)');
+  });
+
+  it.each([false, 'false', '0'])('opens a new tab with active=%j without taking the active tab', async(active) => {
     // risk: agent work pulls the human's screen to its tab
     await new AgentProbe('agent-open').openTab('bg', active, 'https://example.test/a');
     expect(activations()).toHaveLength(0);
@@ -147,15 +186,116 @@ describe('browser/tab background opens', () => {
     expect(await new ListProbeWithCaller('agent-open').labelOf('bg')).not.toContain('(active)');
   });
 
-  it.each([true, undefined])('keeps activating when active=%j (explicit or schema default)', async(active) => {
+  it('keeps an existing tab in the background when re-upserted without active', async() => {
+    // risk: reusing an agent-owned asset silently promotes it after a missing flag
+    const agent = new AgentProbe('agent-open');
+    await agent.openTab('bg', false, 'https://example.test/a');
+    ports.send.mockClear();
+    const result = await agent.openTabWithSchemaDefault('bg', 'https://example.test/b');
+    expect(result.successBoolean).toBe(true);
+    expect(tabRegistry.get('bg')?.url).toBe('https://example.test/b');
+    expect(activations()).toHaveLength(0);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+  });
+
+  it('keeps delegated active:true opens in the background and says so', async() => {
+    // risk: an explicit child-agent request can still steal the human's view
+    const result = await new AgentProbe('hidden-worker', undefined, true).openTab('worker-tab', true);
+    expect(result.successBoolean).toBe(true);
+    expect(activations()).toHaveLength(0);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(result.responseString).toMatch(/background/i);
+  });
+
+  it('refuses foreground activation from a bare thread or a signed detached worker', async() => {
+    const threadId = 'worker-thread';
+    const worker = new ParsedTabWorker();
+    worker.setState({ metadata: { threadId } });
+    const unknown = await worker.run({ action: 'upsert', assetId: 'unknown', url: 'https://example.test/', active: true });
+    expect(unknown.successBoolean).toBe(true);
+    expect(unknown.responseString).toMatch(/background/i);
+
+    worker.executionContext = verifiedExecution(threadId, 'agent-job-child');
+    // Even a stale visible-chat flag cannot override a signed delegated identity.
+    worker.setState({ metadata: { threadId, desktopChatVisible: true } });
+    const delegated = await worker.run({ action: 'upsert', assetId: 'delegated', url: 'https://example.test/', active: true });
+    expect(delegated.successBoolean).toBe(true);
+    expect(delegated.responseString).toMatch(/background/i);
+    expect(activations()).toHaveLength(0);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+  });
+
+  it('allows explicit activation from a verified root chat container with live Desktop state', async() => {
+    const worker = new ParsedTabWorker();
+    worker.executionContext = verifiedExecution('root', 'chat-root');
+    worker.setState({ metadata: { threadId: 'root', desktopChatVisible: true } });
+    const result = await worker.run({ action: 'upsert', assetId: 'shown', url: 'https://example.test/', active: true });
+    expect(result.successBoolean).toBe(true);
+    expect(tabRegistry.getActiveAssetId()).toBe('shown');
+    expect(activations()).toHaveLength(1);
+  });
+
+  it('does not close a delegated tab while the human is viewing it', async() => {
+    const worker = new AgentProbe('child', undefined, true);
+    await worker.openTab('worker-tab');
+    ports.getFocusedTab.mockReturnValueOnce('worker-tab');
+    await expect(worker.closeTab('worker-tab')).rejects.toThrow('Cannot close the selected browser tab');
+    expect(tabRegistry.get('worker-tab')).not.toBeNull();
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+  });
+
+  it('activates an explicitly active top-level chat request', async() => {
     // risk: an explicit visible request silently stays hidden
     const agent = new AgentProbe('agent-open');
-    if (active === undefined) await agent.openTabWithSchemaDefault('shown', 'https://example.test/c');
-    else await agent.openTab('shown', active, 'https://example.test/c');
+    await agent.openTab('shown', true, 'https://example.test/c');
     expect(activations()).toHaveLength(1);
     expect(activations()[0][1]).toMatchObject({ assetId: 'shown' });
     expect(tabRegistry.getActiveAssetId()).toBe('shown');
     expect(await new ListProbeWithCaller('agent-open').labelOf('shown')).toContain('(active)');
+  });
+});
+
+describe('ui/open_tab and delegated callers', () => {
+  beforeEach(() => {
+    for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
+    tabRegistry.open({ assetId: 'human', url: 'https://human.test/', origin: 'user' });
+    ports.send.mockClear();
+    ports.focus.mockClear();
+    ports.getActiveAgentWindow.mockClear();
+  });
+
+  it('refuses delegated jobs without dispatching a mode change or focusing a window', async() => {
+    // risk: built-in UI navigation moves the human away from their current view
+    const result = await new ParsedOpenTabWorker().run({ mode: 'browser' }, { metadata: {
+      threadId: 'child-thread', isSubAgent: true, delegatedJobId: 'job-child', delegatedTaskIndex: 0,
+    } });
+    expect(result.successBoolean).toBe(false);
+    expect(result.responseString).toMatch(/delegated/i);
+    expect(ports.getActiveAgentWindow).not.toHaveBeenCalled();
+    expect(ports.send).not.toHaveBeenCalled();
+    expect(ports.focus).not.toHaveBeenCalled();
+  });
+
+  it.each([{ url: 'https://example.test/' }, { mode: 'preferences' }, { mode: 'docker' }])(
+    'refuses alternative foreground paths for a signed delegated worker (%j)',
+    async(input) => {
+      const worker = new ParsedOpenTabWorker();
+      worker.executionContext = verifiedExecution('worker-thread', 'agent-job-child');
+      const result = await worker.run(input, { metadata: { threadId: 'worker-thread', desktopChatVisible: true } });
+      expect(result.successBoolean).toBe(false);
+      expect(ports.getActiveAgentWindow).not.toHaveBeenCalled();
+      expect(ports.send).not.toHaveBeenCalled();
+      expect(ports.focus).not.toHaveBeenCalled();
+      expect(openPreferences).not.toHaveBeenCalled();
+      expect(openDocker).not.toHaveBeenCalled();
+    },
+  );
+
+  it('leaves top-level ui/open_tab behavior unchanged', async() => {
+    const result = await new ParsedOpenTabWorker().run({ mode: 'browser' }, { metadata: { threadId: 'chat-thread', desktopChatVisible: true } });
+    expect(result.successBoolean).toBe(true);
+    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser' });
+    expect(ports.focus).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -206,7 +346,8 @@ describe('browser tools without an assetId act on the caller\'s own tab', () => 
   it('never falls back onto another graph session\'s owned active tab', async() => {
     // risk: tenant isolation between scheduled graph sessions
     const graph = new AgentProbe('graph-thread', { kind: 'graph', sessionId: 'one' });
-    await graph.openTab('graph-tab', true);
+    await graph.openTab('graph-tab');
+    tabRegistry.setActive('graph-tab'); // The human selects the agent's tab.
     expect(tabRegistry.getActiveAssetId()).toBe('graph-tab');
     const other = new AgentProbe('agent-a');
     expect(await other.clickWithoutAssetId()).toBeNull();

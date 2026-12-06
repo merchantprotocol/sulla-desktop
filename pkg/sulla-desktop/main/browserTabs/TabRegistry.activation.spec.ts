@@ -19,11 +19,21 @@ describe('owner-scoped explicit activation', () => {
   });
   it('delivers the record only to its owning shell before asynchronous mirroring', () => {
     // risk: route requested before the renderer knows the new tab
-    const owner = { kind: 'graph' as const, sessionId: 'one' };
-    const record = tabRegistry.open({ assetId: 'owned', url: 'https://example.com', owner });
+    const caller = TabCaller.fromToolState({ metadata: { threadId: 'chat', desktopChatVisible: true } });
+    const record = tabRegistry.open({ assetId: 'owned', url: 'https://example.com', caller });
     expect(ports.send).not.toHaveBeenCalled();
-    tabRegistry.requestActivation('owned', new TabCaller('thread-one', owner));
+    tabRegistry.requestActivation('owned', caller);
     expect(ports.send).toHaveBeenCalledWith('tabs:request-activation', record);
+  });
+  it('does not select or route activation for the same delegated owner', () => {
+    const owner = { kind: 'graph' as const, sessionId: 'one' };
+    const caller = TabCaller.fromToolState({ metadata: { threadId: 'worker', isSubAgent: true } }, owner);
+    tabRegistry.open({ assetId: 'human', url: 'https://human.test', origin: 'user' });
+    tabRegistry.open({ assetId: 'owned', url: 'https://example.com', owner, caller, active: true });
+    tabRegistry.requestActivation('owned', caller);
+    tabRegistry.setActive('owned', caller);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(ports.send).not.toHaveBeenCalled();
   });
   it('refuses another session and an unbound caller', () => {
     // risk: another graph hijacking an owned tab

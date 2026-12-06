@@ -5,6 +5,7 @@
 
 import { BaseTool, ToolResponse } from '../base';
 
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { openDocker, openPreferences } from '@pkg/window';
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 
@@ -49,6 +50,13 @@ export class UiOpenTabWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
+    if (!TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground) {
+      return {
+        successBoolean: false,
+        responseString: 'ui/open_tab is unavailable to delegated jobs and other callers outside top-level Desktop chat because it changes the human’s view.',
+      };
+    }
+
     const url = typeof input.url === 'string' ? input.url.trim() : '';
     const mode = typeof input.mode === 'string' ? input.mode.trim().toLowerCase() : '';
 
