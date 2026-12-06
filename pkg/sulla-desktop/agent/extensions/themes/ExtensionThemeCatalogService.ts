@@ -284,7 +284,13 @@ export class ExtensionThemeCatalogService {
 
       const manifestThemes = this.validateThemes(record.contributions);
       const returnedThemes = this.validateThemes(lease.value.themes);
-      batches.push({ owner: record.owner, contributions: [...manifestThemes, ...returnedThemes], lease });
+      // The registry caps each owner batch at 64. A valid callback augments the
+      // manifest, but its extra entries must not invalidate the whole generation.
+      batches.push({
+        owner: record.owner,
+        contributions: [...manifestThemes, ...returnedThemes].slice(0, ExtensionThemeRegistry.MAX_CONTRIBUTIONS_PER_BATCH),
+        lease,
+      });
     }
     return batches;
   }

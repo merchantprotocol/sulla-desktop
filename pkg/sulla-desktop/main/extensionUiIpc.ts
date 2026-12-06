@@ -5,7 +5,8 @@
 
 import { FunctionDefinitionModel, IntegrationDefinitionModel } from '../agent/database/models/MarketplaceArtifactModel';
 import { SullaSettingsModel } from '../agent/database/models/SullaSettingsModel';
-import { EXTENSION_HOOKS, ExtensionHookName, listExtensionHookAuditEvents, setExtensionHookGrant } from '../agent/extensions/HookRegistry';
+import { isExtensionPermissionHookName, listExtensionHookAuditEvents, revokeAllExtensionHookGrants, setExtensionHookGrant } from '../agent/extensions/HookRegistry';
+import type { ExtensionPermissionHookName } from '../agent/extensions/HookRegistry';
 import { extensionUI, ExtensionUISlot } from '../agent/extensions/ExtensionUIRegistry';
 import { LocalExtensionMetadataReader } from '../agent/extensions/LocalExtensionMetadataReader';
 import { resolveAllIntegrationsDirs, resolveSullaFunctionsDir } from '../agent/utils/sullaPaths';
@@ -48,12 +49,18 @@ export class ExtensionUiIpcController implements IpcController {
     ]);
     const hookExtensions = functions.map(fn => {
       const hooks = Array.isArray(fn.manifest?.hooks) ? fn.manifest.hooks.map((item: any) => typeof item === 'string' ? item : item?.name)
-        .filter((name: string) => name in EXTENSION_HOOKS) : [];
+        .filter(isExtensionPermissionHookName) : [];
       const extensionId = `function:${ fn.slug }`;
+      const extensionGrants = grants?.[extensionId] || {};
+      const visibleGrants = { ...extensionGrants };
+      if (hooks.includes('theme_contributions')) {
+        // Theme contributions share the existing availability-action grant key.
+        visibleGrants.theme_contributions = extensionGrants.on_theme_availability_changed === true;
+      }
       return {
         extensionId, slug: fn.slug, name: fn.name, description: fn.description,
         publisher: fn.marketplace_author || (fn.source_kind === 'user' ? 'You' : 'Unknown publisher'),
-        version: fn.version, hooks, grants: grants?.[extensionId] || {},
+        version: fn.version, hooks, grants: visibleGrants,
         ui: extensionUI.list().filter(item => item.extensionId === extensionId),
         hiddenFromRail: hiddenRailItems.includes(extensionId),
       };
@@ -78,15 +85,12 @@ export class ExtensionUiIpcController implements IpcController {
     // null while the DB is down (not []), so the UI shows "available when Sulla finishes starting" instead of "none installed".
     this.ipc.handle('extension-permissions:list', () => this.deps.readGuard.run<PermissionRows | null>('extension-permissions:list', () => this.listPermissions(), null));
     this.ipc.handle('extension-permissions:audit', () => listExtensionHookAuditEvents());
-    this.ipc.handle('extension-permissions:set-hook', async(_event, input: { extensionId: string; hook: ExtensionHookName; granted: boolean }) => {
-      if (!(input.hook in EXTENSION_HOOKS)) throw new Error(`Unknown extension hook: ${ input.hook }`);
+    this.ipc.handle('extension-permissions:set-hook', async(_event, input: { extensionId: string; hook: ExtensionPermissionHookName; granted: boolean }) => {
+      if (!isExtensionPermissionHookName(input?.hook)) throw new Error(`Unknown extension hook: ${ input?.hook }`);
       await setExtensionHookGrant(input.extensionId, input.hook, input.granted);
     });
     this.ipc.handle('extension-permissions:revoke-all', async(_event, extensionId?: string) => {
-      const grants = await SullaSettingsModel.get('extensionHookGrants', {});
-      if (extensionId) delete grants[extensionId];
-      else for (const key of Object.keys(grants)) delete grants[key];
-      await SullaSettingsModel.set('extensionHookGrants', grants, 'json');
+      await revokeAllExtensionHookGrants(extensionId);
     });
     this.ipc.handle('extension-permissions:set-rail-hidden', async(_event, input: { extensionId: string; hidden: boolean }) => {
       const current = await SullaSettingsModel.get('extensionHiddenRailItems', []);

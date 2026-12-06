@@ -34,6 +34,8 @@ export type TransformHookName = keyof typeof TRANSFORM_HOOKS;
 export type ThemeContributionHookName = keyof typeof CONTRIBUTION_HOOKS;
 export type SafeExtensionHookName = ActionHookName | TransformHookName | ThemeContributionHookName;
 export type RegisteredExtensionHookName = ExtensionHookName | SafeExtensionHookName;
+/** Hooks exposed through the existing extension permission list/set IPC. */
+export type ExtensionPermissionHookName = ExtensionHookName | 'on_theme_availability_changed' | ThemeContributionHookName;
 
 export interface ExtensionThemeAvailabilityPayload {
   addedIds: readonly string[];
@@ -161,6 +163,13 @@ const REDACTED = '[REDACTED]';
 
 export function isRegisteredExtensionHookName(value: unknown): value is RegisteredExtensionHookName {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(REGISTERED_EXTENSION_HOOKS, value);
+}
+export function isExtensionPermissionHookName(value: unknown): value is ExtensionPermissionHookName {
+  return typeof value === 'string' && (
+    Object.prototype.hasOwnProperty.call(EXTENSION_HOOKS, value) ||
+    value === 'on_theme_availability_changed' ||
+    value === 'theme_contributions'
+  );
 }
 export function isSafeExtensionHookName(value: unknown): value is SafeExtensionHookName {
   return typeof value === 'string' && (
@@ -470,34 +479,91 @@ export interface ExtensionHookGrantDependencies {
   writeGrants?: (grants: Record<string, Record<string, boolean>>) => Promise<void>;
 }
 
-/** Persist the user's install/first-use decision for one extension hook. */
+/** Owns durable hook grants and their authorization-revision fences. */
+export class ExtensionHookGrantService {
+  constructor(private readonly dependencies: ExtensionHookGrantDependencies = {}) {}
+
+  /** Remove permissions through safe-hook revision fences before the durable grant row disappears. */
+  async revokeAll(extensionId?: string): Promise<void> {
+    const current = await this.readGrants();
+    const owners = extensionId ? [extensionId] : Object.keys(current || {});
+    const safeHooks: SafeExtensionHookName[] = [
+      ...(Object.keys(ACTION_HOOKS) as ActionHookName[]),
+      ...(Object.keys(TRANSFORM_HOOKS) as TransformHookName[]),
+    ];
+    const scopes: Array<{ extensionId: string; hook: SafeExtensionHookName }> = [];
+    for (const owner of owners) {
+      const grants = current?.[owner];
+      if (!grants || typeof grants !== 'object' || Array.isArray(grants)) continue;
+      for (const hook of safeHooks) {
+        if (grants[hook] === true) scopes.push({ extensionId: owner, hook });
+      }
+    }
+    // Contribution grants are persisted under on_theme_availability_changed, which is
+    // already included above; no parallel theme_contributions key is introduced.
+    const registry = this.dependencies.registry ?? extensionHooks;
+    const persist = async() => {
+      const fresh = await this.readGrants();
+      const next = { ...(fresh || {}) };
+      if (extensionId) delete next[extensionId];
+      else for (const owner of Object.keys(next)) delete next[owner];
+      await this.writeGrants(next);
+    };
+    const withScope = async(index: number): Promise<void> => {
+      if (index >= scopes.length) {
+        await persist();
+        return;
+      }
+      const scope = scopes[index];
+      await registry.withAuthorizationMutation(scope.extensionId, scope.hook, () => withScope(index + 1), true);
+    };
+    await withScope(0);
+  }
+
+  /** Persist the user's install/first-use decision for one extension hook. */
+  async set(extensionId: string, hook: RegisteredExtensionHookName, granted: boolean): Promise<void> {
+    // Contribution registration reuses the existing availability-action grant; do not create
+    // a separate persisted permission key for theme contributions.
+    const grantHook = hook === 'theme_contributions' ? 'on_theme_availability_changed' : hook;
+    const persist = async() => {
+      const grants = await this.readGrants();
+      await this.writeGrants({
+        ...(grants || {}),
+        [extensionId]: { ...(grants?.[extensionId] || {}), [grantHook]: granted },
+      });
+    };
+    if (isSafeExtensionHookName(grantHook)) {
+      await (this.dependencies.registry ?? extensionHooks).withAuthorizationMutation(extensionId, grantHook, persist, !granted);
+      return;
+    }
+    await persist();
+  }
+
+  private async readGrants(): Promise<Record<string, Record<string, boolean>>> {
+    if (this.dependencies.readGrants) return await this.dependencies.readGrants();
+    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+    return await SullaSettingsModel.get('extensionHookGrants', {});
+  }
+
+  private async writeGrants(grants: Record<string, Record<string, boolean>>): Promise<void> {
+    if (this.dependencies.writeGrants) {
+      await this.dependencies.writeGrants(grants);
+      return;
+    }
+    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+    await SullaSettingsModel.set('extensionHookGrants', grants, 'json');
+  }
+}
+
+export async function revokeAllExtensionHookGrants(extensionId?: string, dependencies: ExtensionHookGrantDependencies = {}): Promise<void> {
+  await new ExtensionHookGrantService(dependencies).revokeAll(extensionId);
+}
+
 export async function setExtensionHookGrant(
   extensionId: string,
   hook: RegisteredExtensionHookName,
   granted: boolean,
   dependencies: ExtensionHookGrantDependencies = {},
 ): Promise<void> {
-  const readGrants = dependencies.readGrants ?? (async() => {
-    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
-    return await SullaSettingsModel.get('extensionHookGrants', {});
-  });
-  const writeGrants = dependencies.writeGrants ?? (async(grants: Record<string, Record<string, boolean>>) => {
-    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
-    await SullaSettingsModel.set('extensionHookGrants', grants, 'json');
-  });
-  // Contribution registration reuses the existing availability-action grant; do not create
-  // a separate persisted permission key for theme contributions.
-  const grantHook = hook === 'theme_contributions' ? 'on_theme_availability_changed' : hook;
-  const persist = async() => {
-    const grants = await readGrants();
-    await writeGrants({
-      ...(grants || {}),
-      [extensionId]: { ...(grants?.[extensionId] || {}), [grantHook]: granted },
-    });
-  };
-  if (isSafeExtensionHookName(grantHook)) {
-    await (dependencies.registry ?? extensionHooks).withAuthorizationMutation(extensionId, grantHook, persist, !granted);
-    return;
-  }
-  await persist();
+  await new ExtensionHookGrantService(dependencies).set(extensionId, hook, granted);
 }
