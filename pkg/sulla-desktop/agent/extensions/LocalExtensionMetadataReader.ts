@@ -10,7 +10,8 @@ import path from 'node:path';
 import yaml from 'yaml';
 
 import type { ExtensionUIContribution } from './ExtensionUIRegistry';
-import { EXTENSION_HOOKS, ExtensionHookName } from './HookRegistry';
+import { isExtensionPermissionHookName } from './HookRegistry';
+import type { ExtensionPermissionHookName } from './HookRegistry';
 
 /**
  * One installed extension as the Extensions settings and rail render it.
@@ -23,8 +24,8 @@ export interface LocalExtensionPermissionRow {
   description:    string;
   publisher:      string;
   version:        string | null;
-  hooks:          ExtensionHookName[];
-  grants:         Partial<Record<ExtensionHookName, boolean>>;
+  hooks:          ExtensionPermissionHookName[];
+  grants:         Partial<Record<ExtensionPermissionHookName, boolean>>;
   ui:             readonly ExtensionUIContribution[];
   hiddenFromRail: boolean;
   integration?:   { id: string; version: string; permissions: string[]; granted: boolean };
@@ -141,12 +142,12 @@ export class LocalExtensionMetadataReader {
   }
 }
 
-function normalizeHooks(raw: unknown): ExtensionHookName[] {
+function normalizeHooks(raw: unknown): ExtensionPermissionHookName[] {
   if (!Array.isArray(raw)) return [];
 
   return raw
     .map((item: any) => typeof item === 'string' ? item : item?.name)
-    .filter((name: unknown): name is ExtensionHookName => typeof name === 'string' && name in EXTENSION_HOOKS);
+    .filter(isExtensionPermissionHookName);
 }
 
 function text(value: unknown, fallback: string): string {

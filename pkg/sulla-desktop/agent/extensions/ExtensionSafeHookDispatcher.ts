@@ -6,6 +6,8 @@
 import { ExtensionHookPayloadValidator, INVALID_EXTENSION_HOOK_PAYLOAD } from './ExtensionHookPayloadValidator';
 import type {
   ActionHookName,
+  ExtensionThemeContributionLease,
+  ExtensionThemeContributionPayload,
   ExtensionHookPayloadSchema,
   ExtensionHookPayloads,
   HookAuditEvent,
@@ -63,7 +65,26 @@ export class ExtensionSafeHookDispatcher {
   }
 
   async runAction<K extends ActionHookName>(hook: K, payload: Readonly<ExtensionHookPayloads[K]>): Promise<void> {
-    const entries = [...this.getEntries(hook)];
+    if (hook === 'on_theme_availability_changed') return;
+    await this.dispatchAction(hook, payload);
+  }
+
+  /** Runs the same safe action pipeline, but never selects registrations belonging to another extension. */
+  async runActionForExtension(
+    hook: 'on_theme_availability_changed',
+    extensionId: string,
+    payload: Readonly<ExtensionHookPayloads['on_theme_availability_changed']>,
+  ): Promise<void> {
+    if (!extensionId) return;
+    await this.dispatchAction(hook, payload, extensionId);
+  }
+
+  private async dispatchAction<K extends ActionHookName>(
+    hook: K,
+    payload: Readonly<ExtensionHookPayloads[K]>,
+    extensionId?: string,
+  ): Promise<void> {
+    const entries = [...this.getEntries(hook)].filter(entry => extensionId === undefined || entry.extensionId === extensionId);
     if (!entries.length) return;
     const schema = this.options.safeSchemas?.[hook];
     if (!schema) {
@@ -136,19 +157,128 @@ export class ExtensionSafeHookDispatcher {
     return { value };
   }
 
-  private async authorize(entry: SafeHookEntry): Promise<boolean> {
+  /** Filter one provider's themes without exposing another provider's state or return payload. */
+  async filterThemeContributionsForExtension(
+    extensionId: string,
+    initial: Readonly<ExtensionThemeContributionPayload>,
+  ): Promise<ExtensionThemeContributionLease | undefined> {
+    const entries = [...this.getEntries('theme_contributions')].filter(entry => entry.extensionId === extensionId);
+    if (entries.length !== 1) return undefined;
+
+    const [entry] = entries;
+    // Theme contributions reuse the existing, user-granted availability action permission.
+    const grantHook: SafeExtensionHookName = 'on_theme_availability_changed';
     const started = Date.now();
-    const hook = entry.hook as SafeExtensionHookName;
-    if (this.pendingRevocations.has(this.authorizationKey(entry.extensionId, hook))) {
+    const schema = this.options.safeSchemas?.theme_contributions;
+    if (!schema) {
+      if (this.isCurrent(entry)) this.auditSafe(entry, 'schema_denied', started);
+      return undefined;
+    }
+
+    const initialProjection = this.payloadValidator.project(initial, schema);
+    if (initialProjection === INVALID_EXTENSION_HOOK_PAYLOAD) {
+      if (this.isCurrent(entry)) this.auditSafe(entry, 'invalid_payload', started);
+      return undefined;
+    }
+
+    const revision = this.authorizationRevision(entry, grantHook);
+    if (!this.isCurrent(entry) || !await this.authorize(entry, grantHook) || !this.isInvocationCurrent(entry, revision, grantHook)) return undefined;
+
+    const isolated = this.payloadValidator.project(initialProjection, schema);
+    if (isolated === INVALID_EXTENSION_HOOK_PAYLOAD) {
+      this.auditSafe(entry, 'invalid_payload', started);
+      return undefined;
+    }
+    const outcome = await this.invoke(entry, this.payloadValidator.freeze(isolated), schema, revision, grantHook);
+    if (!this.isInvocationCurrent(entry, revision, grantHook) || !await this.authorize(entry, grantHook) || !this.isInvocationCurrent(entry, revision, grantHook)) return undefined;
+    if (!outcome.called || !outcome.result || typeof outcome.result !== 'object') {
+      this.auditSafe(entry, 'invalid_result', started);
+      return undefined;
+    }
+
+    let valueDescriptor: PropertyDescriptor | undefined;
+    try {
+      valueDescriptor = Object.getOwnPropertyDescriptor(outcome.result, 'value');
+    } catch {
+      this.auditSafe(entry, 'invalid_result', started);
+      return undefined;
+    }
+    if (!valueDescriptor || !Object.prototype.hasOwnProperty.call(valueDescriptor, 'value')) {
+      this.auditSafe(entry, 'invalid_result', started);
+      return undefined;
+    }
+    const candidate = this.projectThemeContributionReturn(valueDescriptor.value, schema);
+    if (!candidate) {
+      this.auditSafe(entry, 'invalid_result', started);
+      return undefined;
+    }
+
+    const value: Record<string, unknown> = { themes: [...candidate] };
+    const isCurrent = () => this.isInvocationCurrent(entry, revision, grantHook);
+    if (!isCurrent() || !await this.authorize(entry, grantHook) || !isCurrent()) return undefined;
+    return {
+      // Provider identity is copied from the active registration, never from the untrusted return value.
+      providerId: entry.extensionId,
+      value: this.payloadValidator.freeze(value) as Readonly<ExtensionThemeContributionPayload>,
+      isCurrent,
+      validateCurrent: async() => isCurrent() && await this.authorize(entry, grantHook) && isCurrent(),
+    };
+  }
+
+  /** Project each palette independently so one malformed extension item cannot hide its valid siblings. */
+  private projectThemeContributionReturn(value: unknown, schema: ExtensionHookPayloadSchema): readonly unknown[] | undefined {
+    try {
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !this.isPlainRecord(value)) return undefined;
+      const keys = Reflect.ownKeys(value);
+      if (keys.length !== 1 || keys[0] !== 'themes') return undefined;
+      const themesDescriptor = Object.getOwnPropertyDescriptor(value, 'themes');
+      if (!themesDescriptor?.enumerable || !Object.prototype.hasOwnProperty.call(themesDescriptor, 'value')) return undefined;
+
+      const themesValue = themesDescriptor.value;
+      if (!Array.isArray(themesValue) || Object.getPrototypeOf(themesValue) !== Array.prototype) return undefined;
+      const lengthDescriptor = Object.getOwnPropertyDescriptor(themesValue, 'length');
+      if (!lengthDescriptor || !Object.prototype.hasOwnProperty.call(lengthDescriptor, 'value')) return undefined;
+      const length = lengthDescriptor.value;
+      if (!Number.isInteger(length) || length < 0 || length > 8) return undefined;
+      const themeKeys = Reflect.ownKeys(themesValue);
+      if (themeKeys.length !== length + 1 || !themeKeys.includes('length')) return undefined;
+
+      const projected: unknown[] = [];
+      for (let index = 0; index < length; index += 1) {
+        const descriptor = Object.getOwnPropertyDescriptor(themesValue, String(index));
+        if (!descriptor?.enumerable || !Object.prototype.hasOwnProperty.call(descriptor, 'value')) continue;
+        const candidate = this.payloadValidator.project({ themes: [descriptor.value] }, schema);
+        if (candidate === INVALID_EXTENSION_HOOK_PAYLOAD) continue;
+        const items = candidate.themes;
+        if (Array.isArray(items) && items.length === 1) projected.push(items[0]);
+      }
+      return projected;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private isPlainRecord(value: object): boolean {
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+  }
+
+  private async authorize(
+    entry: SafeHookEntry,
+    grantHook: SafeExtensionHookName = entry.hook as SafeExtensionHookName,
+  ): Promise<boolean> {
+    const started = Date.now();
+    const registrationHook = entry.hook as SafeExtensionHookName;
+    if (this.pendingRevocations.has(this.authorizationKey(entry.extensionId, grantHook))) {
       this.auditSafe(entry, 'permission_denied', started);
       return false;
     }
     try {
-      if (!this.options.safeEnabled || !await this.options.safeEnabled(entry.extensionId, hook)) {
+      if (!this.options.safeEnabled || !await this.options.safeEnabled(entry.extensionId, registrationHook)) {
         this.auditSafe(entry, 'permission_denied', started);
         return false;
       }
-      if (!this.options.safeGranted || !await this.options.safeGranted(entry.extensionId, hook)) {
+      if (!this.options.safeGranted || !await this.options.safeGranted(entry.extensionId, grantHook)) {
         this.auditSafe(entry, 'permission_denied', started);
         return false;
       }
@@ -164,6 +294,7 @@ export class ExtensionSafeHookDispatcher {
     payload: Readonly<Record<string, unknown>>,
     schema: ExtensionHookPayloadSchema,
     revision: number,
+    authorizationHook: SafeExtensionHookName = entry.hook as SafeExtensionHookName,
   ): Promise<{ called: boolean; result?: unknown }> {
     const started = Date.now();
     const timeout = this.safeTimeout(entry.timeoutMs);
@@ -177,10 +308,10 @@ export class ExtensionSafeHookDispatcher {
     });
     try {
       const result = await Promise.race([Promise.resolve().then(() => {
-        if (!this.isInvocationCurrent(entry, revision)) return undefined;
+        if (!this.isInvocationCurrent(entry, revision, authorizationHook)) return undefined;
         return entry.handler(payload, controller.signal, { schema });
       }), timeoutResult]);
-      if (!this.isInvocationCurrent(entry, revision)) return { called: false };
+      if (!this.isInvocationCurrent(entry, revision, authorizationHook)) return { called: false };
       this.auditSafe(entry, 'ok', started);
       return { called: true, result };
     } catch (error) {
@@ -195,12 +326,19 @@ export class ExtensionSafeHookDispatcher {
     return JSON.stringify([extensionId, hook]);
   }
 
-  private authorizationRevision(entry: SafeHookEntry): number {
-    return this.authorizationRevisions.get(this.authorizationKey(entry.extensionId, entry.hook as SafeExtensionHookName)) ?? 0;
+  private authorizationRevision(
+    entry: SafeHookEntry,
+    authorizationHook: SafeExtensionHookName = entry.hook as SafeExtensionHookName,
+  ): number {
+    return this.authorizationRevisions.get(this.authorizationKey(entry.extensionId, authorizationHook)) ?? 0;
   }
 
-  private isInvocationCurrent(entry: SafeHookEntry, revision: number): boolean {
-    return this.isCurrent(entry) && this.authorizationRevision(entry) === revision;
+  private isInvocationCurrent(
+    entry: SafeHookEntry,
+    revision: number,
+    authorizationHook: SafeExtensionHookName = entry.hook as SafeExtensionHookName,
+  ): boolean {
+    return this.isCurrent(entry) && this.authorizationRevision(entry, authorizationHook) === revision;
   }
 
   private safeTimeout(timeoutMs?: number): number {

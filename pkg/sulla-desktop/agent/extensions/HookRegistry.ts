@@ -16,25 +16,102 @@ export const EXTENSION_HOOKS = {
 /** New hooks are kept out of the v1 hook list used by existing permissions/UI consumers. */
 export const ACTION_HOOKS = {
   on_chat_message_committed: 'action', on_agent_job_terminal: 'action',
+  on_theme_availability_changed: 'action',
 } as const;
 export const TRANSFORM_HOOKS = {
   workflow_input: 'filter', tool_result_for_consumer: 'filter',
 } as const;
-export const REGISTERED_EXTENSION_HOOKS = { ...EXTENSION_HOOKS, ...ACTION_HOOKS, ...TRANSFORM_HOOKS } as const;
+/** Theme declarations pass through a separate exact-owner, grant-checked filter path. */
+export const CONTRIBUTION_HOOKS = {
+  theme_contributions: 'filter',
+} as const;
+export const REGISTERED_EXTENSION_HOOKS = { ...EXTENSION_HOOKS, ...ACTION_HOOKS, ...TRANSFORM_HOOKS, ...CONTRIBUTION_HOOKS } as const;
 
 /** Existing v1 type: intentionally unchanged for existing callers. */
 export type ExtensionHookName = keyof typeof EXTENSION_HOOKS;
 export type ActionHookName = keyof typeof ACTION_HOOKS;
 export type TransformHookName = keyof typeof TRANSFORM_HOOKS;
-export type SafeExtensionHookName = ActionHookName | TransformHookName;
+export type ThemeContributionHookName = keyof typeof CONTRIBUTION_HOOKS;
+export type SafeExtensionHookName = ActionHookName | TransformHookName | ThemeContributionHookName;
 export type RegisteredExtensionHookName = ExtensionHookName | SafeExtensionHookName;
+/** Hooks exposed through the existing extension permission list/set IPC. */
+export type ExtensionPermissionHookName = ExtensionHookName | 'on_theme_availability_changed' | ThemeContributionHookName;
 
-/**
- * No new public event fields have been approved yet. Keep each DTO structurally empty
- * until its owning consumer defines and approves a field allowlist.
- */
+export interface ExtensionThemeAvailabilityPayload {
+  addedIds: readonly string[];
+  removedIds: readonly string[];
+}
+
+export interface ExtensionThemeContributionPayload {
+  themes: readonly unknown[];
+}
+
+/** An authorization/registration lease whose currentness can be checked immediately before publish. */
+export interface ExtensionThemeContributionLease {
+  providerId: string;
+  value: Readonly<ExtensionThemeContributionPayload>;
+  isCurrent(): boolean;
+  validateCurrent(): Promise<boolean>;
+}
+
+export const EXTENSION_THEME_AVAILABILITY_SCHEMA: ExtensionHookPayloadSchema = {
+  type: 'object',
+  fields: {
+    // Max ID: `extension:` (10) + 4 * 256 UTF-16 owner code units + `:` + 64-char key + `:` + `light` = 1,105.
+    addedIds: { type: 'array', items: { type: 'string', maxLength: 1_105 }, maxItems: 64 },
+    removedIds: { type: 'array', items: { type: 'string', maxLength: 1_105 }, maxItems: 64 },
+  },
+  maxBytes: 16_384,
+};
+
+const EXTENSION_THEME_COLORS_SCHEMA: HookPayloadSchemaNode = {
+  type: 'object',
+  fields: {
+    bg: { type: 'string', maxLength: 7 },
+    'surface-1': { type: 'string', maxLength: 7 },
+    'surface-2': { type: 'string', maxLength: 7 },
+    'surface-3': { type: 'string', maxLength: 7 },
+    text: { type: 'string', maxLength: 7 },
+    'text-secondary': { type: 'string', maxLength: 7 },
+    accent: { type: 'string', maxLength: 7 },
+  },
+};
+
+const EXTENSION_THEME_PALETTE_SCHEMA: HookPayloadSchemaNode = {
+  type: 'object',
+  fields: {
+    key: { type: 'string', maxLength: 64 },
+    label: { type: 'string', maxLength: 80 },
+    variants: {
+      type: 'array',
+      maxItems: 2,
+      items: {
+        type: 'object',
+        fields: {
+          mode: { type: 'string', values: ['light', 'dark'] },
+          colors: EXTENSION_THEME_COLORS_SCHEMA,
+        },
+      },
+    },
+  },
+};
+
+/** Structural boundary for the exact owner's additive theme contribution filter. */
+export const EXTENSION_THEME_CONTRIBUTIONS_SCHEMA: ExtensionHookPayloadSchema = {
+  type: 'object',
+  fields: {
+    themes: { type: 'array', items: EXTENSION_THEME_PALETTE_SCHEMA, maxItems: 8, mutable: true },
+  },
+  maxBytes: 16_384,
+};
+
+/** Each safe action receives only the exact fields approved by its owning consumer. */
 export type ExtensionHookPayloads = {
-  [K in SafeExtensionHookName]: Readonly<Record<string, never>>
+  [K in SafeExtensionHookName]: K extends 'on_theme_availability_changed'
+    ? Readonly<ExtensionThemeAvailabilityPayload>
+    : K extends 'theme_contributions'
+      ? Readonly<ExtensionThemeContributionPayload>
+      : Readonly<Record<string, never>>
 };
 
 export interface HookDecision<T> { value: T; denied?: boolean; reason?: string }
@@ -76,7 +153,7 @@ export interface HookRegistryOptions {
   safeGranted?: (extensionId: string, hook: SafeExtensionHookName) => boolean | Promise<boolean>;
   /** New hooks require an enabled check at every callback invocation; missing means deny. */
   safeEnabled?: (extensionId: string, hook: SafeExtensionHookName) => boolean | Promise<boolean>;
-  /** Only explicitly configured schemas can dispatch new hooks. The production singleton has none. */
+  /** Only explicitly configured schemas can dispatch new hooks; the singleton configures only the approved theme schemas. */
   safeSchemas?: ExtensionHookPayloadSchemas;
   audit?: (event: HookAuditEvent) => void;
   defaultTimeoutMs?: number;
@@ -88,8 +165,19 @@ const REDACTED = '[REDACTED]';
 export function isRegisteredExtensionHookName(value: unknown): value is RegisteredExtensionHookName {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(REGISTERED_EXTENSION_HOOKS, value);
 }
+export function isExtensionPermissionHookName(value: unknown): value is ExtensionPermissionHookName {
+  return typeof value === 'string' && (
+    Object.prototype.hasOwnProperty.call(EXTENSION_HOOKS, value) ||
+    value === 'on_theme_availability_changed' ||
+    value === 'theme_contributions'
+  );
+}
 export function isSafeExtensionHookName(value: unknown): value is SafeExtensionHookName {
-  return typeof value === 'string' && (Object.prototype.hasOwnProperty.call(ACTION_HOOKS, value) || Object.prototype.hasOwnProperty.call(TRANSFORM_HOOKS, value));
+  return typeof value === 'string' && (
+    Object.prototype.hasOwnProperty.call(ACTION_HOOKS, value) ||
+    Object.prototype.hasOwnProperty.call(TRANSFORM_HOOKS, value) ||
+    Object.prototype.hasOwnProperty.call(CONTRIBUTION_HOOKS, value)
+  );
 }
 export function isActionHookName(value: unknown): value is ActionHookName {
   return typeof value === 'string' && Object.prototype.hasOwnProperty.call(ACTION_HOOKS, value);
@@ -184,11 +272,32 @@ export class HookRegistry {
   async runAction<T>(hook: ExtensionHookName, payload: T): Promise<void>;
   async runAction(hook: RegisteredExtensionHookName, payload: unknown): Promise<void> {
     if (isActionHookName(hook)) {
+      // Theme availability is deliberately owner-routed; a generic action dispatch may never broadcast it.
+      if (hook === 'on_theme_availability_changed') return;
       await this.safeDispatcher.runAction(hook, payload as any);
       return;
     }
     if (!Object.prototype.hasOwnProperty.call(EXTENSION_HOOKS, hook)) return;
     for (const entry of this.entries.get(hook) ?? []) await this.invokeLegacy(entry, redactHookPayload(payload));
+  }
+
+  /** Dispatch one safe action only to its named extension; authorization remains in the safe dispatcher. */
+  async runActionForExtension(
+    hook: 'on_theme_availability_changed',
+    extensionId: string,
+    payload: Readonly<ExtensionThemeAvailabilityPayload>,
+  ): Promise<void> {
+    if (!extensionId) return;
+    await this.safeDispatcher.runActionForExtension(hook, extensionId, payload as any);
+  }
+
+  /** Run a contribution filter only for its registered provider and return its authorization lease. */
+  async filterThemeContributionsForExtension(
+    extensionId: string,
+    payload: Readonly<ExtensionThemeContributionPayload>,
+  ): Promise<ExtensionThemeContributionLease | undefined> {
+    if (!extensionId.startsWith('function:') || extensionId.length <= 'function:'.length) return undefined;
+    return await this.safeDispatcher.filterThemeContributionsForExtension(extensionId, payload);
   }
 
   async runFilter<K extends TransformHookName>(hook: K, initial: Readonly<ExtensionHookPayloads[K]>): Promise<{ value: ExtensionHookPayloads[K] }>;
@@ -357,6 +466,10 @@ export const extensionHooks = new HookRegistry({
   granted: persistedGrant,
   safeGranted: persistedGrant,
   safeEnabled: persistedFunctionEnabled,
+  safeSchemas: {
+    on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA,
+    theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA,
+  },
   audit: queueAuditEvent,
 });
 
@@ -367,31 +480,91 @@ export interface ExtensionHookGrantDependencies {
   writeGrants?: (grants: Record<string, Record<string, boolean>>) => Promise<void>;
 }
 
-/** Persist the user's install/first-use decision for one extension hook. */
+/** Owns durable hook grants and their authorization-revision fences. */
+export class ExtensionHookGrantService {
+  constructor(private readonly dependencies: ExtensionHookGrantDependencies = {}) {}
+
+  /** Remove permissions through safe-hook revision fences before the durable grant row disappears. */
+  async revokeAll(extensionId?: string): Promise<void> {
+    const current = await this.readGrants();
+    const owners = extensionId ? [extensionId] : Object.keys(current || {});
+    const safeHooks: SafeExtensionHookName[] = [
+      ...(Object.keys(ACTION_HOOKS) as ActionHookName[]),
+      ...(Object.keys(TRANSFORM_HOOKS) as TransformHookName[]),
+    ];
+    const scopes: Array<{ extensionId: string; hook: SafeExtensionHookName }> = [];
+    for (const owner of owners) {
+      const grants = current?.[owner];
+      if (!grants || typeof grants !== 'object' || Array.isArray(grants)) continue;
+      for (const hook of safeHooks) {
+        if (grants[hook] === true) scopes.push({ extensionId: owner, hook });
+      }
+    }
+    // Contribution grants are persisted under on_theme_availability_changed, which is
+    // already included above; no parallel theme_contributions key is introduced.
+    const registry = this.dependencies.registry ?? extensionHooks;
+    const persist = async() => {
+      const fresh = await this.readGrants();
+      const next = { ...(fresh || {}) };
+      if (extensionId) delete next[extensionId];
+      else for (const owner of Object.keys(next)) delete next[owner];
+      await this.writeGrants(next);
+    };
+    const withScope = async(index: number): Promise<void> => {
+      if (index >= scopes.length) {
+        await persist();
+        return;
+      }
+      const scope = scopes[index];
+      await registry.withAuthorizationMutation(scope.extensionId, scope.hook, () => withScope(index + 1), true);
+    };
+    await withScope(0);
+  }
+
+  /** Persist the user's install/first-use decision for one extension hook. */
+  async set(extensionId: string, hook: RegisteredExtensionHookName, granted: boolean): Promise<void> {
+    // Contribution registration reuses the existing availability-action grant; do not create
+    // a separate persisted permission key for theme contributions.
+    const grantHook = hook === 'theme_contributions' ? 'on_theme_availability_changed' : hook;
+    const persist = async() => {
+      const grants = await this.readGrants();
+      await this.writeGrants({
+        ...(grants || {}),
+        [extensionId]: { ...(grants?.[extensionId] || {}), [grantHook]: granted },
+      });
+    };
+    if (isSafeExtensionHookName(grantHook)) {
+      await (this.dependencies.registry ?? extensionHooks).withAuthorizationMutation(extensionId, grantHook, persist, !granted);
+      return;
+    }
+    await persist();
+  }
+
+  private async readGrants(): Promise<Record<string, Record<string, boolean>>> {
+    if (this.dependencies.readGrants) return await this.dependencies.readGrants();
+    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+    return await SullaSettingsModel.get('extensionHookGrants', {});
+  }
+
+  private async writeGrants(grants: Record<string, Record<string, boolean>>): Promise<void> {
+    if (this.dependencies.writeGrants) {
+      await this.dependencies.writeGrants(grants);
+      return;
+    }
+    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
+    await SullaSettingsModel.set('extensionHookGrants', grants, 'json');
+  }
+}
+
+export async function revokeAllExtensionHookGrants(extensionId?: string, dependencies: ExtensionHookGrantDependencies = {}): Promise<void> {
+  await new ExtensionHookGrantService(dependencies).revokeAll(extensionId);
+}
+
 export async function setExtensionHookGrant(
   extensionId: string,
   hook: RegisteredExtensionHookName,
   granted: boolean,
   dependencies: ExtensionHookGrantDependencies = {},
 ): Promise<void> {
-  const readGrants = dependencies.readGrants ?? (async() => {
-    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
-    return await SullaSettingsModel.get('extensionHookGrants', {});
-  });
-  const writeGrants = dependencies.writeGrants ?? (async(grants: Record<string, Record<string, boolean>>) => {
-    const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
-    await SullaSettingsModel.set('extensionHookGrants', grants, 'json');
-  });
-  const persist = async() => {
-    const grants = await readGrants();
-    await writeGrants({
-      ...(grants || {}),
-      [extensionId]: { ...(grants?.[extensionId] || {}), [hook]: granted },
-    });
-  };
-  if (isSafeExtensionHookName(hook)) {
-    await (dependencies.registry ?? extensionHooks).withAuthorizationMutation(extensionId, hook, persist, !granted);
-    return;
-  }
-  await persist();
+  await new ExtensionHookGrantService(dependencies).set(extensionId, hook, granted);
 }
