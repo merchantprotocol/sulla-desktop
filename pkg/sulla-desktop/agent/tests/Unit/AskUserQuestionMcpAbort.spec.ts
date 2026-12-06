@@ -28,7 +28,7 @@ describe('persistent questions over MCP', () => {
     expect(reply.content[0].text).toContain('remains open until answered or dismissed');
     expect(reply.content[0].text).toContain('q-1');
     expect(reply.content[0].text).not.toContain('proceed with your best judgment');
-    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'thread-1' }), expect.any(AbortSignal));
+    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'thread-1' }), expect.any(AbortSignal), { parkAsker: false });
     caller.abort();
     expect(f.requestQuestion).toHaveBeenCalledOnce();
   });
@@ -39,7 +39,7 @@ describe('persistent questions over MCP', () => {
     const reply = await delegatedAsk.handler(input, {});
 
     expect(reply.isError).not.toBe(true);
-    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'child-thread', channel: 'child-channel' }), expect.any(AbortSignal));
+    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'child-thread', channel: 'child-channel' }), expect.any(AbortSignal), { parkAsker: false });
   });
   it('still refuses a narrow background surface without ask_user_question or exec', async() => {
     // risk: permissions — parent-first questions must not expand a deliberately narrow background agent's tool surface.

@@ -209,6 +209,7 @@ class Desktop {
   readonly sent: { channel: string; message: any }[] = [];
   /** The durable answer-wake event sent after a human reply is saved. */
   readonly answerNotifications: { channel: string; message: { type: string; id?: string; data: Record<string, unknown> } }[] = [];
+  readonly fileVersionReads: { fileId?: string; versionId?: string }[] = [];
   readonly service: DecisionService;
   private readonly unsubscribe: () => void;
 
@@ -251,6 +252,7 @@ class Desktop {
     if (channel === 'sulla-files:history') return [{ id: 'version-1', deleted: false }];
     if (channel === 'files-ui:reference-content') {
       const request = args[0] as { fileId?: string; versionId?: string } | undefined;
+      this.fileVersionReads.push({ fileId: request?.fileId, versionId: request?.versionId });
       if (request?.fileId !== 'file-1' || request.versionId !== 'version-1') return undefined;
       return { mime: 'text/markdown', data: new TextEncoder().encode('# Matrix draft\n\nA real, loadable Files version.\n') };
     }
@@ -471,7 +473,7 @@ const KINDS: Kind[] = [
     settled: { status: 'approved', attention: 'answered' },
     open: card => {
       const approve = card.find('button.pa-btn[data-primary]');
-      return approve.exists() && approve.attributes('disabled') === undefined && card.text().includes('A real, loadable Files version.');
+      return approve.exists() && approve.attributes('disabled') === undefined;
     },
   },
 ];
@@ -548,6 +550,10 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
   const cards = chat.cards(row.id);
   expect(cards).toHaveLength(1);
   expect(chat.wrapper!.findAllComponents(kind.component as any).some(card => card.element === cards[0].element)).toBe(true);
+  if (kind.name === 'Files publish approval') {
+    expect(world.desktop.fileVersionReads).toEqual([{ fileId: 'file-1', versionId: 'version-1' }]);
+    expect(cards[0].text()).toContain('A real, loadable Files version.');
+  }
   expect(kind.open(cards[0])).toBe(true);
   expect(other.cards(row.id)).toHaveLength(0);
   return { chat, other, row, card: cards[0], asked };

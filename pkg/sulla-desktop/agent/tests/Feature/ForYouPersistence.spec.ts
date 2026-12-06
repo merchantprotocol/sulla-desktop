@@ -406,14 +406,21 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect((await decisions.findOpenQuestion(record))?.id).toBe(record.id);
     expect(await decisions.hasPendingForConversation('identity-thread')).toBe(false);
   });
-  it('queues concurrent answers once and replays the saved receipt after restart without interrupting the active receiver', async() => {
-    const record = question('persistent-delivery', 'delivery-thread', { status: 'pending', payload: { answerRoute: 'inbox' } });
+  it('routes a delegated answer to its exact task thread and acknowledges it after restart', async() => {
+    const record = question('persistent-delivery', 'delivery-thread', {
+      status: 'pending',
+      payload: { answerRoute: 'inbox', askerJobId: 'delivery-job', askerTaskIndex: '0' },
+      requestedBy: { agentId: 'account-manager', jobId: 'delivery-job', taskIndex: 0 },
+    });
     await insert(record);
+    await db.query("INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES('delivery-job','running',1,'[{\"threadId\":\"delivery-thread\",\"status\":\"running\"}]'::jsonb)");
     await db.query("INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES('persistent-delivery-owner','delivery-thread','account-manager','chat')");
     const answers = [{ question: 'Choose?', selected: ['A'] }];
     const saved = await Promise.all(Array.from({ length: 5 }, () => decisions.queueLateAnswer(record, answers, 'Choose?: A')));
     expect(saved.filter(Boolean)).toHaveLength(1);
+    expect((await decisions.findById(record.id))?.answerDelivery).toBe('queued');
     expect((await decisions.findById(record.id))?.answers).toEqual(answers);
+    expect((await decisions.findById(record.id))?.payload).toMatchObject({ askerJobId: 'delivery-job', askerTaskIndex: '0' });
     expect(await db.query("SELECT COUNT(*)::int AS count FROM conversation_messages WHERE id='delivery-thread:user_decision-answer:persistent-delivery'")).toEqual([{ count: 1 }]);
     expect(await db.query("SELECT message_count FROM conversation_history WHERE id='persistent-delivery-owner'")).toEqual([{ message_count: 1 }]);
     const rows = await db.query("SELECT count(*)::int AS count FROM agent_inbox_messages WHERE message_id='decision-answer:persistent-delivery'");
@@ -424,7 +431,8 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
       isRunning: () => running,
       wake: async(target, _body, entries) => {
         const inputs = entries.map(entry => ({ id: entry.envelope.ids.messageId, attempt: String((entry.envelope.ids as any).answerAttempt) }));
-        expect(target.threadId).toBe('delivery-thread'); expect(entries[0].target.agentId).toBe('account-manager');
+        expect(target.threadId).toBe('delivery-thread');
+        expect(entries[0].target).toMatchObject({ threadId: 'delivery-thread', agentId: 'account-manager' });
         expect(await decisions.startAnswers(inputs, target.threadId!)).toHaveLength(1);
         seen.push(entries[0].envelope.body);
         await decisions.finishAnswers(inputs, target.threadId!, true);
