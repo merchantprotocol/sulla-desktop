@@ -807,7 +807,7 @@ describe('headless extension theme catalog service', () => {
     expect(enabledChecks).toEqual([owner, owner, owner]);
   });
 
-  it('delivers complete 64-ID and 128-ID owner-only deltas while denying a revoked owner', async() => {
+  it('delivers complete 64-ID and larger owner-only deltas in bounded batches while denying a revoked owner', async() => {
     // risk: permissions — large valid theme deltas must reach only the exact granted owner, never an unrelated or revoked extension.
     const owner = 'function:a';
     const other = 'function:b';
@@ -868,19 +868,148 @@ describe('headless extension theme catalog service', () => {
     await service.rebuild();
     deliveries.splice(0);
 
-    repository.replace([{ slug: 'a', manifest: { themes: themesFor(64) } }]);
+    repository.replace([{ slug: 'a', manifest: { themes: themesFor(33) } }]);
     await service.rebuild();
-    expect(deliveries).toEqual([{
-      extensionId: owner,
-      payload: { addedIds: expectedIdsFor(64), removedIds: [] },
-    }]);
-    expect(deliveries[0].payload.addedIds).toHaveLength(128);
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries.every(({ extensionId, payload }) =>
+      extensionId === owner && payload.addedIds.length <= 64 && payload.removedIds.length === 0,
+    )).toBe(true);
+    expect(deliveries.flatMap(({ payload }) => payload.addedIds).sort()).toEqual(expectedIdsFor(33));
+    expect(deliveries.flatMap(({ payload }) => payload.removedIds)).toEqual([]);
 
     granted.delete(owner);
     repository.replace([]);
     deliveries.splice(0);
     await service.rebuild();
     expect(deliveries).toEqual([]);
+  });
+
+  it('batches the maximum 128 added and 128 removed 1105-character IDs under the exact runtime envelope', async() => {
+    // risk: availability — the largest valid owner diff must be complete, bounded, and serializable at the real /invoke boundary.
+    const slug = 'a'.repeat(247);
+    const owner = `function:${ slug }`;
+    const other = 'function:other';
+    const authorizedOwners = new Set([owner, other]);
+    const enabledOwners = new Set([owner, other]);
+    const grantChecks: string[] = [];
+    const enabledChecks: string[] = [];
+    const deliveries: Array<{ extensionId: string; payload: Readonly<ExtensionThemeAvailabilityPayload> }> = [];
+    const hooks = new HookRegistry({
+      safeGranted: async(extensionId, hook) => {
+        grantChecks.push(extensionId);
+        return hook === 'on_theme_availability_changed' && authorizedOwners.has(extensionId);
+      },
+      safeEnabled: async(extensionId, hook) => {
+        enabledChecks.push(extensionId);
+        return hook === 'on_theme_availability_changed' && enabledOwners.has(extensionId);
+      },
+      safeSchemas: { on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA },
+    });
+    for (const extensionId of [owner, other]) {
+      hooks.register({
+        extensionId,
+        hook: 'on_theme_availability_changed',
+        handler: async(payload) => { deliveries.push({ extensionId, payload }); },
+      });
+    }
+
+    const ownerId = ExtensionThemeRegistry.encodeOwner(owner);
+    const idsFor = (prefix: string) => Array.from({ length: 128 }, (_value, index) => {
+      const key = `${ prefix }-${ String(index).padStart(3, '0') }${ 'k'.repeat(64 - prefix.length - 4) }`;
+      return `extension:${ ownerId }:${ key }:light`;
+    }).sort();
+    const addedIds = idsFor('new');
+    const removedIds = idsFor('old');
+
+    expect(owner).toHaveLength(256);
+    expect(addedIds).toHaveLength(128);
+    expect(removedIds).toHaveLength(128);
+    expect([...addedIds, ...removedIds].every(id => id.length === 1_105)).toBe(true);
+
+    const dispatcher = new ExtensionThemeAvailabilityDispatcher(hooks);
+    expect(await dispatcher.dispatch({ owner, addedIds, removedIds })).toBe(true);
+
+    expect(deliveries.length).toBeGreaterThan(1);
+    expect(deliveries.every(({ extensionId, payload }) =>
+      extensionId === owner &&
+      payload.addedIds.length <= 64 &&
+      payload.removedIds.length <= 64 &&
+      isValidExtensionHookPayload(payload, EXTENSION_THEME_AVAILABILITY_SCHEMA) &&
+      // Matches ExtensionLoader -> function_run /invoke: the runtime name is the slug, and the omitted version defaults to 1.0.0.
+      Buffer.byteLength(JSON.stringify({
+        name: slug,
+        version: '1.0.0',
+        inputs: { hook: 'on_theme_availability_changed', payload },
+      }) ?? '', 'utf8') <= ExtensionThemeAvailabilityDispatcher.MAX_RUNTIME_REQUEST_BYTES,
+    )).toBe(true);
+    expect(deliveries.flatMap(({ payload }) => payload.addedIds).sort()).toEqual(addedIds);
+    expect(deliveries.flatMap(({ payload }) => payload.removedIds).sort()).toEqual(removedIds);
+    expect(grantChecks).toEqual(Array.from({ length: deliveries.length }, () => owner));
+    expect(enabledChecks).toEqual(Array.from({ length: deliveries.length }, () => owner));
+
+    authorizedOwners.delete(owner);
+    const deliveredBeforeRevocation = deliveries.length;
+    await dispatcher.dispatch({ owner, addedIds: [addedIds[0]], removedIds: [] });
+    expect(deliveries).toHaveLength(deliveredBeforeRevocation);
+  });
+
+  it('rechecks authorization revision and exact registration while a later batch is awaiting its grant', async() => {
+    // risk: permissions — a grant mutation or replacement between batches must fence the stale owner registration.
+    const owner = 'function:batch-fence';
+    const other = 'function:other';
+    const ownerId = ExtensionThemeRegistry.encodeOwner(owner);
+    const addedIds = Array.from({ length: 66 }, (_value, index) =>
+      `extension:${ ownerId }:theme-${ String(index).padStart(2, '0') }:light`,
+    );
+    let grantChecks = 0;
+    let signalSecondCheck!: () => void;
+    const secondCheckStarted = new Promise<void>(resolve => { signalSecondCheck = resolve });
+    let resolveSecondGrant!: (granted: boolean) => void;
+    const secondGrant = new Promise<boolean>(resolve => { resolveSecondGrant = resolve });
+    const originalCalls: Array<Readonly<ExtensionThemeAvailabilityPayload>> = [];
+    const replacementCalls: Array<Readonly<ExtensionThemeAvailabilityPayload>> = [];
+    const otherCalls: Array<Readonly<ExtensionThemeAvailabilityPayload>> = [];
+    const hooks = new HookRegistry({
+      safeGranted: async(extensionId, hook) => {
+        if (hook !== 'on_theme_availability_changed' || extensionId !== owner) return false;
+        grantChecks += 1;
+        if (grantChecks === 2) {
+          signalSecondCheck();
+          return await secondGrant;
+        }
+        return true;
+      },
+      safeEnabled: async(extensionId, hook) =>
+        hook === 'on_theme_availability_changed' && [owner, other].includes(extensionId),
+      safeSchemas: { on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA },
+    });
+    hooks.register({
+      extensionId: owner,
+      hook: 'on_theme_availability_changed',
+      handler: async(payload) => { originalCalls.push(payload); },
+    });
+    hooks.register({
+      extensionId: other,
+      hook: 'on_theme_availability_changed',
+      handler: async(payload) => { otherCalls.push(payload); },
+    });
+
+    const pendingDispatch = new ExtensionThemeAvailabilityDispatcher(hooks).dispatch({ owner, addedIds, removedIds: [] });
+    await secondCheckStarted;
+    await hooks.withAuthorizationMutation(owner, 'on_theme_availability_changed', async() => undefined, true);
+    hooks.replaceAll([{
+      extensionId: owner,
+      hook: 'on_theme_availability_changed',
+      handler: async(payload) => { replacementCalls.push(payload); },
+    }]);
+    resolveSecondGrant(true);
+    await pendingDispatch;
+
+    expect(grantChecks).toBe(2);
+    expect(originalCalls).toHaveLength(1);
+    expect(originalCalls[0].addedIds).toEqual(addedIds.slice(0, 64));
+    expect(replacementCalls).toEqual([]);
+    expect(otherCalls).toEqual([]);
   });
 
   it('retains the 64-item limit for generic safe-hook payload arrays', () => {

@@ -64,6 +64,8 @@ interface StagedThemeBatch {
 /** Projects a registry diff into the narrow owner-only callback contract. */
 export class ExtensionThemeAvailabilityDispatcher {
   static readonly MAX_IDS_PER_DIRECTION = 128;
+  static readonly MAX_IDS_PER_BATCH_PER_DIRECTION = 64;
+  static readonly MAX_RUNTIME_REQUEST_BYTES = 16_384;
 
   constructor(private readonly hooks: ThemeAvailabilityHookRegistry) {}
 
@@ -75,8 +77,77 @@ export class ExtensionThemeAvailabilityDispatcher {
       return false;
     }
     if (!projected) return false;
-    await this.hooks.runActionForExtension('on_theme_availability_changed', projected.owner, projected.payload);
-    return true;
+    const batches = this.batchPayloads(projected.owner, projected.payload);
+    if (!batches) return false;
+
+    let allBatchesSucceeded = true;
+    for (const payload of batches) {
+      try {
+        // Every batch re-enters the existing exact-owner dispatcher, so grant, enabled,
+        // registration, and authorization-revision checks still run for each callback.
+        await this.hooks.runActionForExtension('on_theme_availability_changed', projected.owner, payload);
+      } catch {
+        // A failed optional callback must not prevent later batches from being attempted.
+        allBatchesSucceeded = false;
+      }
+    }
+    return allBatchesSucceeded;
+  }
+
+  private batchPayloads(
+    owner: string,
+    payload: ThemeAvailabilityActionPayload,
+  ): ThemeAvailabilityActionPayload[] | undefined {
+    const batches: ThemeAvailabilityActionPayload[] = [];
+    let addedIndex = 0;
+    let removedIndex = 0;
+
+    while (addedIndex < payload.addedIds.length || removedIndex < payload.removedIds.length) {
+      const addedIds: string[] = [];
+      const removedIds: string[] = [];
+      let progressed = true;
+
+      // Fill both sides in stable order, stopping at either the generic 64-item cap or
+      // the exact serialized /invoke request size (name + version + inputs + payload).
+      while (progressed) {
+        progressed = false;
+        if (addedIndex < payload.addedIds.length && addedIds.length < ExtensionThemeAvailabilityDispatcher.MAX_IDS_PER_BATCH_PER_DIRECTION) {
+          const candidate = { addedIds: [...addedIds, payload.addedIds[addedIndex]], removedIds };
+          if (this.fitsRuntimeEnvelope(owner, candidate)) {
+            addedIds.push(payload.addedIds[addedIndex]);
+            addedIndex += 1;
+            progressed = true;
+          }
+        }
+        if (removedIndex < payload.removedIds.length && removedIds.length < ExtensionThemeAvailabilityDispatcher.MAX_IDS_PER_BATCH_PER_DIRECTION) {
+          const candidate = { addedIds, removedIds: [...removedIds, payload.removedIds[removedIndex]] };
+          if (this.fitsRuntimeEnvelope(owner, candidate)) {
+            removedIds.push(payload.removedIds[removedIndex]);
+            removedIndex += 1;
+            progressed = true;
+          }
+        }
+      }
+
+      if (addedIds.length === 0 && removedIds.length === 0) return undefined;
+      batches.push(Object.freeze({
+        addedIds: Object.freeze(addedIds),
+        removedIds: Object.freeze(removedIds),
+      }));
+    }
+    return batches;
+  }
+
+  private fitsRuntimeEnvelope(owner: string, payload: ThemeAvailabilityActionPayload): boolean {
+    // ExtensionLoader passes no explicit version to runFunctionStructured; function_run
+    // therefore sends the default 1.0.0 in this exact FunctionRuntimeHttpClient body.
+    const encoded = JSON.stringify({
+      name: owner.slice('function:'.length),
+      version: '1.0.0',
+      inputs: { hook: 'on_theme_availability_changed', payload },
+    });
+    return typeof encoded === 'string'
+      && Buffer.byteLength(encoded, 'utf8') <= ExtensionThemeAvailabilityDispatcher.MAX_RUNTIME_REQUEST_BYTES;
   }
 
   private project(value: unknown): { owner: string; payload: ThemeAvailabilityActionPayload } | undefined {
