@@ -5,9 +5,13 @@
 
 import { BaseTool, ToolResponse } from '../base';
 import { DEPS_FILES, RUNTIME_URLS } from './constants';
+import { FunctionRuntimeHttpClient } from './FunctionRuntimeHttpClient';
 import { materializeStoredFunctionInGuest, removeGuestFunctionMaterialization } from './guestFunctionMaterialization';
 import { FunctionBrowserInvocation } from '../../services/FunctionBrowserInvocation';
 import { functionBrowserCompositionRoot } from '../../services/FunctionBrowserCompositionRoot';
+import type { ExtensionHookPayloadSchema } from '../../extensions/HookRegistry';
+import { ExtensionHookFunctionRunPolicy, ExtensionHookRuntimeCleanup, ExtensionHookRuntimeEnvelopeValidator, MAX_SAFE_HOOK_BYTES } from './ExtensionHookRuntimeSafety';
+export { ExtensionHookFunctionRunPolicy };
 
 export class FunctionTimeoutParser {
   parse(value: unknown): number {
@@ -17,30 +21,6 @@ export class FunctionTimeoutParser {
     if (!match) return 60_000;
     const factors: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000 };
     return Number(match[1]) * factors[match[2].toLowerCase()];
-  }
-}
-
-async function runtimePost(url: string, body: unknown): Promise<any> {
-  // The runtime containers start on first use and stop when idle; hold the
-  // runtime for the whole request so the idle reaper never stops it mid-call.
-  const runtime = Object.keys(RUNTIME_URLS).find(name => url.startsWith(`${ RUNTIME_URLS[name] }/`));
-  const { acquireFunctionRuntime } = await import('@pkg/backend/onDemandServices');
-  const release = runtime ? await acquireFunctionRuntime(runtime) : () => undefined;
-
-  try {
-    const res = await fetch(url, {
-      method:  'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body:    JSON.stringify(body),
-    });
-    const json = await res.json().catch(() => ({ detail: `non-JSON response (status ${ res.status })` }));
-    if (!res.ok) {
-      const detail = (json)?.detail ?? JSON.stringify(json);
-      throw new Error(`HTTP ${ res.status }: ${ detail }`);
-    }
-    return json;
-  } finally {
-    release();
   }
 }
 
@@ -126,35 +106,66 @@ export interface StructuredFunctionResult extends ToolResponse {
   outputs?: Record<string, unknown>;
 }
 
+export interface StructuredFunctionOptions {
+  /** Hook-only mode never writes run history, resolves Vault/browser capabilities, or returns callback text. */
+  mode?: 'standard' | 'extension-hook';
+  signal?: AbortSignal;
+  /** Host schema already enforced by HookRegistry; absent schemas remain the empty default-deny DTO. */
+  payloadSchema?: ExtensionHookPayloadSchema;
+}
+
 /** Shared runtime/vault/history path for tools and deterministic workflow admission. */
-export async function runFunctionStructured(input: { slug: string; inputs?: Record<string, unknown>; version?: string }): Promise<StructuredFunctionResult> {
+export async function runFunctionStructured(
+  input: { slug: string; inputs?: Record<string, unknown>; version?: string },
+  options: StructuredFunctionOptions = {},
+): Promise<StructuredFunctionResult> {
+  const safeHookMode = options.mode === 'extension-hook';
+  const safeHookPolicy = safeHookMode ? new ExtensionHookFunctionRunPolicy() : undefined;
+  const safeRuntimeEnvelopeValidator = safeHookMode ? new ExtensionHookRuntimeEnvelopeValidator() : undefined;
+  if (safeHookPolicy && !safeHookPolicy.allows(input, options.signal, options.payloadSchema)) {
+    return { successBoolean: false, responseString: safeHookPolicy.responseText() };
+  }
+  const runtimeClient = new FunctionRuntimeHttpClient(RUNTIME_URLS, async runtime => {
+    const { acquireFunctionRuntime } = await import('@pkg/backend/onDemandServices');
+    return await acquireFunctionRuntime(runtime);
+  }, fetch);
+  const runtimePost = (url: string, body: unknown, settings?: { signal?: AbortSignal; maxRequestBytes?: number; maxResponseBytes?: number; safeErrors?: boolean }) =>
+    runtimeClient.post(url, body, settings);
+  const safeRuntimeCleanup = safeHookMode ? new ExtensionHookRuntimeCleanup(runtimePost) : undefined;
   const slug: string = input.slug;
   const inputs: Record<string, unknown> = (input.inputs && typeof input.inputs === 'object') ? input.inputs : {};
   const version: string = input.version || '1.0.0';
 
-  const record: RunRecord = { slug, version, inputs, success: false, startedAt: new Date() };
+  const record: RunRecord = { slug, version, inputs: safeHookMode ? {} : inputs, success: false, startedAt: new Date() };
   let materializedDir: string | null = null;
   let runtimeContainerPath: string | null = null;
+  let runtimeUrl: string | undefined;
   let storedFiles: Record<string, unknown> = {};
   let manifest: any;
 
   const cleanupMaterialized = async() => {
     if (!materializedDir) return;
     try { await removeGuestFunctionMaterialization(materializedDir) } catch (err) {
-      console.warn(`[function_run] Failed to remove temporary DB function ${ materializedDir }:`, err);
+      if (!safeHookMode) console.warn(`[function_run] Failed to remove temporary DB function ${ materializedDir }:`, err);
     }
     materializedDir = null;
+  };
+
+  const cleanupHookRuntime = async() => {
+    if (safeHookMode) await safeRuntimeCleanup?.unload(runtimeUrl, runtimeContainerPath, slug, version);
   };
 
   const lines: string[] = [];
   const failAndRecord = async(stage: RunRecord['errorStage'], msg: string): Promise<StructuredFunctionResult> => {
     record.errorStage = stage;
-    record.error = msg;
+    if (safeHookMode) delete record.error;
+    else record.error = msg;
     record.success = false;
     record.durationMs = Date.now() - record.startedAt.getTime();
-    await writeRunHistory(record);
+    if (!safeHookMode) await writeRunHistory(record);
+    if (safeHookMode) await cleanupHookRuntime();
     await cleanupMaterialized();
-    return { successBoolean: false, responseString: `${ lines.join('\n') }\n\n❌ ${ msg }` };
+    return { successBoolean: false, responseString: safeHookPolicy?.responseText() ?? `${ lines.join('\n') }\n\n❌ ${ msg }` };
   };
 
   // ── 1. Locate function ──
@@ -204,9 +215,13 @@ export async function runFunctionStructured(input: { slug: string; inputs?: Reco
     lines.push(`Outputs declared: ${ Object.keys(declaredOutputs).join(', ') }`);
   }
 
-  const runtimeUrl = RUNTIME_URLS[runtime];
+  runtimeUrl = RUNTIME_URLS[runtime];
   if (!runtimeUrl) {
     return failAndRecord('runtime', `Unknown runtime "${ runtime }". Must be one of: ${ Object.keys(RUNTIME_URLS).join(', ') }.`);
+  }
+
+  if (safeHookMode && DEPS_FILES[runtime] && Object.prototype.hasOwnProperty.call(storedFiles, DEPS_FILES[runtime])) {
+    return failAndRecord('install', 'Extension hook functions cannot install dependencies.');
   }
 
   lines.push(`Runtime URL: ${ runtimeUrl }`);
@@ -240,7 +255,13 @@ export async function runFunctionStructured(input: { slug: string; inputs?: Reco
   lines.push(`Step ${ loadStep } — Loading function into runtime...`);
   let loadResult: any;
   try {
-    loadResult = await runtimePost(`${ runtimeUrl }/load`, { name: slug, version, ...(runtimeContainerPath ? { path: runtimeContainerPath } : {}) });
+    if (safeHookMode && runtimeContainerPath) safeRuntimeCleanup?.markMayBeLoaded();
+    loadResult = await runtimePost(
+      `${ runtimeUrl }/load`,
+      { name: slug, version, ...(runtimeContainerPath ? { path: runtimeContainerPath } : {}) },
+      safeHookMode ? { signal: options.signal, maxRequestBytes: MAX_SAFE_HOOK_BYTES, maxResponseBytes: MAX_SAFE_HOOK_BYTES, safeErrors: true } : undefined,
+    );
+    if (safeHookMode && !safeRuntimeEnvelopeValidator?.isLoadResult(loadResult)) throw new Error('FUNCTION_RUNTIME_FAILURE');
     lines.push(`✓ Loaded — entrypoint: ${ loadResult.entrypoint }, version: ${ loadResult.version }`);
   } catch (err) {
     return failAndRecord('load', `Load failed: ${ (err as Error).message }`);
@@ -251,6 +272,7 @@ export async function runFunctionStructured(input: { slug: string; inputs?: Reco
   // ── 5. Resolve vault secrets for integrations ──
   let integrationEnv: Record<string, string> = {};
   const integrationDecls: any[] = spec.integrations ?? [];
+  if (safeHookMode && integrationDecls.length > 0) return failAndRecord('invoke', 'Extension hook functions cannot request integrations.');
   if (integrationDecls.length > 0) {
     lines.push(`Step ${ loadStep + 1 } — Resolving vault secrets...`);
     try {
@@ -269,31 +291,45 @@ export async function runFunctionStructured(input: { slug: string; inputs?: Reco
 
   // ── 6. Invoke ──
   const invokeStep = loadStep + (integrationDecls.length > 0 ? 2 : 1);
-  const inputSummary = Object.keys(inputs).length
+  const inputSummary = safeHookMode ? '[extension hook input omitted]' : Object.keys(inputs).length
     ? JSON.stringify(inputs, null, 2)
     : '(none — using function defaults)';
   lines.push(`Step ${ invokeStep } — Invoking with inputs:\n${ inputSummary }`);
 
   let invokeResult: any;
-  const browserInvocation = new FunctionBrowserInvocation(
-    `direct-${ slug }-${ Date.now() }`,
-    manifest,
-    new FunctionTimeoutParser().parse(spec.timeout),
-    functionBrowserCompositionRoot.capabilities,
-  );
-  try {
-    const browserEnv = await browserInvocation.environment();
-    const env = { ...integrationEnv, ...browserEnv };
-    invokeResult = await runtimePost(`${ runtimeUrl }/invoke`, {
-      name: slug,
-      version,
-      inputs,
-      ...(Object.keys(env).length > 0 ? { env } : {}),
-    });
-  } catch (err) {
-    return failAndRecord('invoke', `Invocation failed: ${ (err as Error).message }`);
-  } finally {
-    await browserInvocation.close();
+  if (safeHookMode) {
+    try {
+      invokeResult = await runtimePost(`${ runtimeUrl }/invoke`, { name: slug, version, inputs }, {
+        signal: options.signal,
+        maxRequestBytes: MAX_SAFE_HOOK_BYTES,
+        maxResponseBytes: MAX_SAFE_HOOK_BYTES,
+        safeErrors: true,
+      });
+      if (!safeRuntimeEnvelopeValidator?.isInvokeResult(invokeResult)) throw new Error('FUNCTION_RUNTIME_FAILURE');
+    } catch {
+      return failAndRecord('invoke', 'Extension hook invocation failed.');
+    }
+  } else {
+    const browserInvocation = new FunctionBrowserInvocation(
+      `direct-${ slug }-${ Date.now() }`,
+      manifest,
+      new FunctionTimeoutParser().parse(spec.timeout),
+      functionBrowserCompositionRoot.capabilities,
+    );
+    try {
+      const browserEnv = await browserInvocation.environment();
+      const env = { ...integrationEnv, ...browserEnv };
+      invokeResult = await runtimePost(`${ runtimeUrl }/invoke`, {
+        name: slug,
+        version,
+        inputs,
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+      });
+    } catch (err) {
+      return failAndRecord('invoke', `Invocation failed: ${ (err as Error).message }`);
+    } finally {
+      await browserInvocation.close();
+    }
   }
 
   const durationMs: number = invokeResult.duration_ms ?? 0;
@@ -303,28 +339,37 @@ export async function runFunctionStructured(input: { slug: string; inputs?: Reco
   lines.push('');
 
   // ── 7. Format outputs ──
-  lines.push('Outputs:');
-  if (Object.keys(outputs).length === 0) {
-    lines.push('  (none returned)');
-  } else {
-    for (const [key, val] of Object.entries(outputs)) {
-      const valStr = typeof val === 'string' ? `"${ val }"` : JSON.stringify(val);
-      lines.push(`  ${ key }: ${ valStr }`);
+  if (!safeHookMode) {
+    lines.push('Outputs:');
+    if (Object.keys(outputs).length === 0) {
+      lines.push('  (none returned)');
+    } else {
+      for (const [key, val] of Object.entries(outputs)) {
+        const valStr = typeof val === 'string' ? `"${ val }"` : JSON.stringify(val);
+        lines.push(`  ${ key }: ${ valStr }`);
+      }
     }
   }
 
   record.success = true;
-  record.outputs = outputs;
+  if (!safeHookMode) record.outputs = outputs;
   record.durationMs = durationMs;
-  await writeRunHistory(record);
-  if (runtimeContainerPath) {
-    try { await runtimePost(`${ runtimeUrl }/unload`, { name: slug, version }) } catch (err) {
+  if (!safeHookMode) await writeRunHistory(record);
+  if (safeHookMode) {
+    await cleanupHookRuntime();
+  } else if (runtimeContainerPath) {
+    try {
+      await runtimePost(
+        `${ runtimeUrl }/unload`,
+        { name: slug, version },
+      );
+    } catch (err) {
       console.warn(`[function_run] Runtime unload failed for temporary function ${ slug }:`, err);
     }
   }
   await cleanupMaterialized();
 
-  return { successBoolean: true, responseString: lines.join('\n'), outputs };
+  return { successBoolean: true, responseString: safeHookMode ? '' : lines.join('\n'), outputs };
 }
 
 async function writeRunHistory(record: RunRecord): Promise<void> {
