@@ -4,7 +4,7 @@
 
 import { EventEmitter } from 'node:events';
 
-import { clipboard, WebContentsView } from 'electron';
+import { clipboard, session, WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -29,10 +29,12 @@ vi.mock('@pkg/window', async(importOriginal) => ({
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
+  const BrowserWindow = { fromWebContents: () => null, getFocusedWindow: () => null };
   return {
-    default: { app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow: { fromWebContents: () => null } },
+    default: { app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow },
     app,
-    BrowserWindow: { fromWebContents: () => null },
+    BrowserWindow,
+    session: { fromPartition: vi.fn() },
     WebContentsView: vi.fn(),
     clipboard: { writeText: vi.fn() },
   };
@@ -45,6 +47,10 @@ import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
 import { CredentialFilledWindowProtection } from '../main/browserTabs/CredentialFilledWindowProtection';
 import { CredentialFilledDocumentGuard } from '../main/browserTabs/CredentialFilledDocumentGuard';
+import { markSyntheticInput } from '../main/browserTabs/syntheticInput';
+import { TabCaller } from '../main/browserTabs/TabCaller';
+import { tabRegistry } from '../main/browserTabs/TabRegistry';
+import { ChromeApiService } from '../main/chromeApi/ChromeApiService';
 import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
@@ -1180,6 +1186,104 @@ describe('parked agent viewport and drawable bounds together', () => {
       expect(edge.rect).toEqual({ x: 0, y: 0, ...phone });
     } finally {
       manager.beginShutdown();
+    }
+  });
+});
+
+describe('foreground authority for visible browser tabs', () => {
+  function setup() {
+    const owner = ownerWindow(142) as unknown as Electron.BrowserWindow;
+    const browserSession = {
+      webRequest: {
+        onBeforeSendHeaders: vi.fn(), onHeadersReceived: vi.fn(), onSendHeaders: vi.fn(),
+        onCompleted: vi.fn(), onErrorOccurred: vi.fn(),
+      },
+      getUserAgent: () => 'Chrome/140.0', setUserAgent: vi.fn(),
+      cookies: { on: vi.fn(), flushStore: async() => {} }, on: vi.fn(),
+      setPermissionCheckHandler: vi.fn(), setPermissionRequestHandler: vi.fn(),
+    } as unknown as Electron.Session;
+    vi.mocked(session.fromPartition).mockReturnValue(browserSession);
+    const manager = BrowserTabViewManager.getInstance();
+
+    function nextView() {
+      const edge = new CaptureEdge();
+      const setWindowOpenHandler = vi.fn<(handler: (details: Electron.HandlerDetails) => Electron.WindowOpenHandlerResponse) => void>();
+      const webContents = {
+        ...edge.contents, session: browserSession, ipc: new EventEmitter(), setWindowOpenHandler,
+        loadURL: async() => {}, getTitle: () => '', isLoading: () => false,
+      } as unknown as Electron.WebContents;
+      vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
+      return { webContents, openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
+        url: 'https://login.example.test/', disposition: 'new-window', features: 'width=500,height=600',
+      } as Electron.HandlerDetails) };
+    }
+
+    function cleanup() {
+      for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
+      vi.mocked(session.fromPartition).mockReset();
+    }
+    return { manager, owner, nextView, cleanup };
+  }
+
+  it('denies popups from parked tabs or synthetic input, but allows a native popup after human selection', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    try {
+      const { openPopup, webContents } = nextView();
+      const caller = new TabCaller('background-worker');
+      const { assetId } = tabRegistry.open({ assetId: 'popup-tab', url: 'https://example.test', ownerWindow: owner, caller });
+
+      expect(manager.getFocusedTab(owner)).toBeNull();
+      expect(openPopup()).toEqual({ action: 'deny' });
+      tabRegistry.setActive(assetId);
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
+      markSyntheticInput(webContents);
+      expect(openPopup()).toEqual({ action: 'deny' });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('keeps Chrome API create and update in sync without letting a background caller change focus', async() => {
+    const { manager, owner, nextView, cleanup } = setup();
+    const chrome = ChromeApiService.getInstance(manager);
+    // Supply the native window without bootstrapping Desktop's window registry.
+    const ownerLookup = vi.spyOn(chrome as any, 'ownerWindow').mockReturnValue(owner);
+    const background = new TabCaller('background-worker');
+    try {
+      nextView();
+      const human = await chrome.tabs.create({ url: 'https://human.test', active: true });
+      expect(human.active).toBe(true);
+      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
+      expect(manager.getFocusedTab(owner)).toBe(human.id);
+
+      nextView();
+      const agent = await chrome.tabs.create({ url: 'https://agent.test', active: true }, background);
+      expect(agent.active).toBe(false);
+      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
+      expect(manager.getFocusedTab(owner)).toBe(human.id);
+
+      expect((await chrome.tabs.update(agent.id, { active: true }, background))?.active).toBe(false);
+      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
+      expect(manager.getFocusedTab(owner)).toBe(human.id);
+
+      expect((await chrome.tabs.update(agent.id, { active: true }))?.active).toBe(true);
+      expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
+      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+
+      // The worker owns this tab, but still can't clear it after UI selection.
+      await chrome.tabs.update(agent.id, { active: false }, background);
+      expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
+      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+
+      await chrome.tabs.update(human.id, { active: true });
+      const foreground = new TabCaller(background.threadId, undefined, true);
+      expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(true);
+      expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
+      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+    } finally {
+      ownerLookup.mockRestore();
+      cleanup();
     }
   });
 });

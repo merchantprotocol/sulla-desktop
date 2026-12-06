@@ -374,7 +374,7 @@ export class BrowserTabViewManager {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
-  createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow: Electron.BrowserWindow | null = this.activeAgentWindow(), viewport?: AgentViewport, backgroundOnly = false): void {
+  createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow: Electron.BrowserWindow | null = this.activeAgentWindow(), viewport?: AgentViewport): void {
     // Idempotent: if the view already exists, just navigate (if URL changed)
     // and cache the new bounds. Actual attach/visibility state is driven
     // exclusively by `focusedTabId` via reconcileVisibility.
@@ -458,7 +458,7 @@ export class BrowserTabViewManager {
       .attach(view.webContents, tabId);
 
     // Wire up event listeners that forward state to the renderer
-    this.attachListeners(tabId, view, backgroundOnly);
+    this.attachListeners(tabId, view);
     this.trackOwnerWindow(mainWindow);
     for (const listener of this.viewCreatedListeners) {
       try {
@@ -1683,18 +1683,18 @@ export class BrowserTabViewManager {
     popup.once('ready-to-show', () => popup.focus());
   }
 
-  private attachListeners(tabId: string, view: WebContentsView, backgroundOnly: boolean): void {
+  private attachListeners(tabId: string, view: WebContentsView): void {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
     const credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc);
 
-    // A parked page can run script or receive synthetic clicks, but it
-    // must not route window.open/target=_blank into foreground UI.
+    // Parked pages and synthetic clicks must not open foreground UI.
+    // A tab the human selects follows the normal popup policy.
     const openWindow = this.buildWindowOpenHandler(credentialGuard);
     wc.setWindowOpenHandler(details => {
       const owner = currentOwner();
-      if (backgroundOnly || !owner || this.focusedFor(owner) !== tabId) return { action: 'deny' };
+      if (!owner || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc)) return { action: 'deny' };
       return openWindow(details);
     });
 
