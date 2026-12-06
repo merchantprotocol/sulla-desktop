@@ -1922,7 +1922,9 @@ describe('agent website login review fixes, round 2 (#3246)', () => {
     expect(otherSet.successBoolean).toBe(false);
     const missing = await setActiveAs(OTHER_AGENT_ID, 'missing-login');
     expect(otherSet.responseString.replace(agentAccountId, 'missing-login')).toBe(missing.responseString);
-    expect(otherSet.responseString).toContain('human-shared');
+    // B-01: a human-linked login is offered by fixed label and origin, never by its linked id.
+    expect(otherSet.responseString).toContain('Saved login: https://shared.example.test');
+    expect(otherSet.responseString).not.toContain('human-shared');
     // Even the creator can't make its own login everyone's default.
     const creatorSet = await setActiveAs(CREATOR_AGENT_ID, agentAccountId);
     expect(creatorSet.successBoolean).toBe(false);
