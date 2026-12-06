@@ -42,6 +42,16 @@ export class JobTaskLocator extends Service {
     return undefined;
   }
 
+  /** Reads the exact persisted owner rather than substituting a newer hot-cache snapshot. */
+  async findPersistedTaskByThread(threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined> {
+    if (!threadId) return undefined;
+    await this.recovery.ensureHydrated();
+    const persisted = await this.repository.findByTaskThread(threadId);
+    if (!persisted) return undefined;
+    const taskIndex = persisted.tasks.findIndex(task => task?.threadId === threadId);
+    return taskIndex >= 0 ? { job: persisted, taskIndex } : undefined;
+  }
+
   private findCachedTaskByThread(threadId: string): { job: AgentJob; taskIndex: number } | undefined {
     let found: { job: AgentJob; taskIndex: number } | undefined;
     for (const job of this.runtime.jobs.values()) {

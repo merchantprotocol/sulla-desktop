@@ -10,6 +10,13 @@ import { resultTracking, type ResultActivityRecord } from '../../../shared/agent
 import { AgentJob as AgentJobModel } from '../Models/AgentJob';
 import type { AgentJob, AgentJobResult, AgentJobTask, OrphanedChildNotice } from '../../tools/agents/jobRegistry';
 
+export interface PersistedAgentJobLineage {
+  parentChannel: string | null;
+  parentThreadId: string | null;
+  parentJobId: string | null;
+  parentTaskIndex: number | null;
+}
+
 const JOB_SELECT_COLUMNS = `job_id, status, created_at, finished_at, task_count, results, tasks, error,
   parent_channel, parent_thread_id, parent_agent_id, visibility, parent_job_id, parent_task_index,
   project_task_ids, completion_delivered_at, waiting_on_children, restart_resume_count, dismissed_at,
@@ -535,6 +542,19 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
       FROM agent_job_tasks t JOIN agent_jobs j ON j.job_id = t.job_id
       WHERE t.thread_id = $1 ORDER BY j.created_at DESC LIMIT 1`, [threadId]);
     return row ? this.map(row) : undefined;
+  }
+
+  /** Reads the normalized persisted parent-task relationship, bypassing hot-cache snapshots. */
+  async parentLineage(jobId: string): Promise<PersistedAgentJobLineage | undefined> {
+    const row = await this.connection.first(`SELECT parent_channel, parent_thread_id, parent_job_id, parent_task_index
+      FROM agent_jobs WHERE job_id = $1`, [jobId]);
+    if (!row) return undefined;
+    return {
+      parentChannel: row.parent_channel ?? null,
+      parentThreadId: row.parent_thread_id ?? null,
+      parentJobId: row.parent_job_id ?? null,
+      parentTaskIndex: row.parent_task_index == null ? null : Number(row.parent_task_index),
+    };
   }
 
   async fail(jobId: string, error: string, tasks: AgentJobTask[]): Promise<void> {

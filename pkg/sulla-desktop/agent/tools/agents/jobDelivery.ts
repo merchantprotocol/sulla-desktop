@@ -12,15 +12,25 @@
 
 import { getWebSocketClientService } from '../../services/WebSocketClientService';
 import { enqueueAgentCompletion, type AgentTerminalNotice } from '../../services/AgentCompletionInbox';
-import { OrphanedChildResultService, type OrphanedChildJobStore } from '../../services/OrphanedChildResultService';
+import type { PendingCompletion } from '../../app/Services/AgentCompletionInboxService';
+import { OrphanedChildResultService, type OrphanedChildCapture, type OrphanedChildJobStore, type OrphanedTerminalManager } from '../../services/OrphanedChildResultService';
 import { OrphanedChildRerouter } from '../../services/OrphanedChildRerouter';
 import { contractResultOutput, contractReturnStatus, normalizeContract } from './contract';
 import { AgentResultCardBuilder, subconsciousResultModel } from '../../services/agentResults/AgentResultCardBuilder';
-import type { AcceptedCompletionRoute } from '../../app/Services/AgentCompletionRecoveryService';
 
 import type { AgentResultCardData } from '../../../shared/agentResults/AgentResultCard';
 
 import type { AgentJob, AgentJobResult, AgentJobTask } from './jobRegistry';
+
+interface AcceptedCompletionRoute {
+  channel: string;
+  threadId: string;
+  completion: PendingCompletion;
+}
+
+interface AcceptedCompletionQueue {
+  enqueue(channel: string, threadId: string, completion: PendingCompletion): boolean;
+}
 
 /** A returned contract as the job result the parent reads. */
 export function returnedJobResult(task: AgentJobTask, label: string, threadId: string): AgentJobResult {
@@ -175,7 +185,11 @@ export class JobCompletionDelivery {
   private readonly orphanedChildResults: OrphanedChildResultService;
   private readonly orphanedChildRerouter: OrphanedChildRerouter;
 
-  constructor(jobs: OrphanedChildJobStore, private readonly cards = new AgentResultCardBuilder(subconsciousResultModel)) {
+  constructor(
+    jobs: OrphanedChildJobStore,
+    private readonly cards = new AgentResultCardBuilder(subconsciousResultModel),
+    private readonly completionQueue: AcceptedCompletionQueue = { enqueue: enqueueAgentCompletion },
+  ) {
     this.orphanedChildResults = new OrphanedChildResultService(jobs);
     this.orphanedChildRerouter = new OrphanedChildRerouter();
   }
@@ -208,23 +222,23 @@ export class JobCompletionDelivery {
     // Intentional stops are audit state, not completions. Never notify or wake
     // the parent; the repository marks them consumed before runtime abort.
     if (terminal?.status === 'stopped' && terminal.stoppedBy) return true;
-    const orphan = await this.orphanedChildResults.capture(job, deliveryResults, taskIndex);
-    if (orphan) {
-      if (orphan.duplicate || !orphan.route) return true;
-      const orphanResults = this.orphanedChildRerouter.results(orphan, deliveryResults);
-      const orphanReason = `orphaned child result: job ${ job.jobId } settled after its manager became ${ orphan.notice.managerStatus }`;
-      return wakeParentGraph(orphan.route.channel, orphan.route.threadId, job.jobId, orphanResults, orphanReason, taskIndex, terminal, {
+    const routing = await this.orphanedChildResults.resolve(job, deliveryResults, taskIndex);
+    if (routing.kind === 'unavailable') return false;
+    if (routing.capture) {
+      const orphanResults = this.orphanedChildRerouter.results(routing.capture, deliveryResults);
+      const orphanReason = this.orphanFailureReason(job, routing.capture);
+      return wakeParentGraph(routing.route.channel, routing.route.threadId, job.jobId, orphanResults, orphanReason, taskIndex, terminal, {
         acceptedResult: isAcceptedReturn,
         queuedAtMs: task?.returnedAt,
       });
     }
-    const channel = job.parentChannel || 'sulla-desktop';
+    const { channel, threadId } = routing.route;
     // Bounded (a few seconds at most) and never fatal: a plain card is the fallback.
     const card = deliveryResults.length && !deliveryFailureReason
       ? await this.cards.build(job, deliveryResults, taskIndex).catch(() => undefined)
       : undefined;
-    await emitProactiveCompletion(channel, job.jobId, deliveryResults, deliveryFailureReason, job.parentThreadId, terminal, card);
-    return wakeParentGraph(channel, job.parentThreadId, job.jobId, deliveryResults, deliveryFailureReason, taskIndex, terminal, {
+    await emitProactiveCompletion(channel, job.jobId, deliveryResults, deliveryFailureReason, threadId, terminal, card);
+    return wakeParentGraph(channel, threadId, job.jobId, deliveryResults, deliveryFailureReason, taskIndex, terminal, {
       acceptedResult: isAcceptedReturn,
       queuedAtMs: task?.returnedAt,
     });
@@ -238,8 +252,7 @@ export class JobCompletionDelivery {
   async deliverAccepted(job: AgentJob, taskIndex: number): Promise<boolean> {
     const route = await this.routeAccepted(job, taskIndex);
     if (!route) return false;
-    if (route.duplicate) return true;
-    return enqueueAgentCompletion(route.channel, route.threadId, route.completion);
+    return this.completionQueue.enqueue(route.channel, route.threadId, route.completion);
   }
 
   /** Resolves the durable accepted result to its live recipient for recovery and first delivery. */
@@ -252,38 +265,31 @@ export class JobCompletionDelivery {
     // still need the same terminal-manager routing as ordinary completions.
     // Otherwise an already-finished manager receives the result instead of
     // its live ancestor, and later settlement is suppressed by inbox dedupe.
-    const orphan = await this.orphanedChildResults.capture(job, [result], taskIndex);
-    if (orphan) {
-      if (!orphan.route) return undefined;
-      const orphanResults = this.orphanedChildRerouter.results(orphan, [result]);
-      const orphanReason = `orphaned child result: job ${ job.jobId } settled after its manager became ${ orphan.notice.managerStatus }`;
-      return {
-        channel: orphan.route.channel,
-        threadId: orphan.route.threadId,
-        duplicate: orphan.duplicate,
-        completion: {
-          jobId: job.jobId,
-          taskIndex,
-          results: orphanResults,
-          failureReason: orphanReason,
-          acceptedResult: true,
-          queuedAtMs: task.returnedAt,
-        },
-      };
-    }
-
-    if (!job.parentThreadId) return undefined;
+    const routing = await this.orphanedChildResults.resolve(job, [result], taskIndex);
+    if (routing.kind === 'unavailable') return undefined;
     return {
-      channel: job.parentChannel || 'sulla-desktop',
-      threadId: job.parentThreadId,
+      channel: routing.route.channel,
+      threadId: routing.route.threadId,
       completion: {
         jobId: job.jobId,
         taskIndex,
-        results: [result],
+        results: routing.capture ? this.orphanedChildRerouter.results(routing.capture, [result]) : [result],
+        ...(routing.capture ? { failureReason: this.orphanFailureReason(job, routing.capture) } : {}),
         acceptedResult: true,
         queuedAtMs: task.returnedAt,
       },
     };
+  }
+
+  private orphanFailureReason(job: AgentJob, capture: OrphanedChildCapture): string {
+    const managers: OrphanedTerminalManager[] = capture.terminalManagers?.length ? capture.terminalManagers : [{
+      job: capture.manager,
+      taskIndex: capture.managerTaskIndex,
+      jobStatus: capture.manager.status,
+      taskStatus: capture.notice.managerTaskStatus ?? 'error',
+    }];
+    const path = managers.map(manager => `${ manager.job.jobId }#${ manager.taskIndex } (${ manager.jobStatus}/${ manager.taskStatus })`).join(' -> ');
+    return `orphaned child result: job ${ job.jobId } routed past terminal manager path ${ path }`;
   }
 }
 

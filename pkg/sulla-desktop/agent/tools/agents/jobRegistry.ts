@@ -166,7 +166,10 @@ export interface OrphanedChildNotice {
   childJobId: string;
   taskIndex: number;
   managerThreadId: string;
-  managerStatus: 'completed' | 'failed' | 'stopped';
+  /** Terminal status of the manager job, or its owning task when siblings keep the job live. */
+  managerStatus: AgentJob['status'] | AgentJobTaskStatus;
+  managerJobStatus?: AgentJob['status'];
+  managerTaskStatus?: AgentJobTaskStatus;
   results: AgentJobResult[];
   recordedAt: number;
 }
