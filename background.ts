@@ -47,6 +47,8 @@ import { registerMoreMenuIpc } from '@pkg/main/moreMenuWindow';
 import { registerTabContextMenuIpc } from '@pkg/main/tabContextMenuWindow';
 import { registerModeRailTooltipIpc } from '@pkg/main/modeRailTooltipWindow';
 import { registerTeleprompterIpc } from '@pkg/main/teleprompterWindow';
+import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
+import { CaptureStudioDisplayMediaPolicy } from '@pkg/main/CaptureStudioDisplayMediaPolicy';
 import { registerCaptureStudioRpc } from '@pkg/main/captureStudioRpc';
 import { registerTeleprompterTrackingIpc } from '@pkg/main/teleprompterTracking';
 import { agentWindowFromSender, isTrustedStartupSender } from '@pkg/window/agentWindowTrust';
@@ -556,17 +558,7 @@ Electron.app.whenReady().then(() => {
 
   // Allow getDisplayMedia() in renderer for system audio capture (multi-channel meetings).
   // Without this handler, getDisplayMedia() silently fails in Electron.
-  session.setDisplayMediaRequestHandler(async(_request, callback) => {
-    // We need a screen source to satisfy Electron even though we only want audio.
-    // Pick the first available screen source.
-    const sources = await Electron.desktopCapturer.getSources({ types: ['screen'] });
-    if (sources.length > 0) {
-      callback({ video: sources[0], audio: 'loopback', enableLocalEcho: false });
-    } else {
-      // No screen source available — deny the request
-      callback({});
-    }
-  });
+  new CaptureStudioDisplayMediaPolicy(Electron.desktopCapturer, new CredentialFilledBrowserSurfaces()).register(session);
 });
 
 /// /////////////////////////////////////////////////////////////////////////////

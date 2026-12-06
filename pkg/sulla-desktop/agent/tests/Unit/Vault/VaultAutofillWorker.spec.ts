@@ -11,7 +11,7 @@ vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
 // This suite covers vault policy/fill behavior; caller-scoped tab access is exercised with the real registry in VaultAutofillTabAccess.spec.ts.
-vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn() } }));
+vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn(), updateMeta: vi.fn() } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
 
@@ -20,6 +20,7 @@ import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
 import { integrationsToolManifests } from '../../../tools/integrations/manifests';
 import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
+import { CredentialCaptureGate } from '../../../../main/browserTabs/CredentialCaptureGate';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
 import { AgentWebsiteLoginTestFixtureBuilder } from '../../Support/Vault/AgentWebsiteLoginTestFixture';
@@ -234,7 +235,7 @@ describe('VaultAutofillWorker', () => {
   });
 
   // risk: sign-in and credential egress
-  it('fills with autofill access and returns only filled, safe account name, and origin', async() => {
+  it('fills with autofill access and tells the caller how to continue in a restricted tab', async() => {
     const { worker, tabs, broker } = createWorker();
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test/' });
@@ -242,6 +243,7 @@ describe('VaultAutofillWorker', () => {
     expect(result.successBoolean).toBe(true);
     expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
     expect(result.responseString).toContain('filled=true');
+    expect(result.responseString).toMatch(/restricted.*Continue.*new tab/);
     expect(result.responseString).not.toContain(username);
     expect(result.responseString).not.toContain(password);
     const logOutput = JSON.stringify([loggingMock.log.mock.calls, loggingMock.warn.mock.calls, loggingMock.error.mock.calls]);
@@ -527,6 +529,22 @@ describe('VaultAutofillWorker', () => {
       expect(JSON.stringify(result)).not.toContain(password);
     }
     expect(tabs.filledFields).toEqual({ username: '', password: '' });
+  });
+
+  it('tells the agent to finish the active recording without naming the page or account', async() => {
+    const { worker, tabs } = createWorker();
+    const gate = CredentialCaptureGate.processWide();
+    const recording = {};
+    gate.setRecording(recording, true);
+    try {
+      const result = await worker.invokeAs({ assetId: 'tab-one', account_id: 'account-17' });
+      expect(result.success).toBe(false);
+      expect(result.result).toMatchObject({ filled: false, reason: 'screen_recording_active' });
+      expect(result.error).toBe('A screen recording is active. Finish it before filling this login. (reason: screen_recording_active)');
+      expect(tabs.scripts).toHaveLength(0);
+    } finally {
+      gate.setRecording(recording, false);
+    }
   });
 
   // risk: sign-in — a successful fill keeps its structured result and adds no error text.

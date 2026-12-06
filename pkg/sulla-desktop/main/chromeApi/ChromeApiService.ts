@@ -32,6 +32,7 @@ import type { CaptureOptions } from '@pkg/main/browserTabs/AgentScreenshotCaptur
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
 import type { TabCaller } from '@pkg/main/browserTabs/TabCaller';
+import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { getBrowserSession } from '@pkg/main/browserTabs/browserSession';
 import Logging from '@pkg/utils/logging';
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
@@ -1024,7 +1025,7 @@ export class ChromeApiService implements ChromeApi {
       this.webNavCompleted.emit({ tabId, url: wc.getURL(), timeStamp: Date.now() });
 
       // Also record in history
-      this.recordHistoryVisit(wc.getURL(), wc.getTitle());
+      this.recordHistoryVisitForTab(wc);
     });
 
     wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
@@ -1320,6 +1321,22 @@ export class ChromeApiService implements ChromeApi {
   };
 
   /** Record a URL visit (called from webNavigation.onCompleted and history.addUrl). */
+  private recordHistoryVisitForTab(wc: Electron.WebContents): void {
+    const guard = CredentialFilledDocumentGuard.forWebContents(wc);
+    if (!guard.isCredentialFillTainted()) {
+      void this.recordHistoryVisit(wc.getURL(), wc.getTitle());
+      return;
+    }
+
+    let origin = '';
+    try {
+      const parsed = new URL(wc.getURL());
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') origin = parsed.origin;
+    } catch { /* opaque and non-web URLs are not useful history entries */ }
+    if (origin) void this.recordHistoryVisit(origin, 'Credential-filled page');
+  }
+
+  /** Store only the taint-safe origin and a fixed title for credential-bearing tabs. */
   private async recordHistoryVisit(url: string, title: string): Promise<void> {
     if (!url || url.startsWith('data:') || url.startsWith('about:')) return;
 

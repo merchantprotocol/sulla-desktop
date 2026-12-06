@@ -11,12 +11,11 @@ import type { BrokerClaims, BrokerIntegrationAccountImportRequest, BrokerOAuthAc
 import { isNativeOAuthIntegration } from '../oauthPolicy.js';
 import { trustedOriginsForIntegration } from '../operationPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from './ClerkAuthority.js';
-import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
+import { IntegrationAccountMetadataReader } from './IntegrationAccountMetadataReader.js';
 
 /**
  * Integration accounts: safe metadata reads, the active-account choice, Desktop-imported and
@@ -26,7 +25,7 @@ import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 export class IntegrationAccountService {
   constructor(
     private readonly host: LocalAuthorityHost,
-    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly metadataReader: IntegrationAccountMetadataReader = new IntegrationAccountMetadataReader(host),
   ) {}
 
   /** Narrow backup-only egress: personal items, fixed field allowlist, and a bound destination. */
@@ -51,21 +50,41 @@ export class IntegrationAccountService {
     callerId: string, token: string | undefined, integrationId: string, accountFilter?: string,
   ): Promise<import('../contracts.js').BrokerIntegrationMetadataResponse> {
     this.host.requireBrokerIdentity(callerId, token);
-    return this.readIntegrationMetadata(integrationId, accountFilter);
+    return this.metadataReader.read(integrationId, accountFilter);
   }
 
-  /** Agent-only Clerk metadata read bound to the verified Desktop context and persisted allow list. */
+  /** Caller-scoped integration metadata read bound to the verified Desktop agent context. */
   async integrationMetadataForAgent(
     callerId: string,
     token: string | undefined,
     claims: BrokerClaims,
     integrationId: string,
-    accountId: string,
+    accountId?: string,
   ): Promise<import('../contracts.js').BrokerIntegrationMetadataResponse> {
     this.host.requireBrokerIdentity(callerId, token);
-    if (integrationId !== 'clerk' || accountId !== 'default') {
-      throw new LocalVaultError('invalid_operation', 400, 'Agent metadata is available only for the Clerk default account.');
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
+        (accountId !== undefined && (typeof accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)))) {
+      throw new LocalVaultError('invalid_operation', 400, 'Agent metadata reference is invalid.');
     }
+    // Agent-scoped discovery is limited to the two surfaces that authorize per agent inside
+    // Vault: Clerk's default account and website logins. Other integrations stay settings-only.
+    if (!(integrationId === 'clerk' && accountId === 'default') && integrationId !== 'website') {
+      throw new LocalVaultError('invalid_operation', 400, 'Agent metadata is available only for the Clerk default account and website logins.');
+    }
+    const rawScope = claims?.credential_scope as unknown;
+    if (!rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope)) {
+      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
+    }
+    const scope = rawScope as BrokerClaims['credential_scope'] | undefined;
+    if (!scope || scope.integration_id !== integrationId ||
+        Object.keys(scope).some(key => key !== 'integration_id' && key !== 'account_id') ||
+        (Object.hasOwn(scope, 'account_id') && (typeof scope.account_id !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(scope.account_id)))) {
+      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
+    }
+    if (scope.account_id && accountId !== undefined && accountId !== scope.account_id) {
+      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
+    }
+    const effectiveAccountId = scope.account_id ?? accountId;
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
     if (claims?.sub !== keys.userId || typeof claims?.agent_id !== 'string' ||
@@ -73,82 +92,7 @@ export class IntegrationAccountService {
       throw new LocalVaultError('invalid_caller_identity', 403, 'Clerk metadata requires verified agent claims for the unlocked principal.');
     }
     this.host.requireGeneration(generation);
-    return this.readIntegrationMetadata(integrationId, accountId, claims.agent_id);
-  }
-
-  private async readIntegrationMetadata(
-    integrationId: string, accountFilter?: string, requestingAgentId?: string,
-  ): Promise<import('../contracts.js').BrokerIntegrationMetadataResponse> {
-    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId)) {
-      throw new LocalVaultError('invalid_operation', 400, 'Integration identifier is invalid');
-    }
-    const keys = this.host.requireKeys();
-    const generation = this.host.generation;
-    const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string }>([keys.userId, integrationId, accountFilter ?? null]);
-    this.host.requireGeneration(generation);
-    const active = await this.host.localStore.findActiveAccount<{ active_account_id: string | null }>(keys.userId, integrationId);
-    this.host.requireGeneration(generation);
-    const availableIds = result.rows.map(item => item.integration_ref.slice(integrationId.length + 1));
-    const configuredActive = active.rows[0]?.active_account_id;
-    const decrypted = await Promise.all(result.rows.map(async item => {
-      const plaintext = JSON.parse(await this.host.openItemText(
-        { version: 1, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key },
-        keys.userKey,
-        { itemId: item.id, ownerId: keys.userId },
-      )) as VaultItemPlaintext;
-      this.host.requireGeneration(generation);
-      return { item, plaintext };
-    }));
-    // Without a chosen default, never fall back to a website login limited to named agents (for
-    // example one an agent saved for itself): every caller of the default would see it as theirs.
-    const fallbackIds = decrypted
-      .filter(({ plaintext }) => !this.restrictedWebsiteLogin(integrationId, plaintext))
-      .map(({ item }) => item.integration_ref.slice(integrationId.length + 1));
-    const activeAccountId = configuredActive && availableIds.includes(configuredActive)
-      ? configuredActive
-      : fallbackIds[0];
-    const accounts = await Promise.all(decrypted.map(async({ item, plaintext }) => {
-      const accountId = item.integration_ref.slice(integrationId.length + 1);
-      const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
-      if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&
-          agentPolicy.agents.length > 0 && !agentPolicy.agents.includes(requestingAgentId)) {
-        throw new LocalVaultError(
-          'clerk_agent_not_allowed', 403,
-          `agent ${ requestingAgentId } is not allowed to use Clerk; SmokeJockey can allow it in Settings → Clerk`,
-        );
-      }
-      const sourceProperties = plaintext.integration?.properties ?? {};
-      const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
-      const explicitStatus = properties.connection_status?.toLowerCase();
-      const hasCredential = Object.entries(sourceProperties)
-        .some(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0);
-      const credentialRequired = Object.keys(sourceProperties).some(name => CREDENTIAL_PROPERTY_PATTERN.test(name));
-      return {
-        accountId,
-        label: properties.account_label || accountId,
-        connected: explicitStatus ? ['connected', 'true'].includes(explicitStatus) : hasCredential,
-        credentialRequired,
-        active: accountId === activeAccountId,
-        revision: item.revision,
-        properties,
-        ...(integrationId === 'clerk' && !requestingAgentId
-          ? {
-          allowedAgentIds: Array.isArray(item.agent_policy?.agents)
-            ? item.agent_policy.agents.filter((agentId): agentId is string => typeof agentId === 'string')
-            : [],
-          }
-          : {}),
-      };
-    }));
-    this.host.requireGeneration(generation);
-    return { integrationId, activeAccountId, accounts };
-  }
-
-  /** A website login whose agents property names specific agents (or is malformed, so fails closed). */
-  private restrictedWebsiteLogin(integrationId: string, plaintext: VaultItemPlaintext): boolean {
-    if (integrationId !== 'website') return false;
-    const allowList = this.websiteLoginMetadata.agentAllowListFrom(plaintext.integration?.properties?.agents);
-    return allowList === null || (Array.isArray(allowList) && allowList.length > 0);
+    return this.metadataReader.read(integrationId, effectiveAccountId, claims.agent_id, scope);
   }
 
   async setActiveIntegrationAccount(
@@ -210,7 +154,7 @@ export class IntegrationAccountService {
         this.host.requireGeneration(generation);
       }));
     }
-    return this.readIntegrationMetadata(integrationId, accountId);
+    return this.metadataReader.read(integrationId, accountId);
   }
 
   /** Trusted Desktop handoff for credentials collected by first-run and Connect UI. */
@@ -362,6 +306,6 @@ export class IntegrationAccountService {
     }
     await persist();
     this.host.requireGeneration(generation);
-    return this.readIntegrationMetadata(integrationId, accountId);
+    return this.metadataReader.read(integrationId, accountId);
   }
 }

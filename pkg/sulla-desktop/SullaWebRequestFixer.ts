@@ -7,6 +7,8 @@ import { EventEmitter } from 'events';
 
 import type { Session } from 'electron';
 
+import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
+
 // ---------------------------------------------------------------------------
 // Typed webRequest event names emitted by SullaWebRequestFixer
 // ---------------------------------------------------------------------------
@@ -75,7 +77,6 @@ export function redactWebRequestEvent(event: SullaWebRequestLogEvent): SullaWebR
 }
 
 export class SullaWebRequestFixer extends EventEmitter {
-  private writeEvent: (event: SullaWebRequestLogEvent) => void;
   /**
    * Per-request logging is a debugging aid, OFF by default. When it was always
    * on it wrote 4-6 synchronous log lines per request from every tab (94% of
@@ -83,14 +84,35 @@ export class SullaWebRequestFixer extends EventEmitter {
    * and Set-Cookie values. Enable with SULLA_DEBUG_WEBREQUEST=1; even then
    * events are redacted (see redactWebRequestEvent).
    */
-  private static readonly LOGGING_ENABLED = process.env.SULLA_DEBUG_WEBREQUEST === '1';
   private static readonly CONNECTIVITY_PROBE_URL_PREFIX = 'https://www.gstatic.com/generate_204';
 
-  constructor(writeSullaWebRequestEvent: (event: SullaWebRequestLogEvent) => void) {
+  constructor(
+    private readonly writeSullaWebRequestEvent: (event: SullaWebRequestLogEvent) => void,
+    private readonly surfaces = new CredentialFilledBrowserSurfaces(),
+    private readonly debugLogging = process.env.SULLA_DEBUG_WEBREQUEST === '1',
+  ) {
     super();
-    this.writeEvent = SullaWebRequestFixer.LOGGING_ENABLED
-      ? event => writeSullaWebRequestEvent(redactWebRequestEvent(event))
-      : () => {};
+  }
+
+  private writeEvent(event: SullaWebRequestLogEvent, details?: { webContentsId?: number }): void {
+    if (!this.debugLogging) return;
+    const privacy = details ? this.surfaces.requestPrivacy(details) : 'ordinary';
+    if (privacy === 'credential_filled') {
+      const status = event.statusCode;
+      this.writeSullaWebRequestEvent({
+        direction: 'credential_filled_request',
+        ...(typeof status === 'number' && Number.isFinite(status) ? { statusCode: status } : {}),
+      });
+    } else if (privacy === 'unattributed') {
+      this.writeSullaWebRequestEvent({ direction: 'unattributed_request', payload: { count: 1 } });
+    } else {
+      this.writeSullaWebRequestEvent(redactWebRequestEvent(event));
+    }
+  }
+
+  private emitRequest(event: keyof WebRequestEventMap, details: { webContentsId?: number; url?: string }): void {
+    // The same events feed browser/monitor_network and renderer webRequest IPC.
+    if (this.surfaces.requestPrivacy(details) === 'ordinary') this.emit(event, details);
   }
 
   private getUrlInfo(url: string): UrlInfo {
@@ -114,7 +136,7 @@ export class SullaWebRequestFixer extends EventEmitter {
 
     // ==================== onHeadersReceived ====================
     session.webRequest.onHeadersReceived((details, callback) => {
-      this.emit('headersReceived', details);
+      this.emitRequest('headersReceived', details);
 
       // Skip header rewriting for app:// and x-sulla-extension:// protocol responses —
       // Electron.protocol.handle responses don't support header modification and
@@ -174,7 +196,7 @@ export class SullaWebRequestFixer extends EventEmitter {
           statusCode:   details.statusCode,
           resourceType: details.resourceType,
           payload:      { requestId: details.id, responseHeaders: headers },
-        });
+        }, details);
       }
       callback({ responseHeaders: headers });
     });
@@ -194,7 +216,7 @@ export class SullaWebRequestFixer extends EventEmitter {
         callbackInvoked = true;
         originalCallback(response);
       };
-      this.emit('beforeSendHeaders', details);
+      this.emitRequest('beforeSendHeaders', details);
 
       if (details.url.startsWith('app://') || details.url.startsWith('x-sulla-extension://')) {
         callback({ requestHeaders: details.requestHeaders });
@@ -233,7 +255,7 @@ export class SullaWebRequestFixer extends EventEmitter {
             method:       details.method,
             resourceType: details.resourceType,
             payload:      { requestId: details.id, requestHeaders: details.requestHeaders },
-          });
+          }, details);
         }
 
         callback({ requestHeaders: details.requestHeaders });
@@ -244,7 +266,7 @@ export class SullaWebRequestFixer extends EventEmitter {
 
     // ==================== onSendHeaders ====================
     session.webRequest.onSendHeaders((details) => {
-      this.emit('sendHeaders', details);
+      this.emitRequest('sendHeaders', details);
       if (this.shouldLogRequest(details.url)) {
         const hasCookie = !!details.requestHeaders['Cookie'] || !!details.requestHeaders['cookie'];
         const cookiePreview = hasCookie
@@ -257,13 +279,13 @@ export class SullaWebRequestFixer extends EventEmitter {
           method:       details.method,
           resourceType: details.resourceType,
           payload:      { requestId: details.id, hasCookieHeader: hasCookie, cookiePreview },
-        });
+        }, details);
       }
     });
 
     // ==================== onCompleted ====================
     session.webRequest.onCompleted((details) => {
-      this.emit('completed', details);
+      this.emitRequest('completed', details);
       if (this.shouldLogRequest(details.url)) {
         this.writeEvent({
           direction:    'request_complete',
@@ -276,13 +298,13 @@ export class SullaWebRequestFixer extends EventEmitter {
             fromCache:  details.fromCache,
             statusLine: details.statusLine,
           },
-        });
+        }, details);
       }
     });
 
     // ==================== onErrorOccurred ====================
     session.webRequest.onErrorOccurred((details) => {
-      this.emit('errorOccurred', details);
+      this.emitRequest('errorOccurred', details);
       if (this.shouldLogRequest(details.url)) {
         this.writeEvent({
           direction:    'request_error',
@@ -290,11 +312,11 @@ export class SullaWebRequestFixer extends EventEmitter {
           method:       details.method,
           resourceType: details.resourceType,
           payload:      { requestId: details.id, error: details.error },
-        });
+        }, details);
       }
     });
 
-    if (SullaWebRequestFixer.LOGGING_ENABLED) {
+    if (this.debugLogging) {
       console.log('✅ SullaWebRequestFixer fully attached');
     }
   }
@@ -321,7 +343,7 @@ export class SullaWebRequestFixer extends EventEmitter {
       statusCode:   details.statusCode,
       resourceType: details.resourceType,
       payload:      { requestId: details.id, session: 'defaultSession', cookieRewritePhase: 'before', originalSetCookie: originalCookies },
-    });
+    }, details);
 
     const isLocalHttp = this.isLocalhostHttp(urlInfo);
 
@@ -361,14 +383,11 @@ export class SullaWebRequestFixer extends EventEmitter {
         cookieRewritePhase: 'after',
         rewrittenSetCookie: rewrittenCookies,
       },
-    });
+    }, details);
   }
 
-  /**
-   *
-   */
   private shouldLogRequest(url: string): boolean {
-    if (!SullaWebRequestFixer.LOGGING_ENABLED) return false;
+    if (!this.debugLogging) return false;
     if (url.startsWith(SullaWebRequestFixer.CONNECTIVITY_PROBE_URL_PREFIX)) {
       return false;
     }

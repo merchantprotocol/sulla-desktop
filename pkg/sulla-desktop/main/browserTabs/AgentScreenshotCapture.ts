@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { WebContents } from 'electron';
 
+import { CREDENTIAL_SCREENSHOT_REFUSAL, CredentialFilledDocumentGuard } from './CredentialFilledDocumentGuard';
+
 import type { AgentViewport } from './AgentViewportPolicy';
 
 export interface CaptureOptions {
@@ -67,7 +69,20 @@ export class AgentScreenshotCapture {
     const scale = options.scale ?? 1;
     if (scale !== 1 && scale !== 2) throw new Error('scale must be 1 or 2');
     return this.serialize(wc, async() => {
-      const placement = begin(options.viewport);
+      const guard = CredentialFilledDocumentGuard.forWebContents(wc);
+      const assertUntainted = () => {
+        if (guard.isCredentialFillTainted()) throw new Error(CREDENTIAL_SCREENSHOT_REFUSAL);
+      };
+      assertUntainted();
+      const original = begin(options.viewport);
+      const placement: CapturePlacement = {
+        ...original,
+        assertCurrent: () => {
+          assertUntainted();
+          original.assertCurrent();
+        },
+        release: () => original.release(),
+      };
       try {
         const screenshot = await this.withDebugger(wc, (command, deadline) =>
           this.captureOne(wc, placement, scale, options, command, deadline, overlays));
@@ -75,6 +90,9 @@ export class AgentScreenshotCapture {
         // result if focus won during that final part of the transaction.
         placement.assertCurrent();
         return screenshot;
+      } catch (error) {
+        assertUntainted();
+        throw error;
       } finally {
         placement.release();
       }

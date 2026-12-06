@@ -29,8 +29,14 @@ export class VaultAutofillRefusalText {
       return `Page is not eligible: arbitrary JavaScript has already run in this document, so the saved login was not filled. Reload the page, then retry.`;
     case 'fill_in_progress':
       return 'Busy: another autofill is already running in this tab. Wait for it to finish, then try again.';
+    case 'screen_recording_active':
+      return 'A screen recording is active. Finish it before filling this login.';
     case 'fill_failed':
       return `Fill failed: no login form on the page for ${ site } could be filled.`;
+    case 'incomplete':
+      return `The selected website login is incomplete and cannot be autofilled for ${ site }.`;
+    case 'approval_required':
+      return `This website login requires one-use owner approval before autofill on ${ site }.`;
     case 'vault_locked':
       return 'Vault locked: unlock the vault, then try again.';
     case 'tab_unavailable':

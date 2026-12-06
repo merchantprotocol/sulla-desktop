@@ -19,19 +19,14 @@ import { exec } from 'child_process';
 import { ipcMain, screen } from 'electron';
 import { getCaptureStudioContents } from '@pkg/main/captureStudioRpc';
 
-let trackingActive = false;
-let focusPollInterval: ReturnType<typeof setInterval> | null = null;
-let clickPollInterval: ReturnType<typeof setInterval> | null = null;
-let lastFocusedApp = '';
-let lastFocusedTitle = '';
-const lastMouseButtons = 0;
+import { CredentialFilledBrowserSurfaces } from './browserTabs/CredentialFilledBrowserSurfaces';
 
 /**
  * Get the currently focused window's app name, title, and bounds (macOS).
  */
-function getFocusedWindowInfo(): Promise<{ app: string; title: string; bounds: { x: number; y: number; width: number; height: number } }> {
+function getFocusedWindowInfo(platform: NodeJS.Platform, readTitle: boolean): Promise<{ app: string; title: string; bounds: { x: number; y: number; width: number; height: number } }> {
   return new Promise((resolve) => {
-    if (process.platform !== 'darwin') {
+    if (platform !== 'darwin') {
       resolve({ app: '', title: '', bounds: { x: 0, y: 0, width: 0, height: 0 } });
       return;
     }
@@ -44,7 +39,7 @@ function getFocusedWindowInfo(): Promise<{ app: string; title: string; bounds: {
         set winBounds to {0, 0, 0, 0}
         try
           set frontWindow to front window of frontApp
-          set winTitle to name of frontWindow
+          ${ readTitle ? 'set winTitle to name of frontWindow' : '' }
           set winBounds to {position of frontWindow, size of frontWindow}
         end try
         return appName & "|" & winTitle & "|" & (item 1 of item 1 of winBounds) & "," & (item 2 of item 1 of winBounds) & "," & (item 1 of item 2 of winBounds) & "," & (item 2 of item 2 of winBounds)
@@ -56,10 +51,13 @@ function getFocusedWindowInfo(): Promise<{ app: string; title: string; bounds: {
         resolve({ app: '', title: '', bounds: { x: 0, y: 0, width: 0, height: 0 } });
         return;
       }
-      const parts = stdout.trim().split('|');
-      const app = parts[0] || '';
-      const title = parts[1] || '';
-      const bounds = (parts[2] || '0,0,0,0').split(',').map(Number);
+      const result = stdout.trim();
+      const appEnd = result.indexOf('|');
+      const titleEnd = result.lastIndexOf('|');
+      const app = appEnd === -1 ? '' : result.slice(0, appEnd);
+      const title = readTitle && appEnd < titleEnd ? result.slice(appEnd + 1, titleEnd) : '';
+      // A pipe in the native title must not push title text into the bounds.
+      const bounds = (titleEnd > appEnd ? result.slice(titleEnd + 1) : '').split(',').map(Number);
 
       resolve({
         app,
@@ -70,67 +68,73 @@ function getFocusedWindowInfo(): Promise<{ app: string; title: string; bounds: {
   });
 }
 
-function broadcast(channel: string, data: any): void {
-  getCaptureStudioContents()?.send(channel, data);
+class CaptureStudioTracking {
+  private focusPollInterval: ReturnType<typeof setInterval> | null = null;
+  private clickPollInterval: ReturnType<typeof setInterval> | null = null;
+  private lastFocusedApp = '';
+  private lastFocusedTitle = '';
+
+  constructor(
+    private readonly platform: NodeJS.Platform,
+    private readonly surfaces = new CredentialFilledBrowserSurfaces(),
+  ) {}
+
+  start(): void {
+    if (this.focusPollInterval) return;
+
+    const interval = setInterval(async() => {
+      const revision = this.surfaces.beginRead();
+      const info = await getFocusedWindowInfo(this.platform, revision !== null);
+      if (this.focusPollInterval !== interval) return;
+
+      const showTitle = this.surfaces.canPublish(revision);
+      const title = showTitle ? info.title : 'Protected window';
+      if (!info.app) {
+        if (!showTitle) {
+          this.lastFocusedApp = '';
+          this.lastFocusedTitle = '';
+        }
+        return;
+      }
+      if (info.app !== this.lastFocusedApp || title !== this.lastFocusedTitle) {
+        this.lastFocusedApp = info.app;
+        this.lastFocusedTitle = title;
+        getCaptureStudioContents()?.send('capture-studio:window-focus', { ...info, title });
+      }
+    }, 500);
+    this.focusPollInterval = interval;
+
+    // Electron lacks a global mouse click hook; only poll cursor position.
+    this.clickPollInterval = setInterval(() => {
+      screen.getCursorScreenPoint();
+    }, 100);
+
+    console.log('[CaptureStudioTracking] Started global tracking');
+  }
+
+  stop(): void {
+    if (!this.focusPollInterval) return;
+
+    clearInterval(this.focusPollInterval);
+    if (this.clickPollInterval) clearInterval(this.clickPollInterval);
+    this.focusPollInterval = null;
+    this.clickPollInterval = null;
+    this.lastFocusedApp = '';
+    this.lastFocusedTitle = '';
+
+    console.log('[CaptureStudioTracking] Stopped global tracking');
+  }
 }
 
-function startTracking(): void {
-  if (trackingActive) return;
-  trackingActive = true;
-
-  // Poll for window focus changes every 500ms
-  focusPollInterval = setInterval(async() => {
-    if (!trackingActive) return;
-    const info = await getFocusedWindowInfo();
-    if (info.app && (info.app !== lastFocusedApp || info.title !== lastFocusedTitle)) {
-      lastFocusedApp = info.app;
-      lastFocusedTitle = info.title;
-      broadcast('capture-studio:window-focus', info);
-    }
-  }, 500);
-
-  // Poll for mouse clicks every 50ms by checking cursor position changes
-  // (Electron doesn't have global mouse click hooks, so we detect via
-  // screen.getCursorScreenPoint changes that indicate a click happened)
-  let lastCursorX = 0;
-  let lastCursorY = 0;
-  const stationaryCount = 0;
-
-  clickPollInterval = setInterval(() => {
-    if (!trackingActive) return;
-    const point = screen.getCursorScreenPoint();
-    // We can't directly detect clicks from Electron's main process without
-    // native modules. For now, window focus changes capture the most useful
-    // interaction data. Mouse click detection would require a native addon
-    // (e.g. CGEventTap on macOS) which we can add later.
-    lastCursorX = point.x;
-    lastCursorY = point.y;
-  }, 100);
-
-  console.log('[CaptureStudioTracking] Started global tracking');
-}
-
-function stopTracking(): void {
-  if (!trackingActive) return;
-  trackingActive = false;
-
-  if (focusPollInterval) { clearInterval(focusPollInterval); focusPollInterval = null }
-  if (clickPollInterval) { clearInterval(clickPollInterval); clickPollInterval = null }
-
-  lastFocusedApp = '';
-  lastFocusedTitle = '';
-
-  console.log('[CaptureStudioTracking] Stopped global tracking');
-}
-
-export function registerCaptureStudioTracking(): void {
+export function registerCaptureStudioTracking(platform: NodeJS.Platform = process.platform): void {
+  const tracking = new CaptureStudioTracking(platform);
   ipcMain.handle('capture-studio:start-tracking', () => {
-    startTracking();
+    tracking.start();
     return { ok: true };
   });
 
   ipcMain.handle('capture-studio:stop-tracking', () => {
-    stopTracking();
+    tracking.stop();
     return { ok: true };
   });
 }

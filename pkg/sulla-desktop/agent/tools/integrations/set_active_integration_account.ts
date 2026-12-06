@@ -41,19 +41,31 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
 
       // Verify the account exists among the ones this agent may know about
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
-      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type, { audience: 'agent', agentContext: this.executionContext }), agentId, this.executionContext);
       const account = accounts.find(a => a.account_id === account_id);
 
       if (!account) {
-        const available = accounts.map(a => `${ a.account_id } (${ a.label })`).join(', ');
+        const available = await Promise.all(accounts.map(a => this.websiteAccounts.isHumanWebsiteLogin(account_type, a)
+          ? this.websiteAccounts.humanAccountSummary(service, a, this.executionContext)
+          : `${ a.account_id } (${ a.label })`));
+        // An unknown website ID may be a private legacy handle. Don't echo it.
+        const requested = account_type === 'website' ? 'Website account' : `Account "${ account_id }"`;
         return {
           successBoolean: false,
-          responseString: `Account "${ account_id }" not found for integration "${ account_type }". Available accounts: ${ available || 'none' }`,
+          responseString: `${ requested } not found for integration "${ account_type }". Available accounts: ${ available.join(', ') || 'none' }`,
+        };
+      }
+
+      if (this.websiteAccounts.isHumanWebsiteLogin(account_type, account)) {
+        const summary = await this.websiteAccounts.humanAccountSummary(service, account, this.executionContext);
+        return {
+          successBoolean: false,
+          responseString: `${ summary } can't be the default website login. Use vault/autofill with the site origin instead.`,
         };
       }
 
       // The default is shared by every agent, so a website login limited to some agents can't be it.
-      if (account_type === 'website' && !await this.websiteAccounts.sharedWithEveryAgent(service, account_id)) {
+      if (account_type === 'website' && !await this.websiteAccounts.sharedWithEveryAgent(service, account_id, account.humanItem === true, this.executionContext)) {
         return {
           successBoolean: false,
           responseString: `Account "${ account_id }" is limited to specific agents, so it can't be the default website login. Pass its account_id to vault/autofill instead.`,
@@ -69,7 +81,7 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
     } catch (error) {
       return {
         successBoolean: false,
-        responseString: `Error setting active account: ${ error instanceof Error ? error.message : 'Unknown error' }`,
+        responseString: `Error setting active account: ${ account_type !== 'website' && error instanceof Error ? error.message : 'Unable to set active account' }`,
       };
     }
   }

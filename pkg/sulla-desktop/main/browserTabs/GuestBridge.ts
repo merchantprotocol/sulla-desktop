@@ -19,7 +19,7 @@
 // `webContents` APIs directly — no guest-side code needed.
 
 import type { AgentScreenshotCapture, BeginCapture, CaptureOptions, CaptureOverlays } from './AgentScreenshotCapture';
-import { CredentialFilledDocumentGuard } from './CredentialFilledDocumentGuard';
+import { CredentialFilledBridgeGate } from './CredentialFilledBridgeGate';
 import { markSyntheticInput } from './syntheticInput';
 
 import type { WebContents } from 'electron';
@@ -29,12 +29,9 @@ function jsArg(value: unknown): string {
 }
 
 export class GuestBridge {
-  private readonly credentialGuard: CredentialFilledDocumentGuard;
-
   constructor(private readonly wc: WebContents, public readonly assetId: string,
-    private readonly screenshots: AgentScreenshotCapture, private readonly beginCapture: BeginCapture) {
-    this.credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc);
-  }
+    private readonly screenshots: AgentScreenshotCapture, private readonly beginCapture: BeginCapture,
+    private readonly credentialGate = new CredentialFilledBridgeGate(wc)) {}
 
   /** Raw JS eval in the guest page. Used by execInPage tool + internal helpers. */
   async exec(code: string): Promise<unknown> {
@@ -50,123 +47,114 @@ export class GuestBridge {
     return this.exec(`window.sullaBridge && window.sullaBridge.${ method }(${ argList })`);
   }
 
-  // ── Page info (native, no guest bridge needed) ────────────────────
+  private readPageWorld(method: string, ...args: unknown[]): Promise<unknown> {
+    return this.credentialGate.readDocumentContent(() => this.call(method, ...args));
+  }
+
+  isCredentialFillTainted(): boolean {
+    return this.credentialGate.isCredentialFillTainted();
+  }
+
+  getCredentialFilledProjection(): { title: string; url: string } | null {
+    return this.credentialGate.getCredentialFilledProjection();
+  }
+
   async getPageTitle(): Promise<string> {
-    return String((await this.call('getPageTitle', this.credentialGuard.isCredentialFilledDocument())) || '');
+    const title = await this.readPageWorld('getPageTitle');
+    return this.getCredentialFilledProjection()?.title ?? String(title || '');
   }
 
   async getPageUrl(): Promise<string> {
-    return String((await this.call('getPageUrl', this.credentialGuard.isCredentialFilledDocument())) || '');
+    const url = await this.readPageWorld('getPageUrl');
+    return this.getCredentialFilledProjection()?.url ?? String(url || '');
   }
 
   async getPageHtml(): Promise<string> {
-    return String((await this.call('getPageHtml', this.credentialGuard.isCredentialFilledDocument())) || '');
+    if (this.isCredentialFillTainted()) {
+      const reduced = await this.credentialGate.reducedMarkdown();
+      // All labels and handles are from a fixed vocabulary in the isolated view.
+      return '<pre>' + reduced + '</pre>';
+    }
+    return String((await this.readPageWorld('getPageHtml')) || '');
   }
 
   execInPage(code: string): Promise<unknown> {
-    return this.exec(code);
+    return this.credentialGate.readDocumentContent(() => this.exec(code));
   }
 
-  /**
-   * Like execInPage() but PROPAGATES rejections instead of mapping them to
-   * undefined. eval_js uses this so compile errors, mid-exec navigations,
-   * and unserializable results surface as real errors — the swallowing
-   * exec() made all of them come back as a silent `Result: undefined`
-   * with success=true, which the model can't distinguish from a legitimate
-   * undefined return.
-   */
   execInPageStrict(code: string): Promise<unknown> {
-    return this.wc.executeJavaScript(code, true);
+    return this.credentialGate.execInPageStrict(code);
   }
 
-  /**
-   * Gate the user-authored eval_js path. The page-side probe returns only a
-   * boolean; arbitrary code is never run on a vault-filled or populated
-   * password form, and a successful eval permanently marks this document
-   * unsafe for vault autofill until its next cross-document navigation.
-   */
-  async authorizeAgentJavaScript(): Promise<'allowed' | 'credential_filled' | 'password_field_filled' | 'inspection_failed'> {
-    if (this.credentialGuard.isCredentialFilledDocument()) return 'credential_filled';
-
-    let hasFilledPasswordField: boolean | null = null;
-    try {
-      const probe = await this.exec(`(function() {
-        var fields = document.querySelectorAll('input');
-        for (var i = 0; i < fields.length; i++) {
-          var field = fields[i];
-          var type = String(field.type || field.getAttribute('type') || 'text').toLowerCase();
-          if ((type === 'password' || field.hasAttribute('data-sulla-password-field')) && String(field.value || '').length > 0) return true;
-        }
-        return false;
-      })()`);
-      if (typeof probe === 'boolean') hasFilledPasswordField = probe;
-    } catch { /* fail closed below */ }
-
-    return this.credentialGuard.authorizeAgentJavaScript(hasFilledPasswordField);
+  authorizeAgentJavaScript(): Promise<'allowed' | 'credential_filled' | 'password_field_filled' | 'inspection_failed'> {
+    return this.credentialGate.authorizeAgentJavaScript(code => this.exec(code));
   }
 
   isCredentialFilledDocument(): boolean {
-    return this.credentialGuard.isCredentialFilledDocument();
+    return this.credentialGate.isCredentialFilledDocument();
   }
 
   markCredentialFilledDocument(): void {
-    this.credentialGuard.markCredentialFilled();
+    this.credentialGate.markCredentialFilledDocument();
   }
 
   isScriptedDocument(): boolean {
-    return this.credentialGuard.isScriptedDocument();
+    return this.credentialGate.isScriptedDocument();
   }
 
   // ── Guest bridge methods (DOM helpers from window.sullaBridge) ────
   async getActionableMarkdown(): Promise<string> {
-    return String((await this.call('getActionableMarkdown', this.credentialGuard.isCredentialFilledDocument())) || '');
+    const markdown = await this.readPageWorld('getActionableMarkdown');
+    if (!this.isCredentialFillTainted()) return String(markdown || '');
+    return this.credentialGate.reducedMarkdown();
   }
 
-  async getDehydratedSnapshot(maxTokens?: number): Promise<{ tree?: string; stats?: Record<string, unknown> } | null> {
-    const options = {
-      ...(maxTokens !== undefined ? { maxTokens } : {}),
-      redactAllFields: this.credentialGuard.isCredentialFilledDocument(),
-    };
-    const result = await this.execInPage(
-      `window.__sulla ? window.__sulla.dehydrate(${ JSON.stringify(options) }) : null`,
-    );
-    return result && typeof result === 'object' && !Array.isArray(result)
-      ? result as { tree?: string; stats?: Record<string, unknown> }
-      : null;
+  getDehydratedSnapshot(maxTokens?: number): Promise<{ tree?: string; stats?: Record<string, unknown> } | null> {
+    return this.credentialGate.getDehydratedSnapshot(code => this.execInPage(code), maxTokens);
   }
 
   async getPageText(): Promise<string> {
-    return String((await this.call('getPageText', this.credentialGuard.isCredentialFilledDocument())) || '');
+    if (this.isCredentialFillTainted()) return this.credentialGate.reducedMarkdown();
+    return String((await this.readPageWorld('getPageText')) || '');
   }
 
   async click(handle: string): Promise<boolean> {
-    return !!(await this.call('click', handle));
+    return this.isCredentialFillTainted()
+      ? this.credentialGate.clickReducedControl(handle)
+      : !!(await this.readPageWorld('click', handle));
   }
 
   async setValue(handle: string, value: string): Promise<boolean> {
-    return !!(await this.call('setValue', handle, value));
+    return !!(await this.readPageWorld('setValue', handle, value));
   }
 
   async getFormValues(): Promise<Record<string, string>> {
-    const result = await this.call('getFormValues', this.credentialGuard.isCredentialFilledDocument());
+    const result = await this.readPageWorld('getFormValues', false);
+    this.credentialGate.assertFormValuesAvailable();
     return (result && typeof result === 'object' && !Array.isArray(result))
       ? result as Record<string, string>
       : {};
   }
 
   async scrollTo(selector: string): Promise<boolean> {
-    return !!(await this.call('scrollTo', selector));
+    return !!(await this.readPageWorld('scrollTo', selector));
   }
 
   async waitForSelector(selector: string, timeoutMs = 5000): Promise<boolean> {
     // waitForSelector polls inside the guest; the guest owns the timeout.
-    return !!(await this.call('waitForSelector', selector, timeoutMs));
+    return !!(await this.readPageWorld('waitForSelector', selector, timeoutMs));
   }
 
   async getReaderContent(maxChars?: number): Promise<{
     title: string; url: string; content: string; contentLength: number; truncated: boolean;
   } | null> {
-    const result = await this.call('getReaderContent', maxChars ?? null, this.credentialGuard.isCredentialFilledDocument());
+    if (this.isCredentialFillTainted()) {
+      const reduced = await this.credentialGate.reducedMarkdown();
+      const content = reduced.slice(0, maxChars);
+      const page = this.getCredentialFilledProjection();
+      return page && { ...page, content, contentLength: reduced.length, truncated: content.length < reduced.length };
+    }
+    const result = await this.readPageWorld('getReaderContent', maxChars ?? null);
     if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
     const r = result as Record<string, unknown>;
     return {
@@ -182,7 +170,7 @@ export class GuestBridge {
     scrollY: number; scrollHeight: number; viewportHeight: number; percent: number;
     atTop: boolean; atBottom: boolean; moreBelow: boolean; moreAbove: boolean;
   }> {
-    const result = await this.call('getScrollInfo');
+    const result = await this.readPageWorld('getScrollInfo');
     const r = (result && typeof result === 'object') ? result as Record<string, unknown> : {};
     return {
       scrollY:        Number(r.scrollY) || 0,
@@ -199,7 +187,11 @@ export class GuestBridge {
   async scrollAndCapture(direction: 'up' | 'down' = 'down'): Promise<{
     newContent: string; scrollInfo: Record<string, unknown>; noNewContent: boolean;
   }> {
-    const result = await this.call('scrollAndCapture', direction, this.credentialGuard.isCredentialFilledDocument());
+    if (this.isCredentialFillTainted()) {
+      const newContent = await this.credentialGate.reducedMarkdown(direction);
+      return { newContent, scrollInfo: {}, noNewContent: !newContent };
+    }
+    const result = await this.readPageWorld('scrollAndCapture', direction);
     const r = (result && typeof result === 'object') ? result as Record<string, unknown> : {};
     return {
       newContent:   String(r.newContent || ''),
@@ -209,12 +201,20 @@ export class GuestBridge {
   }
 
   async scrollToTop(): Promise<Record<string, unknown>> {
-    const result = await this.call('scrollToTop');
+    const result = await this.readPageWorld('scrollToTop');
     return (result && typeof result === 'object') ? result as Record<string, unknown> : {};
   }
 
   async searchInPage(query: string): Promise<{ matches: { index: number; context: string }[]; total: number; query: string }> {
-    const result = await this.call('searchInPage', query, this.credentialGuard.isCredentialFilledDocument());
+    if (this.isCredentialFillTainted()) {
+      const reduced = await this.credentialGate.reducedMarkdown();
+      const matches = reduced.split('\n').flatMap((context) => {
+        const index = query ? context.toLowerCase().indexOf(query.toLowerCase()) : -1;
+        return index >= 0 ? [{ index, context }] : [];
+      });
+      return { matches, total: matches.length, query };
+    }
+    const result = await this.readPageWorld('searchInPage', query);
     const r = (result && typeof result === 'object') ? result as Record<string, unknown> : {};
     return {
       matches: Array.isArray(r.matches) ? r.matches as { index: number; context: string }[] : [],
@@ -224,7 +224,7 @@ export class GuestBridge {
   }
 
   async annotateElements(): Promise<{ index: number; label: string; x: number; y: number; width: number; height: number }[]> {
-    const result = await this.exec(`
+    const result = await this.credentialGate.readDocumentContent(() => this.exec(`
       (function() {
         document.querySelectorAll('[data-sulla-annotation]').forEach(el => el.remove());
         const interactive = document.querySelectorAll('a, button, input, textarea, select, [role="button"], [tabindex], [onclick]');
@@ -241,21 +241,29 @@ export class GuestBridge {
         }
         return results;
       })()
-    `);
+    `));
     return Array.isArray(result) ? result as any[] : [];
   }
 
   async removeAnnotations(): Promise<void> {
-    await this.exec(`document.querySelectorAll('[data-sulla-annotation]').forEach(el => el.remove())`);
+    await this.exec(`document.querySelectorAll('[data-sulla-grid],[data-sulla-annotation]').forEach(el => el.remove())`);
   }
 
   // ── Screenshot capture (Chrome DevTools Protocol) ────────────────
   async captureScreenshot(options: CaptureOptions = {}, overlays?: CaptureOverlays) {
-    const redactFormFields = this.credentialGuard.isCredentialFilledDocument();
-    const cssSelector = redactFormFields
-      ? 'input, textarea, select'
-      : 'input[type="password"], input[data-sulla-password-field]';
-    let redactionApplied = false;
+    const assertUntainted = () => this.credentialGate.assertScreenshotAvailable();
+    assertUntainted();
+    const screenshot = await this.captureWithFieldRedaction(options, overlays, assertUntainted).catch((error: unknown) => {
+      assertUntainted();
+      throw error;
+    });
+    // Redaction cleanup also awaits the renderer; don't publish until it returned.
+    assertUntainted();
+    return screenshot;
+  }
+
+  private async captureWithFieldRedaction(options: CaptureOptions, overlays: CaptureOverlays | undefined, authorize: () => void) {
+    const cssSelector = 'input[type="password"], input[data-sulla-password-field]';
     const result = await this.exec(`(function() {
       if (!document.documentElement) return false;
       var style = document.createElement('style');
@@ -264,13 +272,12 @@ export class GuestBridge {
       (document.head || document.documentElement).appendChild(style);
       return true;
     })()`);
-    if (result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
-    redactionApplied = true;
-
     try {
+      authorize();
+      if (result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
       return await this.screenshots.capture(this.wc, this.beginCapture, options, overlays);
     } finally {
-      if (redactionApplied) {
+      if (result === true) {
         await this.exec("document.querySelectorAll('[data-sulla-field-redaction]').forEach(el => el.remove())");
       }
     }

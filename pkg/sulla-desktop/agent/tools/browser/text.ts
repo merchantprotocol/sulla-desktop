@@ -22,6 +22,14 @@ export class GetPageTextWorker extends BaseTool {
     if (!isBridgeResolved(result)) return result;
 
     try {
+      if (result.bridge.isCredentialFillTainted()) {
+        const text = await result.bridge.getPageText();
+        const page = result.bridge.getCredentialFilledProjection()!;
+        return {
+          successBoolean: true,
+          responseString: `[asset: ${ result.assetId }]\n# ${ page.title }\n**URL**: ${ page.url }\n\n${ text }`,
+        };
+      }
       const title = await result.bridge.getPageTitle();
       const url = await result.bridge.getPageUrl();
 
@@ -35,13 +43,16 @@ export class GetPageTextWorker extends BaseTool {
       }
 
       if (!text.trim()) {
+        const page = result.bridge.getCredentialFilledProjection() ?? { title, url };
         return {
           successBoolean: true,
-          responseString: `[asset: ${ result.assetId }] Page "${ title }" (${ url }) has no visible text content.`,
+          responseString: `[asset: ${ result.assetId }] Page "${ page.title }" (${ page.url }) has no visible text content.`,
         };
       }
 
       const scrollInfo = await result.bridge.getScrollInfo();
+      const projected = result.bridge.getCredentialFilledProjection();
+      if (projected) return { successBoolean: true, responseString: `[asset: ${ result.assetId }] Page "${ projected.title }" (${ projected.url }) has no visible text content.` };
       const scrollNote = scrollInfo.moreBelow
         ? `\n\n---\nScroll: ${ scrollInfo.percent }% — more content below. Use browse_page(action: 'scroll_down') to continue.`
         : '';

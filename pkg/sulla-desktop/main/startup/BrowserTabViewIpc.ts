@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { eventLoopLagMonitor } from '@pkg/main/eventLoopLagMonitor';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 
@@ -138,8 +139,16 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
     });
 
     ipc.handle('browser-tab-view:exec-js', async(event: Electron.IpcMainInvokeEvent, tabId: string, code: string) => {
-      assertOwner(event, tabId);
-      return tabViewManager.executeJavaScript(tabId, code);
+      const owner = assertOwner(event, tabId);
+      const wc = tabViewManager.getWebContents(tabId);
+      if (!wc) return undefined;
+      const guard = CredentialFilledDocumentGuard.forWebContents(wc);
+      if (guard.isCredentialFillTainted()) return undefined;
+      const generation = guard.getDocumentGeneration();
+      const result = await tabViewManager.executeJavaScript(tabId, code);
+      if (guard.isCredentialFillTainted() || guard.getDocumentGeneration() !== generation ||
+        tabViewManager.getWebContents(tabId) !== wc || !tabViewManager.ownsTab(tabId, owner)) return undefined;
+      return result;
     });
   }
 }

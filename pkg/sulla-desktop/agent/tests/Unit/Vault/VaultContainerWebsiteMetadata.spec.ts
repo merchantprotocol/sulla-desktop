@@ -21,10 +21,15 @@ vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(
 vi.mock('../../../../vault-broker', () => ({
   usesContainerVaultAuthority: () => true,
   configuredVaultBrokerProvider: {
-    requireConfiguredCredentialBroker: () => ({ integrationMetadata: broker.integrationMetadata }),
+    requireConfiguredCredentialBroker: () => ({
+      integrationMetadata: broker.integrationMetadata,
+      integrationMetadataForAgent: (_context: unknown, integrationId: string, accountId?: string) =>
+        broker.integrationMetadata(integrationId, accountId),
+    }),
   },
 }));
 
+import type { ToolExecutionContext } from '../../../tools/executionContext';
 import { IntegrationService } from '../../../services/IntegrationService';
 import { AgentCredentialAccess } from '../../../services/vaultAccessPolicy';
 import { VaultAutofillWorker } from '../../../tools/integrations/vault_autofill';
@@ -162,6 +167,7 @@ class TestVaultListWorker extends VaultListWorker {
 
   list(agentId = 'qa-agent') {
     this.setState({ metadata: { agentId } } as any);
+    this.executionContext = { agent_id: agentId } as ToolExecutionContext;
     return (this as any)._validatedCall({});
   }
 }
@@ -180,6 +186,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
 
   fill(agentId = 'qa-agent', input: unknown = { assetId: 'synthetic-tab-1' }) {
     this.setState({ metadata: { agentId } } as any);
+    this.executionContext = { agent_id: agentId } as ToolExecutionContext;
     return (this as any)._validatedCall(input);
   }
 }
