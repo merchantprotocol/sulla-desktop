@@ -255,7 +255,7 @@ class Desktop {
       const request = args[0] as { fileId?: string; versionId?: string } | undefined;
       this.fileVersionReads.push({ fileId: request?.fileId, versionId: request?.versionId });
       if (request?.fileId !== 'file-1' || request.versionId !== 'version-1') return undefined;
-      return { mime: 'text/markdown', data: new TextEncoder().encode('# Matrix draft\n\nA real, loadable Files version.\n') };
+      return { mime: 'text/markdown', data: Array.from(new TextEncoder().encode('# Matrix draft\n\nA real, loadable Files version.\n')) };
     }
     return undefined;
   }
