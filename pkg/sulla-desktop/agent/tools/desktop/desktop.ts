@@ -144,44 +144,57 @@ export class DesktopWorker extends BaseTool {
       }, SCREENSHOT_WRITE_TIMEOUT_MS);
     });
     const isCurrent = () => !controller.signal.aborted && canPublish();
-    const write = async(): Promise<ToolResponse> => {
-      let stagingDirectory: string | undefined;
-      let published = false;
+    const removeStaging = (directory: string | undefined) => directory
+      ? fs.promises.rm(directory, { recursive: true, force: true }).catch(() => {})
+      : Promise.resolve();
+
+    // Stage privately on the same filesystem. Nothing here touches the caller's path,
+    // so a refusal or timeout during staging leaves the destination exactly as it was.
+    type Staged = { stagingDirectory: string; stagingFile: string };
+    let stagingDirectory: string | undefined;
+    const stage = async(): Promise<Staged | ToolResponse> => {
       try {
         if (!await this.regularOrMissing(destination)) return failed;
         if (!isCurrent()) return interrupted();
-
-        // Write privately on the same filesystem. Never open the caller's path:
-        // even if swapped after lstat, rename cannot follow a symlink or write to a FIFO.
         stagingDirectory = await fs.promises.mkdtemp(path.join(path.dirname(destination), '.sulla-screenshot-'));
-        if (!isCurrent()) return interrupted();
         const stagingFile = path.join(stagingDirectory, 'capture.png');
         await fs.promises.writeFile(stagingFile, Buffer.from(pixels, 'base64'), {
           flag: 'wx', mode: 0o600, signal: controller.signal,
         });
-        if (!isCurrent()) return interrupted();
-        if (!await this.regularOrMissing(destination)) return failed;
-        if (!isCurrent()) return interrupted();
-        await fs.promises.rename(stagingFile, destination);
-        published = true;
+        return { stagingDirectory, stagingFile };
       } catch {
         return interrupted();
-      } finally {
-        if (stagingDirectory) await fs.promises.rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
       }
-
-      // A fill (even one already cleared) can happen during the final filesystem operations.
-      if (!isCurrent()) {
-        if (published) await fs.promises.unlink(destination).catch(() => {});
-        return interrupted();
-      }
-      return { successBoolean: true, responseString: JSON.stringify({ ...parsed, data: { ...metadata, path: out } }) };
     };
+
+    const staging = stage();
+    let outcome: Staged | ToolResponse;
     try {
-      return await Promise.race([write(), timeout]);
+      outcome = await Promise.race([staging, timeout]);
     } finally {
       clearTimeout(timer);
     }
+    if (!('stagingFile' in outcome)) {
+      // Timed out or refused: discard any staging output, including one that completes later.
+      void staging.then(() => removeStaging(stagingDirectory));
+      await removeStaging(stagingDirectory);
+      return outcome;
+    }
+
+    try {
+      // Final authorization runs before publication. The atomic rename is the single
+      // publication point and is never undone, so a refusal can't leave a published file
+      // behind or destroy a file that was already at the destination.
+      if (!isCurrent()) return interrupted();
+      if (!await this.regularOrMissing(destination)) return failed;
+      if (!isCurrent()) return interrupted();
+      await fs.promises.rename(outcome.stagingFile, destination);
+    } catch {
+      return interrupted();
+    } finally {
+      await removeStaging(outcome.stagingDirectory);
+    }
+    return { successBoolean: true, responseString: JSON.stringify({ ...parsed, data: { ...metadata, path: out } }) };
   }
 
   name = '';

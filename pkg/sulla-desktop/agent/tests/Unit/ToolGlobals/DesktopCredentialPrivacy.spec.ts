@@ -158,28 +158,56 @@ describe('native desktop credential privacy', () => {
     }
   }, 2_000);
 
-  it.each(['writeFile', 'rename'] as const)('discards pixels if a fill changes the revision during %s', async(operation) => {
+  it.each([false, true])('refuses before publication if a fill changes the revision during staging (existing destination: %s)', async(existing) => {
     const { call, guard, page } = setup();
     const fallback = edge.runCommand.getMockImplementation()!;
     const directory = mkdtempSync(join(tmpdir(), 'desktop-write-privacy-'));
     const path = join(directory, 'out.png');
+    if (existing) writeFileSync(path, 'previous synthetic file');
     const markFill = () => {
       guard.markCredentialFilled();
       page.destroyed = true;
       page.emit('destroyed');
     };
     const write = fs.promises.writeFile.bind(fs.promises);
-    const rename = fs.promises.rename.bind(fs.promises);
-    const io = operation === 'writeFile'
-      ? vi.spyOn(fs.promises, 'writeFile').mockImplementationOnce(async(...args) => { await write(...args); markFill(); })
-      : vi.spyOn(fs.promises, 'rename').mockImplementationOnce(async(...args) => { await rename(...args); markFill(); });
+    const io = vi.spyOn(fs.promises, 'writeFile').mockImplementationOnce(async(...args) => { await write(...args); markFill(); });
     edge.runCommand.mockImplementation(async(binary, args) => args[2] === 'screenshot'
       ? reply({ data: Buffer.from('synthetic pixels').toString('base64'), format: 'png' })
       : fallback(binary, args));
 
     try {
       expect(await call('screenshot', { app: 'Calculator', path })).toEqual({ successBoolean: false, responseString: refusal });
-      expect(readdirSync(directory)).toEqual([]);
+      // The destination keeps its prior state exactly: absent stays absent, an existing file is untouched.
+      expect(readdirSync(directory)).toEqual(existing ? ['out.png'] : []);
+      if (existing) expect(readFileSync(path, 'utf8')).toBe('previous synthetic file');
+    } finally {
+      io.mockRestore();
+      rmSync(directory, { recursive: true });
+    }
+  }, 2_000);
+
+  it('treats the atomic rename as the publication point and never undoes it', async() => {
+    const { call, guard, page } = setup();
+    const fallback = edge.runCommand.getMockImplementation()!;
+    const directory = mkdtempSync(join(tmpdir(), 'desktop-write-publish-'));
+    const path = join(directory, 'out.png');
+    const rename = fs.promises.rename.bind(fs.promises);
+    // A fill after the final pre-publication check can't affect pixels captured and verified before it.
+    const io = vi.spyOn(fs.promises, 'rename').mockImplementationOnce(async(...args) => {
+      await rename(...args);
+      guard.markCredentialFilled();
+      page.destroyed = true;
+      page.emit('destroyed');
+    });
+    edge.runCommand.mockImplementation(async(binary, args) => args[2] === 'screenshot'
+      ? reply({ data: Buffer.from('synthetic pixels').toString('base64'), format: 'png' })
+      : fallback(binary, args));
+
+    try {
+      const result = await call('screenshot', { app: 'Calculator', path });
+      expect(result.successBoolean).toBe(true);
+      expect(readFileSync(path, 'utf8')).toBe('synthetic pixels');
+      expect(readdirSync(directory)).toEqual(['out.png']);
     } finally {
       io.mockRestore();
       rmSync(directory, { recursive: true });
