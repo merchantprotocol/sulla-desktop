@@ -471,7 +471,7 @@ const KINDS: Kind[] = [
     settled: { status: 'approved', attention: 'answered' },
     open: card => {
       const approve = card.find('button.pa-btn[data-primary]');
-      return approve.exists() && approve.attributes('disabled') === undefined;
+      return approve.exists() && approve.attributes('disabled') === undefined && card.text().includes('A real, loadable Files version.');
     },
   },
 ];
@@ -540,7 +540,9 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
   expect(world.desktop.db.cards.get(row.id)).toMatchObject({ threadId: requester.cardChat, channel: DESKTOP, delivered: true });
 
   await chat.wrapper!.vm.$nextTick();
-  // The Files publish card is lazy-loaded and only becomes actionable after its exact version is read over IPC.
+  // Settle the lazy card import before flushing its exact-version Files IPC reads.
+  await vi.dynamicImportSettled();
+  await chat.wrapper!.vm.$nextTick();
   await flushPromises();
   await chat.wrapper!.vm.$nextTick();
   const cards = chat.cards(row.id);
