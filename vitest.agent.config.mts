@@ -177,6 +177,7 @@ if (agentTestConfig.test) {
     // Vault startup fatal-reporting regression coverage.
     'services/sulla-vault/test/StartupFailureReporter.spec.ts',
     'services/sulla-vault/test/brokerStreamingAdmission.spec.ts',
+    'services/sulla-vault/test/brokerStreamingStall.spec.ts',
     'services/sulla-vault/test/vaultObservability.spec.ts',
   ];
 }

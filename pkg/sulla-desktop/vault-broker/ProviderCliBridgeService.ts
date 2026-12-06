@@ -67,7 +67,10 @@ class ProviderResponseTextDetector {
  * authority custody and is injected into the final upstream request there.
  */
 export class ProviderCliBridgeService {
-  constructor(private readonly requireBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker()) {}
+  constructor(
+    private readonly requireBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
+    private readonly streamSilenceTimeoutMs = 130_000,
+  ) {}
 
   private retryAfterSeconds(header: string | null): number | undefined {
     const value = header?.trim();
@@ -198,6 +201,8 @@ export class ProviderCliBridgeService {
     let openAIReason: string | undefined;
     let timingPath: string | undefined;
     let failureNote = '';
+    let streamHeadersTimedOut = false;
+    let streamSilenceTimedOut = false;
     // Internal phase for failure classification and the fixed-code timing diagnostic.
     let stage = 'request';
     response.socket?.setNoDelay(true);
@@ -290,11 +295,34 @@ export class ProviderCliBridgeService {
         injections:   [...definition.injections],
         responseType: 'stream',
       });
-      const upstream = await broker.executeProviderStream(vaultRequest, requestAbort.signal, callId, () => {
+      const providerStreamPromise = broker.executeProviderStream(vaultRequest, requestAbort.signal, callId, () => {
         const sentAt = performance.now();
         vaultRequestSentAt = sentAt;
         timeToVaultMs = sentAt - startedAt;
       });
+      const streamingRequest = bodyResult.body !== null && typeof bodyResult.body === 'object' &&
+        (bodyResult.body as { stream?: unknown }).stream === true;
+      let upstream: Response;
+      if (streamingRequest) {
+        upstream = await new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            streamHeadersTimedOut = true;
+            requestAbort.abort();
+            reject(new Error('Provider stream headers remained silent'));
+          }, this.streamSilenceTimeoutMs);
+          timer.unref?.();
+          providerStreamPromise.then(value => {
+            clearTimeout(timer);
+            resolve(value);
+          }, error => {
+            clearTimeout(timer);
+            reject(error);
+          });
+        });
+      } else {
+        // Non-streaming JSON may intentionally have delayed headers while Vault inspects its whole body.
+        upstream = await providerStreamPromise;
+      }
       if (vaultRequestSentAt !== undefined) {
         vaultHeadersMs = performance.now() - vaultRequestSentAt;
         vaultHeadersReceived = true;
@@ -327,10 +355,34 @@ export class ProviderCliBridgeService {
         const reader = upstream.body.getReader();
         const providerErrorChunks: Buffer[] = [];
         let providerErrorBytes = 0;
+        let bodySilenceTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearBodySilenceTimer = () => {
+          if (bodySilenceTimer) clearTimeout(bodySilenceTimer);
+          bodySilenceTimer = undefined;
+        };
+        const armBodySilenceTimer = () => {
+          clearBodySilenceTimer();
+          bodySilenceTimer = setTimeout(() => {
+            if (streamSilenceTimedOut) return;
+            streamSilenceTimedOut = true;
+            status = 503;
+            failureNote += ' failure=provider_bridge_unavailable reason=stream_silent stage=upstream_stream';
+            console.warn(`[ProviderCliBridge] callId=${ callId } stream_silent=${ Math.ceil(this.streamSilenceTimeoutMs / 1000) }s, no payload`);
+            requestAbort.abort();
+            response.destroy();
+            void reader.cancel().catch(() => {});
+          }, this.streamSilenceTimeoutMs);
+          bodySilenceTimer.unref?.();
+        };
         try {
+          armBodySilenceTimer();
           for (;;) {
-            const { done, value } = await reader.read();
-            if (done || response.destroyed) break;
+            const result = await reader.read();
+            if (streamSilenceTimedOut) break;
+            const { done, value } = result;
+            if (done || response.destroyed) { clearBodySilenceTimer(); break; }
+            if (value.byteLength > 0) clearBodySilenceTimer();
+            else continue;
             providerBridgeActivity.mark(identity.context.pod_id);
             // Model output (reasoning included) keeps the run's stall clock alive; error bodies do not.
             if (status < 400) providerBridgeActivity.markModelOutput(identity.context.pod_id);
@@ -352,10 +404,13 @@ export class ProviderCliBridgeService {
                 response.once('close', settle);
               });
             }
+            armBodySilenceTimer();
           }
         } finally {
+          clearBodySilenceTimer();
           if (response.destroyed) await reader.cancel().catch(() => {});
         }
+        if (streamSilenceTimedOut) return;
         if (captureProviderRejection) {
           const providerError = this.openAIError(providerErrorChunks, providerErrorBytes);
           const unavailable = providerError && ProviderModelAvailability.fromProviderError(providerError.code, providerError.message);
@@ -383,6 +438,16 @@ export class ProviderCliBridgeService {
       }
       response.end();
     } catch (error) {
+      if (streamSilenceTimedOut) return;
+      if (streamHeadersTimedOut) {
+        console.warn(`[ProviderCliBridge] callId=${ callId } headers_silent=${ Math.ceil(this.streamSilenceTimeoutMs / 1000) }s, no payload`);
+        deny(503, 'provider_bridge_unavailable', {
+          message: UNAVAILABLE_MESSAGE,
+          reason: 'stream_silent',
+          headers: { ...RETRY_HEADERS },
+        });
+        return;
+      }
       if (requestAbort.signal.aborted) {
         // The CLI hung up or the job's lifecycle ended: a cancellation, not a bridge failure.
         const reason = lifetime.signal.aborted ? 'lifecycle_revoked' : 'client_disconnected';

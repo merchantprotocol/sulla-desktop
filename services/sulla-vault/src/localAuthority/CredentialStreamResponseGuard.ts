@@ -15,6 +15,7 @@ export type CredentialStreamFormat = 'json' | 'text' | 'ndjson' | 'event-stream'
 export class CredentialStreamResponseGuard {
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
   private readonly matcher?: CredentialTextMatcher;
+  private readonly variants: readonly string[];
   private jsonBuffer?: Buffer;
   private jsonLength = 0;
   private pendingFrame = '';
@@ -26,8 +27,13 @@ export class CredentialStreamResponseGuard {
     private readonly maxBytes: number,
     private readonly maxFrameBytes = MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
   ) {
+    this.variants = BrokerCredentialFields.responseCredentialVariants(secrets);
     if (format === 'json') this.jsonBuffer = Buffer.allocUnsafe(maxBytes);
-    else this.matcher = new CredentialTextMatcher(secrets);
+    // Emitted event-stream/NDJSON frames always end in a line break, so only a variant that itself
+    // contains a line break can straddle two emitted frames. Keep the rolling matcher for those.
+    else if (format === 'text' || this.variants.some(variant => /[\r\n]/.test(variant))) {
+      this.matcher = new CredentialTextMatcher(secrets);
+    }
   }
 
   push(chunk: Buffer): Buffer[] {
@@ -93,12 +99,12 @@ export class CredentialStreamResponseGuard {
   }
 
   private scanJsonLine(line: string, ending: string): Buffer[] {
-    if (!line.trim()) return this.scan(`${ line }${ ending }`);
+    if (!line.trim()) return this.emitFrame(`${ line }${ ending }`);
     if (Buffer.byteLength(line, 'utf8') > this.maxFrameBytes) throw this.unsupported('Credential-bearing JSON frame exceeded the inspection bound');
     let safe: string;
     try { safe = BrokerCredentialFields.scrubJsonResponse(line, this.secrets, this.maxFrameBytes); }
     catch { throw this.unsupported('Credential-bearing JSON frame could not be inspected safely'); }
-    return this.scan(`${ safe }${ ending }`, false);
+    return this.emitFrame(`${ safe }${ ending }`);
   }
 
   private consumeEventStream(final: boolean): Buffer[] {
@@ -159,7 +165,8 @@ export class CredentialStreamResponseGuard {
         safeLines.push(BrokerCredentialFields.redact(line, [...this.secrets]));
       }
     }
-    return this.scan(`${ safeLines.join('\n') }${ ending }`, false);
+    const safeFrame = `${ safeLines.join('\n') }${ ending }`;
+    return this.emitFrame(safeFrame);
   }
 
   private eventDataValue(line: string): string | undefined {
@@ -180,6 +187,21 @@ export class CredentialStreamResponseGuard {
   private flushMatcher(): Buffer[] {
     const safe = this.matcher?.finish() ?? '';
     return safe ? [Buffer.from(safe, 'utf8')] : [];
+  }
+
+  /**
+   * A complete frame has already been fully inspected, so emit it now instead of holding its tail
+   * for a later frame. The full-variant check matches the old matcher's guarantee within the frame;
+   * secrets split across network chunks never reach here because incomplete frames stay pending, and a
+   * variant can only span two emitted frames if it contains a line break (handled by the matcher).
+   */
+  private emitFrame(value: string): Buffer[] {
+    // Line-break-bearing credentials need the rolling cross-frame matcher (and its holdback).
+    if (this.matcher) return this.scan(value, false);
+    if (this.variants.some(variant => value.includes(variant))) {
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
+    }
+    return value ? [Buffer.from(value, 'utf8')] : [];
   }
 
   private releaseJsonBuffer(): void {
@@ -213,7 +235,11 @@ class CredentialTextMatcher {
       this.pending = '';
       throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
     }
-    const safeLength = Math.max(0, combined.length - this.lookBehind);
+    // Raw text keeps a fixed look-behind so escape sequences split across chunks stay visible to the
+    // encoding check. Already-inspected frames only hold the suffix that could still begin a variant.
+    const safeLength = rejectUnsupportedEncoding
+      ? Math.max(0, combined.length - this.lookBehind)
+      : this.possibleVariantStart(combined);
     const safe = combined.slice(0, safeLength);
     this.pending = combined.slice(safeLength);
     return safe;
@@ -227,6 +253,15 @@ class CredentialTextMatcher {
     const safe = this.pending;
     this.pending = '';
     return safe;
+  }
+
+  /** Earliest offset whose remaining text is a proper prefix of a variant; value.length if none. */
+  private possibleVariantStart(value: string): number {
+    for (let offset = Math.max(0, value.length - this.lookBehind); offset < value.length; offset++) {
+      const tail = value.slice(offset);
+      if (this.variants.some(variant => variant.length > tail.length && variant.startsWith(tail))) return offset;
+    }
+    return value.length;
   }
 
   private firstMatch(value: string): number {
