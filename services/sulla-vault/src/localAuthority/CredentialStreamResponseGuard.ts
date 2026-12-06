@@ -217,6 +217,7 @@ export class CredentialStreamResponseGuard {
 class CredentialTextMatcher {
   private readonly variants: readonly string[];
   private readonly lookBehind: number;
+  private failureTables?: Int32Array[];
   private pending = '';
 
   constructor(secrets: readonly string[]) {
@@ -255,13 +256,41 @@ class CredentialTextMatcher {
     return safe;
   }
 
-  /** Earliest offset whose remaining text is a proper prefix of a variant; value.length if none. */
+  /**
+   * Earliest offset whose remaining text is a proper prefix of some variant (value.length if none).
+   * Linear per variant: a KMP automaton over the bounded tail finds the longest suffix of the text
+   * that is a proper prefix of the variant, so large frames and long secrets cannot stall the loop.
+   */
   private possibleVariantStart(value: string): number {
-    for (let offset = Math.max(0, value.length - this.lookBehind); offset < value.length; offset++) {
-      const tail = value.slice(offset);
-      if (this.variants.some(variant => variant.length > tail.length && variant.startsWith(tail))) return offset;
+    const tail = value.slice(Math.max(0, value.length - this.lookBehind));
+    let overlap = 0;
+    this.failureTables ??= this.variants.map(variant => CredentialTextMatcher.failureTable(variant));
+    this.variants.forEach((variant, index) => {
+      overlap = Math.max(overlap, CredentialTextMatcher.suffixPrefixOverlap(variant, this.failureTables![index], tail));
+    });
+    return value.length - overlap;
+  }
+
+  private static failureTable(pattern: string): Int32Array {
+    const table = new Int32Array(pattern.length);
+    for (let index = 1, length = 0; index < pattern.length; index++) {
+      while (length > 0 && pattern[index] !== pattern[length]) length = table[length - 1];
+      if (pattern[index] === pattern[length]) length++;
+      table[index] = length;
     }
-    return value.length;
+    return table;
+  }
+
+  /** Length of the longest suffix of text that is a proper prefix of pattern. */
+  private static suffixPrefixOverlap(pattern: string, table: Int32Array, text: string): number {
+    let state = 0;
+    for (let index = 0; index < text.length; index++) {
+      const unit = text[index];
+      while (state > 0 && pattern[state] !== unit) state = table[state - 1];
+      if (pattern[state] === unit) state++;
+      if (state === pattern.length) state = table[state - 1];
+    }
+    return state;
   }
 
   private firstMatch(value: string): number {
