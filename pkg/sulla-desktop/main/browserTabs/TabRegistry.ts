@@ -177,8 +177,8 @@ export class TabRegistry {
    * caller's own, so its later tool calls without an assetId land here.
    */
   open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller }): TabRecord {
-    const userOpen = !input.caller && !input.owner && input.origin === 'user';
-    const activate = userOpen ? input.active !== false : input.active === true && input.caller?.canTakeForeground === true;
+    const trusted = !input.caller && !input.owner;
+    const activate = trusted ? input.active !== false : input.active === true && input.caller?.canTakeForeground === true;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError();
@@ -224,7 +224,6 @@ export class TabRegistry {
       input.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
       input.ownerWindow,
       input.viewport,
-      !userOpen && !input.caller?.canTakeForeground,
     );
 
     const record: TabRecord = {

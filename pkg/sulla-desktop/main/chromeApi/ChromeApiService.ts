@@ -503,9 +503,9 @@ export class ChromeApiService implements ChromeApi {
         // Go through the registry (not the view manager directly) so the tab
         // shows up in the tab strip, can be closed from the UI, and is
         // covered by the agent-tab cap. The registry creates the view.
-        tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: props.active !== false, caller });
+        tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: props.active, caller });
 
-        if (props.active !== false) {
+        if (tabRegistry.getActiveAssetId() === tabId) {
           this.tabViewManager.setFocusedTab(tabId, undefined, undefined, this.tabViewManager.getOwnerWindow(tabId));
         }
       }
@@ -555,13 +555,15 @@ export class ChromeApiService implements ChromeApi {
         }
       }
 
-      if (props.active === true && !this.hiddenViews.has(tabId)) {
-        this.tabViewManager.setFocusedTab(tabId, undefined, undefined, this.tabViewManager.getOwnerWindow(tabId));
-      } else if (props.active === false && !this.hiddenViews.has(tabId)) {
-        // Only clear focus if this tab currently holds it. Otherwise we'd
-        // yank a sibling tab offscreen when deactivating a background tab.
+      if ((!caller || caller.canTakeForeground) && !this.hiddenViews.has(tabId)) {
         const owner = this.tabViewManager.getOwnerWindow(tabId);
-        if (this.tabViewManager.getFocusedTab(owner) === tabId) {
+        if (props.active === true) {
+          tabRegistry.setActive(tabId, caller);
+          if (tabRegistry.getActiveAssetId() === tabId) {
+            this.tabViewManager.setFocusedTab(tabId, undefined, undefined, owner);
+          }
+        } else if (props.active === false && this.tabViewManager.getFocusedTab(owner) === tabId) {
+          // Only clear focus if this tab holds it; leave a focused sibling alone.
           this.tabViewManager.setFocusedTab(null, undefined, undefined, owner);
         }
       }
