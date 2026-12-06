@@ -235,7 +235,11 @@ class CredentialTextMatcher {
       this.pending = '';
       throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
     }
-    const safeLength = Math.max(0, combined.length - this.lookBehind);
+    // Raw text keeps a fixed look-behind so escape sequences split across chunks stay visible to the
+    // encoding check. Already-inspected frames only hold the suffix that could still begin a variant.
+    const safeLength = rejectUnsupportedEncoding
+      ? Math.max(0, combined.length - this.lookBehind)
+      : this.possibleVariantStart(combined);
     const safe = combined.slice(0, safeLength);
     this.pending = combined.slice(safeLength);
     return safe;
@@ -249,6 +253,15 @@ class CredentialTextMatcher {
     const safe = this.pending;
     this.pending = '';
     return safe;
+  }
+
+  /** Earliest offset whose remaining text is a proper prefix of a variant; value.length if none. */
+  private possibleVariantStart(value: string): number {
+    for (let offset = Math.max(0, value.length - this.lookBehind); offset < value.length; offset++) {
+      const tail = value.slice(offset);
+      if (this.variants.some(variant => variant.length > tail.length && variant.startsWith(tail))) return offset;
+    }
+    return value.length;
   }
 
   private firstMatch(value: string): number {

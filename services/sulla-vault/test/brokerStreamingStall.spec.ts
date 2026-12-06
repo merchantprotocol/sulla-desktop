@@ -289,4 +289,15 @@ describe('Vault credential response streaming', () => {
       }
     }
   });
+  it('delivers a complete safe SSE frame promptly when a line-break-bearing credential is present', () => {
+    // risk: availability — the cross-frame fallback must not withhold whole safe frames until the stream ends.
+    for (const secret of ['synthetic-line-break\nsecret', `synthetic-long\n${ 'x'.repeat(60_000) }`]) {
+      const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 1 << 20);
+      const frame = 'data: {"delta":"hello"}\n\n';
+
+      const output = guard.push(Buffer.from(frame, 'utf8'));
+
+      expect(Buffer.concat(output).toString('utf8')).toBe(frame);
+    }
+  });
 });
