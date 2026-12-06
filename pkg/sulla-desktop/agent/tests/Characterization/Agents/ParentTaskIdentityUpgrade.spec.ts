@@ -131,7 +131,8 @@ dbDescribe('persisted parent identity migration from main 0182', () => {
     expect(await pair()).toEqual([{ parent_job_id: intendedParent.jobId, parent_task_index: 1,
       parent_identity_thread_id: sharedThread, parent_identity_state: 'validated' }]);
     await fixture.registry.updateJobTask(child.jobId, 0, { status: 'running', startedAt: Date.now() });
-    const acceptedResult = { label: 'child', status: 'completed' as const, output: { answer: 42 }, threadId: `${ fixture.prefix }-child-thread` };
+    const acceptedResult = { label: 'child', status: 'completed' as const, output: 'accepted synthetic result',
+      threadId: `${ fixture.prefix }-child-thread`, contract: 'result', result: { answer: 42 } };
     await fixture.registry.recordTaskReturn(child.jobId, 0, {
       result: { answer: 42 }, summary: 'accepted synthetic result', status: 'completed', acceptedResult,
     });
@@ -145,14 +146,14 @@ dbDescribe('persisted parent identity migration from main 0182', () => {
     const restarted = await new AgentStateService(fixture.provider.jobs, new JobRuntimeRegistry()).job(child.jobId);
     expect(restarted).toMatchObject({ parentJobId: intendedParent.jobId, parentTaskIndex: 1,
       parentIdentityThreadId: sharedThread, parentIdentityState: 'validated' });
-    expect(restarted?.tasks[0].completion).toMatchObject({ output: { answer: 42 } });
+    expect(restarted?.tasks[0].completion).toMatchObject({ output: 'accepted synthetic result', result: { answer: 42 } });
     const replay = (await fixture.provider.jobs.pendingCompletions()).find(job => job.jobId === child.jobId);
     expect(replay).toMatchObject({ parentJobId: intendedParent.jobId, parentTaskIndex: 1,
       parentIdentityThreadId: sharedThread, parentIdentityState: 'validated' });
 
     const olderOwner = await fixture.provider.jobs.job(fixture.ids.sharedOldOwner);
     expect(new AgentLineageIndex([olderOwner!, intendedParent, restarted!]).lineage(restarted!))
-      .toMatchObject({ parentJobId: intendedParent.jobId, parentTaskIndex: 1, rootThreadId, valid: true });
+      .toMatchObject({ parentJobId: intendedParent.jobId, parentTaskIndex: 1, rootThreadId: rootThread, valid: true });
     const lineage = await fixture.provider.jobs.lineageForParentThread(rootThread);
     expect(lineage.map(job => job.jobId)).toContain(child.jobId);
     expect(lineage.find(job => job.jobId === child.jobId)).toMatchObject({ parentJobId: intendedParent.jobId, parentTaskIndex: 1 });

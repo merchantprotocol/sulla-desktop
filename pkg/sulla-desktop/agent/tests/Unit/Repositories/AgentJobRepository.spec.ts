@@ -216,6 +216,45 @@ dbDescribe('AgentJobRepository', () => {
     expect(rows.map(row => row.jobId)).not.toContain(unrelated.jobId);
   });
 
+  it('fails closed when a validated cycle continues beyond the recursion depth cap', async() => {
+    // risk: stopCascade must not mutate a partial prefix and leave the rest of a corrupt cycle running.
+    const depth = 66;
+    const cycle = Array.from({ length: depth }, (_, index) => {
+      const input = job(`repository-cascade-deep-cycle-${ index }`);
+      input.tasks[0] = { ...input.tasks[0], threadId: `repository-cascade-deep-cycle-thread-${ index }` };
+      return input;
+    });
+    for (const input of cycle) await repository.insertJob(input);
+
+    // Construct a persisted, exact-task cycle only after every owner task exists.
+    for (let index = 0; index < cycle.length; index++) {
+      const parent = cycle[(index + cycle.length - 1) % cycle.length];
+      await database.query(`UPDATE agent_jobs SET parent_channel = 'synthetic', parent_thread_id = $2,
+        parent_job_id = $3, parent_task_index = 0, parent_identity_thread_id = $2, parent_identity_state = 'validated'
+        WHERE job_id = $1`, [cycle[index].jobId, parent.tasks[0].threadId, parent.jobId]);
+    }
+
+    // The depth cap is reached before the CTE could emit the repeated root; no partial stop set is safe.
+    expect(await repository.cascadeJobs(cycle[0].jobId)).toEqual([]);
+
+    // The deepest supported acyclic tree still returns every job (root depth 0 through child depth 64).
+    const acyclic = Array.from({ length: 65 }, (_, index) => {
+      const input = job(`repository-cascade-acyclic-${ index }`, Date.now() + index);
+      input.tasks[0] = { ...input.tasks[0], threadId: `repository-cascade-acyclic-thread-${ index }` };
+      return input;
+    });
+    for (const input of acyclic) await repository.insertJob(input);
+    for (let index = 1; index < acyclic.length; index++) {
+      const parent = acyclic[index - 1];
+      await database.query(`UPDATE agent_jobs SET parent_channel = 'synthetic', parent_thread_id = $2,
+        parent_job_id = $3, parent_task_index = 0, parent_identity_thread_id = $2, parent_identity_state = 'validated'
+        WHERE job_id = $1`, [acyclic[index].jobId, parent.tasks[0].threadId, parent.jobId]);
+    }
+    const acyclicJobs = await repository.cascadeJobs(acyclic[0].jobId);
+    expect(acyclicJobs).toHaveLength(65);
+    expect(acyclicJobs.map(row => row.jobId)).toContain(acyclic[64].jobId);
+  });
+
   it('refuses reopen claims for stopped, failed, over-limit, and actively leased tasks', async() => {
     // risk: replaying terminal work or running two generations concurrently
     const createSettled = async(id: string, taskStatus: 'completed' | 'blocked' | 'error' | 'stopped', jobStatus: AgentJob['status']) => {

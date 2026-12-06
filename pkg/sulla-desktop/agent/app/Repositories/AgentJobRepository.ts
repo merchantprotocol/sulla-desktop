@@ -335,10 +335,10 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
   async cascadeJobs(jobId: string): Promise<AgentJob[]> {
     // The mutation loop re-reads each job by id. Discover descendants only from
     // validated task keys (or unique legacy inference), never a reused thread id.
-    const rows = await this.connection.select(`WITH RECURSIVE descendants(job_id, path, is_cycle, depth) AS (
-      SELECT job_id, ARRAY[job_id]::text[], FALSE, 0 FROM agent_jobs WHERE job_id = $1
+    const rows = await this.connection.select(`WITH RECURSIVE descendants(job_id, path, is_cycle, depth, depth_limit_reached) AS (
+      SELECT job_id, ARRAY[job_id]::text[], FALSE, 0, FALSE FROM agent_jobs WHERE job_id = $1
       UNION ALL
-      SELECT child.job_id, parent.path || child.job_id, child.job_id = ANY(parent.path), parent.depth + 1
+      SELECT child.job_id, parent.path || child.job_id, child.job_id = ANY(parent.path), parent.depth + 1, parent.depth = 64
       FROM descendants parent
         JOIN agent_job_tasks task ON task.job_id = parent.job_id AND task.thread_id IS NOT NULL
         JOIN agent_jobs child ON child.parent_job_id = parent.job_id AND child.parent_task_index = task.task_index
@@ -347,13 +347,13 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
           AND (child.parent_identity_state = 'validated' OR (
             SELECT COUNT(*) = 1 FROM agent_job_tasks owner_task WHERE owner_task.thread_id = child.parent_identity_thread_id
           ))
-      WHERE NOT parent.is_cycle AND parent.depth < 64
+      WHERE NOT parent.is_cycle AND parent.depth <= 64
     )
     SELECT job_id, status, created_at, finished_at, task_count, parent_channel, parent_thread_id, parent_agent_id, visibility,
       parent_job_id, parent_task_index, parent_identity_thread_id, parent_identity_state,
       '[]'::jsonb AS results, '[]'::jsonb AS tasks
-    FROM agent_jobs WHERE job_id IN (SELECT job_id FROM descendants WHERE NOT is_cycle)
-      AND NOT EXISTS (SELECT 1 FROM descendants WHERE is_cycle)
+    FROM agent_jobs WHERE job_id IN (SELECT job_id FROM descendants WHERE NOT is_cycle AND NOT depth_limit_reached)
+      AND NOT EXISTS (SELECT 1 FROM descendants WHERE is_cycle OR depth_limit_reached)
     ORDER BY created_at, job_id LIMIT 1000`, [jobId]);
     return rows.map(row => this.map(row));
   }
