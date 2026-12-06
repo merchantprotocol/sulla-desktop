@@ -551,7 +551,9 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
   expect(cards).toHaveLength(1);
   expect(chat.wrapper!.findAllComponents(kind.component as any).some(card => card.element === cards[0].element)).toBe(true);
   if (kind.name === 'Files publish approval') {
-    expect(world.desktop.fileVersionReads).toEqual([{ fileId: 'file-1', versionId: 'version-1' }]);
+    // The card can reload or remount; every read must still name the exact requested version.
+    expect(world.desktop.fileVersionReads.length).toBeGreaterThan(0);
+    expect(world.desktop.fileVersionReads.every(read => read.fileId === 'file-1' && read.versionId === 'version-1')).toBe(true);
     expect(cards[0].text()).toContain('A real, loadable Files version.');
   }
   expect(kind.open(cards[0])).toBe(true);
