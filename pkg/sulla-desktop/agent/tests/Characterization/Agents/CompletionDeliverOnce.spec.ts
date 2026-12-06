@@ -59,6 +59,7 @@ dbDescribe('BackendGraphWebSocketService child result delivers once (real Postgr
     (instance as any).resumeContexts = new Map();
     (instance as any).readinessWaits = new Map();
     (instance as any).dispatchedRuns = new Set();
+    (instance as any).activeCompletionConsumptions = new Map();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
     return instance;
   }
