@@ -5,6 +5,7 @@ import { Service, type Clock } from '@sulla/foundation';
 import { AgentJobRepository } from '../Repositories/AgentJobRepository';
 import type { AgentStateService } from './AgentStateService';
 import { AgentModelStatusRegistry } from '../../services/AgentModelStatusRegistry';
+import { AgentLineageIndex } from './AgentLineageIndex';
 import { JobIdGenerator } from './JobIdGenerator';
 import { JobRecoveryService } from './JobRecoveryService';
 import { JobRuntimeRegistry } from './JobRuntimeRegistry';
@@ -36,14 +37,21 @@ async updateJobTask(jobId: string, index: number, patch: Partial<AgentJobTask>):
   }, undefined, false);
 }
 /** Visible this.runtime.jobs for one graph thread. Hot cache wins over persisted rows. */
-async getJobsForParentThread(parentThreadId: string): Promise<AgentJob[]> {
-  return (await this.states.jobsForParentThread(parentThreadId)).sort((a, b) => a.createdAt - b.createdAt);
+async getJobsForParentThread(parentThreadId: string, parentIdentity?: CreateJobOptions['parentIdentity']): Promise<AgentJob[]> {
+  return (await this.states.jobsForParentThread(parentThreadId, parentIdentity)).sort((a, b) => a.createdAt - b.createdAt);
 }
 /** Count direct open child tasks while treating a queued hard stop as closed immediately. */
 async openChildrenForThread(parentThreadId: string): Promise<number> {
   // Only running/parked jobs can hold open tasks, so the bounded live read is exact.
-  return (await this.states.refreshLive()).filter(job => job.parentThreadId === parentThreadId && !this.states.hasPendingTerminalWrite(job.jobId))
-    .reduce((count, job) => count + (['running','parked'].includes(job.status) ? job.tasks.filter(task => ['queued','running','parked'].includes(task.status)).length : 0), 0);
+  const jobs = await this.states.refreshLive();
+  const lineages = new AgentLineageIndex(jobs);
+  return jobs.reduce((count, job) => {
+    if (job.parentThreadId !== parentThreadId || this.states.hasPendingTerminalWrite(job.jobId)) return count;
+    const lineage = lineages.lineage(job);
+    if (!lineage.valid || lineage.parentJobId === null) return count;
+    return count + (['running', 'parked'].includes(job.status)
+      ? job.tasks.filter(task => ['queued', 'running', 'parked'].includes(task.status)).length : 0);
+  }, 0);
 }
 
 async dismissJobTask(jobId: string, parentThreadId: string, taskIndex: number): Promise<boolean> {

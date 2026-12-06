@@ -94,10 +94,35 @@ describe('AgentFleetProjectionService', () => {
     const first = job('cycle-a', 'cycle-b-thread', [task('cycle-a-thread')], 2);
     const second = job('cycle-b', 'cycle-a-thread', [task('cycle-b-thread')], 3);
     const index = new AgentLineageIndex([orphan, first, second]);
-    expect(index.lineage(orphan)).toEqual({ parentJobId: null, parentTaskIndex: null, rootThreadId: 'missing-thread' });
-    expect(index.lineage(first).rootThreadId).toBeTruthy();
+    expect(index.lineage(orphan)).toEqual({ parentJobId: null, parentTaskIndex: null, rootThreadId: 'missing-thread', depth: 0, valid: true });
+    expect(index.lineage(first)).toMatchObject({ rootThreadId: null, valid: false });
     expect(index.descendants('missing-thread').map(value => value.jobId)).toEqual(['orphan']);
     expect(index.descendants('unrelated')).toEqual([]);
+  });
+
+  it('uses the exact validated task key when a thread is reused and never falls back from stale bindings', () => {
+    // risk: hierarchy disclosure or actions are attributed to an older unrelated task sharing a thread id
+    const older = job('older-owner', 'other-root', [task('shared-thread')], 1);
+    const intended = { ...job('intended-owner', 'root', [task('other-thread'), task('shared-thread')], 2), parentIdentityState: 'unbound' as const };
+    const child = { ...job('child', 'shared-thread', [task('child-thread')], 3), parentJobId: intended.jobId,
+      parentTaskIndex: 1, parentIdentityThreadId: 'shared-thread', parentIdentityState: 'validated' as const };
+    const index = new AgentLineageIndex([older, intended, child]);
+    expect(index.lineage(child)).toEqual({ parentJobId: 'intended-owner', parentTaskIndex: 1, rootThreadId: 'root', depth: 1, valid: true });
+
+    const wrongIndex = { ...child, parentTaskIndex: 0 };
+    const wrongThread = { ...child, parentIdentityThreadId: 'not-the-owner-thread' };
+    const wrongParentThread = { ...child, parentThreadId: 'not-the-authenticated-thread' };
+    const missingIdentityThread = { ...child, parentIdentityThreadId: null };
+    const missingOwner = { ...child, parentJobId: 'missing-owner' };
+    const stale = { ...child, parentIdentityState: 'invalid' as const };
+    const invalid = new AgentLineageIndex([older, intended, wrongIndex, wrongThread, missingOwner, stale]);
+    const wrongParentThreadIndex = new AgentLineageIndex([older, intended, wrongParentThread]);
+    expect(wrongParentThreadIndex.lineage(wrongParentThread)).toMatchObject({ rootThreadId: null, valid: false });
+    for (const candidate of [wrongIndex, wrongThread, missingOwner, stale]) {
+      expect(invalid.lineage(candidate)).toMatchObject({ parentJobId: null, parentTaskIndex: null, rootThreadId: null, valid: false });
+    }
+    expect(new AgentLineageIndex([older, intended, missingIdentityThread]).lineage(missingIdentityThread))
+      .toMatchObject({ rootThreadId: null, valid: false });
   });
 
   it('projects task-scoped model activity instead of an old check-in or sibling activity', async() => {

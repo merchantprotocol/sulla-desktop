@@ -93,4 +93,38 @@ describe('AgentStateProjector concurrent reads', () => {
 
     expect(await projector.snapshot()).toMatchObject({ version: 2, revision: { sourceGeneration: 2, sequence: 2 } });
   });
+
+  it('counts waiting children against the exact validated parent task and excludes stale thread-only matches', async() => {
+    // risk: reused thread IDs make unrelated tasks wait or allow a parent to return before its child settles.
+    const olderOwner: AgentJob = {
+      jobId: 'older-owner', status: 'running', createdAt: 1, finishedAt: null, taskCount: 1, results: [],
+      parentThreadId: 'older-root', parentIdentityState: 'unbound',
+      tasks: [{ agentId: 'manager', label: 'older owner', prompt: 'work', status: 'running', threadId: 'shared-task-thread' }],
+    };
+    const intendedParent: AgentJob = {
+      jobId: 'intended-owner', status: 'running', createdAt: 2, finishedAt: null, taskCount: 2, results: [],
+      parentThreadId: 'intended-root', parentIdentityState: 'unbound',
+      tasks: [
+        { agentId: 'manager', label: 'other task', prompt: 'work', status: 'running', threadId: 'other-task-thread' },
+        { agentId: 'manager', label: 'intended task', prompt: 'work', status: 'running', threadId: 'shared-task-thread' },
+      ],
+    };
+    const child: AgentJob = {
+      jobId: 'validated-child', status: 'running', createdAt: 3, finishedAt: null, taskCount: 1, results: [],
+      parentThreadId: 'shared-task-thread', parentJobId: intendedParent.jobId, parentTaskIndex: 1,
+      parentIdentityThreadId: 'shared-task-thread', parentIdentityState: 'validated',
+      tasks: [{ agentId: 'worker', label: 'child', prompt: 'work', status: 'running', threadId: 'child-thread' }],
+    };
+    const staleChild: AgentJob = {
+      ...child, jobId: 'stale-child', createdAt: 4, parentJobId: olderOwner.jobId, parentTaskIndex: 0,
+      parentIdentityState: 'invalid',
+    };
+    const states = { jobsForProjection: async() => [olderOwner, intendedParent, child, staleChild], version: 1, isLive: () => true };
+    const projector = new AgentStateProjector(states as unknown as AgentStateService, { latest: async() => null });
+
+    const snapshot = await projector.snapshot();
+
+    expect(snapshot.rows.filter(row => row.jobId === olderOwner.jobId).map(row => row.waitingOnChildren)).toEqual([0]);
+    expect(snapshot.rows.filter(row => row.jobId === intendedParent.jobId).map(row => row.waitingOnChildren)).toEqual([0, 1]);
+  });
 });

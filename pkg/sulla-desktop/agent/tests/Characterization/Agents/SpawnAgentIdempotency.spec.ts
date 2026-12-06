@@ -11,6 +11,7 @@ import { modelRouter, recommendedState } from '../../../languagemodels/modelRout
 import { TestDatabase } from '../../Support/TestDatabase';
 import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
+import { HiddenAgentTaskRunner } from '../../../services/HiddenAgentTaskRunner';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
@@ -37,8 +38,11 @@ dbDescribe('spawn_agent idempotent structured output (real tool and repository)'
 
     constructor() { super(); this.allowVisibleTabs = true; }
 
-    run(parentThreadId: string, input: unknown, caller = 'coding-manager') {
-      this.setState({ metadata: { threadId: parentThreadId, wsChannel: caller, agentId: caller, routedAgentId: caller } } as any);
+    run(parentThreadId: string, input: unknown, caller = 'coding-manager', delegatedIdentity?: { jobId: string; taskIndex: number }) {
+      this.setState({ metadata: {
+        threadId: parentThreadId, wsChannel: caller, agentId: caller, routedAgentId: caller,
+        ...(delegatedIdentity ? { subAgentDepth: 1, delegatedJobId: delegatedIdentity.jobId, delegatedTaskIndex: delegatedIdentity.taskIndex } : {}),
+      } } as any);
       return this.call(input);
     }
   }
@@ -99,6 +103,40 @@ dbDescribe('spawn_agent idempotent structured output (real tool and repository)'
     ] });
     expect(mixed.result).toMatchObject({ mode: 'async', jobId: existingHidden.jobId }); // risk: mixed-mode tab metadata loss
     expect((mixed.result as any).tabs[0].jobId).toBe(existingTab.jobId);
+  });
+
+  it('persists the authenticated nonzero parent task from the real hidden spawn path when its thread is reused', async() => {
+    // risk: a hidden production spawn binds to an older unrelated job that reused this parent thread
+    const sharedThread = `reused-parent-thread-${ Date.now() }`;
+    const olderOwner = await registry.createJob([{
+      agentId: 'coding-manager', label: 'older-owner', prompt: 'synthetic owner', status: 'running', threadId: sharedThread,
+    }], 'account-manager', `older-root-${ Date.now() }`, { parentAgentId: 'account-manager' });
+    const intendedParent = await registry.createJob([
+      { agentId: 'coding-manager', label: 'other-task', prompt: 'synthetic owner', status: 'running', threadId: `other-${ Date.now() }` },
+      { agentId: 'coding-manager', label: 'intended-task', prompt: 'synthetic owner', status: 'running', threadId: sharedThread },
+    ], 'account-manager', `intended-root-${ Date.now() }`, { parentAgentId: 'account-manager' });
+    const runner = vi.spyOn(HiddenAgentTaskRunner.prototype, 'run').mockImplementation(async({ task, threadId }) => ({
+      label: task.label, status: 'completed', output: 'Synthetic child result', threadId,
+    }));
+
+    try {
+      const response = await new SpawnHarness().run(sharedThread, { async: false, tasks: [{
+        agentId: 'codex-sol-worker', label: `identity-child-${ Date.now() }`, prompt: 'synthetic child',
+      }] }, 'coding-manager', { jobId: intendedParent.jobId, taskIndex: 1 });
+      expect(response.success, JSON.stringify(response)).toBe(true);
+      const childJob = await registry.getJob((response.result as any).jobId);
+      expect(childJob).toMatchObject({
+        parentThreadId: sharedThread,
+        parentJobId: intendedParent.jobId,
+        parentTaskIndex: 1,
+        parentIdentityThreadId: sharedThread,
+        parentIdentityState: 'validated',
+      });
+      expect(childJob?.parentJobId).not.toBe(olderOwner.jobId);
+      expect(runner).toHaveBeenCalledOnce();
+    } finally {
+      runner.mockRestore();
+    }
   });
 
   it('captures a chat-specific route through the existing spawn and settlement path', async() => {

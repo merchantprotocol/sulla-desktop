@@ -71,6 +71,7 @@ import { RunActivity } from '../../services/RunActivity';
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibilityDecision } from '../../services/TabVisibilityResolver';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
+import { SpawnParentIdentityResolver } from '../../app/ValueObjects/AuthenticatedParentTaskIdentity';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
@@ -183,6 +184,7 @@ export class SpawnAgentWorker extends BaseTool {
       getJob:                   jobId => getJob(jobId),
       deliver:                  (job, results, taskIndex, failureReason) => deliverJobCompletion(job, results, taskIndex, failureReason),
     }),
+    private readonly parentIdentityResolver = new SpawnParentIdentityResolver(),
   ) {
     super();
   }
@@ -261,13 +263,17 @@ export class SpawnAgentWorker extends BaseTool {
       };
     }
 
-    const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
+    const metadata = (this.state as any)?.metadata;
+    const parentChannel = metadata?.wsChannel || 'sulla-desktop';
     // The orchestrator's own conversation thread. Jobs use this to wake the
     // parent graph with their results when they finish, so an orchestrator
     // that fired-and-forgot doesn't sit thinking its sub-agents "died".
-    const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
+    const parentThreadId: string | undefined = metadata?.threadId;
     const plans: TabPlan[] = [];
-    const callerIsHiddenJob = Number((this.state as any)?.metadata?.subAgentDepth ?? 0) > 0;
+    const callerIsHiddenJob = Number(metadata?.subAgentDepth ?? 0) > 0;
+    let parentIdentity: ReturnType<SpawnParentIdentityResolver['resolve']>;
+    try { parentIdentity = this.parentIdentityResolver.resolve(metadata) }
+    catch (error) { return { successBoolean: false, responseString: (error as Error).message } }
 
     // New jobs use the stored slug. Existing job records retain their captured selectors.
     for (const task of tasks) {
@@ -462,7 +468,7 @@ export class SpawnAgentWorker extends BaseTool {
     const tabs: LaunchedTab[] = [];
     for (const index of tabIndexes) {
       try {
-        tabs.push(await this.launchTab(tasks[index], plans[index].routable!, parentDepth, plans[index].decision));
+        tabs.push(await this.launchTab(tasks[index], plans[index].routable!, parentDepth, plans[index].decision, parentIdentity));
       } catch (err) {
         const opened = tabs.length ? ` Already opened: ${ tabs.map(tab => `${ tab.title } (${ tab.jobId })`).join(', ') }.` : '';
         return { successBoolean: false, responseString: `Tab launch for task ${ index } failed: ${ (err as Error).message }.${ opened }` };
@@ -483,7 +489,7 @@ export class SpawnAgentWorker extends BaseTool {
       }), decisions);
     }
 
-    const hidden = await this.launchHidden(hiddenTasks, input, parentDepth, hiddenDecisions);
+    const hidden = await this.launchHidden(hiddenTasks, input, parentDepth, hiddenDecisions, parentIdentity);
     if (tabs.length === 0 || !hidden.successBoolean) return this.withTaskVisibility(hidden, decisions);
     return this.withTaskVisibility(this.response({ ...(hidden.result as Record<string, unknown>), tabs }, hidden.successBoolean), decisions);
   }
@@ -520,7 +526,8 @@ export class SpawnAgentWorker extends BaseTool {
    * A decision that names a tabParentThreadId opens the tab under that thread
    * (the root human chat, when the caller is a hidden child).
    */
-  private async launchTab(task: SpawnTask, childAgent: RoutableAgent, parentDepth: number, decision: TabVisibilityDecision): Promise<LaunchedTab> {
+  private async launchTab(task: SpawnTask, childAgent: RoutableAgent, parentDepth: number, decision: TabVisibilityDecision,
+    parentIdentity?: ReturnType<SpawnParentIdentityResolver['resolve']>): Promise<LaunchedTab> {
     const { resolveLaunchModelPrecedence } = await import('../../languagemodels/modelPrecedence');
     const launchPrecedence = resolveLaunchModelPrecedence({
       override: { provider: task.provider, model: task.model, effort: task.effort },
@@ -570,6 +577,7 @@ export class SpawnAgentWorker extends BaseTool {
       depth,
     }], parentChannel, parentThreadId, {
       visibility: 'tab', parentAgentId,
+      parentIdentity,
       dedupeLabel: task.label?.trim() || undefined,
     });
 
@@ -628,7 +636,8 @@ export class SpawnAgentWorker extends BaseTool {
   }
 
   /** Background children: one job for the batch, each child a full graph run. */
-  private async launchHidden(tasks: SpawnTask[], input: any, parentDepth: number, decisions: TabVisibilityDecision[]): Promise<ToolResponse> {
+  private async launchHidden(tasks: SpawnTask[], input: any, parentDepth: number, decisions: TabVisibilityDecision[],
+    parentIdentity?: ReturnType<SpawnParentIdentityResolver['resolve']>): Promise<ToolResponse> {
     // ── Options ───────────────────────────────────────────────────
     const parallel: boolean = input.parallel !== false; // default true
     const async_: boolean = input.async !== false;       // default true
@@ -672,6 +681,7 @@ export class SpawnAgentWorker extends BaseTool {
     const jobOptions = {
       visibility:  'hidden' as const,
       parentAgentId,
+      parentIdentity,
       // Dedupe is intentionally per single-task call; multi-task batches are
       // never partially reused. An omitted label opts out completely.
       dedupeLabel: tasks.length === 1 ? tasks[0].label?.trim() : undefined,

@@ -11,7 +11,6 @@ import { AgentJobChildrenQuery } from '../../../app/Repositories/AgentJobChildre
 import { AgentJobRetentionRepository } from '../../../app/Repositories/AgentJobRetentionRepository';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import { TestDatabase } from '../../Support/TestDatabase';
-import { up as normalizeTasks } from '../../../database/migrations/0155_normalize_agent_job_tasks';
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
 
@@ -42,6 +41,12 @@ dbDescribe('AgentJobRepository', () => {
     tasks: [{ agentId: 'worker', label: 'lane', prompt: 'work', status: 'running' }],
     visibility: 'hidden', completionDeliveredAt: null, dismissedAt: null,
   });
+  const bindToTask = (child: AgentJob, parent: AgentJob, taskIndex: number): AgentJob => {
+    const threadId = parent.tasks[taskIndex]?.threadId;
+    if (!threadId) throw new Error(`Parent task ${ taskIndex } has no thread identity.`);
+    return { ...child, parentThreadId: threadId, parentJobId: parent.jobId, parentTaskIndex: taskIndex,
+      parentIdentityThreadId: threadId, parentIdentityState: 'validated' };
+  };
 
   it('allows only one concurrent reopen claim and preserves generation history', async() => {
     // risk: duplicate worker execution and loss of prior completion evidence
@@ -66,9 +71,8 @@ dbDescribe('AgentJobRepository', () => {
     parent.tasks = [{ ...parent.tasks[0], threadId: 'heartbeat-parent-task-0' }, { ...parent.tasks[0], threadId: 'heartbeat-parent-task-1' }];
     parent.taskCount = 2;
     await repository.insertJob(parent);
-    // The database resolves parent_job_id / parent_task_index from the child's parent thread (migration 0155).
     const child = (id: string, task: Partial<AgentJob['tasks'][number]>, parentTaskIndex = 0): AgentJob => {
-      const input = { ...job(id), parentThreadId: `heartbeat-parent-task-${ parentTaskIndex }` };
+      const input = bindToTask(job(id), parent, parentTaskIndex);
       input.tasks[0] = { ...input.tasks[0], ...task };
       return input;
     };
@@ -84,6 +88,31 @@ dbDescribe('AgentJobRepository', () => {
 
     await repository.insertJob(child('heartbeat-child-open-blocker', { status: 'blocked' }));
     expect(await children.hasRunningChildren(parent.jobId, 0)).toBe(true);
+  });
+
+  it('counts open children by their validated parent task, not a reused or invalid thread binding', async() => {
+    // risk: a reused or stale thread makes return_result reject a valid contract or lets a manager outlive open children.
+    const olderOwner = job('open-child-older-owner');
+    olderOwner.tasks[0] = { ...olderOwner.tasks[0], threadId: 'open-child-shared-thread' };
+    const intendedOwner = job('open-child-intended-owner');
+    intendedOwner.tasks = [
+      { ...intendedOwner.tasks[0], threadId: 'open-child-other-thread' },
+      { ...intendedOwner.tasks[0], threadId: 'open-child-shared-thread' },
+    ];
+    intendedOwner.taskCount = 2;
+    await repository.insertJob(olderOwner);
+    await repository.insertJob(intendedOwner);
+
+    const validChild = bindToTask({ ...job('open-child-valid'), parentThreadId: 'open-child-shared-thread' }, intendedOwner, 1);
+    const staleChild = { ...job('open-child-stale'), parentThreadId: 'open-child-shared-thread',
+      parentJobId: olderOwner.jobId, parentTaskIndex: 0, parentIdentityThreadId: 'open-child-shared-thread',
+      parentIdentityState: 'invalid' as const };
+    await repository.insertJob(validChild);
+    await repository.insertJob(staleChild);
+
+    expect(await repository.openChildrenForThread('open-child-shared-thread')).toBe(1);
+    expect(await children.hasRunningChildren(intendedOwner.jobId, 1)).toBe(true);
+    expect(await children.hasRunningChildren(olderOwner.jobId, 0)).toBe(false);
   });
 
   it('finds an inline review only for the same saved reviewer selection', async() => {
@@ -175,7 +204,7 @@ dbDescribe('AgentJobRepository', () => {
     const childThread = 'preloop-lineage-child';
     const direct = { ...job('preloop-lineage-direct'), parentThreadId: rootThread };
     direct.tasks[0] = { ...direct.tasks[0], threadId: childThread };
-    const descendant = { ...job('preloop-lineage-descendant'), parentThreadId: childThread };
+    const descendant = bindToTask({ ...job('preloop-lineage-descendant'), parentThreadId: childThread }, direct, 0);
     const unrelated = { ...job('preloop-lineage-unrelated'), parentThreadId: 'another-thread' };
     await repository.insertJob(direct);
     await repository.insertJob(descendant);
@@ -271,12 +300,10 @@ dbDescribe('AgentJobRepository', () => {
   it('backfills typed task ownership idempotently and projects ancestors without payload JSON', async() => {
     // risk: losing job/task ownership across migration restart or omitting a finished ancestor
     const base = Date.now();
-    const child = { ...job('projection-child', base), parentThreadId: 'projection-root-thread', tasks: [
+    const child = { ...job('projection-child', base), tasks: [
       { agentId: 'worker', label: 'active', prompt: 'synthetic', status: 'running' as const, threadId: 'projection-live-thread', visibility: 'tab' as const },
       { agentId: 'worker-2', label: 'queued', prompt: 'synthetic', status: 'queued' as const, threadId: 'projection-live-thread-2' },
     ] };
-    // Child is written before its parent ownership row; parent insertion must repair the relation.
-    await repository.insertJob(child);
     const ancestor = job('projection-ancestor', base - 3_000);
     ancestor.status = 'completed';
     ancestor.finishedAt = Date.now() - 60 * 60_000;
@@ -284,12 +311,17 @@ dbDescribe('AgentJobRepository', () => {
     await repository.insertJob(ancestor);
     await repository.complete({ ...ancestor, status: 'completed', finishedAt: Date.now() });
     await database.query(`UPDATE agent_jobs SET finished_at = now() - interval '1 hour' WHERE job_id = $1`, [ancestor.jobId]);
-    const cycleA = { ...job('projection-cycle-a', base - 2_000), parentThreadId: 'projection-cycle-b-thread' };
+    const boundChild = bindToTask({ ...child, parentThreadId: 'projection-root-thread' }, ancestor, 0);
+    await repository.insertJob(boundChild);
+    const cycleA = { ...job('projection-cycle-a', base - 2_000) };
     cycleA.tasks[0] = { ...cycleA.tasks[0], threadId: 'projection-cycle-a-thread' };
-    const cycleB = { ...job('projection-cycle-b', base - 1_000), parentThreadId: 'projection-cycle-a-thread' };
-    cycleB.tasks[0] = { ...cycleB.tasks[0], threadId: 'projection-cycle-b-thread' };
     await repository.insertJob(cycleA);
+    const cycleB = bindToTask({ ...job('projection-cycle-b', base - 1_000), parentThreadId: 'projection-cycle-a-thread' }, cycleA, 0);
+    cycleB.tasks[0] = { ...cycleB.tasks[0], threadId: 'projection-cycle-b-thread' };
     await repository.insertJob(cycleB);
+    await database.query(`UPDATE agent_jobs SET parent_thread_id = 'projection-cycle-b-thread', parent_job_id = $2,
+      parent_task_index = 0, parent_identity_thread_id = 'projection-cycle-b-thread', parent_identity_state = 'validated'
+      WHERE job_id = $1`, [cycleA.jobId, cycleB.jobId]);
     await repository.complete({ ...cycleB, status: 'completed', finishedAt: Date.now() });
     await database.query(`UPDATE agent_jobs SET finished_at = now() - interval '1 hour' WHERE job_id = $1`, [cycleB.jobId]);
     const recentTerminal = job('projection-recent-terminal', base - 100);
@@ -306,14 +338,15 @@ dbDescribe('AgentJobRepository', () => {
         { job_id: child.jobId, task_index: 1, task_status: 'queued', thread_id: 'projection-live-thread-2' },
       ]);
     await database.query(`DELETE FROM agent_job_tasks WHERE job_id = $1`, [ancestor.jobId]);
-    await database.query(normalizeTasks);
-    await database.query(normalizeTasks);
+    await database.query(`UPDATE agent_jobs SET tasks = tasks WHERE job_id = $1`, [ancestor.jobId]);
+    await database.query(`UPDATE agent_jobs SET tasks = tasks WHERE job_id = $1`, [ancestor.jobId]);
     expect(await database.query(`SELECT thread_id FROM agent_job_tasks WHERE job_id = $1`, [ancestor.jobId]))
       .toEqual([{ thread_id: 'projection-root-thread' }]);
 
     const projected = await repository.jobsForProjection(120_000);
     expect(projected.map(item => item.jobId)).toEqual([ancestor.jobId, cycleA.jobId, cycleB.jobId, recentTerminal.jobId, child.jobId]);
-    expect(projected.find(item => item.jobId === child.jobId)).toMatchObject({ parentJobId: ancestor.jobId, parentTaskIndex: 0 });
+    expect(projected.find(item => item.jobId === boundChild.jobId)).toMatchObject({ parentJobId: ancestor.jobId, parentTaskIndex: 0,
+      parentIdentityThreadId: 'projection-root-thread', parentIdentityState: 'validated' });
     expect(projected[0].tasks[0]).toMatchObject({ threadId: 'projection-root-thread', status: 'completed' });
     expect(projected.find(item => item.jobId === child.jobId)?.tasks).toMatchObject([
       { threadId: 'projection-live-thread', status: 'running', visibility: 'tab' },
@@ -323,9 +356,11 @@ dbDescribe('AgentJobRepository', () => {
     expect(JSON.stringify(projected)).not.toContain('PRIVATE SYNTHETIC PAYLOAD');
 
     await repository.replaceState({ ...ancestor, tasks: [{ ...ancestor.tasks[0], threadId: 'projection-root-thread-renamed' }] });
-    expect((await repository.job(child.jobId))?.parentJobId).toBeNull();
+    expect(await repository.job(boundChild.jobId)).toMatchObject({ parentJobId: ancestor.jobId, parentTaskIndex: 0,
+      parentIdentityThreadId: 'projection-root-thread', parentIdentityState: 'invalid' });
     await repository.replaceState({ ...ancestor, tasks: ancestor.tasks });
-    expect((await repository.job(child.jobId))?.parentJobId).toBe(ancestor.jobId);
+    expect(await repository.job(boundChild.jobId)).toMatchObject({ parentJobId: ancestor.jobId, parentTaskIndex: 0,
+      parentIdentityThreadId: 'projection-root-thread', parentIdentityState: 'invalid' });
   });
 
 
@@ -380,6 +415,12 @@ dbDescribe('AgentJobRepository', () => {
       const current = job(`projection-deep-${ depth }`, base + depth);
       current.parentThreadId = parentThreadId;
       current.tasks[0] = { ...current.tasks[0], status: 'completed', threadId: `projection-deep-thread-${ depth }` };
+      if (depth > 0) {
+        current.parentJobId = ids[depth - 1];
+        current.parentTaskIndex = 0;
+        current.parentIdentityThreadId = parentThreadId;
+        current.parentIdentityState = 'validated';
+      }
       await repository.insertJob(current);
       await repository.complete({ ...current, status: 'completed', finishedAt: base + depth });
       ids.push(current.jobId);
@@ -388,6 +429,10 @@ dbDescribe('AgentJobRepository', () => {
     const leaf = { ...job('projection-deep-live-leaf'), parentThreadId, tasks: [{
       agentId: 'leaf', label: 'leaf', prompt: 'synthetic', status: 'running' as const, threadId: 'projection-deep-live-thread',
     }] };
+    leaf.parentJobId = ids[ids.length - 1];
+    leaf.parentTaskIndex = 0;
+    leaf.parentIdentityThreadId = parentThreadId;
+    leaf.parentIdentityState = 'validated';
     await repository.insertJob(leaf);
     const result = await repository.jobsForProjection(0);
     expect(result.map(item => item.jobId)).toEqual([...ids, leaf.jobId]);
@@ -400,13 +445,14 @@ dbDescribe('AgentJobRepository', () => {
     parent.tasks[0] = { ...parent.tasks[0], status: 'completed', threadId: 'projection-delete-parent-thread' };
     await repository.insertJob(parent);
     const child = job('projection-delete-child');
-    child.parentThreadId = 'projection-delete-parent-thread';
-    await repository.insertJob(child);
-    expect((await repository.job(child.jobId))?.parentJobId).toBe(parent.jobId);
+    const boundChild = bindToTask(child, parent, 0);
+    await repository.insertJob(boundChild);
+    expect(await repository.job(child.jobId)).toMatchObject({ parentJobId: parent.jobId, parentTaskIndex: 0, parentIdentityState: 'validated' });
 
     await database.query(`DELETE FROM agent_jobs WHERE job_id = $1`, [parent.jobId]);
     expect(await database.query(`SELECT task_index FROM agent_job_tasks WHERE job_id = $1`, [parent.jobId])).toEqual([]);
-    expect(await repository.job(child.jobId)).toMatchObject({ parentJobId: null, parentTaskIndex: null });
+    expect(await repository.job(child.jobId)).toMatchObject({ parentJobId: parent.jobId, parentTaskIndex: 0,
+      parentIdentityThreadId: 'projection-delete-parent-thread', parentIdentityState: 'invalid' });
   });
 
   it('projects completion status separately from a stale task error status', async() => {
@@ -557,6 +603,10 @@ dbDescribe('AgentJobRepository', () => {
     await repository.complete({ ...middle, status: 'completed', finishedAt: Date.now() });
     await database.query(`UPDATE agent_jobs SET finished_at = now() - interval '25 hours' WHERE job_id = $1`, [middle.jobId]);
     const live = { ...job('lineage-old-parent-live'), parentThreadId: 'lineage-old-parent-mid-thread' };
+    live.parentJobId = middle.jobId;
+    live.parentTaskIndex = 0;
+    live.parentIdentityThreadId = 'lineage-old-parent-mid-thread';
+    live.parentIdentityState = 'validated';
     await repository.insertJob(live);
 
     const rows = await repository.lineageForParentThread(root);
@@ -632,7 +682,7 @@ dbDescribe('AgentJobRepository', () => {
     const root = 'lineage-bound-root';
     const mid = { ...job('lineage-bound-mid'), parentThreadId: root };
     mid.tasks[0] = { ...mid.tasks[0], threadId: 'lineage-bound-mid-thread' };
-    const leaf = { ...job('lineage-bound-leaf'), parentThreadId: 'lineage-bound-mid-thread' };
+    const leaf = bindToTask({ ...job('lineage-bound-leaf'), parentThreadId: 'lineage-bound-mid-thread' }, mid, 0);
     await repository.insertJob(mid); await repository.insertJob(leaf);
     const rows = await repository.lineageForParentThread(root);
     expect(rows.map(item => item.jobId)).toEqual(['lineage-bound-mid', 'lineage-bound-leaf']);

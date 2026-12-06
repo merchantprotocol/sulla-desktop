@@ -7,6 +7,7 @@ import { resultTracking } from '../../../shared/agentResults/AgentResultCard';
 import { savedWorkerModelStatus } from '../../languagemodels/workerModelBindings';
 import { AgentModelStatusRegistry } from '../../services/AgentModelStatusRegistry';
 import { describeHungTool } from '../../services/RunLivenessClock';
+import { AgentLineageIndex } from './AgentLineageIndex';
 
 import type { AgentRuntimeLiveness } from './AgentRuntimeLiveness';
 import type { AgentStateService } from './AgentStateService';
@@ -82,20 +83,21 @@ export class AgentStateProjector {
     }
     // A terminal row can age out while either the durable read or enrichment waits.
     const now = this.clock();
-    const jobById = new Map(jobs.map(job => [job.jobId, job]));
-    const taskByKey = new Map(jobs.flatMap(job => job.tasks.map((task, taskIndex) => [`${ job.jobId }:${ taskIndex }`, task] as const)));
-    const waitingByThread = new Map<string, number>();
+    const lineages = new AgentLineageIndex(jobs);
+    const waitingByParentTask = new Map<string, number>();
     const ordered = [...jobs].sort((a, b) => a.createdAt - b.createdAt);
     for (const job of ordered) {
-      if (job.parentThreadId && ['running', 'parked'].includes(job.status)) {
-        waitingByThread.set(job.parentThreadId, (waitingByThread.get(job.parentThreadId) ?? 0) + 1);
-      }
+      if (!['running', 'parked'].includes(job.status)) continue;
+      const lineage = lineages.lineage(job);
+      if (!lineage.valid || lineage.parentJobId === null || lineage.parentTaskIndex === null) continue;
+      const parentTaskKey = `${ lineage.parentJobId }:${ lineage.parentTaskIndex }`;
+      waitingByParentTask.set(parentTaskKey, (waitingByParentTask.get(parentTaskKey) ?? 0) + 1);
     }
     const rows: AgentStateRow[] = [];
     for (const job of ordered) for (const [taskIndex, task] of job.tasks.entries()) {
       const endedAt = task.finishedAt ?? job.finishedAt;
       if (endedAt && now - endedAt > this.config.terminalTtlMs) continue;
-      const lineage = this.lineage(job, jobById, taskByKey);
+      const lineage = lineages.lineage(job);
       const checkin = latestByJob
         ? latestByJob[job.jobId]?.[taskIndex] ?? null
         : latestByTask.get(`${ job.jobId }:${ taskIndex }`) ?? null;
@@ -103,9 +105,9 @@ export class AgentStateProjector {
       const { lastActivityAt, actionCount, state, runtimeAlive, lastAction } = this.taskActivity(job, task, taskIndex, checkin, answeredByJob?.[job.jobId]?.[taskIndex] ?? null, now);
       const stoppedBy = task.stoppedBy ?? job.stoppedBy;
       const stopReason = task.stopReason ?? job.stopReason;
-      const waitingOnChildren = task.threadId ? waitingByThread.get(task.threadId) ?? 0 : 0;
+      const waitingOnChildren = waitingByParentTask.get(`${ job.jobId }:${ taskIndex }`) ?? 0;
       rows.push({ key: `${ job.jobId }:${ taskIndex }`, jobId: job.jobId, taskIndex,
-        parentJobId: job.parentJobId ?? null, parentTaskIndex: job.parentTaskIndex ?? null,
+        parentJobId: lineage.parentJobId, parentTaskIndex: lineage.parentTaskIndex,
         rootThreadId: lineage.rootThreadId, threadId: task.threadId ?? null,
         depth: lineage.depth, agentId: task.agentId || null,
         canLaunchAgents: launchableAgentIds.has(task.agentId), label: task.label || task.agentId,
@@ -152,24 +154,6 @@ export class AgentStateProjector {
     if (state === 'parked' && task.wakeAt !== undefined && task.wakeAt > this.clock()) return 'scheduled wake-up';
     if (['failed', 'lost', 'stopped'].includes(state)) return job.error || task.summary || state;
     return null;
-  }
-
-  /** Resolve persisted parent task keys; malformed cycles become visible roots instead of looping. */
-  private lineage(job: AgentJob, jobs: ReadonlyMap<string, AgentJob>, tasks: ReadonlyMap<string, AgentJobTask>): { rootThreadId: string | null; depth: number } {
-    let current = job;
-    let rootThreadId = job.parentThreadId ?? null;
-    let depth = 0;
-    const visited = new Set<string>([job.jobId]);
-    while (current.parentJobId && current.parentTaskIndex !== null && current.parentTaskIndex !== undefined) {
-      if (!tasks.has(`${ current.parentJobId }:${ current.parentTaskIndex }`)) break;
-      const parent = jobs.get(current.parentJobId);
-      if (!parent || visited.has(parent.jobId)) break;
-      visited.add(parent.jobId);
-      current = parent;
-      rootThreadId = current.parentThreadId ?? rootThreadId;
-      depth += 1;
-    }
-    return { rootThreadId, depth };
   }
 
   private toolView(state: AgentViewStatus, tool?: { name: string; startedAt: number }): AgentStateRow['toolInFlight'] {

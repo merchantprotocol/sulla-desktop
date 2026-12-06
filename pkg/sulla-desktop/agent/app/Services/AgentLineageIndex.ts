@@ -8,62 +8,105 @@ export interface AgentLineage {
   parentJobId: string | null;
   parentTaskIndex: number | null;
   rootThreadId: string | null;
+  depth: number;
+  valid: boolean;
 }
 
-interface TaskOwner { job: AgentJob; taskIndex: number }
+interface TaskOwner { job: AgentJob; taskIndex: number; threadId: string | null }
+interface ParentResolution { owner: TaskOwner | null; valid: boolean }
 
-/** Builds and queries the persisted parent-thread/task-thread relationship for one snapshot. */
+/** Resolves persisted parent pairs without allowing invalid rows to fall back to thread guesses. */
 export class AgentLineageIndex {
-  private readonly taskByThreadId = new Map<string, TaskOwner>();
+  private readonly taskByKey = new Map<string, TaskOwner>();
+  private readonly taskByThreadId = new Map<string, TaskOwner[]>();
   private readonly lineageByJobId = new Map<string, AgentLineage>();
 
   constructor(private readonly jobs: AgentJob[]) {
-    for (const job of [...jobs].sort((left, right) => left.createdAt - right.createdAt)) {
-      job.tasks.forEach((task, taskIndex) => {
-        // Older interrupted jobs can retain a null JSON array slot. Preserve
-        // task indexes without letting one malformed slot hide later lineage.
-        if (!task) return;
-        if (task.threadId && !this.taskByThreadId.has(task.threadId)) this.taskByThreadId.set(task.threadId, { job, taskIndex });
-      });
-    }
+    for (const job of jobs) job.tasks.forEach((task, taskIndex) => {
+      // Older interrupted jobs can retain a null JSON array slot. Keep its index stable.
+      if (!task) return;
+      const owner = { job, taskIndex, threadId: task.threadId ?? null };
+      this.taskByKey.set(this.key(job.jobId, taskIndex), owner);
+      if (task.threadId) {
+        const owners = this.taskByThreadId.get(task.threadId) ?? [];
+        owners.push(owner);
+        this.taskByThreadId.set(task.threadId, owners);
+      }
+    });
   }
 
   lineage(job: AgentJob): AgentLineage {
     const cached = this.lineageByJobId.get(job.jobId);
     if (cached) return cached;
-    const immediate = job.parentThreadId ? this.taskByThreadId.get(job.parentThreadId) : undefined;
+
     const visited = new Set<string>([job.jobId]);
-    let cursor = job;
-    let rootThreadId = job.parentThreadId ?? null;
-    while (cursor.parentThreadId) {
-      rootThreadId = cursor.parentThreadId;
-      const owner = this.taskByThreadId.get(cursor.parentThreadId);
-      if (!owner || visited.has(owner.job.jobId)) break;
-      visited.add(owner.job.jobId);
-      cursor = owner.job;
+    let current = job;
+    let currentParent = this.resolveParent(current);
+    let depth = 0;
+    if (!currentParent.valid) return this.remember(job.jobId, this.invalidLineage());
+
+    while (currentParent.owner) {
+      if (visited.has(currentParent.owner.job.jobId)) return this.remember(job.jobId, this.invalidLineage());
+      visited.add(currentParent.owner.job.jobId);
+      current = currentParent.owner.job;
+      depth += 1;
+      currentParent = this.resolveParent(current);
+      if (!currentParent.valid) return this.remember(job.jobId, this.invalidLineage());
     }
-    const lineage = {
+
+    const immediate = this.resolveParent(job).owner;
+    return this.remember(job.jobId, {
       parentJobId: immediate?.job.jobId ?? null,
       parentTaskIndex: immediate?.taskIndex ?? null,
-      rootThreadId,
-    };
-    this.lineageByJobId.set(job.jobId, lineage);
-    return lineage;
+      rootThreadId: current.parentThreadId ?? null,
+      depth,
+      valid: true,
+    });
   }
 
   descendants(parentThreadId: string): AgentJob[] {
-    const includedThreads = new Set([parentThreadId]);
-    const includedJobs = new Set<string>();
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const job of this.jobs) {
-        if (includedJobs.has(job.jobId) || !job.parentThreadId || !includedThreads.has(job.parentThreadId)) continue;
-        includedJobs.add(job.jobId);
-        for (const task of job.tasks) if (task?.threadId) includedThreads.add(task.threadId);
-        changed = true;
-      }
-    }
-    return this.jobs.filter(job => includedJobs.has(job.jobId)).sort((left, right) => left.createdAt - right.createdAt);
+    return this.jobs.filter(job => {
+      const lineage = this.lineage(job);
+      return lineage.valid && lineage.rootThreadId === parentThreadId;
+    }).sort((left, right) => left.createdAt - right.createdAt || left.jobId.localeCompare(right.jobId));
   }
+
+  private resolveParent(job: AgentJob): ParentResolution {
+    const state = job.parentIdentityState;
+    const hasJob = job.parentJobId !== undefined && job.parentJobId !== null;
+    const hasIndex = job.parentTaskIndex !== undefined && job.parentTaskIndex !== null;
+    const identityThreadId = job.parentIdentityThreadId ?? job.parentThreadId ?? null;
+
+    if (state === 'invalid') return { owner: null, valid: false };
+    if (state === 'unbound') return { owner: null, valid: !hasJob && !hasIndex && !job.parentIdentityThreadId };
+
+    if (state === 'validated' || state === 'legacy_inferred' || hasJob || hasIndex) {
+      if (!hasJob || !hasIndex || !identityThreadId || job.parentThreadId !== identityThreadId
+        || (state !== undefined && !job.parentIdentityThreadId)) return { owner: null, valid: false };
+      const owner = this.taskByKey.get(this.key(job.parentJobId!, job.parentTaskIndex!));
+      if (!owner || owner.job.jobId === job.jobId || owner.threadId !== identityThreadId) return { owner: null, valid: false };
+      if (state !== 'validated') {
+        const owners = this.taskByThreadId.get(identityThreadId) ?? [];
+        if (owners.length !== 1 || owners[0].job.jobId !== owner.job.jobId || owners[0].taskIndex !== owner.taskIndex) {
+          return { owner: null, valid: false };
+        }
+      }
+      return { owner, valid: true };
+    }
+
+    // Only an unbound legacy row may infer, and exactly one task must own its thread.
+    if (state === 'legacy_unbound' || state === undefined) {
+      if (hasJob || hasIndex || job.parentIdentityThreadId) return { owner: null, valid: false };
+      const threadId = job.parentThreadId;
+      if (!threadId) return { owner: null, valid: true };
+      const owners = this.taskByThreadId.get(threadId) ?? [];
+      if (owners.length === 0) return { owner: null, valid: true };
+      return owners.length === 1 ? { owner: owners[0], valid: true } : { owner: null, valid: false };
+    }
+    return { owner: null, valid: false };
+  }
+
+  private key(jobId: string, taskIndex: number): string { return `${ jobId }:${ taskIndex }`; }
+  private invalidLineage(): AgentLineage { return { parentJobId: null, parentTaskIndex: null, rootThreadId: null, depth: 0, valid: false } }
+  private remember(jobId: string, lineage: AgentLineage): AgentLineage { this.lineageByJobId.set(jobId, lineage); return lineage }
 }

@@ -5,6 +5,7 @@
 
 import { BaseTool, ToolResponse } from '../base';
 import { getJobsForParentThread, type AgentJob } from '../agents/jobRegistry';
+import { SpawnParentIdentityResolver } from '../../app/ValueObjects/AuthenticatedParentTaskIdentity';
 
 type LegacyStatus = 'open' | 'returned' | 'cancelled';
 
@@ -24,7 +25,11 @@ export class ListAgentTabContractsWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const parentThreadId = String(this.state?.metadata?.threadId ?? '').trim();
     if (!parentThreadId) return { successBoolean: false, responseString: 'list_tab_contracts must be called from a parent chat thread.' };
-    const jobs = (await getJobsForParentThread(parentThreadId))
+    const identityResolver = new SpawnParentIdentityResolver();
+    let parentIdentity: ReturnType<SpawnParentIdentityResolver['resolve']>;
+    try { parentIdentity = identityResolver.resolve(this.state?.metadata) }
+    catch (error) { return { successBoolean: false, responseString: (error as Error).message } }
+    const jobs = (await getJobsForParentThread(parentThreadId, parentIdentity))
       .filter(job => job.visibility === 'tab')
       .filter(job => !input.status || legacyStatus(job) === input.status)
       .sort((a, b) => b.createdAt - a.createdAt);
