@@ -20,7 +20,7 @@ export interface DelegatedFreshTurnPorts {
   execute(): Promise<any>;
   returnedTask(): Promise<any>;
   getJob(jobId: string): Promise<any>;
-  openChildren(threadId: string): Promise<number>;
+  openChildren(jobId: string, taskIndex: number): Promise<number>;
   pendingWait(jobId: string, taskIndex: number): Promise<unknown>;
   updateJobTask(jobId: string, taskIndex: number, patch: Record<string, unknown>): Promise<unknown>;
   endWakeTurn(jobId: string, taskIndex: number): Promise<unknown>;
@@ -101,7 +101,7 @@ export class DelegatedFreshTurnRunner {
     }
     if (advisoryOnly) return { finalState: currentState, returned: undefined };
     const job = await ports.getJob(jobId);
-    const liveChildren = await ports.openChildren(threadId);
+    const liveChildren = await ports.openChildren(jobId, taskIndex);
     const pendingWait = Boolean(await ports.pendingWait(jobId, taskIndex));
     const emptyWakeCount = (job?.tasks[taskIndex]?.emptyWakeCount ?? 0) + 1;
     const action = this.policy.emptyTurnAction({ liveChildren, pendingWait, consecutiveEmptyWakes: emptyWakeCount, pendingCompletions: completionEntries.length });

@@ -106,8 +106,12 @@ describe('AgentFleetProjectionService', () => {
     const intended = { ...job('intended-owner', 'root', [task('other-thread'), task('shared-thread')], 2), parentIdentityState: 'unbound' as const };
     const child = { ...job('child', 'shared-thread', [task('child-thread')], 3), parentJobId: intended.jobId,
       parentTaskIndex: 1, parentIdentityThreadId: 'shared-thread', parentIdentityState: 'validated' as const };
-    const index = new AgentLineageIndex([older, intended, child]);
+    const grandchild = { ...job('grandchild', 'child-thread', [task('grandchild-thread')], 4), parentJobId: child.jobId,
+      parentTaskIndex: 0, parentIdentityThreadId: 'child-thread', parentIdentityState: 'validated' as const };
+    const ambiguousLegacyChild = { ...job('legacy-child', 'shared-thread', [task('legacy-child-thread')], 5), parentIdentityState: 'legacy_unbound' as const };
+    const index = new AgentLineageIndex([older, intended, child, grandchild, ambiguousLegacyChild]);
     expect(index.lineage(child)).toEqual({ parentJobId: 'intended-owner', parentTaskIndex: 1, rootThreadId: 'root', depth: 1, valid: true });
+    expect(index.descendants('shared-thread').map(value => value.jobId)).toEqual(['child', 'grandchild']);
 
     const wrongIndex = { ...child, parentTaskIndex: 0 };
     const wrongThread = { ...child, parentIdentityThreadId: 'not-the-owner-thread' };

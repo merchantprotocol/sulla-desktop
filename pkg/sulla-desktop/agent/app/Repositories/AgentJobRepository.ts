@@ -280,14 +280,18 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     // fall back to parent_thread_id, and cycles cannot reach an unbound root.
     // An empty saved task slot is returned in place: removing a key from a JSON null is an error
     // that would otherwise fail the whole chat's read.
-    const rows = await this.connection.select(`WITH RECURSIVE up AS (
-      SELECT c.job_id AS candidate_id, c.created_at, c.job_id AS current_job_id, 0 AS depth,
+    const rows = await this.connection.select(`WITH RECURSIVE requested_thread_owners AS (
+      SELECT job_id, task_index FROM agent_job_tasks WHERE thread_id = $1
+    ), requested_thread_owner_count AS (
+      SELECT COUNT(*)::int AS count FROM requested_thread_owners
+    ), up(candidate_id, created_at, current_job_id, current_parent_task_index, depth, path) AS (
+      SELECT c.job_id AS candidate_id, c.created_at, c.job_id AS current_job_id, NULL::integer AS current_parent_task_index, 0 AS depth,
         ARRAY[c.job_id]::text[] AS path
       FROM agent_jobs c
       WHERE c.dismissed_at IS NULL
         AND (c.status IN ('running', 'parked') OR c.finished_at >= now() - INTERVAL '24 hours')
       UNION ALL
-      SELECT up.candidate_id, up.created_at, parent.job_id, up.depth + 1, up.path || parent.job_id
+      SELECT up.candidate_id, up.created_at, parent.job_id, child.parent_task_index, up.depth + 1, up.path || parent.job_id
       FROM up
       JOIN agent_jobs child ON child.job_id = up.current_job_id
       JOIN agent_job_tasks owner_task ON owner_task.job_id = child.parent_job_id
@@ -304,7 +308,13 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     ), selected AS (
       SELECT up.candidate_id AS job_id, up.created_at, MIN(up.depth) AS lineage_depth
       FROM up JOIN agent_jobs root ON root.job_id = up.current_job_id
-      WHERE root.parent_thread_id = $1
+      CROSS JOIN requested_thread_owner_count owner_count
+      WHERE ((owner_count.count = 0 AND root.parent_thread_id = $1) OR (owner_count.count = 1 AND EXISTS (
+          SELECT 1 FROM up owner_ancestor
+          JOIN requested_thread_owners thread_owner ON thread_owner.job_id = owner_ancestor.current_job_id
+            AND thread_owner.task_index = owner_ancestor.current_parent_task_index
+          WHERE owner_ancestor.candidate_id = up.candidate_id
+        )))
         AND root.parent_identity_state IN ('unbound', 'legacy_unbound')
         AND root.parent_job_id IS NULL AND root.parent_task_index IS NULL
         AND root.parent_identity_thread_id IS NULL
@@ -571,11 +581,13 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     await this.connection.run(`UPDATE agent_jobs SET status = 'running', tasks = $2::jsonb, waiting_on_children = 0 WHERE job_id = $1 AND status IN ('running', 'parked')`, [jobId, JSON.stringify(tasks)]);
   }
 
-  async openChildrenForThread(threadId: string): Promise<number> {
+  async openChildrenForTask(parentJobId: string, parentTaskIndex: number): Promise<number> {
     const row = await this.connection.first(`SELECT count(*)::int AS count
       FROM agent_jobs child
       CROSS JOIN LATERAL jsonb_array_elements(child.tasks) AS task
-      WHERE child.parent_identity_thread_id = $1
+      WHERE child.parent_job_id = $1
+        AND child.parent_task_index = $2
+        AND child.parent_thread_id = child.parent_identity_thread_id
         AND child.parent_identity_state IN ('validated', 'legacy_inferred')
         AND EXISTS (SELECT 1 FROM agent_job_tasks owner_task
           WHERE owner_task.job_id = child.parent_job_id AND owner_task.task_index = child.parent_task_index
@@ -585,7 +597,7 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
           WHERE owner_task.thread_id = child.parent_identity_thread_id
         ))
         AND child.status IN ('running', 'parked')
-        AND task->>'status' IN ('queued', 'running', 'parked')`, [threadId]);
+        AND task->>'status' IN ('queued', 'running', 'parked')`, [parentJobId, parentTaskIndex]);
     return Number(row?.count) || 0;
   }
 

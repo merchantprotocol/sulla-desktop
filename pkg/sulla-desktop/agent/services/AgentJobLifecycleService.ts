@@ -8,7 +8,7 @@ import { deliverJobCompletion, returnedJobResult } from '../tools/agents/jobDeli
 import { completeJob, getJob, parkJobTask, recordTaskCompletionOnce, resumeParkedJob } from '../tools/agents/jobRegistry';
 
 interface ParkedWaiter { resolve: () => void; }
-export interface ChildDependencyCounter { openChildrenForThread(threadId: string): Promise<number>; }
+export interface ChildDependencyCounter { openChildrenForTask(jobId: string, taskIndex: number): Promise<number>; }
 
 /** Owns the running -> parked -> running lifecycle for hidden delegated managers. */
 export class AgentJobLifecycleService {
@@ -24,12 +24,12 @@ export class AgentJobLifecycleService {
     private readonly settleReturn: (jobId: string, taskIndex: number) => Promise<boolean> = () => Promise.resolve(false),
   ) {}
 
-  openChildren(threadId: string): Promise<number> {
-    return this.children.openChildrenForThread(threadId);
+  openChildren(jobId: string, taskIndex: number): Promise<number> {
+    return this.children.openChildrenForTask(jobId, taskIndex);
   }
 
-  async parkWhenWaiting(jobId: string, taskIndex: number, threadId: string): Promise<boolean> {
-    const openChildren = await this.openChildren(threadId);
+  async parkWhenWaiting(jobId: string, taskIndex: number): Promise<boolean> {
+    const openChildren = await this.openChildren(jobId, taskIndex);
     if (openChildren === 0) return false;
     await this.parkTask(jobId, taskIndex, openChildren);
     return true;

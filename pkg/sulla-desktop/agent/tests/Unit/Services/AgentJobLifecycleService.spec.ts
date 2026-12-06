@@ -8,7 +8,7 @@ import { AgentJobLifecycleService } from '../../../services/AgentJobLifecycleSer
 describe('AgentJobLifecycleService pending wake ownership', () => {
   it('consumes a queued wake exactly once', async() => {
     // risk: duplicate manager turn after child completion
-    const service = new AgentJobLifecycleService({ openChildrenForThread: async() => 1 }, vi.fn(), vi.fn());
+    const service = new AgentJobLifecycleService({ openChildrenForTask: async() => 1 }, vi.fn(), vi.fn());
     expect(service.wake('thread')).toBe(false);
     await expect(service.waitForWake('thread')).resolves.toBeUndefined();
     const abort = new AbortController();
@@ -21,7 +21,7 @@ describe('AgentJobLifecycleService pending wake ownership', () => {
     // risk: a completion for a parked-but-dormant thread is mistaken for one
     // with a live in-process runner (or vice versa), routing it down the
     // wrong delivery path
-    const service = new AgentJobLifecycleService({ openChildrenForThread: async() => 1 }, vi.fn(), vi.fn());
+    const service = new AgentJobLifecycleService({ openChildrenForTask: async() => 1 }, vi.fn(), vi.fn());
     expect(service.hasLiveWaiter('thread')).toBe(false);
 
     const waiting = service.waitForWake('thread');

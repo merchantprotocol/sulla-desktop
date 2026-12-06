@@ -17,6 +17,7 @@ interface ParentResolution { owner: TaskOwner | null; valid: boolean }
 
 /** Resolves persisted parent pairs without allowing invalid rows to fall back to thread guesses. */
 export class AgentLineageIndex {
+  private static readonly MAX_DEPTH = 64;
   private readonly taskByKey = new Map<string, TaskOwner>();
   private readonly taskByThreadId = new Map<string, TaskOwner[]>();
   private readonly lineageByJobId = new Map<string, AgentLineage>();
@@ -46,6 +47,7 @@ export class AgentLineageIndex {
     if (!currentParent.valid) return this.remember(job.jobId, this.invalidLineage());
 
     while (currentParent.owner) {
+      if (depth >= AgentLineageIndex.MAX_DEPTH) return this.remember(job.jobId, this.invalidLineage());
       if (visited.has(currentParent.owner.job.jobId)) return this.remember(job.jobId, this.invalidLineage());
       visited.add(currentParent.owner.job.jobId);
       current = currentParent.owner.job;
@@ -65,10 +67,34 @@ export class AgentLineageIndex {
   }
 
   descendants(parentThreadId: string): AgentJob[] {
+    const owners = this.taskByThreadId.get(parentThreadId) ?? [];
+    if (owners.length > 1) return [];
+    if (owners.length === 1) {
+      const [owner] = owners;
+      if (!this.lineage(owner.job).valid) return [];
+      return this.jobs.filter(job => this.descendsFromTask(job, owner))
+        .sort((left, right) => left.createdAt - right.createdAt || left.jobId.localeCompare(right.jobId));
+    }
     return this.jobs.filter(job => {
       const lineage = this.lineage(job);
       return lineage.valid && lineage.rootThreadId === parentThreadId;
     }).sort((left, right) => left.createdAt - right.createdAt || left.jobId.localeCompare(right.jobId));
+  }
+
+  private descendsFromTask(job: AgentJob, owner: TaskOwner): boolean {
+    if (job.jobId === owner.job.jobId || !this.lineage(job).valid) return false;
+    const visited = new Set<string>([job.jobId]);
+    let current = job;
+    for (let depth = 0; depth < AgentLineageIndex.MAX_DEPTH; depth += 1) {
+      const parent = this.resolveParent(current);
+      if (!parent.valid) return false;
+      if (!parent.owner) return false;
+      if (parent.owner.job.jobId === owner.job.jobId && parent.owner.taskIndex === owner.taskIndex) return true;
+      if (visited.has(parent.owner.job.jobId)) return false;
+      visited.add(parent.owner.job.jobId);
+      current = parent.owner.job;
+    }
+    return false;
   }
 
   private resolveParent(job: AgentJob): ParentResolution {

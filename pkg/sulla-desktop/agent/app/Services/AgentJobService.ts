@@ -40,15 +40,17 @@ async updateJobTask(jobId: string, index: number, patch: Partial<AgentJobTask>):
 async getJobsForParentThread(parentThreadId: string, parentIdentity?: CreateJobOptions['parentIdentity']): Promise<AgentJob[]> {
   return (await this.states.jobsForParentThread(parentThreadId, parentIdentity)).sort((a, b) => a.createdAt - b.createdAt);
 }
-/** Count direct open child tasks while treating a queued hard stop as closed immediately. */
-async openChildrenForThread(parentThreadId: string): Promise<number> {
+/** Count direct open child tasks for one exact owner, treating a queued hard stop as closed immediately. */
+async openChildrenForTask(parentJobId: string, parentTaskIndex: number): Promise<number> {
   // Only running/parked jobs can hold open tasks, so the bounded live read is exact.
   const jobs = await this.states.refreshLive();
+  const owner = jobs.find(job => job.jobId === parentJobId);
+  if (!owner?.tasks[parentTaskIndex]?.threadId) return 0;
   const lineages = new AgentLineageIndex(jobs);
   return jobs.reduce((count, job) => {
-    if (job.parentThreadId !== parentThreadId || this.states.hasPendingTerminalWrite(job.jobId)) return count;
+    if (this.states.hasPendingTerminalWrite(job.jobId)) return count;
     const lineage = lineages.lineage(job);
-    if (!lineage.valid || lineage.parentJobId === null) return count;
+    if (!lineage.valid || lineage.parentJobId !== parentJobId || lineage.parentTaskIndex !== parentTaskIndex) return count;
     return count + (['running', 'parked'].includes(job.status)
       ? job.tasks.filter(task => ['queued', 'running', 'parked'].includes(task.status)).length : 0);
   }, 0);

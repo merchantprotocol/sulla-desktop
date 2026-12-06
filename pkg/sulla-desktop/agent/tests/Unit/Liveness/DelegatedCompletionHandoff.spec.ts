@@ -24,7 +24,7 @@ const MANAGER_THREAD = 'thread-manager';
 /** A delegated manager's thread, its runner lifecycle, and the real completion inbox wired the way BackendGraphWebSocketService wires them. */
 class NestedDelegationHarness {
   readonly state: DelegatedThreadState = { messages: [], metadata: { delegatedRunActive: true } };
-  readonly lifecycle = new AgentJobLifecycleService({ openChildrenForThread: async() => 0 }, async() => true, async() => true);
+  readonly lifecycle = new AgentJobLifecycleService({ openChildrenForTask: async() => 0 }, async() => true, async() => true);
   readonly inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(10_000));
   readonly delivered: string[] = [];
   readonly acknowledged: string[] = [];

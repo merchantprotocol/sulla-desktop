@@ -110,7 +110,8 @@ dbDescribe('AgentJobRepository', () => {
     await repository.insertJob(validChild);
     await repository.insertJob(staleChild);
 
-    expect(await repository.openChildrenForThread('open-child-shared-thread')).toBe(1);
+    expect(await repository.openChildrenForTask(intendedOwner.jobId, 1)).toBe(1);
+    expect(await repository.openChildrenForTask(olderOwner.jobId, 0)).toBe(0);
     expect(await children.hasRunningChildren(intendedOwner.jobId, 1)).toBe(true);
     expect(await children.hasRunningChildren(olderOwner.jobId, 0)).toBe(false);
   });

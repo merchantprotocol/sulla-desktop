@@ -19,7 +19,7 @@ describe('hidden runner shutdown', () => {
   });
 
   it('does not strand a parked runner whose runtime cancellation already happened', async() => {
-    const lifecycle = new AgentJobLifecycleService({ openChildrenForThread: () => Promise.resolve(0) }, () => Promise.resolve(undefined), () => Promise.resolve(undefined));
+    const lifecycle = new AgentJobLifecycleService({ openChildrenForTask: () => Promise.resolve(0) }, () => Promise.resolve(undefined), () => Promise.resolve(undefined));
     const stop = new AbortController();
     stop.abort();
     await lifecycle.waitForWake('one', stop.signal);

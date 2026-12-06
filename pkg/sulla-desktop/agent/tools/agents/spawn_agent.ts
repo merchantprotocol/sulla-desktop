@@ -898,7 +898,7 @@ export class SpawnAgentWorker extends BaseTool {
           execute:                executeGraph,
           returnedTask,
           getJob,
-          openChildren:           childThreadId => agentJobLifecycle.openChildren(childThreadId),
+          openChildren:           (parentJobId, parentTaskIndex) => agentJobLifecycle.openChildren(parentJobId, parentTaskIndex),
           pendingWait:            (jobId, taskIndex) => agentWaitProvider.repository.pending(jobId, taskIndex),
           updateJobTask,
           endWakeTurn:            (jobId, taskIndex) => agentJobLifecycle.endWakeTurn(jobId, taskIndex),
@@ -916,7 +916,7 @@ export class SpawnAgentWorker extends BaseTool {
         let autoParkCount = 0;
         const settlementPolicy = new DelegatedTurnSettlementPolicy();
         while (activityJobId && taskAbortSignal?.aborted !== true) {
-          const openChildren = await agentJobLifecycle.openChildren(threadId);
+          const openChildren = await agentJobLifecycle.openChildren(activityJobId, index);
           const pendingWait = await agentWaitProvider.repository.pending(activityJobId, index);
           // A timer/message can claim the durable wait before this turn reaches
           // settlement. The task's parked state remains authoritative during
@@ -965,7 +965,7 @@ export class SpawnAgentWorker extends BaseTool {
 
           // Preserve F-1 exactly: child parking remains owned by
           // parkWhenWaiting(), including its own fresh open-child check.
-          if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index, threadId)) continue;
+          if (settlement === 'child_park' && !await agentJobLifecycle.parkWhenWaiting(activityJobId, index)) continue;
           subState.metadata.delegatedRunActive = false;
           if (settlement === 'wait_park') await containerLifecycle?.park();
           await agentJobLifecycle.waitForWake(threadId, combined?.signal ?? taskAbortSignal);

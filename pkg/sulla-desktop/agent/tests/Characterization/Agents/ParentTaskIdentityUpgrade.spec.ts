@@ -187,12 +187,14 @@ dbDescribe('persisted parent identity migration from main 0182', () => {
     const intendedParent = (await fixture.registry.getJobsForParentThread(rootThread)).find(job => job.tasks.some(task => task.threadId === sharedThread))!;
     const identity = fixture.resolver.resolve({ subAgentDepth: 1, delegatedJobId: intendedParent.jobId, delegatedTaskIndex: 1, threadId: sharedThread })!;
     const child = (await fixture.registry.getJobsForParentThread(sharedThread, identity)).find(job => job.parentJobId === intendedParent.jobId)!;
-    expect(await fixture.provider.service.openChildrenForThread(sharedThread)).toBe(1);
+    const olderOwner = await fixture.provider.jobs.job(fixture.ids.sharedOldOwner);
+    expect(await fixture.provider.service.openChildrenForTask(intendedParent.jobId, 1)).toBe(1);
+    expect(await fixture.provider.service.openChildrenForTask(olderOwner!.jobId, 0)).toBe(0);
     await fixture.registry.updateJobTask(intendedParent.jobId, 1, { threadId: `${ fixture.prefix }-changed-thread` });
     const staleChild = await fixture.provider.jobs.job(child.jobId);
     expect(staleChild?.parentIdentityState).toBe('invalid');
-    expect(await fixture.provider.service.openChildrenForThread(sharedThread)).toBe(0);
-    const olderOwner = await fixture.provider.jobs.job(fixture.ids.sharedOldOwner);
+    expect(await fixture.provider.service.openChildrenForTask(intendedParent.jobId, 1)).toBe(0);
+    expect(await fixture.provider.service.openChildrenForTask(olderOwner!.jobId, 0)).toBe(0);
     expect(new AgentLineageIndex([staleChild!, olderOwner!]).lineage(staleChild!))
       .toMatchObject({ rootThreadId: null, valid: false });
     expect((await fixture.provider.jobs.lineageForParentThread(rootThread)).map(job => job.jobId)).not.toContain(child.jobId);
