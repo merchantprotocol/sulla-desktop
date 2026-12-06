@@ -178,22 +178,27 @@ function createStore(threadId: Ref<string | undefined>, transcriptIds?: Ref<stri
     }
   }
   async function run(record: DecisionRecord, action: DecisionResponse['action'] | 'dismiss', operation: () => Promise<void>): Promise<void> {
-    const current = inlineRecords.value.get(record.id) ?? record;
-    const answerable = action === 'answered'
-      ? DecisionAttention.acceptsHumanAnswer(current, now.value)
-      : action === 'dismiss'
-        ? DecisionAttention.canDismiss(current, now.value)
-        : DecisionAttention.humanActionable(current, now.value);
-    if (inFlight.has(record.id) || unverified.has(record.id) || !answerable) throw new Error('This request is no longer available or is already being saved.');
     const token = Symbol();
     const version = generation;
     const owner = threadId.value;
-    inFlight.set(record.id, token);
-    actionErrors.delete(record.id);
     try {
+      if (inFlight.has(record.id)) throw new Error('This request is already being saved.');
+      if (unverified.has(record.id)) throw new Error('This request has not been verified. Refresh before trying again.');
+      // Judge a For You card as displayed; only transcript-only cards use merged history.
+      const current = presented.value.find(item => item.id === record.id) ?? inlineRecords.value.get(record.id) ?? record;
+      const answerable = action === 'answered'
+        ? DecisionAttention.acceptsHumanAnswer(current, now.value)
+        : action === 'dismiss'
+          ? DecisionAttention.canDismiss(current, now.value)
+          : DecisionAttention.humanActionable(current, now.value);
+      if (!answerable) throw new Error('This request is no longer available for this action.');
+      inFlight.set(record.id, token);
+      actionErrors.delete(record.id);
       await operation();
+      // A competing submit may have reported the save in progress.
+      if (version === generation && owner === threadId.value) actionErrors.delete(record.id);
     } catch (error) {
-      if (version === generation && owner === threadId.value) actionErrors.set(record.id, error instanceof Error ? error.message : 'Request could not be saved.');
+      if (version === generation && owner === threadId.value) actionErrors.set(record.id, error instanceof Error && error.message.trim() ? error.message : 'Request could not be saved.');
       throw error;
     } finally {
       if (inFlight.get(record.id) === token) inFlight.delete(record.id);
