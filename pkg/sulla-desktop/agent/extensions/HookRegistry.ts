@@ -485,15 +485,18 @@ export async function setExtensionHookGrant(
     const { SullaSettingsModel } = await import('../database/models/SullaSettingsModel');
     await SullaSettingsModel.set('extensionHookGrants', grants, 'json');
   });
+  // Contribution registration reuses the existing availability-action grant; do not create
+  // a separate persisted permission key for theme contributions.
+  const grantHook = hook === 'theme_contributions' ? 'on_theme_availability_changed' : hook;
   const persist = async() => {
     const grants = await readGrants();
     await writeGrants({
       ...(grants || {}),
-      [extensionId]: { ...(grants?.[extensionId] || {}), [hook]: granted },
+      [extensionId]: { ...(grants?.[extensionId] || {}), [grantHook]: granted },
     });
   };
-  if (isSafeExtensionHookName(hook)) {
-    await (dependencies.registry ?? extensionHooks).withAuthorizationMutation(extensionId, hook, persist, !granted);
+  if (isSafeExtensionHookName(grantHook)) {
+    await (dependencies.registry ?? extensionHooks).withAuthorizationMutation(extensionId, grantHook, persist, !granted);
     return;
   }
   await persist();

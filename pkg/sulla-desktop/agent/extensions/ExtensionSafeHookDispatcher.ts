@@ -166,6 +166,8 @@ export class ExtensionSafeHookDispatcher {
     if (entries.length !== 1) return undefined;
 
     const [entry] = entries;
+    // Theme contributions reuse the existing, user-granted availability action permission.
+    const grantHook: SafeExtensionHookName = 'on_theme_availability_changed';
     const started = Date.now();
     const schema = this.options.safeSchemas?.theme_contributions;
     if (!schema) {
@@ -179,47 +181,47 @@ export class ExtensionSafeHookDispatcher {
       return undefined;
     }
 
-    const revision = this.authorizationRevision(entry);
-    if (!this.isCurrent(entry) || !await this.authorize(entry) || !this.isInvocationCurrent(entry, revision)) return undefined;
+    const revision = this.authorizationRevision(entry, grantHook);
+    if (!this.isCurrent(entry) || !await this.authorize(entry, grantHook) || !this.isInvocationCurrent(entry, revision, grantHook)) return undefined;
 
     const isolated = this.payloadValidator.project(initialProjection, schema);
     if (isolated === INVALID_EXTENSION_HOOK_PAYLOAD) {
       this.auditSafe(entry, 'invalid_payload', started);
       return undefined;
     }
-    const outcome = await this.invoke(entry, this.payloadValidator.freeze(isolated), schema, revision);
-    if (!this.isInvocationCurrent(entry, revision)) return undefined;
-
-    let value: Record<string, unknown> = initialProjection;
-    if (outcome.called && outcome.result && typeof outcome.result === 'object') {
-      let valueDescriptor: PropertyDescriptor | undefined;
-      try {
-        valueDescriptor = Object.getOwnPropertyDescriptor(outcome.result, 'value');
-      } catch {
-        this.auditSafe(entry, 'invalid_result', started);
-      }
-      if (valueDescriptor) {
-        if (!Object.prototype.hasOwnProperty.call(valueDescriptor, 'value')) {
-          this.auditSafe(entry, 'invalid_result', started);
-        } else {
-          const candidate = this.projectThemeContributionReturn(valueDescriptor.value, schema);
-          if (!candidate) {
-            this.auditSafe(entry, 'invalid_result', started);
-          } else {
-            value = { themes: [...candidate] };
-          }
-        }
-      }
+    const outcome = await this.invoke(entry, this.payloadValidator.freeze(isolated), schema, revision, grantHook);
+    if (!this.isInvocationCurrent(entry, revision, grantHook) || !await this.authorize(entry, grantHook) || !this.isInvocationCurrent(entry, revision, grantHook)) return undefined;
+    if (!outcome.called || !outcome.result || typeof outcome.result !== 'object') {
+      this.auditSafe(entry, 'invalid_result', started);
+      return undefined;
     }
 
-    if (!this.isInvocationCurrent(entry, revision) || !await this.authorize(entry) || !this.isInvocationCurrent(entry, revision)) return undefined;
-    const isCurrent = () => this.isInvocationCurrent(entry, revision);
+    let valueDescriptor: PropertyDescriptor | undefined;
+    try {
+      valueDescriptor = Object.getOwnPropertyDescriptor(outcome.result, 'value');
+    } catch {
+      this.auditSafe(entry, 'invalid_result', started);
+      return undefined;
+    }
+    if (!valueDescriptor || !Object.prototype.hasOwnProperty.call(valueDescriptor, 'value')) {
+      this.auditSafe(entry, 'invalid_result', started);
+      return undefined;
+    }
+    const candidate = this.projectThemeContributionReturn(valueDescriptor.value, schema);
+    if (!candidate) {
+      this.auditSafe(entry, 'invalid_result', started);
+      return undefined;
+    }
+
+    const value: Record<string, unknown> = { themes: [...candidate] };
+    const isCurrent = () => this.isInvocationCurrent(entry, revision, grantHook);
+    if (!isCurrent() || !await this.authorize(entry, grantHook) || !isCurrent()) return undefined;
     return {
       // Provider identity is copied from the active registration, never from the untrusted return value.
       providerId: entry.extensionId,
       value: this.payloadValidator.freeze(value) as Readonly<ExtensionThemeContributionPayload>,
       isCurrent,
-      validateCurrent: async() => isCurrent() && await this.authorize(entry) && isCurrent(),
+      validateCurrent: async() => isCurrent() && await this.authorize(entry, grantHook) && isCurrent(),
     };
   }
 
@@ -261,19 +263,22 @@ export class ExtensionSafeHookDispatcher {
     return prototype === Object.prototype || prototype === null;
   }
 
-  private async authorize(entry: SafeHookEntry): Promise<boolean> {
+  private async authorize(
+    entry: SafeHookEntry,
+    grantHook: SafeExtensionHookName = entry.hook as SafeExtensionHookName,
+  ): Promise<boolean> {
     const started = Date.now();
-    const hook = entry.hook as SafeExtensionHookName;
-    if (this.pendingRevocations.has(this.authorizationKey(entry.extensionId, hook))) {
+    const registrationHook = entry.hook as SafeExtensionHookName;
+    if (this.pendingRevocations.has(this.authorizationKey(entry.extensionId, grantHook))) {
       this.auditSafe(entry, 'permission_denied', started);
       return false;
     }
     try {
-      if (!this.options.safeEnabled || !await this.options.safeEnabled(entry.extensionId, hook)) {
+      if (!this.options.safeEnabled || !await this.options.safeEnabled(entry.extensionId, registrationHook)) {
         this.auditSafe(entry, 'permission_denied', started);
         return false;
       }
-      if (!this.options.safeGranted || !await this.options.safeGranted(entry.extensionId, hook)) {
+      if (!this.options.safeGranted || !await this.options.safeGranted(entry.extensionId, grantHook)) {
         this.auditSafe(entry, 'permission_denied', started);
         return false;
       }
@@ -289,6 +294,7 @@ export class ExtensionSafeHookDispatcher {
     payload: Readonly<Record<string, unknown>>,
     schema: ExtensionHookPayloadSchema,
     revision: number,
+    authorizationHook: SafeExtensionHookName = entry.hook as SafeExtensionHookName,
   ): Promise<{ called: boolean; result?: unknown }> {
     const started = Date.now();
     const timeout = this.safeTimeout(entry.timeoutMs);
@@ -302,10 +308,10 @@ export class ExtensionSafeHookDispatcher {
     });
     try {
       const result = await Promise.race([Promise.resolve().then(() => {
-        if (!this.isInvocationCurrent(entry, revision)) return undefined;
+        if (!this.isInvocationCurrent(entry, revision, authorizationHook)) return undefined;
         return entry.handler(payload, controller.signal, { schema });
       }), timeoutResult]);
-      if (!this.isInvocationCurrent(entry, revision)) return { called: false };
+      if (!this.isInvocationCurrent(entry, revision, authorizationHook)) return { called: false };
       this.auditSafe(entry, 'ok', started);
       return { called: true, result };
     } catch (error) {
@@ -320,12 +326,19 @@ export class ExtensionSafeHookDispatcher {
     return JSON.stringify([extensionId, hook]);
   }
 
-  private authorizationRevision(entry: SafeHookEntry): number {
-    return this.authorizationRevisions.get(this.authorizationKey(entry.extensionId, entry.hook as SafeExtensionHookName)) ?? 0;
+  private authorizationRevision(
+    entry: SafeHookEntry,
+    authorizationHook: SafeExtensionHookName = entry.hook as SafeExtensionHookName,
+  ): number {
+    return this.authorizationRevisions.get(this.authorizationKey(entry.extensionId, authorizationHook)) ?? 0;
   }
 
-  private isInvocationCurrent(entry: SafeHookEntry, revision: number): boolean {
-    return this.isCurrent(entry) && this.authorizationRevision(entry) === revision;
+  private isInvocationCurrent(
+    entry: SafeHookEntry,
+    revision: number,
+    authorizationHook: SafeExtensionHookName = entry.hook as SafeExtensionHookName,
+  ): boolean {
+    return this.isCurrent(entry) && this.authorizationRevision(entry, authorizationHook) === revision;
   }
 
   private safeTimeout(timeoutMs?: number): number {

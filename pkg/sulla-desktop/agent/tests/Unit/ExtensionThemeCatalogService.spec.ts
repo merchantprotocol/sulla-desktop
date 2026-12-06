@@ -16,6 +16,7 @@ import {
   EXTENSION_THEME_AVAILABILITY_SCHEMA,
   EXTENSION_THEME_CONTRIBUTIONS_SCHEMA,
   HookRegistry,
+  setExtensionHookGrant,
   type ExtensionThemeContributionPayload,
   type ExtensionThemeAvailabilityPayload,
 } from '../../extensions/HookRegistry';
@@ -80,7 +81,7 @@ function createContributionHooks(
   handlerFor: (extensionId: string) => (payload: Readonly<ExtensionThemeContributionPayload>) => unknown | Promise<unknown> = () => async(payload) => ({ value: payload }),
 ): HookRegistry {
   const hooks = new HookRegistry({
-    safeGranted: async(extensionId, hook) => hook === 'theme_contributions' && await safeGranted(extensionId),
+    safeGranted: async(extensionId, hook) => hook === 'on_theme_availability_changed' && await safeGranted(extensionId),
     safeEnabled: async(extensionId, hook) => hook === 'theme_contributions' && extensions.some(extension => `function:${ extension.slug }` === extensionId),
     safeSchemas: {
       on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA,
@@ -129,7 +130,7 @@ describe('headless extension theme catalog service', () => {
     expect(hooks.calls.map(call => call.extensionId)).toEqual(['function:trusted-row']);
   });
 
-  it('does not admit enabled manifest themes without the separate contribution grant', async() => {
+  it('does not admit enabled manifest themes without the existing availability-action grant', async() => {
     // risk: permissions — being enabled is not enough to publish an extension-provided theme.
     const extensions = [
       { slug: 'granted', manifest: { themes: [palette('allowed', 'Allowed')] } },
@@ -153,6 +154,27 @@ describe('headless extension theme catalog service', () => {
     expect(registry.getSnapshot().map(theme => [theme.owner, theme.key])).toEqual([
       ['function:granted', 'allowed'],
     ]);
+  });
+
+  it('stores a contribution decision under the existing availability-action grant key', async() => {
+    // risk: permissions — a contribution grant cannot create a parallel permission that bypasses revocation fencing.
+    const owner = 'function:grant-alias';
+    let grants: Record<string, Record<string, boolean>> = { [owner]: { on_theme_availability_changed: true } };
+    const mutations: string[] = [];
+    await setExtensionHookGrant(owner, 'theme_contributions', false, {
+      registry: {
+        withAuthorizationMutation: async(_extensionId, hook, mutation) => {
+          mutations.push(hook);
+          return await mutation();
+        },
+      },
+      readGrants: async() => grants,
+      writeGrants: async(next) => { grants = next; },
+    });
+
+    expect(mutations).toEqual(['on_theme_availability_changed']);
+    expect(grants[owner]).toEqual({ on_theme_availability_changed: false });
+    expect(grants[owner]).not.toHaveProperty('theme_contributions');
   });
 
   it('attributes additive filter results to their registered provider and isolates malformed siblings', async() => {
@@ -189,6 +211,43 @@ describe('headless extension theme catalog service', () => {
       ['function:trusted', 'static'],
       ['function:trusted', 'dynamic'],
     ]);
+  });
+
+  it('fails closed for a malformed top-level callback result and cannot retain that owner’s prior themes', async() => {
+    // risk: permissions — a malformed current callback must not preserve prior manifest or callback themes.
+    const extensions: EnabledThemeExtension[] = [
+      { slug: 'broken', manifest: { themes: [palette('old', 'Old')] } },
+      { slug: 'healthy', manifest: { themes: [palette('healthy', 'Healthy')] } },
+    ];
+    let brokenCalls = 0;
+    const validator = new ThemePaletteValidator();
+    const registry = new ExtensionThemeRegistry(validator);
+    const repository = new InMemoryThemeContributorRepository(extensions);
+    const availabilityHooks = new InMemoryAvailabilityHooks();
+    const contributionHooks = createContributionHooks(extensions, async() => true, owner => async(payload) => {
+      if (owner === 'function:broken' && ++brokenCalls > 1) return { value: { themes: 'malformed' } };
+      return { value: payload };
+    });
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(availabilityHooks),
+      contributionHooks,
+      validator,
+    );
+    await service.rebuild();
+    expect(registry.getSnapshot().map(theme => theme.owner)).toContain('function:broken');
+
+    repository.replace([
+      { slug: 'broken', manifest: { themes: [palette('current', 'Current')] } },
+      { slug: 'healthy', manifest: { themes: [palette('healthy', 'Healthy')] } },
+    ]);
+    const changes = await service.rebuild();
+
+    expect(registry.getSnapshot().map(theme => [theme.owner, theme.key])).toEqual([
+      ['function:healthy', 'healthy'],
+    ]);
+    expect(changes?.some(change => change.owner === 'function:broken' && change.removedIds.length > 0)).toBe(true);
   });
 
   it('attributes valid manifest palettes to the enabled function identity and isolates malformed contributions', async() => {
@@ -249,19 +308,46 @@ describe('headless extension theme catalog service', () => {
     expect(hooks.calls[0].payload).not.toHaveProperty('settings');
   });
 
-  it('retains the last complete catalog when the enabled-extension read fails', async() => {
-    // risk: availability — a transient storage failure must not remove every enabled extension theme.
-    const { registry, repository, hooks, service } = createCatalog([
+  it('retains only previously validated themes whose owners still pass enabled and grant checks after an inventory read failure', async() => {
+    // risk: permissions — an inventory outage cannot preserve themes for revoked or disabled owners.
+    const enabled = new Set(['function:stable', 'function:disabled', 'function:revoked']);
+    const granted = new Set(['function:stable', 'function:disabled', 'function:revoked']);
+    const extensions = [
       { slug: 'stable', manifest: { themes: [palette('stable', 'Stable')] } },
-    ]);
+      { slug: 'disabled', manifest: { themes: [palette('disabled', 'Disabled')] } },
+      { slug: 'revoked', manifest: { themes: [palette('revoked', 'Revoked')] } },
+    ];
+    const validator = new ThemePaletteValidator();
+    const registry = new ExtensionThemeRegistry(validator);
+    const repository = new InMemoryThemeContributorRepository(extensions);
+    const hooks = new InMemoryAvailabilityHooks();
+    const contributionHooks = new HookRegistry({
+      safeGranted: async(extensionId, hook) => hook === 'on_theme_availability_changed' && granted.has(extensionId),
+      safeEnabled: async(extensionId, hook) => hook === 'theme_contributions' && enabled.has(extensionId),
+      safeSchemas: { theme_contributions: EXTENSION_THEME_CONTRIBUTIONS_SCHEMA },
+    });
+    for (const extension of extensions) {
+      const owner = `function:${ extension.slug }`;
+      contributionHooks.register({ extensionId: owner, hook: 'theme_contributions', handler: async(payload) => ({ value: payload }) });
+    }
+    const service = new ExtensionThemeCatalogService(
+      registry,
+      repository,
+      new ExtensionThemeAvailabilityDispatcher(hooks),
+      contributionHooks,
+      validator,
+    );
     await service.rebuild();
-    const acceptedSnapshot = registry.getSnapshot();
     hooks.calls.splice(0);
+    enabled.delete('function:disabled');
+    granted.delete('function:revoked');
     repository.listEnabled = async() => { throw new Error('synthetic repository failure'); };
 
-    expect(await service.rebuild()).toBeUndefined();
-    expect(registry.getSnapshot()).toBe(acceptedSnapshot);
-    expect(hooks.calls).toEqual([]);
+    const changes = await service.rebuild();
+
+    expect(registry.getSnapshot().map(theme => [theme.owner, theme.key])).toEqual([['function:stable', 'stable']]);
+    expect(changes?.map(change => change.owner)).toEqual(expect.arrayContaining(['function:disabled', 'function:revoked']));
+    expect(hooks.calls.map(call => call.extensionId)).toEqual(expect.arrayContaining(['function:disabled', 'function:revoked']));
   });
 
   it('drops malformed current manifest data instead of retaining old themes, while publishing healthy owners', async() => {
@@ -395,7 +481,7 @@ describe('headless extension theme catalog service', () => {
     repository.replace([{ slug: 'revoked', manifest: { themes: [palette('new-current-data', 'Current')] } }]);
     const pendingRebuild = service.rebuild();
     await callbackStarted;
-    await contributionHooks.withAuthorizationMutation(owner, 'theme_contributions', async() => { granted = false }, true);
+    await contributionHooks.withAuthorizationMutation(owner, 'on_theme_availability_changed', async() => { granted = false }, true);
     resolveReturn({ value: { themes: [palette('stale-return', 'Stale')] } });
     await pendingRebuild;
 
@@ -495,7 +581,7 @@ describe('headless extension theme catalog service', () => {
     const pendingRebuild = service.rebuild();
     await secondGrantStarted;
     // The grant is true both before and after, but the existing revision fence invalidates A's old lease.
-    await contributionHooks.withAuthorizationMutation(firstOwner, 'theme_contributions', async() => undefined, true);
+    await contributionHooks.withAuthorizationMutation(firstOwner, 'on_theme_availability_changed', async() => undefined, true);
     resolveSecondGrant(true);
     await pendingRebuild;
 

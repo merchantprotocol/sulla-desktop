@@ -9,7 +9,7 @@ import type {
   ExtensionThemeContributionLease,
   ExtensionThemeContributionPayload,
 } from '../HookRegistry';
-import { ExtensionThemeRegistry, type ExtensionThemeAvailabilityChange } from './ExtensionThemeRegistry';
+import { ExtensionThemeRegistry, type ExtensionThemeAvailabilityChange, type ExtensionThemeScheme } from './ExtensionThemeRegistry';
 import { ThemePaletteValidator } from './ThemePaletteValidator';
 
 export interface EnabledThemeExtension {
@@ -53,6 +53,12 @@ export interface ThemeContributionFilter {
     extensionId: string,
     payload: Readonly<ExtensionThemeContributionPayload>,
   ): Promise<ExtensionThemeContributionLease | undefined>;
+}
+
+interface StagedThemeBatch {
+  owner: string;
+  contributions: readonly unknown[];
+  lease?: ExtensionThemeContributionLease;
 }
 
 /** Projects a registry diff into the narrow owner-only callback contract. */
@@ -168,12 +174,21 @@ export class ExtensionThemeCatalogService {
     try {
       extensions = await this.repository.listEnabled();
     } catch {
-      // A transient catalog-read failure must not turn every theme into a removal.
-      return undefined;
+      // Keep only the last validated owner palettes whose live registration and grant
+      // still pass the same lease fence as a normal rebuild.
+      const fallback = await this.buildAuthorizedFallbackBatches(this.registry.getSnapshot());
+      return await this.publishStaged(generation, fallback);
     }
 
     const staged = await this.buildBatches(extensions);
     if (!staged) return undefined;
+    return await this.publishStaged(generation, staged);
+  }
+
+  private async publishStaged(
+    generation: number,
+    staged: readonly StagedThemeBatch[],
+  ): Promise<readonly ExtensionThemeAvailabilityChange[] | undefined> {
     // Recheck enabled/grant state for every provider after all filters have settled. The
     // synchronous revision check below closes the ABA window before the atomic publish.
     const currentLeases = await Promise.all(staged.map(async({ lease }) => {
@@ -197,18 +212,48 @@ export class ExtensionThemeCatalogService {
     return changes;
   }
 
-  private async buildBatches(value: unknown): Promise<Array<{
-    owner: string;
-    contributions: readonly unknown[];
-    lease?: ExtensionThemeContributionLease;
-  }> | undefined> {
+  private async buildAuthorizedFallbackBatches(
+    snapshot: readonly ExtensionThemeScheme[],
+  ): Promise<StagedThemeBatch[]> {
+    const previousByOwner = new Map<string, unknown[]>();
+    for (const theme of snapshot) {
+      const palette = {
+        key: theme.key,
+        label: theme.label,
+        variants: theme.variants.map(variant => ({ mode: variant.mode, colors: variant.colors })),
+      };
+      const previous = previousByOwner.get(theme.owner) ?? [];
+      previous.push(palette);
+      previousByOwner.set(theme.owner, previous);
+    }
+
+    const batches: StagedThemeBatch[] = [];
+    for (const [owner, contributions] of previousByOwner) {
+      let lease: ExtensionThemeContributionLease | undefined;
+      try {
+        // The empty input requests only a live authorization/registration lease. The
+        // callback's output is deliberately ignored in fallback mode.
+        lease = await this.contributionFilter.filterThemeContributionsForExtension(owner, { themes: [] });
+      } catch {
+        // A failed check must make this owner's fallback empty.
+      }
+      if (!lease || lease.providerId !== owner || !lease.isCurrent()) {
+        batches.push({ owner, contributions: [] });
+        continue;
+      }
+      batches.push({ owner, contributions: this.validateThemes(contributions), lease });
+    }
+    return batches;
+  }
+
+  private async buildBatches(value: unknown): Promise<StagedThemeBatch[] | undefined> {
     const extensions = this.readDataArray(value, ExtensionThemeRegistry.MAX_BATCHES);
     if (!extensions) return undefined;
 
-    const batches: Array<{ owner: string; contributions: readonly unknown[]; lease?: ExtensionThemeContributionLease }> = [];
+    const batches: StagedThemeBatch[] = [];
     const seenOwners = new Set<string>();
     for (const extension of extensions) {
-      let record: { owner: string; contributions: readonly unknown[] } | undefined;
+      let record: { owner: string; contributions: readonly unknown[]; manifestValid: boolean } | undefined;
       try {
         record = this.readExtension(extension);
       } catch {
@@ -230,6 +275,13 @@ export class ExtensionThemeCatalogService {
         continue;
       }
 
+      if (!record.manifestValid) {
+        // Invalid current source data cannot inherit the old snapshot, even when the
+        // callback itself returned a well-formed additive value.
+        batches.push({ owner: record.owner, contributions: [], lease });
+        continue;
+      }
+
       const manifestThemes = this.validateThemes(record.contributions);
       const returnedThemes = this.validateThemes(lease.value.themes);
       batches.push({ owner: record.owner, contributions: [...manifestThemes, ...returnedThemes], lease });
@@ -237,7 +289,7 @@ export class ExtensionThemeCatalogService {
     return batches;
   }
 
-  private readExtension(value: unknown): { owner: string; contributions: readonly unknown[] } | undefined {
+  private readExtension(value: unknown): { owner: string; contributions: readonly unknown[]; manifestValid: boolean } | undefined {
     if (!this.isPlainRecord(value)) return undefined;
     const keys = Reflect.ownKeys(value);
     if (keys.length !== 2 || !keys.includes('slug') || !keys.includes('manifest')) return undefined;
@@ -249,7 +301,7 @@ export class ExtensionThemeCatalogService {
     // Malformed current manifest data contributes nothing. Do not substitute the old
     // snapshot: it may outlive a revoked grant or a disabled/removed registration.
     const contributions = this.readManifestThemes(manifest);
-    return { owner, contributions: contributions ?? [] };
+    return { owner, contributions: contributions ?? [], manifestValid: contributions !== undefined };
   }
 
   private readManifestThemes(value: unknown): readonly unknown[] | undefined {
