@@ -34,7 +34,7 @@ export class MonitorNetworkWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     try {
       const chrome = this.chromeProvider();
-      const caller = TabCaller.fromToolState(this.state);
+      const caller = TabCaller.fromToolState(this.state, undefined, this.executionContext);
       const accessibleWebContentsIds = new Set<number>();
       const credentialFilledByWebContents = new Map<number, () => boolean>();
       for (const tab of this.tabs.list(caller)) {

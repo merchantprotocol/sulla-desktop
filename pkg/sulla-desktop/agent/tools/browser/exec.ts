@@ -169,7 +169,7 @@ export class ExecInPageWorker extends BaseTool {
       return { successBoolean: false, responseString: 'code parameter is required.' };
     }
 
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state, undefined, this.executionContext));
     if (!isBridgeResolved(result)) return result;
 
     const credentialRefusal = (): ToolResponse => {

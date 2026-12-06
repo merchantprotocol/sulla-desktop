@@ -24,7 +24,7 @@ export class ListTabsWorker extends BaseTool {
   ) { super() }
 
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
-    const caller = TabCaller.fromToolState(this.state);
+    const caller = TabCaller.fromToolState(this.state, undefined, this.executionContext);
     const all = this.tabs.list(caller).map(tab => {
       const webContents = this.tabViewManager.getWebContents(tab.assetId);
       if (!webContents || !CredentialFilledDocumentGuard.forWebContents(webContents).isCredentialFillTainted()) return tab;

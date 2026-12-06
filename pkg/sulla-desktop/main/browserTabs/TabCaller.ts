@@ -11,6 +11,7 @@
 // a tool called without an assetId acts on that tab instead of whatever the
 // human is looking at.
 
+import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import type { TabOwner } from './TabRegistry';
 import { randomUUID } from 'node:crypto';
 
@@ -18,14 +19,18 @@ export class TabCaller {
   readonly owner?: TabOwner;
   private readonly callId = randomUUID();
 
-  constructor(readonly threadId: string, owner?: TabOwner) {
+  constructor(readonly threadId: string, owner?: TabOwner, readonly canTakeForeground = false) {
     if (owner) this.owner = { ...owner };
   }
 
   /** Build the caller from a tool's graph state, plus its graph owner binding when it has one. */
-  static fromToolState(state: { metadata?: Record<string, unknown> } | null | undefined, owner?: TabOwner): TabCaller {
+  static fromToolState(
+    state: { metadata?: Record<string, unknown> } | null | undefined,
+    owner?: TabOwner,
+    execution?: ToolExecutionContext,
+  ): TabCaller {
     const metadata = state?.metadata ?? {};
-    const thread = metadata.threadId ?? metadata.conversationId;
+    const thread = execution?.thread_id ?? metadata.threadId ?? metadata.conversationId;
     const threadId = (typeof thread === 'string' || typeof thread === 'number') && String(thread).trim()
       ? String(thread).trim()
       : 'default';
@@ -37,7 +42,21 @@ export class TabCaller {
         ? contextualOwner as TabOwner
         : undefined
     );
-    return new TabCaller(threadId, boundOwner);
+    // Desktop's chat dispatcher stamps desktopChatVisible on trusted graph state.
+    // A relay can restore that state, but it must also carry the signed root
+    // chat identity. Root containers have a job ID too: chat-<thread>, task 0.
+    const matchesChatExecution = !execution || (
+      execution.thread_id === metadata.threadId &&
+      execution.job_id === `chat-${ threadId }` &&
+      execution.task_index === 0 &&
+      !execution.workflow_execution_id
+    );
+    const canTakeForeground = threadId !== 'default' && metadata.desktopChatVisible === true &&
+      !boundOwner && !metadata.isSubAgent && !metadata.delegatedJobId &&
+      !metadata.parentConversationId && !metadata.graphNativeBrowserController &&
+      !metadata.activeWorkflow && !metadata.relayed && metadata.userVisibleBrowser !== false &&
+      matchesChatExecution;
+    return new TabCaller(threadId, boundOwner, canTakeForeground);
   }
 
   /** A sessionless caller gets a per-invocation key, never a cross-call identity. */

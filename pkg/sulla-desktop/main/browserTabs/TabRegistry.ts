@@ -92,6 +92,14 @@ export class TabRegistry {
     return best?.assetId ?? null;
   }
 
+  private wouldDisplaceSelection(assetId: string, caller?: TabCaller): boolean {
+    if (!caller || caller.canTakeForeground) return false;
+    if (this.activeAssetId === assetId) return true;
+    const manager = BrowserTabViewManager.getInstance();
+    const owner = manager.getOwnerWindow(assetId);
+    return !!owner && manager.getFocusedTab(owner) === assetId;
+  }
+
   /** Plan safe evictions before creating a tab so a refused open has no side effects. */
   private planAgentTabEvictions(caller?: TabCaller): TabRecord[] {
     const agentTabs = [...this.records.values()]
@@ -101,7 +109,8 @@ export class TabRegistry {
     if (overflow <= 0) return [];
 
     const accessible = agentTabs.filter(tab =>
-      this.accessPolicy.canAccess(tab, caller, this.tabOpeners.get(tab.assetId) ?? new Set<string>()),
+      this.accessPolicy.canAccess(tab, caller, this.tabOpeners.get(tab.assetId) ?? new Set<string>()) &&
+      !this.wouldDisplaceSelection(tab.assetId, caller),
     );
     if (accessible.length < overflow) {
       throw new Error('Cannot open another browser tab: no tab owned by this caller can be safely evicted. Close one of your tabs and retry.');
@@ -162,12 +171,14 @@ export class TabRegistry {
   /**
    * Open or update a tab. Re-entrant: same assetId + URL is a no-op.
    * `active: false` opens or navigates the tab in the background: the
-   * current active tab is left untouched. Omitted means active (unchanged
-   * behaviour for user-opened tabs). `caller` remembers the tab as that
+   * current active tab is left untouched. User opens remain active by
+   * default; agent opens require explicit intent and foreground authority.
+   * `caller` remembers the tab as that
    * caller's own, so its later tool calls without an assetId land here.
    */
   open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; active?: boolean; caller?: TabCaller }): TabRecord {
-    const activate = input.active !== false;
+    const userOpen = !input.caller && !input.owner && input.origin === 'user';
+    const activate = userOpen ? input.active !== false : input.active === true && input.caller?.canTakeForeground === true;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError();
@@ -208,7 +219,14 @@ export class TabRegistry {
     // No human-pane layout exists yet: pass an empty rectangle and let the
     // manager fall back to this tab's agent viewport. Until focused, the
     // native view is parked at that viewport, including during navigation.
-    BrowserTabViewManager.getInstance().createView(input.assetId, input.url, { x: 0, y: 0, width: 0, height: 0 }, input.ownerWindow, input.viewport);
+    BrowserTabViewManager.getInstance().createView(
+      input.assetId,
+      input.url,
+      { x: 0, y: 0, width: 0, height: 0 },
+      input.ownerWindow,
+      input.viewport,
+      !userOpen && !input.caller?.canTakeForeground,
+    );
 
     const record: TabRecord = {
       assetId:        input.assetId,
@@ -235,6 +253,7 @@ export class TabRegistry {
     const record = this.records.get(assetId);
     if (!record) return;
     this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
+    if (!caller.canTakeForeground) return;
     const window = BrowserTabViewManager.getInstance().getOwnerWindow(assetId);
     if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
     // Carry the record with the request: the coalesced tabs:change broadcast
@@ -246,6 +265,9 @@ export class TabRegistry {
     const record = this.records.get(assetId);
     if (!record) return false;
     if (caller) this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
+    if (this.wouldDisplaceSelection(assetId, caller)) {
+      throw new Error('Cannot close the selected browser tab from a background agent.');
+    }
     BrowserTabViewManager.getInstance().destroyView(assetId);
     this.records.delete(assetId);
     this.owners.delete(assetId);
@@ -324,7 +346,10 @@ export class TabRegistry {
   setActive(assetId: string, caller?: TabCaller): void {
     const record = this.records.get(assetId);
     if (!record) return;
-    if (caller) this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
+    if (caller) {
+      this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
+      if (!caller.canTakeForeground) return;
+    }
     this.activeAssetId = assetId;
     record.lastAccessedAt = Date.now();
     this.notify();
