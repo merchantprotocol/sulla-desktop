@@ -554,7 +554,8 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
     // The card can reload or remount; every read must still name the exact requested version.
     expect(world.desktop.fileVersionReads.length).toBeGreaterThan(0);
     expect(world.desktop.fileVersionReads.every(read => read.fileId === 'file-1' && read.versionId === 'version-1')).toBe(true);
-    expect(cards[0].text()).toContain('A real, loadable Files version.');
+    // Markdown is inserted with v-html in the real preview body, so assert that rendered display seam.
+    expect(cards[0].get('.inline-markdown-body').element.textContent).toContain('A real, loadable Files version.');
   }
   expect(kind.open(cards[0])).toBe(true);
   expect(other.cards(row.id)).toHaveLength(0);
