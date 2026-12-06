@@ -474,7 +474,9 @@ const KINDS: Kind[] = [
     settled: { status: 'approved', attention: 'answered' },
     open: card => {
       const approve = card.find('button.pa-btn[data-primary]');
-      return approve.exists() && approve.attributes('disabled') === undefined;
+      return approve.exists()
+        && approve.attributes('disabled') === undefined
+        && approve.attributes('aria-disabled') !== 'true';
     },
   },
 ];
