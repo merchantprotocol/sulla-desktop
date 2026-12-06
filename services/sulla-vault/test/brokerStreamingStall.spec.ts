@@ -268,4 +268,25 @@ describe('Vault credential response streaming', () => {
     expect(output.map(chunk => chunk.toString('utf8')).join('')).toContain('sk-ant-oat01-');
     expect(guard.finish()).toEqual([]);
   });
+  it('never emits a line-break-bearing credential variant split across NDJSON records or SSE events', () => {
+    // risk: credential leak — a secret containing record framing must not straddle two separately emitted frames.
+    const cases: Array<{ secret: string; format: 'ndjson' | 'event-stream'; body: string }> = [
+      { secret: 'synthetic-prefix"\n"synthetic-suffix', format: 'ndjson', body: '"synthetic-prefix"\n"synthetic-suffix"\n' },
+      { secret: 'synthetic-prefix\n\ndata: synthetic-suffix', format: 'event-stream', body: 'data: synthetic-prefix\n\ndata: synthetic-suffix\n\n' },
+      { secret: 'synthetic-prefix\r\n\r\ndata: synthetic-suffix', format: 'event-stream', body: 'data: synthetic-prefix\r\n\r\ndata: synthetic-suffix' },
+    ];
+    for (const { secret, format, body } of cases) {
+      const variants = BrokerCredentialFields.responseCredentialVariants([secret]);
+      const bytes = Buffer.from(body, 'utf8');
+      for (let split = 1; split < bytes.byteLength; split++) {
+        const guard = new CredentialStreamResponseGuard([secret], format, 4096);
+        const output: Buffer[] = [];
+        try {
+          output.push(...guard.push(bytes.subarray(0, split)), ...guard.push(bytes.subarray(split)), ...guard.finish());
+        } catch { /* Rejecting the reply is safe; only emitted bytes are checked. */ }
+        const emitted = Buffer.concat(output).toString('utf8');
+        expect(variants.some(variant => emitted.includes(variant))).toBe(false);
+      }
+    }
+  });
 });

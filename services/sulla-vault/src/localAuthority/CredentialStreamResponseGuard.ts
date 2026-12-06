@@ -29,7 +29,11 @@ export class CredentialStreamResponseGuard {
   ) {
     this.variants = BrokerCredentialFields.responseCredentialVariants(secrets);
     if (format === 'json') this.jsonBuffer = Buffer.allocUnsafe(maxBytes);
-    else if (format === 'text') this.matcher = new CredentialTextMatcher(secrets);
+    // Emitted event-stream/NDJSON frames always end in a line break, so only a variant that itself
+    // contains a line break can straddle two emitted frames. Keep the rolling matcher for those.
+    else if (format === 'text' || this.variants.some(variant => /[\r\n]/.test(variant))) {
+      this.matcher = new CredentialTextMatcher(secrets);
+    }
   }
 
   push(chunk: Buffer): Buffer[] {
@@ -76,7 +80,7 @@ export class CredentialStreamResponseGuard {
     if (this.format === 'text') return [...this.scan(finalText), ...this.flushMatcher()];
     this.pendingFrame += finalText;
     const frames = this.format === 'ndjson' ? this.consumeNdjson(true) : this.consumeEventStream(true);
-    return frames;
+    return [...frames, ...this.flushMatcher()];
   }
 
   private consumeNdjson(final: boolean): Buffer[] {
@@ -188,9 +192,12 @@ export class CredentialStreamResponseGuard {
   /**
    * A complete frame has already been fully inspected, so emit it now instead of holding its tail
    * for a later frame. The full-variant check matches the old matcher's guarantee within the frame;
-   * secrets split across network chunks never reach here because incomplete frames stay pending.
+   * secrets split across network chunks never reach here because incomplete frames stay pending, and a
+   * variant can only span two emitted frames if it contains a line break (handled by the matcher).
    */
   private emitFrame(value: string): Buffer[] {
+    // Line-break-bearing credentials need the rolling cross-frame matcher (and its holdback).
+    if (this.matcher) return this.scan(value, false);
     if (this.variants.some(variant => value.includes(variant))) {
       throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
     }
