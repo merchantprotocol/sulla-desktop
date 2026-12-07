@@ -204,7 +204,7 @@ describe('browser/tab background opens', () => {
     expect(result.successBoolean).toBe(true);
     expect(activations()).toHaveLength(0);
     expect(tabRegistry.getActiveAssetId()).toBe('human');
-    expect(result.responseString).toMatch(/background/i);
+    expect(result.responseString).toContain('Opened in the background; the human can switch to it.');
   });
 
   it('refuses foreground activation from a bare thread or a signed detached worker', async() => {
@@ -225,14 +225,15 @@ describe('browser/tab background opens', () => {
     expect(tabRegistry.getActiveAssetId()).toBe('human');
   });
 
-  it('allows explicit activation from a verified root chat container with live Desktop state', async() => {
+  it('keeps active:true in the background for a verified root chat agent', async() => {
     const worker = new ParsedTabWorker();
     worker.executionContext = verifiedExecution('root', 'chat-root');
     worker.setState({ metadata: { threadId: 'root', desktopChatVisible: true } });
     const result = await worker.run({ action: 'upsert', assetId: 'shown', url: 'https://example.test/', active: true });
     expect(result.successBoolean).toBe(true);
-    expect(tabRegistry.getActiveAssetId()).toBe('shown');
-    expect(activations()).toHaveLength(1);
+    expect(result.responseString).toContain('Opened in the background; the human can switch to it.');
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(activations()).toHaveLength(0);
   });
 
   it('does not close a delegated tab while the human is viewing it', async() => {

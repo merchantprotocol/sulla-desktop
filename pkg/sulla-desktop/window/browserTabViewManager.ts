@@ -1636,6 +1636,7 @@ export class BrowserTabViewManager {
     // A tab the human selects follows the normal popup policy.
     const openWindow = this.buildWindowOpenHandler();
     wc.setWindowOpenHandler(details => {
+      if (tabRegistry.get(tabId)?.origin === 'agent') return { action: 'deny' };
       const owner = currentOwner();
       if (!owner || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc)) return { action: 'deny' };
       return openWindow(details);

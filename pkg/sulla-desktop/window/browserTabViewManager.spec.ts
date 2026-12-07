@@ -755,11 +755,12 @@ describe('foreground authority for visible browser tabs', () => {
       const setWindowOpenHandler = vi.fn<(handler: (details: Electron.HandlerDetails) => Electron.WindowOpenHandlerResponse) => void>();
       const webContents = {
         ...edge.contents, session: browserSession, ipc: new EventEmitter(), setWindowOpenHandler,
+        once: edge.once.bind(edge), close: vi.fn(),
         loadURL: async() => {}, getTitle: () => '', isLoading: () => false,
       } as unknown as Electron.WebContents;
       vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
-      return { webContents, openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
-        url: 'https://login.example.test/', disposition: 'new-window', features: 'width=500,height=600',
+      return { edge, webContents, openPopup: (details: Partial<Electron.HandlerDetails> = {}) => setWindowOpenHandler.mock.calls[0][0]({
+        url: 'https://login.example.test/', disposition: 'new-window', features: 'width=500,height=600', ...details,
       } as Electron.HandlerDetails) };
     }
 
@@ -773,17 +774,57 @@ describe('foreground authority for visible browser tabs', () => {
   it('denies popups from parked tabs or synthetic input, but allows a native popup after human selection', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
-      const { openPopup, webContents } = nextView();
-      const caller = new TabCaller('background-worker');
-      const { assetId } = tabRegistry.open({ assetId: 'popup-tab', url: 'https://example.test', ownerWindow: owner, caller });
+      const { edge, openPopup, webContents } = nextView();
+      const { assetId } = tabRegistry.open({ assetId: 'popup-tab', url: 'https://example.test', origin: 'user', ownerWindow: owner });
 
       expect(manager.getFocusedTab(owner)).toBeNull();
       expect(openPopup()).toEqual({ action: 'deny' });
       tabRegistry.setActive(assetId);
       manager.setFocusedTab(assetId, undefined, undefined, owner);
       expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
+
+      const nestedWebContents = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+      const nestedPopup = Object.assign(new EventEmitter(), {
+        webContents: nestedWebContents, isDestroyed: () => false, close: vi.fn(), focus: vi.fn(),
+      });
+      edge.emit('did-create-window', nestedPopup, { url: 'https://login.example.test/', frameName: '', disposition: 'new-window', features: '' });
+      const openNested = nestedWebContents.setWindowOpenHandler.mock.calls[0][0];
+      expect(openNested({ url: 'https://idp.example.test/', disposition: 'new-window', features: 'width=400,height=500' })).toMatchObject({ action: 'allow' });
+
       markSyntheticInput(webContents);
       expect(openPopup()).toEqual({ action: 'deny' });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('denies every popup from an agent tab, even when focused and moved to another window', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    try {
+      const { openPopup } = nextView();
+      const { assetId } = tabRegistry.open({ assetId: 'agent-popup-tab', url: 'https://agent.example.test', origin: 'agent', ownerWindow: owner });
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+      expect(openPopup({ disposition: 'foreground-tab' })).toEqual({ action: 'deny' });
+
+      const otherWindow = ownerWindow(143);
+      expect(manager.moveViewToWindow(assetId, otherWindow as any, { focus: true })).toBe(true);
+      expect(tabRegistry.get(assetId)?.origin).toBe('agent');
+      expect(manager.getFocusedTab(otherWindow as any)).toBe(assetId);
+      expect(openPopup({ disposition: 'new-window', features: 'width=500,height=600' })).toEqual({ action: 'deny' });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('keeps the base popup path for legacy views without a registry record', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    try {
+      const { openPopup } = nextView();
+      manager.createView('legacy-popup-tab', 'https://legacy.example.test', { x: 0, y: 0, width: 640, height: 480 }, owner);
+      manager.setFocusedTab('legacy-popup-tab', undefined, undefined, owner);
+
+      expect(tabRegistry.get('legacy-popup-tab')).toBeNull();
+      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
     } finally {
       cleanup();
     }
@@ -826,6 +867,23 @@ describe('foreground authority for visible browser tabs', () => {
       expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(true);
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
       expect(manager.getFocusedTab(owner)).toBe(agent.id);
+    } finally {
+      ownerLookup.mockRestore();
+      cleanup();
+    }
+  });
+
+  it('denies window opens on every hidden Chrome API view', async() => {
+    const { manager, owner, nextView, cleanup } = setup();
+    const chrome = ChromeApiService.getInstance(manager);
+    const ownerLookup = vi.spyOn(chrome as any, 'ownerWindow').mockReturnValue(owner);
+    try {
+      const hiddenView = nextView();
+      const hidden = await chrome.tabs.create({ url: 'https://hidden.example.test', hidden: true });
+
+      expect(hidden.hidden).toBe(true);
+      expect(hiddenView.openPopup()).toEqual({ action: 'deny' });
+      await chrome.tabs.remove(hidden.id);
     } finally {
       ownerLookup.mockRestore();
       cleanup();

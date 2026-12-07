@@ -492,7 +492,7 @@ export class ChromeApiService implements ChromeApi {
           this.hiddenTabOpeners.delete(tabId);
         });
         this.attachWebNavigationListeners(tabId, view.webContents);
-        if (props.denyPopups) view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
         view.webContents.loadURL(props.url).catch((err) => {
           console.error(`[ChromeApi] Hidden tab load failed tabId=${ tabId }:`, err);

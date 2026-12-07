@@ -42,20 +42,9 @@ export class TabCaller {
         ? contextualOwner as TabOwner
         : undefined
     );
-    // Desktop's chat dispatcher stamps desktopChatVisible on trusted graph state.
-    // A relay can restore that state, but it must also carry the signed root
-    // chat identity. Root containers have a job ID too: chat-<thread>, task 0.
-    const matchesChatExecution = !execution || (
-      execution.thread_id === metadata.threadId &&
-      execution.job_id === `chat-${ threadId }` &&
-      execution.task_index === 0 &&
-      !execution.workflow_execution_id
-    );
-    const canTakeForeground = threadId !== 'default' && metadata.desktopChatVisible === true &&
-      !boundOwner && !metadata.isSubAgent && !metadata.delegatedJobId &&
-      !metadata.parentConversationId && !metadata.graphNativeBrowserController &&
-      !metadata.activeWorkflow && !metadata.relayed && metadata.userVisibleBrowser !== false &&
-      matchesChatExecution;
+    // Agent tools never take the human's foreground. Keep the capability on
+    // TabCaller so consumers can continue to enforce the same boundary.
+    const canTakeForeground = false;
     return new TabCaller(threadId, boundOwner, canTakeForeground);
   }
 

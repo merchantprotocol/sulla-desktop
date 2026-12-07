@@ -44,10 +44,10 @@ export const browserToolManifests: ToolManifest[] = [
 
   {
     name:        'tab',
-    description: 'Open, navigate, or close a browser tab. When opening/navigating (action=upsert), the response already includes a dehydrated DOM snapshot of the loaded page — title, URL, interactive elements, and a summary — so you do NOT need to call `browser/snapshot` separately afterwards. Reuse the same assetId to navigate an existing tab to a new URL.',
+    description: 'Open, navigate, or close a browser tab. Agent tabs always open in the background; popups and target=_blank are blocked, so navigate the link URL with browser/tab instead. When opening/navigating (action=upsert), the response already includes a dehydrated DOM snapshot of the loaded page — title, URL, interactive elements, and a summary — so you do NOT need to call `browser/snapshot` separately afterwards. Reuse the same assetId to navigate an existing tab to a new URL.',
     category:    'browser',
     schemaDef:   {
-      viewport:  { type: 'object', optional: true, properties: viewportProperties, description: 'Persist this tab’s agent layout in CSS pixels (default 1440x900). Open with active:false to keep this layout off-screen. Never resizes the human pane.' },
+      viewport:  { type: 'object', optional: true, properties: viewportProperties, description: 'Persist this tab’s agent layout in CSS pixels (default 1440x900). Agent tabs always stay in the background. Never resizes the human pane.' },
       action:    { type: 'enum', enum: ['upsert', 'remove'], default: 'upsert', description: 'upsert creates or navigates a tab; remove closes by assetId.' },
       assetType: { type: 'enum', optional: true, enum: ['browser', 'iframe', 'document'], description: 'Type of tab to open. Defaults to browser.' },
       assetId:   { type: 'string', optional: true, description: 'Stable asset ID. Reuse the same ID to update an existing tab.' },
@@ -55,7 +55,7 @@ export const browserToolManifests: ToolManifest[] = [
       title:     { type: 'string', optional: true },
       url:       { type: 'string', optional: true, description: 'Required when action=upsert and assetType=browser.' },
       content:   { type: 'string', optional: true, description: 'Document HTML/markdown content (for assetType=document).' },
-      active:    { type: 'boolean', optional: true, default: false, description: 'Defaults to false (background). true takes the human’s view and is only honoured for a top-level Desktop chat agent.' },
+      active:    { type: 'boolean', optional: true, default: false, description: 'Ignored for agents: all agent tabs open in the background. The human can switch to the tab.' },
       collapsed: { type: 'boolean', optional: true, default: true },
       refKey:    { type: 'string', optional: true },
     },

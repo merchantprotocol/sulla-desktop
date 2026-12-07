@@ -109,21 +109,22 @@ describe('files/open from a caller without foreground authority', () => {
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 
-  it('keeps focusing the Files tab for the human\'s own top-level chat agent', async() => {
-    await new FilesOpenProbe().run({ path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true }, topLevelChat);
+  it('opens a visible-chat Files request in the background for the human to switch to', async() => {
+    const result = await new FilesOpenProbe().run({ path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true }, topLevelChat);
 
-    expect(openFilesCommands()[0].focus).toBe(true);
-    expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+    expect(openFilesCommands()[0].focus).toBe(false);
+    expect(result.responseString).toMatch(/background/i);
+    expect(desktop.window.focus).not.toHaveBeenCalled();
   });
-  it('still focuses the human\'s own open right after a background open of the same file in the same thread', async() => {
-    // risk: focus — the short retry cache must not replay a background result to a caller that may take the foreground.
+  it('keeps a repeated visible-chat Files request in the background after a background open', async() => {
+    // risk: focus — the short retry cache must not replay a foreground result to an agent caller.
     const recentOpens = new RecentFileOpenRegistry();
     const input = { path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true };
     await new FilesOpenProbe(recentOpens).run(input, { threadId: 'chat-thread' });
     await new FilesOpenProbe(recentOpens).run(input, topLevelChat);
 
-    expect(openFilesCommands().map(command => command.focus)).toEqual([false, true]);
-    expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+    expect(openFilesCommands().map(command => command.focus)).toEqual([false, false]);
+    expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 
   it('still deduplicates an identical repeated background open', async() => {
@@ -181,11 +182,11 @@ describe('secretary/start from a caller without foreground authority', () => {
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 
-  it('still starts Secretary Mode for the human\'s own top-level chat agent', async() => {
+  it('refuses to open Secretary Mode for a top-level chat agent', async() => {
     const result = await new SecretaryProbe().run(topLevelChat);
 
-    expect(result.successBoolean).toBe(true);
-    expect(agentCommands()).toEqual([{ command: 'start-secretary' }]);
-    expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+    expect(result.successBoolean).toBe(false);
+    expect(agentCommands()).toEqual([]);
+    expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 });
