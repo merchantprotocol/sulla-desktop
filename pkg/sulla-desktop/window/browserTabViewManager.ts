@@ -14,7 +14,7 @@ import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmu
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { BrowserPermissionPolicy, SitePermissionStore, originOf } from '@pkg/main/browserTabs/browserPermissions';
 import { BROWSER_SESSION_PARTITION, getBrowserSession } from '@pkg/main/browserTabs/browserSession';
-import { isRecentSyntheticInput } from '@pkg/main/browserTabs/syntheticInput';
+import { hasRecentNativeUserGesture, isRecentSyntheticInput, markNativeUserGesture } from '@pkg/main/browserTabs/syntheticInput';
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
 import { safeSend } from '@pkg/utils/safeSend';
@@ -360,7 +360,7 @@ export class BrowserTabViewManager {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
-  createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow: Electron.BrowserWindow | null = this.activeAgentWindow(), viewport?: AgentViewport): void {
+  createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow: Electron.BrowserWindow | null = this.activeAgentWindow(), viewport?: AgentViewport, agentControlled = false): void {
     // Idempotent: if the view already exists, just navigate (if URL changed)
     // and cache the new bounds. Actual attach/visibility state is driven
     // exclusively by `focusedTabId` via reconcileVisibility.
@@ -446,7 +446,7 @@ export class BrowserTabViewManager {
     });
 
     // Wire up event listeners that forward state to the renderer
-    this.attachListeners(tabId, view);
+    this.attachListeners(tabId, view, agentControlled);
     this.trackOwnerWindow(mainWindow);
     for (const listener of this.viewCreatedListeners) {
       try {
@@ -1542,9 +1542,10 @@ export class BrowserTabViewManager {
    * has no opener to postMessage the credential back to, so accounts.google.com
    * bounces through /restart → /signin/oauth → /accountchooser forever.
    */
-  private buildWindowOpenHandler() {
+  private buildWindowOpenHandler(agentControlledContents?: Electron.WebContents) {
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
       if (this.isPopupRequest(details)) {
+        if (agentControlledContents && !hasRecentNativeUserGesture(agentControlledContents)) return { action: 'deny' };
         return {
           action:                        'allow',
           outlivesOpener:                false,
@@ -1599,12 +1600,19 @@ export class BrowserTabViewManager {
    * same window-open policy, console forwarding, and a guard so a popup can
    * never outlive the app window it belongs to.
    */
-  private configurePopupWindow(popup: Electron.BrowserWindow, url: string, ownerForPopup: () => Electron.BrowserWindow | null): void {
+  private configurePopupWindow(popup: Electron.BrowserWindow, url: string, ownerForPopup: () => Electron.BrowserWindow | null, agentControlled = false): void {
     console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
-    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler());
+    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(agentControlled ? popup.webContents : undefined));
+    if (agentControlled) {
+      popup.webContents.on('input-event', (_event, input) => {
+        if (input.type === 'mouseDown' || input.type === 'rawKeyDown' || input.type === 'keyDown') {
+          markNativeUserGesture(popup.webContents);
+        }
+      });
+    }
     popup.webContents.on('did-create-window', (nested, details) => {
-      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup);
+      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, agentControlled);
     });
 
     popup.webContents.on('console-message', (event) => {
@@ -1628,13 +1636,14 @@ export class BrowserTabViewManager {
     popup.once('ready-to-show', () => popup.focus());
   }
 
-  private attachListeners(tabId: string, view: WebContentsView): void {
+  private attachListeners(tabId: string, view: WebContentsView, agentControlled: boolean): void {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    // Parked pages and synthetic clicks must not open foreground UI.
-    // A tab the human selects follows the normal popup policy.
-    const openWindow = this.buildWindowOpenHandler();
+    // Parked pages and synthetic clicks must not open foreground UI. An
+    // agent-owned tab also needs a fresh native gesture before a real popup
+    // may be created; timing out the synthetic-input marker isn't consent.
+    const openWindow = this.buildWindowOpenHandler(agentControlled ? wc : undefined);
     wc.setWindowOpenHandler(details => {
       const owner = currentOwner();
       if (!owner || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc)) return { action: 'deny' };
@@ -1646,7 +1655,7 @@ export class BrowserTabViewManager {
     // session/handlers the tab views use so nested popups behave too.
     wc.on('did-create-window', (popup, details) => {
       const owner = currentOwner();
-      if (owner) this.configurePopupWindow(popup, details.url, currentOwner);
+      if (owner) this.configurePopupWindow(popup, details.url, currentOwner, agentControlled);
     });
 
     const sendState = () => {
@@ -1702,6 +1711,7 @@ export class BrowserTabViewManager {
       if (input.type !== 'mouseDown' && input.type !== 'rawKeyDown' && input.type !== 'keyDown') return;
       const now = Date.now();
       if (isRecentSyntheticInput(wc, now)) return;
+      markNativeUserGesture(wc, now);
       this.lastPageUserInputAt = now;
       if (now - lastUserInputAt < 1_000) return;
       lastUserInputAt = now;

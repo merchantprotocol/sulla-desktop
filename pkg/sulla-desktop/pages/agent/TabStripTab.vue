@@ -28,6 +28,7 @@
       },
     ]"
     :aria-label="accessibleLabel"
+    @click="onActivate($event)"
     @pointerdown="onPointerDown($event, index)"
     @pointerenter="emit('hover', $event, tab)"
     @pointerleave="emit('hoverEnd')"
@@ -101,11 +102,17 @@
         class="tab-favicon-svg"
       ><path :d="tab.iconPath || GENERIC_TAB_ICON_PATH" /></svg>
       <span
-        v-if="tab.activity && tab.activity !== 'idle' && tab.activity !== 'working'"
+        v-if="!tab.agentSuggestion && tab.activity && tab.activity !== 'idle' && tab.activity !== 'working'"
         class="tab-activity-dot"
         :class="`tab-activity-${tab.activity}`"
         role="img"
         :aria-label="activityLabels[tab.activity] || tab.activity"
+      />
+      <span
+        v-if="tab.agentSuggestion"
+        class="tab-activity-dot tab-activity-you"
+        role="img"
+        aria-label="Agent wants to show you this tab"
       />
     </span>
     <input
@@ -180,6 +187,7 @@ interface TabStripTabData {
   browserId?: string;
   preview?:   boolean;
   pageTitle?: string;
+  agentSuggestion?: boolean;
 }
 
 const props = defineProps<{
@@ -196,6 +204,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   pointerdown:          [event: PointerEvent, index: number];
+  activate:             [tab: TabStripTabData];
   hover:                [event: PointerEvent, tab: TabStripTabData];
   hoverEnd:             [];
   promote:              [browserId: string];
@@ -219,10 +228,15 @@ function onPointerDown(event: PointerEvent, index: number): void {
   if (!props.compact) emit('pointerdown', event, index);
 }
 
+function onActivate(event: MouseEvent): void {
+  if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) emit('activate', props.tab);
+}
+
 const accessibleLabel = computed(() => [
   props.tab.label,
   props.tab.activity && props.tab.activity !== 'idle' ? props.activityLabels[props.tab.activity] : '',
   props.tab.pinned ? 'Pinned' : '',
+  props.tab.agentSuggestion ? 'Agent wants to show you this tab' : '',
 ].filter(Boolean).join(' · '));
 
 function measureLabelOverflow(): void {

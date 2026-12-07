@@ -67,6 +67,17 @@ describe('FilesOpenCommandHandler', () => {
     }]);
   });
 
+  it('carries an agent focus request as a suggestion without selecting the Files tab', () => {
+    const operations = new InMemoryFilesOpenCommandOperations();
+    const handler = new FilesOpenCommandHandler(operations);
+
+    handler.handle({ requestId: 'req-suggestion', kind: 'folder', path: 'Projects/sulla-desktop', focus: false, agentSuggestion: true });
+
+    expect(operations.tabs[0]?.navigation).toMatchObject({ agentSuggestion: true });
+    expect(operations.focusCalls).toEqual([]);
+    expect(operations.replies[0]?.result).toMatchObject({ opened: true, tabId: 'files-1' });
+  });
+
   it('updates and mounts an existing Files tab before returning success for a folder open', () => {
     const operations = new InMemoryFilesOpenCommandOperations();
     operations.tabs.push({ id: 'files-existing', mode: 'files', navigation: { path: 'Old', openRequestId: 'old', openKind: 'folder' } });

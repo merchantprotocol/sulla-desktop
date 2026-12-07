@@ -128,6 +128,9 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
         console.debug(`[BrowserTabViewIpc] ignored stale focus update from non-owner window=${ owner.id } tabId=${ clearOnlyIfFocusedTabId }`);
         return;
       }
+      // Renderer focus comes from the human's tab selection. A selection
+      // acknowledges an agent's tab-strip suggestion in the main registry.
+      if (tabId && tabViewManager.ownsTab(tabId, owner)) tabRegistry.setActive(tabId);
       focusTabForOwner(() => tabViewManager.setFocusedTab(tabId, clearOnlyIfFocusedTabId, sentAt, owner), tabId, owner, tabOwner);
     });
 

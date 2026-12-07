@@ -34,6 +34,8 @@ export interface TabRecord {
   url:            string;
   isLoading:      boolean;
   origin:         'user' | 'agent';
+  /** Agent requested a human click; cleared on selection. */
+  agentSuggestion?: boolean;
   /** Scheduled-graph session that exclusively owns this tab, when applicable. */
   owner?:         TabOwner;
   /** ms since epoch — used only for sorting display. No eviction, no idle sweep. */
@@ -93,7 +95,7 @@ export class TabRegistry {
   }
 
   private wouldDisplaceSelection(assetId: string, caller?: TabCaller): boolean {
-    if (!caller || caller.canTakeForeground) return false;
+    if (!caller) return false;
     if (this.activeAssetId === assetId) return true;
     const manager = BrowserTabViewManager.getInstance();
     const owner = manager.getOwnerWindow(assetId);
@@ -169,16 +171,15 @@ export class TabRegistry {
   }
 
   /**
-   * Open or update a tab. Re-entrant: same assetId + URL is a no-op.
-   * `active: false` opens or navigates the tab in the background: the
-   * current active tab is left untouched. User opens remain active by
-   * default; agent opens require explicit intent and foreground authority.
-   * `caller` remembers the tab as that
-   * caller's own, so its later tool calls without an assetId land here.
+   * Re-entrant by assetId + URL; active:false leaves selection untouched.
+   * Agent active:true only adds a click-to-open suggestion; caller identity
+   * scopes omitted-asset calls. Callerless opens are trusted UI actions.
    */
   open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller }): TabRecord {
-    const trusted = !input.caller && !input.owner;
-    const activate = trusted ? input.active !== false : input.active === true && input.caller?.canTakeForeground === true;
+    // All agent tools (including top-level chats) carry a TabCaller.
+    const isAgentRequest = !!input.caller || !!input.owner;
+    const activate = !isAgentRequest && input.active !== false;
+    const agentSuggestion = isAgentRequest && input.active === true;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError();
@@ -201,6 +202,7 @@ export class TabRegistry {
       existing.title = input.title ?? existing.title;
       existing.url = input.url;
       existing.lastAccessedAt = Date.now();
+      if (agentSuggestion) existing.agentSuggestion = true;
       if (!sameUrl) {
         // Navigate the existing tab.
         const manager = BrowserTabViewManager.getInstance();
@@ -224,6 +226,7 @@ export class TabRegistry {
       input.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
       input.ownerWindow,
       input.viewport,
+      isAgentRequest,
     );
 
     const record: TabRecord = {
@@ -232,6 +235,7 @@ export class TabRegistry {
       url:            input.url,
       isLoading:      true,
       origin:         input.origin ?? 'agent',
+      agentSuggestion,
       ...(input.owner ? { owner: { ...input.owner } } : {}),
       createdAt:      Date.now(),
       lastAccessedAt: Date.now(),
@@ -246,17 +250,19 @@ export class TabRegistry {
     return record;
   }
 
-  /** Route explicit activation through the owning shell, never native focus gates. */
+  /** Compatibility entry point: agent activation requests are suggestions only. */
   requestActivation(assetId: string, caller: TabCaller): void {
+    this.markAgentSuggestion(assetId, caller);
+  }
+
+  /** Store an agent's request without changing renderer mode or native focus. */
+  markAgentSuggestion(assetId: string, caller: TabCaller): void {
     const record = this.records.get(assetId);
     if (!record) return;
     this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
-    if (!caller.canTakeForeground) return;
-    const window = BrowserTabViewManager.getInstance().getOwnerWindow(assetId);
-    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
-    // Carry the record with the request: the coalesced tabs:change broadcast
-    // may not have run yet, so the renderer must mirror before navigating.
-    window.webContents.send('tabs:request-activation', { ...record });
+    if (record.agentSuggestion) return;
+    record.agentSuggestion = true;
+    this.notify();
   }
 
   close(assetId: string, caller?: TabCaller): boolean {
@@ -346,9 +352,11 @@ export class TabRegistry {
     if (!record) return;
     if (caller) {
       this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
-      if (!caller.canTakeForeground) return;
+      this.markAgentSuggestion(assetId, caller);
+      return;
     }
     this.activeAssetId = assetId;
+    record.agentSuggestion = false;
     record.lastAccessedAt = Date.now();
     this.notify();
   }

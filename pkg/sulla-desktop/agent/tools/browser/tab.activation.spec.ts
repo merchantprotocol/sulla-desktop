@@ -14,13 +14,13 @@ describe('browser tool activation intent', () => {
     expect(registry.requestActivation).not.toHaveBeenCalled();
   });
   it('keeps a scheduled graph in the background even when the graph requests activation', async() => {
-    // risk: explicit visible QA request silently remains hidden
+    // risk: explicit QA intent may not silently steal the human's view
     registry.requestActivation.mockClear();
     const worker = new TestBrowserTabWorker();
     const owner = { kind: 'graph' as const, sessionId: 'qa' };
     worker.setTabOwner(owner);
     await worker.run({ assetId: 'qa', url: 'https://example.com', active: true });
-    expect(registry.open).toHaveBeenLastCalledWith(expect.objectContaining({ assetId: 'qa', owner, active: false }));
+    expect(registry.open).toHaveBeenLastCalledWith(expect.objectContaining({ assetId: 'qa', owner, active: true }));
     expect(registry.requestActivation).not.toHaveBeenCalled();
   });
 });

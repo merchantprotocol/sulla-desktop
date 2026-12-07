@@ -172,10 +172,10 @@ const filesOpenDestinationRouter = new FilesOpenDestinationRouter();
 const { tabs: browserTabs, tabOrder, pinnedTabIds, createTab, ensureOneTab, restoreClosedTab, updateTab, adoptTab, releaseTab } = useBrowserTabs();
 const filesOpenCommandHandler = new FilesOpenCommandHandler({
   hasWindow: () => typeof window !== 'undefined',
-  openDocumentTab,
+  openDocumentTab: (file, focus, agentSuggestion) => openDocumentTab(file, focus, agentSuggestion),
   findFilesTab: () => browserTabs.find(tab => tab.mode === 'files'),
-  createFilesTab: navigation => createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation: navigation }),
-  updateFilesTab: (tabId, navigation) => updateTab(tabId, { filesNavigation: navigation }),
+  createFilesTab: navigation => createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation: navigation, agentSuggestion: navigation.agentSuggestion }),
+  updateFilesTab: (tabId, navigation) => updateTab(tabId, { filesNavigation: navigation, agentSuggestion: navigation.agentSuggestion === true }),
   ensureTabMounted: tabId => { openedTabIds.add(tabId); },
   focusFilesTab: tabId => {
     void router.push(`/Browser/${ tabId }`).catch(error => console.warn('[AgentRouter] Could not navigate to the Files tab:', error));
@@ -299,6 +299,21 @@ watch(() => route.path, async(path, previous) => {
   const element = internalTabElements.get(id);
   if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id)).catch(() => undefined);
 }, { immediate: true });
+watch(() => route.path, path => {
+  const tabId = /^\/Browser\/(.+)$/.exec(path || '')?.[1];
+  if (!tabId) return;
+  const tab = browserTabs.find(candidate => candidate.id === tabId);
+  if (!tab?.agentSuggestion) return;
+  const section = tab.suggestionSection;
+  const documentFile = tab.suggestionDocumentFile;
+  updateTab(tab.id, {
+    agentSuggestion: false,
+    suggestionSection: undefined,
+    suggestionDocumentFile: undefined,
+    ...(documentFile ? { documentFile, title: documentFile.path.split('/').at(-1) || 'Paper' } : {}),
+    ...(section ? { section } : {}),
+  });
+}, { flush: 'post' });
 watch(() => browserTabs.map(tab => tab.id).join(','), (joined, old) => {
   if (!processPerTab) return;
   const active = new Set(joined ? joined.split(',') : []);
@@ -534,15 +549,19 @@ function onRoute(_event: any, args: any) {
   }
 }
 
-// Preferences and Docker each get one tab. Opening one again focuses it and
-// moves it to the requested section.
-function openSingleTab(mode: 'preferences' | 'docker', section?: unknown) {
+// Preferences and Docker each get one tab. Agent requests are staged without
+// routing to it; the suggested section is applied only when the human clicks.
+function openSingleTab(mode: 'preferences' | 'docker', section?: unknown, suggestion = false) {
   const target = typeof section === 'string' && section ? section : undefined;
   const existing = browserTabs.find(t => t.mode === mode);
-  const tab = existing ?? createTab('about:blank', { mode, section: target });
+  const tab = existing ?? createTab('about:blank', {
+    mode,
+    ...(suggestion ? { agentSuggestion: true, suggestionSection: target } : { section: target }),
+  });
 
-  if (existing && target) updateTab(existing.id, { section: target });
-  router.push(`/Browser/${ tab.id }`);
+  if (existing && suggestion) updateTab(existing.id, { agentSuggestion: true, suggestionSection: target });
+  else if (existing && target) updateTab(existing.id, { section: target, suggestionSection: undefined, agentSuggestion: false });
+  if (!suggestion) router.push(`/Browser/${ tab.id }`);
 }
 
 function onAgentCommand(_event: any, args: any) {
@@ -631,36 +650,45 @@ function onAgentCommand(_event: any, args: any) {
     break;
   }
   case 'open-tab': {
+    const suggestion = args.suggestion === true;
     // `packages` is the user-facing name of the `marketplace` view.
     const requestedMode = args.mode === 'packages' ? 'marketplace' : args.mode;
     const mode = requestedMode === 'secretary' ? 'conversations' : requestedMode;
     // My Account moved into Preferences › Account & Cloud.
     if (mode === 'account') {
-      openSingleTab('preferences', 'account');
+      openSingleTab('preferences', 'account', suggestion);
       break;
     }
     if (mode === 'capture-studio') {
       const existing = browserTabs.find(tab => tab.mode === 'capture-studio');
       const target = existing ?? createTab('about:blank', { mode: 'capture-studio' });
-      router.push(`/Browser/${ target.id }`);
+      if (suggestion) updateTab(target.id, { agentSuggestion: true });
+      else router.push(`/Browser/${ target.id }`);
       break;
     }
     if (mode === 'preferences' || mode === 'docker') {
-      openSingleTab(mode, args.section);
+      openSingleTab(mode, args.section, suggestion);
       break;
     }
     if (mode === 'files' && args.fileId && args.path && supportsDocumentEditor(args.path)) {
-      openDocumentTab({ fileId: args.fileId, path: args.path, collectionId: args.collectionId });
+      openDocumentTab({ fileId: args.fileId, path: args.path, collectionId: args.collectionId }, !suggestion, suggestion);
       break;
     }
     const filesNavigation = mode === 'files' && (args.fileId || args.path || args.section)
       ? { fileId: args.fileId, path: args.path, section: args.section, collectionId: args.collectionId }
       : undefined;
     const studioSection = isStudioSection(args.studioSection) ? args.studioSection : undefined;
-    const tab = createTab('about:blank', { mode: mode || 'welcome', filesNavigation, studioSection });
+    const tab = createTab('about:blank', {
+      mode: mode || 'welcome',
+      filesNavigation,
+      studioSection,
+      ...(suggestion ? { agentSuggestion: true, suggestionSection: args.section } : { section: args.section }),
+    });
 
-    router.push(`/Browser/${ tab.id }`);
-    if (requestedMode === 'secretary') setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', { detail: { tabId: tab.id, start: false } })), 80);
+    if (!suggestion) {
+      router.push(`/Browser/${ tab.id }`);
+      if (requestedMode === 'secretary') setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', { detail: { tabId: tab.id, start: false } })), 80);
+    }
     break;
   }
   case 'open-files-item': {
@@ -669,9 +697,10 @@ function onAgentCommand(_event: any, args: any) {
   }
   case 'open-url': {
     const url = args.url || 'about:blank';
-    const tab = createTab(url);
+    const suggestion = args.suggestion === true;
+    const tab = createTab(url, suggestion ? { agentSuggestion: true } : undefined);
 
-    router.push(`/Browser/${ tab.id }`);
+    if (!suggestion) router.push(`/Browser/${ tab.id }`);
     break;
   }
   case 'support:open-session': {

@@ -758,7 +758,7 @@ describe('foreground authority for visible browser tabs', () => {
         loadURL: async() => {}, getTitle: () => '', isLoading: () => false,
       } as unknown as Electron.WebContents;
       vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
-      return { webContents, openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
+      return { webContents, emitInput: (input: Electron.InputEvent) => edge.emit('input-event', {}, input), openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
         url: 'https://login.example.test/', disposition: 'new-window', features: 'width=500,height=600',
       } as Electron.HandlerDetails) };
     }
@@ -770,10 +770,10 @@ describe('foreground authority for visible browser tabs', () => {
     return { manager, owner, nextView, cleanup };
   }
 
-  it('denies popups from parked tabs or synthetic input, but allows a native popup after human selection', () => {
+  it('requires a native user gesture for agent-tab popups, including popups delayed after synthetic input', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
-      const { openPopup, webContents } = nextView();
+      const { openPopup, webContents, emitInput } = nextView();
       const caller = new TabCaller('background-worker');
       const { assetId } = tabRegistry.open({ assetId: 'popup-tab', url: 'https://example.test', ownerWindow: owner, caller });
 
@@ -781,10 +781,19 @@ describe('foreground authority for visible browser tabs', () => {
       expect(openPopup()).toEqual({ action: 'deny' });
       tabRegistry.setActive(assetId);
       manager.setFocusedTab(assetId, undefined, undefined, owner);
-      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
-      markSyntheticInput(webContents);
+      // Merely selecting an agent tab doesn't authorize its page to focus a popup.
       expect(openPopup()).toEqual({ action: 'deny' });
+
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-06T21:00:00.000Z'));
+      markSyntheticInput(webContents);
+      vi.advanceTimersByTime(501);
+      expect(openPopup()).toEqual({ action: 'deny' });
+
+      emitInput({ type: 'mouseDown', x: 20, y: 30, button: 'left', clickCount: 1 } as Electron.InputEvent);
+      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
     } finally {
+      vi.useRealTimers();
       cleanup();
     }
   });
@@ -823,9 +832,10 @@ describe('foreground authority for visible browser tabs', () => {
 
       await chrome.tabs.update(human.id, { active: true });
       const foreground = new TabCaller(background.threadId, undefined, true);
-      expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(true);
-      expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
-      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+      expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(false);
+      expect(tabRegistry.get(agent.id)).toMatchObject({ agentSuggestion: true });
+      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
+      expect(manager.getFocusedTab(owner)).toBe(human.id);
     } finally {
       ownerLookup.mockRestore();
       cleanup();

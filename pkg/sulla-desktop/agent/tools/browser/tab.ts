@@ -79,19 +79,16 @@ export class BrowserTabWorker extends BaseTool {
     const title = typeof input.title === 'string' && input.title.trim().length > 0 ? input.title.trim() : 'Website';
 
     const wantsActivation = input.active === true;
-    const active = wantsActivation && caller.canTakeForeground;
     // Remember the tab as this caller's own: browser tools called without an
     // assetId act here, not on whatever the human has in front of them.
     try {
-      tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active, caller });
+      tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active: wantsActivation, caller });
     } catch (error) {
       return { successBoolean: false, responseString: (error as Error).message };
     }
-    if (active) tabRegistry.requestActivation(assetId, caller);
-
     const result = await this.readPageState(assetId, title, url, caller);
-    if (wantsActivation && !active && result.successBoolean) {
-      result.responseString = `Tab upserted in the background: active:true is only available to a top-level Desktop chat agent.\n\n${ result.responseString }`;
+    if (wantsActivation && result.successBoolean) {
+      result.responseString = `Tab upserted in the background and marked as a suggestion. Click its tab to view it.\n\n${ result.responseString }`;
     }
     return result;
   }

@@ -46,6 +46,7 @@
                 :rename-draft="renameDraft"
                 :activity-labels="ACTIVITY_LABEL"
                 @pointerdown="onPointerDown"
+                @activate="acknowledgeSuggestion(tab)"
                 @hover="scheduleTabHover"
                 @hover-end="hideTabHover"
                 @promote="promoteTab"
@@ -80,6 +81,7 @@
                 :rename-draft="renameDraft"
                 :activity-labels="ACTIVITY_LABEL"
                 @pointerdown="onPointerDown"
+                @activate="acknowledgeSuggestion(tab)"
                 @hover="scheduleTabHover"
                 @hover-end="hideTabHover"
                 @promote="promoteTab"
@@ -146,6 +148,7 @@
                 :activity-labels="ACTIVITY_LABEL"
                 :compact="isGroupCompact(section.group.id)"
                 @pointerdown="onPointerDown"
+                @activate="acknowledgeSuggestion(tab)"
                 @hover="scheduleTabHover"
                 @hover-end="hideTabHover"
                 @promote="promoteTab"
@@ -1006,6 +1009,7 @@ interface HeaderTab {
   preview?:   boolean;
   /** The page's own title, shown as the placeholder while renaming. */
   pageTitle?: string;
+  agentSuggestion?: boolean;
 }
 
 /**
@@ -1083,11 +1087,30 @@ function groupDotState(tab: HeaderTab): ThreadActivityState | undefined {
 }
 
 function activateTab(tab: HeaderTab): void {
+  acknowledgeSuggestion(tab);
   if (!tab.pinned) {
     const groupId = tabGroupModel.getGroupIdForTab(tab.id);
     if (groupId) setGroupCollapsed(groupId, false);
   }
   router.push(tab.route);
+}
+
+function acknowledgeSuggestion(tab: HeaderTab): void {
+  if (!tab.agentSuggestion || !tab.browserId) return;
+  const browserTab = browserTabs.find(candidate => candidate.id === tab.browserId);
+  if (!browserTab) return;
+  const section = browserTab.suggestionSection;
+  const documentFile = browserTab.suggestionDocumentFile;
+  updateTab(browserTab.id, {
+    agentSuggestion: false,
+    suggestionSection: undefined,
+    suggestionDocumentFile: undefined,
+    ...(documentFile ? { documentFile, title: documentFile.path.split('/').at(-1) || 'Paper' } : {}),
+    ...(section ? { section } : {}),
+  });
+  if (browserTab.assetId) {
+    void ipcRenderer.invoke('tabs:setActive' as any, browserTab.assetId).catch(() => undefined);
+  }
 }
 
 const tabSections = computed<TabStripSection[]>(() => {
@@ -1152,6 +1175,7 @@ const allTabsById = computed(() => {
       mode:       bt.mode,
       closeable:  isTabCloseable(pinned),
       browserId:  bt.id,
+      agentSuggestion: bt.agentSuggestion,
       native:     isPill,
       preview:    previewTabId.value === bt.id,
       pinned,

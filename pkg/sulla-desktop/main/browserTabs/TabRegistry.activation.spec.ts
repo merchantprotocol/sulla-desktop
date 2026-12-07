@@ -12,18 +12,20 @@ vi.mock('./GuestBridge', () => ({ GuestBridge: class {} }));
 import { tabRegistry } from './TabRegistry';
 import { TabCaller } from './TabCaller';
 
-describe('owner-scoped explicit activation', () => {
+describe('agent tab suggestions', () => {
   beforeEach(() => {
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     ports.send.mockClear();
   });
-  it('delivers the record only to its owning shell before asynchronous mirroring', () => {
-    // risk: route requested before the renderer knows the new tab
+  it('marks a top-level agent activation request without routing or selecting it', () => {
+    // risk: a top-level QA request steals the human's tab before mirroring
     const caller = TabCaller.fromToolState({ metadata: { threadId: 'chat', desktopChatVisible: true } });
     const record = tabRegistry.open({ assetId: 'owned', url: 'https://example.com', caller });
     expect(ports.send).not.toHaveBeenCalled();
     tabRegistry.requestActivation('owned', caller);
-    expect(ports.send).toHaveBeenCalledWith('tabs:request-activation', record);
+    expect(record.agentSuggestion).toBe(true);
+    expect(tabRegistry.getActiveAssetId()).not.toBe('owned');
+    expect(ports.send).not.toHaveBeenCalled();
   });
   it('does not select or route activation for the same delegated owner', () => {
     const owner = { kind: 'graph' as const, sessionId: 'one' };
@@ -33,6 +35,7 @@ describe('owner-scoped explicit activation', () => {
     tabRegistry.requestActivation('owned', caller);
     tabRegistry.setActive('owned', caller);
     expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(tabRegistry.get('owned')?.agentSuggestion).toBe(true);
     expect(ports.send).not.toHaveBeenCalled();
   });
   it('refuses another session and an unbound caller', () => {

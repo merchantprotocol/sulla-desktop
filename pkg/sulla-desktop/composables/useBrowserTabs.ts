@@ -34,6 +34,8 @@ export interface FilesNavigationPayload {
   openRequestId?: string;
   /** Keeps file paths distinct from folder-navigation paths. */
   openKind?: 'file' | 'folder';
+  /** Marks the Files view as an agent suggestion until the human selects it. */
+  agentSuggestion?: boolean;
 }
 
 export interface FilesNavigationResult {
@@ -58,6 +60,8 @@ export interface BrowserTab {
   filesNavigation?: FilesNavigationPayload;
   /** Files identity for a Paper tab. Content is always reloaded from Files. */
   documentFile?: { fileId: string; path: string; collectionId?: string };
+  /** File an agent requested for an existing Paper tab; applied after human selection. */
+  suggestionDocumentFile?: { fileId: string; path: string; collectionId?: string };
   /** Recipe rail identity used to refocus its single app tab. */
   recipeAppSlug?: string;
   /** Studio sidebar page a Workflows / Use Cases tab is showing. */
@@ -66,6 +70,10 @@ export interface BrowserTab {
   section?: string;
   /** Name the user gave the tab; shown instead of the page title, which keeps changing. */
   customTitle?: string;
+  /** Agent-requested view; remains background until the human selects it. */
+  agentSuggestion?: boolean;
+  /** Preferences/Docker section requested for a suggested tab; applied on selection. */
+  suggestionSection?: string;
   /**
    * Last time something touched this tab (create, updateTab, URL/title/content
    * change from backend). Used for idle-close of agent tabs. Only populated
@@ -317,6 +325,7 @@ interface MainTabRecord {
   title:   string;
   url:     string;
   origin:  'user' | 'agent';
+  agentSuggestion?: boolean;
 }
 
 function mirrorMainTabs(mainTabs: MainTabRecord[]): void {
@@ -338,6 +347,7 @@ function mirrorMainTabs(mainTabs: MainTabRecord[]): void {
       // deep watcher on the tab list.
       if (existing.title !== mt.title) existing.title = mt.title;
       if (existing.url !== mt.url) existing.url = mt.url;
+      if (existing.agentSuggestion !== mt.agentSuggestion) existing.agentSuggestion = mt.agentSuggestion;
     } else {
       tabs.push({
         id:             mt.assetId,
@@ -347,6 +357,7 @@ function mirrorMainTabs(mainTabs: MainTabRecord[]): void {
         loading:        false,
         mode:           'browser',
         assetId:        mt.assetId,
+        agentSuggestion: mt.agentSuggestion,
         lastAccessedAt: Date.now(),
       });
     }
@@ -357,16 +368,6 @@ try {
   (ipcRenderer as any).invoke('tabs:list').then((initial: MainTabRecord[]) => {
     if (Array.isArray(initial)) mirrorMainTabs(initial);
   }).catch(() => {});
-
-  (ipcRenderer as any).on('tabs:request-activation', (_e: unknown, record: MainTabRecord) => {
-    if (!record || record.origin !== 'agent') return;
-    // Upsert just this record without pruning unrelated tabs. The complete
-    // registry broadcast remains the authority for removals.
-    const others = tabs.filter(t => t.assetId && t.assetId !== record.assetId)
-      .map(t => ({ assetId: t.assetId!, title: t.title, url: t.url, origin: 'agent' as const }));
-    mirrorMainTabs([...others, record]);
-    window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: record.assetId } }));
-  });
 
   (ipcRenderer as any).on('tabs:change', (_e: unknown, mainTabs: MainTabRecord[]) => {
     mirrorMainTabs(mainTabs);
@@ -578,7 +579,7 @@ export function useBrowserTabs() {
     'capture-studio':  'Capture Studio',
   };
 
-  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
+  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; suggestionSection?: string; agentSuggestion?: boolean; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
     const mode: BrowserTabMode = opts?.mode ?? (url === 'about:blank' ? 'welcome' : 'browser');
     const tab: BrowserTab = {
       id:             generateId(),
@@ -595,6 +596,8 @@ export function useBrowserTabs() {
       ...(opts?.recipeAppSlug ? { recipeAppSlug: opts.recipeAppSlug } : {}),
       ...(opts?.studioSection ? { studioSection: opts.studioSection } : {}),
       ...(opts?.section ? { section: opts.section } : {}),
+      ...(opts?.suggestionSection ? { suggestionSection: opts.suggestionSection } : {}),
+      ...(opts?.agentSuggestion ? { agentSuggestion: true } : {}),
       ...(opts?.supportSession ? { supportSession: opts.supportSession } : {}),
     };
 
@@ -893,17 +896,27 @@ export async function openWorkspaceTab(request: WorkspaceTabRequest): Promise<vo
   window.dispatchEvent(new CustomEvent('sulla:navigate-tab', { detail: { tabId: tab.id } }));
 }
 
-/** Open one durable Paper tab per Files identity and focus it. */
-export function openDocumentTab(documentFile: { fileId: string; path: string; collectionId?: string }, focus = true): BrowserTab {
+/** Open one durable Paper tab per Files identity; agent requests can be staged. */
+export function openDocumentTab(documentFile: { fileId: string; path: string; collectionId?: string }, focus = true, agentSuggestion = false): BrowserTab {
   const { createTab } = useBrowserTabs();
   const existing = tabs.find(tab => tab.mode === 'paper' && tab.documentFile?.fileId === documentFile.fileId);
   const tab = existing ?? createTab('about:blank', {
     mode: 'paper',
     title: documentFile.path.split('/').at(-1) || 'Paper',
     documentFile,
+    ...(agentSuggestion ? { agentSuggestion: true } : {}),
   });
 
-  if (existing && (existing.documentFile?.path !== documentFile.path || existing.documentFile?.collectionId !== documentFile.collectionId)) {
+  if (agentSuggestion) {
+    tab.agentSuggestion = true;
+    if (existing) tab.suggestionDocumentFile = documentFile;
+  } else if (focus) {
+    tab.agentSuggestion = false;
+    tab.suggestionDocumentFile = undefined;
+  }
+  if (focus) tab.suggestionSection = undefined;
+
+  if (existing && !agentSuggestion && (existing.documentFile?.path !== documentFile.path || existing.documentFile?.collectionId !== documentFile.collectionId)) {
     existing.documentFile = documentFile;
     existing.title = documentFile.path.split('/').at(-1) || 'Paper';
     existing.lastAccessedAt = Date.now();

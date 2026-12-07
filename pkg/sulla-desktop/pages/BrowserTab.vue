@@ -313,7 +313,7 @@
       <div class="flex-1 min-h-0 overflow-hidden">
         <FilesPage
           :tab-id="props.tabId"
-          :navigation="getTab(props.tabId)?.filesNavigation"
+          :navigation="getTab(props.tabId)?.agentSuggestion ? undefined : getTab(props.tabId)?.filesNavigation"
           @navigation-consumed="updateTab(props.tabId, { filesNavigation: undefined })"
           @navigation-result="onFilesNavigationResult"
         />

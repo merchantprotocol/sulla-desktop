@@ -505,7 +505,7 @@ export class ChromeApiService implements ChromeApi {
         // covered by the agent-tab cap. The registry creates the view.
         tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: props.active, caller });
 
-        if (tabRegistry.getActiveAssetId() === tabId) {
+        if (!caller && tabRegistry.getActiveAssetId() === tabId) {
           this.tabViewManager.setFocusedTab(tabId, undefined, undefined, this.tabViewManager.getOwnerWindow(tabId));
         }
       }
@@ -555,7 +555,7 @@ export class ChromeApiService implements ChromeApi {
         }
       }
 
-      if ((!caller || caller.canTakeForeground) && !this.hiddenViews.has(tabId)) {
+      if (!caller && !this.hiddenViews.has(tabId)) {
         const owner = this.tabViewManager.getOwnerWindow(tabId);
         if (props.active === true) {
           tabRegistry.setActive(tabId, caller);
@@ -566,6 +566,9 @@ export class ChromeApiService implements ChromeApi {
           // Only clear focus if this tab holds it; leave a focused sibling alone.
           this.tabViewManager.setFocusedTab(null, undefined, undefined, owner);
         }
+      }
+      else if (caller && props.active === true && !this.hiddenViews.has(tabId)) {
+        tabRegistry.markAgentSuggestion(tabId, caller);
       }
 
       const tab = await this.buildTabInfo(tabId, caller);

@@ -225,14 +225,17 @@ describe('browser/tab background opens', () => {
     expect(tabRegistry.getActiveAssetId()).toBe('human');
   });
 
-  it('allows explicit activation from a verified root chat container with live Desktop state', async() => {
+  it('keeps active:true from a verified root chat in the background and marks it as a human-clickable suggestion', async() => {
     const worker = new ParsedTabWorker();
     worker.executionContext = verifiedExecution('root', 'chat-root');
     worker.setState({ metadata: { threadId: 'root', desktopChatVisible: true } });
     const result = await worker.run({ action: 'upsert', assetId: 'shown', url: 'https://example.test/', active: true });
     expect(result.successBoolean).toBe(true);
-    expect(tabRegistry.getActiveAssetId()).toBe('shown');
-    expect(activations()).toHaveLength(1);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(activations()).toHaveLength(0);
+    expect(tabRegistry.get('shown')).toMatchObject({ agentSuggestion: true });
+    expect(result.responseString).toMatch(/shown as a suggestion/i);
+    expect(ports.focus).not.toHaveBeenCalled();
   });
 
   it('does not close a delegated tab while the human is viewing it', async() => {
@@ -264,38 +267,39 @@ describe('ui/open_tab and delegated callers', () => {
     ports.getActiveAgentWindow.mockClear();
   });
 
-  it('refuses delegated jobs without dispatching a mode change or focusing a window', async() => {
+  it('shows a delegated ui/open_tab request as a suggestion without switching or focusing the view', async() => {
     // risk: built-in UI navigation moves the human away from their current view
     const result = await new ParsedOpenTabWorker().run({ mode: 'browser' }, { metadata: {
       threadId: 'child-thread', isSubAgent: true, delegatedJobId: 'job-child', delegatedTaskIndex: 0,
     } });
-    expect(result.successBoolean).toBe(false);
-    expect(result.responseString).toMatch(/delegated/i);
-    expect(ports.getActiveAgentWindow).not.toHaveBeenCalled();
-    expect(ports.send).not.toHaveBeenCalled();
+    expect(result.successBoolean).toBe(true);
+    expect(result.responseString).toMatch(/shown as a suggestion/i);
+    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser', suggestion: true });
     expect(ports.focus).not.toHaveBeenCalled();
   });
 
   it.each([{ url: 'https://example.test/' }, { mode: 'preferences' }, { mode: 'docker' }])(
-    'refuses alternative foreground paths for a signed delegated worker (%j)',
+    'shows alternative ui/open_tab requests as suggestions for a signed delegated worker (%j)',
     async(input) => {
       const worker = new ParsedOpenTabWorker();
       worker.executionContext = verifiedExecution('worker-thread', 'agent-job-child');
       const result = await worker.run(input, { metadata: { threadId: 'worker-thread', desktopChatVisible: true } });
-      expect(result.successBoolean).toBe(false);
+      expect(result.successBoolean).toBe(true);
+      expect(result.responseString).toMatch(/shown as a suggestion/i);
       expect(ports.getActiveAgentWindow).not.toHaveBeenCalled();
-      expect(ports.send).not.toHaveBeenCalled();
+      expect(ports.send).toHaveBeenCalledWith('agent-command', expect.objectContaining({ suggestion: true }));
       expect(ports.focus).not.toHaveBeenCalled();
       expect(openPreferences).not.toHaveBeenCalled();
       expect(openDocker).not.toHaveBeenCalled();
     },
   );
 
-  it('leaves top-level ui/open_tab behavior unchanged', async() => {
+  it('shows a top-level ui/open_tab request as a suggestion without switching or focusing', async() => {
     const result = await new ParsedOpenTabWorker().run({ mode: 'browser' }, { metadata: { threadId: 'chat-thread', desktopChatVisible: true } });
     expect(result.successBoolean).toBe(true);
-    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser' });
-    expect(ports.focus).toHaveBeenCalledTimes(1);
+    expect(result.responseString).toMatch(/shown as a suggestion/i);
+    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser', suggestion: true });
+    expect(ports.focus).not.toHaveBeenCalled();
   });
 });
 

@@ -10,6 +10,7 @@ export interface FilesOpenCommandNavigation {
   collectionId?: string;
   openRequestId: string;
   openKind: 'file' | 'folder';
+  agentSuggestion?: boolean;
 }
 
 export interface FilesOpenCommandTab {
@@ -27,7 +28,7 @@ export interface FilesOpenCommandReply {
 
 export interface FilesOpenCommandOperations {
   hasWindow(): boolean;
-  openDocumentTab(file: { fileId: string; path: string; collectionId?: string }, focus: boolean): FilesOpenCommandTab | null;
+  openDocumentTab(file: { fileId: string; path: string; collectionId?: string }, focus: boolean, agentSuggestion?: boolean): FilesOpenCommandTab | null;
   findFilesTab(): FilesOpenCommandTab | undefined;
   createFilesTab(navigation: FilesOpenCommandNavigation): FilesOpenCommandTab | null;
   updateFilesTab(tabId: string, navigation: FilesOpenCommandNavigation): void;
@@ -63,11 +64,12 @@ export class FilesOpenCommandHandler {
       return;
     }
 
-    const focus = command.focus !== false;
+    const agentSuggestion = command.agentSuggestion === true;
+    const focus = !agentSuggestion && command.focus !== false;
     try {
       const requestedMode = command.mode === 'view' ? 'view' : 'edit';
       if (kind === 'file' && this.destinationRouter.resolve(path, requestedMode).destination === 'document-editor') {
-        const tab = this.operations.openDocumentTab({ fileId, path, collectionId }, focus);
+        const tab = this.operations.openDocumentTab({ fileId, path, collectionId }, focus, agentSuggestion);
         if (!tab?.id) throw new Error('The document tab could not be created.');
         this.operations.ensureTabMounted(tab.id);
         this.operations.reply(requestId, { opened: true, tabId: tab.id, path, how: 'document-editor' });
@@ -75,8 +77,8 @@ export class FilesOpenCommandHandler {
       }
 
       const navigation: FilesOpenCommandNavigation = kind === 'folder'
-        ? { path, collectionId, openRequestId: requestId, openKind: 'folder' }
-        : { fileId, path, collectionId, openRequestId: requestId, openKind: 'file' };
+        ? { path, collectionId, openRequestId: requestId, openKind: 'folder', ...(agentSuggestion ? { agentSuggestion: true } : {}) }
+        : { fileId, path, collectionId, openRequestId: requestId, openKind: 'file', ...(agentSuggestion ? { agentSuggestion: true } : {}) };
       const existing = this.operations.findFilesTab();
       const tab = existing ?? this.operations.createFilesTab(navigation);
       if (!tab?.id) throw new Error('The File Manager tab could not be created.');
