@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { adoptTransferredTab, applyTransferAdoption, openDocumentTab, type BrowserTab, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder, useBrowserTabs } from './useBrowserTabs';
 
@@ -17,6 +17,12 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
     removeAllListeners: vi.fn(),
   },
 }));
+
+let mainTabsChangeHandler: ((event: unknown, tabs: any[]) => void) | undefined;
+beforeAll(async() => {
+  const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
+  mainTabsChangeHandler = vi.mocked(ipcRenderer.on).mock.calls.find(([channel]: readonly unknown[]) => channel === 'tabs:change')?.[1] as typeof mainTabsChangeHandler;
+});
 
 describe('tab-host persistence isolation', () => {
   it('does not persist tab lists from hosted renderers', () => {
@@ -180,20 +186,26 @@ describe('agent tab suggestions', () => {
     }
   });
 
-  it('mirrors a suggestion without routing to the agent tab', async() => {
+  it('mirrors a suggestion without routing or colliding with shell tab IDs', async() => {
     // risk: an agent-tab broadcast accidentally changes the human's route
-    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
-    const handler = vi.mocked(ipcRenderer.on).mock.calls.find(([channel]: readonly unknown[]) => channel === 'tabs:change')?.[1] as any;
     const store = useBrowserTabs();
+    const collidingLocalTab = store.restoreHistoryTab('explicit-qa', 'Local');
+    const collidingAgentNamespaceTab = store.restoreHistoryTab('agent-tab-explicit-qa', 'Local namespace collision');
     const onNavigate = vi.fn();
     window.addEventListener('sulla:navigate-tab', onNavigate);
     try {
-      handler({}, [{ assetId: 'explicit-qa', title: 'QA', url: 'https://example.com', origin: 'agent', agentSuggestion: true }]);
-      expect(store.tabs.find(tab => tab.id === 'explicit-qa')?.agentSuggestion).toBe(true);
+      mainTabsChangeHandler?.({}, [{ assetId: 'explicit-qa', title: 'QA', url: 'https://example.com', origin: 'agent', agentSuggestion: true }]);
+      const mirrored = store.tabs.find(tab => tab.assetId === 'explicit-qa');
+      expect(mirrored?.id).not.toBe(collidingLocalTab.id);
+      expect(mirrored?.id).not.toBe(collidingAgentNamespaceTab.id);
+      expect(mirrored?.id).toBe('agent-tab-explicit-qa-1');
+      expect(mirrored?.agentSuggestion).toBe(true);
       expect(onNavigate).not.toHaveBeenCalled();
     } finally {
       window.removeEventListener('sulla:navigate-tab', onNavigate);
       await store.closeTab('explicit-qa');
+      await store.closeTab('agent-tab-explicit-qa');
+      await store.closeTab('agent-tab-explicit-qa-1');
     }
   });
 });

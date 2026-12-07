@@ -351,8 +351,12 @@ function mirrorMainTabs(mainTabs: MainTabRecord[]): void {
       if (existing.url !== mt.url) existing.url = mt.url;
       if (existing.agentSuggestion !== mt.agentSuggestion) existing.agentSuggestion = mt.agentSuggestion;
     } else {
+      const baseId = `agent-tab-${ encodeURIComponent(mt.assetId) }`;
+      let id = baseId;
+      let collision = 1;
+      while (tabs.some(tab => tab.id === id)) id = `${ baseId }-${ collision++ }`;
       tabs.push({
-        id:             mt.assetId,
+        id,
         url:            mt.url,
         title:          mt.title,
         favicon:        '',

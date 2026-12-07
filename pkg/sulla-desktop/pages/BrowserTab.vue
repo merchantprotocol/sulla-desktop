@@ -500,6 +500,9 @@ function onFilesNavigationResult(result:FilesNavigationResult):void {
 }
 
 const tabMode = computed<BrowserTabMode>(() => getTab(props.tabId)?.mode || 'welcome');
+// Shell IDs are window-local; native browser-tab IPC remains keyed by the
+// main-process asset ID for mirrored agent tabs.
+const nativeTabId = computed(() => getTab(props.tabId)?.assetId ?? props.tabId);
 const tabContent = computed(() => getTab(props.tabId)?.content || '');
 const agentChat = computed(() => getTab(props.tabId)?.agentChat);
 const initialAgentId = computed(() => getTab(props.tabId)?.initialAgentId || '');
@@ -742,7 +745,7 @@ function getTabContext() {
 
 /** Open the side panel for this tab and send a rich prompt payload to it. */
 async function openSidePanelChat(payload: { prompt: string; selectionText?: string; attachments?: { mediaType: string; base64: string }[] }) {
-  await ipcRenderer.invoke('chrome-api:sidePanel:open' as any, { tabId: props.tabId });
+  await ipcRenderer.invoke('chrome-api:sidePanel:open' as any, { tabId: nativeTabId.value });
   await ipcRenderer.invoke('chrome-api:sidePanel:sendPrompt' as any, {
     prompt:        payload.prompt,
     tab:           getTabContext(),
@@ -752,7 +755,7 @@ async function openSidePanelChat(payload: { prompt: string; selectionText?: stri
 }
 
 function onContextMenuAIAction(_event: unknown, payload: { tabId: string; action: string; text?: string; lang?: string; url?: string }) {
-  if (payload.tabId !== props.tabId) return;
+  if (payload.tabId !== nativeTabId.value) return;
 
   const { action, text, lang, url } = payload;
 
@@ -764,7 +767,7 @@ function onContextMenuAIAction(_event: unknown, payload: { tabId: string; action
 
   // Explain page — fetch page text then open side panel
   if (action === 'ai-explain-page') {
-    ipcRenderer.invoke('browser-tab-view:exec-js', props.tabId, 'document.body.innerText').then((pageText) => {
+    ipcRenderer.invoke('browser-tab-view:exec-js', nativeTabId.value, 'document.body.innerText').then((pageText) => {
       const pageContent = pageText ? (pageText as string).slice(0, 8000) : '';
       const prompt = pageContent
         ? `Explain this web page (${ addressBarUrl.value }):\n\n${ pageContent }`
@@ -780,7 +783,7 @@ function onContextMenuAIAction(_event: unknown, payload: { tabId: string; action
 
   // Screenshot — capture the page image and attach it
   if (action === 'ai-screenshot') {
-    ipcRenderer.invoke('browser-tab:capture-screenshot', { format: 'jpeg', quality: 80 }, props.tabId).then((result: { base64: string; mediaType: string } | null) => {
+    ipcRenderer.invoke('browser-tab:capture-screenshot', { format: 'jpeg', quality: 80 }, nativeTabId.value).then((result: { base64: string; mediaType: string } | null) => {
       if (result) {
         openSidePanelChat({
           prompt:      `Analyze this screenshot of the page I'm viewing at ${ addressBarUrl.value }`,
@@ -816,7 +819,7 @@ const sidePanelOpen = ref(false);
 
 function onSidePanelStateChanged(_event: unknown, state: { open: boolean; width: number; tabId?: string }) {
   // Only respond to side panel state for this tab (or global broadcasts with no tabId)
-  if (state.tabId && state.tabId !== props.tabId) return;
+  if (state.tabId && state.tabId !== nativeTabId.value) return;
   sidePanelOpen.value = state.open;
   nextTick(() => sendBounds());
 }
@@ -866,10 +869,10 @@ const vaultPopupOpen = ref(false);
 const vaultPopupGate = new VaultPopupPageGate((hidePage) => {
   if (!shouldShowView.value) return;
   if (hidePage) {
-    void ipcRenderer.invoke('browser-tab-view:focus', null, props.tabId, Date.now()).catch(() => undefined);
+    void ipcRenderer.invoke('browser-tab-view:focus', null, nativeTabId.value, Date.now()).catch(() => undefined);
     return;
   }
-  void ipcRenderer.invoke('browser-tab-view:focus', props.tabId, undefined, Date.now()).catch(() => undefined);
+  void ipcRenderer.invoke('browser-tab-view:focus', nativeTabId.value, undefined, Date.now()).catch(() => undefined);
   lastSentBounds = '';
   nextTick(() => sendBounds());
 });
@@ -968,7 +971,7 @@ function sendBoundsNow() {
     const panelWidth = Math.floor(fullWidth * 0.3);
     const browserWidth = fullWidth - panelWidth;
 
-    ipcRenderer.invoke('browser-tab-view:set-bounds', props.tabId, {
+    ipcRenderer.invoke('browser-tab-view:set-bounds', nativeTabId.value, {
       x, y, width: Math.max(browserWidth, 200), height: fullHeight,
     });
     // Position the side panel in the remaining space, inside the tab area
@@ -976,14 +979,14 @@ function sendBoundsNow() {
       x: x + browserWidth, y, width: panelWidth, height: fullHeight,
     });
   } else {
-    ipcRenderer.invoke('browser-tab-view:set-bounds', props.tabId, {
+    ipcRenderer.invoke('browser-tab-view:set-bounds', nativeTabId.value, {
       x, y, width: fullWidth, height: fullHeight,
     });
   }
 }
 
 const browserViewCreation = new BrowserTabViewCreation({
-  tabId: props.tabId,
+  tabId: nativeTabId.value,
   generation: crypto.randomUUID(),
   agentControlled: getTab(props.tabId)?.agentControlled === true,
   invoke: (channel, ...args) => ipcRenderer.invoke(channel as any, ...args),
@@ -1042,7 +1045,7 @@ function navigate() {
   if (!viewCreated.value) {
     return ensureView(url);
   } else {
-    return ipcRenderer.invoke('browser-tab-view:navigate', props.tabId, url).catch((err: unknown) => {
+    return ipcRenderer.invoke('browser-tab-view:navigate', nativeTabId.value, url).catch((err: unknown) => {
       loading.value = false;
       browserActionError.value = `Couldn't navigate: ${ err instanceof Error ? err.message : String(err) }`;
     });
@@ -1066,7 +1069,7 @@ function onExternalNavigate(e: Event) {
 
 // Main reports real mouse/keyboard input inside this tab's page.
 function onUserInput(_event: unknown, payload: { tabId: string }) {
-  if (payload?.tabId === props.tabId) promote();
+  if (payload?.tabId === nativeTabId.value) promote();
 }
 
 const pageUrl = computed(() => getTab(props.tabId)?.url || addressBarUrl.value);
@@ -1079,7 +1082,7 @@ async function onStarClick() {
   let id = currentBookmark.value?.id;
   if (!id) {
     try {
-      const created = await addBookmark({ url: pageUrl.value, title: getTab(props.tabId)?.title, tabId: props.tabId });
+      const created = await addBookmark({ url: pageUrl.value, title: getTab(props.tabId)?.title, tabId: nativeTabId.value });
       id = created.id;
     } catch (err) {
       console.error('[BrowserTab] Failed to bookmark page:', err);
@@ -1093,7 +1096,7 @@ async function onStarClick() {
 
 function goBack() {
   browserActionError.value = '';
-  void ipcRenderer.invoke('browser-tab-view:go-back', props.tabId).catch((err: unknown) => {
+  void ipcRenderer.invoke('browser-tab-view:go-back', nativeTabId.value).catch((err: unknown) => {
     loading.value = false;
     browserActionError.value = `Browser action failed: ${ err instanceof Error ? err.message : String(err) }`;
   });
@@ -1101,7 +1104,7 @@ function goBack() {
 
 function goForward() {
   browserActionError.value = '';
-  void ipcRenderer.invoke('browser-tab-view:go-forward', props.tabId).catch((err: unknown) => {
+  void ipcRenderer.invoke('browser-tab-view:go-forward', nativeTabId.value).catch((err: unknown) => {
     loading.value = false;
     browserActionError.value = `Browser action failed: ${ err instanceof Error ? err.message : String(err) }`;
   });
@@ -1110,7 +1113,7 @@ function goForward() {
 function reload() {
   browserActionError.value = '';
   loading.value = true;
-  void ipcRenderer.invoke('browser-tab-view:reload', props.tabId).catch((err: unknown) => {
+  void ipcRenderer.invoke('browser-tab-view:reload', nativeTabId.value).catch((err: unknown) => {
     loading.value = false;
     browserActionError.value = `Browser action failed: ${ err instanceof Error ? err.message : String(err) }`;
   });
@@ -1118,7 +1121,7 @@ function reload() {
 
 function stop() {
   browserActionError.value = '';
-  void ipcRenderer.invoke('browser-tab-view:stop', props.tabId).catch((err: unknown) => {
+  void ipcRenderer.invoke('browser-tab-view:stop', nativeTabId.value).catch((err: unknown) => {
     loading.value = false;
     browserActionError.value = `Browser action failed: ${ err instanceof Error ? err.message : String(err) }`;
   });
@@ -1150,7 +1153,7 @@ function onKeydown(e: KeyboardEvent) {
 
 // IPC state-update listener
 function onStateUpdate(_event: unknown, state: { tabId: string; url: string; title: string; canGoBack: boolean; canGoForward: boolean; isLoading: boolean }) {
-  if (state.tabId !== props.tabId) return;
+  if (state.tabId !== nativeTabId.value) return;
   if (state.url !== pageUrl.value) vaultPopupOpen.value = false;
   setPageUrl(state.url);
   canGoBack.value = state.canGoBack;
@@ -1201,18 +1204,18 @@ const shouldShowView = computed(() =>
 watch(shouldShowView, (visible) => {
   if (visible) {
     window.addEventListener('keydown', onKeydown);
-    void ipcRenderer.invoke('browser-tab-view:focus', props.tabId, undefined, Date.now()).catch(() => undefined);
+    void ipcRenderer.invoke('browser-tab-view:focus', nativeTabId.value, undefined, Date.now()).catch(() => undefined);
     lastSentBounds = '';
     nextTick(() => sendBounds());
     // Show this tab's side panel (if it has one) when tab becomes visible
-    ipcRenderer.invoke('chrome-api:sidePanel:switchTab' as any, props.tabId);
+    ipcRenderer.invoke('chrome-api:sidePanel:switchTab' as any, nativeTabId.value);
   } else {
     vaultPopupOpen.value = false;
     window.removeEventListener('keydown', onKeydown);
     // Tell main process this tab is no longer visible, but only let it clear
     // focus if this tab still owns focus. During tab switches, the newly
     // visible sibling can claim focus before this hidden-tab watcher runs.
-    void ipcRenderer.invoke('browser-tab-view:focus', null, props.tabId, Date.now()).catch(() => undefined);
+    void ipcRenderer.invoke('browser-tab-view:focus', null, nativeTabId.value, Date.now()).catch(() => undefined);
   }
 }, { immediate: true });
 
