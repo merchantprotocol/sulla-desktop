@@ -155,6 +155,26 @@ describe('Vault response inspection rejections', () => {
     expect(body.message).toBe('Upstream JSON response ended before completion');
   });
 
+  it('rejects an unframed text response before headers so the client gets a readable denial', async() => {
+    const upstream = await LocalUpstream.listen((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      response.write('synthetic safe prefix');
+      setTimeout(() => response.end(Buffer.from([0xff])), 25);
+    });
+    activeUpstreams.push(upstream);
+    const { sender, prepared, input } = credentialStreamSender(upstream.port, TEST_CREDENTIAL);
+    const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
+    const body = JSON.parse(response.body) as { type?: string; error?: string; message?: string; retryable?: boolean };
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-should-retry']).toBe('false');
+    expect(response.headers['content-type']).toMatch(/application\/json/i);
+    expect(body).toMatchObject({ type: 'invalid_request_error', error: 'invalid_upstream_response', retryable: false });
+    expect(body.message).toMatch(/vault.*blocked.*safely/i);
+    expect(response.body).not.toContain('synthetic safe prefix');
+    expect(response.body).not.toContain('event: error');
+  });
+
   it('ends a started SSE response with a safe non-retryable terminal error event instead of resetting it', async() => {
     const upstreamBody = `data: {"type":"delta","text":"safe"}\n\ndata: {"private":"${ PRIVATE_UPSTREAM_MARKER }",}\n\n`;
     const upstream = await LocalUpstream.listen((_request, response) => {
