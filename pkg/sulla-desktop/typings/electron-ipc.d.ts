@@ -476,6 +476,7 @@ export interface IpcMainInvokeEvents {
   'internal-tab-view:open-workspace-tab': (request: import('@pkg/shared/workspaceTabRequest').WorkspaceTabRequest) => void;
   'internal-tab-view:open-owner-chat': (request: import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationInput) => import('@pkg/shared/ownerChatNavigation').OwnerChatNavigationResult;
   'internal-tab-view:activate': (tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown) => void;
+  'internal-tab-view:revoke-decision-authority': (tabId: string) => boolean;
   'internal-tab-view:chrome-ready': () => void;
   'internal-tab-view:bounds': (tabId: string, bounds: Electron.Rectangle) => void;
   'internal-tab-view:visible': (tabId: string, visible: boolean) => void;

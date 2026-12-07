@@ -34,6 +34,13 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
       }
       manager.activate(win, tabId, windowKey, bounds, descriptor);
     });
+    ipc.handle('internal-tab-view:revoke-decision-authority', (event: Electron.IpcMainInvokeEvent, tabId: string) => {
+      owner(event);
+      if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame || !manager.revokeDecisionAuthority(event.sender, tabId)) {
+        throw new Error('Only an internal tab may revoke its own decision authority');
+      }
+      return true;
+    });
     ipc.handle('internal-tab-view:chrome-ready', (event: Electron.IpcMainInvokeEvent) => manager.markChromeReady(owner(event)));
     ipc.handle('internal-tab-view:bounds', (event: Electron.IpcMainInvokeEvent, tabId: string, bounds: Electron.Rectangle) => manager.setBounds(owner(event), tabId, bounds));
     ipc.handle('internal-tab-view:visible', (event: Electron.IpcMainInvokeEvent, tabId: string, visible: boolean) => manager.setVisible(owner(event), tabId, visible));

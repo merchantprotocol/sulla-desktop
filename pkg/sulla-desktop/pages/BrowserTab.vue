@@ -426,6 +426,7 @@ import { useFocusGuard } from '@pkg/composables/useFocusGuard';
 import { useTheme } from '@pkg/composables/useTheme';
 import { useVaultUnlock } from '@pkg/composables/useVaultUnlock';
 import { VaultPopupPageGate } from '@pkg/pages/VaultPopupPageGate';
+import { InternalTabDecisionModeGate } from '@pkg/pages/InternalTabDecisionModeGate';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 // Tab bodies load on first use instead of with the agent window: each screen
@@ -496,7 +497,37 @@ function onFilesNavigationResult(result:FilesNavigationResult):void {
   ipcRenderer.send(`agent-command-result:${ result.requestId }` as any, reply);
 }
 
-const tabMode = computed<BrowserTabMode>(() => getTab(props.tabId)?.mode || 'welcome');
+const requestedTabMode = computed<BrowserTabMode>(() => getTab(props.tabId)?.mode || 'welcome');
+const tabMode = ref(requestedTabMode.value);
+const decisionModeGate = new InternalTabDecisionModeGate(
+  props.tabId,
+  tabId => ipcRenderer.invoke('internal-tab-view:revoke-decision-authority', tabId),
+  isTabHost && ['chat', 'conversations', 'secretary', 'decide'].includes(requestedTabMode.value),
+);
+let modeTransition = 0;
+watch(requestedTabMode, async(mode) => {
+  const transition = ++modeTransition;
+  const decision = await decisionModeGate.beforeMount(mode);
+  if (transition !== modeTransition) return;
+  if (decision === 'replace') return;
+  if (decision === 'block') {
+    browserActionError.value = 'Could not safely leave this decision surface. It is staying open.';
+    updateTab(props.tabId, { mode: tabMode.value, title: MODE_TITLES[tabMode.value] });
+    return;
+  }
+  browserActionError.value = '';
+  tabMode.value = mode;
+}, { flush: 'sync' });
+watch(tabMode, (mode, previous) => {
+  if (mode !== 'browser' || previous === 'browser') return;
+  void nextTick().then(() => {
+    if (tabMode.value !== 'browser' || viewCreated.value) return;
+    const url = addressBarUrl.value || getTab(props.tabId)?.url || 'https://www.google.com';
+    addressBarUrl.value = url;
+    loading.value = true;
+    ensureView(url);
+  });
+}, { flush: 'post' });
 const tabContent = computed(() => getTab(props.tabId)?.content || '');
 const agentChat = computed(() => getTab(props.tabId)?.agentChat);
 const initialAgentId = computed(() => getTab(props.tabId)?.initialAgentId || '');
@@ -513,14 +544,21 @@ provide('chat:agent-origin', computed(() => (agentChat.value
   ? { name: agentChat.value.parentAgentName, back: navigateToAgentParent }
   : null)));
 
-function onSetMode(mode: BrowserTabMode | string, subTab?: 'mywork' | 'marketplace' | string) {
+async function onSetMode(mode: BrowserTabMode | string, subTab?: 'mywork' | 'marketplace' | string) {
   // Narrow the mode string to a known BrowserTabMode. Unknown values
   // are ignored — they can only arrive from ModeRail's emit, which is
   // typed as `string` for flexibility.
   if (!(mode in MODE_TITLES)) return;
   const typedMode = mode as BrowserTabMode;
 
+  const decision = await decisionModeGate.beforeMount(typedMode);
+  if (decision === 'block') {
+    browserActionError.value = 'Could not safely leave this decision surface. It is staying open.';
+    return;
+  }
+
   updateTab(props.tabId, { mode: typedMode, title: MODE_TITLES[typedMode] });
+  if (decision === 'replace') return;
 
   // A subTab arg deep-links to a Studio sidebar page. 'mywork' and
   // 'marketplace' are the older names for Workflows and Browse.
@@ -533,7 +571,6 @@ function onSetMode(mode: BrowserTabMode | string, subTab?: 'mywork' | 'marketpla
     const url = 'https://www.google.com';
     addressBarUrl.value = url;
     loading.value = true;
-    ensureView(url);
   }
 }
 
@@ -1015,7 +1052,7 @@ function ensureView(url: string) {
   });
 }
 
-function navigate() {
+async function navigate() {
   browserActionError.value = '';
   const input = addressBarUrl.value.trim();
   if (!input) return;
@@ -1026,6 +1063,11 @@ function navigate() {
   if (tabMode.value !== 'browser') {
     // Update tab mode directly — skip onSetMode so it doesn't call ensureView('google')
     // and set viewCreated=true before we can call ensureView with the real URL below.
+    const decision = await decisionModeGate.beforeMount('browser');
+    if (decision === 'block') {
+      browserActionError.value = 'Could not safely leave this decision surface. It is staying open.';
+      return;
+    }
     updateTab(props.tabId, { mode: 'browser', title: MODE_TITLES['browser'] });
   }
 
@@ -1035,7 +1077,9 @@ function navigate() {
   loading.value = true;
 
   if (!viewCreated.value) {
-    ensureView(url);
+    await nextTick();
+    if (tabMode.value !== 'browser') return;
+    return ensureView(url);
   } else {
     void ipcRenderer.invoke('browser-tab-view:navigate', props.tabId, url).catch((err: unknown) => {
       loading.value = false;
@@ -1247,11 +1291,12 @@ onMounted(() => {
 
   if (url && url !== 'about:blank') {
     addressBarUrl.value = url;
-    // If URL was set, ensure mode is browser and create the view
+    // If URL was set, enter browser mode before creating the external view.
     if (tab?.mode === 'welcome') {
-      onSetMode('browser');
+      void onSetMode('browser');
+    } else if (tabMode.value === 'browser') {
+      ensureView(url);
     }
-    ensureView(url);
   }
   // If no URL, stay in welcome mode — view will be created when user navigates
 });
