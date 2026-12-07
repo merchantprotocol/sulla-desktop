@@ -34,7 +34,7 @@ export class VaultAutofillRefusalText {
     case 'fill_failed':
       return `Fill failed: no login form on the page for ${ site } could be filled.`;
     case 'incomplete':
-      return `The selected website login is incomplete and cannot be autofilled for ${ site }.`;
+      return `The selected website login is incomplete and cannot be autofilled for ${ site }${ this.itemSuffix(details) }.`;
     case 'approval_required':
       return `This website login requires one-use owner approval before autofill on ${ site }.`;
     case 'vault_locked':
@@ -46,6 +46,10 @@ export class VaultAutofillRefusalText {
     default:
       return `Vault unavailable: the saved login for ${ site } could not be read. Try again.`;
     }
+  }
+
+  private itemSuffix(details: { itemId?: string }): string {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(details.itemId ?? '') ? ` (saved login item ${ details.itemId })` : '';
   }
 
   private siteMismatchDetails(details: { siteMatchFailureReason?: string; itemId?: string }): string {

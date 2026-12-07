@@ -160,7 +160,7 @@ export class VaultAutofillWorker extends BaseTool {
       // Apply caller policy before surfacing an incomplete credential result;
       // an unauthorized handle must remain indistinguishable from a missing one.
       if (humanLogin && !account.connected) {
-        if (requestedAccountId) return { target: null, reason: 'incomplete' };
+        if (requestedAccountId) return { target: null, reason: 'incomplete', itemId: this.websiteLoginMetadata.humanItemIdFromAccountId(account.account_id) ?? undefined };
         continue;
       }
       const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true, agentContext: this.executionContext });
