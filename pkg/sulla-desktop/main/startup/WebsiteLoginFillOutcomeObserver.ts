@@ -44,6 +44,29 @@ export class WebsiteLoginFillOutcomeObserver {
     documentGuard: CredentialFilledDocumentGuard,
     context: CredentialFilledOutcomeContext,
   ): Promise<WebsiteLoginFillObservation> {
+    return documentGuard.coalesceLoginOutcomeRead(() => this.readWithinDeadline(target, documentGuard, context));
+  }
+
+  private readWithinDeadline(
+    target: WebsiteLoginOutcomeTarget,
+    documentGuard: CredentialFilledDocumentGuard,
+    context: CredentialFilledOutcomeContext,
+  ): { result: Promise<WebsiteLoginFillObservation>; settled: Promise<void> } {
+    let pendingProbe: Promise<unknown> | undefined;
+    const result = this.observe(target, documentGuard, context, probe => { pendingProbe = probe });
+    const settlePendingProbe = async(): Promise<void> => {
+      if (pendingProbe) await pendingProbe.then(() => undefined, () => undefined);
+    };
+    const settled = result.then(settlePendingProbe, settlePendingProbe);
+    return { result, settled };
+  }
+
+  private async observe(
+    target: WebsiteLoginOutcomeTarget,
+    documentGuard: CredentialFilledDocumentGuard,
+    context: CredentialFilledOutcomeContext,
+    onProbe: (probe: Promise<unknown>) => void,
+  ): Promise<WebsiteLoginFillObservation> {
     const fields = context.fields;
     const unknown = () => this.observation(fields, 'unknown');
     const filledOrigin = this.websiteLoginMetadata.concreteOriginFrom(context.origin);
@@ -67,7 +90,21 @@ export class WebsiteLoginFillOutcomeObserver {
     do {
       if (!stillCurrent()) return unknown();
       const generation = documentGuard.getDocumentGeneration();
-      const state = await this.inspect(target, filledOrigin).catch(() => null);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return this.observation(fields, 'timed_out');
+
+      const probe = this.inspect(target, filledOrigin).catch(() => null);
+      onProbe(probe);
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const result = await Promise.race([
+        probe.then(state => ({ kind: 'probe' as const, state })),
+        new Promise<{ kind: 'timeout' }>(resolve => {
+          timeout = setTimeout(() => resolve({ kind: 'timeout' }), remaining);
+        }),
+      ]);
+      if (timeout) clearTimeout(timeout);
+      if (result.kind === 'timeout' || Date.now() >= deadline) return this.observation(fields, 'timed_out');
+      const state = result.state;
       // Never use a page observation that raced a navigation or a later fill.
       if (!state || generation !== documentGuard.getDocumentGeneration() || !stillCurrent()) return unknown();
 

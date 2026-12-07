@@ -237,13 +237,16 @@ export class WebsiteLoginAutofillHandler {
         });
 
         const fillStartGeneration = documentGuard.getDocumentGeneration();
+        const fillStartEpoch = documentGuard.getFillEpoch();
         const executionResult = await this.executeIsolated(webContents,
           this.pageScripts.buildFillScript(keySlot, savedSiteParts, action, humanLogin, deadline));
         keyConsumed = true;
 
         const fields = this.fieldsFromExecution(executionResult);
         const filled = fields.username && fields.password;
-        documentGuard.rememberLoginOutcomeContext(targetOrigin, fields, fillStartGeneration);
+        if (!signal.aborted) {
+          documentGuard.rememberLoginOutcomeContext(targetOrigin, fields, fillStartGeneration, fillStartEpoch);
+        }
         return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', this.resultFactory.unknownObservation(fields));
       } finally {
         if (!keyConsumed) await this.discardPageKey(webContents, keySlot);
@@ -307,10 +310,13 @@ export class WebsiteLoginAutofillHandler {
       });
 
       const fillStartGeneration = documentGuard.getDocumentGeneration();
+      const fillStartEpoch = documentGuard.getFillEpoch();
       const fillResult = await this.isolatedFiller.fillFields(target, savedSiteParts, credentials, false, deadline);
       if (fillResult.status === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
       const filled = fillResult.fields.username && fillResult.fields.password;
-      documentGuard.rememberLoginOutcomeContext(tabOrigin, fillResult.fields, fillStartGeneration);
+      if (!signal.aborted) {
+        documentGuard.rememberLoginOutcomeContext(tabOrigin, fillResult.fields, fillStartGeneration, fillStartEpoch);
+      }
       return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', this.resultFactory.unknownObservation(fillResult.fields));
     } finally {
       fillKey.dispose();

@@ -21,6 +21,7 @@ class SyntheticSignInTab extends EventEmitter {
   url = `${ FILLED_ORIGIN }/sign-in`;
   scripts: string[] = [];
   onProbe?: () => void;
+  probe?: () => Promise<unknown>;
 
   constructor(private readonly pageState: PageState) { super(); }
 
@@ -29,7 +30,7 @@ class SyntheticSignInTab extends EventEmitter {
   async executeJavaScriptInIsolatedWorld(_worldId: number, scripts: Array<{ code: string }>): Promise<unknown> {
     this.scripts.push(scripts[0]?.code ?? '');
     this.onProbe?.();
-    return this.pageState;
+    return this.probe ? this.probe() : this.pageState;
   }
 }
 
@@ -38,7 +39,7 @@ const metadata = new WebsiteLoginMetadata();
 function contextFor(tab: SyntheticSignInTab) {
   const guard = CredentialFilledDocumentGuard.forWebContents(tab as any, metadata);
   guard.markCredentialFilled(metadata.sitePartsFrom(FILLED_ORIGIN)!, true);
-  guard.rememberLoginOutcomeContext(FILLED_ORIGIN, fields, guard.getDocumentGeneration());
+  guard.rememberLoginOutcomeContext(FILLED_ORIGIN, fields, guard.getDocumentGeneration(), guard.getFillEpoch());
   return { guard, context: guard.getLoginOutcomeContext()! };
 }
 
@@ -61,6 +62,61 @@ describe('website-login fill outcome', () => {
 
     expect(result).toMatchObject({ authenticated: true, outcome: 'accepted', reason: 'none', new_origin: FILLED_ORIGIN });
     expect(result).not.toHaveProperty('submit_observed');
+  });
+
+  it('ignores stale fill completions instead of publishing or clearing current outcome context', () => {
+    const tab = new SyntheticSignInTab({ outcome_reason: 'none', password_input_present: false });
+    const guard = CredentialFilledDocumentGuard.forWebContents(tab as any, metadata);
+    guard.markCredentialFilled(metadata.sitePartsFrom(FILLED_ORIGIN)!, true);
+    const staleEpoch = guard.getFillEpoch();
+    const generation = guard.getDocumentGeneration();
+
+    guard.markCredentialFilled(metadata.sitePartsFrom(FILLED_ORIGIN)!, true);
+    const currentEpoch = guard.getFillEpoch();
+    guard.rememberLoginOutcomeContext(FILLED_ORIGIN, fields, generation, staleEpoch);
+    expect(guard.getLoginOutcomeContext()).toBeNull();
+
+    guard.rememberLoginOutcomeContext(FILLED_ORIGIN, fields, generation, currentEpoch);
+    const currentContext = guard.getLoginOutcomeContext();
+    guard.rememberLoginOutcomeContext(FILLED_ORIGIN, { username: false, password: false }, generation, staleEpoch);
+
+    expect(guard.getLoginOutcomeContext()).toEqual(currentContext);
+  });
+
+  it('enforces the deadline across a pending renderer probe and discards its late result', async() => {
+    const tab = new SyntheticSignInTab({ outcome_reason: 'none', password_input_present: false });
+    const { guard, context } = contextFor(tab);
+    navigate(tab, `${ FILLED_ORIGIN }/home`);
+    let resolveProbe!: (state: PageState) => void;
+    tab.probe = () => new Promise(resolve => { resolveProbe = resolve });
+    const pending = new WebsiteLoginFillOutcomeObserver(metadata, 7311, 10).read(tab as any, guard, context);
+
+    const result = await Promise.race([
+      pending,
+      new Promise<null>(resolve => setTimeout(() => resolve(null), 40)),
+    ]);
+    resolveProbe({ outcome_reason: 'none', password_input_present: false });
+
+    expect(result).toMatchObject({ outcome: 'timed_out', authenticated: false });
+    expect(await pending).toEqual(result);
+  });
+
+  it('coalesces concurrent observations for the same tab into one renderer read', async() => {
+    const tab = new SyntheticSignInTab({ outcome_reason: 'mfa_required', password_input_present: false });
+    const { guard, context } = contextFor(tab);
+    const resolves: Array<(state: PageState) => void> = [];
+    tab.probe = () => new Promise(resolve => { resolves.push(resolve) });
+    const firstObserver = new WebsiteLoginFillOutcomeObserver(metadata, 7311, 25);
+    const secondObserver = new WebsiteLoginFillOutcomeObserver(metadata, 7311, 25);
+
+    const first = firstObserver.read(tab as any, guard, context);
+    const second = secondObserver.read(tab as any, guard, context);
+    const probeCount = tab.scripts.length;
+    for (const resolve of resolves) resolve({ outcome_reason: 'mfa_required', password_input_present: false });
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    expect(probeCount).toBe(1);
+    expect(firstResult).toEqual(secondResult);
   });
 
   it('does not accept a redirect to a sibling host the saved wildcard would also allow', async() => {

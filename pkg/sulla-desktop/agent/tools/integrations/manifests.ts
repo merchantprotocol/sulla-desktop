@@ -132,19 +132,19 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:        'vault_autofill',
-    description: 'Fill only: place a saved website login into a browser tab (assetId). Use the account_id from vault/list or the item ID returned by vault/create_password. Matching is by the saved site rule (https://*.example.com covers subdomains, never the bare domain); origin, when given, must be the tab\'s own origin. Without account_id, matches the current page and prefers a login created by this agent. After filling, use browser/snapshot to get the restricted tab\'s exposed controls, click its Sign in/Continue control with browser/click, then call vault/login_outcome with the same assetId. The fill result reports per-field booleans and an initial unknown outcome; credentials never appear in the response. Outcome/authenticated values are heuristics, not proof of a session. The filled tab stays restricted; continue in a new tab. On refusal the error explains why and names the item when allowed.',
+    description: 'Fill only: place a saved website login into the browser tab identified by the required assetId; there is no active-tab fallback. Use the account_id from vault/list or the item ID returned by vault/create_password. Matching is by the saved site rule (https://*.example.com covers subdomains, never the bare domain); origin, when given, must be the tab\'s own origin. Without account_id, matches the specified tab and prefers a login created by this agent. After filling, use browser/snapshot to get the restricted tab\'s exposed controls, click its Sign in/Continue control with browser/click, then call vault/login_outcome with the same assetId. The fill result reports per-field booleans and an initial unknown outcome; credentials never appear in the response. Outcome/authenticated values are heuristics, not proof of a session. The filled tab stays restricted; continue in a new tab. On refusal the error explains why and names the item when allowed.',
     category:    'vault',
     schemaDef:   {
       origin:     { type: 'string', optional: true, description: 'Website origin to match (e.g. "https://github.com"). If omitted, autofill uses the current tab host.' },
       account_id: { type: 'string', optional: true, description: 'Specific website login ID from vault/list or vault/create_password. If omitted, prefers this agent\'s own login for the current host.' },
-      assetId:    { type: 'string', optional: true, description: 'Specific browser tab assetId to fill, including a background tab. If omitted, targets the active tab.' },
+      assetId:    { type: 'string', description: 'Required browser tab assetId to fill, including a background tab. No active-tab fallback is available.' },
     },
     operationTypes: ['update'],
     loader:         () => import('./vault_autofill'),
   },
   {
     name:        'vault_login_outcome',
-    description: 'Read the fixed-enum outcome of a login after vault/autofill. First click the exposed Sign in/Continue control in the same restricted browser tab, then call with that tab\'s same assetId. The observer verifies the same origin and fill generation and returns only outcome/outcome_reason enums (never page text). Unknown or timed_out is not proof of failure; call again if the page is still settling. This does not click or submit anything.',
+    description: 'Read the fixed-enum outcome of a login after vault/autofill. First click the exposed Sign in/Continue control in the same restricted browser tab, then call with that tab\'s same assetId. The observer verifies the same origin and fill generation and returns only outcome/outcome_reason enums (never page text). An accepted outcome is a heuristic based on document navigation and is not proof of a session; this observer does not verify that you clicked a control. Unknown or timed_out is not proof of failure; call again if the page is still settling. This tool does not click or submit anything.',
     category:    'vault',
     schemaDef:   {
       assetId: { type: 'string', description: 'The same browser tab assetId that vault/autofill filled.' },

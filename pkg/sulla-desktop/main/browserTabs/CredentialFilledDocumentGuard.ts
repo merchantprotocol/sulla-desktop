@@ -63,6 +63,7 @@ export class CredentialFilledDocumentGuard {
   private filledOrigin?: string;
   private fillEpoch = 0;
   private loginOutcomeContext: CredentialFilledOutcomeContext | undefined;
+  private loginOutcomeRead?: { result: Promise<unknown>; settled: Promise<void> };
   private committedOrigin: string | null = null;
   private readonly fillListeners = new Set<() => void>();
   private openerGuard?: CredentialFilledDocumentGuard;
@@ -156,7 +157,16 @@ export class CredentialFilledDocumentGuard {
     return this.fillEpoch;
   }
 
-  rememberLoginOutcomeContext(origin: string, fields: { username: boolean; password: boolean }, documentGeneration: number): void {
+  rememberLoginOutcomeContext(
+    origin: string,
+    fields: { username: boolean; password: boolean },
+    documentGeneration: number,
+    expectedFillEpoch: number,
+  ): void {
+    // A timed-out fill can finish after a later fill has replaced its context.
+    // In that case it must neither publish its own result nor clear the newer one.
+    if (expectedFillEpoch !== this.fillEpoch) return;
+
     let currentOrigin: string | null = null;
     try { currentOrigin = this.websiteLoginMetadata.concreteOriginFrom(this.webContents.getURL()); } catch { /* No live document. */ }
     if (!this.isCredentialFillTainted() || !fields.username || !fields.password ||
@@ -169,8 +179,22 @@ export class CredentialFilledDocumentGuard {
       origin,
       fields: { username: true, password: true },
       documentGeneration,
-      fillEpoch: this.fillEpoch,
+      fillEpoch: expectedFillEpoch,
     };
+  }
+
+  /** Share one pending renderer observation among concurrent callers for this tab. */
+  coalesceLoginOutcomeRead<T>(start: () => { result: Promise<T>; settled: Promise<void> }): Promise<T> {
+    if (this.loginOutcomeRead) return this.loginOutcomeRead.result as Promise<T>;
+
+    const next = start();
+    const inFlight = { result: next.result, settled: next.settled };
+    this.loginOutcomeRead = inFlight;
+    const clear = (): void => {
+      if (this.loginOutcomeRead === inFlight) this.loginOutcomeRead = undefined;
+    };
+    void next.settled.then(clear, clear);
+    return next.result;
   }
 
   getLoginOutcomeContext(): CredentialFilledOutcomeContext | null {

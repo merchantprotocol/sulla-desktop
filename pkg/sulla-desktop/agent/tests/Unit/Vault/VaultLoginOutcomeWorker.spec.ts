@@ -3,6 +3,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tabAccess = vi.hoisted(() => ({ assertCanAccess: vi.fn() }));
+vi.mock('electron', () => ({}));
+vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => null } }));
+vi.mock('@pkg/main/startup/VaultTransferIpc', () => ({ WebsiteLoginAutofillHandler: class {} }));
+vi.mock('../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
+vi.mock('../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn() }));
 vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: tabAccess.assertCanAccess } }));
 
 import { VaultLoginOutcomeWorker } from '../../../tools/integrations/vault_login_outcome';
@@ -15,7 +20,7 @@ class TestVaultLoginOutcomeWorker extends VaultLoginOutcomeWorker {
 }
 
 describe('VaultLoginOutcomeWorker', () => {
-  beforeEach(() => tabAccess.assertCanAccess.mockReset());
+  beforeEach(() => { tabAccess.assertCanAccess.mockReset(); });
 
   it('returns only fixed outcome enums after checking caller access to the same tab', async() => {
     const inspectOutcome = vi.fn(async() => ({
