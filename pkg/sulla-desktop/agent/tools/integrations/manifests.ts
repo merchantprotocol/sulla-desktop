@@ -132,13 +132,13 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:        'vault_autofill',
-    description: 'Fill a login form in a browser tab (assetId) with a saved website login. Use the account_id from vault/list or the item ID returned by vault/create_password. Matching is by the saved host rule. Without account_id, matches the current page and prefers a login created by this agent. Set submit=true to submit the form; the result reports per-field fill booleans and a bounded safe outcome (accepted, rejected, MFA, timed out, or unknown). Passwords never appear in the response. On refusal the error explains the safe match failure and item ID when available.',
+    description: 'Fill a login form in a browser tab (assetId) with a saved website login. Use the account_id from vault/list or the item ID returned by vault/create_password. Matching is by the saved site rule (https://*.example.com covers subdomains, never the bare domain); origin, when given, must be the tab\'s own origin. Without account_id, matches the current page and prefers a login created by this agent. Set submit=true to click the filled form\'s own visible submit button. The result reports per-field fill booleans, submit_observed, outcome (accepted | rejected | mfa_required | timed_out | unknown), outcome_reason and a fixed visible_error message (never page text). authenticated/accepted is a heuristic (the page left the sign-in form back on the same site), not proof of a session. The filled tab stays restricted; continue in a new tab. Credentials never appear in the response. On refusal the error explains why and names the item when allowed.',
     category:    'vault',
     schemaDef:   {
       origin:     { type: 'string', optional: true, description: 'Website origin to match (e.g. "https://github.com"). If omitted, autofill uses the current tab host.' },
       account_id: { type: 'string', optional: true, description: 'Specific website login ID from vault/list or vault/create_password. If omitted, prefers this agent\'s own login for the current host.' },
       assetId:    { type: 'string', optional: true, description: 'Specific browser tab assetId to fill, including a background tab. If omitted, targets the active tab.' },
-      submit:     { type: 'boolean', optional: true, description: 'Submit the detected login form after filling it and return a bounded outcome; defaults to false.' },
+      submit:     { type: 'boolean', optional: true, description: 'Click the filled form\'s own visible submit button and return a fixed outcome; defaults to false.' },
     },
     operationTypes: ['update'],
     loader:         () => import('./vault_autofill'),
