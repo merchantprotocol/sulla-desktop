@@ -38,7 +38,7 @@ interface VaultAutofillToolResponse extends ToolResponse {
 
 interface WebsiteLoginTargetLookup {
   target: WebsiteLoginTarget | null;
-  reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied' | 'incomplete';
+  reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied' | 'incomplete' | 'tab_unavailable';
   siteMatchFailureReason?: string;
   itemId?: string;
 }
@@ -123,9 +123,10 @@ export class VaultAutofillWorker extends BaseTool {
     const suppliedSite = typeof input?.origin === 'string' && input.origin.trim()
       ? input.origin.trim()
       : undefined;
-    const tabUrl = suppliedSite ? undefined : this.tabViewManager.getWebContents(tabId)?.getURL();
-    const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
-    if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
+    const tabUrl = this.tabViewManager.getWebContents(tabId)?.getURL();
+    const tabOrigin = this.websiteLoginMetadata.concreteOriginFrom(tabUrl);
+    if (!tabOrigin) return { target: null, reason: tabUrl ? 'origin_mismatch' : 'tab_unavailable' };
+    const requestedSite = suppliedSite ?? tabOrigin;
 
     const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
     let missingUrl = false;
@@ -189,16 +190,17 @@ export class VaultAutofillWorker extends BaseTool {
         }
         continue;
       }
-      const origin = this.websiteLoginMetadata.originFrom(matchingSite);
-      if (!origin) {
-        missingUrl = true;
+      if (!matches(matchingSite, tabOrigin)) {
+        originMismatch = true;
+        siteMatchFailureReason ??= this.websiteLoginMetadata.siteMatchFailureReason(matchingSite, tabOrigin, humanLogin) ?? 'different host';
+        if (humanLogin) itemId ??= this.websiteLoginMetadata.humanItemIdFromAccountId(account.account_id) ?? undefined;
         continue;
       }
       // Choosing for the agent: skip logins it may not autofill. A named account still
       // reaches the handler, which refuses it with policy_denied.
       let callerOnly = false;
       if (humanLogin) {
-        const policyHost = requestedSite ?? tabUrl;
+        const policyHost = tabOrigin;
         const policyObject = this.humanWebsiteLoginPolicy.parse(humanPolicyValue);
         const level = this.humanWebsiteLoginPolicy.levelForFill(humanPolicyValue, agentId, policyHost);
         if (!policyObject || policyObject.askFirst || (level !== 'autofill' && level !== 'full')) continue;
@@ -216,7 +218,7 @@ export class VaultAutofillWorker extends BaseTool {
         accountId:            account.account_id,
         humanItem:            humanLogin,
         accountName:          this.displayNameFrom(candidate),
-        origin,
+        origin:               tabOrigin,
         displayNameCandidate: candidate,
       };
       if (requestedAccountId) return { target };

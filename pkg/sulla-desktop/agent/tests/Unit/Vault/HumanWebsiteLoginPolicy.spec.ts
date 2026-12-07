@@ -58,7 +58,7 @@ describe('human website-login routing policy', () => {
     expect(metadata.matchesHumanLoginSite('https://bank.example.test:8443', 'https://bank.example.test:9443')).toBe(false);
   });
 
-  it('matches only safe HTTPS wildcard hosts identically in main and serialized page guards', () => {
+  it('authorizes HTTPS wildcard rules only in trusted code and exact origins in the page', () => {
     const cases: Array<[string, string, boolean]> = [
       ['https://*.ripplecore.app', 'https://staging.ripplecore.app', true],
       ['https://*.ripplecore.app', 'https://a.b.ripplecore.app', true],
@@ -76,7 +76,13 @@ describe('human website-login routing policy', () => {
       ['https://ripplecore.app.', 'https://ripplecore.app', false],
       ['https://*.bücher.example', 'https://shop.xn--bcher-kva.example', true],
       ['https://*.co.uk', 'https://login.co.uk', false],
-      ['https://*.github.io', 'https://tenant.github.io', false],
+      ...['co.id', 'co.ke', 'myshopify.com', 'duckdns.org', 'azurestaticapps.net',
+        's3.us-east-1.amazonaws.com', 'github.io', 'vercel.app'].map((host): [string, string, boolean] =>
+        [`https://*.${ host }`, `https://tenant.${ host }`, false]),
+      ['https://*.ripplecore-synthetic.com', 'https://staging.ripplecore-synthetic.com', true],
+      ['https://*.ripplecore-synthetic.com', 'https://a..ripplecore-synthetic.com', false],
+      ['https://*..ripplecore-synthetic.com', 'https://a.ripplecore-synthetic.com', false],
+      ['https://*@a.ripplecore-synthetic.com', 'https://a.ripplecore-synthetic.com', false],
       ['https://foo*.ripplecore.app', 'https://staging.ripplecore.app', false],
       ['https://*.*.ripplecore.app', 'https://staging.ripplecore.app', false],
       ['https://a.*.ripplecore.app', 'https://a.staging.ripplecore.app', false],
@@ -89,7 +95,8 @@ describe('human website-login routing policy', () => {
       const saved = metadata.sitePartsFrom(savedUrl);
       const tab = metadata.sitePartsFrom(tabUrl);
       expect(metadata.matchesSite(savedUrl, tabUrl), `${ savedUrl} -> ${ tabUrl }`).toBe(expected);
-      expect(serializedMatcher(saved, tab, false), `serialized ${ savedUrl} -> ${ tabUrl }`).toBe(expected);
+      expect(serializedMatcher(saved, tab, false)).toBe(false);
+      if (expected) expect(serializedMatcher(tab, tab, false)).toBe(true);
     }
     expect(metadata.savedSiteIssue('https://*.co.uk')).toBe('saved site is a wildcard over a public suffix');
     expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'https://ripplecore.app')).toBe('different host');

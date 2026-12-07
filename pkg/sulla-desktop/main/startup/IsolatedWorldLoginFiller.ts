@@ -58,7 +58,7 @@ export class IsolatedWorldLoginFiller {
     humanItem = false,
   ): Promise<IsolatedWorldLoginFillResult> {
     const empty = { status: 'failed' as IsolatedWorldFillOutcome, fields: { username: false, password: false } };
-    if (!this.frameStillMatches(target, savedSite, humanItem)) return { ...empty, status: 'origin_changed' };
+    if (!this.frameStillMatches(target, savedSite)) return { ...empty, status: 'origin_changed' };
 
     let code = this.buildScript(savedSite, credentials, humanItem);
     try {
@@ -86,7 +86,7 @@ export class IsolatedWorldLoginFiller {
   }
 
   /** Both the committed URL and the main frame's security origin must match the saved site. */
-  private frameStillMatches(target: IsolatedWorldFillTarget, savedSite: WebsiteLoginSiteParts, humanItem: boolean): boolean {
+  private frameStillMatches(target: IsolatedWorldFillTarget, savedSite: WebsiteLoginSiteParts): boolean {
     try {
       const url = target.getURL();
       const frameOrigin = target.mainFrame?.origin;
@@ -94,8 +94,8 @@ export class IsolatedWorldLoginFiller {
       // This filler is only for plain-http pages; a page that went https uses the page-key path.
       return typeof frameOrigin === 'string' &&
         new URL(url).protocol === 'http:' &&
-        (humanItem ? this.websiteLoginMetadata.matchesHumanLoginSite(saved, url) : this.websiteLoginMetadata.matchesSite(saved, url)) &&
-        (humanItem ? this.websiteLoginMetadata.matchesHumanLoginSite(saved, frameOrigin) : this.websiteLoginMetadata.matchesSite(saved, frameOrigin));
+        this.websiteLoginMetadata.concreteOriginFrom(url) === saved &&
+        this.websiteLoginMetadata.concreteOriginFrom(frameOrigin) === saved;
     } catch {
       return false;
     }

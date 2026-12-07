@@ -160,15 +160,15 @@ export class WebsiteLoginAutofillHandler {
       if (!webContents) return this.finish(accountId, true, false, false, 'tab_unavailable');
 
       const targetUrl = webContents.getURL();
-      const targetOrigin = this.websiteLoginMetadata.originFrom(targetUrl);
+      const targetOrigin = this.websiteLoginMetadata.concreteOriginFrom(targetUrl);
       const savedSite = savedSites.find(value => matchesSavedSite(value, targetUrl));
-      if (!targetOrigin || !savedSite) return this.finish(accountId, false, false, false, 'origin_mismatch', undefined, this.siteMismatchDetails(savedSites, targetUrl, humanLogin, accountId));
+      if (!targetOrigin || !savedSite || (input.origin && this.websiteLoginMetadata.concreteOriginFrom(input.origin) !== targetOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch', undefined, this.siteMismatchDetails(savedSites, targetUrl, humanLogin, accountId));
       if (humanLogin) {
         if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, targetUrl)) {
           return this.finish(accountId, false, false, false, 'policy_denied');
         }
       }
-      const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
+      const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(targetOrigin);
       if (!savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
       const documentGuard = CredentialFilledDocumentGuard.forWebContents(webContents as any, this.websiteLoginMetadata);
       if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
@@ -182,7 +182,7 @@ export class WebsiteLoginAutofillHandler {
         // Same as the https path (executeJavaScript wakes the view): a slept tab cannot run the fill.
         this.tabViewManager.wakeView(tabId);
         return await this.fillFromTrustedSide(
-          webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSite, savedSiteParts, targetOrigin,
+          webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSiteParts, targetOrigin,
           input.displayNameCandidate, documentGuard, signal, agentId || undefined, humanLogin, input.submit === true,
         );
       }
@@ -199,8 +199,8 @@ export class WebsiteLoginAutofillHandler {
         // so a missing page key here is a fill failure, not an insecure page.
         if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
 
-        const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
-        if (!tabOrigin || !matchesSavedSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch', undefined, this.siteMismatchDetails(savedSites, tabOrigin, humanLogin, accountId));
+        const tabOrigin = this.websiteLoginMetadata.concreteOriginFrom(webContents.getURL());
+        if (tabOrigin !== targetOrigin) return this.finish(accountId, false, false, false, 'origin_mismatch', undefined, this.siteMismatchDetails(savedSites, tabOrigin, humanLogin, accountId));
         const action = await this.brokerProvider().prepareWebsiteLoginFill(
           accountId, publicKey, tabOrigin, input.displayNameCandidate, agentId || undefined, humanLogin || undefined,
         );
@@ -209,7 +209,7 @@ export class WebsiteLoginAutofillHandler {
         // Do not use a key created for one page if navigation occurred while the
         // vault prepared the encrypted payload.
         if (documentGuard.getDocumentGeneration() !== documentGeneration) return this.finish(accountId, false, false, false, 'origin_changed');
-        if (!matchesSavedSite(savedSite, webContents.getURL())) {
+        if (this.websiteLoginMetadata.concreteOriginFrom(webContents.getURL()) !== targetOrigin) {
           return this.finish(accountId, false, false, false, 'origin_mismatch', undefined,
             this.siteMismatchDetails(savedSites, webContents.getURL(), humanLogin, accountId));
         }
@@ -261,7 +261,6 @@ export class WebsiteLoginAutofillHandler {
     target: IsolatedWorldFillTarget,
     tabId: string,
     accountId: string,
-    savedSite: string | undefined,
     savedSiteParts: WebsiteLoginSiteParts,
     tabOrigin: string,
     displayNameCandidate: string | undefined,
@@ -285,7 +284,7 @@ export class WebsiteLoginAutofillHandler {
 
       // Navigation while the vault prepared the envelope: drop it unopened.
       if (documentGuard.getDocumentGeneration() !== documentGeneration) return this.finish(accountId, false, false, false, 'origin_changed');
-      if (!this.websiteLoginMetadata.matchesSite(savedSite, target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
+      if (this.websiteLoginMetadata.concreteOriginFrom(target.getURL()) !== tabOrigin) return this.finish(accountId, false, false, false, 'origin_changed');
       // The page went secure meanwhile (e.g. a same-host redirect to https): plaintext never goes into an https page.
       if (!this.isInsecurePage(target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
       // Past the deadline the caller has been answered and the slot is free: drop the envelope unopened.

@@ -16,6 +16,7 @@
     "express": "5.2.1",
     "libsodium-wrappers-sumo": "0.8.4",
     "pg": "8.18.0",
+    "tldts": "6.1.86",
     "ws": "8.21.0",
     "yaml": "2.8.3"
   },
