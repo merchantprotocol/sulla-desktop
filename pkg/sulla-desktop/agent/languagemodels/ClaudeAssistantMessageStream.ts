@@ -113,7 +113,8 @@ export class ClaudeAssistantMessageStream {
       } else {
         const blockIndex = perBlockSnapshot
           ? this.activeBlockIndex
-          : this.blockSlots.length === blocks.length ? this.blockSlots[position] : position;
+          : blocks.length === 1 ? undefined
+            : this.blockSlots.length === blocks.length ? this.blockSlots[position] : position;
         let streamed = blockIndex === undefined ? undefined : this.streamedTextByBlock.get(blockIndex);
         if (streamed !== undefined && blockIndex !== undefined) this.consumedStreamedTextBlockIndices.add(blockIndex);
 
