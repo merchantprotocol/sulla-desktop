@@ -11,7 +11,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
-import { ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
+import { ClaudeAssistantMessageStream, ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
 import {
   withProviderExecutionTransport,
   type ProviderExecutionTransport,
@@ -95,6 +95,54 @@ async function replayCapturedFixture(filename: string): Promise<{ tokens: string
 }
 
 describe('ClaudeCodeService assistant message stream reconciliation', () => {
+  it('aligns a batched empty text block with its API slot instead of consuming the next streamed block', () => {
+    // risk: the text at API index 1 is re-emitted because the empty index-0 slot steals its snapshot.
+    const stream = new ClaudeAssistantMessageStream({});
+    stream.onStreamEvent('message_start');
+    stream.noteText(1, 'Ready.');
+
+    expect(stream.projectAssistantBlocks([
+      { type: 'text', text: '' },
+      { type: 'text', text: 'Ready.' },
+    ])).toEqual([]);
+  });
+
+  it('keeps Ready before a trailing separator in the stream and does not replay either block', () => {
+    // risk: a text-first response either duplicates Ready or loses its whitespace separator.
+    const stream = new ClaudeAssistantMessageStream({});
+    const tokens: string[] = [];
+    stream.onStreamEvent('message_start');
+    stream.noteBlockStart(0);
+    stream.noteText(0, 'Ready.');
+    tokens.push('Ready.');
+    tokens.push(...stream.projectAssistantBlocks([{ type: 'text', text: 'Ready.' }]).flatMap(block => block.type === 'text' ? [block.text] : []));
+    stream.noteBlockStart(1);
+    stream.noteText(1, '\n\n');
+    tokens.push('\n\n');
+
+    expect(stream.projectAssistantBlocks([{ type: 'text', text: '\n\n' }])).toEqual([]);
+    expect(tokens.join('')).toBe('Ready.\n\n');
+  });
+
+  it('does not re-emit whitespace between tool-use blocks in a full batch', () => {
+    // risk: streaming and batch projections disagree about the text block between two tool calls.
+    const stream = new ClaudeAssistantMessageStream({});
+    stream.onStreamEvent('message_start');
+    stream.noteBlockStart(0);
+    stream.noteBlockStart(1);
+    stream.noteText(1, '\n\n');
+    stream.noteBlockStart(2);
+
+    expect(stream.projectAssistantBlocks([
+      { type: 'tool_use', name: 'Read', id: 'tool-1' },
+      { type: 'text', text: '\n\n' },
+      { type: 'tool_use', name: 'Bash', id: 'tool-2' },
+    ])).toEqual([
+      { type: 'tool_use', name: 'Read', id: 'tool-1' },
+      { type: 'tool_use', name: 'Bash', id: 'tool-2' },
+    ]);
+  });
+
   it('replays the captured per-block CLI NDJSON without doubling the stored reply or streamed tokens', async() => {
     // Captured with Claude Code 2.1.329 against a loopback Anthropic SSE server; the prepended user replay is synthetic service input.
     // risk: duplicate narration enters textCollected/model history as well as being re-sent to the live bubble.
