@@ -25,6 +25,13 @@ export class WebsiteLoginPageScripts {
             hostname: window.location.hostname,
             port: window.location.port
           }) || !window.crypto || !window.crypto.subtle) return null;
+          // RR-05: no key (so no envelope and no sticky taint) unless a fillable login form exists.
+          var formFound = (function() {
+            var result = { status: 'failed', fields: { username: false, password: false } };
+            ${ WebsiteLoginDomFill.detectionSource() }
+            return true;
+          })();
+          if (formFound !== true) return null;
           var pair = await window.crypto.subtle.generateKey({
             name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256'
           }, false, ['encrypt', 'decrypt']);

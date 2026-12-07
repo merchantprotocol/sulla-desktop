@@ -9,7 +9,8 @@ export interface WebsiteLoginAttempt {
 
 /** Shared by both isolated-world credential write paths. */
 export class WebsiteLoginDomFill {
-  static source(): string {
+  /** Detects the login form only; sets usernameField/passwordField or returns `result` with status no_form. */
+  static detectionSource(): string {
     return `
           var isVisible = function(el) {
             if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
@@ -48,6 +49,11 @@ export class WebsiteLoginDomFill {
             result.status = 'no_form';
             return result;
           }
+    `;
+  }
+
+  static source(): string {
+    return this.detectionSource() + `
           if (Date.now() >= deadline) return result;
           if (attemptKey) {
             globalThis[attemptKey] = { document, usernameField, passwordField, form: passwordField.form };

@@ -357,6 +357,21 @@ describe('Website login fill on plain-http pages (A8)', () => {
     expect(page.passwordInput.value).toBe('');
   });
 
+  // RR-05: an https page without a usable form gets no page key, no envelope and no sticky taint.
+  it('prepares nothing and does not taint an https page that has no login form', async() => {
+    const { page, broker, handler } = setup('https://app.example.test/login', 'https://app.example.test/sign-in');
+    page.form.inputs.length = 0;
+
+    const result = await handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' });
+
+    expect(result).toMatchObject({ filled: false, reason: 'fill_failed' });
+    // Only the key-setup probe (and its slot cleanup) ran; it refused before generating a key,
+    // so the vault was never asked and no fill script ran.
+    expect(broker.requests).toHaveLength(0);
+    expect(page.isolatedRuns.map(run => run.code.includes('generateKey'))).toEqual([true, false]);
+    expect(page.isolatedRuns[1].code).toMatch(/^delete window\[/);
+  });
+
   // risk: permissions — the http path uses the same agent identity as #3246 (routedAgentId is not identity)
   it('refuses on http when only the chat-routing hint names an allowed agent', async() => {
     const { page, broker, worker } = setup('https://app.example.test/login', 'http://app.example.test/sign-in');
