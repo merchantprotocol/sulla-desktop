@@ -35,6 +35,13 @@ export class InternalTabViewManager {
 
   activate(owner: Electron.BrowserWindow, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown): void {
     let tab = this.tabs.get(tabId);
+    // Renderer updates can revoke decision authority but cannot restore it. The trusted shell
+    // must replace any old renderer before a decision-capable mode is mounted again.
+    if (tab && !tab.transferring && !this.isLiveDecisionTab(tab) && this.isDecisionTabDescriptor(descriptor)) {
+      this.destroy(tab.owner, tabId);
+      tab = undefined;
+      descriptor = decisionBootDescriptor(tabId, descriptor);
+    }
     if (!tab) {
       const url = agentWindowUrl(`tabHost=1&tabId=${ encodeURIComponent(tabId) }&windowKey=${ encodeURIComponent(windowKey) }&startupId=${ encodeURIComponent(AppStartupTelemetry.startupId) }`);
       const view = new WebContentsView({ webPreferences: { devTools: !Electron.app.isPackaged, nodeIntegration: true, contextIsolation: false, webviewTag: true, webSecurity: false, backgroundThrottling: !(descriptor && typeof descriptor === 'object' && (descriptor as { mode?: unknown }).mode === 'capture-studio') } });
@@ -482,6 +489,11 @@ function sameDocumentIgnoringFragment(pinnedUrl: string, currentUrl: string | un
   } catch {
     return false;
   }
+}
+
+function decisionBootDescriptor(id: string, value: unknown): { id: string; mode: 'chat' | 'conversations' | 'secretary' | 'decide'; title: string } {
+  const source = value as { mode: 'chat' | 'conversations' | 'secretary' | 'decide'; title?: unknown };
+  return { id, mode: source.mode, title: typeof source.title === 'string' ? source.title : '' };
 }
 
 function sameActivity(left?: ChatTabActivitySnapshot, right?: ChatTabActivitySnapshot): boolean {

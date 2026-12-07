@@ -6,6 +6,9 @@
 -->
 <template>
   <div class="agent-router-root">
+    <p v-if="!processPerTab" class="decision-mode-warning" role="status">
+      Decision cards can’t be answered while per-tab processes are disabled. Remove <code>tabs.processPerTab=false</code> from localStorage and reopen the tab.
+    </p>
     <div class="agent-router-body" :class="{ 'has-titlebar': hasTitlebar, 'conversations-fullscreen': activeTabMode === 'conversations' }">
       <!--
         Global ModeRail — lives at the window level so it stays visible
@@ -128,6 +131,7 @@ import BookmarksPane from './bookmarks/BookmarksPane.vue';
 import ModeRail from './chat/components/chrome/ModeRail.vue';
 import { ConversationShellPolicy } from './conversations/ConversationShellPolicy';
 import { AgentRouterNativeContentPolicy } from './AgentRouterNativeContentPolicy';
+import { applyInternalTabUpdate, watchRoutedInternalTabMode } from './AgentRouterInternalTabEnrollment';
 
 import { getHumanPresenceTracker } from '@pkg/agent/services/HumanPresenceTracker';
 import NoAiConnectedBanner from '@pkg/components/NoAiConnectedBanner.vue';
@@ -235,6 +239,7 @@ const openedTabIds = reactive(new Set<string>());
 // The process isolation kill switch can be flipped in localStorage without a
 // rebuild: localStorage.setItem('tabs.processPerTab', 'false'). Defaults on.
 const processPerTab = localStorage.getItem('tabs.processPerTab') !== 'false';
+if (!processPerTab) console.warn('[AgentRouter] Answering decisions requires per-tab processes; remove localStorage tabs.processPerTab');
 const nativeContentPolicy = new AgentRouterNativeContentPolicy(processPerTab);
 const nativeContentActive = computed(() => nativeContentPolicy.isActive(route.path, browserTabs, openedTabIds));
 const internalTabElements = new Map<string, HTMLElement>();
@@ -242,7 +247,7 @@ const internalTabObservers = new Map<string, ResizeObserver>();
 const crashedInternalTabIds = reactive(new Set<string>());
 function onInternalTabCrashed(_event: unknown, tabId: string) { crashedInternalTabIds.add(tabId); }
 function onInternalTabUpdated(_event: unknown, tabId: string, descriptor: BrowserTabDescriptor) {
-  if (descriptor?.id === tabId) updateTab(tabId, descriptor);
+  applyInternalTabUpdate(tabId, descriptor, updateTab);
 }
 function onWorkspaceTabRequested(_event: unknown, request: WorkspaceTabRequest) {
   void openWorkspaceTab(request).catch(error => console.error('[AgentRouter] Could not open workspace tab', error));
@@ -273,6 +278,10 @@ function internalTabBounds(element: HTMLElement) {
   const rect = element.getBoundingClientRect();
   return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.max(1, Math.round(rect.width)), height: Math.max(1, Math.round(rect.height)) };
 }
+function activateInternalTab(tabId: string): void {
+  const element = internalTabElements.get(tabId);
+  if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, tabId, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(tabId)).catch(() => undefined);
+}
 function setInternalTabElement(id: string, value: Element | null): void {
   internalTabObservers.get(id)?.disconnect();
   internalTabObservers.delete(id);
@@ -297,8 +306,14 @@ watch(() => route.path, async(path, previous) => {
   openedTabIds.add(id);
   await nextTick();
   const element = internalTabElements.get(id);
-  if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id)).catch(() => undefined);
+  if (element) activateInternalTab(id);
 }, { immediate: true });
+watchRoutedInternalTabMode({
+  processPerTab,
+  routePath: () => route.path,
+  tabs: () => browserTabs,
+  activate: activateInternalTab,
+});
 watch(() => browserTabs.map(tab => tab.id).join(','), (joined, old) => {
   if (!processPerTab) return;
   const active = new Set(joined ? joined.split(',') : []);

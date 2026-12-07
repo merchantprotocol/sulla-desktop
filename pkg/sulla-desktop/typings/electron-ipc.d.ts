@@ -884,6 +884,7 @@ export interface IpcMainInvokeEvents {
   'decisions:transcript-history': (conversationId: string) => import('@pkg/shared/decisions').DecisionRecord[];
   'decisions:dismiss':      (id: string, conversationId: string) => { settled: boolean };
   'decisions:list': () => import('@pkg/shared/decisions').DecisionRecord[];
+  'decisions:pending-count': () => number;
   'teams:write-draft': (input: import('@pkg/shared/teamsEdit').TeamsDraftWrite) => import('@pkg/shared/teamsEdit').TeamsDraftReceipt;
   'decisions:request-publish-batch': (items: import('@pkg/shared/publishBatch').PublishBatchSelection[]) => { decisionId: string; status: import('@pkg/shared/decisions').DecisionRecord['status'] };
   'decisions:retry-publish-batch': (id: string) => void;
@@ -1477,6 +1478,7 @@ export interface IpcRendererEvents {
   'chat-pane:show': (event: import('@pkg/shared/chatPane').ChatPaneShowEvent) => void;
   'chat-pane:reference': (record: import('@pkg/shared/chatPaneReference').ChatPaneReferenceRecord) => void;
   'decisions:changed': (record: import('@pkg/shared/decisions').DecisionRecord) => void;
+  'decisions:count-changed': () => void;
   /** The host shell reloaded; refresh persisted attention before reusing a cached tab badge. */
   'decisions:refresh': () => void;
   /** The database answered again after an outage; reload lists that came back empty. */
