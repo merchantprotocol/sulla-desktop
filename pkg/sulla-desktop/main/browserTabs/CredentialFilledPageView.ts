@@ -5,9 +5,8 @@
 import type { WebContents } from 'electron';
 
 const WORLD_ID = 7312; // Separate from the page, preload, and vault-fill worlds.
-/** Shared with WebsiteLoginSubmitScript so auto-submit can only press a control this view exposes. */
-export const MAX_CONTROLS = 100;
-export const MAX_CANDIDATES = 500;
+const MAX_CONTROLS = 100;
+const MAX_CANDIDATES = 500;
 
 const LABELS = ['Continue', 'Sign in', 'Log in', 'Next', 'Submit', 'Verify', 'Confirm', 'Cancel', 'Back'] as const;
 
@@ -69,8 +68,8 @@ export class CredentialFilledPageView {
           for (let i = 0; i < Math.min(candidates.length, ${ MAX_CANDIDATES }) && controls.length < ${ MAX_CONTROLS }; i++) {
             const el = candidates[i];
             if (!visible(el)) continue;
-            const submit = el.matches('input[type="submit"], input[type="button"], input[type="reset"]');
-            const kind = !submit && el.matches('input, textarea, select') ? 'field'
+            const inputButton = el.matches('input[type="submit"], input[type="button"], input[type="reset"]');
+            const kind = !inputButton && el.matches('input, textarea, select') ? 'field'
               : el.tagName === 'A' ? 'link' : 'button';
             if (kind === 'field') {
               controls.push({ kind, handle: '', label: '[hidden]' });
@@ -82,7 +81,7 @@ export class CredentialFilledPageView {
               id = prefix + state.next++;
               state.handles.set(el, id);
             }
-            const visibleLabel = kind === 'button' ? (submit ? el.value : el.innerText || '').trim().toLowerCase() : '';
+            const visibleLabel = kind === 'button' ? (inputButton ? el.value : el.innerText || '').trim().toLowerCase() : '';
             const label = labels.find((label) => label.toLowerCase() === visibleLabel) || (kind === 'button' ? 'Button' : 'Link');
             state.targets.set(id, el);
             controls.push({ kind, handle: id, label });

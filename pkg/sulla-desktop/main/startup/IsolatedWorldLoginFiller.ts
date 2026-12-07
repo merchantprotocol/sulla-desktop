@@ -4,7 +4,7 @@
 
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
-import { WebsiteLoginDomFill, type WebsiteLoginAttempt } from './WebsiteLoginDomFill';
+import { WebsiteLoginDomFill } from './WebsiteLoginDomFill';
 import type { WebsiteLoginFillCredentials } from './MainProcessFillKey';
 
 /** Outcome codes only; the renderer never returns field values. */
@@ -57,13 +57,12 @@ export class IsolatedWorldLoginFiller {
     savedSite: WebsiteLoginSiteParts,
     credentials: WebsiteLoginFillCredentials,
     _humanItem = false,
-    attempt?: WebsiteLoginAttempt,
-    submitRequested = false,
+    deadline = Number.POSITIVE_INFINITY,
   ): Promise<IsolatedWorldLoginFillResult> {
     const empty = { status: 'failed' as IsolatedWorldFillOutcome, fields: { username: false, password: false } };
     if (!this.frameStillMatches(target, savedSite)) return { ...empty, status: 'origin_changed' };
 
-    let code = this.buildScript(savedSite, credentials, attempt, submitRequested);
+    let code = this.buildScript(savedSite, credentials, deadline);
     try {
       const outcome = await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code }], false);
       if (outcome === 'filled') return { status: 'filled', fields: { username: true, password: true } };
@@ -109,7 +108,7 @@ export class IsolatedWorldLoginFiller {
    * window.sullaBridge (the page world can replace it while context isolation is off).
    * Field detection mirrors GuestBridgePreload.detectLoginForm.
    */
-  private buildScript(savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials, attempt?: WebsiteLoginAttempt, submitRequested = false): string {
+  private buildScript(savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials, deadline: number): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const payload = JSON.stringify({ username: credentials.username, password: credentials.password });
     return `
@@ -117,8 +116,7 @@ export class IsolatedWorldLoginFiller {
         var matchesSite = ${ matchesSiteSource };
         var savedSite = ${ JSON.stringify(savedSite) };
         var credentials = ${ payload };
-        var attemptKey = ${ JSON.stringify(submitRequested ? attempt?.key : null) };
-        var deadline = ${ attempt?.deadline ?? 'Infinity' };
+        var deadline = ${ deadline };
         var result = { status: 'failed', fields: { username: false, password: false } };
         try {
           if (location.protocol !== 'http:' ||

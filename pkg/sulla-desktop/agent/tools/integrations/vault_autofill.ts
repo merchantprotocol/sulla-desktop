@@ -120,7 +120,6 @@ export class VaultAutofillWorker extends BaseTool {
         executionContext: this.executionContext,
         origin:               target.origin,
         displayNameCandidate: target.displayNameCandidate,
-        submit: input?.submit === true,
       });
 
       const accountName = target.humanItem ? 'Saved login' : result.accountNameSafe ? target.accountName : 'Website login';
@@ -292,7 +291,6 @@ export class VaultAutofillWorker extends BaseTool {
       accountName,
       origin,
       fields,
-      submit_observed: details.submit_observed ?? false,
       authenticated: details.authenticated ?? false,
       outcome: details.outcome ?? 'unknown',
       outcome_reason: outcomeReason,
@@ -304,11 +302,11 @@ export class VaultAutofillWorker extends BaseTool {
     };
     const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
     const nextStep = filled
-      ? ' This tab stays restricted after sign-in: use its listed buttons (e.g. Continue) to finish, then open the site in a new tab to keep working.'
+      ? ' This tab stays restricted: use browser/snapshot to get its exposed controls, click Sign in/Continue with browser/click, then call vault/login_outcome with this assetId. If the outcome is unknown, wait and check again; open a new tab to keep working afterward.'
       : '';
     return {
       successBoolean: filled,
-      responseString: `${ prefix }filled=${ filled }; fields=${ JSON.stringify(fields) }; submit_observed=${ result.submit_observed }; authenticated=${ result.authenticated }; outcome=${ result.outcome }; outcome_reason=${ result.outcome_reason }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ details.siteMatchFailureReason ? `; siteMatchFailureReason=${ details.siteMatchFailureReason }` : '' }${ details.itemId ? `; itemId=${ details.itemId }` : '' }${ result.visible_error !== 'No visible error.' ? `; visible_error=${ JSON.stringify(result.visible_error) }` : '' }${ nextStep }`,
+      responseString: `${ prefix }filled=${ filled }; fields=${ JSON.stringify(fields) }; authenticated=${ result.authenticated }; outcome=${ result.outcome }; outcome_reason=${ result.outcome_reason }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ details.siteMatchFailureReason ? `; siteMatchFailureReason=${ details.siteMatchFailureReason }` : '' }${ details.itemId ? `; itemId=${ details.itemId }` : '' }${ result.visible_error !== 'No visible error.' ? `; visible_error=${ JSON.stringify(result.visible_error) }` : '' }${ nextStep }`,
       result,
       // Callers (ToolExecutor, the relay tunnel) show error text first; the structured result is not readable there.
       ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin, details) }),

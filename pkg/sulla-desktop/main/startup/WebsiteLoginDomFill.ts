@@ -2,11 +2,6 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-export interface WebsiteLoginAttempt {
-  key: string;
-  deadline: number;
-}
-
 /** Shared by both isolated-world credential write paths. */
 export class WebsiteLoginDomFill {
   /** Detects the login form only; sets usernameField/passwordField or returns `result` with status no_form. */
@@ -55,9 +50,6 @@ export class WebsiteLoginDomFill {
   static source(): string {
     return this.detectionSource() + `
           if (Date.now() >= deadline) return result;
-          if (attemptKey) {
-            globalThis[attemptKey] = { document, usernameField, passwordField, form: passwordField.form };
-          }
           var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
           var write = function(el, value) {
             setter.call(el, value);

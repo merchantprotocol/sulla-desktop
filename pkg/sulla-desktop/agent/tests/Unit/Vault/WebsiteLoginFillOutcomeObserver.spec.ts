@@ -14,104 +14,96 @@ const FILLED_ORIGIN = 'https://staging.ripplecore-synthetic.com';
 const SECRET = 'Synthetic-Secret-42';
 const fields = { username: true, password: true };
 
-type SubmitAnswer = 'observed' | 'refused' | 'unobserved';
 interface PageState { outcome_reason: string; password_input_present: boolean }
 
-/** A synthetic sign-in tab: answers the observer's isolated-world scripts by kind. */
+/** A synthetic sign-in tab that exposes only the observer's fixed-code probe result. */
 class SyntheticSignInTab extends EventEmitter {
   url = `${ FILLED_ORIGIN }/sign-in`;
   scripts: string[] = [];
+  onProbe?: () => void;
 
-  constructor(
-    private readonly submitAnswer: SubmitAnswer,
-    private readonly afterSubmit: PageState,
-    private readonly redirectTo?: string,
-  ) { super(); }
+  constructor(private readonly pageState: PageState) { super(); }
 
   getURL(): string { return this.url; }
 
   async executeJavaScriptInIsolatedWorld(_worldId: number, scripts: Array<{ code: string }>): Promise<unknown> {
-    const code = scripts[0]?.code ?? '';
-    this.scripts.push(code);
-    if (code.includes('function submit(')) {
-      if (this.submitAnswer === 'observed' && this.redirectTo) {
-        this.url = this.redirectTo;
-        this.emit('did-navigate', {}, this.redirectTo, 200, 'OK', true);
-      }
-      return this.submitAnswer;
-    }
-    if (code.includes('outcome_reason')) return this.afterSubmit;
-    return true;
+    this.scripts.push(scripts[0]?.code ?? '');
+    this.onProbe?.();
+    return this.pageState;
   }
 }
 
 const metadata = new WebsiteLoginMetadata();
 
-async function observe(tab: SyntheticSignInTab, submit = true) {
+function contextFor(tab: SyntheticSignInTab) {
   const guard = CredentialFilledDocumentGuard.forWebContents(tab as any, metadata);
   guard.markCredentialFilled(metadata.sitePartsFrom(FILLED_ORIGIN)!, true);
-  const attempt = { key: '__sullaFillAttempt_test', deadline: Date.now() + 2_000 };
-  return new WebsiteLoginFillOutcomeObserver(metadata, 7311, 300).observe(
-    tab as any, guard, FILLED_ORIGIN, fields, submit, guard.getDocumentGeneration(), new AbortController().signal, attempt,
-  );
+  guard.rememberLoginOutcomeContext(FILLED_ORIGIN, fields, guard.getDocumentGeneration());
+  return { guard, context: guard.getLoginOutcomeContext()! };
+}
+
+async function read(tab: SyntheticSignInTab, timeoutMs = 25) {
+  const { guard, context } = contextFor(tab);
+  return new WebsiteLoginFillOutcomeObserver(metadata, 7311, timeoutMs).read(tab as any, guard, context);
+}
+
+function navigate(tab: SyntheticSignInTab, url: string): void {
+  tab.url = url;
+  tab.emit('did-navigate', {}, url, 200, 'OK', true);
 }
 
 describe('website-login fill outcome', () => {
-  it('runs nothing in the page and reports unknown unless submit is requested', async() => {
-    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'none', password_input_present: false });
-    const result = await observe(tab, false);
+  it('reads a fixed outcome after a same-origin full navigation with no password input', async() => {
+    const tab = new SyntheticSignInTab({ outcome_reason: 'none', password_input_present: false });
+    const { guard, context } = contextFor(tab);
+    navigate(tab, `${ FILLED_ORIGIN }/home`);
+    const result = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 25).read(tab as any, guard, context);
 
-    expect(result).toMatchObject({ fields, submit_observed: false, authenticated: false, outcome: 'unknown', reason: 'none' });
-    expect(tab.scripts).toEqual([]);
-  });
-
-  it('accepts only after a full navigation back to the filled origin with no password input', async() => {
-    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'none', password_input_present: false }, `${ FILLED_ORIGIN }/home`);
-    const result = await observe(tab);
-
-    expect(result).toMatchObject({ submit_observed: true, authenticated: true, outcome: 'accepted', new_origin: FILLED_ORIGIN });
+    expect(result).toMatchObject({ authenticated: true, outcome: 'accepted', reason: 'none', new_origin: FILLED_ORIGIN });
+    expect(result).not.toHaveProperty('submit_observed');
   });
 
   it('does not accept a redirect to a sibling host the saved wildcard would also allow', async() => {
-    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'none', password_input_present: false }, 'https://other.ripplecore-synthetic.com/home');
-    const result = await observe(tab);
+    const tab = new SyntheticSignInTab({ outcome_reason: 'none', password_input_present: false });
+    const { guard, context } = contextFor(tab);
+    navigate(tab, 'https://other.ripplecore-synthetic.com/home');
+    const result = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 25).read(tab as any, guard, context);
 
     expect(result).toMatchObject({ authenticated: false, outcome: 'unknown' });
     expect(result).not.toHaveProperty('new_origin');
+    expect(tab.scripts).toEqual([]);
   });
 
-  it('does not treat a same-document success without navigation as authentication', async() => {
-    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'none', password_input_present: false });
-    const result = await observe(tab);
+  it('does not treat a same-document form disappearance as confirmed authentication', async() => {
+    const result = await read(new SyntheticSignInTab({ outcome_reason: 'none', password_input_present: false }));
 
-    expect(result).toMatchObject({ submit_observed: true, authenticated: false, outcome: 'timed_out' });
+    expect(result).toMatchObject({ authenticated: false, outcome: 'timed_out' });
   });
 
   it('reports a same-page wrong password with a fixed message', async() => {
-    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'invalid_credentials', password_input_present: true });
-    const result = await observe(tab);
+    const result = await read(new SyntheticSignInTab({ outcome_reason: 'invalid_credentials', password_input_present: true }));
 
     expect(result).toMatchObject({ outcome: 'rejected', reason: 'invalid_credentials', authenticated: false });
     expect(result.visible_error).toBe(WebsiteLoginVisibleError.message('invalid_credentials'));
   });
 
   it('reports MFA without promoting it to authentication', async() => {
-    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'mfa_required', password_input_present: false });
-    const result = await observe(tab);
+    const result = await read(new SyntheticSignInTab({ outcome_reason: 'mfa_required', password_input_present: false }));
 
     expect(result).toMatchObject({ outcome: 'mfa_required', reason: 'mfa_required', authenticated: false });
   });
 
-  it('reports a refused submit without claiming the form was sent', async() => {
-    const tab = new SyntheticSignInTab('refused', { outcome_reason: 'none', password_input_present: true });
-    const result = await observe(tab);
+  it('returns unknown if the document generation changes during the isolated probe', async() => {
+    const tab = new SyntheticSignInTab({ outcome_reason: 'invalid_credentials', password_input_present: true });
+    const { guard, context } = contextFor(tab);
+    tab.onProbe = () => navigate(tab, `${ FILLED_ORIGIN }/next`);
+    const result = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 25).read(tab as any, guard, context);
 
-    expect(result).toMatchObject({ submit_observed: false, authenticated: false, outcome: 'unknown', reason: 'submit_refused' });
+    expect(result).toMatchObject({ outcome: 'unknown', authenticated: false, reason: 'none' });
   });
 
-  it('maps an unrecognized page value to none instead of passing it through', async() => {
-    const tab = new SyntheticSignInTab('observed', { outcome_reason: `Wrong password ${ SECRET }`, password_input_present: true });
-    const result = await observe(tab);
+  it('maps an unrecognized page value to a fixed code instead of passing it through', async() => {
+    const result = await read(new SyntheticSignInTab({ outcome_reason: `Wrong password ${ SECRET }`, password_input_present: true }));
 
     expect(JSON.stringify(result)).not.toContain(SECRET);
   });

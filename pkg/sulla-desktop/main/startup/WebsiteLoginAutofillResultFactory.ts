@@ -14,7 +14,6 @@ export interface WebsiteLoginAutofillResult {
   filled: boolean;
   accountNameSafe: boolean;
   fields: WebsiteLoginFilledFields;
-  submit_observed: boolean;
   authenticated: boolean;
   outcome: WebsiteLoginFillObservation['outcome'];
   outcome_reason: WebsiteLoginFillObservation['reason'];
@@ -35,7 +34,6 @@ export class WebsiteLoginAutofillResultFactory {
   unknownObservation(fields: WebsiteLoginFilledFields): WebsiteLoginFillObservation {
     return {
       fields: { username: fields.username, password: fields.password },
-      submit_observed: false,
       authenticated: false,
       outcome: 'unknown',
       reason: 'none',
@@ -69,7 +67,6 @@ export class WebsiteLoginAutofillResultFactory {
       filled,
       accountNameSafe,
       fields,
-      submit_observed: observation?.submit_observed ?? false,
       authenticated: observation?.authenticated ?? false,
       outcome,
       outcome_reason: outcomeReason,

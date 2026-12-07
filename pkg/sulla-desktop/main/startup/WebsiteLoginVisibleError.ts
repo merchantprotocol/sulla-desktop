@@ -10,7 +10,6 @@ const MESSAGES = {
   captcha: 'The site shows a CAPTCHA.',
   unknown_error: 'The site shows an error Sulla could not classify.',
   none: 'No visible error.',
-  submit_refused: 'No visible error.',
 } as const;
 
 export type WebsiteLoginOutcomeReason = keyof typeof MESSAGES;
@@ -30,7 +29,7 @@ export class WebsiteLoginVisibleError {
   }
 
   /** Runs in the isolated world. Neither raw DOM text nor matched substrings are returned. */
-  private static classify(): Exclude<WebsiteLoginOutcomeReason, 'submit_refused'> {
+  private static classify(): WebsiteLoginOutcomeReason {
     const explicit = '[role="alert"], .cl-formFieldErrorText, [data-field-error="true"], [aria-invalid="true"]';
     const candidates = document.querySelectorAll(explicit + ', [aria-live]:not([aria-live="off"])');
     let fallback: 'unknown_error' | 'none' = 'none';

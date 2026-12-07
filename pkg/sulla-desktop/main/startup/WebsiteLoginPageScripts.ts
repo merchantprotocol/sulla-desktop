@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { WebsiteLoginDomFill, type WebsiteLoginAttempt } from './WebsiteLoginDomFill';
+import { WebsiteLoginDomFill } from './WebsiteLoginDomFill';
 import type { BrokerWebsiteLoginFillAction } from '@pkg/vault-broker';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
@@ -50,7 +50,7 @@ export class WebsiteLoginPageScripts {
   }
 
   /** Decrypts only inside the target page and returns per-field booleans. */
-  buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction, _humanItem = false, attempt?: WebsiteLoginAttempt, submitRequested = false): string {
+  buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction, _humanItem = false, deadline = Number.POSITIVE_INFINITY): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const encryptedAction = JSON.stringify({
       version: action.version,
@@ -65,8 +65,7 @@ export class WebsiteLoginPageScripts {
         var matchesSite = ${ matchesSiteSource };
         var savedSite = ${ JSON.stringify(savedSite) };
         try { delete window[keySlot]; } catch {}
-        var attemptKey = ${ JSON.stringify(submitRequested ? attempt?.key : null) };
-        var deadline = ${ attempt?.deadline ?? 'Infinity' };
+        var deadline = ${ deadline };
         var result = { status: 'failed', fields: { username: false, password: false } };
         var aesKey = null;
         var wrappedKey = null;

@@ -225,11 +225,11 @@ describe('VaultAutofillWorker', () => {
     // RR-08: exact schema on success; every extra field is a fixed boolean or vocabulary value.
     expect(result.result).toEqual({
       filled: true, accountName: 'Personal mail', origin: 'https://login.example.test',
-      fields: { username: true, password: true }, submit_observed: false, authenticated: false,
+      fields: { username: true, password: true }, authenticated: false,
       outcome: 'unknown', outcome_reason: 'none', visible_error: 'No visible error.',
     });
     expect(result.responseString).toContain('filled=true');
-    expect(result.responseString).toMatch(/restricted.*Continue.*new tab/);
+    expect(result.responseString).toMatch(/restricted.*Continue.*vault\/login_outcome.*new tab/);
     expect(result.responseString).not.toContain(username);
     expect(result.responseString).not.toContain(password);
     const logOutput = JSON.stringify([loggingMock.log.mock.calls, loggingMock.warn.mock.calls, loggingMock.error.mock.calls]);
@@ -456,10 +456,11 @@ describe('VaultAutofillWorker', () => {
 
     // Only fixed booleans, fixed enums and the fixed no-error message may cross this boundary.
     expect(Object.keys(result).sort()).toEqual([
-      'accountNameSafe', 'allowed', 'authenticated', 'fields', 'filled', 'outcome', 'outcome_reason', 'reason', 'submit_observed', 'visible_error',
+      'accountNameSafe', 'allowed', 'authenticated', 'fields', 'filled', 'outcome', 'outcome_reason', 'reason', 'visible_error',
     ]);
     expect(result.fields).toEqual({ username: false, password: false });
-    expect(result).toMatchObject({ outcome: 'unknown', outcome_reason: 'none', visible_error: 'No visible error.', submit_observed: false, authenticated: false });
+    expect(result).toMatchObject({ outcome: 'unknown', outcome_reason: 'none', visible_error: 'No visible error.', authenticated: false });
+    expect(result).not.toHaveProperty('submit_observed');
     expect(result).not.toHaveProperty('username');
     expect(result).not.toHaveProperty('password');
     expect(result).toMatchObject({ allowed: true, filled: false, accountNameSafe: true, reason: 'fill_failed' });

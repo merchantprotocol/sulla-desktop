@@ -12,6 +12,13 @@ export const CREDENTIAL_SCREENSHOT_REFUSAL = 'Screenshots are unavailable on a v
 
 export type AgentJavaScriptDecision = 'allowed' | 'credential_filled' | 'password_field_filled' | 'inspection_failed';
 
+export interface CredentialFilledOutcomeContext {
+  origin: string;
+  fields: { username: boolean; password: boolean };
+  documentGeneration: number;
+  fillEpoch: number;
+}
+
 /**
  * Per-WebContents state for the current top-level document. A guard is attached
  * to the WebContents object itself so browser tools and vault autofill share the
@@ -55,6 +62,7 @@ export class CredentialFilledDocumentGuard {
   private credentialFillTaint = false;
   private filledOrigin?: string;
   private fillEpoch = 0;
+  private loginOutcomeContext: CredentialFilledOutcomeContext | undefined;
   private committedOrigin: string | null = null;
   private readonly fillListeners = new Set<() => void>();
   private openerGuard?: CredentialFilledDocumentGuard;
@@ -73,6 +81,7 @@ export class CredentialFilledDocumentGuard {
     this.committedOrigin = this.websiteLoginMetadata.concreteOriginFrom(url);
   };
   private readonly onDestroyed = (): void => {
+    this.loginOutcomeContext = undefined;
     this.clearForNewDocument();
     this.openerGuard?.descendants.delete(this);
     this.eventTarget.removeListener?.('did-navigate', this.onNavigate);
@@ -147,12 +156,35 @@ export class CredentialFilledDocumentGuard {
     return this.fillEpoch;
   }
 
+  rememberLoginOutcomeContext(origin: string, fields: { username: boolean; password: boolean }, documentGeneration: number): void {
+    let currentOrigin: string | null = null;
+    try { currentOrigin = this.websiteLoginMetadata.concreteOriginFrom(this.webContents.getURL()); } catch { /* No live document. */ }
+    if (!this.isCredentialFillTainted() || !fields.username || !fields.password ||
+        documentGeneration !== this.documentGeneration || this.websiteLoginMetadata.concreteOriginFrom(origin) !== origin ||
+        currentOrigin !== origin) {
+      this.loginOutcomeContext = undefined;
+      return;
+    }
+    this.loginOutcomeContext = {
+      origin,
+      fields: { username: true, password: true },
+      documentGeneration,
+      fillEpoch: this.fillEpoch,
+    };
+  }
+
+  getLoginOutcomeContext(): CredentialFilledOutcomeContext | null {
+    const context = this.loginOutcomeContext;
+    return context ? { ...context, fields: { ...context.fields } } : null;
+  }
+
   getCommittedOrigin(): string | null {
     return this.committedOrigin;
   }
 
   markCredentialFilled(site?: WebsiteLoginSiteParts, _humanItem = false): void {
     CredentialFilledDocumentGuard.fillRevision++;
+    this.loginOutcomeContext = undefined;
     this.credentialFilled = true;
     const origin = site && this.websiteLoginMetadata.concreteOriginFrom(
       `${ site.protocol }//${ site.hostname }${ site.port ? `:${ site.port }` : '' }`,

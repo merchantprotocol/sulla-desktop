@@ -19,7 +19,6 @@ import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServ
 import type { BrokerWebsiteLoginFillAction, LocalVaultBrokerClient } from '@pkg/vault-broker';
 import { VaultBrokerError } from '@pkg/vault-broker';
 
-import type { WebsiteLoginAttempt } from './WebsiteLoginDomFill';
 import { IsolatedWorldLoginFiller, VAULT_FILL_WORLD_ID } from './IsolatedWorldLoginFiller';
 import type { IsolatedWorldFillTarget } from './IsolatedWorldLoginFiller';
 import { MainProcessFillKey } from './MainProcessFillKey';
@@ -40,7 +39,6 @@ export interface WebsiteLoginAutofillInput {
   executionContext?:      ToolExecutionContext;
   origin?:                string;
   displayNameCandidate?:  string;
-  submit?:                boolean;
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -78,15 +76,25 @@ export class WebsiteLoginAutofillHandler {
     if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
     // One fill per tab at a time: a duplicate concurrent request shares the running fill.
-    const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null, input.submit === true]);
-    const outcome = await this.singleFlight.run(tabId, requestKey, (signal, deadline) => this.fillOnce(input, accountId, tabId, signal, { key: `__sullaFillAttempt_${ randomUUID() }`, deadline }));
+    const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null]);
+    const outcome = await this.singleFlight.run(tabId, requestKey, (signal, deadline) => this.fillOnce(input, accountId, tabId, signal, deadline));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
     // A fill that hung (page, vault or dialog) past the deadline: the slot is already free.
     if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed', this.resultFactory.timedOutObservation());
     return outcome.result;
   }
 
-  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal, attempt: WebsiteLoginAttempt): Promise<WebsiteLoginAutofillResult> {
+  async inspectOutcome(tabId: string): Promise<WebsiteLoginFillObservation> {
+    const webContents = this.tabViewManager.getWebContents(tabId);
+    if (!webContents) return this.resultFactory.unknownObservation({ username: false, password: false });
+    this.tabViewManager.wakeView(tabId);
+    const documentGuard = CredentialFilledDocumentGuard.forWebContents(webContents as any, this.websiteLoginMetadata);
+    const context = documentGuard.getLoginOutcomeContext();
+    if (!context) return this.resultFactory.unknownObservation({ username: false, password: false });
+    return this.outcomeObserver.read(webContents as any, documentGuard, context);
+  }
+
+  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal, deadline: number): Promise<WebsiteLoginAutofillResult> {
     if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
     const humanLogin = input.humanItem === true;
     const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
@@ -184,7 +192,7 @@ export class WebsiteLoginAutofillHandler {
         this.tabViewManager.wakeView(tabId);
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSiteParts, targetOrigin,
-          input.displayNameCandidate, documentGuard, signal, attempt, agentId || undefined, humanLogin, input.submit === true,
+          input.displayNameCandidate, documentGuard, signal, deadline, agentId || undefined, humanLogin,
         );
       }
 
@@ -230,15 +238,13 @@ export class WebsiteLoginAutofillHandler {
 
         const fillStartGeneration = documentGuard.getDocumentGeneration();
         const executionResult = await this.executeIsolated(webContents,
-          this.pageScripts.buildFillScript(keySlot, savedSiteParts, action, humanLogin, attempt, input.submit === true));
+          this.pageScripts.buildFillScript(keySlot, savedSiteParts, action, humanLogin, deadline));
         keyConsumed = true;
 
         const fields = this.fieldsFromExecution(executionResult);
         const filled = fields.username && fields.password;
-        const observation = await this.outcomeObserver.observe(
-          webContents, documentGuard, targetOrigin, fields, input.submit === true, fillStartGeneration, signal, attempt,
-        );
-        return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', observation);
+        documentGuard.rememberLoginOutcomeContext(targetOrigin, fields, fillStartGeneration);
+        return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', this.resultFactory.unknownObservation(fields));
       } finally {
         if (!keyConsumed) await this.discardPageKey(webContents, keySlot);
       }
@@ -265,10 +271,9 @@ export class WebsiteLoginAutofillHandler {
     displayNameCandidate: string | undefined,
     documentGuard: CredentialFilledDocumentGuard,
     signal: AbortSignal,
-    attempt: WebsiteLoginAttempt,
+    deadline: number,
     agentId?: string,
     humanItem = false,
-    submitRequested = false,
   ): Promise<WebsiteLoginAutofillResult> {
     // Human-owned credentials never use the main-process HTTP plaintext fallback.
     if (humanItem) return this.finish(accountId, false, false, false, 'policy_denied');
@@ -301,13 +306,12 @@ export class WebsiteLoginAutofillHandler {
         title: 'Credential-filled page',
       });
 
-      const fillResult = await this.isolatedFiller.fillFields(target, savedSiteParts, credentials, false, attempt, submitRequested);
+      const fillStartGeneration = documentGuard.getDocumentGeneration();
+      const fillResult = await this.isolatedFiller.fillFields(target, savedSiteParts, credentials, false, deadline);
       if (fillResult.status === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
       const filled = fillResult.fields.username && fillResult.fields.password;
-      const observation = await this.outcomeObserver.observe(
-        target, documentGuard, tabOrigin, fillResult.fields, submitRequested, documentGeneration, signal, attempt,
-      );
-      return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', observation);
+      documentGuard.rememberLoginOutcomeContext(tabOrigin, fillResult.fields, fillStartGeneration);
+      return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', this.resultFactory.unknownObservation(fillResult.fields));
     } finally {
       fillKey.dispose();
       if (credentials) {
