@@ -332,8 +332,7 @@ defineExpose({ scroller, scrollToBottom });
   mask-image: linear-gradient(to top, transparent var(--tr-fade-end), #000 calc(var(--tr-fade-end) + 56px));
 }
 .scroller.has-scroll-pill {
-  /* Reserve a lane between the transcript and composer for the jump control. */
-  bottom: calc(var(--composer-h, 140px) + 72px);
+  /* The jump control overlays the transcript; it must not resize the viewport. */
   mask-image: none;
 }
 .transcript-standard .scroller {

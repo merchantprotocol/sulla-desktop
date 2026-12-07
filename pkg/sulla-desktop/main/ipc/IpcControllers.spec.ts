@@ -13,10 +13,19 @@ vi.mock('electron', () => ({}));
 vi.mock('../../agent/integrations/packageLoader', () => ({ setIntegrationGrant: vi.fn() }));
 vi.mock('../../agent/database/models/MarketplaceArtifactModel', () => ({ FunctionDefinitionModel: { list: vi.fn() }, IntegrationDefinitionModel: { list: vi.fn() } }));
 vi.mock('../../agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: { get: vi.fn(), set: vi.fn() } }));
-vi.mock('../../agent/extensions/HookRegistry', () => ({ EXTENSION_HOOKS: { beforeSend: {} }, listExtensionHookAuditEvents: vi.fn(() => []), setExtensionHookGrant: vi.fn() }));
+vi.mock('../../agent/extensions/HookRegistry', () => ({
+  EXTENSION_HOOKS: { beforeSend: {} },
+  isExtensionPermissionHookName: (value: unknown) => typeof value === 'string' && ['beforeSend', 'theme_contributions', 'on_theme_availability_changed'].includes(value),
+  listExtensionHookAuditEvents: vi.fn(() => []),
+  revokeAllExtensionHookGrants: vi.fn(),
+  setExtensionHookGrant: vi.fn(),
+}));
 vi.mock('../../agent/extensions/ExtensionUIRegistry', () => ({ extensionUI: { list: vi.fn(() => []) } }));
 
 import { IpcMessageBus } from '../../agent/services/IpcMessageBus';
+import { FunctionDefinitionModel, IntegrationDefinitionModel } from '../../agent/database/models/MarketplaceArtifactModel';
+import { SullaSettingsModel } from '../../agent/database/models/SullaSettingsModel';
+import { revokeAllExtensionHookGrants, setExtensionHookGrant } from '../../agent/extensions/HookRegistry';
 import { AgentTabContractIpcController } from '../agentTabContractIpc';
 import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
@@ -338,5 +347,44 @@ describe('IpcController delegation', () => {
     files.readFile.mockResolvedValueOnce('x b b');
     expect(await ipc.invoke('patch:revert', {}, { op: 'edit', path: '/f', oldString: 'a', newString: 'b' })).toEqual({ ok: true });
     expect(files.writeFile).toHaveBeenCalledWith('/f', 'x a b', 'utf-8');
+  });
+
+  it('extension permissions: lists and grants a contribution-only theme through the existing permission IPC', async() => {
+    // risk: permissions — the real permission list/set route must expose themes and persist through the availability grant alias.
+    const extensionId = 'function:theme-only';
+    (FunctionDefinitionModel.list as any).mockResolvedValue([{
+      slug: 'theme-only', name: 'Theme only', description: '', version: '1.0.0',
+      marketplace_author: null, source_kind: 'user', manifest: { hooks: ['theme_contributions'] },
+    }]);
+    (IntegrationDefinitionModel.list as any).mockResolvedValue([]);
+    (SullaSettingsModel.get as any).mockImplementation(async(key: string) => {
+      if (key === 'extensionHookGrants') return { [extensionId]: { on_theme_availability_changed: true } };
+      if (key === 'extensionHiddenRailItems') return [];
+      return {};
+    });
+    (setExtensionHookGrant as any).mockResolvedValue(undefined);
+    (revokeAllExtensionHookGrants as any).mockResolvedValue(undefined);
+
+    const ipc = new FakeIpc();
+    new ExtensionUiIpcController(ipc, {
+      readGuard: guard as any,
+      onHookAudit: vi.fn(async() => undefined),
+      broadcast: vi.fn(),
+    }).register();
+    const rows = await ipc.invoke('extension-permissions:list', {});
+
+    expect(rows).toEqual([expect.objectContaining({
+      extensionId,
+      hooks: ['theme_contributions'],
+      grants: expect.objectContaining({
+        on_theme_availability_changed: true,
+        theme_contributions: true,
+      }),
+    })]);
+    await ipc.invoke('extension-permissions:set-hook', {}, { extensionId, hook: 'theme_contributions', granted: true });
+    expect(setExtensionHookGrant).toHaveBeenCalledWith(extensionId, 'theme_contributions', true);
+    await expect(ipc.invoke('extension-permissions:set-hook', {}, { extensionId, hook: 'not_a_hook', granted: true })).rejects.toThrow('Unknown extension hook: not_a_hook');
+    await ipc.invoke('extension-permissions:revoke-all', {}, extensionId);
+    expect(revokeAllExtensionHookGrants).toHaveBeenCalledWith(extensionId);
   });
 });
