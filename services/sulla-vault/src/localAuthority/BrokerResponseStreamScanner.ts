@@ -82,7 +82,10 @@ export class BrokerResponseStreamScanner {
           : [chunk];
         for (const record of records) {
           try { safeChunks.push(...(options.guard ? options.guard.push(record) : [record])); }
-          catch (error) { guardFailure = error as Error; break; }
+          catch (error) {
+            guardFailure = options.guard ? LocalVaultError.asGuardRejection(error) : error as Error;
+            break;
+          }
         }
         if (guardFailure) {
           if (buffered || !safeChunks.length) { callback(guardFailure); return; }
@@ -107,9 +110,12 @@ export class BrokerResponseStreamScanner {
         let safeChunks: Buffer[];
         try {
           options.beforeFinish?.();
-          safeChunks = options.guard?.finish() ?? [];
+        } catch (error) { callback(error as Error); return; }
+        try { safeChunks = options.guard?.finish() ?? []; }
+        catch (error) {
+          callback(options.guard ? LocalVaultError.asGuardRejection(error) : error as Error);
+          return;
         }
-        catch (error) { callback(error as Error); return; }
         if (buffered) {
           let output: readonly Buffer[];
           let outputBytes: number;

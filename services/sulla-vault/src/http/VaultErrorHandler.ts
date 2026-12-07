@@ -29,27 +29,30 @@ export class VaultErrorHandler {
       if (error instanceof LocalVaultError) {
         timeline?.fail(error);
         // Egress failures and memory-budget refusals are transient; callers can retry after the pressure clears.
-        const retryable = error.code === 'upstream_failed' || error.code === 'upstream_timeout' ||
+        const guardRejection = error.code === 'invalid_upstream_response' && error.guardRejection;
+        const retryable = error.code === 'invalid_upstream_response' ? !guardRejection :
+          error.code === 'upstream_failed' || error.code === 'upstream_timeout' ||
           (error.code === 'VAULT_BUSY' && error.status === 503);
         if (request.path.startsWith('/v1/broker/')) {
           response.setHeader('X-Sulla-Vault-Error', error.code);
-          if (error.code === 'invalid_upstream_response') response.setHeader('X-Should-Retry', 'false');
+          if (guardRejection) response.setHeader('X-Should-Retry', 'false');
+          else if (retryable) response.setHeader('X-Should-Retry', 'true');
           if (error.status === 400 || error.status === 413) response.setHeader('Connection', 'close');
-          if (error.reason) response.setHeader('X-Sulla-Vault-Error-Reason', error.reason);
+          if (guardRejection && LocalVaultError.safeGuardReason(error.reason)) response.setHeader('X-Sulla-Vault-Error-Reason', error.reason);
           if (retryable && error.status !== 499) response.setHeader('Retry-After', String(error.retryAfterSeconds ?? UPSTREAM_RETRY_AFTER_SECONDS));
         }
         response.status(error.status).json({
           error: error.code,
-          ...(error.code === 'invalid_upstream_response' ? { type: 'invalid_request_error' } : {}),
+          ...(guardRejection ? { type: 'invalid_request_error' } : {}),
           message: error.code === 'approval_required'
             ? 'Owner approval is required'
-            : error.code === 'invalid_upstream_response'
+            : guardRejection
               ? 'The Vault blocked this provider response because it could not inspect it safely; it will not be retried.'
               : error.message,
           ...(error.code === 'approval_required' ? { operationId: error.message } : {}),
           ...(error.code === 'approval_required' && error.approvalContext ? { approvalContext: error.approvalContext } : {}),
-          ...(error.reason ? { reason: error.reason } : {}),
-          ...(error.code === 'invalid_upstream_response' ? { retryable: false } : {}),
+          ...(guardRejection && LocalVaultError.safeGuardReason(error.reason) ? { reason: error.reason } : {}),
+          ...(guardRejection ? { retryable: false } : {}),
           ...(retryable && error.status !== 499 ? { retryable: true } : {}),
         });
         return;

@@ -17,6 +17,19 @@ import type { TurnTimingProviderRequestSink } from '../agent/services/TurnTiming
 const console = globalThis.console;
 
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
+const SAFE_LOCAL_VAULT_REJECTION_REASONS = Object.freeze([
+  'response_uninspectable',
+  'upstream_echoed_credential',
+  'upstream_compressed',
+  'upstream_charset_unsupported',
+  'upstream_media_type_unsupported',
+  'upstream_not_json',
+]);
+
+function safeVaultRejectionReason(value: unknown): string | undefined {
+  return typeof value === 'string' && SAFE_LOCAL_VAULT_REJECTION_REASONS.includes(value) ? value : undefined;
+}
+
 const SAFE_REQUEST_HEADERS = Object.freeze([
   'accept',
   'anthropic-beta',
@@ -28,6 +41,11 @@ const SAFE_REQUEST_HEADERS = Object.freeze([
 const BLOCKED_RESPONSE_HEADERS = Object.freeze([
   'authorization',
   'connection',
+  'x-sulla-vault-error',
+  'x-sulla-vault-error-reason',
+  'x-sulla-call-id',
+  'x-sulla-bridge-call-id',
+  'x-should-retry',
   // Node fetch transparently decompresses the broker response body but keeps
   // the upstream content-encoding header. Forwarding it makes provider CLIs
   // try to decompress plain SSE bytes and terminate the stream.
@@ -249,7 +267,8 @@ export class ProviderCliBridgeResponsePolicy {
   code: string,
   extra: { message?: string; reason?: string; headers?: Record<string, string> } = {},
 ): void {
-  console.warn(`[ProviderCliBridge] denied ${ status } ${ code }${ extra.reason ? ` reason=${ extra.reason }` : '' }`);
+  const reason = code === 'invalid_request_error' ? safeVaultRejectionReason(extra.reason) : extra.reason;
+  console.warn(`[ProviderCliBridge] denied ${ status } ${ code }${ reason ? ` reason=${ reason }` : '' }`);
   if (response.headersSent) {
     response.destroy();
     return;
@@ -262,10 +281,10 @@ export class ProviderCliBridgeResponsePolicy {
   });
   const error = {
     type: code,
-    message: extra.message ?? (nonRetryableResponse
+    message: nonRetryableResponse
       ? 'The Vault blocked this provider response because it could not inspect it safely; it will not be retried.'
-      : `Provider bridge request denied (${ code }${ extra.reason ? `: ${ extra.reason }` : '' })`),
-    ...(extra.reason ? { reason: extra.reason } : {}),
+      : extra.message ?? `Provider bridge request denied (${ code }${ reason ? `: ${ reason }` : '' })`,
+    ...(reason ? { reason } : {}),
   };
   response.end(JSON.stringify(nonRetryableResponse
     ? { type: 'error', error, retryable: false }
@@ -321,8 +340,8 @@ export class ProviderCliBridgeFailurePolicy {
   if (value?.name === 'VaultBrokerError') {
     const status = typeof value.status === 'number' ? value.status : 0;
     const transient = value.retryable === true || TRANSIENT_BROKER_CODES.includes(String(value.code)) || status === 503 || status === 504;
-    if (value.code === 'invalid_upstream_response') {
-      return failure(false, ProviderCliBridgeFailurePolicy.safeToken(value.reason) ?? errorCode, 'invalid_request_error');
+    if (value.code === 'invalid_upstream_response' && value.retryable === false) {
+      return failure(false, safeVaultRejectionReason(value.reason), 'invalid_request_error');
     }
     return failure(transient, ProviderCliBridgeFailurePolicy.safeToken(value.reason) ?? errorCode);
   }
