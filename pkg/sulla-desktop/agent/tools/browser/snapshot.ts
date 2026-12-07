@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { BrowserContentRead } from './BrowserContentRead';
 import { BaseTool, ToolResponse } from '../base';
 import { wrapWithBlockingWarning } from './detect_blocking';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
@@ -23,12 +24,14 @@ export class GetPageSnapshotWorker extends BaseTool {
     if (!isBridgeResolved(result)) return result;
 
     const mode = input.mode || 'dehydrated';
+    const read = new BrowserContentRead(result.bridge, result.assetId);
     try {
       if (mode === 'dehydrated') {
         const title = await result.bridge.getPageTitle();
         const url = await result.bridge.getPageUrl();
         let dehydrated = await result.bridge.getDehydratedSnapshot();
         const projected = result.bridge.getCredentialFilledProjection();
+        if (read.changed()) return read.restricted();
         dehydrated ??= { tree: '', stats: {} };
         const stats = dehydrated.stats || {};
         const parts: string[] = [];
@@ -44,9 +47,10 @@ export class GetPageSnapshotWorker extends BaseTool {
 
       const title = await result.bridge.getPageTitle();
       const url = await result.bridge.getPageUrl();
-      let markdown = await result.bridge.getActionableMarkdown();
-      let readerContent = result.bridge.isCredentialContentRestricted() ? null : await result.bridge.getReaderContent();
-      let scrollInfo = await result.bridge.getScrollInfo();
+      const markdown = await result.bridge.getActionableMarkdown();
+      const readerContent = result.bridge.isCredentialContentRestricted() ? null : await result.bridge.getReaderContent();
+      const scrollInfo = await result.bridge.getScrollInfo();
+      if (read.changed()) return read.restricted();
       const projected = result.bridge.getCredentialFilledProjection();
       const parts: string[] = [];
       parts.push(`[asset: ${ result.assetId }]`);
@@ -81,6 +85,7 @@ export class GetPageSnapshotWorker extends BaseTool {
 
       return { successBoolean: !detection.blocked, responseString };
     } catch (error) {
+      if (read.changed() || result.bridge.getCredentialFilledProjection()) return read.restricted();
       return {
         successBoolean: false,
         responseString: `Error getting page snapshot: ${ (error as Error).message }`,

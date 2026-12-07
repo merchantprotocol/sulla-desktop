@@ -16,10 +16,18 @@ export class CredentialFilledBridgeGate {
 
   async readDocumentContent(read: () => Promise<unknown>): Promise<unknown> {
     if (this.isCredentialContentRestricted()) return undefined;
-    const generation = this.credentialGuard.getDocumentGeneration();
+    const stamp = this.contentReadStamp();
     const result = await read();
-    return this.isCredentialContentRestricted() ||
-      this.credentialGuard.getDocumentGeneration() !== generation ? undefined : result;
+    return this.isCredentialContentRestricted() || this.contentReadStamp() !== stamp ? undefined : result;
+  }
+
+  contentReadStamp(): string {
+    return `${ this.credentialGuard.getFillEpoch() }:${ this.credentialGuard.getDocumentGeneration() }`;
+  }
+
+  async releasedText(): Promise<string> {
+    const text = await this.readDocumentContent(() => this.credentialPage.releasedText());
+    return this.isCredentialContentRestricted() ? this.reducedMarkdown() : String(text ?? '');
   }
 
   isCredentialFillTainted(): boolean {
@@ -100,15 +108,16 @@ export class CredentialFilledBridgeGate {
 
   async getDehydratedSnapshot(execInPage: (code: string) => Promise<unknown>, maxTokens?: number): Promise<{ tree?: string; stats?: Record<string, unknown> } | null> {
     const options = maxTokens === undefined ? {} : { maxTokens };
-    const result = await this.readDocumentContent(() => execInPage(
+    const result = this.isCredentialFillTainted() ? null : await this.readDocumentContent(() => execInPage(
       `window.__sulla ? window.__sulla.dehydrate(${ JSON.stringify(options) }) : null`,
     ));
-    if (!this.isCredentialContentRestricted()) {
+    if (!this.isCredentialFillTainted()) {
       return result && typeof result === 'object' && !Array.isArray(result)
         ? result as { tree?: string; stats?: Record<string, unknown> }
         : null;
     }
 
+    const stamp = this.contentReadStamp();
     const controls = await this.credentialPage.controls();
     const lines: string[] = [];
     let tokens = 0;
@@ -119,6 +128,10 @@ export class CredentialFilledBridgeGate {
       tokens += cost;
       lines.push(line);
     }
+    const text = this.isCredentialContentRestricted() ? '' : await this.releasedText();
+    if (this.contentReadStamp() !== stamp) return null;
+    if (text) lines.push(text.slice(0, maxTokens === undefined ? 100_000 : Math.max(0, maxTokens - tokens) * 4));
+    tokens = Math.ceil(lines.join('\n').length / 4);
     return { tree: lines.join('\n'), stats: { tokens, interactiveCount: lines.length, textNodes: 0, depth: 0 } };
   }
 

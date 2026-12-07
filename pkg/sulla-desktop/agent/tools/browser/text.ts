@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { BrowserContentRead } from './BrowserContentRead';
 import { BaseTool, ToolResponse } from '../base';
 import { wrapWithBlockingWarning } from './detect_blocking';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
@@ -21,15 +22,9 @@ export class GetPageTextWorker extends BaseTool {
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state, undefined, this.executionContext));
     if (!isBridgeResolved(result)) return result;
 
+    const read = new BrowserContentRead(result.bridge, result.assetId);
     try {
-      if (result.bridge.isCredentialContentRestricted()) {
-        const text = await result.bridge.getPageText();
-        const page = result.bridge.getCredentialFilledProjection()!;
-        return {
-          successBoolean: true,
-          responseString: `[asset: ${ result.assetId }]\n# ${ page.title }\n**URL**: ${ page.url }\n\n${ text }`,
-        };
-      }
+      if (result.bridge.isCredentialContentRestricted()) return read.restricted();
       const title = await result.bridge.getPageTitle();
       const url = await result.bridge.getPageUrl();
 
@@ -43,6 +38,7 @@ export class GetPageTextWorker extends BaseTool {
       }
 
       if (!text.trim()) {
+        if (read.changed()) return read.restricted();
         const page = result.bridge.getCredentialFilledProjection() ?? { title, url };
         return {
           successBoolean: true,
@@ -51,16 +47,18 @@ export class GetPageTextWorker extends BaseTool {
       }
 
       const scrollInfo = await result.bridge.getScrollInfo();
-      const projected = result.bridge.getCredentialFilledProjection();
+      if (read.changed()) return read.restricted();
+      const page = result.bridge.getCredentialFilledProjection() ?? { title, url };
       const scrollNote = scrollInfo.moreBelow
         ? `\n\n---\nScroll: ${ scrollInfo.percent }% — more content below. Use browse_page(action: 'scroll_down') to continue.`
         : '';
 
-      const raw = `[asset: ${ result.assetId }]\n# ${ title }\n**URL**: ${ url }\n\n${ text }${ scrollNote }`;
-      const { responseString, detection } = wrapWithBlockingWarning(raw, text, url);
+      const raw = `[asset: ${ result.assetId }]\n# ${ page.title }\n**URL**: ${ page.url }\n\n${ text }${ scrollNote }`;
+      const { responseString, detection } = wrapWithBlockingWarning(raw, text, page.url);
 
       return { successBoolean: !detection.blocked, responseString };
     } catch (error) {
+      if (read.changed() || result.bridge.getCredentialFilledProjection()) return read.restricted();
       return {
         successBoolean: false,
         responseString: `Error getting page text: ${ (error as Error).message }`,

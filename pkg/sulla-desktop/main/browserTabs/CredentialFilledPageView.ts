@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import type { WebContents } from 'electron';
 
 const WORLD_ID = 7312; // Separate from the page, preload, and vault-fill worlds.
@@ -19,7 +20,7 @@ interface SafeControl {
 /** Reduced action view for credential-fill-tainted tabs. The DOM is untrusted, including its
  * stamped handles and labels. Never call a page-world serializer for this view. */
 export class CredentialFilledPageView {
-  constructor(private readonly webContents: WebContents) {}
+  constructor(private readonly webContents: WebContents, private readonly metadata = new WebsiteLoginMetadata()) {}
 
   async controls(scrollDirection?: 'up' | 'down'): Promise<SafeControl[]> {
     const result = await this.run('null', scrollDirection);
@@ -29,6 +30,27 @@ export class CredentialFilledPageView {
   async markdown(scrollDirection?: 'up' | 'down'): Promise<string> {
     const controls = await this.controls(scrollDirection);
     return controls.map(({ kind, handle, label }) => handle ? `- **${ handle }** "${ label }"` : `- ${ kind }: ${ label }`).join('\n');
+  }
+
+  /** No page-world serializers, link destinations, document titles or route headers. */
+  async releasedText(): Promise<string> {
+    try {
+      const result = await this.webContents.executeJavaScriptInIsolatedWorld(WORLD_ID, [{ code: `
+        (() => {
+          const route = location.pathname + location.search + location.hash;
+          let text = String(document.body?.innerText || '').slice(0, 100000);
+          for (const part of [location.href, route, location.pathname]) {
+            if (part.length > 1) text = text.split(part).join(location.origin);
+          }
+          return text;
+        })()
+      ` }], false);
+      if (typeof result !== 'string') return '';
+      // This is visible body text rather than markup. Absolute URLs printed as text
+      // are still URLs: project them to origins, never preserve link paths.
+      return result.replace(/(?:https?:)?\/\/[^\s<>"']+/gi, value =>
+        this.metadata.safeFilledDocumentUrl(value.startsWith('//') ? `https:${ value }` : value));
+    } catch { return ''; }
   }
 
   async click(handle: string): Promise<boolean> {
