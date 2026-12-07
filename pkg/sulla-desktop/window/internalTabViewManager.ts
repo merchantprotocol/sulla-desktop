@@ -15,7 +15,7 @@ import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
 
 type HostLayoutListener = (bounds: Electron.Rectangle | null, raised: boolean) => void;
 
-interface InternalTabView { view: WebContentsView; owner: Electron.BrowserWindow; bounds: Electron.Rectangle; visible: boolean; crashed: boolean; transferring: boolean; running?: boolean; activity?: ChatTabActivitySnapshot; activityForwarded: boolean; bootUrl: string; decisionUrl?: string; descriptor?: unknown }
+interface InternalTabView { view: WebContentsView; owner: Electron.BrowserWindow; bounds: Electron.Rectangle; visible: boolean; crashed: boolean; transferring: boolean; running?: boolean; activity?: ChatTabActivitySnapshot; activityForwarded: boolean; decisionUrl?: string; descriptor?: unknown }
 
 /** Owns one isolated Electron renderer for each mounted internal tab. */
 export class InternalTabViewManager {
@@ -48,7 +48,6 @@ export class InternalTabViewManager {
         crashed:           false,
         transferring:      false,
         activityForwarded: false,
-        bootUrl:            url,
         decisionUrl:        this.isDecisionTabDescriptor(descriptor) ? url : undefined,
         descriptor,
       };
@@ -77,14 +76,6 @@ export class InternalTabViewManager {
     }
     tab.bounds = bounds;
     if (descriptor !== undefined) this.updateDescriptor(tab, descriptor);
-    // Only the trusted shell's activation path may enroll a tab that began in
-    // Welcome (or another non-decision mode). Renderer descriptor updates
-    // remain revocation-only. Reuse the original boot URL, and only when the
-    // live main frame is still that same document.
-    if (!tab.decisionUrl && this.isDecisionTabDescriptor(descriptor)
-        && sameDocumentIgnoringFragment(tab.bootUrl, tab.view.webContents.mainFrame?.url)) {
-      tab.decisionUrl = tab.bootUrl;
-    }
     this.selectedTabIds.set(owner.id, tabId);
     if (tab.crashed) return;
     tab.visible = true;

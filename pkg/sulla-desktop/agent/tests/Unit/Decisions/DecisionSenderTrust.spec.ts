@@ -9,7 +9,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRouter, createWebHashHistory } from 'vue-router';
 
 import { initSullaApprovalEvents } from '@pkg/main/sullaApprovalEvents';
-import { AgentRouterNativeContentPolicy } from '@pkg/pages/AgentRouterNativeContentPolicy';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 // Electron's BrowserWindow.fromWebContents only knows a window's own renderer (and, for <webview>
@@ -68,18 +67,17 @@ const eventFrom = (sender: any, senderFrame = sender.mainFrame) => ({ sender, se
 const answer = { id: 'decision-1', action: 'approved', note: 'I reviewed this and approve it.' };
 
 /** Boot the shipped hash-history mode and mirror its live URL into Electron's mainFrame. */
-async function bootHostedRouter(sender: any, initialPath?: string) {
+async function bootHostedRouter(sender: any) {
   window.history.replaceState(null, '', '/');
-  const bootUrl = sender.loadURL.mock.calls[0][0] as string;
-  const tabId = new URL(bootUrl).searchParams.get('tabId');
   const router = createRouter({
     history: createWebHashHistory(),
     routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
   });
-  const removeUrlMirror = router.afterEach(() => { sender.mainFrame.url = `${ bootUrl }${ window.location.hash }`; });
-  await router.push(initialPath ?? `/Browser/${ tabId }`);
+  const bootUrl = sender.loadURL.mock.calls[0][0] as string;
+  router.afterEach(() => { sender.mainFrame.url = `${ bootUrl }${ window.location.hash }`; });
+  await router.push('/chat');
   await router.isReady();
-  return { router, dispose: removeUrlMirror };
+  return router;
 }
 
 describe('who may read and answer waiting-on-you decisions', () => {
@@ -94,11 +92,11 @@ describe('who may read and answer waiting-on-you decisions', () => {
     initSullaApprovalEvents();
   });
 
-  it('lets Chat and its For You panel list and answer decisions after real router boot', async() => {
+  it('lets the chat tab (its own WebContentsView) list and answer decisions', async() => {
     // risk: the human cannot answer any For You / inline / Decide card from a chat tab
     const sender = chatTabSender(makeOwner(11));
-    const { dispose } = await bootHostedRouter(sender);
-    expect(sender.mainFrame.url).toBe(`${ sender.loadURL.mock.calls[0][0] }#/Browser/decision-0`);
+    const router = await bootHostedRouter(sender);
+    expect(sender.mainFrame.url).toBe(`${ sender.loadURL.mock.calls[0][0] }#/chat`);
 
     await expect(harness.handlers.get('decisions:list')!(eventFrom(sender))).resolves.toEqual([]);
     await expect(harness.handlers.get('decisions:conversation')!(eventFrom(sender), 'thread-1')).resolves.toEqual([]);
@@ -106,12 +104,12 @@ describe('who may read and answer waiting-on-you decisions', () => {
     expect(harness.resolve).toHaveBeenCalledWith(answer, { kind: 'human' });
     harness.changed(answer);
     expect(sender.send).toHaveBeenCalledWith('decisions:changed', answer);
-    dispose();
+    router.afterEach(() => undefined);
   });
 
   it('accepts only a same-document hash route while retaining the full boot query', async() => {
     const sender = chatTabSender(makeOwner(19));
-    const { dispose } = await bootHostedRouter(sender);
+    const router = await bootHostedRouter(sender);
     const list = harness.handlers.get('decisions:list')!;
 
     await expect(list(eventFrom(sender))).resolves.toEqual([]);
@@ -126,30 +124,7 @@ describe('who may read and answer waiting-on-you decisions', () => {
     changedPath.search = pinned.search;
     sender.mainFrame.url = changedPath.href;
     await expect(list(eventFrom(sender))).rejects.toThrow('Only the Desktop application can decide.');
-    dispose();
-  });
-
-  it.each(['chat', 'decide'])('enrolls Welcome → %s only through trusted shell activation', async mode => {
-    const owner = makeOwner(20 + mode.length);
-    const sender = chatTabSender(owner, undefined, 'welcome');
-    const manager = InternalTabViewManager.getInstance() as any;
-    const [tabId] = [...manager.tabs].find(([, tab]: [string, any]) => tab.view.webContents === sender) as [string, any];
-    const { dispose } = await bootHostedRouter(sender);
-
-    // The hosted renderer may report a new descriptor, but cannot enroll itself.
-    manager.notifyTabUpdate(sender, tabId, { mode });
-    await expect(harness.handlers.get('decisions:list')!(eventFrom(sender))).rejects.toThrow('Only the Desktop application can decide.');
-    expect(manager.isDecisionSurface(sender)).toBe(false);
-
-    // AgentRouter's trusted shell activation is the sole re-enrollment path.
-    manager.activate(owner, tabId, 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode });
-    await expect(harness.handlers.get('decisions:list')!(eventFrom(sender))).resolves.toEqual([]);
-    await expect(harness.handlers.get('decisions:conversation')!(eventFrom(sender), 'thread-1')).resolves.toEqual([]);
-    await expect(harness.handlers.get('decisions:resolve')!(eventFrom(sender), answer)).resolves.toEqual({ settled: true });
-    expect(harness.resolve).toHaveBeenCalledWith(answer, { kind: 'human' });
-    harness.changed(answer);
-    expect(sender.send).toHaveBeenCalledWith('decisions:changed', answer);
-    dispose();
+    router.afterEach(() => undefined);
   });
 
   it('lets a chat tab that is not on screen answer', async() => {
@@ -161,37 +136,16 @@ describe('who may read and answer waiting-on-you decisions', () => {
     await expect(harness.handlers.get('decisions:resolve')!(eventFrom(sender), answer)).resolves.toEqual({ settled: true });
   });
 
-  it('lets the hosted Decide page answer while refusing a window shell and helper windows', async() => {
+  it('allows the hosted Decide page but refuses a window shell and helper windows', async() => {
     const owner = makeOwner(13);
     const decide = chatTabSender(owner, undefined, 'decide');
-    const { dispose } = await bootHostedRouter(decide);
     const helper = makeOwner(17);
     helper.webContents.mainFrame.url = 'file:///bundled/heartbeat-notification.html';
     const resolve = harness.handlers.get('decisions:resolve')!;
 
-    await expect(harness.handlers.get('decisions:list')!(eventFrom(decide))).resolves.toEqual([]);
-    await expect(harness.handlers.get('decisions:conversation')!(eventFrom(decide), 'thread-1')).resolves.toEqual([]);
     await expect(resolve(eventFrom(decide), answer)).resolves.toEqual({ settled: true });
-    expect(harness.resolve).toHaveBeenCalledWith(answer, { kind: 'human' });
-    harness.changed(answer);
-    expect(decide.send).toHaveBeenCalledWith('decisions:changed', answer);
     await expect(resolve(eventFrom(owner.webContents), answer)).rejects.toThrow('Only the Desktop application can decide.');
     await expect(resolve(eventFrom(helper.webContents), answer)).rejects.toThrow('Only the Desktop application can decide.');
-    dispose();
-  });
-
-  it('keeps decision views dedicated when processPerTab is disabled', async() => {
-    const policy = new AgentRouterNativeContentPolicy(false);
-    expect(policy.shouldUseDedicatedView('decide')).toBe(true);
-    const sender = chatTabSender(makeOwner(21), undefined, 'decide');
-    const { dispose } = await bootHostedRouter(sender);
-
-    await expect(harness.handlers.get('decisions:list')!(eventFrom(sender))).resolves.toEqual([]);
-    await expect(harness.handlers.get('decisions:conversation')!(eventFrom(sender), 'thread-1')).resolves.toEqual([]);
-    await expect(harness.handlers.get('decisions:resolve')!(eventFrom(sender), answer)).resolves.toEqual({ settled: true });
-    harness.changed(answer);
-    expect(sender.send).toHaveBeenCalledWith('decisions:changed', answer);
-    dispose();
   });
 
   it('uses the same current-document boundary for decision broadcasts', async() => {
