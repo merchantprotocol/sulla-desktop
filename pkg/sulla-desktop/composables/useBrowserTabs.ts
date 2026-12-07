@@ -62,6 +62,8 @@ export interface BrowserTab {
   recipeAppSlug?: string;
   /** Studio sidebar page a Workflows / Use Cases tab is showing. */
   studioSection?: StudioSection;
+  /** One-shot Conversations subview requested before a background tab is mounted. */
+  initialSubview?: 'secretary';
   /** Section a Preferences or Docker tab should show next. The tab clears it once it has navigated. */
   section?: string;
   /** Name the user gave the tab; shown instead of the page title, which keeps changing. */

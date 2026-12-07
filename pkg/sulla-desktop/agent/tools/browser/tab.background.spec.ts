@@ -377,8 +377,9 @@ describe('browser tools without an assetId act on the caller\'s own tab', () => 
   it('never falls back onto any tab another caller opened, not just its latest', async() => {
     // risk: agent B drives agent A's logged-in session through A's older active tab
     const a = new AgentProbe('agent-a');
-    await a.openTab('x', true);
-    await a.openTab('y', false);
+    await a.openTab('x', false);
+    tabRegistry.setActive('x'); // Explicitly model the human selecting A's tab.
+    await a.openTab('y', true); // Even active:true from the agent cannot move that selection.
     expect(tabRegistry.getActiveAssetId()).toBe('x');
     tabRegistry.close('human');
     const b = new AgentProbe('agent-b');
@@ -493,15 +494,17 @@ describe('browser registry access is caller-scoped', () => {
     expect(activations()).toHaveLength(0);
   });
 
-  it('allows its own tab to be read, fuzzy-resolved, navigated, activated, and closed', async() => {
+  it('allows its own tab to be read, fuzzy-resolved, navigated, and closed without changing human selection', async() => {
     // risk: an over-restrictive policy breaks normal browser work
     const { a } = await openFixtureTabs();
+    tabRegistry.setActive('human-bank-tab'); // The human selects a separate tab before agent actions.
+    const selectedByHuman = tabRegistry.getActiveAssetId();
     expect((await a.readTab('Agent A Private')).successBoolean).toBe(true);
     expect((await a.clickTab('Agent A Private')).successBoolean).toBe(true);
     await a.openTab('agent-a-private', true, 'https://agent-a.test/updated');
     expect(tabRegistry.get('agent-a-private')?.url).toBe('https://agent-a.test/updated');
-    expect(tabRegistry.getActiveAssetId()).toBe('agent-a-private');
-    expect(activations()).toHaveLength(1);
+    expect(tabRegistry.getActiveAssetId()).toBe(selectedByHuman);
+    expect(activations()).toHaveLength(0);
     await a.closeTab('agent-a-private');
     expect(tabRegistry.get('agent-a-private')).toBeNull();
   });

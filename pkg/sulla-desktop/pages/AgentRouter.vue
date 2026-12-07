@@ -600,20 +600,15 @@ function onAgentCommand(_event: any, args: any) {
     break;
   }
   case 'new-secretary-tab': {
-    const tab = createTab('about:blank', { mode: 'conversations' });
+    const tab = createTab('about:blank', { mode: 'conversations', initialSubview: 'secretary' });
 
     router.push(`/Browser/${ tab.id }`);
-    // Show Secretary inside Conversations, but don't start listening.
-    setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', { detail: { tabId: tab.id, start: false } })), 80);
     break;
   }
   case 'start-secretary': {
     // Legacy agent command: expose Secretary without selecting it or starting
     // the microphone. The human chooses the tab and presses START.
-    const targetTab = createTab('about:blank', { mode: 'conversations' });
-    setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', {
-      detail: { tabId: targetTab.id, start: false },
-    })), 80);
+    createTab('about:blank', { mode: 'conversations', initialSubview: 'secretary' });
     break;
   }
   case 'stop-secretary': {
@@ -641,10 +636,10 @@ function onAgentCommand(_event: any, args: any) {
         : undefined;
       const studioSection = isStudioSection(args.studioSection) ? args.studioSection : undefined;
       const section = typeof args.section === 'string' ? args.section : undefined;
-      const backgroundTab = createTab('about:blank', { mode: mode || 'welcome', filesNavigation, studioSection, section });
-      if (requestedMode === 'secretary') {
-        setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', { detail: { tabId: backgroundTab.id, start: false } })), 80);
-      }
+      createTab('about:blank', {
+        mode: mode || 'welcome', filesNavigation, studioSection, section,
+        initialSubview: requestedMode === 'secretary' ? 'secretary' : undefined,
+      });
       break;
     }
     // My Account moved into Preferences › Account & Cloud.
@@ -670,10 +665,12 @@ function onAgentCommand(_event: any, args: any) {
       ? { fileId: args.fileId, path: args.path, section: args.section, collectionId: args.collectionId }
       : undefined;
     const studioSection = isStudioSection(args.studioSection) ? args.studioSection : undefined;
-    const tab = createTab('about:blank', { mode: mode || 'welcome', filesNavigation, studioSection });
+    const tab = createTab('about:blank', {
+      mode: mode || 'welcome', filesNavigation, studioSection,
+      initialSubview: requestedMode === 'secretary' ? 'secretary' : undefined,
+    });
 
     router.push(`/Browser/${ tab.id }`);
-    if (requestedMode === 'secretary') setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', { detail: { tabId: tab.id, start: false } })), 80);
     break;
   }
   case 'open-files-item': {

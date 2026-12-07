@@ -22,12 +22,15 @@ vi.mock('electron', () => {
     WebContentsView: vi.fn(),
   };
 });
+vi.mock('@pkg/window', async importOriginal => {
+  const actual = await importOriginal<typeof import('@pkg/window')>();
+  return { ...actual, openUrlInApp: vi.fn() };
+});
 
 import { BrowserTabCdpIpc } from '../main/startup/BrowserTabCdpIpc';
 import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } from '../main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
-import { markSyntheticInput } from '../main/browserTabs/syntheticInput';
 import { TabCaller } from '../main/browserTabs/TabCaller';
 import { tabRegistry } from '../main/browserTabs/TabRegistry';
 import { ChromeApiService } from '../main/chromeApi/ChromeApiService';
@@ -35,6 +38,7 @@ import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
 import { WindowOverlayLayers } from './WindowOverlayLayers';
+import { openUrlInApp } from '@pkg/window';
 
 const ownerWindow = (id: number) => ({
   id,
@@ -46,8 +50,9 @@ const ownerWindow = (id: number) => ({
   contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
 });
 
-const fakePopupWindow = () => {
+const fakePopupWindow = (onFocus: () => void = () => {}) => {
   let focused = false;
+  const markFocused = () => { focused = true; onFocus(); };
   const contents = Object.assign(new EventEmitter(), {
     setWindowOpenHandler: vi.fn(),
     isDestroyed: vi.fn(() => false),
@@ -56,9 +61,9 @@ const fakePopupWindow = () => {
     webContents: contents,
     isDestroyed: vi.fn(() => false),
     isFocused: vi.fn(() => focused),
-    setFocused: vi.fn((value: boolean) => { focused = value; }),
-    show: vi.fn(() => { focused = true; }),
-    focus: vi.fn(() => { focused = true; }),
+    show: vi.fn(markFocused),
+    focus: vi.fn(markFocused),
+    destroy: vi.fn(),
     close: vi.fn(),
   }) as unknown as Electron.BrowserWindow;
   return { contents, window };
@@ -797,140 +802,103 @@ describe('foreground authority for visible browser tabs', () => {
     return { manager, owner, nextView, cleanup };
   }
 
-  it('keeps page-initiated new tabs in the opener window and honors Chromium background disposition', () => {
+  it('always routes page opens from agent-owned tabs to background tabs, regardless of gesture or disposition', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
-      const { edge, webContents, openNewTab } = nextView();
+      const { edge, openNewTab, openPopup } = nextView();
       const caller = new TabCaller('background-worker');
       const { assetId } = tabRegistry.open({ assetId: 'page-open-tab', url: 'https://example.test', ownerWindow: owner, caller });
 
-      // A featureless window.open may be reported as `new-window`; it is still
-      // a background tab request, not a native popup.
-      expect(openNewTab('new-window')).toEqual({ action: 'deny' });
-      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://target.example.test/', active: false,
-      });
+      nextView();
+      const humanTab = tabRegistry.open({ assetId: 'another-human-tab', url: 'https://human.example.test/', origin: 'user', ownerWindow: owner });
+      manager.setFocusedTab(humanTab.assetId, undefined, undefined, owner);
 
+      // _blank and featureless window.open requests remain background tabs,
+      // even while a human-owned tab is selected in the same shell.
       expect(openNewTab('foreground-tab')).toEqual({ action: 'deny' });
-      expect(owner.webContents.send).toHaveBeenCalledWith('agent-command', {
+      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
         command: 'open-url', url: 'https://target.example.test/', active: false,
       });
-
-      manager.setFocusedTab('another-tab', undefined, undefined, owner);
-      edge.emit('input-event', {}, { type: 'mouseDown' });
-      openNewTab('foreground-tab');
+      expect(openNewTab('background-tab')).toEqual({ action: 'deny' });
       expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
         command: 'open-url', url: 'https://target.example.test/', active: false,
       });
 
-      manager.setFocusedTab(assetId, undefined, undefined, owner);
-      owner.isFocused.mockReturnValue(false);
-      edge.emit('input-event', {}, { type: 'mouseDown' });
-      openNewTab('foreground-tab');
+      expect(openPopup()).toEqual({ action: 'deny' });
       expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://target.example.test/', active: false,
-      });
-      owner.isFocused.mockReturnValue(true);
-
-      edge.emit('input-event', {}, { type: 'mouseDown' });
-      openNewTab('background-tab');
-      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://target.example.test/', active: false,
+        command: 'open-url', url: 'https://login.example.test/', active: false,
       });
 
-      edge.emit('input-event', {}, { type: 'mouseDown' });
-      openNewTab('foreground-tab');
+      // A fresh native key event cannot turn a feature popup into a native
+      // window or restore window.opener access from an agent-owned page.
+      edge.emit('input-event', {}, { type: 'keyDown' });
+      expect(openPopup()).toEqual({ action: 'deny' });
       expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://target.example.test/', active: true,
+        command: 'open-url', url: 'https://login.example.test/', active: false,
       });
-      openNewTab('foreground-tab');
-      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://target.example.test/', active: false,
-      });
-      expect(webContents.isDestroyed()).toBe(false);
+      expect(manager.getFocusedTab(owner)).toBe(humanTab.assetId);
+      expect(tabRegistry.get(assetId)?.origin).toBe('agent');
     } finally {
       cleanup();
     }
   });
 
-  it('creates popups hidden and closes them unless a fresh native gesture authorized the immediate opener', () => {
+  it('preserves base new-tab, OAuth popup, and nested popup behavior for human-owned tabs', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
-      const { openPopup, webContents, edge } = nextView();
-      const caller = new TabCaller('background-worker');
-      const { assetId } = tabRegistry.open({ assetId: 'popup-tab', url: 'https://example.test', ownerWindow: owner, caller });
+      const { edge, openNewTab, openPopup } = nextView();
+      const humanTab = tabRegistry.open({ assetId: 'human-popup-tab', url: 'https://example.test', origin: 'user', ownerWindow: owner });
+      manager.setFocusedTab(humanTab.assetId, undefined, undefined, owner);
 
-      expect(manager.getFocusedTab(owner)).toBeNull();
-      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { show: false } });
-      const unattended = fakePopupWindow();
-      edge.emit('did-create-window', unattended.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
-      expect(unattended.window.close).toHaveBeenCalledOnce();
+      vi.mocked(openUrlInApp).mockClear();
+      expect(openNewTab('foreground-tab')).toEqual({ action: 'deny' });
+      expect(openUrlInApp).toHaveBeenCalledWith('https://target.example.test/');
 
-      tabRegistry.setActive(assetId);
-      manager.setFocusedTab(assetId, undefined, undefined, owner);
-      edge.emit('input-event', {}, { type: 'mouseDown' });
-      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { show: false } });
-      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { show: false } });
-      const popup = fakePopupWindow();
+      expect(openPopup()).toMatchObject({
+        action: 'allow', outlivesOpener: false,
+        overrideBrowserWindowOptions: { autoHideMenuBar: true },
+      });
+      const popup = fakePopupWindow(() => owner.isFocused.mockReturnValue(false));
       edge.emit('did-create-window', popup.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
-      popup.contents.emit('ready-to-show');
-      expect(popup.window.show).toHaveBeenCalledOnce();
+      popup.window.emit('ready-to-show');
       expect(popup.window.focus).toHaveBeenCalledOnce();
-      const repeatedGesturePopup = fakePopupWindow();
-      edge.emit('did-create-window', repeatedGesturePopup.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
-      expect(repeatedGesturePopup.window.close).toHaveBeenCalledOnce();
+      // The native popup now owns focus. Nested login windows still follow the
+      // base path and are not re-authorized against the shell's focus state.
+      expect(owner.isFocused()).toBe(false);
 
-      edge.emit('input-event', {}, { type: 'mouseDown' });
-      expect(openPopup()).toMatchObject({ action: 'allow' });
-      manager.setFocusedTab('another-tab', undefined, undefined, owner);
-      const movedAway = fakePopupWindow();
-      edge.emit('did-create-window', movedAway.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
-      expect(movedAway.window.close).toHaveBeenCalledOnce();
-
-      markSyntheticInput(webContents);
-      expect(openPopup()).toMatchObject({ action: 'allow', overrideBrowserWindowOptions: { show: false } });
-      const synthetic = fakePopupWindow();
-      edge.emit('did-create-window', synthetic.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
-      expect(synthetic.window.close).toHaveBeenCalledOnce();
+      const nestedHandler = popup.contents.setWindowOpenHandler.mock.calls[0][0];
+      expect(nestedHandler({
+        url: 'https://accounts.example.test/', disposition: 'new-window', features: 'width=400,height=500',
+      } as Electron.HandlerDetails)).toMatchObject({ action: 'allow', outlivesOpener: false });
+      const nested = fakePopupWindow();
+      popup.contents.emit('did-create-window', nested.window, { url: 'https://accounts.example.test/', features: 'width=400,height=500' });
+      nested.window.emit('ready-to-show');
+      expect(nested.window.focus).toHaveBeenCalledOnce();
     } finally {
       cleanup();
     }
   });
 
-  it('allows a focused nested sign-in popup only from its own fresh gesture', () => {
+  it('keeps agent-owned page opens background when the caller selected a cloned tab', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
-      const { edge, webContents, openPopup } = nextView();
-      const caller = new TabCaller('background-worker');
-      const { assetId } = tabRegistry.open({ assetId: 'nested-popup-tab', url: 'https://example.test', ownerWindow: owner, caller });
-      tabRegistry.setActive(assetId);
-      manager.setFocusedTab(assetId, undefined, undefined, owner);
-      edge.emit('input-event', {}, { type: 'mouseDown' });
-      expect(openPopup()).toMatchObject({ action: 'allow' });
-
-      const first = fakePopupWindow();
-      edge.emit('did-create-window', first.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
-      first.contents.emit('ready-to-show');
-      expect(first.window.focus).toHaveBeenCalledOnce();
-
-      first.contents.emit('input-event', {}, { type: 'mouseDown' });
-      const nestedHandler = first.contents.setWindowOpenHandler.mock.calls[0][0];
-      expect(nestedHandler({ url: 'https://accounts.example.test/', disposition: 'new-window', features: 'width=400,height=500' } as Electron.HandlerDetails)).toMatchObject({
-        action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { show: false },
+      nextView();
+      const selectedUserTab = tabRegistry.open({
+        assetId: 'selected-human-tab', url: 'https://human.example.test/', origin: 'user', ownerWindow: owner,
       });
-      const nested = fakePopupWindow();
-      first.contents.emit('did-create-window', nested.window, { url: 'https://accounts.example.test/', features: 'width=400,height=500' });
-      nested.contents.emit('ready-to-show');
-      expect(nested.window.show).toHaveBeenCalledOnce();
-      expect(nested.window.focus).toHaveBeenCalledOnce();
+      manager.setFocusedTab(selectedUserTab.assetId, undefined, undefined, owner);
 
-      first.window.setFocused(false);
-      first.contents.emit('input-event', {}, { type: 'mouseDown' });
-      const hiddenHandler = first.contents.setWindowOpenHandler.mock.calls[0][0];
-      expect(hiddenHandler({ url: 'https://accounts.example.test/', disposition: 'new-window', features: 'width=400,height=500' } as Electron.HandlerDetails)).toMatchObject({ action: 'allow' });
-      const hidden = fakePopupWindow();
-      first.contents.emit('did-create-window', hidden.window, { url: 'https://accounts.example.test/', features: 'width=400,height=500' });
-      expect(hidden.window.close).toHaveBeenCalledOnce();
+      const { openNewTab } = nextView();
+      const clone = tabRegistry.open({
+        assetId: selectedUserTab.assetId, url: 'https://agent.example.test/', ownerWindow: owner, caller: new TabCaller('clone-worker'),
+      });
+      expect(clone.assetId).not.toBe(selectedUserTab.assetId);
+      expect(clone.origin).toBe('agent');
+      expect(openNewTab('foreground-tab')).toEqual({ action: 'deny' });
+      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
+        command: 'open-url', url: 'https://target.example.test/', active: false,
+      });
+      expect(manager.getFocusedTab(owner)).toBe(selectedUserTab.assetId);
     } finally {
       cleanup();
     }

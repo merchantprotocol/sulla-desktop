@@ -14,12 +14,12 @@ import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmu
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { BrowserPermissionPolicy, SitePermissionStore, originOf } from '@pkg/main/browserTabs/browserPermissions';
 import { BROWSER_SESSION_PARTITION, getBrowserSession } from '@pkg/main/browserTabs/browserSession';
-import { consumeRecentNativeUserGesture, isRecentSyntheticInput, markNativeUserGesture } from '@pkg/main/browserTabs/syntheticInput';
+import { isRecentSyntheticInput } from '@pkg/main/browserTabs/syntheticInput';
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
 import { safeSend } from '@pkg/utils/safeSend';
 import { usesContainerVaultAuthority } from '@pkg/vault-broker';
-import { getWindow, windowMapping } from '@pkg/window';
+import { getWindow, openUrlInApp, windowMapping } from '@pkg/window';
 import { buildContextMenuInjection } from '@pkg/window/browserContextMenu';
 import { BrowserLoginVault } from '@pkg/window/browserLoginVault';
 import { WindowOverlayLayers } from '@pkg/window/WindowOverlayLayers';
@@ -1529,36 +1529,23 @@ export class BrowserTabViewManager {
   }
 
   /**
-   * Window-open policy shared by browser tabs and any popup they spawn.
-   *
-   * `target="_blank"` links and plain `window.open(url)` calls become Sulla
-   * tabs — that is what the user expects from the embedded browser.
-   *
-   * Sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
-   * `new-window`) must stay real popups. Denying them makes `window.open()`
-   * return `null`, which silently breaks every popup-based federated login:
-   * Google Identity Services logs "Failed to open popup window", then the
-   * `display=popup` / `redirect_uri=gis_transform` URL we re-opened as a tab
-   * has no opener to postMessage the credential back to, so accounts.google.com
-   * bounces through /restart → /signin/oauth → /accountchooser forever.
+   * Human-owned tabs keep the base browser policy: real OAuth popups remain
+   * native windows, while ordinary new-tab requests use the app's normal tab
+   * routing. An agent-owned tab can never create a native window or foreground
+   * UI; its requested URL is instead opened in the same shell as a background tab.
    */
-  private buildWindowOpenHandler(
-    sourceContents: Electron.WebContents,
-    sourceTabId: string,
-    ownerForPopup: () => Electron.BrowserWindow | null,
-    popupAuthorizations: boolean[],
-    openerIsHuman: () => boolean,
-  ) {
+  private buildWindowOpenHandler(sourceTabId?: string, ownerForPopup?: () => Electron.BrowserWindow | null) {
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
+      if (sourceTabId && tabRegistry.get(sourceTabId)?.origin === 'agent') {
+        this.openPageUrlInOwner(ownerForPopup?.() ?? null, details.url, false);
+        return { action: 'deny' };
+      }
+
       if (this.isPopupRequest(details)) {
-        const recentGesture = consumeRecentNativeUserGesture(sourceContents);
-        const nativeGesture = recentGesture && !isRecentSyntheticInput(sourceContents);
-        popupAuthorizations.push(nativeGesture && openerIsHuman());
         return {
           action:                        'allow',
           outlivesOpener:                false,
           overrideBrowserWindowOptions:  {
-            show:             false,
             autoHideMenuBar: true,
             // Deliberately no width/height here — Electron already derives
             // those from `details.features`, and hardcoding them would
@@ -1574,10 +1561,7 @@ export class BrowserTabViewManager {
         };
       }
 
-      const recentGesture = consumeRecentNativeUserGesture(sourceContents);
-      const nativeGesture = recentGesture && !isRecentSyntheticInput(sourceContents);
-      const foreground = nativeGesture && openerIsHuman() && details.disposition !== 'background-tab';
-      this.openPageUrlInOwner(ownerForPopup(), details.url, foreground);
+      openUrlInApp(details.url);
 
       return { action: 'deny' };
     };
@@ -1596,12 +1580,11 @@ export class BrowserTabViewManager {
   /**
    * True when the page asked for a popup window rather than a new tab.
    *
-   * Featureless `window.open` and target=_blank are tab requests even when
-   * Chromium reports `new-window`; only a request carrying window features
-   * should create a native popup.
+   * Restore the browser's established policy for human tabs: Chromium's
+   * `new-window` disposition is a popup even if no feature string is present.
    */
   private isPopupRequest(details: Electron.HandlerDetails): boolean {
-    if (!details.features?.trim()) return false;
+    if (details.disposition !== 'new-window' && !details.features) return false;
 
     // Only real web content gets a native window; never javascript:, file:,
     // data: or app:// URLs, which would escape the browser sandbox.
@@ -1624,34 +1607,25 @@ export class BrowserTabViewManager {
     url: string,
     sourceTabId: string,
     ownerForPopup: () => Electron.BrowserWindow | null,
-    authorized: boolean,
-    openerIsHuman: () => boolean,
   ): void {
     console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
-    const nestedAuthorizations: boolean[] = [];
-    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(popup.webContents, sourceTabId, ownerForPopup, nestedAuthorizations, openerIsHuman));
-    popup.webContents.on('input-event', (_event, input) => {
-      if (input.type === 'mouseDown' || input.type === 'rawKeyDown' || input.type === 'keyDown') {
-        markNativeUserGesture(popup.webContents);
-      }
-    });
+    if (tabRegistry.get(sourceTabId)?.origin === 'agent') {
+      popup.destroy();
+      return;
+    }
+
+    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(sourceTabId, ownerForPopup));
     popup.webContents.on('did-create-window', (nested, details) => {
-      const immediateOpenerIsHuman = () => {
-        const owner = ownerForPopup();
-        return !!owner && !owner.isDestroyed() && !popup.isDestroyed() && popup.isFocused();
-      };
-      this.configurePopupWindow(nested, details.url, sourceTabId, ownerForPopup, nestedAuthorizations.shift() === true, immediateOpenerIsHuman);
+      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, sourceTabId, ownerForPopup);
     });
 
     popup.webContents.on('console-message', (event) => {
       console.log(`[BrowserTabView:popup@${ event.lineNumber }] [${ event.level }] ${ event.message }`);
     });
 
-    let closing = false;
     const closePopup = () => {
-      if (!closing && !popup.isDestroyed()) {
-        closing = true;
+      if (!popup.isDestroyed()) {
         popup.close();
       }
     };
@@ -1664,40 +1638,27 @@ export class BrowserTabViewManager {
     };
     bindOwnerClose();
 
-    const closeUnlessAuthorized = () => {
-      if (!authorized || !openerIsHuman()) closePopup();
-    };
-    closeUnlessAuthorized();
-
-    popup.once('ready-to-show', () => {
-      if (!authorized || closing || popup.isDestroyed() || !openerIsHuman()) {
-        closePopup();
-        return;
-      }
-      popup.show();
-      popup.focus();
-    });
+    popup.once('ready-to-show', () => popup.focus());
   }
 
   private attachListeners(tabId: string, view: WebContentsView): void {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    // Each page open is tied to its immediate opener and consumes at most one
-    // recent native gesture. Background dispositions and non-focused openers
-    // stay in this owner window without taking the human's foreground.
-    const popupAuthorizations: boolean[] = [];
-    const openerIsHuman = () => {
+    const openWindow = this.buildWindowOpenHandler(tabId, currentOwner);
+    wc.setWindowOpenHandler(details => {
+      if (tabRegistry.get(tabId)?.origin === 'agent') return openWindow(details);
       const owner = currentOwner();
-      return !!owner && !owner.isDestroyed() && owner.isFocused() && this.focusedFor(owner) === tabId;
-    };
-    wc.setWindowOpenHandler(this.buildWindowOpenHandler(wc, tabId, currentOwner, popupAuthorizations, openerIsHuman));
+      if (!owner || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc)) return { action: 'deny' };
+      return openWindow(details);
+    });
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
     // session/handlers the tab views use so nested popups behave too.
     wc.on('did-create-window', (popup, details) => {
-      this.configurePopupWindow(popup, details.url, tabId, currentOwner, popupAuthorizations.shift() === true, openerIsHuman);
+      const owner = currentOwner();
+      if (owner) this.configurePopupWindow(popup, details.url, tabId, currentOwner);
     });
 
     const sendState = () => {
@@ -1753,7 +1714,6 @@ export class BrowserTabViewManager {
       if (input.type !== 'mouseDown' && input.type !== 'rawKeyDown' && input.type !== 'keyDown') return;
       const now = Date.now();
       if (isRecentSyntheticInput(wc, now)) return;
-      markNativeUserGesture(wc, now);
       this.lastPageUserInputAt = now;
       if (now - lastUserInputAt < 1_000) return;
       lastUserInputAt = now;

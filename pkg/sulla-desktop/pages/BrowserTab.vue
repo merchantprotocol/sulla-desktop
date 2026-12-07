@@ -282,6 +282,7 @@
         <Conversations
           :tab-id="props.tabId"
           :is-visible="props.isVisible"
+          :initial-subview="getTab(props.tabId)?.initialSubview"
           @set-mode="onSetMode"
         />
       </div>
