@@ -296,7 +296,7 @@ describe('container-authority website login metadata routing', () => {
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
 
     expect(result.successBoolean).toBe(true);
-    expect(result.result).toEqual({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
     expect(JSON.stringify(result)).not.toContain(USERNAME);
     expect(JSON.stringify(result)).not.toContain(PASSWORD);
     expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledWith(ACCOUNT_ID, expect.any(Object), 'https://login.example.test', 'Synthetic staging login');
@@ -444,7 +444,7 @@ describe('container-authority website login metadata routing', () => {
     const fillBroker = new SyntheticWebsiteLoginFillBroker();
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
     expect(result.successBoolean).toBe(true);
-    expect(result.result).toEqual({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
     expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledTimes(1);
   });
 

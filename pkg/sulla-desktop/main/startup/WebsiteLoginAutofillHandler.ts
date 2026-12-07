@@ -2,9 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { createHash, randomUUID } from 'node:crypto';
-
-import Logging from '@pkg/utils/logging';
+import { randomUUID } from 'node:crypto';
 
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
@@ -28,9 +26,10 @@ import { TabFillSingleFlight } from './TabFillSingleFlight';
 import { WebsiteLoginPageScripts } from './WebsiteLoginPageScripts';
 import { WebsiteLoginFillOutcomeObserver } from './WebsiteLoginFillOutcomeObserver';
 import type { WebsiteLoginFillObservation, WebsiteLoginFilledFields } from './WebsiteLoginFillOutcomeObserver';
+import { WebsiteLoginAutofillResultFactory } from './WebsiteLoginAutofillResultFactory';
+import type { WebsiteLoginAutofillResult } from './WebsiteLoginAutofillResultFactory';
 
-
-const console = Logging.sulla;
+export type { WebsiteLoginAutofillResult } from './WebsiteLoginAutofillResultFactory';
 
 export interface WebsiteLoginAutofillInput {
   accountId?:             string;
@@ -41,23 +40,6 @@ export interface WebsiteLoginAutofillInput {
   origin?:                string;
   displayNameCandidate?:  string;
   submit?:                boolean;
-}
-
-/** The main-process handler exposes only decisions, never a page result or credential. */
-export interface WebsiteLoginAutofillResult {
-  allowed:         boolean;
-  filled:          boolean;
-  accountNameSafe: boolean;
-  fields:           WebsiteLoginFilledFields;
-  submit_observed:  boolean;
-  authenticated:    boolean;
-  outcome:          WebsiteLoginFillObservation['outcome'];
-  outcome_reason:   WebsiteLoginFillObservation['reason'];
-  visible_error_text: string;
-  new_origin?:      string;
-  siteMatchFailureReason?: string;
-  itemId?:           string;
-  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable' | 'page_scripted' | 'approval_required' | 'screen_recording_active';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -86,6 +68,7 @@ export class WebsiteLoginAutofillHandler {
     private readonly tabs: Pick<TabRegistry, 'updateMeta'> = tabRegistry,
     private readonly captureGate = CredentialCaptureGate.processWide(),
     private readonly outcomeObserver: WebsiteLoginFillOutcomeObserver = new WebsiteLoginFillOutcomeObserver(websiteLoginMetadata),
+    private readonly resultFactory: WebsiteLoginAutofillResultFactory = new WebsiteLoginAutofillResultFactory(websiteLoginMetadata),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -98,7 +81,7 @@ export class WebsiteLoginAutofillHandler {
     const outcome = await this.singleFlight.run(tabId, requestKey, signal => this.fillOnce(input, accountId, tabId, signal));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
     // A fill that hung (page, vault or dialog) past the deadline: the slot is already free.
-    if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed');
+    if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed', this.resultFactory.timedOutObservation());
     return outcome.result;
   }
 
@@ -226,7 +209,10 @@ export class WebsiteLoginAutofillHandler {
         // Do not use a key created for one page if navigation occurred while the
         // vault prepared the encrypted payload.
         if (documentGuard.getDocumentGeneration() !== documentGeneration) return this.finish(accountId, false, false, false, 'origin_changed');
-        if (!matchesSavedSite(savedSite, webContents.getURL())) return this.finish(accountId, false, false, false, 'origin_mismatch');
+        if (!matchesSavedSite(savedSite, webContents.getURL())) {
+          return this.finish(accountId, false, false, false, 'origin_mismatch', undefined,
+            this.siteMismatchDetails(savedSites, webContents.getURL(), humanLogin, accountId));
+        }
         // Past the deadline the caller has been answered and the slot is free: never write late.
         if (signal.aborted) return this.finish(accountId, true, false, false, 'fill_failed');
 
@@ -249,7 +235,7 @@ export class WebsiteLoginAutofillHandler {
 
         const fields = this.fieldsFromExecution(executionResult);
         const filled = fields.username && fields.password;
-        if (!filled) return this.finish(accountId, true, false, action.accountNameSafe, 'fill_failed');
+        if (!filled) return this.finish(accountId, true, false, action.accountNameSafe, 'fill_failed', this.resultFactory.unknownObservation(fields));
         const observation = await this.outcomeObserver.observe(
           webContents as any, documentGuard, savedSiteParts, humanLogin, fields, input.submit === true, fillStartGeneration,
         );
@@ -319,7 +305,7 @@ export class WebsiteLoginAutofillHandler {
       const fillResult = await this.isolatedFiller.fillFields(target, savedSiteParts, credentials);
       if (fillResult.status === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
       const filled = fillResult.fields.username && fillResult.fields.password;
-      if (!filled) return this.finish(accountId, true, false, action.accountNameSafe, 'fill_failed');
+      if (!filled) return this.finish(accountId, true, false, action.accountNameSafe, 'fill_failed', this.resultFactory.unknownObservation(fillResult.fields));
       const observation = await this.outcomeObserver.observe(
         target as any, documentGuard, savedSiteParts, humanItem, fillResult.fields, submitRequested, documentGeneration,
       );
@@ -343,28 +329,7 @@ export class WebsiteLoginAutofillHandler {
     observation?: WebsiteLoginFillObservation,
     siteMismatch?: { siteMatchFailureReason?: string; itemId?: string },
   ): WebsiteLoginAutofillResult {
-    if (accountId) {
-      // Legacy account IDs can encode usernames; keep the audit reference opaque.
-      const accountRef = createHash('sha256').update(accountId).digest('hex').slice(0, 12);
-      console.log(`[Vault] Autofill ${ filled ? 'succeeded' : 'failed' } for account ${ accountRef }`);
-    }
-
-    const fields = observation?.fields ?? { username: filled, password: filled };
-    return {
-      allowed,
-      filled,
-      accountNameSafe,
-      fields,
-      submit_observed: observation?.submit_observed ?? false,
-      authenticated: observation?.authenticated ?? false,
-      outcome: observation?.outcome ?? 'unknown',
-      outcome_reason: observation?.reason ?? 'unknown',
-      visible_error_text: observation?.visible_error_text ?? 'No visible error.',
-      ...(observation?.new_origin ? { new_origin: observation.new_origin } : {}),
-      ...(siteMismatch?.siteMatchFailureReason ? { siteMatchFailureReason: siteMismatch.siteMatchFailureReason } : {}),
-      ...(siteMismatch?.itemId ? { itemId: siteMismatch.itemId } : {}),
-      ...(reason ? { reason } : {}),
-    };
+    return this.resultFactory.finish(accountId, allowed, filled, accountNameSafe, reason, observation, siteMismatch);
   }
 
   private siteMismatchDetails(
@@ -373,19 +338,11 @@ export class WebsiteLoginAutofillHandler {
     humanLogin: boolean,
     accountId: string,
   ): { siteMatchFailureReason: string; itemId?: string } {
-    const failures = savedSites.map(site => this.websiteLoginMetadata.siteMatchFailureReason(site, tabUrl, humanLogin));
-    const siteMatchFailureReason = failures.find(value => value && value !== 'different host') ?? failures.find(Boolean) ?? 'different host';
-    const itemId = humanLogin ? this.websiteLoginMetadata.humanItemIdFromAccountId(accountId) ?? undefined : undefined;
-    return { siteMatchFailureReason, ...(itemId ? { itemId } : {}) };
+    return this.resultFactory.siteMismatchDetails(savedSites, tabUrl, humanLogin, accountId);
   }
 
   private fieldsFromExecution(value: unknown): WebsiteLoginFilledFields {
-    if (value === true) return { username: true, password: true };
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return { username: false, password: false };
-    const fields = (value as Record<string, unknown>).fields;
-    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return { username: false, password: false };
-    const record = fields as Record<string, unknown>;
-    return { username: record.username === true, password: record.password === true };
+    return this.resultFactory.fieldsFromExecution(value);
   }
 
   /** Plain-http pages outside loopback are not secure contexts, so the page key cannot be created. */

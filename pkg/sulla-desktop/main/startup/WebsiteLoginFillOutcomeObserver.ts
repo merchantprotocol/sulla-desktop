@@ -57,6 +57,10 @@ export class WebsiteLoginFillOutcomeObserver {
     submitRequested: boolean,
     startingDocumentGeneration: number,
   ): Promise<WebsiteLoginFillObservation> {
+    // Without a requested submit nothing was captured in the page, so there is nothing to observe or clear.
+    if (!submitRequested || !fields.username || !fields.password) {
+      return this.observation(fields, false, 'unknown', 'unknown', 'No visible error.');
+    }
     let submitObserved = false;
     try {
       if (submitRequested && fields.username && fields.password) {
@@ -84,9 +88,11 @@ export class WebsiteLoginFillOutcomeObserver {
 
         const navigated = documentGuard.getDocumentGeneration() > startingDocumentGeneration;
         const currentUrl = this.currentUrl(target);
+        // The metadata matchers take URL strings, never pre-parsed parts.
+        const savedUrl = `${ savedSite.protocol }//${ savedSite.hostname }${ savedSite.port ? `:${ savedSite.port }` : '' }`;
         const allowedDestination = humanItem
-          ? this.websiteLoginMetadata.matchesHumanLoginSite(savedSite, currentUrl)
-          : this.websiteLoginMetadata.matchesSite(savedSite, currentUrl);
+          ? this.websiteLoginMetadata.matchesHumanLoginSite(savedUrl, currentUrl)
+          : this.websiteLoginMetadata.matchesSite(savedUrl, currentUrl);
         if (navigated && allowedDestination && state.password_input_present === false) {
           return this.observation(fields, true, 'accepted', 'unknown', 'No visible error.', this.websiteLoginMetadata.originFrom(currentUrl) ?? undefined);
         }
@@ -232,7 +238,7 @@ export class WebsiteLoginFillOutcomeObserver {
       mfa_required: value.mfa_required === true,
       signed_in: value.signed_in === true,
       has_error: value.has_error === true,
-      password_input_present: value.password_input_present === false ? false : value.password_input_present === true ? true : false,
+      password_input_present: value.password_input_present !== false,
       visible_error_text: typeof value.visible_error_text === 'string' ? value.visible_error_text.slice(0, 200) : 'Visible error omitted.',
     };
   }

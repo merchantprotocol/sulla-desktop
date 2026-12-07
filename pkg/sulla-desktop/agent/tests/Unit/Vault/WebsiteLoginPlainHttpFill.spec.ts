@@ -434,7 +434,7 @@ describe('Website login fill on plain-http pages (A8)', () => {
     const second = await handler.handle({ accountId: 'account-99', tabId: 'tab-one', agentId: 'qa-agent' });
     release();
 
-    expect(second).toEqual({ allowed: true, filled: false, accountNameSafe: false, reason: 'fill_in_progress' });
+    expect(second).toMatchObject({ allowed: true, filled: false, accountNameSafe: false, reason: 'fill_in_progress' });
     expect((await first).filled).toBe(true);
     expect(broker.requests).toHaveLength(1);
   });
@@ -543,7 +543,7 @@ describe('Website login fill on plain-http pages (A8)', () => {
       broker.gate = neverSettles();
 
       const first = await outcomeWithin(handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
-      expect(first).toEqual({ allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed' });
+      expect(first).toMatchObject({ allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed' });
 
       broker.gate = null;
       const otherLogin = await outcomeWithin(handler.handle({ accountId: 'account-99', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
@@ -565,10 +565,12 @@ describe('Website login fill on plain-http pages (A8)', () => {
         handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' }),
       ]), 5_000);
 
-      expect(results).toEqual([
-        { allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed' },
-        { allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed' },
-      ]);
+      const timedOut = {
+        allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed',
+        fields: { username: false, password: false }, submit_observed: false, authenticated: false,
+        outcome: 'timed_out', outcome_reason: 'unknown', visible_error_text: 'No visible error.',
+      };
+      expect(results).toEqual([timedOut, timedOut]);
       expect(broker.requests).toHaveLength(1);
     });
 

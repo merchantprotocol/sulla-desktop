@@ -241,7 +241,7 @@ describe('VaultAutofillWorker', () => {
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test/' });
 
     expect(result.successBoolean).toBe(true);
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
     expect(result.responseString).toContain('filled=true');
     expect(result.responseString).toMatch(/restricted.*Continue.*new tab/);
     expect(result.responseString).not.toContain(username);
@@ -266,7 +266,7 @@ describe('VaultAutofillWorker', () => {
 
     const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
 
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
     expect(tabs.scripts).toHaveLength(2);
     expect(tabs.filledFields).toEqual({ username, password });
   });
@@ -351,7 +351,7 @@ describe('VaultAutofillWorker', () => {
 
     expect(result.successBoolean).toBe(false);
     expect(result.responseString).toContain('not allowed');
-    expect(result.result).toEqual({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'policy_denied' });
+    expect(result.result).toMatchObject({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'policy_denied' });
     expect(tabs.scripts).toHaveLength(0);
   });
 
@@ -375,7 +375,7 @@ describe('VaultAutofillWorker', () => {
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
     expect(result.successBoolean).toBe(false);
-    expect(result.result).toEqual({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'origin_mismatch' });
+    expect(result.result).toMatchObject({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'origin_mismatch' });
     expect(tabs.scripts).toHaveLength(0);
   });
 
@@ -433,7 +433,7 @@ describe('VaultAutofillWorker', () => {
 
     expect(tabs.scripts).toHaveLength(4);
     for (const result of [first, second]) {
-      expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+      expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
       expect(JSON.stringify(result)).not.toContain(username);
       expect(JSON.stringify(result)).not.toContain(password);
     }
@@ -445,7 +445,7 @@ describe('VaultAutofillWorker', () => {
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
-    expect(result.result).toEqual({ filled: true, accountName: 'Website login', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Website login', origin: 'https://login.example.test' });
     expect(JSON.stringify(result)).not.toContain(username);
   });
 
@@ -468,11 +468,15 @@ describe('VaultAutofillWorker', () => {
       displayNameCandidate: 'Personal mail',
     });
 
-    expect(Object.keys(result).sort()).toEqual(['accountNameSafe', 'allowed', 'filled', 'reason']);
-    expect(Object.entries(result).every(([key, value]) => key === 'reason' ? value === 'fill_failed' : typeof value === 'boolean')).toBe(true);
+    // Only fixed booleans, fixed enums and the fixed no-error message may cross this boundary.
+    expect(Object.keys(result).sort()).toEqual([
+      'accountNameSafe', 'allowed', 'authenticated', 'fields', 'filled', 'outcome', 'outcome_reason', 'reason', 'submit_observed', 'visible_error_text',
+    ]);
+    expect(result.fields).toEqual({ username: false, password: false });
+    expect(result).toMatchObject({ outcome: 'unknown', outcome_reason: 'unknown', visible_error_text: 'No visible error.', submit_observed: false, authenticated: false });
     expect(result).not.toHaveProperty('username');
     expect(result).not.toHaveProperty('password');
-    expect(result).toEqual({ allowed: true, filled: false, accountNameSafe: true, reason: 'fill_failed' });
+    expect(result).toMatchObject({ allowed: true, filled: false, accountNameSafe: true, reason: 'fill_failed' });
     expect(JSON.stringify(result)).not.toContain(username);
     expect(JSON.stringify(result)).not.toContain(password);
   });
@@ -555,7 +559,7 @@ describe('VaultAutofillWorker', () => {
 
     expect(result.success).toBe(true);
     expect(result.error).toBeUndefined();
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
   });
 
   // risk: permissions/RBAC — choosing a login must skip ones this agent may not autofill (findTarget).
@@ -569,7 +573,7 @@ describe('VaultAutofillWorker', () => {
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
     expect(broker.requests.map(request => request.accountId)).toEqual(['account-17']);
     expect(tabs.filledFields).toEqual({ username, password });
   });
