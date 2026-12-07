@@ -67,9 +67,12 @@ class ProviderResponseTextDetector {
  * authority custody and is injected into the final upstream request there.
  */
 export class ProviderCliBridgeService {
+  // Bounds streamed response headers and delivery gaps at this bridge. This is
+  // not an upstream-provider idle clock: Vault can buffer an incomplete frame
+  // while it inspects it, and downstream drain waits are excluded from the gap.
   constructor(
     private readonly requireBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
-    private readonly streamSilenceTimeoutMs = 130_000,
+    private readonly streamResponseDeadlineMs = 130_000,
   ) {}
 
   private retryAfterSeconds(header: string | null): number | undefined {
@@ -86,7 +89,7 @@ export class ProviderCliBridgeService {
    * The bounded provider error body's `error.code`, `error.type`, `error.message`
    * (or top-level `message`) and, for a Codex usage cap, when it resets.
    */
-  private openAIError(chunks: readonly Buffer[], byteCount: number): (ProviderLimitError & { message?: string }) | undefined {
+  private providerError(chunks: readonly Buffer[], byteCount: number): (ProviderLimitError & { message?: string }) | undefined {
     if (byteCount === 0) return undefined;
     let parsed: unknown;
     try {
@@ -118,9 +121,12 @@ export class ProviderCliBridgeService {
    * token (e.g. `rate_limit_exceeded`, `usage_limit_reached`) and reset time,
    * never its message text.
    */
-  private limitNote(limit: ReturnType<typeof ProviderLimitSignal.fromProviderError>): string {
+  private limitNote(
+    limit: ReturnType<typeof ProviderLimitSignal.fromProviderError>,
+    diagnosticCode: ReturnType<typeof ProviderLimitSignal.diagnosticCode>,
+  ): string {
     if (!limit) return '';
-    return `${ limit.code ? ` openai_code=${ limit.code }` : '' }` +
+    return `${ diagnosticCode ? ` openai_code=${ diagnosticCode }` : '' }` +
       `${ limit.usageLimit ? ' failure=usage_limit' : '' }` +
       `${ limit.resetsInSeconds !== undefined ? ` resets_in=${ limit.resetsInSeconds }s` : '' }`;
   }
@@ -202,7 +208,7 @@ export class ProviderCliBridgeService {
     let timingPath: string | undefined;
     let failureNote = '';
     let streamHeadersTimedOut = false;
-    let streamSilenceTimedOut = false;
+    let deliveryDeadlineExceeded = false;
     // Internal phase for failure classification and the fixed-code timing diagnostic.
     let stage = 'request';
     response.socket?.setNoDelay(true);
@@ -309,7 +315,7 @@ export class ProviderCliBridgeService {
             streamHeadersTimedOut = true;
             requestAbort.abort();
             reject(new Error('Provider stream headers remained silent'));
-          }, this.streamSilenceTimeoutMs);
+          }, this.streamResponseDeadlineMs);
           timer.unref?.();
           providerStreamPromise.then(value => {
             clearTimeout(timer);
@@ -329,13 +335,16 @@ export class ProviderCliBridgeService {
       }
       providerBridgeActivity.mark(identity.context.pod_id);
       status = upstream.status;
+      const captureProviderDiagnostic = (definition.cli === 'codex' || definition.cli === 'claude-code') && (status === 429 || status === 503);
       const captureProviderReason = definition.cli === 'codex' && (status === 429 || status === 503);
       // A Codex 400/404 carries the provider's verdict on the request itself
       // (e.g. a model outside the ChatGPT account's catalog). The body still
       // reaches the CLI unchanged; the bridge only reads a bounded copy of it.
       const captureProviderRejection = definition.cli === 'codex' && (status === 400 || status === 404);
-      if (captureProviderReason) {
+      if (captureProviderDiagnostic) {
         retryAfterSeconds = this.retryAfterSeconds(upstream.headers.get('retry-after'));
+      }
+      if (captureProviderReason) {
         providerBridgeActivity.publishRetryStatus(identity.context.pod_id, {
           status: status as 429 | 503,
           ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
@@ -355,38 +364,38 @@ export class ProviderCliBridgeService {
         const reader = upstream.body.getReader();
         const providerErrorChunks: Buffer[] = [];
         let providerErrorBytes = 0;
-        let bodySilenceTimer: ReturnType<typeof setTimeout> | undefined;
-        const clearBodySilenceTimer = () => {
-          if (bodySilenceTimer) clearTimeout(bodySilenceTimer);
-          bodySilenceTimer = undefined;
+        let bodyDeliveryDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearBodyDeliveryDeadline = () => {
+          if (bodyDeliveryDeadlineTimer) clearTimeout(bodyDeliveryDeadlineTimer);
+          bodyDeliveryDeadlineTimer = undefined;
         };
-        const armBodySilenceTimer = () => {
-          clearBodySilenceTimer();
-          bodySilenceTimer = setTimeout(() => {
-            if (streamSilenceTimedOut) return;
-            streamSilenceTimedOut = true;
+        const armBodyDeliveryDeadline = () => {
+          clearBodyDeliveryDeadline();
+          bodyDeliveryDeadlineTimer = setTimeout(() => {
+            if (deliveryDeadlineExceeded) return;
+            deliveryDeadlineExceeded = true;
             status = 503;
-            failureNote += ' failure=provider_bridge_unavailable reason=stream_silent stage=upstream_stream';
-            console.warn(`[ProviderCliBridge] callId=${ callId } stream_silent=${ Math.ceil(this.streamSilenceTimeoutMs / 1000) }s, no payload`);
+            failureNote += ' failure=provider_bridge_unavailable reason=delivery_deadline stage=upstream_stream';
+            console.warn(`[ProviderCliBridge] callId=${ callId } delivery_gap_timeout=${ Math.ceil(this.streamResponseDeadlineMs / 1000) }s, no Vault body bytes`);
             requestAbort.abort();
             response.destroy();
             void reader.cancel().catch(() => {});
-          }, this.streamSilenceTimeoutMs);
-          bodySilenceTimer.unref?.();
+          }, this.streamResponseDeadlineMs);
+          bodyDeliveryDeadlineTimer.unref?.();
         };
         try {
-          armBodySilenceTimer();
+          armBodyDeliveryDeadline();
           for (;;) {
             const result = await reader.read();
-            if (streamSilenceTimedOut) break;
+            if (deliveryDeadlineExceeded) break;
             const { done, value } = result;
-            if (done || response.destroyed) { clearBodySilenceTimer(); break; }
-            if (value.byteLength > 0) clearBodySilenceTimer();
+            if (done || response.destroyed) { clearBodyDeliveryDeadline(); break; }
+            if (value.byteLength > 0) clearBodyDeliveryDeadline();
             else continue;
             providerBridgeActivity.mark(identity.context.pod_id);
             // Model output (reasoning included) keeps the run's stall clock alive; error bodies do not.
             if (status < 400) providerBridgeActivity.markModelOutput(identity.context.pod_id);
-            if ((captureProviderReason || captureProviderRejection) && providerErrorBytes < MAX_PROVIDER_ERROR_BODY_BYTES) {
+            if ((captureProviderDiagnostic || captureProviderRejection) && providerErrorBytes < MAX_PROVIDER_ERROR_BODY_BYTES) {
               const availableBytes = MAX_PROVIDER_ERROR_BODY_BYTES - providerErrorBytes;
               const captured = Buffer.from(value.subarray(0, availableBytes));
               providerErrorChunks.push(captured);
@@ -404,15 +413,17 @@ export class ProviderCliBridgeService {
                 response.once('close', settle);
               });
             }
-            armBodySilenceTimer();
+            armBodyDeliveryDeadline();
           }
         } finally {
-          clearBodySilenceTimer();
+          clearBodyDeliveryDeadline();
           if (response.destroyed) await reader.cancel().catch(() => {});
         }
-        if (streamSilenceTimedOut) return;
+        if (deliveryDeadlineExceeded) return;
+        const providerError = captureProviderDiagnostic || captureProviderRejection
+          ? this.providerError(providerErrorChunks, providerErrorBytes)
+          : undefined;
         if (captureProviderRejection) {
-          const providerError = this.openAIError(providerErrorChunks, providerErrorBytes);
           const unavailable = providerError && ProviderModelAvailability.fromProviderError(providerError.code, providerError.message);
           if (unavailable) {
             failureNote += ` failure=${ ProviderModelAvailability.CATALOG_CODE }`;
@@ -420,27 +431,50 @@ export class ProviderCliBridgeService {
               ` model=${ unavailable.model ?? 'unknown' } status=${ status } (the connected ChatGPT account cannot use this model)`);
           }
         }
-        if (captureProviderReason) {
-          const providerError = this.openAIError(providerErrorChunks, providerErrorBytes);
+        if (captureProviderDiagnostic) {
           const limit = ProviderLimitSignal.fromProviderError(providerError);
-          const limitNote = this.limitNote(limit);
-          failureNote += limitNote;
-          console.warn(`[ProviderCliBridge] upstream ${ definition.integration } ${ upstreamPath } returned ${ status }` +
-            `${ limitNote || ' openai_code=unknown' }${ retryAfterSeconds !== undefined ? ` retry_after=${ retryAfterSeconds }s` : '' }` +
-            `${ limit?.usageLimit ? ' (the connected ChatGPT account hit its plan usage limit)' : '' }`);
-          openAIReason = providerError?.message ? this.safeOpenAIReason(providerError.message) : undefined;
-          if (openAIReason) providerBridgeActivity.publishRetryStatus(identity.context.pod_id, {
+          const diagnosticCode = ProviderLimitSignal.diagnosticCode(providerError);
+          // Publish one complete evidence value per provider response. For a
+          // bodyless response this is status + bounded retry-after; when a
+          // body exists, only allowlisted code/reset fields are added. Avoid
+          // an early partial diagnostic update that could replace the richer
+          // evidence before the CLI consumes the response.
+          providerBridgeActivity.publishRetryDiagnosticEvidence(identity.context.pod_id, {
             status: status as 429 | 503,
-            reason: openAIReason,
+            ...(diagnosticCode !== undefined ? { diagnosticCode } : {}),
             ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
-          });
+            ...(limit?.resetsInSeconds !== undefined ? { resetAfterSeconds: limit.resetsInSeconds } : {}),
+          }, requestRunId);
+          if (captureProviderReason) {
+            const limitNote = this.limitNote(limit, diagnosticCode);
+            failureNote += limitNote;
+            console.warn(`[ProviderCliBridge] upstream ${ definition.integration } ${ upstreamPath } returned ${ status }` +
+              `${ limitNote || ' openai_code=unknown' }${ retryAfterSeconds !== undefined ? ` retry_after=${ retryAfterSeconds }s` : '' }` +
+              `${ limit?.usageLimit ? ' (the connected ChatGPT account hit its plan usage limit)' : '' }`);
+            openAIReason = providerError?.message ? this.safeOpenAIReason(providerError.message) : undefined;
+            // Preserve Codex's existing user-facing retry enrichment; safe
+            // diagnostic evidence above remains a separate run-scoped channel.
+            if (openAIReason || diagnosticCode || limit?.resetsInSeconds !== undefined) providerBridgeActivity.publishRetryStatus(identity.context.pod_id, {
+              status: status as 429 | 503,
+              ...(openAIReason ? { reason: openAIReason } : {}),
+              ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+              ...(diagnosticCode !== undefined ? { diagnosticCode } : {}),
+              ...(limit?.resetsInSeconds !== undefined ? { resetAfterSeconds: limit.resetsInSeconds } : {}),
+            });
+          }
         }
+      } else if (captureProviderDiagnostic) {
+        // A bodyless 429/503 still has useful, run-correlated status evidence.
+        providerBridgeActivity.publishRetryDiagnosticEvidence(identity.context.pod_id, {
+          status: status as 429 | 503,
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+        }, requestRunId);
       }
       response.end();
     } catch (error) {
-      if (streamSilenceTimedOut) return;
+      if (deliveryDeadlineExceeded) return;
       if (streamHeadersTimedOut) {
-        console.warn(`[ProviderCliBridge] callId=${ callId } headers_silent=${ Math.ceil(this.streamSilenceTimeoutMs / 1000) }s, no payload`);
+        console.warn(`[ProviderCliBridge] callId=${ callId } headers_silent=${ Math.ceil(this.streamResponseDeadlineMs / 1000) }s, no payload`);
         deny(503, 'provider_bridge_unavailable', {
           message: UNAVAILABLE_MESSAGE,
           reason: 'stream_silent',
