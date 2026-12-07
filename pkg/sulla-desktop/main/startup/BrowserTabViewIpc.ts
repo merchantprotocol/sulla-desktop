@@ -52,7 +52,7 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
     // ResizeObserver updates continue through 'browser-tab-view:set-bounds'.
     // This is the single entry point into the TabRegistry from the UI; agent
     // tools call tabRegistry.open() directly.
-    ipc.handle('browser-tab-view:create', async(event: Electron.IpcMainInvokeEvent, tabId: string, url: string, bounds: Electron.Rectangle, generation: string) => {
+    ipc.handle('browser-tab-view:create', async(event: Electron.IpcMainInvokeEvent, tabId: string, url: string, bounds: Electron.Rectangle, generation: string, agentControlled = false) => {
       const owner = ownerWindow(event);
       const existing = tabRegistry.get(tabId);
       if (existing) {
@@ -63,7 +63,7 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
         tabViewManager.setBounds(tabId, bounds, owner);
         return;
       }
-      const record = tabRegistry.open({ assetId: tabId, url, origin: 'user', ownerWindow: owner, bounds });
+      const record = tabRegistry.open({ assetId: tabId, url, origin: 'user', ownerWindow: owner, bounds, agentControlled });
       if (generation) this.rendererGenerations.set(record, generation);
     });
 

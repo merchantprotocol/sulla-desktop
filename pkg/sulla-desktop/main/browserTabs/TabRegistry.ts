@@ -175,7 +175,7 @@ export class TabRegistry {
    * Agent active:true only adds a click-to-open suggestion; caller identity
    * scopes omitted-asset calls. Callerless opens are trusted UI actions.
    */
-  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller }): TabRecord {
+  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller; agentControlled?: boolean }): TabRecord {
     // All agent tools (including top-level chats) carry a TabCaller.
     const isAgentRequest = !!input.caller || !!input.owner;
     const activate = !isAgentRequest && input.active !== false;
@@ -226,7 +226,7 @@ export class TabRegistry {
       input.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
       input.ownerWindow,
       input.viewport,
-      isAgentRequest,
+      isAgentRequest || input.agentControlled === true,
     );
 
     const record: TabRecord = {

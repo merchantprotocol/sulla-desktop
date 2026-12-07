@@ -698,7 +698,7 @@ function onAgentCommand(_event: any, args: any) {
   case 'open-url': {
     const url = args.url || 'about:blank';
     const suggestion = args.suggestion === true;
-    const tab = createTab(url, suggestion ? { agentSuggestion: true } : undefined);
+    const tab = createTab(url, suggestion ? { agentSuggestion: true, agentControlled: true } : undefined);
 
     if (!suggestion) router.push(`/Browser/${ tab.id }`);
     break;

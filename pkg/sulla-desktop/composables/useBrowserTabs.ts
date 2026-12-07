@@ -54,6 +54,8 @@ export interface BrowserTab {
   loading:  boolean;
   mode:     BrowserTabMode;
   assetId?: string;
+  /** Agent-provided content keeps agent popup/input restrictions after the tab is selected. */
+  agentControlled?: boolean;
   /** Raw HTML content for document-mode tabs (rendered in Shadow DOM) */
   content?: string;
   /** Consumed by a Files tab after it mounts, so navigation is never timer-dependent. */
@@ -579,7 +581,7 @@ export function useBrowserTabs() {
     'capture-studio':  'Capture Studio',
   };
 
-  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; suggestionSection?: string; agentSuggestion?: boolean; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
+  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; suggestionSection?: string; agentSuggestion?: boolean; agentControlled?: boolean; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
     const mode: BrowserTabMode = opts?.mode ?? (url === 'about:blank' ? 'welcome' : 'browser');
     const tab: BrowserTab = {
       id:             generateId(),
@@ -598,6 +600,7 @@ export function useBrowserTabs() {
       ...(opts?.section ? { section: opts.section } : {}),
       ...(opts?.suggestionSection ? { suggestionSection: opts.suggestionSection } : {}),
       ...(opts?.agentSuggestion ? { agentSuggestion: true } : {}),
+      ...(opts?.agentControlled ? { agentControlled: true } : {}),
       ...(opts?.supportSession ? { supportSession: opts.supportSession } : {}),
     };
 

@@ -983,6 +983,7 @@ function sendBoundsNow() {
 const browserViewCreation = new BrowserTabViewCreation({
   tabId: props.tabId,
   generation: crypto.randomUUID(),
+  agentControlled: getTab(props.tabId)?.agentControlled === true,
   invoke: (channel, ...args) => ipcRenderer.invoke(channel as any, ...args),
   nextTick: () => nextTick(),
   getBounds: getViewBounds,
