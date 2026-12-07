@@ -306,8 +306,8 @@ export class ConversationsPageController {
   }
 
   closeProfileEditor(): void { if (this.ui.dialog === 'profile') this.ui.dialog = null; }
-  async saveProfile(changes: ConversationServerProfileChanges): Promise<void> {
-    if (await this.serverProfiles.save(changes, this.currentUserId.value)) this.closeProfileEditor();
+  async saveProfile(changes: ConversationServerProfileChanges): Promise<boolean> {
+    return this.serverProfiles.save(changes, this.currentUserId.value);
   }
   toggleMembers(): void { this.ui.membersOpen = !this.ui.membersOpen; }
   /** The header bell opens the selected channel's menu in the sidebar. */

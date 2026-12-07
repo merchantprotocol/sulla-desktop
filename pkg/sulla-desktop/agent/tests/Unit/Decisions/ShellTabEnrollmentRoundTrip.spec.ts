@@ -329,6 +329,34 @@ describe('shell-driven internal tab decision enrollment', () => {
     store.releaseTab(tab.id);
   });
 
+  it('reconciles a revocation acknowledgement that arrives after the fail-closed timeout', async() => {
+    let acknowledge!: (value: unknown) => void;
+    const reconcile = vi.fn();
+    const gate = new InternalTabDecisionModeGate('late-ack', () => new Promise(resolve => { acknowledge = resolve; }), true, 5, reconcile);
+    await expect(gate.beforeMount('preferences')).resolves.toBe('block');
+    expect(gate.isRevoked).toBe(false);
+    acknowledge(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(gate.isRevoked).toBe(true);
+    expect(reconcile).toHaveBeenCalledOnce();
+  });
+
+  it('sends each rapid internal-tab mode transition immediately instead of collapsing it in persistence debounce', () => {
+    const store = useBrowserTabs();
+    const tab = store.createTab('about:blank', { mode: 'conversations' });
+    const previous = window.location.href;
+    window.history.replaceState({}, '', `/?tabHost=1&tabId=${ tab.id }`);
+    const send = vi.mocked(ipcRenderer.send);
+    send.mockClear();
+
+    store.updateTab(tab.id, { mode: 'preferences' });
+    store.updateTab(tab.id, { mode: 'conversations' });
+
+    expect(send.mock.calls.filter(([channel, id]) => channel === 'internal-tab-view:update' && id === tab.id)).toHaveLength(2);
+    store.releaseTab(tab.id);
+    window.history.replaceState({}, '', new URL(previous).pathname + new URL(previous).search + new URL(previous).hash);
+  });
+
   it('keeps Paper untrusted until shell activation replaces it with a clean minimal decision host', async() => {
     // risk: a Paper renderer that forges mode=chat must not gain list/resolve rights or seed a new host.
     const owner = shellWindow();

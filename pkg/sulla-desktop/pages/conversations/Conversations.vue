@@ -29,7 +29,12 @@ import ConversationServerSettingsDialog from './components/ConversationServerSet
 
 // isVisible: false while BrowserTab keeps this tab mounted behind another (v-show). Vue casts a missing
 // boolean prop to false, so the default must say "shown" explicitly.
-const props = withDefaults(defineProps<{ tabId: string; isVisible?: boolean }>(), { isVisible: true });
+const props = withDefaults(defineProps<{
+  tabId: string;
+  isVisible?: boolean;
+  revokeBeforeSubview?: () => Promise<boolean>;
+  replaceBeforeDecisionSurface?: () => Promise<boolean>;
+}>(), { isVisible: true });
 const emit = defineEmits<{ (event: 'set-mode', mode: string): void }>();
 
 const page = new ConversationsPageController(new ConversationsDesktopDeps(ipcRenderer, window).build());
@@ -53,6 +58,26 @@ const onChannelChanged = (_event: unknown, update: { channelId?: string }): void
 const onNetwork = (): void => inbox.setOnline(navigator.onLine);
 const exit = (): void => { window.dispatchEvent(new CustomEvent('sulla:conversations-exit')); };
 const openPreferences = (): void => emit('set-mode', 'preferences');
+async function revokeBeforeSubview(): Promise<boolean> {
+  try { return await (props.revokeBeforeSubview?.() ?? Promise.resolve(true)); } catch { return false; }
+}
+async function returnToDecisionSurface(): Promise<boolean> {
+  try { return await (props.replaceBeforeDecisionSurface?.() ?? Promise.resolve(false)); } catch { return true; }
+}
+async function toggleServerSettings(): Promise<void> {
+  if (page.ui.serverSettingsOpen) {
+    if (!await returnToDecisionSurface()) page.toggleServerSettings();
+  } else if (await revokeBeforeSubview()) page.toggleServerSettings();
+}
+async function openProfileEditor(): Promise<void> {
+  if (await revokeBeforeSubview()) page.openProfileEditor();
+}
+async function closeProfileEditor(): Promise<void> {
+  if (!await returnToDecisionSurface()) page.closeProfileEditor();
+}
+async function saveProfile(changes: Parameters<typeof page.saveProfile>[0]): Promise<void> {
+  if (await page.saveProfile(changes) && !await returnToDecisionSurface()) page.closeProfileEditor();
+}
 // Presence leases run only while this page is on screen: window focused, document visible and its tab shown.
 const onWindowFocus = (): void => page.setWindowFocused(document.hasFocus() && document.visibilityState !== 'hidden' && props.isVisible);
 // The page is going away (window close, reload): release the lease now rather than waiting for the TTL.
@@ -110,12 +135,12 @@ onBeforeUnmount(() => {
           v-bind="channelSidebar"
           @select-channel="page.selectChannel($event)"
           @create-channel="page.openDialog('channel')"
-          @toggle-server-settings="page.toggleServerSettings()"
+          @toggle-server-settings="toggleServerSettings"
           @set-server-notification="page.setServerDefault($event)"
           @toggle-channel-notifications="page.toggleNotifyMenu($event)"
           @set-channel-notification="page.setChannelNotification($event)"
           @set-channel-default="page.setChannelDefault($event)"
-          @edit-server-profile="page.openProfileEditor()"
+          @edit-server-profile="openProfileEditor"
           @select-agent-dm="page.openAgentDm($event)"
           @open-settings="openPreferences"
         />
@@ -209,8 +234,8 @@ onBeforeUnmount(() => {
           v-if="profileDialog"
           :key="profileDialog.server.id"
           v-bind="profileDialog"
-          @close="page.closeProfileEditor()"
-          @save="page.saveProfile($event)"
+          @close="closeProfileEditor"
+          @save="saveProfile($event)"
         />
       </template>
     </ConversationShell>

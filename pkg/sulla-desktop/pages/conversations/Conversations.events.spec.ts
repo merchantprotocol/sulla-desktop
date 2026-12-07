@@ -216,6 +216,56 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     expect(callsTo('conversation-servers:update-profile')).toHaveLength(0);
   });
 
+  it('waits for acknowledged revocation before rendering server settings and the profile editor, then requests shell replacement on return', async () => {
+    // risk: authority; server settings and the profile form must never render in the still-authorized decision host
+    let mayDecide = true;
+    const pendingAcks: ((ack: boolean) => void)[] = [];
+    const revoke = vi.fn(() => new Promise<boolean>(resolve => pendingAcks.push(ack => {
+      if (ack) mayDecide = false;
+      resolve(ack);
+    })));
+    const replace = vi.fn(async () => true);
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1', revokeBeforeSubview: revoke, replaceBeforeDecisionSurface: replace }, attachTo: document.body });
+    await openServer(wrapper, 'Open Community · Public');
+
+    await wrapper.get('[aria-label="Server settings"]').trigger('click');
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(mayDecide).toBe(true);
+    expect(wrapper.find('.srv-notify').exists()).toBe(false);
+    pendingAcks.shift()!(true);
+    await flushPromises();
+    expect(mayDecide).toBe(false);
+    expect(wrapper.find('.srv-notify').exists()).toBe(true);
+
+    await wrapper.get('.srv-edit').trigger('click');
+    expect(revoke).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[aria-label="Server profile"]').exists()).toBe(false);
+    pendingAcks.shift()!(true);
+    await flushPromises();
+    expect(wrapper.find('[aria-label="Server profile"]').exists()).toBe(true);
+    expect(mayDecide).toBe(false);
+
+    await wrapper.get('[aria-label="Close"]').trigger('click');
+    await flushPromises();
+    expect(replace).toHaveBeenCalledOnce();
+    // Until the shell swaps in a fresh host, this revoked renderer must not reveal the decision surface.
+    expect(wrapper.find('[aria-label="Server profile"]').exists()).toBe(true);
+  });
+
+  it('keeps the Conversations decision surface visible when server-settings revocation is not acknowledged', async () => {
+    // risk: fail closed; a lost/negative revoke acknowledgement must not expose the in-place settings subview
+    const revoke = vi.fn(async () => false);
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1', revokeBeforeSubview: revoke }, attachTo: document.body });
+    await openServer(wrapper, 'Open Community · Public');
+
+    await wrapper.get('[aria-label="Server settings"]').trigger('click');
+    await flushPromises();
+
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(wrapper.find('.srv-notify').exists()).toBe(false);
+    expect(wrapper.find('[aria-label="Channels"]').exists()).toBe(true);
+  });
+
   it('draws the Discover card profile and filters by the sidebar category', async () => {
     // risk: data accuracy; cards must show Cloud's profile, no online text without presence, and the category filter must narrow the grid
     wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
