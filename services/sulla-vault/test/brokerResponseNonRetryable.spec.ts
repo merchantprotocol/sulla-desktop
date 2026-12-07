@@ -138,6 +138,29 @@ describe('Vault response inspection rejections', () => {
     expect(String(warnings.mock.calls[0][0])).not.toContain(PRIVATE_UPSTREAM_MARKER);
   });
 
+  it('logs credential variant preflight rejections with zero bytes seen', async() => {
+    const upstream = await LocalUpstream.listen((_request, response) => response.end('unused'));
+    activeUpstreams.push(upstream);
+    const { sender, prepared, input } = credentialStreamSender(upstream.port, TEST_CREDENTIAL);
+    Object.assign(prepared, { secrets: Array.from({ length: 500 }, (_, index) => `synthetic-secret-${ index }`) });
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
+    const body = JSON.parse(response.body) as { error?: string; retryable?: boolean };
+
+    expect(response.status).toBe(502);
+    expect(body).toMatchObject({ error: 'invalid_upstream_response', retryable: false });
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(logRecord(warnings)).toMatchObject({
+      rejectionClass: 'response_uninspectable',
+      checkName: 'credential_variant_limit',
+      providerHost: 'synthetic.example',
+      requestId: TEST_REQUEST_ID,
+      bytesSeen: 0,
+    });
+    expect(String(warnings.mock.calls[0][0])).not.toContain(TEST_CREDENTIAL);
+  });
+
   it('keeps interrupted upstream JSON transport errors retryable despite the shared error code', async() => {
     const app = express();
     app.post('/v1/broker/execute-stream', (_request, _response, next) => {
