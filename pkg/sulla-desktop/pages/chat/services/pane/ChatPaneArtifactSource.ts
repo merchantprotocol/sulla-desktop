@@ -50,7 +50,7 @@ export class ChatPaneArtifactSource {
       payload = {
         path:     record.path || record.name,
         language: record.language || 'text',
-        lines:    record.content.split('\n').map((line, index) => ({ n: index + 1, text: this.escapeHtml(line), op: 'context' as const })),
+        lines:    record.content.split('\n').map((line, index) => ({ n: index + 1, text: line, op: 'context' as const })),
       };
     }
     return {
@@ -70,9 +70,5 @@ export class ChatPaneArtifactSource {
       filesRegistrationError:  record.filesRegistrationError,
       payload,
     };
-  }
-
-  private escapeHtml(value: string): string {
-    return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
   }
 }

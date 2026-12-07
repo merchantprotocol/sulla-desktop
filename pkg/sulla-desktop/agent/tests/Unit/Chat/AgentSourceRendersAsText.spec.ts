@@ -95,6 +95,18 @@ describe('agent-written source shows as text', () => {
     controller.dispose();
   });
 
+  it('preserves literal entities in both persistent code projections', async() => {
+    const { PersonaAdapter } = await import('@pkg/pages/chat/services/PersonaAdapter');
+    const { ChatPaneArtifactSource } = await import('@pkg/pages/chat/services/pane/ChatPaneArtifactSource');
+    const adapter = Object.create(PersonaAdapter.prototype);
+    const record = { id: 'persistent', kind: 'code', name: 'sample.html', content: [HOSTILE, ENTITY].join('\n') } as any;
+    for (const artifact of [adapter.mapPersistentArtifact(record), new ChatPaneArtifactSource({} as any).map(record)]) {
+      const pane = mount(CodeArtifact, { props: { payload: artifact.payload } });
+      expectInert(pane.element, [HOSTILE, ENTITY]);
+      pane.unmount();
+    }
+  });
+
   it('opens a patch as a code pane that still shows the source as text', async() => {
     // risk: authorization — "Open file" copies patch lines into the code pane
     const controller = new ChatController();

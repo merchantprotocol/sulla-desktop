@@ -10,11 +10,13 @@ vi.mock('electron', () => ({
   WebContentsView: class {
     constructor(public options: any) {}
     webContents = {
-      loadURL: vi.fn().mockResolvedValue(undefined),
+      mainFrame: { url: '' },
+      loadURL: vi.fn(async(url: string) => { this.webContents.mainFrame.url = url; }),
       on: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
       listeners: {} as Record<string, (...args: any[]) => void>,
       isDestroyed: () => false,
       focus:       vi.fn(),
+      send:        vi.fn(),
       close: vi.fn(),
       reload: vi.fn(),
       reloadIgnoringCache: vi.fn(),

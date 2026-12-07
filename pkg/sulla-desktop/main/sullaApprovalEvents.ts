@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BrowserWindow } from 'electron';
 import { DecisionExpirySweeper } from '@pkg/agent/services/DecisionExpirySweeper';
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import { toolRegistry } from '@pkg/agent/tools';
@@ -40,9 +39,6 @@ const ipcMainProxy = getIpcMainProxy(console);
 
 export function initSullaApprovalEvents(): void {
   decisionService.subscribe(record => {
-    for (const window of BrowserWindow.getAllWindows()) {
-      if (!window.isDestroyed() && /^(file:|app:)/.test(window.webContents.getURL())) window.webContents.send('decisions:changed', record);
-    }
     InternalTabViewManager.getInstance().broadcastDecisionChanged(record);
   });
   // Agent file publish requests: once the human decides in Decide or chat,
