@@ -39,7 +39,29 @@ export class BrokerStreamSender {
   ): Promise<void> {
     if (prepared.secrets.length) {
       try { BrokerCredentialFields.responseCredentialVariants(prepared.secrets); }
-      catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential response inspection exceeds its safe bound', 'response_uninspectable', undefined, undefined, 'credential_variant_limit', true); }
+      catch {
+        const failure = new LocalVaultError(
+          'invalid_upstream_response', 502, 'Credential response inspection exceeds its safe bound',
+          'response_uninspectable', undefined, undefined, 'credential_variant_limit', true,
+        );
+        const providerHost = prepared.target.hostname.toLowerCase();
+        const safeHost = /^[a-z0-9.-]{1,253}$/.test(providerHost) ? providerHost : 'unknown';
+        const callId = typeof timeline?.callId === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(timeline.callId)
+          ? timeline.callId : 'unknown';
+        console.warn(`[VaultBroker] ${ JSON.stringify({
+          callId,
+          code: 'invalid_upstream_response',
+          reason: 'response_uninspectable',
+          stage: 'before_output',
+          rejectionClass: 'response_uninspectable',
+          checkName: 'credential_variant_limit',
+          providerHost: safeHost,
+          requestId: callId,
+          bytesSeen: 0,
+        }) }`);
+        timeline?.fail(failure);
+        throw failure;
+      }
     }
     const method = input.method.toUpperCase();
     const blockedRequestHeaders = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'cookie', 'x-sulla-git-request-id']);
