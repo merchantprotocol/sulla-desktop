@@ -175,6 +175,43 @@ describe('Vault response inspection rejections', () => {
     expect(response.body).not.toContain('event: error');
   });
 
+  it('starts the terminal SSE error at a record boundary without flushing held credential bytes', async() => {
+    const approvedText = 'x'.repeat(120);
+    const upstream = await LocalUpstream.listen((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(`data: ${ JSON.stringify({ type: 'delta', text: approvedText }) }\n\n`);
+      setTimeout(() => response.end('data: {"delta":}\n\n'), 25);
+    });
+    activeUpstreams.push(upstream);
+    const { sender, prepared, input } = credentialStreamSender(upstream.port, TEST_CREDENTIAL);
+    Object.assign(prepared, { secrets: ['\n\nsynthetic-line-break-credential-0123456789'] });
+
+    const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
+    const records = response.body.split(/\r?\n\r?\n/).filter(frame => frame.trim()).map(frame => {
+      const lines = frame.split(/\r?\n/);
+      const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+      const data = lines.filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).replace(/^ /, '')).join('\n');
+      return { event, data: JSON.parse(data) as unknown };
+    });
+
+    expect(records).toEqual([
+      { event: undefined, data: { type: 'delta', text: approvedText } },
+      {
+        event: 'error',
+        data: {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            message: 'The Vault blocked this provider response because it could not inspect it safely; it will not be retried.',
+          },
+          retryable: false,
+        },
+      },
+    ]);
+    expect(response.body).not.toContain('synthetic-line-break-credential-0123456789');
+  });
+
   it('ends a started SSE response with a safe non-retryable terminal error event instead of resetting it', async() => {
     const upstreamBody = `data: {"type":"delta","text":"safe"}\n\ndata: {"private":"${ PRIVATE_UPSTREAM_MARKER }",}\n\n`;
     const upstream = await LocalUpstream.listen((_request, response) => {
