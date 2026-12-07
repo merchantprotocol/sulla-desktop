@@ -38,8 +38,12 @@ import { WindowOverlayLayers } from './WindowOverlayLayers';
 
 const ownerWindow = (id: number) => ({
   id,
+  isFocused: () => true,
   isDestroyed: () => false,
   once: vi.fn(),
+  show: vi.fn(),
+  focus: vi.fn(),
+  webContents: { send: vi.fn(), isDestroyed: () => false },
   contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
 });
 
@@ -758,7 +762,9 @@ describe('foreground authority for visible browser tabs', () => {
         loadURL: async() => {}, getTitle: () => '', isLoading: () => false,
       } as unknown as Electron.WebContents;
       vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
-      return { webContents, emitInput: (input: Electron.InputEvent) => edge.emit('input-event', {}, input), openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
+      return { webContents, emitInput: (input: Electron.InputEvent) => edge.emit('input-event', {}, input), openPage: (url: string) => setWindowOpenHandler.mock.calls[0][0]({
+        url, disposition: 'background-tab', features: '',
+      } as Electron.HandlerDetails), openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
         url: 'https://login.example.test/', disposition: 'new-window', features: 'width=500,height=600',
       } as Electron.HandlerDetails) };
     }
@@ -794,6 +800,25 @@ describe('foreground authority for visible browser tabs', () => {
       expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
     } finally {
       vi.useRealTimers();
+      cleanup();
+    }
+  });
+
+  it('routes a page new-tab request without fresh human focus as a background suggestion', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    try {
+      const page = nextView();
+      const caller = new TabCaller('background-worker');
+      const { assetId } = tabRegistry.open({ assetId: 'page-new-tab', url: 'https://example.test', ownerWindow: owner, caller });
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+
+      expect(page.openPage('https://qa.example.test')).toEqual({ action: 'deny' });
+      expect(owner.webContents.send).toHaveBeenCalledWith('agent-command', {
+        command: 'open-url', url: 'https://qa.example.test', suggestion: true,
+      });
+      expect(owner.show).not.toHaveBeenCalled();
+      expect(owner.focus).not.toHaveBeenCalled();
+    } finally {
       cleanup();
     }
   });

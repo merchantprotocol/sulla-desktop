@@ -39,3 +39,11 @@ export function markNativeUserGesture(wc: WebContents, now = Date.now()): void {
 export function hasRecentNativeUserGesture(wc: WebContents, now = Date.now()): boolean {
   return now - (inputActivity.get(wc)?.nativeGestureAt ?? 0) < NATIVE_GESTURE_WINDOW_MS;
 }
+
+/** Authorize exactly one page-initiated action with the most recent human gesture. */
+export function consumeRecentNativeUserGesture(wc: WebContents, now = Date.now()): boolean {
+  const activity = inputActivity.get(wc);
+  const gestureAt = activity?.nativeGestureAt;
+  if (activity) delete activity.nativeGestureAt;
+  return gestureAt !== undefined && now >= gestureAt && now - gestureAt < NATIVE_GESTURE_WINDOW_MS;
+}
