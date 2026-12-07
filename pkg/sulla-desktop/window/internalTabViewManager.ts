@@ -116,7 +116,7 @@ export class InternalTabViewManager {
   private isLiveDecisionTab(tab: InternalTabView): boolean {
     const sender = tab.view.webContents;
     return !tab.crashed && !tab.owner.isDestroyed() && !sender.isDestroyed() && !!tab.decisionUrl
-      && this.isDecisionTabDescriptor(tab.descriptor) && sender.mainFrame?.url === tab.decisionUrl;
+      && this.isDecisionTabDescriptor(tab.descriptor) && sameDocumentIgnoringFragment(tab.decisionUrl, sender.mainFrame?.url);
   }
 
   private updateDescriptor(tab: InternalTabView, descriptor: unknown): void {
@@ -468,6 +468,19 @@ export class InternalTabViewManager {
       this.chromeReadyTimers.delete(owner.id);
       for (const [id, tab] of this.tabs) if (tab.owner === owner) this.destroy(owner, id);
     });
+  }
+}
+
+function sameDocumentIgnoringFragment(pinnedUrl: string, currentUrl: string | undefined): boolean {
+  if (!currentUrl) return false;
+  try {
+    const pinned = new URL(pinnedUrl);
+    const current = new URL(currentUrl);
+    pinned.hash = '';
+    current.hash = '';
+    return current.href === pinned.href;
+  } catch {
+    return false;
   }
 }
 
