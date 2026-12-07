@@ -27,6 +27,7 @@ import { FilesOpenWorker } from '../../../tools/files/open';
 import { SecretaryStartWorker } from '../../../tools/secretary/start';
 import type { ToolResponse } from '../../../tools/base';
 import type { ToolExecutionContext } from '../../../tools/executionContext';
+import { RecentFileOpenRegistry } from '../../../tools/files/RecentFileOpenRegistry';
 import type { RecentFileOpenCoordinator } from '../../../tools/files/RecentFileOpenRegistry';
 
 class UncachedRecentFileOpens implements RecentFileOpenCoordinator {
@@ -34,7 +35,7 @@ class UncachedRecentFileOpens implements RecentFileOpenCoordinator {
 }
 
 class FilesOpenProbe extends FilesOpenWorker {
-  constructor() { super(undefined, undefined, undefined, new UncachedRecentFileOpens()) }
+  constructor(recentOpens: RecentFileOpenCoordinator = new UncachedRecentFileOpens()) { super(undefined, undefined, undefined, recentOpens) }
   protected override async resolvePath() {
     return { collectionId: 'collection-1', fileId: 'file-1', folderPath: 'Projects/demo', kind: 'file' as const };
   }
@@ -111,6 +112,26 @@ describe('files/open from a caller without foreground authority', () => {
 
     expect(openFilesCommands()[0].focus).toBe(true);
     expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+  });
+  it('still focuses the human\'s own open right after a background open of the same file in the same thread', async() => {
+    // risk: focus — the short retry cache must not replay a background result to a caller that may take the foreground.
+    const recentOpens = new RecentFileOpenRegistry();
+    const input = { path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true };
+    await new FilesOpenProbe(recentOpens).run(input, { threadId: 'chat-thread' });
+    await new FilesOpenProbe(recentOpens).run(input, topLevelChat);
+
+    expect(openFilesCommands().map(command => command.focus)).toEqual([false, true]);
+    expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it('still deduplicates an identical repeated background open', async() => {
+    const recentOpens = new RecentFileOpenRegistry();
+    const input = { path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true };
+    await new FilesOpenProbe(recentOpens).run(input, { threadId: 'chat-thread' });
+    await new FilesOpenProbe(recentOpens).run(input, { threadId: 'chat-thread' });
+
+    expect(openFilesCommands()).toHaveLength(1);
+    expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 });
 
