@@ -17,6 +17,8 @@ vi.mock('@pkg/agent/database/models/IntegrationValueModel', () => ({ Integration
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
+// This suite isolates metadata routing; caller-scoped access is covered in VaultAutofillTabAccess.spec.ts.
+vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn(), updateMeta: vi.fn() } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../../vault-broker', () => ({
   usesContainerVaultAuthority: () => true,
@@ -125,7 +127,10 @@ class SyntheticTabViewManager {
       // Plain-http pages are filled from main through an isolated world; this synthetic page reports a fill.
       executeJavaScriptInIsolatedWorld: async(_worldId: number, scripts: Array<{ code: string }>) => {
         this.isolatedScripts.push(scripts[0].code);
-        return 'filled';
+        if (scripts[0].code.includes('exportKey')) {
+          return { kty: 'RSA', alg: 'RSA-OAEP-256', n: 'synthetic-public-modulus', e: 'AQAB' };
+        }
+        return { status: 'filled', fields: { username: true, password: true } };
       },
     };
   }
@@ -181,7 +186,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
       () => true,
       credentialAccess,
       () => fillBroker,
-    ), access);
+    ), access, undefined, undefined, tabs as any);
   }
 
   fill(agentId = 'qa-agent', input: unknown = { assetId: 'synthetic-tab-1' }) {
@@ -299,10 +304,11 @@ describe('container-authority website login metadata routing', () => {
     expect(result.result).toMatchObject({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
     expect(JSON.stringify(result)).not.toContain(USERNAME);
     expect(JSON.stringify(result)).not.toContain(PASSWORD);
-    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledWith(ACCOUNT_ID, expect.any(Object), 'https://login.example.test', 'Synthetic staging login');
-    expect(tabs.scripts).toHaveLength(2);
-    expect(tabs.scripts.map(({ script }) => script).join('\n')).not.toContain(USERNAME);
-    expect(tabs.scripts.map(({ script }) => script).join('\n')).not.toContain(PASSWORD);
+    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledWith(ACCOUNT_ID, expect.any(Object), 'https://login.example.test', 'Synthetic staging login', 'qa-agent', undefined);
+    expect(tabs.scripts).toHaveLength(0);
+    expect(tabs.isolatedScripts).toHaveLength(2);
+    expect(tabs.isolatedScripts.join('\n')).not.toContain(USERNAME);
+    expect(tabs.isolatedScripts.join('\n')).not.toContain(PASSWORD);
   });
 
   // risk: permissions/RBAC — malformed authorization remains denied before any page or vault fill operation.
@@ -417,10 +423,14 @@ describe('container-authority website login metadata routing', () => {
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
 
     expect(result.successBoolean).toBe(true);
-    expect(result.result).toMatchObject({ filled: true, origin: new URL(storedUrl).origin });
-    // https pages keep the page-key path (two page scripts); http pages are filled once through an isolated world.
-    expect(tabs.scripts).toHaveLength(pageUrl.startsWith('https:') ? 2 : 0);
-    expect(tabs.isolatedScripts).toHaveLength(pageUrl.startsWith('https:') ? 0 : 1);
+    expect(result.result).toMatchObject({ filled: true, origin: new URL(pageUrl).origin });
+    // Both schemes keep credential handling in the isolated world; HTTPS uses key setup + fill.
+    expect(tabs.scripts).toHaveLength(0);
+    expect(tabs.isolatedScripts).toHaveLength(pageUrl.startsWith('https:') ? 2 : 1);
+    if (pageUrl.startsWith('https:')) {
+      expect(tabs.isolatedScripts[0]).toContain('exportKey');
+      expect(tabs.isolatedScripts[1]).toContain('RSA-OAEP');
+    }
     expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledTimes(1);
   });
 
@@ -444,7 +454,7 @@ describe('container-authority website login metadata routing', () => {
     const fillBroker = new SyntheticWebsiteLoginFillBroker();
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
     expect(result.successBoolean).toBe(true);
-    expect(result.result).toMatchObject({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Synthetic staging login', origin: 'http://login.example.test' });
     expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledTimes(1);
   });
 
@@ -464,7 +474,7 @@ describe('container-authority website login metadata routing', () => {
     const fillBroker = new SyntheticWebsiteLoginFillBroker();
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
     expect(result.successBoolean).toBe(true);
-    expect(result.result).toMatchObject({ filled: true, origin: 'https://xn--bcher-kva.example' });
+    expect(result.result).toMatchObject({ filled: true, origin: 'http://xn--bcher-kva.example' });
   });
 
   it('refuses a non-default explicit port mismatch', async() => {

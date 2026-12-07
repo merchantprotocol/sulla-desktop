@@ -13,6 +13,8 @@ const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.f
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
+// Isolate vault fill behavior here; caller-scoped access is covered with the real registry in VaultAutofillTabAccess.spec.ts.
+vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn(), updateMeta: vi.fn() } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
 
@@ -46,6 +48,7 @@ class FakeInput {
   set value(next: string) { this.current = next; }
 
   getAttribute(name: string): string | null { return name === 'autocomplete' ? '' : null; }
+  setAttribute(_name: string, _value: string): void {}
   closest(selector: string): FakeForm | null { return selector === 'form' ? this.form : null; }
   getClientRects(): unknown[] { return [{}]; }
   get parentElement(): null { return null; }
@@ -245,7 +248,7 @@ function setup(savedUrl: string, targetUrl: string, options: { deadlineMs?: numb
   const handlerFactory = (websiteService: any, access: AgentCredentialAccess) => new WebsiteLoginAutofillHandler(
     () => websiteService, tabs as any, () => true, access, () => broker, new WebsiteLoginMetadata(), singleFlight, undefined, fillKeyFactory,
   );
-  const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, new AgentCredentialAccess());
+  const worker = new TestVaultAutofillWorker(() => service as any, handlerFactory, new AgentCredentialAccess(), undefined, undefined, tabs as any);
   return { page, tabs, broker, service, worker, envelopeOpens, handler: handlerFactory(service, new AgentCredentialAccess()) };
 }
 
@@ -417,18 +420,18 @@ describe('Website login fill on plain-http pages (A8)', () => {
   it.each([
     'https://app.example.test/sign-in',
     'http://localhost:3000/sign-in',
-  ])('keeps the existing encrypted page-key path on secure page %s', async(targetUrl) => {
+  ])('keeps the encrypted page-key path in the isolated world on secure page %s', async(targetUrl) => {
     const savedUrl = targetUrl.startsWith('https:') ? 'https://app.example.test/login' : 'http://localhost:3000/login';
     const { page, worker } = setup(savedUrl, targetUrl);
 
     const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
 
     expect(result.result).toMatchObject({ filled: true });
-    expect(page.isolatedRuns).toHaveLength(0);
-    expect(page.mainWorldScripts).toHaveLength(2);
-    expect(page.mainWorldScripts[0]).toContain('exportKey');
-    expect(page.mainWorldScripts[1]).toContain('RSA-OAEP');
-    expect(page.bridgeSetValueCalls).toEqual(['username', 'password']);
+    expect(page.isolatedRuns).toHaveLength(2);
+    expect(page.isolatedRuns[0].code).toContain('exportKey');
+    expect(page.isolatedRuns[1].code).toContain('RSA-OAEP');
+    expect(page.mainWorldScripts).toHaveLength(0);
+    expect(page.bridgeSetValueCalls).toEqual([]);
     expect(page.passwordInput.value).toBe(password);
   });
 
@@ -448,7 +451,8 @@ describe('Website login fill on plain-http pages (A8)', () => {
     const results = await Promise.all([first, second]);
 
     expect(broker.requests).toHaveLength(1);
-    expect(page.isolatedRuns.length + page.bridgeSetValueCalls.length / 2).toBe(1);
+    expect(page.isolatedRuns.filter(run => run.code.includes('credentials.username =')).length).toBe(1);
+    expect(page.bridgeSetValueCalls).toHaveLength(0);
     for (const result of results) expect(result.result).toMatchObject({ filled: true });
   });
 
@@ -606,13 +610,13 @@ describe('Website login fill on plain-http pages (A8)', () => {
     // risk: availability — a page that overrides SubtleCrypto.generateKey and never answers cannot wedge the tab
     it('times out when the https page key setup never returns', async() => {
       const { page, handler } = setup('https://app.example.test/login', 'https://app.example.test/sign-in', { deadlineMs: fillDeadlineMs });
-      const realCrypto = page.pageWindow.crypto;
-      page.pageWindow.crypto = { subtle: { generateKey: neverSettles } };
+      const realCrypto = page.isolatedCrypto;
+      page.isolatedCrypto = { subtle: { generateKey: neverSettles } };
 
       const first = await outcomeWithin(handler.handle({ accountId: 'account-17', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
       expect(first).toMatchObject({ filled: false, reason: 'fill_failed' });
 
-      page.pageWindow.crypto = realCrypto;
+      page.isolatedCrypto = realCrypto;
       const second = await outcomeWithin(handler.handle({ accountId: 'account-99', tabId: 'tab-one', agentId: 'qa-agent' }), 5_000);
       expect(second).toMatchObject({ filled: true });
     });
