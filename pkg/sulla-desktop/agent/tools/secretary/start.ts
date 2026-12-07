@@ -5,6 +5,7 @@
 
 import { BaseTool, ToolResponse } from '../base';
 
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { getSecretaryModeState } from '@pkg/main/secretaryModeState';
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 
@@ -28,6 +29,15 @@ export class SecretaryStartWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
+    // Starting Secretary Mode opens a tab, focuses the window and starts the
+    // microphone: only the human's own top-level chat agent may do that.
+    if (!TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground) {
+      return {
+        successBoolean: false,
+        responseString: 'secretary/start is unavailable to delegated jobs and other callers outside top-level Desktop chat because it opens Secretary Mode in front of the human and starts listening.',
+      };
+    }
+
     const current = getSecretaryModeState();
 
     if (current.listening) {
