@@ -5,8 +5,9 @@
 import type { WebContents } from 'electron';
 
 const WORLD_ID = 7312; // Separate from the page, preload, and vault-fill worlds.
-const MAX_CONTROLS = 100;
-const MAX_CANDIDATES = 500;
+/** Shared with WebsiteLoginSubmitScript so auto-submit can only press a control this view exposes. */
+export const MAX_CONTROLS = 100;
+export const MAX_CANDIDATES = 500;
 
 const LABELS = ['Continue', 'Sign in', 'Log in', 'Next', 'Submit', 'Verify', 'Confirm', 'Cancel', 'Back'] as const;
 

@@ -2,15 +2,17 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { MAX_CANDIDATES, MAX_CONTROLS } from '@pkg/main/browserTabs/CredentialFilledPageView';
 import type { WebsiteLoginAttempt } from './WebsiteLoginDomFill';
 
 /** An attempt's form is known only from references recorded in the fill world. */
 export class WebsiteLoginSubmitScript {
   static build(attempt: WebsiteLoginAttempt, origin: string): string {
-    return `(${ this.submit.toString().replace(/^static /, 'function ').replace(/^submit\(/, 'function submit(') })(${ JSON.stringify(attempt) }, ${ JSON.stringify(origin) })`;
+    const source = this.submit.toString().replace(/^static /, 'function ').replace(/^submit\(/, 'function submit(');
+    return `(${ source })(${ JSON.stringify(attempt) }, ${ JSON.stringify(origin) }, ${ MAX_CANDIDATES }, ${ MAX_CONTROLS })`;
   }
 
-  private static submit(attempt: WebsiteLoginAttempt, origin: string): 'observed' | 'refused' | 'unobserved' {
+  private static submit(attempt: WebsiteLoginAttempt, origin: string, maxCandidates: number, maxControls: number): 'observed' | 'refused' | 'unobserved' {
     const state = (globalThis as any)[attempt.key];
     if (!state || state.document !== document || Date.now() >= attempt.deadline || location.origin !== origin) return 'refused';
     const { usernameField, passwordField, form } = state as {
@@ -20,17 +22,27 @@ export class WebsiteLoginSubmitScript {
         usernameField.ownerDocument !== document || passwordField.ownerDocument !== document ||
         usernameField.form !== form || passwordField.form !== form) return 'refused';
 
-    // R3-02: click-equivalent only. Use the form's own visible, enabled submit control (the kind the
-    // restricted page view exposes as a button) and activate it with a real click so the page's own
-    // click handling runs. No visible submit control means no auto-submit.
+    // R3-02/R4-01: click-equivalent only. The submitter must be the filled form's own enabled submit
+    // button AND a button the restricted page view exposes (same selector, visibility rule and
+    // limits as CredentialFilledPageView), activated with a real click so page click handling runs.
     const isVisible = (el: Element) => {
-      if (!el.getClientRects().length) return false;
       const style = getComputedStyle(el);
-      return style.visibility !== 'hidden' && style.display !== 'none';
+      return style.visibility !== 'hidden' && style.display !== 'none' && el.getClientRects().length > 0;
     };
-    const candidates = (form.getRootNode() as Document | ShadowRoot).querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input[type="submit"], input[type="image"]');
-    const submitter = Array.from(candidates).find(el =>
-      el.form === form && (el.type === 'submit' || el.type === 'image') && !el.matches(':disabled') && isVisible(el));
+    const exposedButtons = new Set<Element>();
+    const all = document.querySelectorAll('button, [role="button"], a[href], input, textarea, select');
+    let controls = 0;
+    for (let i = 0; i < Math.min(all.length, maxCandidates) && controls < maxControls; i++) {
+      const el = all[i];
+      if (!isVisible(el)) continue;
+      controls++;
+      const inputButton = el.matches('input[type="submit"], input[type="button"], input[type="reset"]');
+      if (inputButton || !el.matches('input, textarea, select')) exposedButtons.add(el);
+    }
+    const candidates = form.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input[type="submit"]');
+    const own = (form.id ? document.querySelectorAll<HTMLButtonElement | HTMLInputElement>(`[form="${ CSS.escape(form.id) }"]`) : []);
+    const submitter = [...Array.from(candidates), ...Array.from(own)].find(el =>
+      el.form === form && el.type === 'submit' && !el.matches(':disabled') && exposedButtons.has(el));
     if (!submitter) return 'refused';
     const safeSubmission = () => {
       const attribute = (key: string) => submitter.getAttribute('form' + key) ?? form.getAttribute(key);

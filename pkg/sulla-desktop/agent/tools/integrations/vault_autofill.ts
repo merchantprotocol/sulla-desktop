@@ -79,6 +79,20 @@ export class VaultAutofillWorker extends BaseTool {
     ));
   }
 
+  /** R4-02: an explicit `origin: null` is a (failed) destination pin, not an omitted field. */
+  protected override parseInput(raw: unknown): Record<string, unknown> {
+    const parsed = super.parseInput(raw);
+    let source: unknown = raw;
+    if (typeof source === 'string') {
+      try { source = JSON.parse(source); } catch { return parsed; }
+    }
+    const record = source && typeof source === 'object' && !Array.isArray(source) ? source as Record<string, unknown> : null;
+    const nested = record?.input && typeof record.input === 'object' && !Array.isArray(record.input) ? record.input as Record<string, unknown> : null;
+    const explicitNull = (value: Record<string, unknown> | null) => value !== null && Object.hasOwn(value, 'origin') && value.origin === null;
+    if (explicitNull(record) || (!record?.origin && explicitNull(nested))) parsed.origin = '';
+    return parsed;
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const assetId = typeof input?.assetId === 'string' ? input.assetId.trim() : '';
     if (!assetId) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'invalid_request');

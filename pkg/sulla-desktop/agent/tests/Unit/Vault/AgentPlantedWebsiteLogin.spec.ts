@@ -925,6 +925,18 @@ describe('human-owned website Login items', () => {
   });
 
   // R3-03: a blank or whitespace-only origin is a (failed) pin, not "use the tab".
+  // R4-02: an explicit null origin survives input parsing as a pin; omission still defaults to the tab.
+  it('keeps an explicit null origin as a pin through the public input parser', () => {
+    const worker = new TestVaultAutofillWorker(wire(new SyntheticAgentWebsiteStore()).service, new SyntheticTabViewManager('https://x.ripplecore-synthetic.com/'), undefined as any, true);
+    const parse = (raw: unknown) => (worker as any).parseInput(raw) as Record<string, unknown>;
+
+    expect(parse({ assetId: 'synthetic-tab', origin: null })).toMatchObject({ origin: '' });
+    expect(parse(JSON.stringify({ assetId: 'synthetic-tab', origin: null }))).toMatchObject({ origin: '' });
+    expect(parse({ input: { assetId: 'synthetic-tab', origin: null } })).toMatchObject({ origin: '' });
+    expect(parse({ assetId: 'synthetic-tab' })).not.toHaveProperty('origin');
+    expect(parse({ assetId: 'synthetic-tab', origin: 'https://x.ripplecore-synthetic.com' }).origin).not.toBe('');
+  });
+
   it.each(['', '   '])('refuses a supplied blank origin %j instead of defaulting to the tab', async(origin) => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, HUMAN_ITEM_ID, { urls: ['https://*.ripplecore-synthetic.com'] });

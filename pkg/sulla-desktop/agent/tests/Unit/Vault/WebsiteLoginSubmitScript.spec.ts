@@ -4,6 +4,7 @@
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
+import { MAX_CANDIDATES, MAX_CONTROLS } from '../../../../main/browserTabs/CredentialFilledPageView';
 import { WebsiteLoginSubmitScript } from '../../../../main/startup/WebsiteLoginSubmitScript';
 
 const ORIGIN = 'https://staging.ripplecore-synthetic.com';
@@ -68,6 +69,31 @@ describe('website-login submit script (click-equivalent)', () => {
     p.window.document.querySelector('button')!.addEventListener('click', event => event.preventDefault());
     expect(p.run()).toBe('unobserved');
     expect(p.submits()).toBe(0);
+  });
+
+  // R4-01: parity with the restricted page view; auto-submit never presses a control that view does not expose.
+  it('refuses an image submitter, which the restricted view lists as a handle-less field', () => {
+    const p = page(`<form method="post" action="/session">${ FIELDS }<input type="image" alt="Go"></form>`);
+    expect(p.run()).toBe('refused');
+    expect(p.submits()).toBe(0);
+  });
+
+  it('refuses a submit button beyond the view\'s candidate limit', () => {
+    const filler = '<span role="button" style="display:none"></span>'.repeat(MAX_CANDIDATES);
+    const p = page(`${ filler }<form method="post" action="/session">${ FIELDS }<button type="submit">Go</button></form>`);
+    expect(p.run()).toBe('refused');
+  });
+
+  it('refuses a submit button beyond the view\'s visible-control limit', () => {
+    const filler = '<button type="button">x</button>'.repeat(MAX_CONTROLS);
+    const p = page(`${ filler }<form method="post" action="/session">${ FIELDS }<button type="submit">Go</button></form>`);
+    expect(p.run()).toBe('refused');
+  });
+
+  it('still submits when the button is inside both limits', () => {
+    const filler = '<button type="button">x</button>'.repeat(MAX_CONTROLS - 5);
+    const p = page(`${ filler }<form method="post" action="/session">${ FIELDS }<button type="submit">Go</button></form>`);
+    expect(p.run()).toBe('observed');
   });
 
   it('refuses when the filled fields were moved out of the recorded form', () => {
