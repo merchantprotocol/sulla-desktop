@@ -110,6 +110,34 @@ async function readBody(response: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+describe('provider bridge upstream read failure', () => {
+  it('closes the CLI response prematurely when the Vault body errors after headers were sent', async() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let failBody: ((error: Error) => void) | undefined;
+    const broker = new DeferredVaultBroker(new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('event: ping\ndata: {}\n\n'));
+        failBody = error => controller.error(error);
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+    // A watchdog far beyond the test bound proves the close comes from the read error, not the timer.
+    const lease = await openBridge(broker, 60_000);
+    const response = await within(
+      post(requestUrl(lease), token(lease), '{"model":"claude-opus-4","stream":true}'), 1_000,
+      'bridge did not send headers for a streaming Vault response',
+    );
+    const firstChunk = new Promise<string>(resolve => response.once('data', chunk => resolve(String(chunk))));
+    expect(await within(firstChunk, 1_000, 'first Vault chunk did not reach the CLI')).toContain('event: ping');
+    const closed = new Promise<void>(resolve => response.once('close', resolve));
+    failBody?.(new Error('synthetic Vault body read failure'));
+    await within(closed, 1_000, 'CLI response stayed open after the Vault body failed mid-stream');
+
+    expect(response.statusCode).toBe(200);
+    expect(response.complete).toBe(false);
+  });
+});
+
 describe('provider bridge stream silence watchdog', () => {
   it('destroys a client response after a silent Vault body and cancels that Vault stream', async() => {
     const warnings: string[] = [];
