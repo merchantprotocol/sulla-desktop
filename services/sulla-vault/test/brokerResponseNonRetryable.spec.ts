@@ -271,6 +271,22 @@ describe('Vault response inspection rejections', () => {
     expect(body).toMatchObject({ reason: 'connect_ECONNREFUSED', retryable: true });
   });
 
+  it('preserves the trusted local memory-budget capacity reason', async() => {
+    const app = express();
+    app.post('/v1/broker/execute-stream', (_request, _response, next) => {
+      next(new LocalVaultError('VAULT_BUSY', 503, 'Vault is busy inspecting a credential-bearing JSON response', 'memory_budget'));
+    });
+    new VaultErrorHandler().register(app);
+
+    const response = await requestBroker(await listen(app));
+    const body = JSON.parse(response.body) as { reason?: string; retryable?: boolean };
+
+    expect(response.status).toBe(503);
+    expect(response.headers['x-sulla-vault-error-reason']).toBe('memory_budget');
+    expect(response.headers['x-should-retry']).toBe('true');
+    expect(body).toMatchObject({ reason: 'memory_budget', retryable: true });
+  });
+
   it('classifies chunked unframed text that crosses the inspection cap as a non-retryable guard rejection', async() => {
     const upstream = await LocalUpstream.listen((_request, response) => {
       response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });

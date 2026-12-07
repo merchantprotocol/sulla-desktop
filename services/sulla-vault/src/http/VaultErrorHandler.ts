@@ -12,6 +12,8 @@ import { UPSTREAM_RETRY_AFTER_SECONDS, describeUpstreamError, isUpstreamNetworkE
 import { VaultHttpError } from './VaultRequestInput.js';
 import type { VaultCallInstrumentation } from '../observability/VaultCallInstrumentation.js';
 
+const SAFE_CAPACITY_REASONS = Object.freeze(['memory_budget']);
+
 /**
  * The vault's last middleware: maps vault, request, unique-violation, database and upstream
  * errors to their HTTP status and JSON body; anything else is a logged 500.
@@ -35,9 +37,11 @@ export class VaultErrorHandler {
           error.reason === 'upstream_response_incomplete';
         const retryable = interruptedResponse || error.code === 'upstream_failed' || error.code === 'upstream_timeout' ||
           (error.code === 'VAULT_BUSY' && error.status === 503);
+        const trustedLocalReason = LocalVaultError.safeTransportReason(error.reason) ||
+          (error.code === 'VAULT_BUSY' && error.status === 503 && SAFE_CAPACITY_REASONS.includes(error.reason ?? ''));
         const responseReason = guardRejection
           ? LocalVaultError.safeGuardReason(error.reason) ? error.reason : undefined
-          : LocalVaultError.safeTransportReason(error.reason) ? error.reason : undefined;
+          : trustedLocalReason ? error.reason : undefined;
         if (request.path.startsWith('/v1/broker/')) {
           response.setHeader('X-Sulla-Vault-Error', error.code);
           if (guardRejection) response.setHeader('X-Should-Retry', 'false');
