@@ -281,13 +281,54 @@ describe('Vault credential response streaming', () => {
       for (let split = 1; split < bytes.byteLength; split++) {
         const guard = new CredentialStreamResponseGuard([secret], format, 4096);
         const output: Buffer[] = [];
-        try {
-          output.push(...guard.push(bytes.subarray(0, split)), ...guard.push(bytes.subarray(split)), ...guard.finish());
-        } catch { /* Rejecting the reply is safe; only emitted bytes are checked. */ }
+        let failed = false;
+        for (const chunk of [bytes.subarray(0, split), bytes.subarray(split)]) {
+          try {
+            const released = guard.push(chunk);
+            output.push(...released);
+          } catch {
+            failed = true;
+            break;
+          }
+        }
+        if (!failed) {
+          try {
+            const released = guard.finish();
+            output.push(...released);
+          } catch { /* Rejecting the reply is safe; emitted bytes are still checked below. */ }
+        }
         const emitted = Buffer.concat(output).toString('utf8');
         expect(variants.some(variant => emitted.includes(variant))).toBe(false);
       }
     }
+  });
+  it('does not emit a credential reconstructed across decoded SSE deltas split inside a UTF-8 character', () => {
+    const secret = 'synthetic-prefix-雪-credential-0123456789';
+    const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ delta: { text } }) }\n\n`;
+    const bytes = Buffer.from(`${ frame('synthetic-prefix-') }${ frame('雪-credential-0123456789') }`, 'utf8');
+    const multibyteStart = bytes.indexOf(Buffer.from('雪', 'utf8'));
+    const split = multibyteStart + 1;
+    const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
+    const output: Buffer[] = [];
+    let failed = false;
+
+    for (const chunk of [bytes.subarray(0, split), bytes.subarray(split)]) {
+      try {
+        const released = guard.push(chunk);
+        output.push(...released);
+      } catch {
+        failed = true;
+        break;
+      }
+    }
+    if (!failed) {
+      try {
+        const released = guard.finish();
+        output.push(...released);
+      } catch { /* The previously released bytes remain evidence even if finish rejects. */ }
+    }
+
+    expect(Buffer.concat(output).toString('utf8')).not.toContain(secret);
   });
   it('delivers a complete safe SSE frame promptly when a line-break-bearing credential is present', () => {
     // risk: availability — the cross-frame fallback must not withhold whole safe frames until the stream ends.
