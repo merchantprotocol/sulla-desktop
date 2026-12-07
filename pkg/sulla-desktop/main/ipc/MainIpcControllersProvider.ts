@@ -25,6 +25,7 @@ import { getIpcMainProxy } from '../ipcMain';
 import { MessageBusIpcController } from '../messageBusIpc';
 import { awaitDatabaseReady } from '../dbBootGate';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
+import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { ModelDefaultsIpcController } from '../modelDefaultsIpc';
 import { ModelRoutingIpcController } from '../modelRoutingIpc';
 import { OrgConversationsIpcController } from '../orgConversationsIpc';
@@ -118,6 +119,11 @@ export class MainIpcControllersProvider {
       allWebContents: () => webContents.getAllWebContents(),
       browserSession: () => getBrowserSession(),
       send:           (wc, channel, payload) => safeSend(wc, channel, payload),
+    }, {
+      ownsTabWindow: (sender, assetId) => {
+        const senderWindow = BrowserWindow.fromWebContents(sender);
+        return Boolean(senderWindow && !senderWindow.isDestroyed() && BrowserTabViewManager.getInstance().getOwnerWindow(assetId) === senderWindow);
+      },
     });
     this.modelRouting = new ModelRoutingIpcController(raw, {
       router:                   modelRouter as any,

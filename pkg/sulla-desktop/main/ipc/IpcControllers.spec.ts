@@ -72,7 +72,7 @@ describe('IpcController channel registration', () => {
     ['model defaults', ipc => new ModelDefaultsIpcController(ipc, { state: vi.fn(), set: vi.fn(), reset: vi.fn() }), ['model-defaults:get', 'model-defaults:set', 'model-defaults:reset']],
     ['support sessions', ipc => new SupportSessionIpcController(ipc, new SupportSessionCloudClient(vi.fn())), ['support-session:get', 'support-session:events', 'support-session:end', 'support-session:extend', 'support-session:verify-rpc', 'support-session:presence']],
     ['conversation messages', ipc => new ConversationMessagesIpcController(ipc, { appendMany: vi.fn(), list: vi.fn(), count: vi.fn() }, log), ['conversation-messages:append', 'conversation-messages:list', 'conversation-messages:count']],
-    ['tabs', ipc => new TabsIpcController(ipc, { list: vi.fn(), getActiveAssetId: vi.fn(), open: vi.fn(), close: vi.fn(), setActive: vi.fn(), onChange: vi.fn() }, { allWebContents: () => [], browserSession: () => null, send: vi.fn() }), ['tabs:list', 'tabs:active', 'tabs:open', 'tabs:close', 'tabs:setActive']],
+    ['tabs', ipc => new TabsIpcController(ipc, { list: vi.fn(), getActiveAssetId: vi.fn(), open: vi.fn(), close: vi.fn(), setActive: vi.fn(), onChange: vi.fn() }, { allWebContents: () => [], browserSession: () => null, send: vi.fn() }, { ownsTabWindow: () => true }), ['tabs:list', 'tabs:active', 'tabs:open', 'tabs:close', 'tabs:setActive']],
     ['model routing', ipc => new ModelRoutingIpcController(ipc, { router: { onStatusChange: vi.fn() } as any, recommendedState: vi.fn(), listAgents: vi.fn(), onIntegrationValueChange: vi.fn(), broadcast: vi.fn() }), ['model-routing:preview', 'chat-workflow:outcomes', 'chat-workflow:history', 'chat-workflow:get', 'chat-workflow:save', 'chat-workflow:execution', 'model-routing:get', 'model-routing:set', 'model-routing:reset', 'model-routing:worker-set', 'model-routing:refresh', 'model-routing:cli-check', 'model-routing:cli-update']],
     ['chat heartbeat', ipc => new ChatHeartbeatIpcController(ipc, () => ({}) as any, async() => ({ channel: 'sulla-desktop' })), ['chat-heartbeat:register', 'chat-heartbeat:set', 'chat-heartbeat:unregister']],
     ['extension ui', ipc => new ExtensionUiIpcController(ipc, { readGuard: guard as any, onHookAudit: vi.fn(async() => undefined), broadcast: vi.fn() }), ['extensions-ui:list', 'extension-permissions:local', 'extension-permissions:list', 'extension-permissions:audit', 'extension-permissions:set-hook', 'extension-permissions:revoke-all', 'extension-permissions:set-rail-hidden']],
@@ -186,12 +186,27 @@ describe('IpcController delegation', () => {
     const app = { session: {} } as any;
     const guest = { session: browserSession } as any;
     const send = vi.fn();
-    new TabsIpcController(ipc, registry, { allWebContents: () => [app, guest], browserSession: () => browserSession, send }).register();
+    new TabsIpcController(ipc, registry, { allWebContents: () => [app, guest], browserSession: () => browserSession, send }, { ownsTabWindow: () => true }).register();
     onChange([{ assetId: 'x' }]);
     expect(send).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledWith(app, 'tabs:change', [{ assetId: 'x' }]);
     ipc.invoke('tabs:open', {}, { assetId: 'a', url: 'https://x', title: 'X' });
     expect(registry.open).toHaveBeenCalledWith({ assetId: 'a', url: 'https://x', title: 'X', origin: 'user' });
+  });
+
+  it('does not acknowledge an agent tab suggestion from a non-owning window', () => {
+    const ipc = new FakeIpc();
+    const registry = { list: vi.fn(), getActiveAssetId: vi.fn(), open: vi.fn(), close: vi.fn(), setActive: vi.fn(), onChange: vi.fn() };
+    const owner = {};
+    const otherWindow = {};
+    new TabsIpcController(ipc, registry, { allWebContents: () => [], browserSession: () => null, send: vi.fn() }, {
+      ownsTabWindow: sender => sender === owner,
+    }).register();
+
+    expect(ipc.invoke('tabs:setActive', { sender: otherWindow }, 'agent-tab')).toBe(false);
+    expect(registry.setActive).not.toHaveBeenCalled();
+    expect(ipc.invoke('tabs:setActive', { sender: owner }, 'agent-tab')).toBe(true);
+    expect(registry.setActive).toHaveBeenCalledWith('agent-tab');
   });
 
   it('rejects Workflow edits from a subframe before reaching settings or routing', async() => {

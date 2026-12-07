@@ -1095,10 +1095,17 @@ function activateTab(tab: HeaderTab): void {
   router.push(tab.route);
 }
 
-function acknowledgeSuggestion(tab: HeaderTab): void {
+async function acknowledgeSuggestion(tab: HeaderTab): Promise<void> {
   if (!tab.agentSuggestion || !tab.browserId) return;
   const browserTab = browserTabs.find(candidate => candidate.id === tab.browserId);
   if (!browserTab) return;
+  if (browserTab.assetId) {
+    // Main accepts a suggestion only from the window that owns its native
+    // view. Don't clear this window's mirror optimistically: another window
+    // can render the same agent tab without owning it.
+    const accepted = await ipcRenderer.invoke('tabs:setActive' as any, browserTab.assetId).catch(() => false);
+    if (accepted !== true) return;
+  }
   const section = browserTab.suggestionSection;
   const documentFile = browserTab.suggestionDocumentFile;
   updateTab(browserTab.id, {
@@ -1108,9 +1115,6 @@ function acknowledgeSuggestion(tab: HeaderTab): void {
     ...(documentFile ? { documentFile, title: documentFile.path.split('/').at(-1) || 'Paper' } : {}),
     ...(section ? { section } : {}),
   });
-  if (browserTab.assetId) {
-    void ipcRenderer.invoke('tabs:setActive' as any, browserTab.assetId).catch(() => undefined);
-  }
 }
 
 const tabSections = computed<TabStripSection[]>(() => {
