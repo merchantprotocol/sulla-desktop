@@ -27,12 +27,6 @@ export class ChatFilesDrawerState {
     private readonly isVisible: () => boolean,
   ) {}
 
-  /** The rail button: flips this chat's drawer, but only when this chat is the one on screen. */
-  toggleFromRail(): void {
-    if (!this.isVisible()) return;
-    this.set(!this.open.value);
-  }
-
   close(): void {
     this.set(false);
   }

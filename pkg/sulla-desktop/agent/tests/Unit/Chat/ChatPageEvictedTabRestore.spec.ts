@@ -13,10 +13,6 @@ const f = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => ({ webUtils: { getPathForFile: () => '' }, ipcRenderer: { invoke: vi.fn(), on: vi.fn(), removeListener: vi.fn(), send: vi.fn() } }));
-vi.mock('../../../../pages/chat/composables/useChatDrawerSetting', async() => {
-  const { ref } = await import('vue');
-  return { useChatDrawerSetting: () => ref(false) };
-});
 vi.mock('../../../../pages/chat/components/sidedock/SideDock.vue', () => ({ default: { name: 'SideDock', render: () => null } }));
 vi.mock('@pkg/main/cloud/byoUsageSync', () => ({ ByoUsageSync: { enqueue: vi.fn(), flush: vi.fn(), start: vi.fn(), stop: vi.fn() } }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {
