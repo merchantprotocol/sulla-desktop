@@ -826,6 +826,7 @@ describe('foreground authority for visible browser tabs', () => {
       expect(tabRegistry.get('legacy-popup-tab')).toBeNull();
       expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
     } finally {
+      manager.destroyView('legacy-popup-tab');
       cleanup();
     }
   });

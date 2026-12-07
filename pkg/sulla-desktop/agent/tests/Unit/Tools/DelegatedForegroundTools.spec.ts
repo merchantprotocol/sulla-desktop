@@ -116,14 +116,14 @@ describe('files/open from a caller without foreground authority', () => {
     expect(result.responseString).toMatch(/background/i);
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
-  it('keeps a repeated visible-chat Files request in the background after a background open', async() => {
-    // risk: focus — the short retry cache must not replay a foreground result to an agent caller.
+  it('deduplicates a repeated visible-chat Files request in the background', async() => {
+    // risk: duplicate delivery — denied foreground authority must leave the request on the background retry key.
     const recentOpens = new RecentFileOpenRegistry();
     const input = { path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true };
     await new FilesOpenProbe(recentOpens).run(input, { threadId: 'chat-thread' });
     await new FilesOpenProbe(recentOpens).run(input, topLevelChat);
 
-    expect(openFilesCommands().map(command => command.focus)).toEqual([false, false]);
+    expect(openFilesCommands().map(command => command.focus)).toEqual([false]);
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 

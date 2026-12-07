@@ -193,11 +193,13 @@ export class FilesOpenWorker extends FilesTool {
     }
     const result = await budget.run('waiting for the Desktop to acknowledge the Files tab', () => this.requestOpenResult(agentWindow, input, fileId, collectionId, resolvedPath, fileKind, budget));
     if (input.focus) agentWindow.focus();
-    const reason = decision.reason === 'requested-tab'
-      ? (fileKind === 'folder' && input.placement !== 'tab' ? 'That folder was opened in the Files tab; inline cards are for files.' : undefined)
-      : decision.reason === 'sub-agent'
-        ? 'Inline cards only appear in a visible Desktop chat; this hidden sub-agent call was opened in the Files tab instead.'
-        : 'Inline cards only appear in a visible Desktop chat; this call was opened in the Files tab instead.';
+    const reason = decision.kind === 'legacy-tab' && !input.focus
+      ? 'Opened in the background; the human can switch to it.'
+      : decision.reason === 'requested-tab'
+        ? (fileKind === 'folder' && input.placement !== 'tab' ? 'That folder was opened in the Files tab; inline cards are for files.' : undefined)
+        : decision.reason === 'sub-agent'
+          ? 'Inline cards only appear in a visible Desktop chat; this hidden sub-agent call was opened in the Files tab instead.'
+          : 'Inline cards only appear in a visible Desktop chat; this call was opened in the Files tab instead.';
     return { successBoolean: true, responseString: JSON.stringify({ ...result, ...(reason ? { reason } : {}) }) };
   }
 
