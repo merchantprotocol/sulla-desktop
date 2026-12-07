@@ -159,7 +159,7 @@ export class FilesOpenWorker extends FilesTool {
     // Agent requests never take the human's view. A requested focus on the
     // Files-tab route is represented as a click-to-open suggestion instead.
     const focus = false;
-    const agentSuggestion = decision.kind === 'legacy-tab' && input.focus !== false;
+    const agentSuggestion = decision.kind === 'legacy-tab';
     const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit', agentSuggestion]) : '';
     return budget.run('waiting for the file open result', () => this.recentOpenRegistry.openOnce(key, () => this.present({ ...input, focus, agentSuggestion }, fileId, collectionId, resolvedPath, fileKind, decision, budget)));
   }
