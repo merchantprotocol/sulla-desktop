@@ -95,10 +95,13 @@ export async function wakeParentGraph(
   failureReason?: string,
   taskIndex = 0,
   terminal?: AgentTerminalNotice,
+  options: { acceptedResult?: boolean; queuedAtMs?: number } = {},
 ): Promise<boolean> {
   if (!parentThreadId) return false;
 
-  return enqueueAgentCompletion(parentChannel, parentThreadId, { jobId, taskIndex, results, failureReason, terminal });
+  return enqueueAgentCompletion(parentChannel, parentThreadId, {
+    jobId, taskIndex, results, failureReason, terminal, acceptedResult: options.acceptedResult, queuedAtMs: options.queuedAtMs,
+  });
 }
 
 // ─── Proactive completion card ───────────────────────────────────
@@ -189,28 +192,75 @@ export class JobCompletionDelivery {
   }
 
   async deliver(job: AgentJob, results: AgentJobResult[], taskIndex = 0, failureReason?: string): Promise<boolean> {
+    const task = job.tasks[taskIndex];
+    const isAcceptedReturn = task?.returnedAt !== undefined;
+    const deliveryResults = isAcceptedReturn
+      ? [task.acceptedResult ?? returnedJobResult(task, task.label || task.agentId, task.threadId ?? '')]
+      : results;
+    // A post-return provider/runner error cannot replace the first accepted contract.
+    const deliveryFailureReason = isAcceptedReturn ? undefined : failureReason;
     // A task stop captured a durable lifecycle outbox entry before aborting.
     // Keep any late result in agent_jobs, but let that stop notice own the
     // parent wake instead of racing the ordinary completion handoff.
-    if (job.tasks[taskIndex]?.parentLifecycleWakeOwner === 'lifecycle') return true;
-    const terminal = this.terminalNotice(job, taskIndex, failureReason);
+    if (task?.parentLifecycleWakeOwner === 'lifecycle') return true;
+    const terminal = this.terminalNotice(job, taskIndex, deliveryFailureReason);
     // Intentional stops are audit state, not completions. Never notify or wake
     // the parent; the repository marks them consumed before runtime abort.
     if (terminal?.status === 'stopped' && terminal.stoppedBy) return true;
-    const orphan = await this.orphanedChildResults.capture(job, results, taskIndex);
+    const orphan = await this.orphanedChildResults.capture(job, deliveryResults, taskIndex);
     if (orphan) {
       if (orphan.duplicate || !orphan.route) return true;
-      const orphanResults = this.orphanedChildRerouter.results(orphan, results);
+      const orphanResults = this.orphanedChildRerouter.results(orphan, deliveryResults);
       const orphanReason = `orphaned child result: job ${ job.jobId } settled after its manager became ${ orphan.notice.managerStatus }`;
-      return wakeParentGraph(orphan.route.channel, orphan.route.threadId, job.jobId, orphanResults, orphanReason, taskIndex, terminal);
+      return wakeParentGraph(orphan.route.channel, orphan.route.threadId, job.jobId, orphanResults, orphanReason, taskIndex, terminal, {
+        acceptedResult: isAcceptedReturn,
+        queuedAtMs: task?.returnedAt,
+      });
     }
     const channel = job.parentChannel || 'sulla-desktop';
     // Bounded (a few seconds at most) and never fatal: a plain card is the fallback.
-    const card = results.length && !failureReason
-      ? await this.cards.build(job, results, taskIndex).catch(() => undefined)
+    const card = deliveryResults.length && !deliveryFailureReason
+      ? await this.cards.build(job, deliveryResults, taskIndex).catch(() => undefined)
       : undefined;
-    await emitProactiveCompletion(channel, job.jobId, results, failureReason, job.parentThreadId, terminal, card);
-    return wakeParentGraph(channel, job.parentThreadId, job.jobId, results, failureReason, taskIndex, terminal);
+    await emitProactiveCompletion(channel, job.jobId, deliveryResults, deliveryFailureReason, job.parentThreadId, terminal, card);
+    return wakeParentGraph(channel, job.parentThreadId, job.jobId, deliveryResults, deliveryFailureReason, taskIndex, terminal, {
+      acceptedResult: isAcceptedReturn,
+      queuedAtMs: task?.returnedAt,
+    });
+  }
+
+  /**
+   * Offers a validated return_result value without waiting for its runner to
+   * settle. The durable task return is written before this is called; the
+   * parent inbox's job/task key coalesces this with later runner settlement.
+   */
+  async deliverAccepted(job: AgentJob, taskIndex: number): Promise<boolean> {
+    const task = job.tasks[taskIndex];
+    if (!task || task.returnedAt === undefined) return false;
+
+    const result = task.acceptedResult ?? returnedJobResult(task, task.label || task.agentId, task.threadId ?? '');
+    return wakeParentGraph(job.parentChannel || 'sulla-desktop', job.parentThreadId, job.jobId, [result], undefined, taskIndex, undefined, {
+      acceptedResult: true,
+      queuedAtMs: task.returnedAt,
+    });
+  }
+}
+
+/** Thin owner for the accepted-result seam; the service writes the winning payload before this handoff. */
+export class AcceptedResultHandoff {
+  constructor(private readonly delivery: Pick<JobCompletionDelivery, 'deliverAccepted'>) {}
+
+  async deliver(job: AgentJob, taskIndex: number): Promise<boolean> {
+    const task = job.tasks[taskIndex];
+    if (!task || task.returnedAt === undefined) return false;
+    try {
+      return await this.delivery.deliverAccepted(job, taskIndex);
+    } catch {
+      // Acceptance is already durable; the recovery sweep will replay it if
+      // the process failed before the parent inbox could be woken.
+      console.warn(`[AcceptedResultHandoff] Immediate delivery failed for ${ job.jobId }#${ taskIndex }; durable replay will retry.`);
+      return false;
+    }
   }
 }
 

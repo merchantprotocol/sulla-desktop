@@ -32,6 +32,7 @@ import { stripProtocolTags } from '../utils/stripProtocolTags';
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
 import { TurnOutputCounter } from '../services/TurnOutputCounter';
 import { ToolStepRecorder, type ToolStepProvider, type ToolStepSource, type ToolStepTimingSink } from '../services/ToolStepRecorder';
+import type { ChatStallTraceFields, ChatStallTraceProvider } from '../services/ChatStallTraceRecorder';
 import type { NodeRunContext } from '../nodes/BaseNode';
 import type { BaseThreadState } from '../nodes/Graph';
 import type { ToolResult } from '../types';
@@ -79,6 +80,9 @@ export interface ToolExecutorContext {
 
   /** Bump state version (currently a no-op but part of the contract) */
   bumpStateVersion(state: BaseThreadState): void;
+
+  /** Payload-free diagnostics adapter supplied by BaseNode; optional in isolated test contexts. */
+  recordChatStallTrace?(state: BaseThreadState, fields: ChatStallTraceFields): void;
 }
 
 // ============================================================================
@@ -585,6 +589,9 @@ export class ToolExecutor {
       const started = recorder.startToolStep({ toolRunId, toolName, args, source });
       if (!started) return recorder.hasOpenToolStep(toolRunId) || recorder.hasCompletedToolStep(toolRunId);
     }
+    this.ctx.recordChatStallTrace?.(state, {
+      phase: 'tool_started', callId: toolRunId, source: 'tool_start', status: 'started',
+    });
     // Provider CLI tool starts are counted at BaseNode's onToolStarted
     // boundary with their provider-owned id. The transcript bridge passes
     // `provider` here only to publish the call; counting this scoped transcript
@@ -684,6 +691,12 @@ export class ToolExecutor {
     if (kind !== 'provider') RunActivity.recordActionForMetadata(state.metadata, 'tool_end', 'tool', toolRunId);
     (state.metadata as any).lastAgentActivityAt = Date.now();
     RunActivity.touch(state.metadata);
+    const traceProvider = kind === 'provider' ? this.chatStallTraceProvider(state) : undefined;
+    this.ctx.recordChatStallTrace?.(state, {
+      phase: 'executor_completed', callId: toolRunId, source: kind === 'provider' ? 'cli_output' : 'tool_result',
+      ...(traceProvider ? { provider: traceProvider } : {}),
+      success, status: success ? 'completed' : 'failed',
+    });
     const connectionId = (state.metadata.wsChannel) || DEFAULT_WS_CHANNEL;
     const sent = await this.dispatchToWebSocket(connectionId, {
       type: 'progress',
@@ -697,6 +710,11 @@ export class ToolExecutor {
         ...(payloadThreadId ? { payloadThreadId, payloadPersisted: true } : {}),
       },
       timestamp: Date.now(),
+    });
+    this.ctx.recordChatStallTrace?.(state, {
+      phase: sent ? 'ui_result_sent' : 'ui_result_not_sent', callId: toolRunId,
+      source: 'tool_result', ...(traceProvider ? { provider: traceProvider } : {}),
+      success, status: sent ? 'ok' : 'error',
     });
 
     // Mirror to parent channel so subconscious tool results appear in the UI
@@ -905,6 +923,11 @@ export class ToolExecutor {
     }
 
     this.ctx.bumpStateVersion(state);
+    this.ctx.recordChatStallTrace?.(state, {
+      phase: 'result_queued', callId: toolCallId, source: 'tool_result',
+      provider: this.chatStallTraceProvider(state),
+      success: result.success, status: result.success ? 'completed' : 'failed',
+    });
   }
 
   // --------------------------------------------------------------------------
@@ -914,6 +937,18 @@ export class ToolExecutor {
   private async dispatchToWebSocket(connectionId: string, message: unknown): Promise<boolean> {
     const wsService = getWebSocketClientService();
     return await wsService.send(connectionId, message);
+  }
+
+  private chatStallTraceProvider(state: BaseThreadState): ChatStallTraceProvider {
+    switch ((state.metadata as any).toolStepProvider) {
+      case 'codex': return 'codex';
+      case 'claude':
+      case 'claude-code': return 'claude-code';
+      case 'cursor': return 'cursor';
+      case 'opencode': return 'opencode';
+      case 'api': return 'api';
+      default: return 'unknown';
+    }
   }
 
   private persistStructuredToolRunRecord(

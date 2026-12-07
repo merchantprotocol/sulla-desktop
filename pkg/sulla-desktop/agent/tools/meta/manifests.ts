@@ -36,14 +36,15 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'search_conversation_logs',
-    description: 'Read-only search over ~/sulla/logs/ for the Conversation Reader. Pass thread_id to resolve that conversation\'s specific log file(s) (channel-scoped .log plus the conv_<id>.jsonl event stream); omit it to scan all thread-scoped log files within a recency window (since / days). Add keyword to filter to matching content lines instead of whole-file listings/previews. Excludes global non-thread-scoped infra logs (chat.log, dispatcher.log, index.log, etc).',
+    description: 'Read-only search over ~/sulla/logs/ for the Conversation Reader. Pass thread_id to resolve that conversation\'s specific log file(s) (channel-scoped .log plus the conv_<id>.jsonl event stream); omit it to scan all thread-scoped log files within a recency window (since / days). Add keyword to filter matching content. Set diagnostic_mode to chat_stall_trace to return only validated, payload-free Trace episode metadata from per-thread JSONL records. Excludes global non-thread-scoped infra logs (chat.log, dispatcher.log, index.log, etc).',
     category:    'observation',
     schemaDef:   {
+      diagnostic_mode: { type: 'enum', optional: true, enum: ['chat_stall_trace'], description: 'Safe structured diagnostic mode. chat_stall_trace reads only validated trace metadata from thread JSONL logs; keyword searches only the projected safe fields.' },
       thread_id: { type: 'string', optional: true, description: 'Conversation/thread id to resolve log files for. Provide this or rely on the recency window below.' },
-      keyword:   { type: 'string', optional: true, description: 'Case-insensitive substring to filter matched files down to content lines.' },
+      keyword:   { type: 'string', optional: true, description: 'Case-insensitive substring filter. In chat_stall_trace mode, matches only projected safe fields; a supplied raw run/call ID is hashed before matching.' },
       since:     { type: 'string', optional: true, description: 'ISO 8601 timestamp lower bound for the recency window (ignored when thread_id is set).' },
       days:      { type: 'number', optional: true, description: 'Recency window in days from now, used when since is omitted (ignored when thread_id is set).' },
-      limit:     { type: 'number', optional: true, description: 'Max files or matching lines to return (default 50, max 200).' },
+      limit:     { type: 'number', optional: true, description: 'Max files, matching lines, or trace events to return (default 50, max 200).' },
     },
     operationTypes: ['read'],
     loader:         () => import('./search_conversation_logs'),

@@ -36,6 +36,73 @@ describe('AgentCompletionRecoveryService', () => {
     expect(recovery.inFlightCount()).toBe(0);
   });
 
+  it('replays accepted contracts before runner settlement in durable acceptance order after restart', async() => {
+    // risk: a process crash after durable acceptance but before runner exit must not strand or reorder child results.
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const source = {
+      getPendingCompletions: vi.fn().mockResolvedValue([{
+        jobId: 'job-accepted-recovery', status: 'running', createdAt: 1, finishedAt: null, taskCount: 2,
+        tasks: [
+          { status: 'running', returnedAt: 20, acceptedResult: result('B') },
+          { status: 'running', returnedAt: 10, acceptedResult: result('A') },
+        ],
+        results: [], parentChannel: 'parent', parentThreadId: 'thread',
+      }]),
+    };
+    const recovery = new AgentCompletionRecoveryService(source as any, inbox, undefined, () => 100);
+
+    await recovery.recover();
+
+    const entries = inbox.take('parent', 'thread');
+    expect(entries.map(entry => entry.taskIndex)).toEqual([1, 0]);
+    expect(entries.map(entry => entry.results[0].label)).toEqual(['A', 'B']);
+    expect(entries.every(entry => entry.acceptedResult)).toBe(true);
+  });
+
+  it('reissues a missed wake hint from the immutable accepted result without duplicating its inbox entry', async() => {
+    // risk: a wake is only a hint — a dropped dispatch must be recoverable without losing or duplicating the durable winner.
+    let wakeHints = 0;
+    const dispatcher = new CompletionIdleDispatcher();
+    dispatcher.register(() => { wakeHints++; });
+    const inbox = new AgentCompletionInboxService(dispatcher, new CompletionFormatter(8_000));
+    const accepted = result('accepted');
+    const job: any = {
+      jobId: 'job-missed-wake', status: 'running', createdAt: 1, finishedAt: null, taskCount: 1,
+      tasks: [{ status: 'running', returnedAt: 10, acceptedResult: accepted }], results: [],
+      parentChannel: 'parent', parentThreadId: 'thread',
+    };
+    const source = { getPendingCompletions: vi.fn().mockResolvedValue([job]) };
+    const recovery = new AgentCompletionRecoveryService(source as any, inbox, undefined, () => 100);
+
+    // First hint is intentionally not consumed; recovery must signal the existing entry again.
+    inbox.enqueue('parent', 'thread', { jobId: job.jobId, taskIndex: 0, results: [accepted], acceptedResult: true, queuedAtMs: 10 });
+    await recovery.recover();
+
+    expect(wakeHints).toBe(2);
+    expect(inbox.pendingCount()).toBe(1);
+    expect(inbox.take('parent', 'thread').map(entry => entry.results[0])).toEqual([accepted]);
+  });
+
+  it('recovers an accepted contract even if its runner stopped before the parent acknowledged it', async() => {
+    // risk: runner cleanup/stop after acceptance must not erase the durable winner from recovery.
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const accepted = result('accepted before stop');
+    const source = {
+      getPendingCompletions: vi.fn().mockResolvedValue([{
+        jobId: 'job-stopped-after-return', status: 'stopped', createdAt: 1, finishedAt: 30, taskCount: 1,
+        tasks: [{ status: 'stopped', returnedAt: 20, acceptedResult: accepted }],
+        results: [], parentChannel: 'parent', parentThreadId: 'thread',
+      }]),
+    };
+    const recovery = new AgentCompletionRecoveryService(source, inbox, undefined, () => 100);
+
+    await recovery.recover();
+
+    expect(inbox.take('parent', 'thread')).toEqual([expect.objectContaining({
+      jobId: 'job-stopped-after-return', taskIndex: 0, acceptedResult: true, results: [accepted],
+    })]);
+  });
+
   it('sweeps aged undelivered completions once and labels recovery with delivery time and current job state', async() => {
     // risk: a missed wake must be recovered without duplicate parent turns.
     let callback: (() => void) | undefined;

@@ -120,19 +120,24 @@ async completeJob(jobId: string, results: AgentJobResult[]): Promise<void> {
   this.runtime.abortScopes.delete(jobId); this.wrapUp.jobSettled(jobId);
   const job = await this.states.mutateJob(jobId, current => {
     if (current.status === 'completed') return undefined;
-    if (current.status === 'failed') return { ...current, results, error: current.error ?? results.find(result => result.status === 'error')?.output, tasks: current.tasks.map((task, index) => {
-      const result = results[index]; return !result ? task : { ...task, status: 'error', threadId: result.threadId || task.threadId,
-        finishedAt: task.finishedAt ?? this.clock.now().getTime(), completion: task.completion ?? result };
+    const winningResults = current.tasks.map((task, index) => task.acceptedResult ?? results[index]);
+    const durableResults = winningResults.filter((result): result is AgentJobResult => Boolean(result));
+    if (current.status === 'failed') return { ...current, results: durableResults, error: current.error ?? durableResults.find(result => result.status === 'error')?.output, tasks: current.tasks.map((task, index) => {
+      const result = winningResults[index];
+      if (!result || task.status === 'stopped') return task;
+      return { ...task, status: task.acceptedResult ? task.acceptedResult.status : 'error', threadId: result.threadId || task.threadId,
+        finishedAt: task.finishedAt ?? this.clock.now().getTime(), completion: task.acceptedResult ?? task.completion ?? result };
     }) };
-    if (current.status === 'stopped') return { ...current, results, tasks: current.tasks.map(task => ['running','queued','parked'].includes(task.status) ? { ...task, status: 'stopped', finishedAt: this.clock.now().getTime() } : task) };
-    const failed = results.find(result => result.status === 'error');
-    return { ...current, status: failed ? 'failed' : 'completed', finishedAt: this.clock.now().getTime(), results, error: failed?.output,
+    if (current.status === 'stopped') return { ...current, results: durableResults, tasks: current.tasks.map(task => ['running','queued','parked'].includes(task.status) ? { ...task, status: 'stopped', finishedAt: this.clock.now().getTime() } : task) };
+    const failed = winningResults.find(result => result?.status === 'error');
+    return { ...current, status: failed ? 'failed' : 'completed', finishedAt: this.clock.now().getTime(), results: durableResults, error: failed?.output,
       tasks: current.tasks.map((task, index) => {
-        const result = results[index];
+        const result = winningResults[index];
         if (!result || task.status === 'stopped') return task;
         // Recovered workers can finish through completeJob directly, without an original runner.
         const responseModels = task.responseModels?.length ? task.responseModels : AgentModelStatusRegistry.responsesFor(task.threadId || result.threadId);
         return { ...task, status: result.status, threadId: result.threadId || task.threadId, finishedAt: task.finishedAt ?? this.clock.now().getTime(),
+          completion: task.acceptedResult ?? task.completion ?? result,
           ...(responseModels?.length ? { responseModels } : {}) };
       }) };
   });
@@ -143,7 +148,7 @@ async recordTaskCompletion(jobId: string, taskIndex: number, result: AgentJobRes
   this.wrapUp.taskSettled(jobId, taskIndex);
   await this.states.mutateJob(jobId, job => {
     if (!job.tasks[taskIndex]) return job;
-    return this.withTaskCompletion(job, taskIndex, result);
+    return this.withTaskCompletion(job, taskIndex, job.tasks[taskIndex].acceptedResult ?? result);
   });
 }
 /**
@@ -154,9 +159,10 @@ async recordTaskCompletion(jobId: string, taskIndex: number, result: AgentJobRes
 async recordTaskCompletionOnce(jobId: string, taskIndex: number, result: AgentJobResult): Promise<boolean> {
   let recorded = false;
   await this.states.mutateJob(jobId, job => {
-    if (!job.tasks[taskIndex] || job.tasks[taskIndex].completion) return undefined;
+    const task = job.tasks[taskIndex];
+    if (!task || task.completion) return undefined;
     recorded = true;
-    return this.withTaskCompletion(job, taskIndex, result);
+    return this.withTaskCompletion(job, taskIndex, task.acceptedResult ?? result);
   });
   if (recorded) this.wrapUp.taskSettled(jobId, taskIndex);
   return recorded;
@@ -248,14 +254,14 @@ async countOpenTabJobs(parentThreadId: string): Promise<number> {
  * task returns once; a second call is refused so the parent never gets two
  * different answers for one brief.
  */
-async recordTaskReturn(jobId: string, taskIndex: number, patch: { result: unknown; summary?: string; status: AgentJobTask['status']; }): Promise<AgentJob> {
+async recordTaskReturn(jobId: string, taskIndex: number, patch: { result: unknown; summary?: string; status: AgentJobTask['status']; acceptedResult?: AgentJobResult; }): Promise<AgentJob> {
   let validationError: Error | undefined;
   const job = await this.states.mutateJob(jobId, current => {
     const task = current.tasks[taskIndex];
     if (!task) { validationError = new Error(`Job "${ jobId }" has no task ${ taskIndex }.`); return undefined; }
     if (task.returnedAt) { validationError = new Error(`Job "${ jobId }" already returned its contract.`); return undefined; }
     if (!['running', 'parked'].includes(current.status)) { validationError = new Error(`Job "${ jobId }" is ${ current.status }; it no longer accepts a return.`); return undefined; }
-    const tasks = [...current.tasks]; tasks[taskIndex] = { ...task, result: patch.result, summary: patch.summary, returnedAt: this.clock.now().getTime(), ...(current.visibility === 'tab' ? { status: patch.status, finishedAt: this.clock.now().getTime() } : {}) };
+    const tasks = [...current.tasks]; tasks[taskIndex] = { ...task, result: patch.result, acceptedResult: patch.acceptedResult, summary: patch.summary, returnedAt: this.clock.now().getTime(), ...(current.visibility === 'tab' ? { status: patch.status, finishedAt: this.clock.now().getTime() } : {}) };
     return { ...current, tasks };
   });
   if (validationError) throw validationError; if (!job) throw new Error(`Job "${ jobId }" was not found.`); this.wrapUp.taskSettled(jobId, taskIndex); return job;
@@ -271,8 +277,9 @@ async failJob(jobId: string, error: string): Promise<void> {
   if (this.states.hasPendingTerminalWrite(jobId)) return;
   this.runtime.abortScopes.delete(jobId); this.wrapUp.jobSettled(jobId);
   await this.states.mutateJob(jobId, current => ['completed','stopped'].includes(current.status) ? undefined : { ...current, status: 'failed', finishedAt: current.finishedAt ?? this.clock.now().getTime(), error,
-    tasks: current.tasks.map(task => ['running','queued','parked','error'].includes(task.status) ? { ...task, status: 'error', finishedAt: this.clock.now().getTime(),
-      completion: task.completion ?? { label: task.label ?? task.agentId, status: 'error', output: error, threadId: task.threadId ?? '', contract: task.contract?.name ?? 'result' } } : task) });
+    tasks: current.tasks.map(task => ['running','queued','parked','error'].includes(task.status) ? { ...task,
+      status: task.acceptedResult ? task.acceptedResult.status : 'error', finishedAt: task.finishedAt ?? this.clock.now().getTime(),
+      completion: task.acceptedResult ?? task.completion ?? { label: task.label ?? task.agentId, status: 'error', output: error, threadId: task.threadId ?? '', contract: task.contract?.name ?? 'result' } } : task) });
 }
 
 /** Persist and mirror one deduplicated late-child notice on its terminal owner. */

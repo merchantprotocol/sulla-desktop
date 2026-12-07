@@ -62,7 +62,7 @@ import { TurnHopTiming } from '../utils/turnHopTiming';
 import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
 import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
-import { ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
+import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
 import { providerBridgeActivity } from '../../vault-broker/ProviderBridgeActivity';
 import { currentAgentContainerRuntime } from '../services/AgentContainerRuntimeRegistry';
@@ -491,7 +491,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     agentAwarenessPolicy = new AgentAwarenessPolicy(),
     private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
-    private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line)),
+    private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
   ) {
     super({ id: 'claude-code', model: 'claude-code', baseUrl: 'local-vm' });
     this.toolPolicy = toolPolicy;
@@ -1137,6 +1137,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         };
 
         const onSpawned = () => {
+          options.diagnosticRun?.processStarted();
           directActivity('Booting isolated environment…');
           let tick = 0;
           heartbeatTimer = setInterval(() => {
@@ -1157,6 +1158,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               hungTool = verdict.tool;
             }
             stalled = true;
+            options.diagnosticRun?.timeout();
             stopStallWatchdog();
             // Evidence is captured before the kill, but the write is bounded: teardown always runs.
             void stallEvidence.recordRunStallWithin({ child: proc, stderr: stderrBuffer, promptLength: prompt.length, liveness, messages })
@@ -1828,6 +1830,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
         const onStdoutData = (chunk: Buffer) => {
           if (settled && !holding) return;
+          options.diagnosticRun?.activity();
           stallEvidence.event('stdout_chunk'); liveness.touch();
           try { callbacks.onLiveness?.() } catch { /* liveness reporting is best-effort */ }
           stdoutBuffer += chunk.toString('utf-8');
@@ -1977,6 +1980,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         };
 
         const onProcClose = async(code: number | null) => {
+          options.diagnosticRun?.processExited(options.signal?.aborted ? 'cancelled'
+            : stalled ? 'timeout'
+              : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed');
           logRunPhase();
           const awaitingForcedSettlement = !!terminationPromise && (options.signal?.aborted || stalled);
           stopHeartbeat();
