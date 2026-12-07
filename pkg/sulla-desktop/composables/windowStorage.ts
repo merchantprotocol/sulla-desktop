@@ -41,6 +41,12 @@ export const withHostedTab = <T extends { id: string }>(restored: T[], hostedId:
   if (!hostedId || !hosted || typeof hosted !== 'object' || hosted.id !== hostedId) return restored;
   const index = restored.findIndex(tab => tab.id === hostedId);
   if (index < 0) return [...restored, hosted];
+  const keys = Object.keys(hosted);
+  const decisionBootDescriptor = keys.length === 3 && keys.includes('mode') && keys.includes('title')
+    && keys.includes('id') && ['chat', 'conversations', 'secretary', 'decide'].includes(String((hosted as { mode?: unknown }).mode));
+  // A replacement decision host gets a main-built descriptor. Do not merge old
+  // renderer-authored fields back in from shared localStorage during its boot.
+  if (decisionBootDescriptor) return restored.map((tab, i) => (i === index ? hosted : tab));
   return restored.map((tab, i) => (i === index ? { ...tab, ...hosted } : tab));
 };
 

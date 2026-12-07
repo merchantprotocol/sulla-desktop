@@ -13,9 +13,36 @@ import ForYouPanel from '@pkg/pages/chat/components/sidedock/ForYouPanel.vue';
 import WaitingOnYou from '@pkg/pages/chat/components/sidedock/WaitingOnYou.vue';
 import { ChatDecisions, type ChatDecisionStore } from '@pkg/pages/chat/composables/useChatDecisions';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+import { initSullaApprovalEvents } from '@pkg/main/sullaApprovalEvents';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
-const f = vi.hoisted(() => ({ records: [] as any[], transcriptRecords: [] as any[], listeners: new Map<string, any>(), invoke: vi.fn() }));
+const f = vi.hoisted(() => ({ records: [] as any[], transcriptRecords: [] as any[], listeners: new Map<string, any>(), handlers: new Map<string, any>(), windows: [] as any[], invoke: vi.fn(), resolve: vi.fn(), sender: undefined as any, bridgeToMain: false }));
+vi.mock('electron', () => {
+  const BrowserWindow = { fromWebContents: (contents: any) => f.windows.find(window => window.webContents === contents) ?? null, getAllWindows: () => f.windows };
+  class WebContentsView {
+    webContents: any = { mainFrame: { url: '' }, loadURL: vi.fn(async(url: string) => { this.webContents.mainFrame.url = url; }), on: vi.fn(), isDestroyed: () => false, close: vi.fn(), send: vi.fn() };
+    setBounds = vi.fn();
+    setBackgroundColor = vi.fn();
+  }
+  const electron = { app: { isPackaged: true }, BrowserWindow, WebContentsView };
+  return { ...electron, default: electron };
+});
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: (...args: any[]) => f.invoke(...args), on: (name: string, fn: any) => f.listeners.set(name, fn), removeListener: (name: string) => f.listeners.delete(name) } }));
+vi.mock('@pkg/window', () => ({ windowMapping: {} }));
+vi.mock('@pkg/main/startup/AppStartupTelemetry', () => ({ AppStartupTelemetry: { startupId: 'test-startup' } }));
+vi.mock('@pkg/main/ipcMain', () => ({ getIpcMainProxy: () => ({ handle: (name: string, handler: (...args: any[]) => any) => f.handlers.set(name, handler) }) }));
+vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { subscribe: vi.fn(() => () => undefined), list: vi.fn(async() => f.records), resolve: (...args: any[]) => f.resolve(...args), listForConversation: vi.fn(async() => f.records), listTranscriptDecisions: vi.fn(async() => f.records), listTranscriptHistory: vi.fn(async() => f.records), dismiss: vi.fn(), policies: vi.fn(async() => []), find: vi.fn(), setPolicy: vi.fn() } }));
+vi.mock('@pkg/agent/services/ApprovalService', () => ({ ApprovalService: { getInstance: () => ({ resolve: vi.fn(), resolveQuestion: vi.fn() }) } }));
+vi.mock('@pkg/agent/services/DecisionExpirySweeper', () => ({ DecisionExpirySweeper: class { start() {} } }));
+vi.mock('@pkg/agent/tools/toolRuntime', () => ({ toolRuntime: { start: vi.fn() } }));
+vi.mock('@pkg/agent/tools', () => ({ toolRegistry: { getCategories: () => [], getToolNamesForCategory: () => [], getToolDescription: () => '' } }));
+vi.mock('@pkg/utils/logging', () => ({ default: { background: { error: vi.fn(), warn: vi.fn() } } }));
+vi.mock('@pkg/main/sullaFilesClient', () => ({ getSullaFilesClient: () => ({ json: vi.fn() }) }));
+vi.mock('@pkg/main/sullaFilesWatcher', () => ({ getSullaFilesWatcher: () => ({ requestNativeFiles: vi.fn() }) }));
+vi.mock('@pkg/main/FilesPublishBatch', () => ({ FilesPublishBatch: class { authorize() {} request() {} apply() {} } }));
+vi.mock('@pkg/main/TeamsAgentDraftWriter', () => ({ TeamsAgentDraftWriter: class {} }));
+vi.mock('@pkg/main/TeamsDraftWriteFlow', () => ({ TeamsDraftWriteFlow: class { write() {} } }));
+vi.mock('@pkg/main/FilesPublishDecisionApplier', () => ({ FilesPublishDecisionApplier: class { start() {} } }));
 
 const question = (id = 'q', extra: any = {}): any => ({
   id,
@@ -36,6 +63,11 @@ beforeEach(() => {
   f.records = [question()];
   f.transcriptRecords = [];
   f.listeners.clear();
+  f.handlers.clear();
+  f.windows.length = 0;
+  f.sender = undefined;
+  f.bridgeToMain = false;
+  (InternalTabViewManager.getInstance() as any).tabs.clear();
   f.invoke.mockReset();
   f.invoke.mockImplementation(async(name: string, ...args: any[]) => {
     await Promise.resolve();
@@ -43,6 +75,7 @@ beforeEach(() => {
     if (name === 'decisions:transcript') return structuredClone(f.transcriptRecords.filter(record => args[1].includes(record.id)));
     if (name === 'decisions:resolve') {
       const response = args[0];
+      if (f.bridgeToMain) return f.handlers.get('decisions:resolve')!({ sender: f.sender, senderFrame: f.sender.mainFrame }, response);
       f.records = f.records.map(record => record.id === response.id ? { ...record, attention: response.action, answers: response.answers, answerDelivery: 'queued' } : record);
       return { settled: true, late: true };
     }
@@ -76,6 +109,38 @@ async function fixture(initialMessages: any[] = [], options: { transcriptIds?: s
 }
 
 describe('For You decision behavior', () => {
+  it('submits a free-text answer through the real approval handler from an enrolled chat', async() => {
+    // risk: a card can render and accept input but silently lose it at the main-process trust boundary.
+    const owner = { id: 71, isDestroyed: () => false, once: vi.fn(), webContents: { send: vi.fn() }, contentView: { addChildView: vi.fn(), removeChildView: vi.fn() } };
+    f.windows.push(owner);
+    const manager = InternalTabViewManager.getInstance() as any;
+    manager.activate(owner, 'for-you-chat', 'main', { x: 0, y: 0, width: 20, height: 20 }, { id: 'for-you-chat', mode: 'chat' });
+    f.sender = manager.tabs.get('for-you-chat').view.webContents;
+    initSullaApprovalEvents();
+    f.resolve.mockImplementation(async(response: any, actor: any) => {
+      f.records = f.records.map(record => record.id === response.id ? { ...record, attention: 'answered', answers: response.answers, answeredBy: actor, answerDelivery: 'queued' } : record);
+      return { settled: true, late: true };
+    });
+    f.bridgeToMain = true;
+
+    const record = question('ui-answer');
+    f.records = [record];
+    const view = await fixture();
+    const card = view.wrapper.find('[data-decision-id="ui-answer"]');
+    const note = 'I checked the staging output; it matches the request.';
+    await card.get('input[aria-label="Your own answer to: Which environment?"]').setValue(note);
+    await card.get('.qc-submit').trigger('click');
+    await flushPromises();
+
+    expect(f.resolve).toHaveBeenCalledWith(expect.objectContaining({ id: 'ui-answer', answers: [{ question: 'Which environment?', selected: [note] }] }), { kind: 'human' });
+    expect(f.records[0]).toMatchObject({ attention: 'answered', answers: [{ question: 'Which environment?', selected: [note] }], answeredBy: { kind: 'human' } });
+    // Answering moves the durable request out of the active card. Re-query the
+    // rendered panel instead of asserting against the now-detached submit card.
+    const answeredCard = view.wrapper.find('[data-decision-id="ui-answer"]');
+    expect(answeredCard.exists()).toBe(true);
+    expect(answeredCard.text()).toContain(note);
+  });
+
   it('does not settle an older duplicate after the newer copy is answered', async() => {
     f.records = [question('old'), question('new', { createdAt: 20 })];
     const view = await fixture();

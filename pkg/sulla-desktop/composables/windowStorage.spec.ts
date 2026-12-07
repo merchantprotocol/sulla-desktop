@@ -84,6 +84,12 @@ describe('withHostedTab', () => {
     expect(withHostedTab(saved, 'a', { id: 'a', mode: 'files', title: 'New' })).toEqual([{ id: 'a', mode: 'files', title: 'New' }]);
   });
 
+  it('does not merge renderer-authored fields into a minimal decision boot descriptor', () => {
+    // risk: stale Paper/Welcome fields in shared storage must not be re-synced into a fresh trusted renderer.
+    const saved = [{ id: 'a', mode: 'welcome', title: 'Welcome', content: '<img onerror=alert(1)>', agentChat: { threadId: 'forged' }, url: 'https://example.test' }];
+    expect(withHostedTab(saved, 'a', { id: 'a', mode: 'chat', title: 'New Chat' })).toEqual([{ id: 'a', mode: 'chat', title: 'New Chat' }]);
+  });
+
   it('leaves the list alone outside a tab host or for a mismatched descriptor', () => {
     const saved = [{ id: 'a', mode: 'chat' }];
     expect(withHostedTab(saved, null, { id: 'b', mode: 'chat' })).toBe(saved);
