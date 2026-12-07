@@ -67,9 +67,12 @@ class ProviderResponseTextDetector {
  * authority custody and is injected into the final upstream request there.
  */
 export class ProviderCliBridgeService {
+  // Bounds streamed response headers and delivery gaps at this bridge. This is
+  // not an upstream-provider idle clock: Vault can buffer an incomplete frame
+  // while it inspects it, and downstream drain waits are excluded from the gap.
   constructor(
     private readonly requireBroker = () => configuredVaultBrokerProvider.requireConfiguredCredentialBroker(),
-    private readonly streamSilenceTimeoutMs = 130_000,
+    private readonly streamResponseDeadlineMs = 130_000,
   ) {}
 
   private retryAfterSeconds(header: string | null): number | undefined {
@@ -205,7 +208,7 @@ export class ProviderCliBridgeService {
     let timingPath: string | undefined;
     let failureNote = '';
     let streamHeadersTimedOut = false;
-    let streamSilenceTimedOut = false;
+    let deliveryDeadlineExceeded = false;
     // Internal phase for failure classification and the fixed-code timing diagnostic.
     let stage = 'request';
     response.socket?.setNoDelay(true);
@@ -312,7 +315,7 @@ export class ProviderCliBridgeService {
             streamHeadersTimedOut = true;
             requestAbort.abort();
             reject(new Error('Provider stream headers remained silent'));
-          }, this.streamSilenceTimeoutMs);
+          }, this.streamResponseDeadlineMs);
           timer.unref?.();
           providerStreamPromise.then(value => {
             clearTimeout(timer);
@@ -361,33 +364,33 @@ export class ProviderCliBridgeService {
         const reader = upstream.body.getReader();
         const providerErrorChunks: Buffer[] = [];
         let providerErrorBytes = 0;
-        let bodySilenceTimer: ReturnType<typeof setTimeout> | undefined;
-        const clearBodySilenceTimer = () => {
-          if (bodySilenceTimer) clearTimeout(bodySilenceTimer);
-          bodySilenceTimer = undefined;
+        let bodyDeliveryDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearBodyDeliveryDeadline = () => {
+          if (bodyDeliveryDeadlineTimer) clearTimeout(bodyDeliveryDeadlineTimer);
+          bodyDeliveryDeadlineTimer = undefined;
         };
-        const armBodySilenceTimer = () => {
-          clearBodySilenceTimer();
-          bodySilenceTimer = setTimeout(() => {
-            if (streamSilenceTimedOut) return;
-            streamSilenceTimedOut = true;
+        const armBodyDeliveryDeadline = () => {
+          clearBodyDeliveryDeadline();
+          bodyDeliveryDeadlineTimer = setTimeout(() => {
+            if (deliveryDeadlineExceeded) return;
+            deliveryDeadlineExceeded = true;
             status = 503;
-            failureNote += ' failure=provider_bridge_unavailable reason=stream_silent stage=upstream_stream';
-            console.warn(`[ProviderCliBridge] callId=${ callId } stream_silent=${ Math.ceil(this.streamSilenceTimeoutMs / 1000) }s, no payload`);
+            failureNote += ' failure=provider_bridge_unavailable reason=delivery_deadline stage=upstream_stream';
+            console.warn(`[ProviderCliBridge] callId=${ callId } delivery_gap_timeout=${ Math.ceil(this.streamResponseDeadlineMs / 1000) }s, no Vault body bytes`);
             requestAbort.abort();
             response.destroy();
             void reader.cancel().catch(() => {});
-          }, this.streamSilenceTimeoutMs);
-          bodySilenceTimer.unref?.();
+          }, this.streamResponseDeadlineMs);
+          bodyDeliveryDeadlineTimer.unref?.();
         };
         try {
-          armBodySilenceTimer();
+          armBodyDeliveryDeadline();
           for (;;) {
             const result = await reader.read();
-            if (streamSilenceTimedOut) break;
+            if (deliveryDeadlineExceeded) break;
             const { done, value } = result;
-            if (done || response.destroyed) { clearBodySilenceTimer(); break; }
-            if (value.byteLength > 0) clearBodySilenceTimer();
+            if (done || response.destroyed) { clearBodyDeliveryDeadline(); break; }
+            if (value.byteLength > 0) clearBodyDeliveryDeadline();
             else continue;
             providerBridgeActivity.mark(identity.context.pod_id);
             // Model output (reasoning included) keeps the run's stall clock alive; error bodies do not.
@@ -410,13 +413,13 @@ export class ProviderCliBridgeService {
                 response.once('close', settle);
               });
             }
-            armBodySilenceTimer();
+            armBodyDeliveryDeadline();
           }
         } finally {
-          clearBodySilenceTimer();
+          clearBodyDeliveryDeadline();
           if (response.destroyed) await reader.cancel().catch(() => {});
         }
-        if (streamSilenceTimedOut) return;
+        if (deliveryDeadlineExceeded) return;
         const providerError = captureProviderDiagnostic || captureProviderRejection
           ? this.providerError(providerErrorChunks, providerErrorBytes)
           : undefined;
@@ -469,9 +472,9 @@ export class ProviderCliBridgeService {
       }
       response.end();
     } catch (error) {
-      if (streamSilenceTimedOut) return;
+      if (deliveryDeadlineExceeded) return;
       if (streamHeadersTimedOut) {
-        console.warn(`[ProviderCliBridge] callId=${ callId } headers_silent=${ Math.ceil(this.streamSilenceTimeoutMs / 1000) }s, no payload`);
+        console.warn(`[ProviderCliBridge] callId=${ callId } headers_silent=${ Math.ceil(this.streamResponseDeadlineMs / 1000) }s, no payload`);
         deny(503, 'provider_bridge_unavailable', {
           message: UNAVAILABLE_MESSAGE,
           reason: 'stream_silent',
