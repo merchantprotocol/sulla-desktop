@@ -282,6 +282,8 @@
         <Conversations
           :tab-id="props.tabId"
           :is-visible="props.isVisible"
+          :revoke-before-subview="revokeBeforeConversationSubview"
+          :replace-before-decision-surface="replaceConversationDecisionSurface"
           @set-mode="onSetMode"
         />
       </div>
@@ -503,7 +505,25 @@ const decisionModeGate = new InternalTabDecisionModeGate(
   props.tabId,
   tabId => ipcRenderer.invoke('internal-tab-view:revoke-decision-authority', tabId),
   isTabHost && ['chat', 'conversations', 'secretary', 'decide'].includes(requestedTabMode.value),
+  1_000,
+  requestShellReplacementForConversationMode,
 );
+function requestShellReplacementForConversationMode(): void {
+  const current = requestedTabMode.value;
+  if (!isTabHost || !decisionModeGate.isRevoked || !['conversations', 'secretary'].includes(current) || !['conversations', 'secretary'].includes(tabMode.value)) return;
+  const next = current === 'conversations' ? 'secretary' : 'conversations';
+  updateTab(props.tabId, { mode: next, title: MODE_TITLES[next] });
+}
+async function revokeBeforeConversationSubview(): Promise<boolean> {
+  const decision = await decisionModeGate.beforeMount('preferences');
+  browserActionError.value = decision === 'block' ? 'Could not safely leave this decision surface. It is staying open.' : '';
+  return decision === 'mount';
+}
+async function replaceConversationDecisionSurface(): Promise<boolean> {
+  if (!isTabHost || !decisionModeGate.isRevoked) return false;
+  requestShellReplacementForConversationMode();
+  return true;
+}
 let modeTransition = 0;
 watch(requestedTabMode, async(mode) => {
   const transition = ++modeTransition;

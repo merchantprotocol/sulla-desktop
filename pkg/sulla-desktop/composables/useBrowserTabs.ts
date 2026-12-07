@@ -780,6 +780,12 @@ export function useBrowserTabs() {
       for (const key of changed) (tab as any)[key] = updates[key];
       tab.lastAccessedAt = Date.now();
 
+      // Mode is a shell routing/security boundary: preserve rapid transitions instead of letting the
+      // persistence debounce collapse a decision-surface round trip into one unchanged descriptor.
+      if (changed.includes('mode') && new URLSearchParams(window.location.search).get('tabId') === id) {
+        ipcRenderer.send('internal-tab-view:update' as any, id, { ...tab });
+      }
+
       // Re-record when URL or title changes (navigation event)
       if (changed.includes('url') || changed.includes('title')) {
         recordTabToHistory(tab);

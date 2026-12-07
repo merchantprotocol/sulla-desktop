@@ -16,6 +16,7 @@ export class InternalTabDecisionModeGate {
     private readonly revokeDecisionAuthority: RevokeDecisionAuthority,
     initiallyEnrolled: boolean,
     private readonly timeoutMs = 1_000,
+    private readonly onLateRevocationAcknowledgement: () => void = () => undefined,
   ) {
     this.mayBeEnrolled = initiallyEnrolled;
   }
@@ -46,10 +47,18 @@ export class InternalTabDecisionModeGate {
 
   private async awaitAcknowledgement(): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
     try {
       return await Promise.race([
-        this.revokeDecisionAuthority(this.tabId).then(ack => ack === true, () => false),
-        new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), this.timeoutMs); }),
+        this.revokeDecisionAuthority(this.tabId).then(ack => {
+          if (timedOut && ack === true) {
+            this.mayBeEnrolled = false;
+            this.revoked = true;
+            try { this.onLateRevocationAcknowledgement(); } catch { /* reconcile best-effort; remain revoked */ }
+          }
+          return ack === true;
+        }, () => false),
+        new Promise<boolean>(resolve => { timer = setTimeout(() => { timedOut = true; resolve(false); }, this.timeoutMs); }),
       ]);
     } catch {
       return false;
