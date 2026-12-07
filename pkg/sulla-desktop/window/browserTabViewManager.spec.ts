@@ -981,6 +981,23 @@ describe('foreground authority for visible browser tabs', () => {
     }
   });
 
+  it('allows OAuth popups for a human tab created through the trusted Chrome API path', async() => {
+    const { manager, owner, nextView, cleanup } = setup();
+    const chrome = ChromeApiService.getInstance(manager);
+    const ownerLookup = vi.spyOn(chrome as any, 'ownerWindow').mockReturnValue(owner);
+    try {
+      const view = nextView();
+      const created = await chrome.tabs.create({ url: 'https://oauth-client.test/', active: true });
+
+      expect(tabRegistry.get(created.id)?.origin).toBe('user');
+      expect(view.openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
+      expect(manager.getFocusedTab(owner)).toBe(created.id);
+    } finally {
+      ownerLookup.mockRestore();
+      cleanup();
+    }
+  });
+
   it('allows a selected user-tab identity to be copied but keeps graph-owned tabs access-checked', async() => {
     const { manager, owner, nextView, cleanup } = setup();
     const chrome = ChromeApiService.getInstance(manager);
