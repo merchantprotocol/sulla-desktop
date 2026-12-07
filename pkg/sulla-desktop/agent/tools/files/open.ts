@@ -13,6 +13,7 @@ import { FilesOpenCallBudget } from './FilesOpenCallBudget';
 import { InlineFileReferenceMessageFactory } from './InlineFileReferenceMessage';
 import { recentFileOpenRegistry } from './RecentFileOpenRegistry';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import type { RecentFileOpenCoordinator } from './RecentFileOpenRegistry';
 import type { ChatPaneShowPort } from '@pkg/main/chatPane/ChatPaneContracts';
@@ -184,8 +185,11 @@ export class FilesOpenWorker extends FilesTool {
         : 'Inline cards only show in a visible Desktop chat; no Files tab is available for this call.';
       return { successBoolean: true, responseString: JSON.stringify({ opened: false, reason }) };
     }
-    const result = await budget.run('waiting for the Desktop to acknowledge the Files tab', () => this.requestOpenResult(agentWindow, input, fileId, collectionId, resolvedPath, fileKind, budget));
-    if (input.focus !== false) agentWindow.focus();
+    // Only the human's own top-level chat agent may bring the Files tab and
+    // window forward; every other caller opens it in the background.
+    const focus = input.focus !== false && TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground;
+    const result = await budget.run('waiting for the Desktop to acknowledge the Files tab', () => this.requestOpenResult(agentWindow, { ...input, focus }, fileId, collectionId, resolvedPath, fileKind, budget));
+    if (focus) agentWindow.focus();
     const reason = decision.reason === 'requested-tab'
       ? (fileKind === 'folder' && input.placement !== 'tab' ? 'That folder was opened in the Files tab; inline cards are for files.' : undefined)
       : decision.reason === 'sub-agent'
