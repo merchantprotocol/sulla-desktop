@@ -13,7 +13,7 @@
       :class="['l', line.op || 'context', isCursor(line) ? 'cursor-line' : null]"
     >
       <span class="n">{{ line.n }}</span>
-      <span v-html="line.text" />
+      <span>{{ line.text }}</span>
     </div>
   </div>
 </template>
