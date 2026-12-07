@@ -261,6 +261,7 @@ export class BrokerStreamSender {
             status: response.statusCode ?? 502,
             headers: outputHeaders,
             guard: credentialGuard,
+            recordFormat: credentialFormat === 'event-stream' || credentialFormat === 'ndjson' ? credentialFormat : undefined,
             signal: abortController.signal,
             maxBytes: streamLimit,
             maxBufferedBytes: MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,

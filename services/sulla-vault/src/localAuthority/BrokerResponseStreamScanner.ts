@@ -17,6 +17,8 @@ export interface BrokerResponseStreamScanOptions {
   status: number;
   headers: Record<string, string>;
   guard?: CredentialResponseChunkGuard;
+  /** Framed credential streams are inspected one whole record at a time. */
+  recordFormat?: 'event-stream' | 'ndjson';
   signal: AbortSignal;
   maxBytes: number;
   /** Whole-body inspectors may impose a smaller cap than the streaming response limit. */
@@ -71,12 +73,22 @@ export class BrokerResponseStreamScanner {
           callback(new LocalVaultError('response_too_large', 502, 'Broker response exceeded the inspection limit'));
           return;
         }
-        let safeChunks: Buffer[];
-        try {
-          options.onBufferedBytes?.(receivedBytes);
-          safeChunks = options.guard ? options.guard.push(chunk) : [chunk];
-        }
+        try { options.onBufferedBytes?.(receivedBytes); }
         catch (error) { callback(error as Error); return; }
+        const safeChunks: Buffer[] = [];
+        let guardFailure: Error | undefined;
+        const records = options.guard && options.recordFormat
+          ? this.splitRecords(chunk, options.recordFormat)
+          : [chunk];
+        for (const record of records) {
+          try { safeChunks.push(...(options.guard ? options.guard.push(record) : [record])); }
+          catch (error) { guardFailure = error as Error; break; }
+        }
+        if (guardFailure) {
+          if (buffered || !safeChunks.length) { callback(guardFailure); return; }
+          this.writeChunks(safeChunks, options.sink, options.signal, error => callback(error ?? guardFailure));
+          return;
+        }
         if (buffered) {
           if (options.guardBuffersUntilComplete) {
             if (safeChunks.length) {
@@ -180,6 +192,21 @@ export class BrokerResponseStreamScanner {
       done();
     };
     writeNext();
+  }
+
+  private splitRecords(chunk: Buffer, format: 'event-stream' | 'ndjson'): Buffer[] {
+    const raw = chunk.toString('latin1');
+    const delimiter = format === 'event-stream' ? /\r?\n\r?\n/g : /\n/g;
+    const records: Buffer[] = [];
+    let start = 0;
+    let match: RegExpExecArray | null;
+    while ((match = delimiter.exec(raw)) !== null) {
+      const end = match.index + match[0].length;
+      records.push(chunk.subarray(start, end));
+      start = end;
+    }
+    if (start < chunk.byteLength) records.push(chunk.subarray(start));
+    return records.length ? records : [chunk];
   }
 
   private abortError(): LocalVaultError {
