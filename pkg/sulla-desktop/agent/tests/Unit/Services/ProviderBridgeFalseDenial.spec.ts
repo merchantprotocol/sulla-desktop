@@ -6,6 +6,7 @@
 import { request as httpRequest } from 'node:http';
 import { Readable } from 'node:stream';
 
+import express from 'express';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -19,6 +20,8 @@ import { providerBridgeActivity } from '../../../../vault-broker/ProviderBridgeA
 import { SystemTurnTimingClock, TurnTiming } from '../../../services/TurnTiming';
 import { CliFaultError } from '../../../languagemodels/cliFaultRecovery';
 import { ModelCliErrorDiagnostics } from '../../../languagemodels/ModelCliErrorDiagnostics';
+import { LocalVaultError } from '../../../../../../services/sulla-vault/src/localAuthority/LocalVaultError.js';
+import { VaultErrorHandler } from '../../../../../../services/sulla-vault/src/http/VaultErrorHandler.js';
 
 /**
  * Real ProviderCliBridgeService on a loopback port; only the vault broker
@@ -65,7 +68,7 @@ class TerminalVaultRejectionBroker extends FakeBroker {
     this.calls.push(request);
     const requestBody = (request as { body?: { stream?: unknown } }).body;
     if (requestBody?.stream !== true) {
-      throw new VaultBrokerError('invalid_upstream_response', 'Synthetic Vault guard rejection', 502, 'response_uninspectable');
+      throw new VaultBrokerError('invalid_upstream_response', 'Synthetic Vault guard rejection', 502, 'response_uninspectable', false, undefined, true);
     }
     const body = JSON.stringify({
       type: 'error',
@@ -282,6 +285,38 @@ async function openBridge(overrides: Omit<Partial<ProviderCliBridgeOptions>, 'br
     lease.config.environment.SULLA_PROVIDER_BRIDGE_TOKEN ?? lease.config.environment.ANTHROPIC_API_KEY ?? lease.config.environment.CLAUDE_CODE_OAUTH_TOKEN, body);
   return { lease, send, timings };
 }
+
+describe('Vault error serialization through the provider bridge', () => {
+  it('keeps a deterministic OAuth HTTP 400 as provider_bridge_failed without a retry veto', async() => {
+    const app = express();
+    app.post('/v1/broker/execute-stream', (_request, _response, next) => {
+      next(new LocalVaultError('invalid_upstream_response', 502, 'OAuth upstream rejected the request (HTTP 400)'));
+    });
+    new VaultErrorHandler().register(app);
+    const server = app.listen(0, '127.0.0.1');
+    try {
+      await new Promise<void>(resolve => server.once('listening', resolve));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Synthetic Vault server did not bind');
+      const serialized = await loopback.post(`http://127.0.0.1:${ address.port }/v1/broker/execute-stream`, 'synthetic-token', '{}');
+      const transport = vi.fn(async() => serialized.clone());
+      const client = new LocalVaultBrokerClient(
+        'https://127.0.0.1:30135', { serviceId: 'sulla-tools', serviceToken: 'synthetic-token' }, transport, transport,
+      );
+      const { send } = await openBridge({ broker: client as unknown as FakeBroker });
+
+      const response = await send();
+      const body = await response.json() as { error?: { type?: string } };
+
+      expect(response.status).toBe(502);
+      expect(body.error?.type).toBe('provider_bridge_failed');
+      expect(response.headers.get('x-should-retry')).toBeNull();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+});
 
 describe('provider bridge never falsely denies a healthy container job', () => {
   it.each(['codex', 'claude-code'] as const)('%s publishes bodyless run evidence and rejects sibling same-pod failures', async(provider) => {

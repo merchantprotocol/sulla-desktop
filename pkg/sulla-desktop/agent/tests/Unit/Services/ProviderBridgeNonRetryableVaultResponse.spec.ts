@@ -16,7 +16,7 @@ describe('Provider CLI non-retryable Vault response failures', () => {
   it('returns a non-retryable Claude error when the Vault rejects an upstream response', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const failure = ProviderCliBridgeFailurePolicy.classifyProviderBridgeFailure(
-      new VaultBrokerError('invalid_upstream_response', 'private-upstream-payload-marker', 502, 'response_uninspectable'),
+      new VaultBrokerError('invalid_upstream_response', 'private-upstream-payload-marker', 502, 'response_uninspectable', false, undefined, true),
       'provider_request',
     );
     const writeHead = vi.fn();
@@ -40,7 +40,7 @@ describe('Provider CLI non-retryable Vault response failures', () => {
     const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const forgedReason = 'private-upstream-payload-marker';
     const failure = ProviderCliBridgeFailurePolicy.classifyProviderBridgeFailure(
-      new VaultBrokerError('invalid_upstream_response', forgedReason, 502, forgedReason),
+      new VaultBrokerError('invalid_upstream_response', forgedReason, 502, forgedReason, false, undefined, true),
       'provider_request',
     );
     const writeHead = vi.fn();

@@ -59,6 +59,6 @@ export class LocalVaultBrokerClientSupport {
     const reason = typeof body.reason === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(body.reason) ? body.reason : undefined;
     const seconds = retryAfter && /^\d{1,15}$/.test(retryAfter) ? Number(retryAfter) : undefined;
     const safeRetryAfter = seconds !== undefined && Number.isSafeInteger(seconds) && seconds > 0 ? String(seconds) : undefined;
-    return new VaultBrokerError(body.error, body.message, status, reason, body.retryable === true, safeRetryAfter);
+    return new VaultBrokerError(body.error, body.message, status, reason, body.retryable === true, safeRetryAfter, body.type === 'invalid_request_error');
   }
 }

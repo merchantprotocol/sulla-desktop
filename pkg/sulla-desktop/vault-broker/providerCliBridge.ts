@@ -325,7 +325,7 @@ export class ProviderCliBridgeFailurePolicy {
  * (`<stage>_<ErrorName>`) so the log says where it broke.
  */
   static classifyProviderBridgeFailure(error: unknown, stage = 'bridge'): ProviderBridgeFailure {
-  const value = error as { name?: unknown; code?: unknown; status?: unknown; reason?: unknown; retryable?: unknown; message?: unknown; cause?: unknown } | undefined;
+  const value = error as { name?: unknown; code?: unknown; status?: unknown; reason?: unknown; retryable?: unknown; guardRejection?: unknown; message?: unknown; cause?: unknown } | undefined;
   const errorName = ProviderCliBridgeFailurePolicy.safeToken(value?.name) ?? (error instanceof Error ? 'Error' : typeof error);
   const errorCode = ProviderCliBridgeFailurePolicy.safeToken(value?.code);
   const failure = (transient: boolean, reason?: string, type?: ProviderBridgeFailure['type']): ProviderBridgeFailure => ({
@@ -340,7 +340,7 @@ export class ProviderCliBridgeFailurePolicy {
   if (value?.name === 'VaultBrokerError') {
     const status = typeof value.status === 'number' ? value.status : 0;
     const transient = value.retryable === true || TRANSIENT_BROKER_CODES.includes(String(value.code)) || status === 503 || status === 504;
-    if (value.code === 'invalid_upstream_response' && value.retryable === false) {
+    if (value.code === 'invalid_upstream_response' && value.guardRejection === true) {
       return failure(false, safeVaultRejectionReason(value.reason), 'invalid_request_error');
     }
     return failure(transient, ProviderCliBridgeFailurePolicy.safeToken(value.reason) ?? errorCode);

@@ -14,6 +14,8 @@ export class VaultBrokerError extends Error {
     public readonly retryable = false,
     /** Sanitized numeric Retry-After value from the local Vault boundary. */
     public readonly retryAfter?: string,
+    /** True only when the trusted Vault response marks a credential-inspection guard rejection. */
+    public readonly guardRejection = false,
   ) {
     super(message);
     this.name = 'VaultBrokerError';
