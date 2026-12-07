@@ -51,7 +51,14 @@ export interface CaptureOverlays {
 /** Sensitive field masking runs inside the same per-contents capture transaction. */
 export interface CaptureRedaction {
   apply(): Promise<void>;
+  /** Runs right before the pixels are taken, at the final viewport; throws CaptureRedactionUnavailable if any field still shows. */
+  verify(): Promise<void>;
   remove(): Promise<void>;
+}
+
+/** Field masking couldn't be installed or proven effective; the capture must not happen. */
+export class CaptureRedactionUnavailable extends Error {
+  constructor() { super('Browser screenshot field redaction is unavailable.') }
 }
 
 /** Created inside the per-contents queue; only the view manager controls bounds. */
@@ -89,7 +96,7 @@ export class AgentScreenshotCapture {
         placement = begin(options.viewport);
         const settleDeadline = Math.min(deadline, Date.now() + AgentScreenshotCapture.settleBudgetMs);
         const screenshot = await this.withDebugger(wc, (command, deadline) =>
-          this.captureOne(wc, placement!, scale, options, command, deadline, settleDeadline, overlays), deadline);
+          this.captureOne(wc, placement!, redaction, scale, options, command, deadline, settleDeadline, overlays), deadline);
         await removeRedaction();
         // Cleanup can yield (e.g. removing the grid or redaction). Don't return
         // a parked result if focus won during that final part of the transaction.
@@ -203,7 +210,7 @@ export class AgentScreenshotCapture {
     return { settled: false, observed };
   }
 
-  private async captureOne(wc: WebContents, placement: CapturePlacement, devicePixelRatio: 1 | 2,
+  private async captureOne(wc: WebContents, placement: CapturePlacement, redaction: CaptureRedaction, devicePixelRatio: 1 | 2,
     options: CaptureOptions, command: PageCommand, deadline: number, settleDeadline: number,
     overlays?: CaptureOverlays): Promise<CapturedScreenshot> {
     const { displayDpr, parkedViewport } = placement;
@@ -235,6 +242,10 @@ export class AgentScreenshotCapture {
         Math.floor(32 * 1024 * 1024 / (viewport.width * devicePixelRatio ** 2)));
       const format = options.format ?? 'jpeg';
       placement.assertCurrent();
+      // Final layout (placement, settle, overlays) can switch on page rules
+      // that beat the mask, e.g. at a responsive breakpoint: prove it here.
+      await this.until(redaction.verify(), deadline);
+      placement.assertCurrent();
       const { data } = await command('Page.captureScreenshot', {
         format, ...(format === 'jpeg' ? { quality: options.quality ?? 80 } : {}),
         fromSurface: true, captureBeyondViewport: liveHumanView || fullPage || fallback,
@@ -256,7 +267,7 @@ export class AgentScreenshotCapture {
       } };
     } catch (error) {
       placement.assertCurrent(); // A lost lease isn't a layout failure.
-      if (fallback) {
+      if (fallback && !(error instanceof CaptureRedactionUnavailable)) {
         const observed = readiness!.observed;
         const reported = observed ? `${ observed.width }x${ observed.height }` : 'no size';
         throw new Error(`Agent viewport did not settle: expected ${ viewport.width }x${ viewport.height }, page reports ${ reported }`);

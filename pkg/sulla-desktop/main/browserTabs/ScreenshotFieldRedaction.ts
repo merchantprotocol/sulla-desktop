@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import type { WebContents } from 'electron';
 
-import type { CaptureRedaction } from './AgentScreenshotCapture';
+import { CaptureRedactionUnavailable, type CaptureRedaction } from './AgentScreenshotCapture';
 
 export interface ScreenshotFieldRedactionLogger {
   warn(message: string, error: unknown): void;
@@ -52,6 +52,7 @@ export class ScreenshotFieldRedaction {
 
   forWebContents(webContents: WebContents, isCredentialFilledDocument: () => boolean): CaptureRedaction {
     let insertedCssKey: string | undefined;
+    let maskedFields: string | undefined;
     let removalRequested = false;
 
     const removeKey = async(key: string): Promise<void> => {
@@ -74,13 +75,14 @@ export class ScreenshotFieldRedaction {
           : 'input[type="password"], input[data-sulla-password-field]';
         const css = `:is(${ fields })${ ScreenshotFieldRedaction.specificityBoost } { ${ ScreenshotFieldRedaction.maskDeclarations } }`;
 
+        maskedFields = fields;
         let key: string;
         try {
           // Author origin on purpose: Electron 40's removeInsertedCSS() only
           // removes author sheets, so a user-origin mask would never come off.
           key = await webContents.insertCSS(css, { cssOrigin: 'author' });
         } catch {
-          throw new Error('Browser screenshot field redaction is unavailable.');
+          throw new CaptureRedactionUnavailable();
         }
         insertedCssKey = key;
         // apply() can finish after its capture deadline. If cleanup already
@@ -90,15 +92,13 @@ export class ScreenshotFieldRedaction {
           await removeKey(key);
           return;
         }
-
+      },
+      verify: async() => {
         // Fail closed: never capture while any matching field still paints its value.
+        if (insertedCssKey === undefined || maskedFields === undefined) throw new CaptureRedactionUnavailable();
         const unmasked = await webContents.executeJavaScriptInIsolatedWorld(ScreenshotFieldRedaction.verificationWorldId,
-          [{ code: ScreenshotFieldRedaction.verificationScript(fields) }]).catch(() => -1);
-        if (unmasked !== 0) {
-          if (insertedCssKey === key) insertedCssKey = undefined;
-          await removeKey(key);
-          throw new Error('Browser screenshot field redaction is unavailable.');
-        }
+          [{ code: ScreenshotFieldRedaction.verificationScript(maskedFields) }]).catch(() => -1);
+        if (unmasked !== 0) throw new CaptureRedactionUnavailable();
       },
       remove: async() => {
         removalRequested = true;

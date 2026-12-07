@@ -892,10 +892,14 @@ class ScreenshotWebContents extends EventEmitter {
   neverResolveNextCssRemoval = false;
   /** Fields the page still paints after the mask is applied (page rules can outrank it). */
   unmaskedFieldsAfterMask = 0;
+  /** Set once the capture placement (agent viewport) is in effect. */
+  placed = false;
+  /** A page rule that only wins at the capture viewport, e.g. past a responsive breakpoint. */
+  leaksAtCaptureViewport = false;
   private nextCssKey = 0;
 
   readonly executeJavaScriptInIsolatedWorld = vi.fn((_worldId: number, _scripts: Array<{ code: string }>): Promise<unknown> =>
-    Promise.resolve(this.insertedCss.size > 0 ? this.unmaskedFieldsAfterMask : 1));
+    Promise.resolve(this.insertedCss.size === 0 ? 1 : this.placed && this.leaksAtCaptureViewport ? 1 : this.unmaskedFieldsAfterMask));
 
   isDestroyed(): boolean { return false }
 
@@ -933,7 +937,10 @@ class ScreenshotWebContents extends EventEmitter {
 }
 
 function createScreenshotBridge(contents: ScreenshotWebContents): GuestBridge {
-  const begin = () => ({ resized: false, displayDpr: 1, assertCurrent: () => {}, release: () => {} });
+  const begin = () => {
+    contents.placed = true;
+    return { resized: false, displayDpr: 1, assertCurrent: () => {}, release: () => { contents.placed = false } };
+  };
   return new GuestBridge(contents as any, 'screenshot-test', new AgentScreenshotCapture(), begin as any,
     new ScreenshotFieldRedaction({ warn: vi.fn() }));
 }
@@ -1112,6 +1119,16 @@ describe('agent screenshot field redaction', () => {
   it('refuses to capture when a page rule still paints a field after masking', async() => {
     const contents = new ScreenshotWebContents();
     contents.unmaskedFieldsAfterMask = 1;
+    const bridge = createScreenshotBridge(contents);
+
+    await expect(bridge.captureScreenshot()).rejects.toThrow('Browser screenshot field redaction is unavailable.');
+    expect(contents.debugger.insertedCssAtCapture).toEqual([]);
+    expect(contents.insertedCss.size).toBe(0);
+  });
+
+  it('verifies the mask at the capture viewport, not only where it was installed', async() => {
+    const contents = new ScreenshotWebContents();
+    contents.leaksAtCaptureViewport = true;
     const bridge = createScreenshotBridge(contents);
 
     await expect(bridge.captureScreenshot()).rejects.toThrow('Browser screenshot field redaction is unavailable.');
