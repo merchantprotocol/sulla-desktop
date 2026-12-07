@@ -282,6 +282,8 @@
         <Conversations
           :tab-id="props.tabId"
           :is-visible="props.isVisible"
+          :open-secretary-on-mount="getTab(props.tabId)?.section === 'secretary'"
+          @section-consumed="updateTab(props.tabId, { section: undefined })"
           @set-mode="onSetMode"
         />
       </div>

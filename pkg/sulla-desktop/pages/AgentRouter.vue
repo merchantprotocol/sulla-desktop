@@ -680,9 +680,10 @@ function onAgentCommand(_event: any, args: any) {
     const studioSection = isStudioSection(args.studioSection) ? args.studioSection : undefined;
     const tab = createTab('about:blank', {
       mode: mode || 'welcome',
+      ...(requestedMode === 'secretary' ? { title: 'Secretary' } : {}),
       filesNavigation,
       studioSection,
-      ...(suggestion ? { agentSuggestion: true, suggestionSection: args.section } : { section: args.section }),
+      ...(suggestion ? { agentSuggestion: true, suggestionSection: requestedMode === 'secretary' ? 'secretary' : args.section } : { section: args.section }),
     });
 
     if (!suggestion) {

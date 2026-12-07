@@ -62,6 +62,18 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     expect(wrapper.find('.notify-menu').exists()).toBe(false);
   });
 
+  it('opens a suggested Secretary subview only after its Conversations tab mounts and does not start the microphone', async () => {
+    const startListening = vi.fn();
+    window.addEventListener('sulla:secretary-start', startListening);
+    wrapper = mount(Conversations, { props: { tabId: 'secretary-tab', openSecretaryOnMount: true }, attachTo: document.body });
+    await flushPromises();
+
+    expect(wrapper.find('.secretary-scrim').isVisible()).toBe(true);
+    expect(startListening).not.toHaveBeenCalled();
+    expect(wrapper.emitted('section-consumed')).toHaveLength(1);
+    window.removeEventListener('sulla:secretary-start', startListening);
+  });
+
   it('creates exactly one channel from the dialog\'s Create channel button, even on a double click', async () => {
     // risk: duplicate side effect; a double submit must not create two channels in Cloud
     wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });

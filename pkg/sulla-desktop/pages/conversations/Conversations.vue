@@ -29,8 +29,8 @@ import ConversationServerSettingsDialog from './components/ConversationServerSet
 
 // isVisible: false while BrowserTab keeps this tab mounted behind another (v-show). Vue casts a missing
 // boolean prop to false, so the default must say "shown" explicitly.
-const props = withDefaults(defineProps<{ tabId: string; isVisible?: boolean }>(), { isVisible: true });
-const emit = defineEmits<{ (event: 'set-mode', mode: string): void }>();
+const props = withDefaults(defineProps<{ tabId: string; isVisible?: boolean; openSecretaryOnMount?: boolean }>(), { isVisible: true, openSecretaryOnMount: false });
+const emit = defineEmits<{ (event: 'set-mode', mode: string): void; (event: 'section-consumed'): void }>();
 
 const page = new ConversationsPageController(new ConversationsDesktopDeps(ipcRenderer, window).build());
 const { store, inbox, servers, session, discovery, ui } = page;
@@ -60,6 +60,10 @@ const onPageHide = (): void => page.setWindowFocused(false);
 watch(() => props.isVisible, onWindowFocus);
 
 onMounted(() => {
+  if (props.openSecretaryOnMount) {
+    secretaryOpen.value = true;
+    emit('section-consumed');
+  }
   inbox.setOnline(typeof navigator === 'undefined' ? true : navigator.onLine);
   void page.mount();
   window.addEventListener('sulla:open-conversations-secretary', onOpenSecretary);
