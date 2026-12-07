@@ -19,7 +19,8 @@ import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServ
 import type { BrokerWebsiteLoginFillAction, LocalVaultBrokerClient } from '@pkg/vault-broker';
 import { VaultBrokerError } from '@pkg/vault-broker';
 
-import { IsolatedWorldLoginFiller } from './IsolatedWorldLoginFiller';
+import type { WebsiteLoginAttempt } from './WebsiteLoginDomFill';
+import { IsolatedWorldLoginFiller, VAULT_FILL_WORLD_ID } from './IsolatedWorldLoginFiller';
 import type { IsolatedWorldFillTarget } from './IsolatedWorldLoginFiller';
 import { MainProcessFillKey } from './MainProcessFillKey';
 import { TabFillSingleFlight } from './TabFillSingleFlight';
@@ -44,7 +45,7 @@ export interface WebsiteLoginAutofillInput {
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
 type WebsiteLoginFillBroker = Pick<LocalVaultBrokerClient, 'prepareWebsiteLoginFill'>;
-type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'executeJavaScript' | 'wakeView'>;
+type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'wakeView'>;
 
 /**
  * Shared implementation for the existing vault:autofill IPC handler and the
@@ -78,14 +79,14 @@ export class WebsiteLoginAutofillHandler {
 
     // One fill per tab at a time: a duplicate concurrent request shares the running fill.
     const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null, input.submit === true]);
-    const outcome = await this.singleFlight.run(tabId, requestKey, signal => this.fillOnce(input, accountId, tabId, signal));
+    const outcome = await this.singleFlight.run(tabId, requestKey, (signal, deadline) => this.fillOnce(input, accountId, tabId, signal, { key: `__sullaFillAttempt_${ randomUUID() }`, deadline }));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
     // A fill that hung (page, vault or dialog) past the deadline: the slot is already free.
     if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed', this.resultFactory.timedOutObservation());
     return outcome.result;
   }
 
-  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal): Promise<WebsiteLoginAutofillResult> {
+  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal, attempt: WebsiteLoginAttempt): Promise<WebsiteLoginAutofillResult> {
     if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
     const humanLogin = input.humanItem === true;
     const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
@@ -183,18 +184,19 @@ export class WebsiteLoginAutofillHandler {
         this.tabViewManager.wakeView(tabId);
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSiteParts, targetOrigin,
-          input.displayNameCandidate, documentGuard, signal, agentId || undefined, humanLogin, input.submit === true,
+          input.displayNameCandidate, documentGuard, signal, attempt, agentId || undefined, humanLogin, input.submit === true,
         );
       }
 
-      // The renderer creates the private half and only returns its public JWK.
+      this.tabViewManager.wakeView(tabId);
+      // The renderer creates the private half in an isolated world and only returns its public JWK.
       // The vault encrypts the credential for that key; the main process relays
       // only ciphertext into the page and receives a boolean from the fill.
       const keySlot = `__sullaVaultFill_${ randomUUID().replace(/-/g, '') }`;
       const documentGeneration = documentGuard.getDocumentGeneration();
       let keyConsumed = false;
       try {
-        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.pageScripts.buildKeySetupScript(keySlot, savedSiteParts, humanLogin));
+        const publicKey = await this.executeIsolated(webContents, this.pageScripts.buildKeySetupScript(keySlot, savedSiteParts, humanLogin));
         // Non-loopback http pages never reach this path (filled from the trusted side above),
         // so a missing page key here is a fill failure, not an insecure page.
         if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
@@ -227,21 +229,18 @@ export class WebsiteLoginAutofillHandler {
         });
 
         const fillStartGeneration = documentGuard.getDocumentGeneration();
-        const executionResult = await this.tabViewManager.executeJavaScript(
-          tabId,
-          this.pageScripts.buildFillScript(keySlot, savedSiteParts, action, humanLogin),
-        );
+        const executionResult = await this.executeIsolated(webContents,
+          this.pageScripts.buildFillScript(keySlot, savedSiteParts, action, humanLogin, attempt, input.submit === true));
         keyConsumed = true;
 
         const fields = this.fieldsFromExecution(executionResult);
         const filled = fields.username && fields.password;
-        if (!filled) return this.finish(accountId, true, false, action.accountNameSafe, 'fill_failed', this.resultFactory.unknownObservation(fields));
         const observation = await this.outcomeObserver.observe(
-          webContents as any, documentGuard, savedSiteParts, humanLogin, fields, input.submit === true, fillStartGeneration,
+          webContents, documentGuard, targetOrigin, fields, input.submit === true, fillStartGeneration, signal, attempt,
         );
-        return this.finish(accountId, true, true, action.accountNameSafe, undefined, observation);
+        return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', observation);
       } finally {
-        if (!keyConsumed) await this.discardPageKey(tabId, keySlot);
+        if (!keyConsumed) await this.discardPageKey(webContents, keySlot);
       }
     } catch (error) {
       if (error instanceof VaultBrokerError && error.code === 'approval_required') {
@@ -266,6 +265,7 @@ export class WebsiteLoginAutofillHandler {
     displayNameCandidate: string | undefined,
     documentGuard: CredentialFilledDocumentGuard,
     signal: AbortSignal,
+    attempt: WebsiteLoginAttempt,
     agentId?: string,
     humanItem = false,
     submitRequested = false,
@@ -301,14 +301,13 @@ export class WebsiteLoginAutofillHandler {
         title: 'Credential-filled page',
       });
 
-      const fillResult = await this.isolatedFiller.fillFields(target, savedSiteParts, credentials);
+      const fillResult = await this.isolatedFiller.fillFields(target, savedSiteParts, credentials, false, attempt, submitRequested);
       if (fillResult.status === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
       const filled = fillResult.fields.username && fillResult.fields.password;
-      if (!filled) return this.finish(accountId, true, false, action.accountNameSafe, 'fill_failed', this.resultFactory.unknownObservation(fillResult.fields));
       const observation = await this.outcomeObserver.observe(
-        target as any, documentGuard, savedSiteParts, humanItem, fillResult.fields, submitRequested, documentGeneration,
+        target, documentGuard, tabOrigin, fillResult.fields, submitRequested, documentGeneration, signal, attempt,
       );
-      return this.finish(accountId, true, true, action.accountNameSafe, undefined, observation);
+      return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', observation);
     } finally {
       fillKey.dispose();
       if (credentials) {
@@ -374,9 +373,13 @@ export class WebsiteLoginAutofillHandler {
       encoded(action.ciphertext, 600_000) && typeof action.accountNameSafe === 'boolean';
   }
 
-  private async discardPageKey(tabId: string, keySlot: string): Promise<void> {
+  private executeIsolated(target: IsolatedWorldFillTarget, code: string): Promise<unknown> {
+    return target.executeJavaScriptInIsolatedWorld(VAULT_FILL_WORLD_ID, [{ code }], false);
+  }
+
+  private async discardPageKey(target: IsolatedWorldFillTarget, keySlot: string): Promise<void> {
     try {
-      await this.tabViewManager.executeJavaScript(tabId, `delete window[${ JSON.stringify(keySlot) }]; true;`);
+      await this.executeIsolated(target, `delete window[${ JSON.stringify(keySlot) }]; true;`);
     } catch {
       // Key disposal must not expose a page result or a potentially sensitive error.
     }

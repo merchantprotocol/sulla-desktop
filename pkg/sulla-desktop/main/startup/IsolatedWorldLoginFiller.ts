@@ -4,6 +4,7 @@
 
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import { WebsiteLoginDomFill, type WebsiteLoginAttempt } from './WebsiteLoginDomFill';
 import type { WebsiteLoginFillCredentials } from './MainProcessFillKey';
 
 /** Outcome codes only; the renderer never returns field values. */
@@ -55,12 +56,14 @@ export class IsolatedWorldLoginFiller {
     target: IsolatedWorldFillTarget,
     savedSite: WebsiteLoginSiteParts,
     credentials: WebsiteLoginFillCredentials,
-    humanItem = false,
+    _humanItem = false,
+    attempt?: WebsiteLoginAttempt,
+    submitRequested = false,
   ): Promise<IsolatedWorldLoginFillResult> {
     const empty = { status: 'failed' as IsolatedWorldFillOutcome, fields: { username: false, password: false } };
     if (!this.frameStillMatches(target, savedSite)) return { ...empty, status: 'origin_changed' };
 
-    let code = this.buildScript(savedSite, credentials, humanItem);
+    let code = this.buildScript(savedSite, credentials, attempt, submitRequested);
     try {
       const outcome = await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code }], false);
       if (outcome === 'filled') return { status: 'filled', fields: { username: true, password: true } };
@@ -106,7 +109,7 @@ export class IsolatedWorldLoginFiller {
    * window.sullaBridge (the page world can replace it while context isolation is off).
    * Field detection mirrors GuestBridgePreload.detectLoginForm.
    */
-  private buildScript(savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials, humanItem: boolean): string {
+  private buildScript(savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials, attempt?: WebsiteLoginAttempt, submitRequested = false): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const payload = JSON.stringify({ username: credentials.username, password: credentials.password });
     return `
@@ -114,63 +117,16 @@ export class IsolatedWorldLoginFiller {
         var matchesSite = ${ matchesSiteSource };
         var savedSite = ${ JSON.stringify(savedSite) };
         var credentials = ${ payload };
+        var attemptKey = ${ JSON.stringify(submitRequested ? attempt?.key : null) };
+        var deadline = ${ attempt?.deadline ?? 'Infinity' };
         var result = { status: 'failed', fields: { username: false, password: false } };
         try {
           if (location.protocol !== 'http:' ||
-              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port }, ${ humanItem })) {
+              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port })) {
             result.status = 'origin_changed';
             return result;
           }
-          var isVisible = function(el) {
-            if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
-            var style = getComputedStyle(el);
-            return !style || (style.visibility !== 'hidden' && style.display !== 'none');
-          };
-          var inputsOfType = function(root, types) {
-            var all = root.querySelectorAll('input');
-            var found = [];
-            for (var i = 0; i < all.length; i++) {
-              var type = String(all[i].type || 'text').toLowerCase();
-              if (types.indexOf(type) !== -1 && isVisible(all[i])) found.push(all[i]);
-            }
-            return found;
-          };
-          var passwordField = null;
-          var usernameField = null;
-          var passwords = inputsOfType(document, ['password']);
-          for (var p = 0; p < passwords.length && !usernameField; p++) {
-            var candidate = passwords[p];
-            if (String(candidate.getAttribute('autocomplete') || '').toLowerCase().indexOf('cc-') === 0) continue;
-            var form = candidate.closest ? candidate.closest('form') : null;
-            var root = form || (candidate.parentElement && candidate.parentElement.parentElement) || document.body || document;
-            var users = inputsOfType(root, ['email', 'text', 'tel']);
-            for (var u = 0; u < users.length; u++) {
-              var hint = ((users[u].name || '') + ' ' + (users[u].id || '') + ' ' + (users[u].getAttribute('autocomplete') || '') + ' ' + (users[u].placeholder || '')).toLowerCase();
-              if (/user|email|login|account|phone|ident/.test(hint)) { usernameField = users[u]; break; }
-            }
-            if (!usernameField) {
-              var plain = inputsOfType(root, ['email', 'text']);
-              usernameField = plain.length ? plain[0] : null;
-            }
-            if (usernameField) passwordField = candidate;
-          }
-          if (!passwordField || !usernameField) {
-            result.status = 'no_form';
-            return result;
-          }
-          var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-          var write = function(el, value) {
-            setter.call(el, value);
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            return true;
-          };
-          usernameField.setAttribute('data-sulla-credential-field', '1');
-          passwordField.setAttribute('data-sulla-credential-field', '1');
-          result.fields.username = Boolean(write(usernameField, credentials.username));
-          result.fields.password = Boolean(write(passwordField, credentials.password));
-          result.status = result.fields.username && result.fields.password ? 'filled' : 'failed';
-          return result;
+          ${ WebsiteLoginDomFill.source() }
         } catch (error) {
           return result;
         } finally {

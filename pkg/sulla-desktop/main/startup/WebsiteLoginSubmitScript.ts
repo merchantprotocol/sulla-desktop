@@ -1,0 +1,57 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type { WebsiteLoginAttempt } from './WebsiteLoginDomFill';
+
+/** An attempt's form is known only from references recorded in the fill world. */
+export class WebsiteLoginSubmitScript {
+  static build(attempt: WebsiteLoginAttempt, origin: string): string {
+    return `(${ this.submit.toString().replace(/^static /, 'function ').replace(/^submit\(/, 'function submit(') })(${ JSON.stringify(attempt) }, ${ JSON.stringify(origin) })`;
+  }
+
+  private static submit(attempt: WebsiteLoginAttempt, origin: string): 'observed' | 'refused' | 'unobserved' {
+    const state = (globalThis as any)[attempt.key];
+    if (!state || state.document !== document || Date.now() >= attempt.deadline || location.origin !== origin) return 'refused';
+    const { usernameField, passwordField, form } = state as {
+      usernameField: HTMLInputElement; passwordField: HTMLInputElement; form?: HTMLFormElement;
+    };
+    if (!form || !form.isConnected || !usernameField.isConnected || !passwordField.isConnected ||
+        usernameField.ownerDocument !== document || passwordField.ownerDocument !== document ||
+        usernameField.form !== form || passwordField.form !== form) return 'refused';
+
+    const candidates = (form.getRootNode() as Document | ShadowRoot).querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input[type="submit"], input[type="image"]');
+    const submitter = Array.from(candidates).find(el =>
+      el.form === form && (el.type === 'submit' || el.type === 'image') && !el.matches(':disabled'));
+    const safeSubmission = () => {
+      const attribute = (key: string) => submitter?.getAttribute('form' + key) ?? form.getAttribute(key);
+      const destination = attribute('action');
+      const url = new URL(destination || document.URL, document.baseURI);
+      const target = attribute('target') || document.querySelector('base[target]')?.getAttribute('target') || '';
+      return Date.now() < attempt.deadline && location.origin === origin &&
+        form.isConnected && usernameField.isConnected && passwordField.isConnected &&
+        usernameField.form === form && passwordField.form === form &&
+        (!submitter || (submitter.isConnected && submitter.form === form)) &&
+        url.origin === origin && !url.username && !url.password &&
+        attribute('method')?.toLowerCase() === 'post' && (target === '' || target.toLowerCase() === '_self');
+    };
+
+    let observed = false;
+    let refused = false;
+    const onSubmit = (event: SubmitEvent) => {
+      if (!event.isTrusted || event.target !== form || event.submitter !== (submitter ?? null)) return;
+      try { refused = !safeSubmission(); } catch { refused = true; }
+      if (refused) event.preventDefault();
+      else observed = true;
+    };
+
+    try {
+      if (!safeSubmission()) return 'refused';
+      form.addEventListener('submit', onSubmit);
+      HTMLFormElement.prototype.requestSubmit.call(form, submitter);
+      return refused ? 'refused' : observed ? 'observed' : 'unobserved';
+    } catch { return 'refused'; } finally {
+      form.removeEventListener('submit', onSubmit);
+    }
+  }
+}

@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { WebsiteLoginDomFill, type WebsiteLoginAttempt } from './WebsiteLoginDomFill';
 import type { BrokerWebsiteLoginFillAction } from '@pkg/vault-broker';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
@@ -11,7 +12,7 @@ export class WebsiteLoginPageScripts {
   constructor(private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata()) {}
 
   /** Returns a public JWK only; the private key never crosses the renderer boundary. */
-  buildKeySetupScript(keySlot: string, savedSite: WebsiteLoginSiteParts, humanItem = false): string {
+  buildKeySetupScript(keySlot: string, savedSite: WebsiteLoginSiteParts, _humanItem = false): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     return `
       (async function() {
@@ -19,15 +20,11 @@ export class WebsiteLoginPageScripts {
         var matchesSite = ${ matchesSiteSource };
         var savedSite = ${ JSON.stringify(savedSite) };
         try {
-          var bridge = window.sullaBridge;
           if (!matchesSite(savedSite, {
             protocol: window.location.protocol,
             hostname: window.location.hostname,
             port: window.location.port
-          }, ${ humanItem }) || !window.crypto || !window.crypto.subtle ||
-              !bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return null;
-          var form = bridge.detectLoginForm();
-          if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return null;
+          }) || !window.crypto || !window.crypto.subtle) return null;
           var pair = await window.crypto.subtle.generateKey({
             name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256'
           }, false, ['encrypt', 'decrypt']);
@@ -46,7 +43,7 @@ export class WebsiteLoginPageScripts {
   }
 
   /** Decrypts only inside the target page and returns per-field booleans. */
-  buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction, humanItem = false): string {
+  buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction, _humanItem = false, attempt?: WebsiteLoginAttempt, submitRequested = false): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const encryptedAction = JSON.stringify({
       version: action.version,
@@ -61,6 +58,9 @@ export class WebsiteLoginPageScripts {
         var matchesSite = ${ matchesSiteSource };
         var savedSite = ${ JSON.stringify(savedSite) };
         try { delete window[keySlot]; } catch {}
+        var attemptKey = ${ JSON.stringify(submitRequested ? attempt?.key : null) };
+        var deadline = ${ attempt?.deadline ?? 'Infinity' };
+        var result = { status: 'failed', fields: { username: false, password: false } };
         var aesKey = null;
         var wrappedKey = null;
         var iv = null;
@@ -73,7 +73,7 @@ export class WebsiteLoginPageScripts {
             protocol: window.location.protocol,
             hostname: window.location.hostname,
             port: window.location.port
-          }, ${ humanItem })) return false;
+          })) return false;
           var action = ${ encryptedAction };
           var decode = function(value) {
             var binary = window.atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4));
@@ -92,15 +92,7 @@ export class WebsiteLoginPageScripts {
           credentials = JSON.parse(plaintext);
           if (!credentials || typeof credentials.username !== 'string' || !credentials.username ||
               typeof credentials.password !== 'string' || !credentials.password) return false;
-          var bridge = window.sullaBridge;
-          if (!bridge || typeof bridge.detectLoginForm !== 'function' || typeof bridge.setValue !== 'function') return false;
-          var form = bridge.detectLoginForm();
-          if (!form || !form.hasLoginForm || !form.usernameHandle || !form.passwordHandle) return false;
-          if (typeof bridge.markCredentialField !== 'function' ||
-              !bridge.markCredentialField(form.usernameHandle) || !bridge.markCredentialField(form.passwordHandle)) return false;
-          var usernameOk = bridge.setValue(form.usernameHandle, credentials.username);
-          var passwordOk = bridge.setValue(form.passwordHandle, credentials.password);
-          return { fields: { username: Boolean(usernameOk), password: Boolean(passwordOk) } };
+          ${ WebsiteLoginDomFill.source() }
         } catch {
           return false;
         } finally {
