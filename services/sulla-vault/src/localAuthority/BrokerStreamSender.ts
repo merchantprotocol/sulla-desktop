@@ -116,7 +116,8 @@ export class BrokerStreamSender {
             try { sink.write(terminalError); sink.end(); }
             catch { sink.destroy(failure); }
           } else sink.destroy(failure);
-          settle();
+          // A readable terminal response is still a denial for the audit caller.
+          settle(failure);
         } else {
           settle(failure);
         }
