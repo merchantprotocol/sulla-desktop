@@ -20,18 +20,27 @@ export class WebsiteLoginSubmitScript {
         usernameField.ownerDocument !== document || passwordField.ownerDocument !== document ||
         usernameField.form !== form || passwordField.form !== form) return 'refused';
 
+    // R3-02: click-equivalent only. Use the form's own visible, enabled submit control (the kind the
+    // restricted page view exposes as a button) and activate it with a real click so the page's own
+    // click handling runs. No visible submit control means no auto-submit.
+    const isVisible = (el: Element) => {
+      if (!el.getClientRects().length) return false;
+      const style = getComputedStyle(el);
+      return style.visibility !== 'hidden' && style.display !== 'none';
+    };
     const candidates = (form.getRootNode() as Document | ShadowRoot).querySelectorAll<HTMLButtonElement | HTMLInputElement>('button, input[type="submit"], input[type="image"]');
     const submitter = Array.from(candidates).find(el =>
-      el.form === form && (el.type === 'submit' || el.type === 'image') && !el.matches(':disabled'));
+      el.form === form && (el.type === 'submit' || el.type === 'image') && !el.matches(':disabled') && isVisible(el));
+    if (!submitter) return 'refused';
     const safeSubmission = () => {
-      const attribute = (key: string) => submitter?.getAttribute('form' + key) ?? form.getAttribute(key);
+      const attribute = (key: string) => submitter.getAttribute('form' + key) ?? form.getAttribute(key);
       const destination = attribute('action');
       const url = new URL(destination || document.URL, document.baseURI);
       const target = attribute('target') || document.querySelector('base[target]')?.getAttribute('target') || '';
       return Date.now() < attempt.deadline && location.origin === origin &&
         form.isConnected && usernameField.isConnected && passwordField.isConnected &&
         usernameField.form === form && passwordField.form === form &&
-        (!submitter || (submitter.isConnected && submitter.form === form)) &&
+        submitter.isConnected && submitter.form === form &&
         url.origin === origin && !url.username && !url.password &&
         attribute('method')?.toLowerCase() === 'post' && (target === '' || target.toLowerCase() === '_self');
     };
@@ -39,7 +48,7 @@ export class WebsiteLoginSubmitScript {
     let observed = false;
     let refused = false;
     const onSubmit = (event: SubmitEvent) => {
-      if (!event.isTrusted || event.target !== form || event.submitter !== (submitter ?? null)) return;
+      if (!event.isTrusted || event.target !== form || event.submitter !== submitter) return;
       try { refused = !safeSubmission(); } catch { refused = true; }
       if (refused) event.preventDefault();
       else observed = true;
@@ -48,7 +57,7 @@ export class WebsiteLoginSubmitScript {
     try {
       if (!safeSubmission()) return 'refused';
       form.addEventListener('submit', onSubmit);
-      HTMLFormElement.prototype.requestSubmit.call(form, submitter);
+      HTMLElement.prototype.click.call(submitter);
       return refused ? 'refused' : observed ? 'observed' : 'unobserved';
     } catch { return 'refused'; } finally {
       form.removeEventListener('submit', onSubmit);

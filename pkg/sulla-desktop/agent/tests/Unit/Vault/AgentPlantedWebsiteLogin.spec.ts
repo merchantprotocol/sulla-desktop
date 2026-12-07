@@ -924,6 +924,20 @@ describe('human-owned website Login items', () => {
     expect(tabs.filledFields).toEqual({ username: '', password: '' });
   });
 
+  // R3-03: a blank or whitespace-only origin is a (failed) pin, not "use the tab".
+  it.each(['', '   '])('refuses a supplied blank origin %j instead of defaulting to the tab', async(origin) => {
+    const store = new SyntheticAgentWebsiteStore();
+    const handle = plant(store, HUMAN_ITEM_ID, { urls: ['https://*.ripplecore-synthetic.com'] });
+    const wired = wire(store);
+    const tabs = new SyntheticTabViewManager('https://staging.ripplecore-synthetic.com/login');
+    const worker = new TestVaultAutofillWorker(wired.service, tabs, new SyntheticWebsiteLoginFillBroker(wired.fill), true);
+
+    const result = await worker.fill(CREATOR_AGENT_ID, { assetId: 'synthetic-tab', origin, account_id: handle });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+  });
+
   it('uses only top-level fields and saved URIs for a standalone human login (R6-01, R5-03)', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const accountId = `item-${ HUMAN_ITEM_ID }`;

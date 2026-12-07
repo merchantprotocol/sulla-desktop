@@ -121,15 +121,15 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
-    const suppliedSite = typeof input?.origin === 'string' && input.origin.trim()
-      ? input.origin.trim()
-      : undefined;
+    // R3-03: any supplied origin (even blank) is a pin; only an omitted origin defaults to the tab.
+    const originSupplied = input?.origin !== undefined && input?.origin !== null;
+    const suppliedSite = originSupplied ? String(input.origin).trim() : undefined;
     const tabUrl = this.tabViewManager.getWebContents(tabId)?.getURL();
     const tabOrigin = this.websiteLoginMetadata.concreteOriginFrom(tabUrl);
     if (!tabOrigin) return { target: null, reason: tabUrl ? 'origin_mismatch' : 'tab_unavailable' };
     // RR-02: a supplied origin pins the destination; it must be the tab's own origin, never just
     // another host the same saved (wildcard) rule would also allow.
-    if (suppliedSite && this.websiteLoginMetadata.concreteOriginFrom(suppliedSite) !== tabOrigin) {
+    if (suppliedSite !== undefined && this.websiteLoginMetadata.concreteOriginFrom(suppliedSite) !== tabOrigin) {
       return { target: null, reason: 'origin_mismatch', siteMatchFailureReason: 'different host' };
     }
     const requestedSite = suppliedSite ?? tabOrigin;

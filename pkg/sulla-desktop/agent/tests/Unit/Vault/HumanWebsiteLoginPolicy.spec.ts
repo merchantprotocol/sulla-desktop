@@ -83,6 +83,10 @@ describe('human website-login routing policy', () => {
       // RR-01: a wildcard under one tenant of a shared host stays inside that tenant.
       ['https://*.acme.surge.sh', 'https://app.acme.surge.sh', true],
       ['https://*.acme.surge.sh', 'https://evil.surge.sh', false],
+      // R3-01: a nested private PSL suffix under a supplemental host stays a suffix.
+      ['https://*.eu.pythonanywhere.com', 'https://tenant.eu.pythonanywhere.com', false],
+      ['https://*.acme.eu.pythonanywhere.com', 'https://app.acme.eu.pythonanywhere.com', true],
+      ['https://*.acme.eu.pythonanywhere.com', 'https://other.eu.pythonanywhere.com', false],
       ['https://*.ripplecore-synthetic.com', 'https://a..ripplecore-synthetic.com', false],
       ['https://*..ripplecore-synthetic.com', 'https://a.ripplecore-synthetic.com', false],
       ['https://*@a.ripplecore-synthetic.com', 'https://a.ripplecore-synthetic.com', false],

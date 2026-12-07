@@ -33,7 +33,7 @@ class SyntheticSignInTab extends EventEmitter {
   async executeJavaScriptInIsolatedWorld(_worldId: number, scripts: Array<{ code: string }>): Promise<unknown> {
     const code = scripts[0]?.code ?? '';
     this.scripts.push(code);
-    if (code.includes('requestSubmit')) {
+    if (code.includes('function submit(')) {
       if (this.submitAnswer === 'observed' && this.redirectTo) {
         this.url = this.redirectTo;
         this.emit('did-navigate', {}, this.redirectTo, 200, 'OK', true);
