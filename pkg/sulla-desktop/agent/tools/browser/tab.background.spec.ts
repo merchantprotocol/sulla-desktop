@@ -225,17 +225,14 @@ describe('browser/tab background opens', () => {
     expect(tabRegistry.getActiveAssetId()).toBe('human');
   });
 
-  it('keeps active:true from a verified root chat in the background and marks it as a human-clickable suggestion', async() => {
+  it('allows explicit activation from a verified root chat container with live Desktop state', async() => {
     const worker = new ParsedTabWorker();
     worker.executionContext = verifiedExecution('root', 'chat-root');
     worker.setState({ metadata: { threadId: 'root', desktopChatVisible: true } });
     const result = await worker.run({ action: 'upsert', assetId: 'shown', url: 'https://example.test/', active: true });
     expect(result.successBoolean).toBe(true);
-    expect(tabRegistry.getActiveAssetId()).toBe('human');
-    expect(activations()).toHaveLength(0);
-    expect(tabRegistry.get('shown')).toMatchObject({ agentSuggestion: true });
-    expect(result.responseString).toMatch(/shown as a suggestion/i);
-    expect(ports.focus).not.toHaveBeenCalled();
+    expect(tabRegistry.getActiveAssetId()).toBe('shown');
+    expect(activations()).toHaveLength(1);
   });
 
   it('does not close a delegated tab while the human is viewing it', async() => {
@@ -247,14 +244,14 @@ describe('browser/tab background opens', () => {
     expect(tabRegistry.getActiveAssetId()).toBe('human');
   });
 
-  it('keeps an explicitly active top-level chat request as a suggestion', async() => {
-    // risk: a top-level QA request steals the human's view
+  it('activates an explicitly active top-level chat request', async() => {
+    // risk: an explicit visible request silently stays hidden
     const agent = new AgentProbe('agent-open');
     await agent.openTab('shown', true, 'https://example.test/c');
-    expect(activations()).toHaveLength(0);
-    expect(tabRegistry.get('shown')).toMatchObject({ agentSuggestion: true });
-    expect(tabRegistry.getActiveAssetId()).toBe('human');
-    expect(await new ListProbeWithCaller('agent-open').labelOf('shown')).not.toContain('(active)');
+    expect(activations()).toHaveLength(1);
+    expect(activations()[0][1]).toMatchObject({ assetId: 'shown' });
+    expect(tabRegistry.getActiveAssetId()).toBe('shown');
+    expect(await new ListProbeWithCaller('agent-open').labelOf('shown')).toContain('(active)');
   });
 });
 
@@ -267,39 +264,38 @@ describe('ui/open_tab and delegated callers', () => {
     ports.getActiveAgentWindow.mockClear();
   });
 
-  it('shows a delegated ui/open_tab request as a suggestion without switching or focusing the view', async() => {
+  it('refuses delegated jobs without dispatching a mode change or focusing a window', async() => {
     // risk: built-in UI navigation moves the human away from their current view
     const result = await new ParsedOpenTabWorker().run({ mode: 'browser' }, { metadata: {
       threadId: 'child-thread', isSubAgent: true, delegatedJobId: 'job-child', delegatedTaskIndex: 0,
     } });
-    expect(result.successBoolean).toBe(true);
-    expect(result.responseString).toMatch(/shown as a suggestion/i);
-    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser', suggestion: true });
+    expect(result.successBoolean).toBe(false);
+    expect(result.responseString).toMatch(/delegated/i);
+    expect(ports.getActiveAgentWindow).not.toHaveBeenCalled();
+    expect(ports.send).not.toHaveBeenCalled();
     expect(ports.focus).not.toHaveBeenCalled();
   });
 
   it.each([{ url: 'https://example.test/' }, { mode: 'preferences' }, { mode: 'docker' }])(
-    'shows alternative ui/open_tab requests as suggestions for a signed delegated worker (%j)',
+    'refuses alternative foreground paths for a signed delegated worker (%j)',
     async(input) => {
       const worker = new ParsedOpenTabWorker();
       worker.executionContext = verifiedExecution('worker-thread', 'agent-job-child');
       const result = await worker.run(input, { metadata: { threadId: 'worker-thread', desktopChatVisible: true } });
-      expect(result.successBoolean).toBe(true);
-      expect(result.responseString).toMatch(/shown as a suggestion/i);
-      expect(ports.getActiveAgentWindow).toHaveBeenCalledTimes(1);
-      expect(ports.send).toHaveBeenCalledWith('agent-command', expect.objectContaining({ suggestion: true }));
+      expect(result.successBoolean).toBe(false);
+      expect(ports.getActiveAgentWindow).not.toHaveBeenCalled();
+      expect(ports.send).not.toHaveBeenCalled();
       expect(ports.focus).not.toHaveBeenCalled();
       expect(openPreferences).not.toHaveBeenCalled();
       expect(openDocker).not.toHaveBeenCalled();
     },
   );
 
-  it('shows a top-level ui/open_tab request as a suggestion without switching or focusing', async() => {
+  it('leaves top-level ui/open_tab behavior unchanged', async() => {
     const result = await new ParsedOpenTabWorker().run({ mode: 'browser' }, { metadata: { threadId: 'chat-thread', desktopChatVisible: true } });
     expect(result.successBoolean).toBe(true);
-    expect(result.responseString).toMatch(/shown as a suggestion/i);
-    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser', suggestion: true });
-    expect(ports.focus).not.toHaveBeenCalled();
+    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser' });
+    expect(ports.focus).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -362,7 +358,6 @@ describe('browser tools without an assetId act on the caller\'s own tab', () => 
     const a = new AgentProbe('agent-a');
     await a.openTab('x', true);
     await a.openTab('y', false);
-    tabRegistry.setActive('x'); // The human selects A's tab; B must not inherit it.
     expect(tabRegistry.getActiveAssetId()).toBe('x');
     tabRegistry.close('human');
     const b = new AgentProbe('agent-b');
@@ -477,15 +472,15 @@ describe('browser registry access is caller-scoped', () => {
     expect(activations()).toHaveLength(0);
   });
 
-  it('allows its own tab to be read, fuzzy-resolved, navigated, and closed without activation', async() => {
+  it('allows its own tab to be read, fuzzy-resolved, navigated, activated, and closed', async() => {
     // risk: an over-restrictive policy breaks normal browser work
     const { a } = await openFixtureTabs();
     expect((await a.readTab('Agent A Private')).successBoolean).toBe(true);
     expect((await a.clickTab('Agent A Private')).successBoolean).toBe(true);
-    await a.openTab('agent-a-private', false, 'https://agent-a.test/updated');
+    await a.openTab('agent-a-private', true, 'https://agent-a.test/updated');
     expect(tabRegistry.get('agent-a-private')?.url).toBe('https://agent-a.test/updated');
-    expect(tabRegistry.getActiveAssetId()).toBe('human-bank-tab');
-    expect(activations()).toHaveLength(0);
+    expect(tabRegistry.getActiveAssetId()).toBe('agent-a-private');
+    expect(activations()).toHaveLength(1);
     await a.closeTab('agent-a-private');
     expect(tabRegistry.get('agent-a-private')).toBeNull();
   });

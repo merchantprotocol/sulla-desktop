@@ -77,34 +77,6 @@ describe('FilesOpenWorker', () => {
     expect(JSON.parse(response.responseString)).toMatchObject({ how: 'document-editor', path: 'Projects/sulla-desktop/qa-two-device/editor-repro/agent-repro.md' });
   });
 
-  it('keeps an agent focus request in the background, marks the Files tab as a suggestion, and reports it', async() => {
-    const worker = new ResolvedFileOpenWorker();
-    worker.setState({ metadata: { threadId: 'root-chat', desktopChatVisible: true } } as any);
-    const response = await worker.execute({
-      path: '/mnt/sulla-files/Projects/sulla-desktop/qa-two-device/editor-repro/agent-repro.md',
-      placement: 'tab',
-      focus: true,
-    });
-
-    expect(state.message).toMatchObject({ focus: false, agentSuggestion: true });
-    expect(state.window.focus).not.toHaveBeenCalled();
-    expect(JSON.parse(response.responseString)).toMatchObject({ shownAsSuggestion: true });
-  });
-
-  it('defers an agent Files tab navigation even when focus is explicitly false', async() => {
-    const worker = new ResolvedFileOpenWorker();
-    worker.setState({ metadata: { threadId: 'root-chat', desktopChatVisible: true } } as any);
-    const response = await worker.execute({
-      path: '/mnt/sulla-files/Projects/sulla-desktop/qa-two-device/editor-repro/agent-repro.md',
-      placement: 'tab',
-      focus: false,
-    });
-
-    expect(state.message).toMatchObject({ focus: false, agentSuggestion: true });
-    expect(state.window.focus).not.toHaveBeenCalled();
-    expect(JSON.parse(response.responseString)).toMatchObject({ shownAsSuggestion: true });
-  });
-
   it('routes HTML and HTM tab opens to the full-page editor while retaining inline cards', async() => {
     // risk: file routing — visible-chat inline opens must retain the HTML card; explicit tab opens must use the editor.
     const destinationRouter = new FilesOpenDestinationRouter();

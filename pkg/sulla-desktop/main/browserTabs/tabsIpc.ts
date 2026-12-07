@@ -33,14 +33,9 @@ export interface TabsIpcBroadcastPort {
   send(wc: Electron.WebContents, channel: string, payload: unknown): void;
 }
 
-/** Only the window that owns a native tab may accept its agent suggestion. */
-export interface TabsIpcAccessPort {
-  ownsTabWindow(sender: Electron.WebContents, assetId: string): boolean;
-}
-
 /** tabs:* — list/open/close/activate tabs, and push tab changes to Sulla renderers. */
 export class TabsIpcController implements IpcController {
-  constructor(private readonly ipc: IpcRegistrar, private readonly registry: TabsIpcRegistry, private readonly broadcast: TabsIpcBroadcastPort, private readonly access: TabsIpcAccessPort) {}
+  constructor(private readonly ipc: IpcRegistrar, private readonly registry: TabsIpcRegistry, private readonly broadcast: TabsIpcBroadcastPort) {}
 
   register(): void {
     const registry = this.registry;
@@ -55,10 +50,8 @@ export class TabsIpcController implements IpcController {
 
     this.ipc.handle('tabs:close', (_event, assetId: string) => registry.close(assetId));
 
-    this.ipc.handle('tabs:setActive', (event, assetId: string) => {
-      if (!this.access.ownsTabWindow(event.sender, assetId)) return false;
+    this.ipc.handle('tabs:setActive', (_event, assetId: string) => {
       registry.setActive(assetId);
-      return true;
     });
 
     // Broadcast changes to Sulla's own renderers. Browser-tab guests (and their

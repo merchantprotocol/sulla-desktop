@@ -38,12 +38,8 @@ import { WindowOverlayLayers } from './WindowOverlayLayers';
 
 const ownerWindow = (id: number) => ({
   id,
-  isFocused: () => true,
   isDestroyed: () => false,
   once: vi.fn(),
-  show: vi.fn(),
-  focus: vi.fn(),
-  webContents: { send: vi.fn(), isDestroyed: () => false },
   contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
 });
 
@@ -759,12 +755,10 @@ describe('foreground authority for visible browser tabs', () => {
       const setWindowOpenHandler = vi.fn<(handler: (details: Electron.HandlerDetails) => Electron.WindowOpenHandlerResponse) => void>();
       const webContents = {
         ...edge.contents, session: browserSession, ipc: new EventEmitter(), setWindowOpenHandler,
-        loadURL: vi.fn(async() => {}), getTitle: () => '', isLoading: () => false,
+        loadURL: async() => {}, getTitle: () => '', isLoading: () => false,
       } as unknown as Electron.WebContents;
       vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
-      return { webContents, emitInput: (input: Electron.InputEvent) => edge.emit('input-event', {}, input), openPage: (url: string) => setWindowOpenHandler.mock.calls[0][0]({
-        url, disposition: 'background-tab', features: '',
-      } as Electron.HandlerDetails), openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
+      return { webContents, openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
         url: 'https://login.example.test/', disposition: 'new-window', features: 'width=500,height=600',
       } as Electron.HandlerDetails) };
     }
@@ -776,10 +770,10 @@ describe('foreground authority for visible browser tabs', () => {
     return { manager, owner, nextView, cleanup };
   }
 
-  it('requires a native user gesture for agent-tab popups, including popups delayed after synthetic input', () => {
+  it('denies popups from parked tabs or synthetic input, but allows a native popup after human selection', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
-      const { openPopup, webContents, emitInput } = nextView();
+      const { openPopup, webContents } = nextView();
       const caller = new TabCaller('background-worker');
       const { assetId } = tabRegistry.open({ assetId: 'popup-tab', url: 'https://example.test', ownerWindow: owner, caller });
 
@@ -787,37 +781,9 @@ describe('foreground authority for visible browser tabs', () => {
       expect(openPopup()).toEqual({ action: 'deny' });
       tabRegistry.setActive(assetId);
       manager.setFocusedTab(assetId, undefined, undefined, owner);
-      // Merely selecting an agent tab doesn't authorize its page to focus a popup.
-      expect(openPopup()).toEqual({ action: 'deny' });
-
-      vi.useFakeTimers();
-      vi.setSystemTime(new Date('2026-12-06T21:00:00.000Z'));
-      markSyntheticInput(webContents);
-      vi.advanceTimersByTime(501);
-      expect(openPopup()).toEqual({ action: 'deny' });
-
-      emitInput({ type: 'mouseDown', x: 20, y: 30, button: 'left', clickCount: 1 } as Electron.InputEvent);
       expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
-    } finally {
-      vi.useRealTimers();
-      cleanup();
-    }
-  });
-
-  it('routes a page new-tab request without fresh human focus as a background suggestion', () => {
-    const { manager, owner, nextView, cleanup } = setup();
-    try {
-      const page = nextView();
-      const caller = new TabCaller('background-worker');
-      const { assetId } = tabRegistry.open({ assetId: 'page-new-tab', url: 'https://example.test', ownerWindow: owner, caller });
-      manager.setFocusedTab(assetId, undefined, undefined, owner);
-
-      expect(page.openPage('https://qa.example.test')).toEqual({ action: 'deny' });
-      expect(owner.webContents.send).toHaveBeenCalledWith('agent-command', {
-        command: 'open-url', url: 'https://qa.example.test', suggestion: true,
-      });
-      expect(owner.show).not.toHaveBeenCalled();
-      expect(owner.focus).not.toHaveBeenCalled();
+      markSyntheticInput(webContents);
+      expect(openPopup()).toEqual({ action: 'deny' });
     } finally {
       cleanup();
     }
@@ -836,7 +802,7 @@ describe('foreground authority for visible browser tabs', () => {
       expect(tabRegistry.getActiveAssetId()).toBe(human.id);
       expect(manager.getFocusedTab(owner)).toBe(human.id);
 
-      const agentPage = nextView();
+      nextView();
       const agent = await chrome.tabs.create({ url: 'https://agent.test', active: true }, background);
       expect(agent.active).toBe(false);
       expect(tabRegistry.getActiveAssetId()).toBe(human.id);
@@ -855,21 +821,11 @@ describe('foreground authority for visible browser tabs', () => {
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
       expect(manager.getFocusedTab(owner)).toBe(agent.id);
 
-      vi.mocked(agentPage.webContents.loadURL).mockClear();
-      await chrome.tabs.update(agent.id, { url: 'https://agent-next.test' }, background);
-      expect(tabRegistry.get(agent.id)).toMatchObject({ url: 'https://agent.test', suggestedUrl: 'https://agent-next.test', agentSuggestion: true });
-      expect(agentPage.webContents.loadURL).not.toHaveBeenCalled();
-
-      await chrome.tabs.update(agent.id, { active: true });
-      expect(agentPage.webContents.loadURL).toHaveBeenCalledWith('https://agent-next.test');
-      expect(tabRegistry.get(agent.id)).toMatchObject({ url: 'https://agent-next.test', agentSuggestion: false });
-
       await chrome.tabs.update(human.id, { active: true });
       const foreground = new TabCaller(background.threadId, undefined, true);
-      expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(false);
-      expect(tabRegistry.get(agent.id)).toMatchObject({ agentSuggestion: true });
-      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
-      expect(manager.getFocusedTab(owner)).toBe(human.id);
+      expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(true);
+      expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
+      expect(manager.getFocusedTab(owner)).toBe(agent.id);
     } finally {
       ownerLookup.mockRestore();
       cleanup();

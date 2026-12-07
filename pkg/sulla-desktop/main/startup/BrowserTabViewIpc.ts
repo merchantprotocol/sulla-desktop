@@ -52,7 +52,7 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
     // ResizeObserver updates continue through 'browser-tab-view:set-bounds'.
     // This is the single entry point into the TabRegistry from the UI; agent
     // tools call tabRegistry.open() directly.
-    ipc.handle('browser-tab-view:create', async(event: Electron.IpcMainInvokeEvent, tabId: string, url: string, bounds: Electron.Rectangle, generation: string, agentControlled = false) => {
+    ipc.handle('browser-tab-view:create', async(event: Electron.IpcMainInvokeEvent, tabId: string, url: string, bounds: Electron.Rectangle, generation: string) => {
       const owner = ownerWindow(event);
       const existing = tabRegistry.get(tabId);
       if (existing) {
@@ -63,7 +63,7 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
         tabViewManager.setBounds(tabId, bounds, owner);
         return;
       }
-      const record = tabRegistry.open({ assetId: tabId, url, origin: 'user', ownerWindow: owner, bounds, agentControlled });
+      const record = tabRegistry.open({ assetId: tabId, url, origin: 'user', ownerWindow: owner, bounds });
       if (generation) this.rendererGenerations.set(record, generation);
     });
 
@@ -128,9 +128,6 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
         console.debug(`[BrowserTabViewIpc] ignored stale focus update from non-owner window=${ owner.id } tabId=${ clearOnlyIfFocusedTabId }`);
         return;
       }
-      // Renderer focus comes from the human's tab selection. A selection
-      // acknowledges an agent's tab-strip suggestion in the main registry.
-      if (tabId && tabViewManager.ownsTab(tabId, owner)) tabRegistry.setActive(tabId);
       focusTabForOwner(() => tabViewManager.setFocusedTab(tabId, clearOnlyIfFocusedTabId, sentAt, owner), tabId, owner, tabOwner);
     });
 

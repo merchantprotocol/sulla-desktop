@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { adoptTransferredTab, applyTransferAdoption, openDocumentTab, type BrowserTab, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder, useBrowserTabs } from './useBrowserTabs';
+import { adoptTransferredTab, applyTransferAdoption, type BrowserTab, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder } from './useBrowserTabs';
 
 // useBrowserTabs registers ipcRenderer listeners at module load. Mock the typed
 // wrapper so the spec never loads the real 'electron' package (binary path only in Node).
@@ -17,12 +17,6 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
     removeAllListeners: vi.fn(),
   },
 }));
-
-let mainTabsChangeHandler: ((event: unknown, tabs: any[]) => void) | undefined;
-beforeAll(async() => {
-  const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
-  mainTabsChangeHandler = vi.mocked(ipcRenderer.on).mock.calls.find(([channel]: readonly unknown[]) => channel === 'tabs:change')?.[1] as typeof mainTabsChangeHandler;
-});
 
 describe('tab-host persistence isolation', () => {
   it('does not persist tab lists from hosted renderers', () => {
@@ -166,67 +160,26 @@ describe('tab drop position and release ordering', () => {
   });
 });
 
-describe('agent tab suggestions', () => {
-  it('opens a distinct Paper tab for a different file instead of reusing the viewed tab', async() => {
-    // risk: files/open routes a different file into the Paper tab the human is reading
+describe('explicit agent activation routing', () => {
+  it('mirrors the supplied tab before notifying the supported router', async() => {
+    // risk: asynchronous registry broadcast drops activation of a newly-opened tab
+    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
+    const { useBrowserTabs } = await import('./useBrowserTabs');
+    const handler = vi.mocked(ipcRenderer.on).mock.calls.find(([channel]: readonly unknown[]) => channel === 'tabs:request-activation')?.[1] as any;
     const store = useBrowserTabs();
-    const existing = store.createTab('about:blank', {
-      mode: 'paper',
-      title: 'Current.md',
-      documentFile: { fileId: 'current', path: 'Current.md' },
-    });
-    let result: BrowserTab | undefined;
+    let knownAtNavigation = false;
+    const navigate = (event: Event) => {
+      if ((event as CustomEvent).detail.tabId === 'explicit-qa') {
+        knownAtNavigation = store.tabs.some(tab => tab.id === 'explicit-qa');
+      }
+    };
+    window.addEventListener('sulla:navigate-tab', navigate);
     try {
-      result = openDocumentTab({ fileId: 'requested', path: 'Requested.md' }, false, true);
-      expect(result.id).not.toBe(existing.id);
-      expect(result.documentFile?.fileId).toBe('requested');
-      expect(result.agentSuggestion).toBe(true);
-      expect(existing.documentFile?.fileId).toBe('current');
+      handler({}, { assetId: 'explicit-qa', title: 'QA', url: 'https://example.com', origin: 'agent' });
+      expect(knownAtNavigation).toBe(true);
     } finally {
-      await store.closeTab(existing.id);
-      if (result) await store.closeTab(result.id);
-    }
-  });
-
-  it('stages a same-file path change until the human selects the Paper tab', async() => {
-    // risk: files/open changes the path of a Paper tab the human is reading
-    const store = useBrowserTabs();
-    const existing = store.createTab('about:blank', {
-      mode: 'paper',
-      title: 'Current.md',
-      documentFile: { fileId: 'same-file', path: 'Current.md' },
-    });
-    try {
-      const result = openDocumentTab({ fileId: 'same-file', path: 'folder/Updated.md' }, false, true);
-      expect(result.id).toBe(existing.id);
-      expect(result.documentFile?.path).toBe('Current.md');
-      expect(result.suggestionDocumentFile?.path).toBe('folder/Updated.md');
-      expect(result.agentSuggestion).toBe(true);
-    } finally {
-      await store.closeTab(existing.id);
-    }
-  });
-
-  it('mirrors a suggestion without routing or colliding with shell tab IDs', async() => {
-    // risk: an agent-tab broadcast accidentally changes the human's route
-    const store = useBrowserTabs();
-    const collidingLocalTab = store.restoreHistoryTab('explicit-qa', 'Local');
-    const collidingAgentNamespaceTab = store.restoreHistoryTab('agent-tab-explicit-qa', 'Local namespace collision');
-    const onNavigate = vi.fn();
-    window.addEventListener('sulla:navigate-tab', onNavigate);
-    try {
-      mainTabsChangeHandler?.({}, [{ assetId: 'explicit-qa', title: 'QA', url: 'https://example.com', origin: 'agent', agentSuggestion: true }]);
-      const mirrored = store.tabs.find(tab => tab.assetId === 'explicit-qa');
-      expect(mirrored?.id).not.toBe(collidingLocalTab.id);
-      expect(mirrored?.id).not.toBe(collidingAgentNamespaceTab.id);
-      expect(mirrored?.id).toBe('agent-tab-explicit-qa-1');
-      expect(mirrored?.agentSuggestion).toBe(true);
-      expect(onNavigate).not.toHaveBeenCalled();
-    } finally {
-      window.removeEventListener('sulla:navigate-tab', onNavigate);
-      await store.closeTab('explicit-qa');
-      await store.closeTab('agent-tab-explicit-qa');
-      await store.closeTab('agent-tab-explicit-qa-1');
+      window.removeEventListener('sulla:navigate-tab', navigate);
+      store.closeTab('explicit-qa');
     }
   });
 });

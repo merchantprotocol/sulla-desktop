@@ -14,7 +14,6 @@ export type BrowserTabViewCreationFailure = 'create' | 'bounds' | 'navigate';
 export interface BrowserTabViewCreationPorts {
   tabId: string;
   generation: string;
-  agentControlled?: boolean;
   invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
   nextTick: () => Promise<unknown>;
   getBounds: () => BrowserTabViewBounds;
@@ -63,7 +62,7 @@ export class BrowserTabViewCreation {
         if (!url) return;
         this.ports.onContainerReady();
         this.createRequested = true;
-        await this.ports.invoke('browser-tab-view:create', this.ports.tabId, url, this.ports.getBounds(), this.ports.generation, this.ports.agentControlled === true);
+        await this.ports.invoke('browser-tab-view:create', this.ports.tabId, url, this.ports.getBounds(), this.ports.generation);
         if (this.disposed) return;
       } catch (error) {
         if (!this.disposed) this.ports.onError('create', error);

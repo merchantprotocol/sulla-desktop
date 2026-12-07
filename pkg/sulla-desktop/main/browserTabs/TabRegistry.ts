@@ -34,11 +34,6 @@ export interface TabRecord {
   url:            string;
   isLoading:      boolean;
   origin:         'user' | 'agent';
-  /** Agent requested a human click; cleared on selection. */
-  agentSuggestion?: boolean;
-  /** Agent-requested navigation held until the human selects this tab. */
-  suggestedUrl?: string;
-  suggestedTitle?: string;
   /** Scheduled-graph session that exclusively owns this tab, when applicable. */
   owner?:         TabOwner;
   /** ms since epoch — used only for sorting display. No eviction, no idle sweep. */
@@ -98,11 +93,7 @@ export class TabRegistry {
   }
 
   private wouldDisplaceSelection(assetId: string, caller?: TabCaller): boolean {
-    if (!caller) return false;
-    return this.isHumanVisible(assetId);
-  }
-
-  private isHumanVisible(assetId: string): boolean {
+    if (!caller || caller.canTakeForeground) return false;
     if (this.activeAssetId === assetId) return true;
     const manager = BrowserTabViewManager.getInstance();
     const owner = manager.getOwnerWindow(assetId);
@@ -142,37 +133,6 @@ export class TabRegistry {
     return new Error(TabAccessPolicy.refusalMessage);
   }
 
-  private navigateRecord(record: TabRecord, url: string, title?: string): void {
-    const changedUrl = record.url !== url;
-    record.url = url;
-    record.title = title ?? record.title;
-    delete record.suggestedUrl;
-    delete record.suggestedTitle;
-    if (!changedUrl) return;
-    const manager = BrowserTabViewManager.getInstance();
-    manager.wakeView(record.assetId);
-    manager.getWebContents(record.assetId)?.loadURL(url).catch(() => {});
-  }
-
-  private updateAgentNavigation(record: TabRecord, url: string, title?: string): void {
-    if (record.url !== url && this.isHumanVisible(record.assetId)) {
-      record.suggestedUrl = url;
-      if (title !== undefined) record.suggestedTitle = title;
-      record.agentSuggestion = true;
-      return;
-    }
-    this.navigateRecord(record, url, title);
-  }
-
-  /** Agent navigation may update a parked tab immediately, but a human-visible tab requires acceptance. */
-  updateAgentUrl(assetId: string, url: string, caller: TabCaller): void {
-    const record = this.records.get(assetId);
-    this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
-    this.updateAgentNavigation(record!, url);
-    record!.lastAccessedAt = Date.now();
-    this.notify();
-  }
-
   /**
    * Atomically reserve an asset ID for a scheduled graph before its browser
    * worker is loaded. Existing user/unowned tabs and other graph sessions fail
@@ -209,15 +169,16 @@ export class TabRegistry {
   }
 
   /**
-   * Re-entrant by assetId + URL; active:false leaves selection untouched.
-   * Agent active:true only adds a click-to-open suggestion; caller identity
-   * scopes omitted-asset calls. Callerless opens are trusted UI actions.
+   * Open or update a tab. Re-entrant: same assetId + URL is a no-op.
+   * `active: false` opens or navigates the tab in the background: the
+   * current active tab is left untouched. User opens remain active by
+   * default; agent opens require explicit intent and foreground authority.
+   * `caller` remembers the tab as that
+   * caller's own, so its later tool calls without an assetId land here.
    */
-  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller; agentControlled?: boolean }): TabRecord {
-    // All agent tools (including top-level chats) carry a TabCaller.
-    const isAgentRequest = !!input.caller || !!input.owner;
-    const activate = !isAgentRequest && input.active !== false;
-    const agentSuggestion = isAgentRequest && input.active === true;
+  open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller }): TabRecord {
+    const trusted = !input.caller && !input.owner;
+    const activate = trusted ? input.active !== false : input.active === true && input.caller?.canTakeForeground === true;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError();
@@ -237,20 +198,10 @@ export class TabRegistry {
       }
       if (input.viewport !== undefined) BrowserTabViewManager.getInstance().setAgentViewport(input.assetId, input.viewport);
       const sameUrl = existing.url === input.url;
-      const deferNavigation = isAgentRequest && !sameUrl && this.isHumanVisible(input.assetId);
-      if (deferNavigation) {
-        existing.suggestedUrl = input.url;
-        existing.suggestedTitle = input.title;
-        existing.agentSuggestion = true;
-      } else {
-        existing.title = input.title ?? existing.title;
-        existing.url = input.url;
-        delete existing.suggestedUrl;
-        delete existing.suggestedTitle;
-      }
+      existing.title = input.title ?? existing.title;
+      existing.url = input.url;
       existing.lastAccessedAt = Date.now();
-      if (agentSuggestion) existing.agentSuggestion = true;
-      if (!sameUrl && !deferNavigation) {
+      if (!sameUrl) {
         // Navigate the existing tab.
         const manager = BrowserTabViewManager.getInstance();
         manager.wakeView(input.assetId);
@@ -273,7 +224,6 @@ export class TabRegistry {
       input.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
       input.ownerWindow,
       input.viewport,
-      isAgentRequest || input.agentControlled === true,
     );
 
     const record: TabRecord = {
@@ -282,7 +232,6 @@ export class TabRegistry {
       url:            input.url,
       isLoading:      true,
       origin:         input.origin ?? 'agent',
-      agentSuggestion,
       ...(input.owner ? { owner: { ...input.owner } } : {}),
       createdAt:      Date.now(),
       lastAccessedAt: Date.now(),
@@ -297,19 +246,17 @@ export class TabRegistry {
     return record;
   }
 
-  /** Compatibility entry point: agent activation requests are suggestions only. */
+  /** Route explicit activation through the owning shell, never native focus gates. */
   requestActivation(assetId: string, caller: TabCaller): void {
-    this.markAgentSuggestion(assetId, caller);
-  }
-
-  /** Store an agent's request without changing renderer mode or native focus. */
-  markAgentSuggestion(assetId: string, caller: TabCaller): void {
     const record = this.records.get(assetId);
     if (!record) return;
     this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
-    if (record.agentSuggestion) return;
-    record.agentSuggestion = true;
-    this.notify();
+    if (!caller.canTakeForeground) return;
+    const window = BrowserTabViewManager.getInstance().getOwnerWindow(assetId);
+    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
+    // Carry the record with the request: the coalesced tabs:change broadcast
+    // may not have run yet, so the renderer must mirror before navigating.
+    window.webContents.send('tabs:request-activation', { ...record });
   }
 
   close(assetId: string, caller?: TabCaller): boolean {
@@ -399,12 +346,9 @@ export class TabRegistry {
     if (!record) return;
     if (caller) {
       this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
-      this.markAgentSuggestion(assetId, caller);
-      return;
+      if (!caller.canTakeForeground) return;
     }
     this.activeAssetId = assetId;
-    if (record.suggestedUrl) this.navigateRecord(record, record.suggestedUrl, record.suggestedTitle);
-    record.agentSuggestion = false;
     record.lastAccessedAt = Date.now();
     this.notify();
   }

@@ -505,7 +505,7 @@ export class ChromeApiService implements ChromeApi {
         // covered by the agent-tab cap. The registry creates the view.
         tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: props.active, caller });
 
-        if (!caller && tabRegistry.getActiveAssetId() === tabId) {
+        if (tabRegistry.getActiveAssetId() === tabId) {
           this.tabViewManager.setFocusedTab(tabId, undefined, undefined, this.tabViewManager.getOwnerWindow(tabId));
         }
       }
@@ -550,14 +550,12 @@ export class ChromeApiService implements ChromeApi {
           hiddenView.webContents.loadURL(props.url).catch((err) => {
             console.error(`[ChromeApi] Hidden tab navigate failed tabId=${ tabId }:`, err);
           });
-        } else if (caller && tabRegistry.get(tabId)) {
-          tabRegistry.updateAgentUrl(tabId, props.url, caller);
         } else {
           this.tabViewManager.navigateTo(tabId, props.url);
         }
       }
 
-      if (!caller && !this.hiddenViews.has(tabId)) {
+      if ((!caller || caller.canTakeForeground) && !this.hiddenViews.has(tabId)) {
         const owner = this.tabViewManager.getOwnerWindow(tabId);
         if (props.active === true) {
           tabRegistry.setActive(tabId, caller);
@@ -569,14 +567,11 @@ export class ChromeApiService implements ChromeApi {
           this.tabViewManager.setFocusedTab(null, undefined, undefined, owner);
         }
       }
-      else if (caller && props.active === true && !this.hiddenViews.has(tabId)) {
-        tabRegistry.markAgentSuggestion(tabId, caller);
-      }
 
       const tab = await this.buildTabInfo(tabId, caller);
 
       if (tab) {
-        this.tabUpdatedEvent.emit(tabId, { url: tab.url, status: tab.status }, tab);
+        this.tabUpdatedEvent.emit(tabId, { url: props.url, status: tab.status }, tab);
       }
 
       return tab;
