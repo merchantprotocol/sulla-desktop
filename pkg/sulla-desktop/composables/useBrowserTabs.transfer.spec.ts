@@ -167,19 +167,40 @@ describe('tab drop position and release ordering', () => {
 });
 
 describe('agent tab suggestions', () => {
-  it('stages a requested file instead of changing an existing Paper tab until the human selects it', async() => {
-    // risk: files/open changes the content of a Paper tab already being viewed
+  it('opens a distinct Paper tab for a different file instead of reusing the viewed tab', async() => {
+    // risk: files/open routes a different file into the Paper tab the human is reading
     const store = useBrowserTabs();
     const existing = store.createTab('about:blank', {
       mode: 'paper',
       title: 'Current.md',
       documentFile: { fileId: 'current', path: 'Current.md' },
     });
+    let result: BrowserTab | undefined;
     try {
-      const result = openDocumentTab({ fileId: 'requested', path: 'Requested.md' }, false, true);
+      result = openDocumentTab({ fileId: 'requested', path: 'Requested.md' }, false, true);
+      expect(result.id).not.toBe(existing.id);
+      expect(result.documentFile?.fileId).toBe('requested');
+      expect(result.agentSuggestion).toBe(true);
+      expect(existing.documentFile?.fileId).toBe('current');
+    } finally {
+      await store.closeTab(existing.id);
+      if (result) await store.closeTab(result.id);
+    }
+  });
+
+  it('stages a same-file path change until the human selects the Paper tab', async() => {
+    // risk: files/open changes the path of a Paper tab the human is reading
+    const store = useBrowserTabs();
+    const existing = store.createTab('about:blank', {
+      mode: 'paper',
+      title: 'Current.md',
+      documentFile: { fileId: 'same-file', path: 'Current.md' },
+    });
+    try {
+      const result = openDocumentTab({ fileId: 'same-file', path: 'folder/Updated.md' }, false, true);
       expect(result.id).toBe(existing.id);
-      expect(result.documentFile?.fileId).toBe('current');
-      expect(result.suggestionDocumentFile?.fileId).toBe('requested');
+      expect(result.documentFile?.path).toBe('Current.md');
+      expect(result.suggestionDocumentFile?.path).toBe('folder/Updated.md');
       expect(result.agentSuggestion).toBe(true);
     } finally {
       await store.closeTab(existing.id);
