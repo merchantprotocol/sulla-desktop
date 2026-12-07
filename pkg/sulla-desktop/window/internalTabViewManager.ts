@@ -15,7 +15,7 @@ import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
 
 type HostLayoutListener = (bounds: Electron.Rectangle | null, raised: boolean) => void;
 
-interface InternalTabView { view: WebContentsView; owner: Electron.BrowserWindow; bounds: Electron.Rectangle; visible: boolean; crashed: boolean; transferring: boolean; running?: boolean; activity?: ChatTabActivitySnapshot; activityForwarded: boolean; descriptor?: unknown }
+interface InternalTabView { view: WebContentsView; owner: Electron.BrowserWindow; bounds: Electron.Rectangle; visible: boolean; crashed: boolean; transferring: boolean; running?: boolean; activity?: ChatTabActivitySnapshot; activityForwarded: boolean; decisionUrl?: string; descriptor?: unknown }
 
 /** Owns one isolated Electron renderer for each mounted internal tab. */
 export class InternalTabViewManager {
@@ -36,6 +36,7 @@ export class InternalTabViewManager {
   activate(owner: Electron.BrowserWindow, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown): void {
     let tab = this.tabs.get(tabId);
     if (!tab) {
+      const url = agentWindowUrl(`tabHost=1&tabId=${ encodeURIComponent(tabId) }&windowKey=${ encodeURIComponent(windowKey) }&startupId=${ encodeURIComponent(AppStartupTelemetry.startupId) }`);
       const view = new WebContentsView({ webPreferences: { devTools: !Electron.app.isPackaged, nodeIntegration: true, contextIsolation: false, webviewTag: true, webSecurity: false, backgroundThrottling: !(descriptor && typeof descriptor === 'object' && (descriptor as { mode?: unknown }).mode === 'capture-studio') } });
       view.setBackgroundColor(STARTUP_BACKGROUND);
       // The descriptor must be stored before the renderer loads: the host reads it synchronously at boot.
@@ -47,6 +48,7 @@ export class InternalTabViewManager {
         crashed:           false,
         transferring:      false,
         activityForwarded: false,
+        decisionUrl:        this.isDecisionTabDescriptor(descriptor) ? url : undefined,
         descriptor,
       };
       this.tabs.set(tabId, tab);
@@ -67,14 +69,13 @@ export class InternalTabViewManager {
         this.notifyHostDisposed(tabId);
         tab!.owner.webContents.send('internal-tab-view:crashed', tabId);
       });
-      const url = agentWindowUrl(`tabHost=1&tabId=${ encodeURIComponent(tabId) }&windowKey=${ encodeURIComponent(windowKey) }&startupId=${ encodeURIComponent(AppStartupTelemetry.startupId) }`);
       void view.webContents.loadURL(url);
     } else if (tab.owner !== owner) {
       this.moveToWindow(tabId, owner);
       tab = this.tabs.get(tabId)!;
     }
     tab.bounds = bounds;
-    if (descriptor !== undefined) tab.descriptor = descriptor;
+    if (descriptor !== undefined) this.updateDescriptor(tab, descriptor);
     this.selectedTabIds.set(owner.id, tabId);
     if (tab.crashed) return;
     tab.visible = true;
@@ -100,18 +101,38 @@ export class InternalTabViewManager {
     }
   }
 
-  /** Decision changes must reach isolated chat renderers as well as the host shell. */
+  /** Use the same enrollment and current document for inbound and outbound decisions. */
+  isDecisionSurface(sender: Electron.WebContents): boolean {
+    const tab = [...this.tabs.values()].find(candidate => candidate.view.webContents === sender);
+    return !!tab && this.isLiveDecisionTab(tab);
+  }
+
   broadcastDecisionChanged(record: DecisionRecord): void {
     for (const tab of this.tabs.values()) {
-      if (tab.crashed || !this.isChatTabDescriptor(tab.descriptor) || tab.view.webContents.isDestroyed()) continue;
-      tab.view.webContents.send('decisions:changed', record);
+      if (this.isLiveDecisionTab(tab)) tab.view.webContents.send('decisions:changed', record);
     }
+  }
+
+  private isLiveDecisionTab(tab: InternalTabView): boolean {
+    const sender = tab.view.webContents;
+    return !tab.crashed && !tab.owner.isDestroyed() && !sender.isDestroyed() && !!tab.decisionUrl
+      && this.isDecisionTabDescriptor(tab.descriptor) && sender.mainFrame?.url === tab.decisionUrl;
+  }
+
+  private updateDescriptor(tab: InternalTabView, descriptor: unknown): void {
+    // A renderer may update its descriptor but cannot enroll itself or recover revoked access.
+    if (!this.isDecisionTabDescriptor(descriptor)) tab.decisionUrl = undefined;
+    tab.descriptor = descriptor;
+  }
+
+  private isDecisionTabDescriptor(descriptor: unknown): boolean {
+    return this.isChatTabDescriptor(descriptor)
+      || (!!descriptor && typeof descriptor === 'object' && (descriptor as { mode?: unknown }).mode === 'decide');
   }
 
   /** Reconcile cached tab badges against the durable decision store after the shell reloads. */
   private refreshChatDecisions(tab: InternalTabView): void {
-    if (tab.crashed || !this.isChatTabDescriptor(tab.descriptor) || tab.view.webContents.isDestroyed()) return;
-    tab.view.webContents.send('decisions:refresh');
+    if (this.isLiveDecisionTab(tab)) tab.view.webContents.send('decisions:refresh');
   }
 
   private armChromeReadyFallback(owner: Electron.BrowserWindow): void {
@@ -144,7 +165,7 @@ export class InternalTabViewManager {
   notifyTabUpdate(sender: Electron.WebContents, tabId: string, descriptor: unknown): void {
     const tab = this.tabs.get(tabId);
     if (tab && tab.view.webContents === sender && !tab.owner.isDestroyed()) {
-      tab.descriptor = descriptor;
+      this.updateDescriptor(tab, descriptor);
       tab.owner.webContents.send('internal-tab-view:updated', tabId, descriptor);
     }
   }

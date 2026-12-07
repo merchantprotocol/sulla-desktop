@@ -23,7 +23,17 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
       if (!win || win.isDestroyed()) throw new Error('Untrusted internal tab caller');
       return win;
     };
-    ipc.handle('internal-tab-view:activate', (event: Electron.IpcMainInvokeEvent, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown) => manager.activate(owner(event), tabId, windowKey, bounds, descriptor));
+    ipc.handle('internal-tab-view:activate', (event: Electron.IpcMainInvokeEvent, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown) => {
+      const win = owner(event);
+      if (win.webContents !== event.sender || !event.senderFrame || event.senderFrame !== event.sender.mainFrame) {
+        throw new Error('Only the Desktop shell can enroll internal tabs');
+      }
+      const url = new URL(event.senderFrame.url);
+      if (url.protocol !== 'app:' || url.host !== '.' || url.pathname !== '/agent.html') {
+        throw new Error('Only the bundled Desktop shell can enroll internal tabs');
+      }
+      manager.activate(win, tabId, windowKey, bounds, descriptor);
+    });
     ipc.handle('internal-tab-view:chrome-ready', (event: Electron.IpcMainInvokeEvent) => manager.markChromeReady(owner(event)));
     ipc.handle('internal-tab-view:bounds', (event: Electron.IpcMainInvokeEvent, tabId: string, bounds: Electron.Rectangle) => manager.setBounds(owner(event), tabId, bounds));
     ipc.handle('internal-tab-view:visible', (event: Electron.IpcMainInvokeEvent, tabId: string, visible: boolean) => manager.setVisible(owner(event), tabId, visible));

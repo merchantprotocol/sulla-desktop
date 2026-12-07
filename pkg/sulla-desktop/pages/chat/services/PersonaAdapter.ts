@@ -1629,7 +1629,7 @@ export class PersonaAdapter {
         language: record.language || 'text',
         lines:    record.content.split('\n').map((line, index) => ({
           n: index + 1,
-          text: escapeHtml(line),
+          text: line,
           op: 'context' as const,
         })),
       };
@@ -1675,15 +1675,6 @@ function snapshotContentToString(content: unknown): string {
       !!part && typeof part === 'object' && (part as any).type === 'text' && typeof (part as any).text === 'string')
     .map(part => part.text)
     .join('\n');
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
 }
 
 function splitThoughts(content: string): string[] {

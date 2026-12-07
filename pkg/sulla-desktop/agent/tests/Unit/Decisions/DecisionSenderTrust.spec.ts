@@ -14,6 +14,7 @@ const harness = vi.hoisted(() => ({
   handlers: new Map<string, (...args: any[]) => any>(),
   windows:  [] as any[],
   guests:   new Map<any, any>(),
+  changed:  vi.fn(),
   list:     vi.fn(),
   resolve:  vi.fn(),
 }));
@@ -32,7 +33,7 @@ vi.mock('electron', () => {
   return { ...electron, default: electron };
 });
 vi.mock('@pkg/window', () => ({ windowMapping: {} }));
-vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { subscribe: vi.fn(() => () => undefined), list: harness.list, resolve: harness.resolve, listForConversation: harness.list } }));
+vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { subscribe: vi.fn(listener => { harness.changed.mockImplementation(listener); return () => undefined }), list: harness.list, resolve: harness.resolve, listForConversation: harness.list } }));
 vi.mock('@pkg/agent/tools/toolRuntime', () => ({ toolRuntime: { start: vi.fn() } }));
 vi.mock('@pkg/agent/services/DecisionExpirySweeper', () => ({ DecisionExpirySweeper: class { start() {} } }));
 vi.mock('@pkg/agent/tools', () => ({ toolRegistry: { getCategories: () => [], getToolNamesForCategory: () => [], getToolDescription: () => '' } }));
@@ -50,11 +51,12 @@ function makeOwner(id: number) {
 }
 
 /** The real sender shape of a chat tab: a WebContentsView registered by InternalTabViewManager. */
-function chatTabSender(owner: any, url = `${ APP_PAGE }?tabHost=1&tabId=t&windowKey=main`) {
+function chatTabSender(owner: any, url?: string, mode = 'chat') {
   const manager = InternalTabViewManager.getInstance() as any;
-  manager.activate(owner, `decide-${ Math.random() }`, 'main', { x: 0, y: 0, width: 20, height: 20 });
-  const sender = manager.tabs.get([...manager.tabs.keys()].at(-1)).view.webContents;
-  sender.mainFrame = { url };
+  const id = `decision-${ manager.tabs.size }`;
+  manager.activate(owner, id, 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode });
+  const sender = manager.tabs.get(id).view.webContents;
+  sender.mainFrame = { url: url ?? sender.loadURL.mock.calls[0][0] };
   return sender;
 }
 
@@ -63,6 +65,7 @@ const answer = { id: 'decision-1', status: 'approved' };
 
 describe('who may read and answer waiting-on-you decisions', () => {
   beforeEach(() => {
+    (InternalTabViewManager.getInstance() as any).tabs.clear();
     harness.handlers.clear();
     harness.windows.length = 0;
     harness.guests.clear();
@@ -91,11 +94,40 @@ describe('who may read and answer waiting-on-you decisions', () => {
     await expect(harness.handlers.get('decisions:resolve')!(eventFrom(sender), answer)).resolves.toEqual({ settled: true });
   });
 
-  it('still lets a Desktop window answer from its own page', async() => {
-    // risk: the window-hosted Decide page keeps working
+  it('allows the hosted Decide page but refuses a window shell and helper windows', async() => {
     const owner = makeOwner(13);
+    const decide = chatTabSender(owner, undefined, 'decide');
+    const helper = makeOwner(17);
+    helper.webContents.mainFrame.url = 'file:///bundled/heartbeat-notification.html';
+    const resolve = harness.handlers.get('decisions:resolve')!;
 
-    await expect(harness.handlers.get('decisions:resolve')!(eventFrom(owner.webContents), answer)).resolves.toEqual({ settled: true });
+    await expect(resolve(eventFrom(decide), answer)).resolves.toEqual({ settled: true });
+    await expect(resolve(eventFrom(owner.webContents), answer)).rejects.toThrow('Only the Desktop application can decide.');
+    await expect(resolve(eventFrom(helper.webContents), answer)).rejects.toThrow('Only the Desktop application can decide.');
+  });
+
+  it('uses the same current-document boundary for decision broadcasts', async() => {
+    const owner = makeOwner(18);
+    const chat = chatTabSender(owner);
+    const decide = chatTabSender(owner, undefined, 'decide');
+    const paper = chatTabSender(owner, undefined, 'paper');
+    const workflow = chatTabSender(owner, undefined, 'routines');
+    const repurposed = chatTabSender(owner);
+    const navigated = chatTabSender(owner, `${ APP_PAGE }?tabHost=1&tabId=some-other-tab`);
+    const manager = InternalTabViewManager.getInstance() as any;
+    const paperId = [...manager.tabs].find(([, tab]) => tab.view.webContents === paper)[0];
+
+    manager.notifyTabUpdate(paper, paperId, { mode: 'chat' });
+    const repurposedId = [...manager.tabs].find(([, tab]) => tab.view.webContents === repurposed)[0];
+    manager.notifyTabUpdate(repurposed, repurposedId, { mode: 'paper' });
+    manager.notifyTabUpdate(repurposed, repurposedId, { mode: 'chat' });
+    for (const sender of [paper, workflow, navigated, repurposed]) {
+      await expect(harness.handlers.get('decisions:list')!(eventFrom(sender))).rejects.toThrow('Only the Desktop application can decide.');
+    }
+    harness.changed(answer);
+
+    for (const sender of [chat, decide]) expect(sender.send).toHaveBeenCalledWith('decisions:changed', answer);
+    for (const sender of [paper, workflow, navigated, repurposed, owner.webContents]) expect(sender.send).not.toHaveBeenCalledWith('decisions:changed', answer);
   });
 
   it('refuses a web page in an agent browser tab', async() => {

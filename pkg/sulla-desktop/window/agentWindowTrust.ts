@@ -25,29 +25,10 @@ export function agentWindowFromSender(sender: Electron.WebContents): Electron.Br
   try { return Electron.BrowserWindow.fromWebContents(sender) ?? null } catch { return null }
 }
 
-function isBundledAgentPage(href: string): boolean {
-  try {
-    const url = new URL(href);
-
-    return url.protocol === 'app:' && url.host === '.' && url.pathname === '/agent.html';
-  } catch { return false }
-}
-
-/**
- * True only for the top-level page of Sulla's own UI: a Desktop window's own renderer or a
- * registered tab view (chat, Decide and the other app modes) showing the bundled agent page.
- * Web pages, <webview> guests (which resolve to their embedding window), sub-frames and tabs
- * that navigated away are refused.
- */
+/** Accept only the exact top-level document of a decision-capable tab. */
 export function isDesktopUiFrame(sender: Electron.WebContents, senderFrame: Electron.WebFrameMain | null | undefined): boolean {
-  if (!senderFrame || senderFrame !== sender.mainFrame || !/^(file:|app:)/.test(senderFrame.url || '')) return false;
-  // Tab views only ever load the bundled agent page; anything else in one is not Sulla's UI.
-  if (InternalTabViewManager.getInstance().resolveOwner(sender)) return isBundledAgentPage(senderFrame.url);
-  try {
-    const window = Electron.BrowserWindow.fromWebContents(sender);
-
-    return !!window && !window.isDestroyed() && window.webContents === sender;
-  } catch { return false }
+  return !!senderFrame && senderFrame === sender.mainFrame
+    && InternalTabViewManager.getInstance().isDecisionSurface(sender);
 }
 
 /** Validate the renderer identity and boot tuple used by startup-only IPC. */

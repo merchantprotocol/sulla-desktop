@@ -15,11 +15,11 @@ const harness = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => {
-  // The event sender below is a Desktop window's own renderer.
   const electron = { app: { isPackaged: true }, BrowserWindow: { fromWebContents: (webContents: unknown) => ({ webContents, isDestroyed: () => false }), getAllWindows: () => [] } };
   return { ...electron, default: electron };
 });
 vi.mock('@pkg/window', () => ({ windowMapping: {} }));
+vi.mock('@pkg/window/internalTabViewManager', () => ({ InternalTabViewManager: { getInstance: () => ({ isDecisionSurface: () => true }) } }));
 vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { subscribe: vi.fn(() => () => undefined), find: harness.find, resolve: harness.resolve } }));
 vi.mock('@pkg/agent/tools/toolRuntime', () => ({ toolRuntime: { start: () => { harness.started.push('outcome listener') } } }));
 vi.mock('@pkg/agent/services/DecisionExpirySweeper', () => ({ DecisionExpirySweeper: class { start() { harness.started.push('expiry sweep') } } }));
@@ -43,7 +43,7 @@ describe('approval:resolve legacy IPC guard', () => {
   });
 
   const event = () => {
-    const mainFrame = { url: 'file:///application/index.html' };
+    const mainFrame = { url: 'app://./agent.html?tabHost=1&tabId=decide' };
     return { sender: { mainFrame }, senderFrame: mainFrame } as any;
   };
 
