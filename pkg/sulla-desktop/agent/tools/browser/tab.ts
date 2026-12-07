@@ -10,7 +10,6 @@
 // state machine. After opening, reads the page state off the same
 // WebContents via GuestBridge.
 
-import { BrowserContentRead } from './BrowserContentRead';
 import { BaseTool, ToolResponse } from '../base';
 
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
@@ -108,8 +107,8 @@ export class BrowserTabWorker extends BaseTool {
       return { successBoolean: false, responseString: `Tab "${ assetId }" was not created.` };
     }
 
-    const read = new BrowserContentRead(bridge, assetId);
     try {
+      const startedSensitive = bridge.isCredentialFillTainted();
       const pageTitle = await bridge.getPageTitle();
       const pageUrl = await bridge.getPageUrl();
 
@@ -123,18 +122,17 @@ export class BrowserTabWorker extends BaseTool {
       }
 
       const text = !tree ? await bridge.getPageText() : '';
-      if (read.changed()) return read.restricted();
       const projected = bridge.getCredentialFilledProjection();
       const parts: string[] = [];
       parts.push(`[asset: ${ assetId }]`);
       parts.push(`# ${ projected?.title ?? (pageTitle || fallbackTitle) }`);
       parts.push(`**URL**: ${ projected?.url ?? (pageUrl || fallbackUrl) }`);
 
-      if (tree) {
+      if (tree && (!projected || startedSensitive)) {
         parts.push(`**Stats**: ${ stats.tokens ?? '?' } tokens | ${ stats.interactiveCount ?? '?' } interactive | depth ${ stats.depth ?? '?' }`);
         parts.push('');
         parts.push(tree);
-      } else if (text) {
+      } else if (text && !projected) {
         parts.push('', text.substring(0, 2000));
       }
 
@@ -147,7 +145,6 @@ export class BrowserTabWorker extends BaseTool {
 
       return { successBoolean: true, responseString: parts.join('\n') };
     } catch (err) {
-      if (read.changed() || bridge.getCredentialFilledProjection()) return read.restricted();
       return {
         successBoolean: true,
         responseString: `Opened tab id=${ assetId } url=${ fallbackUrl } — content read failed: ${ (err as Error).message }`,

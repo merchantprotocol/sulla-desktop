@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { WebContents } from 'electron';
-import { PasswordInputPresence } from './PasswordInputPresence';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 
@@ -54,12 +53,9 @@ export class CredentialFilledDocumentGuard {
   private credentialFilled = false;
   /** Sticky for this WebContents: redirects can reflect credentials after the source document navigates. */
   private credentialFillTaint = false;
-  /** Restricts page text until an approved cross-document destination is safe to inspect. */
-  private credentialContentRestricted = false;
   private filledOrigin?: string;
   private fillEpoch = 0;
   private committedOrigin: string | null = null;
-  private pendingSafeReleaseGeneration?: number;
   private readonly fillListeners = new Set<() => void>();
   private openerGuard?: CredentialFilledDocumentGuard;
   private readonly descendants = new Set<CredentialFilledDocumentGuard>();
@@ -73,17 +69,13 @@ export class CredentialFilledDocumentGuard {
   private readonly onNavigate = (_event: unknown, url: unknown): void => {
     if (this.isCredentialFillTainted()) this.noteCurrentCookieOrigin();
     this.clearForNewDocument();
+    // Content stays restricted for this WebContents; the committed origin only feeds the fill outcome.
     this.committedOrigin = this.websiteLoginMetadata.concreteOriginFrom(url);
-    this.pendingSafeReleaseGeneration = this.committedOrigin && this.committedOrigin === this.filledOrigin
-      ? this.documentGeneration
-      : undefined;
   };
-  private readonly onFinishedLoad = (): void => { void this.releaseContentAfterApprovedNavigation(); };
   private readonly onDestroyed = (): void => {
     this.clearForNewDocument();
     this.openerGuard?.descendants.delete(this);
     this.eventTarget.removeListener?.('did-navigate', this.onNavigate);
-    this.eventTarget.removeListener?.('did-finish-load', this.onFinishedLoad);
     this.eventTarget.removeListener?.('destroyed', this.onDestroyed);
   };
 
@@ -93,7 +85,6 @@ export class CredentialFilledDocumentGuard {
   ) {
     this.eventTarget = webContents as unknown as CredentialFilledDocumentGuard['eventTarget'];
     this.eventTarget.on?.('did-navigate', this.onNavigate);
-    this.eventTarget.on?.('did-finish-load', this.onFinishedLoad);
     this.eventTarget.on?.('destroyed', this.onDestroyed);
   }
 
@@ -124,10 +115,6 @@ export class CredentialFilledDocumentGuard {
     return this.credentialFillTaint || this.openerGuard?.isCredentialFillTainted() === true;
   }
 
-  isCredentialContentRestricted(): boolean {
-    return this.credentialContentRestricted;
-  }
-
   getCredentialFilledProjection(): { title: string; url: string } | null {
     if (!this.isCredentialFillTainted()) return null;
     let url = '';
@@ -135,7 +122,7 @@ export class CredentialFilledDocumentGuard {
     return { title: 'Credential-filled page', url };
   }
 
-  /** Latch existing and future popups; an opener's release cannot unrestrict them. */
+  /** Latch existing and future popups when the opener is filled. */
   inheritCredentialTaintFrom(opener: CredentialFilledDocumentGuard): void {
     this.openerGuard?.descendants.delete(this);
     this.openerGuard = opener;
@@ -176,9 +163,7 @@ export class CredentialFilledDocumentGuard {
   private latchCredentialExposure(origin?: string): void {
     this.fillEpoch++;
     this.credentialFillTaint = true;
-    this.credentialContentRestricted = true;
     this.filledOrigin = origin;
-    this.pendingSafeReleaseGeneration = undefined;
     this.noteCurrentCookieOrigin();
     for (const descendant of this.descendants) descendant.latchCredentialExposure(origin);
     for (const listener of this.fillListeners) listener();
@@ -206,29 +191,5 @@ export class CredentialFilledDocumentGuard {
     this.documentGeneration++;
     this.credentialFilled = false;
     this.scripted = false;
-    this.credentialContentRestricted = this.credentialFillTaint;
-  }
-
-  private async releaseContentAfterApprovedNavigation(): Promise<void> {
-    const generation = this.pendingSafeReleaseGeneration;
-    const epoch = this.fillEpoch;
-    const origin = this.filledOrigin;
-    const stillCurrent = () => generation === this.documentGeneration && epoch === this.fillEpoch &&
-      !this.credentialFilled && this.committedOrigin === origin &&
-      this.websiteLoginMetadata.concreteOriginFrom(this.webContents.getURL()) === origin;
-    try {
-      if (!origin || !stillCurrent()) return;
-      this.pendingSafeReleaseGeneration = undefined;
-      const clean = await this.webContents.executeJavaScriptInIsolatedWorld(7313, [{ code: `
-        (async () => {
-          const clean = () => document.readyState === 'complete' &&
-            location.origin === ${ JSON.stringify(origin) } && !(${ PasswordInputPresence.source() })();
-          if (!clean()) return false;
-          await new Promise(resolve => setTimeout(resolve, 250));
-          return clean();
-        })()
-      ` }], false);
-      if (clean === true && stillCurrent()) this.credentialContentRestricted = false;
-    } catch { /* A late or uncertain destination stays restricted. */ }
   }
 }

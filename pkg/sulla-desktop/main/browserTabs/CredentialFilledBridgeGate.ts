@@ -15,27 +15,15 @@ export class CredentialFilledBridgeGate {
     private readonly credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc)) {}
 
   async readDocumentContent(read: () => Promise<unknown>): Promise<unknown> {
-    if (this.isCredentialContentRestricted()) return undefined;
-    const stamp = this.contentReadStamp();
+    if (this.isCredentialFillTainted()) return undefined;
+    const generation = this.credentialGuard.getDocumentGeneration();
     const result = await read();
-    return this.isCredentialContentRestricted() || this.contentReadStamp() !== stamp ? undefined : result;
-  }
-
-  contentReadStamp(): string {
-    return `${ this.credentialGuard.getFillEpoch() }:${ this.credentialGuard.getDocumentGeneration() }`;
-  }
-
-  async releasedText(): Promise<string> {
-    const text = await this.readDocumentContent(() => this.credentialPage.releasedText());
-    return this.isCredentialContentRestricted() ? this.reducedMarkdown() : String(text ?? '');
+    return this.isCredentialFillTainted() ||
+      this.credentialGuard.getDocumentGeneration() !== generation ? undefined : result;
   }
 
   isCredentialFillTainted(): boolean {
     return this.credentialGuard.isCredentialFillTainted();
-  }
-
-  isCredentialContentRestricted(): boolean {
-    return this.credentialGuard.isCredentialContentRestricted();
   }
 
   getCredentialFilledProjection(): { title: string; url: string } | null {
@@ -108,7 +96,7 @@ export class CredentialFilledBridgeGate {
 
   async getDehydratedSnapshot(execInPage: (code: string) => Promise<unknown>, maxTokens?: number): Promise<{ tree?: string; stats?: Record<string, unknown> } | null> {
     const options = maxTokens === undefined ? {} : { maxTokens };
-    const result = this.isCredentialFillTainted() ? null : await this.readDocumentContent(() => execInPage(
+    const result = await this.readDocumentContent(() => execInPage(
       `window.__sulla ? window.__sulla.dehydrate(${ JSON.stringify(options) }) : null`,
     ));
     if (!this.isCredentialFillTainted()) {
@@ -117,7 +105,6 @@ export class CredentialFilledBridgeGate {
         : null;
     }
 
-    const stamp = this.contentReadStamp();
     const controls = await this.credentialPage.controls();
     const lines: string[] = [];
     let tokens = 0;
@@ -128,10 +115,6 @@ export class CredentialFilledBridgeGate {
       tokens += cost;
       lines.push(line);
     }
-    const text = this.isCredentialContentRestricted() ? '' : await this.releasedText();
-    if (this.contentReadStamp() !== stamp) return null;
-    if (text) lines.push(text.slice(0, maxTokens === undefined ? 100_000 : Math.max(0, maxTokens - tokens) * 4));
-    tokens = Math.ceil(lines.join('\n').length / 4);
     return { tree: lines.join('\n'), stats: { tokens, interactiveCount: lines.length, textNodes: 0, depth: 0 } };
   }
 

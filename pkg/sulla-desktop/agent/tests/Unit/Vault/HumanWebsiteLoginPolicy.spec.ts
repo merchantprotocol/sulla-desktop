@@ -77,9 +77,12 @@ describe('human website-login routing policy', () => {
       ['https://*.bücher.example', 'https://shop.xn--bcher-kva.example', true],
       ['https://*.co.uk', 'https://login.co.uk', false],
       ...['co.id', 'co.ke', 'myshopify.com', 'duckdns.org', 'azurestaticapps.net',
-        's3.us-east-1.amazonaws.com', 'github.io', 'vercel.app'].map((host): [string, string, boolean] =>
+        's3.us-east-1.amazonaws.com', 'github.io', 'vercel.app', 'surge.sh', 'storage.googleapis.com'].map((host): [string, string, boolean] =>
         [`https://*.${ host }`, `https://tenant.${ host }`, false]),
       ['https://*.ripplecore-synthetic.com', 'https://staging.ripplecore-synthetic.com', true],
+      // RR-01: a wildcard under one tenant of a shared host stays inside that tenant.
+      ['https://*.acme.surge.sh', 'https://app.acme.surge.sh', true],
+      ['https://*.acme.surge.sh', 'https://evil.surge.sh', false],
       ['https://*.ripplecore-synthetic.com', 'https://a..ripplecore-synthetic.com', false],
       ['https://*..ripplecore-synthetic.com', 'https://a.ripplecore-synthetic.com', false],
       ['https://*@a.ripplecore-synthetic.com', 'https://a.ripplecore-synthetic.com', false],
