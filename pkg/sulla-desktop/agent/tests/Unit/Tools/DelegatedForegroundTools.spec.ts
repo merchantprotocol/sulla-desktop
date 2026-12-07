@@ -35,7 +35,9 @@ class UncachedRecentFileOpens implements RecentFileOpenCoordinator {
 }
 
 class FilesOpenProbe extends FilesOpenWorker {
-  constructor(recentOpens: RecentFileOpenCoordinator = new UncachedRecentFileOpens()) { super(undefined, undefined, undefined, recentOpens) }
+  constructor(recentOpens: RecentFileOpenCoordinator = new UncachedRecentFileOpens(), paneShows: any[] = []) {
+    super(undefined, undefined, undefined, recentOpens, undefined, undefined, async() => ({ show: async(request: any) => { paneShows.push(request); return { status: 'shown' } } }) as any);
+  }
   protected override async resolvePath() {
     return { collectionId: 'collection-1', fileId: 'file-1', folderPath: 'Projects/demo', kind: 'file' as const };
   }
@@ -131,6 +133,31 @@ describe('files/open from a caller without foreground authority', () => {
     await new FilesOpenProbe(recentOpens).run(input, { threadId: 'chat-thread' });
 
     expect(openFilesCommands()).toHaveLength(1);
+    expect(desktop.window.focus).not.toHaveBeenCalled();
+  });
+  it('still sends one inline card when a visible chat repeats the open with and without focus', async() => {
+    // risk: duplicate delivery — focus is meaningless for inline cards, so it must not split the retry cache.
+    const recentOpens = new RecentFileOpenRegistry();
+    const cards: unknown[] = [];
+    const inlineProbe = () => {
+      const probe = new FilesOpenProbe(recentOpens);
+      probe.sendChatMessage = async(content: string) => { cards.push(content); return true };
+      return probe;
+    };
+    await inlineProbe().run({ path: '/mnt/sulla-files/Projects/demo/notes.md', focus: false }, topLevelChat);
+    await inlineProbe().run({ path: '/mnt/sulla-files/Projects/demo/notes.md' }, topLevelChat);
+
+    expect(cards).toHaveLength(1);
+    expect(openFilesCommands()).toEqual([]);
+  });
+
+  it('still shows one chat-pane item when the open is repeated with and without focus', async() => {
+    const recentOpens = new RecentFileOpenRegistry();
+    const paneShows: unknown[] = [];
+    await new FilesOpenProbe(recentOpens, paneShows).run({ path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'pane', focus: false }, topLevelChat);
+    await new FilesOpenProbe(recentOpens, paneShows).run({ path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'pane' }, topLevelChat);
+
+    expect(paneShows).toHaveLength(1);
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 });
