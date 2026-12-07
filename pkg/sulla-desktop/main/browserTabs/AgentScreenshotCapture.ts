@@ -48,6 +48,12 @@ export interface CaptureOverlays {
   remove(): Promise<void>;
 }
 
+/** Sensitive field masking runs inside the same per-contents capture transaction. */
+export interface CaptureRedaction {
+  apply(): Promise<void>;
+  remove(): Promise<void>;
+}
+
 /** Created inside the per-contents queue; only the view manager controls bounds. */
 export interface CapturePlacement {
   parkedViewport?: AgentViewport;
@@ -63,20 +69,39 @@ class CaptureDeadlineExceeded extends Error {}
 export class AgentScreenshotCapture {
   private readonly tails = new WeakMap<WebContents, Promise<void>>();
 
-  capture(wc: WebContents, begin: BeginCapture, options: CaptureOptions = {}, overlays?: CaptureOverlays): Promise<CapturedScreenshot> {
+  capture(wc: WebContents, begin: BeginCapture, options: CaptureOptions = {}, overlays?: CaptureOverlays,
+    redaction?: CaptureRedaction): Promise<CapturedScreenshot> {
     const scale = options.scale ?? 1;
     if (scale !== 1 && scale !== 2) throw new Error('scale must be 1 or 2');
     return this.serialize(wc, async() => {
-      const placement = begin(options.viewport);
+      const deadline = Date.now() + AgentScreenshotCapture.captureBudgetMs;
+      let placement: CapturePlacement | undefined;
+      let redactionAttempted = false;
+      let redactionCleanupStarted = false;
+      const removeRedaction = async() => {
+        if (!redaction || !redactionAttempted || redactionCleanupStarted) return;
+        redactionCleanupStarted = true;
+        await this.until(redaction.remove(), Date.now() + 1000);
+      };
       try {
+        if (redaction) {
+          redactionAttempted = true;
+          await this.until(redaction.apply(), deadline);
+        }
+        placement = begin(options.viewport);
         const screenshot = await this.withDebugger(wc, (command, deadline) =>
-          this.captureOne(wc, placement, scale, options, command, deadline, overlays));
-        // Cleanup can yield (e.g. removing the grid). Don't return a parked
-        // result if focus won during that final part of the transaction.
-        placement.assertCurrent();
+          this.captureOne(wc, placement!, scale, options, command, deadline, overlays), deadline);
+        await removeRedaction();
+        // Cleanup can yield (e.g. removing the grid or redaction). Don't return
+        // a parked result if focus won during that final part of the transaction.
+        placement!.assertCurrent();
         return screenshot;
       } finally {
-        placement.release();
+        try {
+          await removeRedaction();
+        } finally {
+          placement?.release();
+        }
       }
     });
   }
@@ -125,7 +150,8 @@ export class AgentScreenshotCapture {
     }
   }
 
-  private async withDebugger<T>(wc: WebContents, run: (command: PageCommand, deadline: number) => Promise<T>): Promise<T> {
+  private async withDebugger<T>(wc: WebContents, run: (command: PageCommand, deadline: number) => Promise<T>,
+    transactionDeadline?: number): Promise<T> {
     if (wc.isDestroyed()) throw new Error('Cannot capture a closed browser tab');
     const dbg = wc.debugger;
     let ownsAttachment = false;
@@ -142,7 +168,7 @@ export class AgentScreenshotCapture {
     let detached = false;
     const onDetach = () => { detached = true };
     dbg.once('detach', onDetach);
-    const deadline = Date.now() + AgentScreenshotCapture.captureBudgetMs;
+    const deadline = transactionDeadline ?? Date.now() + AgentScreenshotCapture.captureBudgetMs;
     const command = (name: string, params?: Record<string, unknown>) => {
       if (detached || wc.isDestroyed()) throw new Error('Browser debugger disconnected');
       return this.until(dbg.sendCommand(name, params), deadline);

@@ -18,7 +18,9 @@
 // CDP-based methods (screenshot, trusted mouse/keyboard events) use
 // `webContents` APIs directly — no guest-side code needed.
 
-import type { AgentScreenshotCapture, BeginCapture, CaptureOptions, CaptureOverlays } from './AgentScreenshotCapture';
+import { randomUUID } from 'node:crypto';
+
+import type { AgentScreenshotCapture, BeginCapture, CaptureOptions, CaptureOverlays, CaptureRedaction } from './AgentScreenshotCapture';
 import { CredentialFilledDocumentGuard } from './CredentialFilledDocumentGuard';
 import { markSyntheticInput } from './syntheticInput';
 
@@ -255,25 +257,25 @@ export class GuestBridge {
     const cssSelector = redactFormFields
       ? 'input, textarea, select'
       : 'input[type="password"], input[data-sulla-password-field]';
-    let redactionApplied = false;
-    const result = await this.exec(`(function() {
-      if (!document.documentElement) return false;
-      var style = document.createElement('style');
-      style.setAttribute('data-sulla-field-redaction', '1');
-      style.textContent = ${ JSON.stringify(`${ cssSelector } { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }`) };
-      (document.head || document.documentElement).appendChild(style);
-      return true;
-    })()`);
-    if (result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
-    redactionApplied = true;
+    const redactionToken = randomUUID();
+    const redaction: CaptureRedaction = {
+      apply: async() => {
+        const result = await this.exec(`(function() {
+          if (!document.documentElement) return false;
+          var style = document.createElement('style');
+          style.setAttribute('data-sulla-field-redaction', ${ JSON.stringify(redactionToken) });
+          style.textContent = ${ JSON.stringify(`${ cssSelector } { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }`) };
+          (document.head || document.documentElement).appendChild(style);
+          return true;
+        })()`);
+        if (result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
+      },
+      remove: async() => {
+        await this.exec(`document.querySelectorAll('[data-sulla-field-redaction=${ JSON.stringify(redactionToken) }]').forEach(el => el.remove())`);
+      },
+    };
 
-    try {
-      return await this.screenshots.capture(this.wc, this.beginCapture, options, overlays);
-    } finally {
-      if (redactionApplied) {
-        await this.exec("document.querySelectorAll('[data-sulla-field-redaction]').forEach(el => el.remove())");
-      }
-    }
+    return this.screenshots.capture(this.wc, this.beginCapture, options, overlays, redaction);
   }
 
   /** Agent input — stamped so the tab doesn't mistake it for the human. */

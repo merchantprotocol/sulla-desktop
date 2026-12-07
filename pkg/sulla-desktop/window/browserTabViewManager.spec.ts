@@ -23,6 +23,7 @@ vi.mock('electron', () => {
 
 import { BrowserTabCdpIpc } from '../main/startup/BrowserTabCdpIpc';
 import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } from '../main/browserTabs/AgentScreenshotCapture';
+import { GuestBridge } from '../main/browserTabs/GuestBridge';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
 import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
@@ -813,5 +814,107 @@ describe('vault popup stays above the page view', () => {
     expect(contentView.children).not.toContain(vaultView);
     expect(contentView.top()).toBe(page.view);
     vault.destroy();
+  });
+});
+
+class ScreenshotDebugger extends EventEmitter {
+  private attached = false;
+  readonly redactionCounts: number[] = [];
+  readonly redactionTokens: string[][] = [];
+
+  constructor(private readonly contents: ScreenshotWebContents) { super() }
+
+  isAttached(): boolean { return this.attached }
+  attach(): void { this.attached = true }
+  detach(): void { this.attached = false; this.emit('detach') }
+
+  async sendCommand(name: string): Promise<unknown> {
+    if (name === 'Page.getLayoutMetrics') return {
+      cssContentSize: { height: 600 }, cssVisualViewport: { pageX: 0, pageY: 0 },
+    };
+    if (name === 'Page.captureScreenshot') {
+      this.redactionCounts.push(this.contents.redactionStyles.size);
+      this.redactionTokens.push(Array.from(this.contents.redactionStyles.values()));
+      return { data: 'encoded' };
+    }
+    throw new Error(`Disallowed screenshot command: ${ name }`);
+  }
+}
+
+class ScreenshotWebContents extends EventEmitter {
+  readonly redactionStyles = new Map<number, string>();
+  readonly debugger = new ScreenshotDebugger(this);
+  neverResolveRedaction = false;
+  private nextStyleId = 0;
+
+  isDestroyed(): boolean { return false }
+
+  readonly executeJavaScript = vi.fn((code: string): Promise<unknown> => {
+    if (code.includes("setAttribute('data-sulla-field-redaction'")) {
+      if (this.neverResolveRedaction) return new Promise<unknown>(() => {});
+      const token = code.match(/setAttribute\('data-sulla-field-redaction',\s*["']([^"']+)["']\)/)?.[1] ?? 'legacy';
+      this.redactionStyles.set(++this.nextStyleId, token);
+      return Promise.resolve(true);
+    }
+    if (code.includes('querySelectorAll') && code.includes('data-sulla-field-redaction')) {
+      const token = code.match(/querySelectorAll\('\[data-sulla-field-redaction="([^"]+)"\]'\)/)?.[1];
+      if (token === undefined) this.redactionStyles.clear();
+      else {
+        for (const [id, styleToken] of this.redactionStyles) {
+          if (styleToken === token) this.redactionStyles.delete(id);
+        }
+      }
+      return Promise.resolve(undefined);
+    }
+    if (code.includes('window.innerWidth')) return Promise.resolve({ width: 800, height: 600 });
+    throw new Error(`Unexpected page script: ${ code }`);
+  });
+}
+
+function createScreenshotBridge(contents: ScreenshotWebContents): GuestBridge {
+  const begin = () => ({ resized: false, displayDpr: 1, assertCurrent: () => {}, release: () => {} });
+  return new GuestBridge(contents as any, 'screenshot-test', new AgentScreenshotCapture(), begin as any);
+}
+
+describe('agent screenshot field redaction', () => {
+  it('keeps a redaction style in place for every serialized concurrent capture', async() => {
+    const contents = new ScreenshotWebContents();
+    const bridge = createScreenshotBridge(contents);
+    bridge.markCredentialFilledDocument();
+
+    await Promise.all(Array.from({ length: 3 }, () => bridge.captureScreenshot()));
+
+    expect(contents.debugger.redactionCounts).toEqual([1, 1, 1]);
+    const tokens = contents.debugger.redactionTokens.flat();
+    expect(new Set(tokens).size).toBe(3);
+    expect(contents.redactionStyles.size).toBe(0);
+  });
+
+  it('bounds a never-resolving redaction injection and never captures without it', async() => {
+    vi.useFakeTimers();
+    try {
+      const contents = new ScreenshotWebContents();
+      contents.neverResolveRedaction = true;
+      const bridge = createScreenshotBridge(contents);
+      bridge.markCredentialFilledDocument();
+      const startedAt = Date.now();
+      let settled = false;
+      let failure: unknown;
+      const pending = bridge.captureScreenshot().then(() => { settled = true }, error => {
+        settled = true;
+        failure = error;
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(10_001);
+
+      expect(settled).toBe(true);
+      expect(Date.now() - startedAt).toBeLessThan(15_000);
+      expect(failure).toMatchObject({ message: 'Timed out capturing browser viewport' });
+      expect(contents.debugger.redactionCounts).toEqual([]);
+      if (settled) await pending;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
