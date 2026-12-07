@@ -75,5 +75,4 @@ export class ChatDrawerState {
     this.width.value = Math.min(maximum, Math.max(CHAT_DRAWER_MIN_WIDTH, this.preferredWidth.value));
     return true;
   }
-
 }

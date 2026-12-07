@@ -265,6 +265,9 @@ describe('the per-chat Files drawer (left rail → File Explorer)', () => {
     await page.get('.chat-files-drawer button[aria-label="Close files drawer"]').trigger('click');
     await flushPromises();
     expect(page.find('.chat-files-drawer').exists()).toBe(false);
+    expect(page.find('.sdk').exists()).toBe(false);
+    expect(page.get('.chat-root').classes()).not.toContain('chat-drawer-open');
+    expect(page.find('.cpane').classes()).toContain('cpane--open');
     expect(page.find('.cpane-main').exists()).toBe(true);
     expect(railButton(rail).attributes('aria-pressed')).toBe('false');
   });
