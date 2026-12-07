@@ -9,6 +9,7 @@ import { request as httpRequest, type IncomingHttpHeaders, type Server } from 'n
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BrokerStreamSink } from '../src/localAuthority/LocalAuthorityTypes.js';
+import { LocalVaultError } from '../src/localAuthority/LocalVaultError.js';
 import { VaultErrorHandler } from '../src/http/VaultErrorHandler.js';
 import { CallTimeline, VaultCallMetrics } from '../src/observability/CallTimeline.js';
 import { LocalUpstream, credentialStreamSender } from './support/LocalUpstreamHarness.js';
@@ -135,6 +136,23 @@ describe('Vault response inspection rejections', () => {
     });
     expect(String(warnings.mock.calls[0][0])).not.toContain(TEST_CREDENTIAL);
     expect(String(warnings.mock.calls[0][0])).not.toContain(PRIVATE_UPSTREAM_MARKER);
+  });
+
+  it('keeps interrupted upstream JSON transport errors retryable despite the shared error code', async() => {
+    const app = express();
+    app.post('/v1/broker/execute-stream', (_request, _response, next) => {
+      next(new LocalVaultError('invalid_upstream_response', 502, 'Upstream JSON response ended before completion', 'upstream_response_incomplete'));
+    });
+    new VaultErrorHandler().register(app);
+
+    const response = await requestBroker(await listen(app));
+    const body = JSON.parse(response.body) as { error?: string; type?: string; message?: string; retryable?: boolean };
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-should-retry']).toBe('true');
+    expect(body).toMatchObject({ error: 'invalid_upstream_response', retryable: true });
+    expect(body.type).not.toBe('invalid_request_error');
+    expect(body.message).toBe('Upstream JSON response ended before completion');
   });
 
   it('ends a started SSE response with a safe non-retryable terminal error event instead of resetting it', async() => {
