@@ -90,6 +90,92 @@ describe('ClaudeAssistantMessageStream', () => {
     expect(stream.projectAssistantBlocks([{ type: 'text', text: 'Checking the repo now.' }])).toEqual([]);
   });
 
+  it('matches a per-block snapshot to its active API index when an earlier whitespace block had no snapshot', () => {
+    // risk: the Ready snapshot is paired with streamed whitespace at index 0 and emitted twice.
+    const stream = new ClaudeAssistantMessageStream({});
+    stream.onStreamEvent('message_start');
+    stream.noteBlockStart(0);
+    stream.noteText(0, '\n\n');
+    stream.noteBlockStart(1);
+    stream.noteText(1, 'Ready.');
+
+    expect(stream.projectAssistantBlocks([{ type: 'text', text: 'Ready.' }])).toEqual([]);
+  });
+
+  it('preserves Ready before a trailing whitespace-only block without replaying either snapshot', () => {
+    // risk: ordering the text before its separator re-emits the text or trims the visible trailing whitespace.
+    const stream = new ClaudeAssistantMessageStream({});
+    const tokens: string[] = [];
+    stream.onStreamEvent('message_start');
+    stream.noteBlockStart(0);
+    stream.noteText(0, 'Ready.');
+    tokens.push('Ready.');
+    for (const block of stream.projectAssistantBlocks([{ type: 'text', text: 'Ready.' }])) {
+      if (block.type === 'text') tokens.push(block.text);
+    }
+    stream.noteBlockStart(1);
+    stream.noteText(1, '\n\n');
+    tokens.push('\n\n');
+
+    expect(stream.projectAssistantBlocks([{ type: 'text', text: '\n\n' }])).toEqual([]);
+    expect(tokens.join('')).toBe('Ready.\n\n');
+  });
+
+  it('keeps a legitimate repeated block distinct from a streamed block with the same text', () => {
+    // risk: matching by content alone hides a real second API block.
+    const stream = new ClaudeAssistantMessageStream({});
+    stream.onStreamEvent('message_start');
+    stream.noteBlockStart(0);
+    stream.noteText(0, 'Ready.');
+    stream.noteBlockStart(1);
+
+    expect(stream.projectAssistantBlocks([
+      { type: 'text', text: 'Ready.' },
+      { type: 'text', text: 'Ready.' },
+    ])).toEqual([{ type: 'text', text: 'Ready.' }]);
+  });
+
+  it('aligns a full batch across an empty text slot before the streamed block', () => {
+    // risk: consuming the next streamed block at an empty slot causes the later text to be re-emitted.
+    const stream = new ClaudeAssistantMessageStream({});
+    stream.onStreamEvent('message_start');
+    stream.noteText(1, 'Ready.');
+
+    expect(stream.projectAssistantBlocks([
+      { type: 'text', text: '' },
+      { type: 'text', text: 'Ready.' },
+    ])).toEqual([]);
+  });
+
+  it('preserves whitespace between tool blocks without re-emitting it from the batch', () => {
+    // risk: whitespace-only narration is dropped or repeated when tool blocks surround it.
+    const stream = new ClaudeAssistantMessageStream({});
+    stream.onStreamEvent('message_start');
+    stream.noteBlockStart(0);
+    stream.noteBlockStart(1);
+    stream.noteText(1, '\n\n');
+    stream.noteBlockStart(2);
+
+    expect(stream.projectAssistantBlocks([
+      { type: 'tool_use', name: 'Read', id: 'tool-1' },
+      { type: 'text', text: '\n\n' },
+      { type: 'tool_use', name: 'Bash', id: 'tool-2' },
+    ])).toEqual([
+      { type: 'tool_use', name: 'Read', id: 'tool-1' },
+      { type: 'tool_use', name: 'Bash', id: 'tool-2' },
+    ]);
+  });
+
+  it('keeps canonical whitespace when there was no streamed delta for that block', () => {
+    // risk: trimming visible output turns a legitimate whitespace-only separator into nothing.
+    const stream = new ClaudeAssistantMessageStream({});
+    stream.onStreamEvent('message_start');
+
+    expect(stream.projectAssistantBlocks([{ type: 'text', text: '\n\n' }])).toEqual([
+      { type: 'text', text: '\n\n' },
+    ]);
+  });
+
   it('consumes batched text blocks in API-index order, ignoring thinking and tool positions', () => {
     // risk: array positions in a batched message are not the API content-block indexes carried by streamed deltas.
     const stream = new ClaudeAssistantMessageStream({});
