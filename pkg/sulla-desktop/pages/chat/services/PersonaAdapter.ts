@@ -1061,10 +1061,12 @@ export class PersonaAdapter {
     // an Edit/Write tool_use. The edit has already been applied by the time
     // the PatchBlock appears, so we surface it with state='applied'.
     if (b.kind === 'file_patch' && b.filePatch) {
+      // Patch lines are raw agent-written source; PatchBlock and the code pane render
+      // `text` as HTML, so it must arrive escaped.
       const hunks: readonly PatchHunk[] = b.filePatch.hunks.map(h => ({
         lines: h.lines.map(l => ({
           n:    l.n,
-          text: l.text,
+          text: escapeHtml(l.text),
           op:   l.op,
         })),
       }));
