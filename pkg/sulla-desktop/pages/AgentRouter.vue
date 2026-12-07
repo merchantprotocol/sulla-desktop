@@ -174,7 +174,7 @@ const filesOpenCommandHandler = new FilesOpenCommandHandler({
   hasWindow: () => typeof window !== 'undefined',
   openDocumentTab,
   findFilesTab: () => browserTabs.find(tab => tab.mode === 'files'),
-  createFilesTab: navigation => createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation: navigation }),
+  createFilesTab: (navigation, agentOpened) => createTab('about:blank', { mode: 'files', title: 'File Manager', filesNavigation: navigation, agentOpened }),
   updateFilesTab: (tabId, navigation) => updateTab(tabId, { filesNavigation: navigation }),
   ensureTabMounted: tabId => { openedTabIds.add(tabId); },
   focusFilesTab: tabId => {
@@ -668,6 +668,7 @@ function onAgentCommand(_event: any, args: any) {
     const tab = createTab('about:blank', {
       mode: mode || 'welcome', filesNavigation, studioSection,
       initialSubview: requestedMode === 'secretary' ? 'secretary' : undefined,
+      agentOpened: mode === 'files' && args.agentRequest === true,
     });
 
     router.push(`/Browser/${ tab.id }`);

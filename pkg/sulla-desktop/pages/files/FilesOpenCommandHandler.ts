@@ -29,7 +29,7 @@ export interface FilesOpenCommandOperations {
   hasWindow(): boolean;
   openDocumentTab(file: { fileId: string; path: string; collectionId?: string }, focus: boolean, forceNewBackground?: boolean): FilesOpenCommandTab | null;
   findFilesTab(): FilesOpenCommandTab | undefined;
-  createFilesTab(navigation: FilesOpenCommandNavigation): FilesOpenCommandTab | null;
+  createFilesTab(navigation: FilesOpenCommandNavigation, agentOpened?: boolean): FilesOpenCommandTab | null;
   updateFilesTab(tabId: string, navigation: FilesOpenCommandNavigation): void;
   ensureTabMounted(tabId: string): void;
   focusFilesTab(tabId: string): void;
@@ -79,7 +79,7 @@ export class FilesOpenCommandHandler {
         ? { path, collectionId, openRequestId: requestId, openKind: 'folder' }
         : { fileId, path, collectionId, openRequestId: requestId, openKind: 'file' };
       const existing = agentRequest ? undefined : this.operations.findFilesTab();
-      const tab = existing ?? this.operations.createFilesTab(navigation);
+      const tab = existing ?? this.operations.createFilesTab(navigation, agentRequest);
       if (!tab?.id) throw new Error('The File Manager tab could not be created.');
       if (existing) this.operations.updateFilesTab(tab.id, navigation);
       // AgentRouter keeps background tab pages unmounted until their first

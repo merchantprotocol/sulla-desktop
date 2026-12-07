@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { adoptTransferredTab, applyTransferAdoption, type BrowserTab, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder, useBrowserTabs } from './useBrowserTabs';
+import { adoptTransferredTab, applyTransferAdoption, filterPersistableBrowserTabs, promoteAgentOpenedTabAsHumanSelected, type BrowserTab, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder, useBrowserTabs } from './useBrowserTabs';
 
 // useBrowserTabs registers ipcRenderer listeners at module load. Mock the typed
 // wrapper so the spec never loads the real 'electron' package (binary path only in Node).
@@ -208,5 +208,30 @@ describe('explicit agent activation routing', () => {
       window.removeEventListener('sulla:navigate-tab', navigate);
       store.closeTab('explicit-qa');
     }
+  });
+});
+
+describe('agent-opened restore budget', () => {
+  it('marks an agent-opened Files tab for exclusion until human selection', () => {
+    const store = useBrowserTabs();
+    const tab = store.createTab('about:blank', { mode: 'files', agentOpened: true });
+
+    try {
+      expect(tab.agentOpened).toBe(true);
+    } finally {
+      store.releaseTab(tab.id);
+    }
+  });
+
+  it('excludes unselected agent Files/Paper tabs, then persists one after human selection', () => {
+    const file: BrowserTab = { id: 'agent-file', url: 'about:blank', title: 'File Manager', favicon: '', loading: false, mode: 'files', agentOpened: true };
+    const paper: BrowserTab = { id: 'agent-paper', url: 'about:blank', title: 'Paper', favicon: '', loading: false, mode: 'paper', agentOpened: true };
+    const human: BrowserTab = { id: 'human-file', url: 'about:blank', title: 'File Manager', favicon: '', loading: false, mode: 'files' };
+    const tabs = [file, paper, human];
+
+    expect(filterPersistableBrowserTabs(tabs).map(tab => tab.id)).toEqual(['human-file']);
+    expect(promoteAgentOpenedTabAsHumanSelected(tabs, 'agent-paper')).toBe(true);
+    expect(paper.agentOpened).toBeUndefined();
+    expect(filterPersistableBrowserTabs(tabs).map(tab => tab.id)).toEqual(['agent-paper', 'human-file']);
   });
 });

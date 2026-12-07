@@ -105,6 +105,22 @@ export interface ClosedTab {
   closedAt: number;
 }
 
+export function filterPersistableBrowserTabs(tabList: readonly BrowserTab[]): BrowserTab[] {
+  return tabList.filter(tab =>
+    tab.mode !== 'file-editor' &&
+    (!tab.assetId || tab.mode === 'chat') &&
+    tab.agentOpened !== true,
+  );
+}
+
+export function promoteAgentOpenedTabAsHumanSelected(tabList: BrowserTab[], tabId: string | null): boolean {
+  if (!tabId) return false;
+  const tab = tabList.find(candidate => candidate.id === tabId);
+  if (!tab?.agentOpened) return false;
+  delete tab.agentOpened;
+  return true;
+}
+
 const windowKey = new URLSearchParams(window.location.search).get('windowKey') || 'main';
 let adoptPending = new URLSearchParams(window.location.search).get('adoptPending') === '1';
 let adoptFallback: ReturnType<typeof setTimeout> | null = null;
@@ -198,15 +214,9 @@ function loadPersistedTabs(): BrowserTab[] {
 
 function persistTabs(tabList: BrowserTab[]): void {
   try {
-    // Persist user-initiated tabs (no assetId) AND chat-mode tabs regardless
-    // of origin — chat tabs carry conversation state keyed to tab.id and must
-    // survive restart. Non-chat agent browser tabs remain ephemeral (they were
-    // opened for a specific run and the agent can reopen them). file-editor
-    // tabs reference absolute paths that may become stale across sessions.
-    const persistable = tabList.filter(t =>
-      t.mode !== 'file-editor' &&
-      (!t.assetId || t.mode === 'chat'),
-    );
+    // Agent-opened Files/Paper tabs are ephemeral until selected; regular
+    // user-origin tabs and chat state otherwise keep the existing policy.
+    const persistable = filterPersistableBrowserTabs(tabList);
     const capped = persistable.length > MAX_RESTORED_TABS
       ? persistable.slice(persistable.length - MAX_RESTORED_TABS)
       : persistable;
@@ -494,6 +504,7 @@ export function persistActiveTabId(id: string | null): void {
   try {
     if (id) {
       localStorage.setItem(ACTIVE_TAB_KEY, id);
+      if (promoteAgentOpenedTabAsHumanSelected(tabs, id)) persistTabs([...tabs]);
     } else {
       localStorage.removeItem(ACTIVE_TAB_KEY);
     }
@@ -908,6 +919,7 @@ export function openDocumentTab(documentFile: { fileId: string; path: string; co
     mode: 'paper',
     title: documentFile.path.split('/').at(-1) || 'Paper',
     documentFile,
+    ...(forceNewBackground ? { agentOpened: true } : {}),
   });
 
   if (existing && (existing.documentFile?.path !== documentFile.path || existing.documentFile?.collectionId !== documentFile.collectionId)) {

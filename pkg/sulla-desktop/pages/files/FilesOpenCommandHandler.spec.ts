@@ -8,7 +8,7 @@ import { FilesOpenCommandHandler } from './FilesOpenCommandHandler';
 
 import type { FilesOpenCommandNavigation, FilesOpenCommandOperations, FilesOpenCommandReply, FilesOpenCommandTab } from './FilesOpenCommandHandler';
 
-interface TestTab { id: string; mode: 'files'; navigation?: FilesOpenCommandNavigation }
+interface TestTab { id: string; mode: 'files'; navigation?: FilesOpenCommandNavigation; agentOpened?: boolean }
 
 class InMemoryFilesOpenCommandOperations implements FilesOpenCommandOperations {
   readonly tabs: TestTab[] = [];
@@ -25,10 +25,10 @@ class InMemoryFilesOpenCommandOperations implements FilesOpenCommandOperations {
     throw new Error('Unexpected document editor route');
   }
   findFilesTab():TestTab | undefined { return this.tabs.find(tab => tab.mode === 'files') }
-  createFilesTab(navigation:FilesOpenCommandNavigation):TestTab | null {
+  createFilesTab(navigation:FilesOpenCommandNavigation, agentOpened = false):TestTab | null {
     if (this.createFailure === 'throw') throw new Error('tab host unavailable');
     if (this.createFailure === 'null') return null;
-    const tab = { id: `files-${ this.tabs.length + 1 }`, mode: 'files' as const, navigation };
+    const tab = { id: `files-${ this.tabs.length + 1 }`, mode: 'files' as const, navigation, agentOpened };
     this.tabs.push(tab);
     this.events.push('create');
     return tab;
@@ -94,6 +94,7 @@ describe('FilesOpenCommandHandler', () => {
     expect(operations.tabs).toHaveLength(2);
     expect(operations.tabs[0].navigation?.path).toBe('Human');
     expect(operations.tabs[1].navigation?.path).toBe('Projects');
+    expect(operations.tabs[1].agentOpened).toBe(true);
     expect(operations.events).toEqual(['create', 'mount:files-2', 'reply']);
     expect(operations.focusCalls).toEqual([]);
     expect(operations.replies[0]?.result).toMatchObject({ opened: true, tabId: 'files-2' });
