@@ -160,9 +160,10 @@ export class FilesOpenWorker extends FilesTool {
     // Only the human's own top-level chat agent may bring the Files tab and
     // window forward; every other caller opens it in the background. The
     // effective focus is part of the retry key so a cached background open is
-    // never replayed to a caller that may take the foreground.
-    const focus = input.focus !== false && TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground;
-    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit', focus]) : '';
+    // never replayed to a caller that may take the foreground. Focus only
+    // applies to the Files tab route; inline and pane opens ignore it.
+    const focus = decision.kind === 'legacy-tab' && input.focus !== false && TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground;
+    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit', ...(decision.kind === 'legacy-tab' ? [focus] : [])]) : '';
     return budget.run('waiting for the file open result', () => this.recentOpenRegistry.openOnce(key, () => this.present({ ...input, focus }, fileId, collectionId, resolvedPath, fileKind, decision, budget)));
   }
 
