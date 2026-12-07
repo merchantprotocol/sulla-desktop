@@ -13,7 +13,7 @@
       <span v-if="msg.senderThreadId || msg.senderJobId" class="provenance">{{ msg.senderLabel || msg.agent }} · {{ msg.channel }}<template v-if="msg.senderThreadId"> · {{ msg.senderThreadId }}</template><template v-if="msg.senderJobId"> · {{ msg.senderJobId }}</template></span>
       <span class="ts">{{ timeLabel }}</span>
     </div>
-    <div class="body" v-html="msg.text" />
+    <div class="body">{{ msg.text }}</div>
   </div>
 </template>
 
