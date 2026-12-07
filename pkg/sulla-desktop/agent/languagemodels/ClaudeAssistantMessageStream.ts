@@ -25,8 +25,11 @@ export type ClaudeAssistantBlock = ClaudeAssistantTextBlock | ClaudeAssistantToo
 export class ClaudeAssistantMessageStream {
   private hasText = false;
   private readonly streamedTextByBlock = new Map<number, string>();
+  private readonly streamedTextBlockIndices: number[] = [];
+  private streamedTextCursor = 0;
   private hasUnindexedStreamText = false;
   private streamedText = '';
+  private unindexedStreamTextCursor = 0;
 
   constructor(private readonly callbacks: { onMessageBoundary?: () => void }) {}
 
@@ -35,6 +38,14 @@ export class ClaudeAssistantMessageStream {
     if (typeof text !== 'string') return;
     this.streamedText += text;
     if (typeof blockIndex === 'number' && Number.isInteger(blockIndex) && blockIndex >= 0) {
+      if (!this.streamedTextByBlock.has(blockIndex)) {
+        const insertionIndex = this.streamedTextBlockIndices.findIndex(index => index > blockIndex);
+        if (insertionIndex < 0) this.streamedTextBlockIndices.push(blockIndex);
+        else {
+          this.streamedTextBlockIndices.splice(insertionIndex, 0, blockIndex);
+          if (insertionIndex < this.streamedTextCursor) this.streamedTextCursor++;
+        }
+      }
       this.streamedTextByBlock.set(blockIndex, (this.streamedTextByBlock.get(blockIndex) ?? '') + text);
     } else {
       this.hasUnindexedStreamText = true;
@@ -59,39 +70,41 @@ export class ClaudeAssistantMessageStream {
    */
   projectAssistantBlocks(blocks: readonly unknown[]): ClaudeAssistantBlock[] {
     const projected: ClaudeAssistantBlock[] = [];
-    let unindexedRemainder = this.streamedText;
-    blocks.forEach((block, index) => {
+    let unindexedRemainder = this.streamedText.slice(this.unindexedStreamTextCursor);
+    for (const block of blocks) {
       if (this.isToolUseBlock(block)) {
         projected.push(block);
-        return;
+        continue;
       }
-      if (!this.isTextBlock(block)) return;
+      if (!this.isTextBlock(block)) continue;
 
       let remainingText: string;
       if (this.hasUnindexedStreamText) {
         if (!unindexedRemainder) remainingText = block.text;
         else if (unindexedRemainder.startsWith(block.text)) {
+          this.unindexedStreamTextCursor += block.text.length;
           unindexedRemainder = unindexedRemainder.slice(block.text.length);
-          return;
+          continue;
         }
         else if (block.text.startsWith(unindexedRemainder)) {
           remainingText = block.text.slice(unindexedRemainder.length);
+          this.unindexedStreamTextCursor += unindexedRemainder.length;
           unindexedRemainder = '';
         }
         else {
           remainingText = block.text;
+          this.unindexedStreamTextCursor += unindexedRemainder.length;
           unindexedRemainder = '';
         }
       } else {
-        const streamed = this.streamedTextByBlock.get(index);
+        const streamed = this.nextStreamedTextBlock();
         remainingText = streamed === undefined ? block.text
           : block.text.startsWith(streamed) ? block.text.slice(streamed.length)
             : streamed.startsWith(block.text) ? '' : block.text;
       }
       if (remainingText) projected.push({ type: 'text', text: remainingText });
       if (remainingText) this.hasText = true;
-    });
-    this.resetStreamedText();
+    }
     return projected;
   }
 
@@ -103,8 +116,18 @@ export class ClaudeAssistantMessageStream {
 
   private resetStreamedText(): void {
     this.streamedTextByBlock.clear();
+    this.streamedTextBlockIndices.length = 0;
+    this.streamedTextCursor = 0;
     this.hasUnindexedStreamText = false;
     this.streamedText = '';
+    this.unindexedStreamTextCursor = 0;
+  }
+
+  private nextStreamedTextBlock(): string | undefined {
+    const blockIndex = this.streamedTextBlockIndices[this.streamedTextCursor];
+    if (blockIndex === undefined) return undefined;
+    this.streamedTextCursor++;
+    return this.streamedTextByBlock.get(blockIndex);
   }
 
   private isTextBlock(block: unknown): block is ClaudeAssistantTextBlock {
