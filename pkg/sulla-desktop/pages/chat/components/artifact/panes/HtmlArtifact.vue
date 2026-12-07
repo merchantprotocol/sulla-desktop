@@ -8,6 +8,12 @@
   HTML artifact — sandboxed iframe. Never injects arbitrary HTML into
   the main DOM (CSP + sanitization happens before payload is set).
 
+  The frame gets allow-scripts but NOT allow-same-origin: artifacts are
+  agent-authored, and the chat renderer that hosts them may answer the
+  human's approvals. An opaque origin keeps artifact script out of the
+  chat DOM, its Node globals and its IPC. The frame reports its height
+  with postMessage instead of the parent reading contentDocument.
+
   Wraps the incoming HTML in a document shell that defines the Sulla
   theme tokens (--bg, --text, --surface-*, accent vars, fonts) so the
   AI-authored markup matches the surrounding app theme. If the payload
@@ -20,58 +26,42 @@
   <iframe
     ref="iframeEl"
     class="html-iframe"
-    sandbox="allow-scripts allow-same-origin"
+    sandbox="allow-scripts"
     :srcdoc="wrappedHtml"
     loading="lazy"
-    @load="onLoad"
   />
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import type { HtmlPayload } from '../../../models/Artifact';
 
 const props = defineProps<{ payload: HtmlPayload }>();
 const iframeEl = ref<HTMLIFrameElement | null>(null);
 const liveThemeCss = ref('');
-let resizeObserver: ResizeObserver | null = null;
 let themeObserver: MutationObserver | null = null;
+
+const HEIGHT_MESSAGE = 'sulla-html-artifact-height';
+const MAX_HEIGHT = 100_000;
 
 // Auto-size the iframe to its content so the artifact scrolls as one
 // continuous column inside ArtifactBody instead of showing a nested
-// iframe scrollbar. We measure body.scrollHeight on load + whenever
-// the body resizes (fonts loading, images arriving, etc.).
-function syncHeight() {
+// iframe scrollbar. The frame is cross-origin, so it reports its own
+// height (on load and whenever it resizes) and we accept only messages
+// from this frame's window.
+function onFrameMessage(event: MessageEvent) {
   const frame = iframeEl.value;
-  const doc = frame?.contentDocument;
+  const data = event.data as { type?: unknown; height?: unknown } | null;
 
-  if (!frame || !doc?.documentElement) return;
-  const h = Math.max(doc.documentElement.scrollHeight, doc.body?.scrollHeight ?? 0);
-
-  frame.style.height = `${ h }px`;
+  if (!frame?.contentWindow || event.source !== frame.contentWindow || data?.type !== HEIGHT_MESSAGE) return;
+  if (typeof data.height !== 'number' || !Number.isFinite(data.height) || data.height < 0) return;
+  frame.style.height = `${ Math.min(Math.ceil(data.height), MAX_HEIGHT) }px`;
 }
 
-function onLoad() {
-  resizeObserver?.disconnect();
-  resizeObserver = null;
-
-  const body = iframeEl.value?.contentDocument?.body;
-
-  if (!body) return;
-  syncHeight();
-  resizeObserver = new ResizeObserver(() => syncHeight());
-  resizeObserver.observe(body);
-}
-
-watch(() => props.payload.html, () => {
-  // srcdoc change will re-fire load; drop the observer tied to the old doc.
-  resizeObserver?.disconnect();
-  resizeObserver = null;
-});
+window.addEventListener('message', onFrameMessage);
 
 onBeforeUnmount(() => {
-  resizeObserver?.disconnect();
-  resizeObserver = null;
+  window.removeEventListener('message', onFrameMessage);
   themeObserver?.disconnect();
   themeObserver = null;
 });
@@ -168,9 +158,15 @@ const THEME_FALLBACK_CSS = `
   img, table, pre { max-width: 100%; }
 `;
 
+const HEIGHT_REPORTER = `<script>(() => {
+  const report = () => parent.postMessage({ type: '${ HEIGHT_MESSAGE }', height: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0) }, '*');
+  addEventListener('load', report);
+  new ResizeObserver(report).observe(document.documentElement);
+})();<\/script>`;
+
 const wrappedHtml = computed(() => {
   const raw = props.payload.html ?? '';
-  const styleTag = `<style>${ THEME_FALLBACK_CSS }${ liveThemeCss.value }</style>`;
+  const styleTag = `<style>${ THEME_FALLBACK_CSS }${ liveThemeCss.value }</style>${ HEIGHT_REPORTER }`;
 
   // If the payload is a full doc, inject our theme into <head> (or
   // before <html>'s first child). Otherwise wrap it in a minimal doc.

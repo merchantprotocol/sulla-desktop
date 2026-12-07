@@ -5,20 +5,23 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { initSullaApprovalEvents } from '@pkg/main/sullaApprovalEvents';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
+
 // Electron's BrowserWindow.fromWebContents only knows a window's own renderer (and, for <webview>
 // guests, the embedding window). It does not return the window for a WebContentsView chat tab.
 const harness = vi.hoisted(() => ({
   handlers: new Map<string, (...args: any[]) => any>(),
-  windows: [] as any[],
-  guests: new Map<any, any>(),
-  list: vi.fn(),
-  resolve: vi.fn(),
+  windows:  [] as any[],
+  guests:   new Map<any, any>(),
+  list:     vi.fn(),
+  resolve:  vi.fn(),
 }));
 
 vi.mock('electron', () => {
   const BrowserWindow = {
     fromWebContents: (contents: any) => harness.windows.find(window => window.webContents === contents) ?? harness.guests.get(contents) ?? null,
-    getAllWindows: () => [],
+    getAllWindows:   () => [],
   };
   class WebContentsView {
     webContents: any = { loadURL: vi.fn(), on: vi.fn(), isDestroyed: () => false, close: vi.fn(), send: vi.fn() };
@@ -36,9 +39,6 @@ vi.mock('@pkg/agent/tools', () => ({ toolRegistry: { getCategories: () => [], ge
 vi.mock('@pkg/main/ipcMain', () => ({ getIpcMainProxy: () => ({ handle: (name: string, handler: (...args: any[]) => any) => harness.handlers.set(name, handler) }) }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { error: vi.fn() } } }));
 vi.mock('@pkg/main/FilesPublishDecisionApplier', () => ({ FilesPublishDecisionApplier: class { start() {} } }));
-
-import { initSullaApprovalEvents } from '@pkg/main/sullaApprovalEvents';
-import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 const APP_PAGE = 'app://./agent.html';
 
@@ -130,6 +130,16 @@ describe('who may read and answer waiting-on-you decisions', () => {
 
     await expect(harness.handlers.get('decisions:resolve')!(eventFrom(tab, { url: APP_PAGE }), answer)).rejects.toThrow('Only the Desktop application can decide.');
     await expect(harness.handlers.get('decisions:resolve')!(eventFrom(navigated), answer)).rejects.toThrow('Only the Desktop application can decide.');
+    expect(harness.resolve).not.toHaveBeenCalled();
+  });
+
+  it('refuses a tab view showing any page other than the bundled agent page', async() => {
+    // risk: authorization — a tab view that navigated to a local file or another app page is not the Sulla UI
+    const owner = makeOwner(16);
+
+    for (const url of ['file:///Users/someone/agent-written.html', 'app://./other.html', 'app://evil/agent.html']) {
+      await expect(harness.handlers.get('decisions:resolve')!(eventFrom(chatTabSender(owner, url)), answer)).rejects.toThrow('Only the Desktop application can decide.');
+    }
     expect(harness.resolve).not.toHaveBeenCalled();
   });
 });
