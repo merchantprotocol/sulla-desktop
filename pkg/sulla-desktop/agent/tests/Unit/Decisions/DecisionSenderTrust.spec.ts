@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+// @vitest-environment jsdom
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRouter, createWebHashHistory } from 'vue-router';
 
 import { initSullaApprovalEvents } from '@pkg/main/sullaApprovalEvents';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
@@ -61,7 +64,21 @@ function chatTabSender(owner: any, url?: string, mode = 'chat') {
 }
 
 const eventFrom = (sender: any, senderFrame = sender.mainFrame) => ({ sender, senderFrame }) as any;
-const answer = { id: 'decision-1', status: 'approved' };
+const answer = { id: 'decision-1', action: 'approved', note: 'I reviewed this and approve it.' };
+
+/** Boot the shipped hash-history mode and mirror its live URL into Electron's mainFrame. */
+async function bootHostedRouter(sender: any) {
+  window.history.replaceState(null, '', '/');
+  const router = createRouter({
+    history: createWebHashHistory(),
+    routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }],
+  });
+  const bootUrl = sender.loadURL.mock.calls[0][0] as string;
+  router.afterEach(() => { sender.mainFrame.url = `${ bootUrl }${ window.location.hash }`; });
+  await router.push('/chat');
+  await router.isReady();
+  return router;
+}
 
 describe('who may read and answer waiting-on-you decisions', () => {
   beforeEach(() => {
@@ -78,11 +95,36 @@ describe('who may read and answer waiting-on-you decisions', () => {
   it('lets the chat tab (its own WebContentsView) list and answer decisions', async() => {
     // risk: the human cannot answer any For You / inline / Decide card from a chat tab
     const sender = chatTabSender(makeOwner(11));
+    const router = await bootHostedRouter(sender);
+    expect(sender.mainFrame.url).toBe(`${ sender.loadURL.mock.calls[0][0] }#/chat`);
 
     await expect(harness.handlers.get('decisions:list')!(eventFrom(sender))).resolves.toEqual([]);
     await expect(harness.handlers.get('decisions:conversation')!(eventFrom(sender), 'thread-1')).resolves.toEqual([]);
     await expect(harness.handlers.get('decisions:resolve')!(eventFrom(sender), answer)).resolves.toEqual({ settled: true });
     expect(harness.resolve).toHaveBeenCalledWith(answer, { kind: 'human' });
+    harness.changed(answer);
+    expect(sender.send).toHaveBeenCalledWith('decisions:changed', answer);
+    router.afterEach(() => undefined);
+  });
+
+  it('accepts only a same-document hash route while retaining the full boot query', async() => {
+    const sender = chatTabSender(makeOwner(19));
+    const router = await bootHostedRouter(sender);
+    const list = harness.handlers.get('decisions:list')!;
+
+    await expect(list(eventFrom(sender))).resolves.toEqual([]);
+    const pinned = new URL(sender.loadURL.mock.calls[0][0]);
+    const changedQuery = new URL(sender.mainFrame.url);
+    changedQuery.searchParams.set('startupId', 'different-startup');
+    sender.mainFrame.url = changedQuery.href;
+    await expect(list(eventFrom(sender))).rejects.toThrow('Only the Desktop application can decide.');
+
+    const changedPath = new URL(sender.mainFrame.url);
+    changedPath.pathname = '/other.html';
+    changedPath.search = pinned.search;
+    sender.mainFrame.url = changedPath.href;
+    await expect(list(eventFrom(sender))).rejects.toThrow('Only the Desktop application can decide.');
+    router.afterEach(() => undefined);
   });
 
   it('lets a chat tab that is not on screen answer', async() => {
