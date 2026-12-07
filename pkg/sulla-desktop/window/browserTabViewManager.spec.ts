@@ -4,16 +4,26 @@
 
 import { EventEmitter } from 'node:events';
 
-import { session, WebContentsView } from 'electron';
+import { BrowserWindow, session, WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
+
+const windowMocks = vi.hoisted(() => ({ openUrlInApp: vi.fn() }));
+
+vi.mock('@pkg/window', async(importOriginal) => ({
+  ...await importOriginal<typeof import('@pkg/window')>(),
+  openUrlInApp: windowMocks.openUrlInApp,
+}));
 
 vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }));
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
-  const BrowserWindow = { fromWebContents: () => null, getFocusedWindow: () => null };
+  const BrowserWindow = Object.assign(vi.fn(() => ({ show: vi.fn(), focus: vi.fn() })), {
+    fromWebContents: vi.fn(() => null),
+    getFocusedWindow: vi.fn(() => null),
+  });
   return {
     default: { app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow },
     app,
@@ -39,6 +49,8 @@ import { WindowOverlayLayers } from './WindowOverlayLayers';
 const ownerWindow = (id: number) => ({
   id,
   isDestroyed: () => false,
+  show: vi.fn(),
+  focus: vi.fn(),
   once: vi.fn(),
   contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
 });
@@ -812,6 +824,57 @@ describe('foreground authority for visible browser tabs', () => {
       expect(manager.getFocusedTab(otherWindow as any)).toBe(assetId);
       expect(openPopup({ disposition: 'new-window', features: 'width=500,height=600' })).toEqual({ action: 'deny' });
     } finally {
+      cleanup();
+    }
+  });
+
+  it('denies plain links from a focused agent tab without routing or foregrounding a window', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    const focusedWindow = vi.spyOn(BrowserWindow, 'getFocusedWindow').mockReturnValue(owner);
+    windowMocks.openUrlInApp.mockClear();
+    (BrowserWindow as any).mockClear();
+    try {
+      const { openPopup } = nextView();
+      const { assetId } = tabRegistry.open({ assetId: 'agent-plain-link-tab', url: 'https://agent.example.test', origin: 'agent', ownerWindow: owner });
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+      expect(BrowserWindow.getFocusedWindow()).toBe(owner);
+      expect(manager.getFocusedTab(owner)).toBe(assetId);
+
+      for (const disposition of ['foreground-tab', 'background-tab'] as const) {
+        expect(openPopup({ url: 'https://plain-link.example.test', disposition, features: '' })).toEqual({ action: 'deny' });
+      }
+
+      expect(windowMocks.openUrlInApp).not.toHaveBeenCalled();
+      expect(BrowserWindow).not.toHaveBeenCalled();
+      for (const window of [owner, ...(BrowserWindow as any).mock.results.map((result: { value: any }) => result.value)]) {
+        expect(window.show).not.toHaveBeenCalled();
+        expect(window.focus).not.toHaveBeenCalled();
+      }
+    } finally {
+      focusedWindow.mockRestore();
+      cleanup();
+    }
+  });
+
+  it('routes a plain link from a focused user tab exactly once', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    const focusedWindow = vi.spyOn(BrowserWindow, 'getFocusedWindow').mockReturnValue(owner);
+    windowMocks.openUrlInApp.mockClear();
+    try {
+      const { openPopup } = nextView();
+      const { assetId } = tabRegistry.open({ assetId: 'user-plain-link-tab', url: 'https://user.example.test', origin: 'user', ownerWindow: owner });
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+      expect(BrowserWindow.getFocusedWindow()).toBe(owner);
+      expect(manager.getFocusedTab(owner)).toBe(assetId);
+
+      for (const disposition of ['foreground-tab', 'background-tab'] as const) {
+        windowMocks.openUrlInApp.mockClear();
+        expect(openPopup({ url: 'https://plain-link.example.test', disposition, features: '' })).toEqual({ action: 'deny' });
+        expect(windowMocks.openUrlInApp).toHaveBeenCalledOnce();
+        expect(windowMocks.openUrlInApp).toHaveBeenCalledWith('https://plain-link.example.test');
+      }
+    } finally {
+      focusedWindow.mockRestore();
       cleanup();
     }
   });
