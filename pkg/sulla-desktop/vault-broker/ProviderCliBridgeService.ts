@@ -516,6 +516,11 @@ export class ProviderCliBridgeService {
         ProviderCliBridgeResponsePolicy.sendError(response, status, failure.type, failure.transient
           ? { message: UNAVAILABLE_MESSAGE, reason: failure.reason, headers: { ...RETRY_HEADERS } }
           : { reason: failure.reason });
+      } else if (!response.writableEnded && !response.destroyed) {
+        // A streamed reply failed after its headers: it can never finish. Cut it
+        // so the CLI sees a premature close; destroying the fully read request
+        // below does not reliably close the outgoing response's socket.
+        response.destroy();
       }
       // Destroying the request also destroys its socket: let a written error reply flush first.
       if (response.writableEnded && !response.writableFinished) response.once('finish', abort);
