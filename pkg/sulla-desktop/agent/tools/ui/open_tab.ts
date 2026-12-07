@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { randomUUID } from 'node:crypto';
+
+import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { BaseTool, ToolResponse } from '../base';
 
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
@@ -61,8 +64,27 @@ export class UiOpenTabWorker extends BaseTool {
 
     // If only a URL is given, route as open-url (raw browser tab on that URL).
     if (url && !mode) {
-      const sent = sendToAgentWindow({ command: 'open-url', url, active: false, agentRequest: true });
+      const agentWindow = getActiveAgentWindow();
+      if (!agentWindow) {
+        return {
+          successBoolean: false,
+          responseString: 'Main agent window not available — Sulla Desktop UI may not be ready yet.',
+        };
+      }
+
+      const assetId = randomUUID();
+      try {
+        // Provenance is created in main before the renderer sees the request.
+        // Its later browser-tab-view:create IPC only attaches this existing record.
+        tabRegistry.open({ assetId, url, origin: 'agent', ownerWindow: agentWindow, active: false });
+      } catch (cause) {
+        const details = cause instanceof Error && cause.message.trim() ? `: ${ cause.message }` : '';
+        return { successBoolean: false, responseString: `Could not open the agent browser tab${ details }` };
+      }
+
+      const sent = sendToAgentWindow({ command: 'open-url', url, active: false, agentRequest: true, assetId }, agentWindow);
       if (!sent) {
+        tabRegistry.close(assetId);
         return {
           successBoolean: false,
           responseString: 'Main agent window not available — Sulla Desktop UI may not be ready yet.',
@@ -105,8 +127,8 @@ export class UiOpenTabWorker extends BaseTool {
   }
 }
 
-function sendToAgentWindow(payload: Record<string, unknown>): boolean {
-  const agentWindow = getActiveAgentWindow();
+function sendToAgentWindow(payload: Record<string, unknown>, targetWindow = getActiveAgentWindow()): boolean {
+  const agentWindow = targetWindow;
   if (!agentWindow) return false;
 
   const dispatch = () => agentWindow.webContents.send('agent-command', payload);

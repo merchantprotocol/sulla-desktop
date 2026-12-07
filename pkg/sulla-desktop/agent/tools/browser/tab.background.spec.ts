@@ -318,6 +318,18 @@ describe('ui/open_tab and delegated callers', () => {
     expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser', background: true, agentRequest: true });
     expect(ports.focus).not.toHaveBeenCalled();
   });
+
+  it('pre-registers a UI-opened URL as agent-owned before asking the renderer to mount it', async() => {
+    const url = 'https://ui-opened.example.test/';
+    const result = await new ParsedOpenTabWorker().run({ url }, { metadata: { threadId: 'chat-thread', desktopChatVisible: true } });
+    const [, command] = ports.send.mock.calls[0] ?? [];
+
+    expect(result.successBoolean).toBe(true);
+    expect(command).toMatchObject({ command: 'open-url', url, active: false });
+    expect(typeof (command as any).assetId).toBe('string');
+    expect(tabRegistry.get((command as any).assetId)?.origin).toBe('agent');
+    expect(ports.focus).not.toHaveBeenCalled();
+  });
 });
 
 describe('browser tools without an assetId act on the caller\'s own tab', () => {

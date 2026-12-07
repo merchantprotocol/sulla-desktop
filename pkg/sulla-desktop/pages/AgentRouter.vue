@@ -679,7 +679,10 @@ function onAgentCommand(_event: any, args: any) {
   }
   case 'open-url': {
     const url = args.url || 'about:blank';
-    const tab = createTab(url);
+    const assetId = typeof args.assetId === 'string' && args.assetId ? args.assetId : undefined;
+    const tab = assetId
+      ? browserTabs.find(candidate => candidate.assetId === assetId) ?? createTab(url, { assetId })
+      : createTab(url);
 
     if (args.active !== false) router.push(`/Browser/${ tab.id }`);
     break;

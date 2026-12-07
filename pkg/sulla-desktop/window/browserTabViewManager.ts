@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import path from 'path';
+import { randomUUID } from 'node:crypto';
 
 import Electron, { WebContentsView } from 'electron';
 
@@ -1574,7 +1575,19 @@ export class BrowserTabViewManager {
       const protocol = new URL(url).protocol;
       if (protocol !== 'http:' && protocol !== 'https:') return;
     } catch { return }
-    safeSend(owner.webContents, 'agent-command', { command: 'open-url', url, active });
+
+    const assetId = randomUUID();
+    try {
+      // The main process owns the provenance before asking the renderer shell
+      // to display this child. BrowserTabViewIpc will attach this record rather
+      // than registering a renderer-created user tab.
+      tabRegistry.open({ assetId, url, origin: 'agent', ownerWindow: owner, active: false });
+    } catch (error) {
+      console.warn(`[BrowserTabView] could not register agent page open: ${ error instanceof Error ? error.message : String(error) }`);
+      return;
+    }
+
+    safeSend(owner.webContents, 'agent-command', { command: 'open-url', url, active, assetId });
   }
 
   /**

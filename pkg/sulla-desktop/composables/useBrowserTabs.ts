@@ -64,6 +64,8 @@ export interface BrowserTab {
   studioSection?: StudioSection;
   /** One-shot Conversations subview requested before a background tab is mounted. */
   initialSubview?: 'secretary';
+  /** Agent-opened Files/Paper tabs stay out of restore until a human selects them. */
+  agentOpened?: boolean;
   /** Section a Preferences or Docker tab should show next. The tab clears it once it has navigated. */
   section?: string;
   /** Name the user gave the tab; shown instead of the page title, which keeps changing. */
@@ -580,7 +582,7 @@ export function useBrowserTabs() {
     'capture-studio':  'Capture Studio',
   };
 
-  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; initialAgentId?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
+  function createTab(url = 'about:blank', opts?: { mode?: BrowserTabMode; title?: string; assetId?: string; initialSubview?: BrowserTab['initialSubview']; agentOpened?: boolean; initialAgentId?: string; agentChat?: BrowserTab['agentChat']; filesNavigation?: FilesNavigationPayload; documentFile?: BrowserTab['documentFile']; recipeAppSlug?: string; studioSection?: StudioSection; section?: string; supportSession?: BrowserTab['supportSession'] }): BrowserTab {
     const mode: BrowserTabMode = opts?.mode ?? (url === 'about:blank' ? 'welcome' : 'browser');
     const tab: BrowserTab = {
       id:             generateId(),
@@ -590,6 +592,9 @@ export function useBrowserTabs() {
       loading:        false,
       mode,
       lastAccessedAt: Date.now(),
+      ...(opts?.assetId ? { assetId: opts.assetId } : {}),
+      ...(opts?.initialSubview ? { initialSubview: opts.initialSubview } : {}),
+      ...(opts?.agentOpened ? { agentOpened: true } : {}),
       ...(opts?.initialAgentId ? { initialAgentId: opts.initialAgentId } : {}),
       ...(opts?.agentChat ? { agentChat: opts.agentChat } : {}),
       ...(opts?.filesNavigation ? { filesNavigation: opts.filesNavigation } : {}),

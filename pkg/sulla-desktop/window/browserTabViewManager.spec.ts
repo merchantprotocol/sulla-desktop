@@ -802,6 +802,35 @@ describe('foreground authority for visible browser tabs', () => {
     return { manager, owner, nextView, cleanup };
   }
 
+  it('keeps a mounted agent URL child owned through its own second-generation page open', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    try {
+      nextView();
+      const human = tabRegistry.open({ assetId: 'second-generation-human', url: 'https://human.example.test/', origin: 'user', ownerWindow: owner });
+      manager.setFocusedTab(human.assetId, undefined, undefined, owner);
+
+      const firstAgentView = nextView();
+      tabRegistry.open({ assetId: 'mounted-agent-url', url: 'https://agent.example.test/', origin: 'agent', ownerWindow: owner });
+      const childView = nextView();
+      expect(firstAgentView.openNewTab('foreground-tab')).toEqual({ action: 'deny' });
+
+      const firstChildCommand = owner.webContents.send.mock.calls.at(-1)?.[1] as { assetId?: string };
+      expect(firstChildCommand.assetId).toEqual(expect.any(String));
+      expect(tabRegistry.get(firstChildCommand.assetId!)?.origin).toBe('agent');
+      expect(manager.getFocusedTab(owner)).toBe(human.assetId);
+
+      nextView();
+      expect(childView.openNewTab('foreground-tab')).toEqual({ action: 'deny' });
+
+      const secondChildCommand = owner.webContents.send.mock.calls.at(-1)?.[1] as { assetId?: string };
+      expect(secondChildCommand.assetId).toEqual(expect.any(String));
+      expect(tabRegistry.get(secondChildCommand.assetId!)?.origin).toBe('agent');
+      expect(manager.getFocusedTab(owner)).toBe(human.assetId);
+    } finally {
+      cleanup();
+    }
+  });
+
   it('always routes page opens from agent-owned tabs to background tabs, regardless of gesture or disposition', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
@@ -815,26 +844,30 @@ describe('foreground authority for visible browser tabs', () => {
 
       // _blank and featureless window.open requests remain background tabs,
       // even while a human-owned tab is selected in the same shell.
+      nextView();
       expect(openNewTab('foreground-tab')).toEqual({ action: 'deny' });
       expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://target.example.test/', active: false,
+        command: 'open-url', url: 'https://target.example.test/', active: false, assetId: expect.any(String),
       });
+      nextView();
       expect(openNewTab('background-tab')).toEqual({ action: 'deny' });
       expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://target.example.test/', active: false,
+        command: 'open-url', url: 'https://target.example.test/', active: false, assetId: expect.any(String),
       });
 
+      nextView();
       expect(openPopup()).toEqual({ action: 'deny' });
       expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://login.example.test/', active: false,
+        command: 'open-url', url: 'https://login.example.test/', active: false, assetId: expect.any(String),
       });
 
       // A fresh native key event cannot turn a feature popup into a native
       // window or restore window.opener access from an agent-owned page.
       edge.emit('input-event', {}, { type: 'keyDown' });
+      nextView();
       expect(openPopup()).toEqual({ action: 'deny' });
       expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://login.example.test/', active: false,
+        command: 'open-url', url: 'https://login.example.test/', active: false, assetId: expect.any(String),
       });
       expect(manager.getFocusedTab(owner)).toBe(humanTab.assetId);
       expect(tabRegistry.get(assetId)?.origin).toBe('agent');
@@ -894,9 +927,10 @@ describe('foreground authority for visible browser tabs', () => {
       });
       expect(clone.assetId).not.toBe(selectedUserTab.assetId);
       expect(clone.origin).toBe('agent');
+      nextView();
       expect(openNewTab('foreground-tab')).toEqual({ action: 'deny' });
       expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
-        command: 'open-url', url: 'https://target.example.test/', active: false,
+        command: 'open-url', url: 'https://target.example.test/', active: false, assetId: expect.any(String),
       });
       expect(manager.getFocusedTab(owner)).toBe(selectedUserTab.assetId);
     } finally {

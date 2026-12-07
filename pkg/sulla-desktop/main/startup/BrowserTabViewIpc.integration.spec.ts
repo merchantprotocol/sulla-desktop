@@ -104,6 +104,15 @@ class BrowserAttachmentIntegration {
     assert.equal(registry.get('fresh-user').url, 'https://user.example/');
     assert.equal(registry.get('fresh-user').origin, 'user');
 
+    // Agent identity is established by the main-process registry before the renderer mounts;
+    // selecting the attached tab must not downgrade that trusted provenance.
+    const mainCreatedAgent = registry.open({
+      assetId: 'main-created-agent-url', url: 'https://agent-url.example/', origin: 'agent', ownerWindow: owner,
+    });
+    await invoke('browser-tab-view:create', mainCreatedAgent.assetId, mainCreatedAgent.url, {}, 'agent-url-generation');
+    await invoke('browser-tab-view:focus', mainCreatedAgent.assetId);
+    assert.equal(registry.get(mainCreatedAgent.assetId).origin, 'agent');
+
     let releaseAReply!: () => void;
     const aReplyGate = new Promise<void>(resolve => { releaseAReply = resolve; });
     let signalAInserted!: () => void;

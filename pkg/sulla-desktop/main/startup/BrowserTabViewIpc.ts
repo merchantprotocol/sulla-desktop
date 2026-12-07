@@ -58,6 +58,8 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
       if (existing) {
         // Window custody authorizes attachment, not graph-session navigation.
         // Do not reopen as an unbound caller or change URL/owner/activation.
+        // Main-origin agent URL opens are pre-registered before the shell gets
+        // its command; renderer-only first mounts remain user-origin by default.
         assertOwner(event, tabId);
         if (generation) this.rendererGenerations.set(existing, generation);
         tabViewManager.setBounds(tabId, bounds, owner);
