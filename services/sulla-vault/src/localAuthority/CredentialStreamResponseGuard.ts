@@ -15,6 +15,7 @@ export type CredentialStreamFormat = 'json' | 'text' | 'ndjson' | 'event-stream'
 export class CredentialStreamResponseGuard {
   private readonly decoder = new TextDecoder('utf-8', { fatal: true });
   private readonly matcher?: CredentialTextMatcher;
+  private readonly decodedDeltas?: CredentialDeltaHoldback;
   private readonly variants: readonly string[];
   private jsonBuffer?: Buffer;
   private jsonLength = 0;
@@ -34,6 +35,7 @@ export class CredentialStreamResponseGuard {
     else if (format === 'text' || this.variants.some(variant => /[\r\n]/.test(variant))) {
       this.matcher = new CredentialTextMatcher(secrets);
     }
+    if (format === 'event-stream') this.decodedDeltas = new CredentialDeltaHoldback(this.variants);
   }
 
   push(chunk: Buffer): Buffer[] {
@@ -80,7 +82,7 @@ export class CredentialStreamResponseGuard {
     if (this.format === 'text') return [...this.scan(finalText), ...this.flushMatcher()];
     this.pendingFrame += finalText;
     const frames = this.format === 'ndjson' ? this.consumeNdjson(true) : this.consumeEventStream(true);
-    return [...frames, ...this.flushMatcher()];
+    return [...frames, ...this.flushDecodedDeltas(), ...this.flushMatcher()];
   }
 
   private consumeNdjson(final: boolean): Buffer[] {
@@ -130,17 +132,37 @@ export class CredentialStreamResponseGuard {
   private scanEventFrame(frame: string, ending: string): Buffer[] {
     if (Buffer.byteLength(frame, 'utf8') > this.maxFrameBytes) throw this.unsupported('Credential-bearing event frame exceeded the inspection bound', 'event_frame_size_limit');
     const lines = frame.split(/\r?\n/);
+    const eventName = lines.map(line => /^event:\s*(.*)$/.exec(line)?.[1]).find(value => value !== undefined);
     const dataValues: string[] = [];
     for (const line of lines) {
       const value = this.eventDataValue(line);
       if (value !== undefined) dataValues.push(value);
     }
+    const releasedDeltas: Buffer[] = [];
     let safeData: string | undefined;
     if (dataValues.length) {
       const data = dataValues.join('\n');
       if (data === '[DONE]') safeData = data;
       else if (BrokerCredentialFields.looksLikeJsonResponse(data)) {
-        try { safeData = BrokerCredentialFields.scrubJsonResponse(data, this.secrets, this.maxFrameBytes); }
+        let inspectedData = data;
+        let parsed: unknown;
+        try { parsed = JSON.parse(data); }
+        catch { /* The bounded structured validator below rejects malformed JSON. */ }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const payload = parsed as Record<string, unknown>;
+          const eventType = eventName || (typeof payload.type === 'string' ? payload.type : '');
+          const index = typeof payload.index === 'number' && Number.isSafeInteger(payload.index) ? payload.index : undefined;
+          if (eventType === 'content_block_stop') releasedDeltas.push(...this.flushDecodedDeltas(index));
+          else if (eventType === 'message_stop') releasedDeltas.push(...this.flushDecodedDeltas());
+          if (eventType === 'content_block_delta' && index !== undefined && payload.delta && typeof payload.delta === 'object' && !Array.isArray(payload.delta)) {
+            const delta = payload.delta as Record<string, unknown>;
+            if (typeof delta.text === 'string' && this.decodedDeltas) {
+              delta.text = this.decodedDeltas.push(index, delta.text);
+              inspectedData = JSON.stringify(payload) ?? data;
+            }
+          }
+        }
+        try { safeData = BrokerCredentialFields.scrubJsonResponse(inspectedData, this.secrets, this.maxFrameBytes); }
         catch { throw this.unsupported('Credential-bearing event JSON could not be inspected safely', 'event_json_inspection'); }
       } else {
         if (BrokerCredentialFields.hasUnsupportedTextEncoding(data)) {
@@ -166,7 +188,18 @@ export class CredentialStreamResponseGuard {
       }
     }
     const safeFrame = `${ safeLines.join('\n') }${ ending }`;
-    return this.emitFrame(safeFrame);
+    return [...releasedDeltas, ...this.emitFrame(safeFrame)];
+  }
+
+  private flushDecodedDeltas(index?: number): Buffer[] {
+    if (!this.decodedDeltas) return [];
+    return this.decodedDeltas.flush(index).flatMap(({ index: blockIndex, text }) => {
+      const payload = { type: 'content_block_delta', index: blockIndex, delta: { type: 'text_delta', text } };
+      let data: string;
+      try { data = BrokerCredentialFields.scrubJsonResponse(JSON.stringify(payload), this.secrets, this.maxFrameBytes); }
+      catch { throw this.unsupported('Credential-bearing event JSON could not be inspected safely', 'event_json_inspection'); }
+      return this.emitFrame(`event: content_block_delta\ndata: ${ data }\n\n`);
+    });
   }
 
   private eventDataValue(line: string): string | undefined {
@@ -300,5 +333,76 @@ class CredentialTextMatcher {
       if (offset >= 0 && (earliest < 0 || offset < earliest)) earliest = offset;
     }
     return earliest;
+  }
+}
+
+class CredentialDeltaHoldback {
+  private readonly failureTables: readonly Int32Array[];
+  private readonly pending = new Map<number, string>();
+
+  constructor(private readonly variants: readonly string[]) {
+    this.failureTables = variants.map(variant => CredentialDeltaHoldback.failureTable(variant));
+  }
+
+  push(index: number, value: string): string {
+    const combined = `${ this.pending.get(index) ?? '' }${ value }`;
+    this.pending.delete(index);
+    const output: string[] = [];
+    let cursor = 0;
+    while (cursor < combined.length) {
+      let matchIndex = -1;
+      let match = '';
+      for (const variant of this.variants) {
+        const found = combined.indexOf(variant, cursor);
+        if (found >= 0 && (matchIndex < 0 || found < matchIndex || (found === matchIndex && variant.length > match.length))) {
+          matchIndex = found;
+          match = variant;
+        }
+      }
+      if (matchIndex < 0) break;
+      output.push(combined.slice(cursor, matchIndex), '[REDACTED]');
+      cursor = matchIndex + match.length;
+    }
+    const unmatched = combined.slice(cursor);
+    const overlap = this.suffixPrefixOverlap(unmatched);
+    output.push(unmatched.slice(0, unmatched.length - overlap));
+    const pending = unmatched.slice(unmatched.length - overlap);
+    if (pending) this.pending.set(index, pending);
+    return output.join('');
+  }
+
+  flush(index?: number): Array<{ index: number; text: string }> {
+    const entries = index === undefined ? [...this.pending.entries()] : [[index, this.pending.get(index) ?? ''] as [number, string]];
+    if (index === undefined) this.pending.clear();
+    else this.pending.delete(index);
+    return entries.filter(([, text]) => text).map(([blockIndex, text]) => ({ index: blockIndex, text }));
+  }
+
+  private suffixPrefixOverlap(value: string): number {
+    let overlap = 0;
+    this.variants.forEach((variant, variantIndex) => {
+      if (variant.length < 2) return;
+      const tail = value.slice(Math.max(0, value.length - variant.length + 1));
+      const table = this.failureTables[variantIndex];
+      let state = 0;
+      for (let index = 0; index < tail.length; index++) {
+        const unit = tail[index];
+        while (state > 0 && variant[state] !== unit) state = table[state - 1];
+        if (variant[state] === unit) state++;
+        if (state === variant.length) state = table[state - 1];
+      }
+      overlap = Math.max(overlap, state);
+    });
+    return overlap;
+  }
+
+  private static failureTable(pattern: string): Int32Array {
+    const table = new Int32Array(pattern.length);
+    for (let index = 1, length = 0; index < pattern.length; index++) {
+      while (length > 0 && pattern[index] !== pattern[length]) length = table[length - 1];
+      if (pattern[index] === pattern[length]) length++;
+      table[index] = length;
+    }
+    return table;
   }
 }

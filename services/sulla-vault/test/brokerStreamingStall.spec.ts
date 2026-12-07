@@ -368,7 +368,7 @@ describe('Vault credential response streaming', () => {
   });
   it('does not emit a credential reconstructed across decoded SSE deltas split inside a UTF-8 character', () => {
     const secret = 'synthetic-prefix-雪-credential-0123456789';
-    const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ delta: { text } }) }\n\n`;
+    const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }) }\n\n`;
     const bytes = Buffer.from(`${ frame('synthetic-prefix-') }${ frame('雪-credential-0123456789') }`, 'utf8');
     const multibyteStart = bytes.indexOf(Buffer.from('雪', 'utf8'));
     const split = multibyteStart + 1;
@@ -446,7 +446,7 @@ describe('Vault credential response streaming', () => {
     expect(assembled.get(1)).toBe('independent block');
   });
   it('preserves text without a credential candidate across decoded deltas', () => {
-    const pieces = ['ordinary ', 'model text ', 'continues'];
+    const pieces = ['ordinary ', 'synthetic-prefix-', ' not-a-credential ', 'continues'];
     const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }) }\n\n`;
     const guard = new CredentialStreamResponseGuard(['synthetic-credential-0123456789'], 'event-stream', 4096);
     const output = pieces.flatMap(text => guard.push(Buffer.from(frame(text), 'utf8')));
@@ -458,6 +458,25 @@ describe('Vault credential response streaming', () => {
     }).join('');
 
     expect(deltas).toBe(pieces.join(''));
+  });
+  it.each(['content_block_stop', 'message_stop', 'stream end'])('flushes a legitimate held prefix at %s', stop => {
+    const prefix = 'synthetic-prefix-';
+    const guard = new CredentialStreamResponseGuard(['synthetic-prefix-credential-0123456789'], 'event-stream', 4096);
+    const delta = `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: prefix } }) }\n\n`;
+    const output = [...guard.push(Buffer.from(delta, 'utf8'))];
+    if (stop === 'content_block_stop') {
+      output.push(...guard.push(Buffer.from(`event: content_block_stop\ndata: ${ JSON.stringify({ type: stop, index: 0 }) }\n\n`, 'utf8')));
+    } else if (stop === 'message_stop') {
+      output.push(...guard.push(Buffer.from(`event: message_stop\ndata: ${ JSON.stringify({ type: stop }) }\n\n`, 'utf8')));
+    }
+    output.push(...guard.finish());
+    const emitted = Buffer.concat(output).toString('utf8');
+    const deltas = emitted.split(/\r?\n\r?\n/).filter(Boolean).map(event => {
+      const data = event.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).replace(/^ /, '');
+      return data ? (JSON.parse(data) as { delta?: { text?: string } }).delta?.text ?? '' : '';
+    }).join('');
+
+    expect(deltas).toBe(prefix);
   });
   it('delivers a complete safe SSE frame promptly when a line-break-bearing credential is present', () => {
     // risk: availability — the cross-frame fallback must not withhold whole safe frames until the stream ends.
