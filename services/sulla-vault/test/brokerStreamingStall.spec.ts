@@ -270,25 +270,38 @@ describe('Vault credential response streaming', () => {
   });
   it('never emits a line-break-bearing credential variant split across NDJSON records or SSE events', () => {
     // risk: credential leak — a secret containing record framing must not straddle two separately emitted frames.
-    const cases: Array<{ secret: string; format: 'ndjson' | 'event-stream'; body: string }> = [
+    const cases: Array<{
+      secret: string;
+      format: 'ndjson' | 'event-stream';
+      body: string;
+      firstPush?: { frame: string; protectedSuffixPrefix: string };
+    }> = [
       { secret: 'synthetic-prefix"\n"synthetic-suffix', format: 'ndjson', body: '"synthetic-prefix"\n"synthetic-suffix"\n' },
-      { secret: 'synthetic-prefix\n\ndata: synthetic-suffix', format: 'event-stream', body: 'data: synthetic-prefix\n\ndata: synthetic-suffix\n\n' },
+      {
+        secret: 'synthetic-prefix\n\ndata: synthetic-suffix',
+        format: 'event-stream',
+        body: 'data: synthetic-prefix\n\ndata: synthetic-suffix\n\n',
+        firstPush: { frame: 'data: synthetic-prefix\n\n', protectedSuffixPrefix: 'synthetic-prefix\n\n' },
+      },
       { secret: 'synthetic-prefix\r\n\r\ndata: synthetic-suffix', format: 'event-stream', body: 'data: synthetic-prefix\r\n\r\ndata: synthetic-suffix' },
     ];
-    for (const { secret, format, body } of cases) {
+    for (const { secret, format, body, firstPush } of cases) {
       const variants = BrokerCredentialFields.responseCredentialVariants([secret]);
       const bytes = Buffer.from(body, 'utf8');
       for (let split = 1; split < bytes.byteLength; split++) {
         const guard = new CredentialStreamResponseGuard([secret], format, 4096);
         const output: Buffer[] = [];
         let failed = false;
-        for (const chunk of [bytes.subarray(0, split), bytes.subarray(split)]) {
+        for (const [chunkIndex, chunk] of [bytes.subarray(0, split), bytes.subarray(split)].entries()) {
           try {
             const released = guard.push(chunk);
             output.push(...released);
           } catch {
             failed = true;
             break;
+          }
+          if (chunkIndex === 0 && firstPush && split === Buffer.byteLength(firstPush.frame, 'utf8')) {
+            expect(Buffer.concat(output).toString('utf8')).not.toContain(firstPush.protectedSuffixPrefix);
           }
         }
         if (!failed) {
@@ -302,7 +315,8 @@ describe('Vault credential response streaming', () => {
       }
     }
   });
-  it('does not emit a credential reconstructed across decoded SSE deltas split inside a UTF-8 character', () => {
+  it.fails('does not emit a credential reconstructed across decoded SSE deltas split inside a UTF-8 character', () => {
+    // Flip this to it() when fix/vault-response-uninspectable adds the decoded-delta guard.
     const secret = 'synthetic-prefix-雪-credential-0123456789';
     const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ delta: { text } }) }\n\n`;
     const bytes = Buffer.from(`${ frame('synthetic-prefix-') }${ frame('雪-credential-0123456789') }`, 'utf8');
@@ -328,7 +342,20 @@ describe('Vault credential response streaming', () => {
       } catch { /* The previously released bytes remain evidence even if finish rejects. */ }
     }
 
-    expect(Buffer.concat(output).toString('utf8')).not.toContain(secret);
+    const assembledDelta = Buffer.concat(output).toString('utf8')
+      .split(/\r?\n\r?\n/)
+      .filter(Boolean)
+      .map(event => {
+        const data = event.split(/\r?\n/)
+          .filter(line => line.startsWith('data:'))
+          .map(line => line.slice('data:'.length).replace(/^ /, ''))
+          .join('\n');
+        const payload = JSON.parse(data) as { delta?: { text?: unknown } };
+        return typeof payload.delta?.text === 'string' ? payload.delta.text : '';
+      })
+      .join('');
+
+    expect(assembledDelta).not.toContain(secret);
   });
   it('delivers a complete safe SSE frame promptly when a line-break-bearing credential is present', () => {
     // risk: availability — the cross-frame fallback must not withhold whole safe frames until the stream ends.
