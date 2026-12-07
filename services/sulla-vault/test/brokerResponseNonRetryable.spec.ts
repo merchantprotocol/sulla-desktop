@@ -149,12 +149,29 @@ describe('Vault response inspection rejections', () => {
 
     const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
     const body = response.body;
-    const errorData = body.split(/\r?\n/).filter(line => line.startsWith('data: ')).at(-1)?.slice(6);
-    const event = errorData ? JSON.parse(errorData) as { type?: string; error?: { type?: string }; retryable?: boolean } : {};
+    const events = body.split(/\r?\n\r?\n/).filter(frame => frame.trim()).map(frame => {
+      const lines = frame.split(/\r?\n/);
+      const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
+      const data = lines.filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).replace(/^ /, '')).join('\n');
+      return { event, data: JSON.parse(data) as unknown };
+    });
 
     expect(response.status).toBe(200);
-    expect(body).toContain('event: error');
-    expect(event).toMatchObject({ type: 'error', error: { type: 'invalid_request_error' }, retryable: false });
+    expect(events).toEqual([
+      { event: undefined, data: { type: 'delta', text: 'safe' } },
+      {
+        event: 'error',
+        data: {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            message: 'The Vault blocked this provider response because it could not inspect it safely; it will not be retried.',
+          },
+          retryable: false,
+        },
+      },
+    ]);
     expect(body).not.toContain(TEST_CREDENTIAL);
     expect(body).not.toContain(PRIVATE_UPSTREAM_MARKER);
     expect(body).toContain('safe');
