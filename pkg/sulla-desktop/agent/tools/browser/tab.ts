@@ -88,7 +88,7 @@ export class BrowserTabWorker extends BaseTool {
     }
     const result = await this.readPageState(assetId, title, url, caller);
     if (wantsActivation && result.successBoolean) {
-      result.responseString = `Tab upserted in the background and marked as a suggestion. Click its tab to view it.\n\n${ result.responseString }`;
+      result.responseString = `Tab upserted in the background and shown as a suggestion. Click its tab to view it.\n\n${ result.responseString }`;
     }
     return result;
   }
