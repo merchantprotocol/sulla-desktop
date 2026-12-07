@@ -503,15 +503,15 @@ export class ChromeApiService implements ChromeApi {
         // Go through the registry (not the view manager directly) so the tab
         // shows up in the tab strip, can be closed from the UI, and is
         // covered by the agent-tab cap. The registry creates the view.
-        tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: props.active, caller });
+        tabRegistry.open({ assetId: tabId, url: props.url, origin: 'agent', ownerWindow: this.ownerWindow() ?? undefined, viewport: props.viewport, active: caller ? false : props.active, caller });
 
-        if (tabRegistry.getActiveAssetId() === tabId) {
+        if (!caller && tabRegistry.getActiveAssetId() === tabId) {
           this.tabViewManager.setFocusedTab(tabId, undefined, undefined, this.tabViewManager.getOwnerWindow(tabId));
         }
       }
 
       const tab = await this.buildTabInfo(tabId, caller) ?? {
-        id: tabId, url: props.url, title: '', active: !!props.active, status: 'loading' as const, hidden: !!props.hidden,
+        id: tabId, url: props.url, title: '', active: !caller && !!props.active, status: 'loading' as const, hidden: !!props.hidden,
       };
 
       this.tabCreatedEvent.emit(tab);
@@ -542,7 +542,14 @@ export class ChromeApiService implements ChromeApi {
     },
 
     update: async(tabId: string, props: TabUpdateProperties, caller?: TabCaller): Promise<ChromeTab | null> => {
-      if (caller) this.assertTabAccess(tabId, caller);
+      const currentRecord = tabRegistry.get(tabId);
+      const currentOwner = this.tabViewManager.getOwnerWindow(tabId);
+      const humanViewingUserTab = !!caller && !!props.url && currentRecord?.origin === 'user' && !!currentOwner &&
+        !currentOwner.isDestroyed() && currentOwner.isFocused() && this.tabViewManager.getFocusedTab(currentOwner) === tabId;
+      // A URL update may safely clone a selected user tab, but all actual tab
+      // access (including graph-owned tabs) remains subject to the access policy.
+      if (caller && !humanViewingUserTab) this.assertTabAccess(tabId, caller);
+      let actualTabId = tabId;
       if (props.url) {
         const hiddenView = this.hiddenViews.get(tabId);
 
@@ -550,28 +557,40 @@ export class ChromeApiService implements ChromeApi {
           hiddenView.webContents.loadURL(props.url).catch((err) => {
             console.error(`[ChromeApi] Hidden tab navigate failed tabId=${ tabId }:`, err);
           });
+        } else if (caller && currentRecord) {
+          actualTabId = tabRegistry.open({
+            assetId: tabId,
+            url: props.url,
+            title: props.url,
+            origin: 'agent',
+            owner: currentRecord.owner,
+            ownerWindow: currentOwner ?? this.ownerWindow() ?? undefined,
+            active: false,
+            caller,
+          }).assetId;
         } else {
           this.tabViewManager.navigateTo(tabId, props.url);
         }
       }
 
-      if ((!caller || caller.canTakeForeground) && !this.hiddenViews.has(tabId)) {
-        const owner = this.tabViewManager.getOwnerWindow(tabId);
+      if (!caller && !this.hiddenViews.has(actualTabId)) {
+        const owner = this.tabViewManager.getOwnerWindow(actualTabId);
         if (props.active === true) {
-          tabRegistry.setActive(tabId, caller);
-          if (tabRegistry.getActiveAssetId() === tabId) {
-            this.tabViewManager.setFocusedTab(tabId, undefined, undefined, owner);
+          tabRegistry.setActive(actualTabId);
+          if (tabRegistry.getActiveAssetId() === actualTabId) {
+            this.tabViewManager.setFocusedTab(actualTabId, undefined, undefined, owner);
           }
-        } else if (props.active === false && this.tabViewManager.getFocusedTab(owner) === tabId) {
+        } else if (props.active === false && this.tabViewManager.getFocusedTab(owner) === actualTabId) {
           // Only clear focus if this tab holds it; leave a focused sibling alone.
           this.tabViewManager.setFocusedTab(null, undefined, undefined, owner);
         }
       }
 
-      const tab = await this.buildTabInfo(tabId, caller);
+      const tab = await this.buildTabInfo(actualTabId, caller);
 
       if (tab) {
-        this.tabUpdatedEvent.emit(tabId, { url: props.url, status: tab.status }, tab);
+        if (actualTabId !== tabId) this.tabCreatedEvent.emit(tab);
+        else this.tabUpdatedEvent.emit(tabId, { url: props.url, status: tab.status }, tab);
       }
 
       return tab;

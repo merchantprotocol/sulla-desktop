@@ -10,7 +10,7 @@ const ports = vi.hoisted(() => {
   const getFocusedTab = vi.fn((): string | null => null);
   const getActiveAgentWindow = vi.fn();
   const webContents = { isDestroyed: () => false, isLoading: () => false, once: vi.fn(), send };
-  const window = { isDestroyed: () => false, webContents, focus };
+  const window = { isDestroyed: () => false, isFocused: () => true, webContents, focus };
   getActiveAgentWindow.mockReturnValue(window);
   return { send, focus, getFocusedTab, getActiveAgentWindow, driven: [] as string[], window };
 });
@@ -149,6 +149,7 @@ const activations = () => ports.send.mock.calls.filter(([channel]) => channel ==
 
 describe('browser/tab background opens', () => {
   beforeEach(() => {
+    ports.getFocusedTab.mockReturnValue(null);
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     // The human is looking at their own tab.
     tabRegistry.open({ assetId: 'human', url: 'https://human.test/', origin: 'user' });
@@ -225,14 +226,15 @@ describe('browser/tab background opens', () => {
     expect(tabRegistry.getActiveAssetId()).toBe('human');
   });
 
-  it('allows explicit activation from a verified root chat container with live Desktop state', async() => {
+  it('keeps active:true in the background for a verified root chat container', async() => {
     const worker = new ParsedTabWorker();
     worker.executionContext = verifiedExecution('root', 'chat-root');
     worker.setState({ metadata: { threadId: 'root', desktopChatVisible: true } });
     const result = await worker.run({ action: 'upsert', assetId: 'shown', url: 'https://example.test/', active: true });
     expect(result.successBoolean).toBe(true);
-    expect(tabRegistry.getActiveAssetId()).toBe('shown');
-    expect(activations()).toHaveLength(1);
+    expect(result.responseString).toMatch(/opened in the background/i);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(activations()).toHaveLength(0);
   });
 
   it('does not close a delegated tab while the human is viewing it', async() => {
@@ -244,19 +246,36 @@ describe('browser/tab background opens', () => {
     expect(tabRegistry.getActiveAssetId()).toBe('human');
   });
 
-  it('activates an explicitly active top-level chat request', async() => {
-    // risk: an explicit visible request silently stays hidden
+  it('never activates an explicitly active top-level chat request', async() => {
+    // risk: active:true is agent intent, not a native user action
     const agent = new AgentProbe('agent-open');
-    await agent.openTab('shown', true, 'https://example.test/c');
-    expect(activations()).toHaveLength(1);
-    expect(activations()[0][1]).toMatchObject({ assetId: 'shown' });
-    expect(tabRegistry.getActiveAssetId()).toBe('shown');
-    expect(await new ListProbeWithCaller('agent-open').labelOf('shown')).toContain('(active)');
+    const result = await agent.openTab('shown', true, 'https://example.test/c');
+    expect(result.responseString).toMatch(/opened in the background/i);
+    expect(activations()).toHaveLength(0);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(await new ListProbeWithCaller('agent-open').labelOf('shown')).not.toContain('(active)');
+  });
+
+  it('leaves a selected tab unchanged and returns a new background asset when an agent upserts it', async() => {
+    const agent = new AgentProbe('agent-open');
+    await agent.openTab('selected', false, 'https://example.test/old');
+    ports.getFocusedTab.mockReturnValue('selected');
+    tabRegistry.setActive('selected');
+
+    const result = await agent.openTab('selected', true, 'https://example.test/new');
+
+    expect(tabRegistry.get('selected')?.url).toBe('https://example.test/old');
+    expect(tabRegistry.list().map(tab => tab.assetId)).toContain('selected-agent-background');
+    expect(tabRegistry.get('selected-agent-background')?.url).toBe('https://example.test/new');
+    expect(result.responseString).toMatch(/currently being viewed.*new background tab/i);
+    expect(tabRegistry.getActiveAssetId()).toBe('selected');
+    expect(activations()).toHaveLength(0);
   });
 });
 
 describe('ui/open_tab and delegated callers', () => {
   beforeEach(() => {
+    ports.getFocusedTab.mockReturnValue(null);
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     tabRegistry.open({ assetId: 'human', url: 'https://human.test/', origin: 'user' });
     ports.send.mockClear();
@@ -264,38 +283,40 @@ describe('ui/open_tab and delegated callers', () => {
     ports.getActiveAgentWindow.mockClear();
   });
 
-  it('refuses delegated jobs without dispatching a mode change or focusing a window', async() => {
+  it('opens a delegated job request without focusing or switching the current view', async() => {
     // risk: built-in UI navigation moves the human away from their current view
     const result = await new ParsedOpenTabWorker().run({ mode: 'browser' }, { metadata: {
       threadId: 'child-thread', isSubAgent: true, delegatedJobId: 'job-child', delegatedTaskIndex: 0,
     } });
-    expect(result.successBoolean).toBe(false);
-    expect(result.responseString).toMatch(/delegated/i);
-    expect(ports.getActiveAgentWindow).not.toHaveBeenCalled();
-    expect(ports.send).not.toHaveBeenCalled();
+    expect(result.successBoolean).toBe(true);
+    expect(result.responseString).toMatch(/opened in the background.*human can switch/i);
+    expect(ports.getActiveAgentWindow).toHaveBeenCalledOnce();
+    expect(ports.send).toHaveBeenCalledWith('agent-command', expect.objectContaining({ command: 'open-tab', mode: 'browser', background: true, agentRequest: true }));
     expect(ports.focus).not.toHaveBeenCalled();
   });
 
   it.each([{ url: 'https://example.test/' }, { mode: 'preferences' }, { mode: 'docker' }])(
-    'refuses alternative foreground paths for a signed delegated worker (%j)',
+    'opens alternative paths in the background for a signed delegated worker (%j)',
     async(input) => {
       const worker = new ParsedOpenTabWorker();
       worker.executionContext = verifiedExecution('worker-thread', 'agent-job-child');
       const result = await worker.run(input, { metadata: { threadId: 'worker-thread', desktopChatVisible: true } });
-      expect(result.successBoolean).toBe(false);
-      expect(ports.getActiveAgentWindow).not.toHaveBeenCalled();
-      expect(ports.send).not.toHaveBeenCalled();
+      expect(result.successBoolean).toBe(true);
+      expect(result.responseString).toMatch(/opened in the background/i);
+      expect(ports.getActiveAgentWindow).toHaveBeenCalledOnce();
+      expect(ports.send).toHaveBeenCalledOnce();
       expect(ports.focus).not.toHaveBeenCalled();
       expect(openPreferences).not.toHaveBeenCalled();
       expect(openDocker).not.toHaveBeenCalled();
     },
   );
 
-  it('leaves top-level ui/open_tab behavior unchanged', async() => {
+  it('keeps top-level ui/open_tab in a background tab', async() => {
     const result = await new ParsedOpenTabWorker().run({ mode: 'browser' }, { metadata: { threadId: 'chat-thread', desktopChatVisible: true } });
     expect(result.successBoolean).toBe(true);
-    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser' });
-    expect(ports.focus).toHaveBeenCalledTimes(1);
+    expect(result.responseString).toMatch(/opened in the background/i);
+    expect(ports.send).toHaveBeenCalledWith('agent-command', { command: 'open-tab', mode: 'browser', background: true, agentRequest: true });
+    expect(ports.focus).not.toHaveBeenCalled();
   });
 });
 

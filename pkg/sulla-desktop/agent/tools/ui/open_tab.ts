@@ -5,18 +5,17 @@
 
 import { BaseTool, ToolResponse } from '../base';
 
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import { openDocker, openPreferences } from '@pkg/window';
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 
 /**
  * UI Open Tab — bridge between the agent and the renderer's `agent-command`
- * IPC handler. Lets the agent open / focus a built-in app view (use-cases,
+ * IPC handler. Lets the agent open a built-in app view in the background (use-cases,
  * vault, integrations, routines, history, secretary, chat, etc.) from chat.
  *
- * The renderer's `onAgentCommand` handler in pages/AgentRouter.vue already
- * accepts `{ command: 'open-tab', mode }` and `{ command: 'open-url', url }`
- * shapes — this tool just dispatches them to the focused Sulla agent window.
+ * The renderer's `onAgentCommand` handler in pages/AgentRouter.vue accepts
+ * `{ command: 'open-tab', mode, background: true }` and
+ * `{ command: 'open-url', url, active: false }` — this tool only dispatches
+ * them to an existing Sulla agent window and never focuses it.
  *
  * For extension web UIs (Twenty CRM, etc.), prefer `browser/tab` with the
  * extension's URL — those aren't built-in modes.
@@ -43,6 +42,11 @@ const VALID_MODES = new Set([
   'agents',
   'files',
   'decide',
+  'preferences',
+  'docker',
+  'settings',
+  'models',
+  'audio',
 ]);
 
 export class UiOpenTabWorker extends BaseTool {
@@ -50,39 +54,14 @@ export class UiOpenTabWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    if (!TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground) {
-      return {
-        successBoolean: false,
-        responseString: 'ui/open_tab is unavailable to delegated jobs and other callers outside top-level Desktop chat because it changes the human’s view.',
-      };
-    }
-
     const url = typeof input.url === 'string' ? input.url.trim() : '';
     const mode = typeof input.mode === 'string' ? input.mode.trim().toLowerCase() : '';
 
     const section = typeof input.section === 'string' ? input.section.trim() : '';
 
-    // Preferences and Docker are single tabs that open on a section. `settings`,
-    // `models` and `audio` are the older names for Preferences and two of its sections.
-    const SECTION_TABS: Record<string, { open: () => void; label: string }> = {
-      preferences: { open: () => openPreferences(section), label: section ? `Preferences › ${ section }` : 'Preferences' },
-      settings:    { open: () => openPreferences(section), label: section ? `Preferences › ${ section }` : 'Preferences' },
-      models:      { open: () => openPreferences('models'), label: 'Preferences › AI models' },
-      audio:       { open: () => openPreferences('voice'), label: 'Preferences › Voice & audio' },
-      docker:      { open: () => openDocker(section), label: section ? `Docker › ${ section }` : 'Docker' },
-    };
-    if (SECTION_TABS[mode]) {
-      try {
-        SECTION_TABS[mode].open();
-        return { successBoolean: true, responseString: `Opened the ${ SECTION_TABS[mode].label } tab.` };
-      } catch (err) {
-        return { successBoolean: false, responseString: `Failed to open ${ SECTION_TABS[mode].label }: ${ (err as Error).message }` };
-      }
-    }
-
     // If only a URL is given, route as open-url (raw browser tab on that URL).
     if (url && !mode) {
-      const sent = sendToAgentWindow({ command: 'open-url', url });
+      const sent = sendToAgentWindow({ command: 'open-url', url, active: false, agentRequest: true });
       if (!sent) {
         return {
           successBoolean: false,
@@ -91,7 +70,7 @@ export class UiOpenTabWorker extends BaseTool {
       }
       return {
         successBoolean: true,
-        responseString: `Opened browser tab on ${ url }.`,
+        responseString: `Opened in the background; the human can switch to it.\n${ url }`,
       };
     }
 
@@ -109,7 +88,9 @@ export class UiOpenTabWorker extends BaseTool {
       };
     }
 
-    const sent = sendToAgentWindow({ command: 'open-tab', mode: MODE_ALIASES[mode] ?? mode });
+    const normalized = mode === 'settings' ? 'preferences' : mode === 'models' || mode === 'audio' ? 'preferences' : (MODE_ALIASES[mode] ?? mode);
+    const requestedSection = mode === 'models' ? 'models' : mode === 'audio' ? 'voice' : section;
+    const sent = sendToAgentWindow({ command: 'open-tab', mode: normalized, ...(requestedSection ? { section: requestedSection } : {}), background: true, agentRequest: true });
     if (!sent) {
       return {
         successBoolean: false,
@@ -119,7 +100,7 @@ export class UiOpenTabWorker extends BaseTool {
 
     return {
       successBoolean: true,
-      responseString: `Opened "${ mode }" tab in Sulla Desktop.`,
+      responseString: `Opened in the background; the human can switch to it. ("${ mode }")`,
     };
   }
 }
@@ -136,6 +117,5 @@ function sendToAgentWindow(payload: Record<string, unknown>): boolean {
     dispatch();
   }
 
-  agentWindow.focus();
   return true;
 }

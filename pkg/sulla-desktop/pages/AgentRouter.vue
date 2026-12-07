@@ -608,19 +608,12 @@ function onAgentCommand(_event: any, args: any) {
     break;
   }
   case 'start-secretary': {
-    // Focus an existing secretary tab if we have one; otherwise open a
-    // fresh one. Either way, fire a window event after the tab has
-    // mounted so SecretaryMode.vue's listener can trigger startSession()
-    // without the user clicking START. See agent/tools/secretary/start.ts.
-    const existing = browserTabs.find(t => t.mode === 'conversations' || t.mode === 'secretary');
-    const targetTab = existing ?? createTab('about:blank', { mode: 'conversations' });
-
-    router.push(`/Browser/${ targetTab.id }`);
-    setTimeout(() => {
-      window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', {
-        detail: { tabId: targetTab.id, start: true },
-      }));
-    }, existing ? 0 : 80);
+    // Legacy agent command: expose Secretary without selecting it or starting
+    // the microphone. The human chooses the tab and presses START.
+    const targetTab = createTab('about:blank', { mode: 'conversations' });
+    setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', {
+      detail: { tabId: targetTab.id, start: false },
+    })), 80);
     break;
   }
   case 'stop-secretary': {
@@ -634,6 +627,26 @@ function onAgentCommand(_event: any, args: any) {
     // `packages` is the user-facing name of the `marketplace` view.
     const requestedMode = args.mode === 'packages' ? 'marketplace' : args.mode;
     const mode = requestedMode === 'secretary' ? 'conversations' : requestedMode;
+    if (args.background === true || args.agentRequest === true) {
+      if (mode === 'account') {
+        createTab('about:blank', { mode: 'preferences', section: 'account' });
+        break;
+      }
+      if (mode === 'files' && args.fileId && args.path && supportsDocumentEditor(args.path)) {
+        openDocumentTab({ fileId: args.fileId, path: args.path, collectionId: args.collectionId }, false, true);
+        break;
+      }
+      const filesNavigation = mode === 'files' && (args.fileId || args.path || args.section)
+        ? { fileId: args.fileId, path: args.path, section: args.section, collectionId: args.collectionId }
+        : undefined;
+      const studioSection = isStudioSection(args.studioSection) ? args.studioSection : undefined;
+      const section = typeof args.section === 'string' ? args.section : undefined;
+      const backgroundTab = createTab('about:blank', { mode: mode || 'welcome', filesNavigation, studioSection, section });
+      if (requestedMode === 'secretary') {
+        setTimeout(() => window.dispatchEvent(new CustomEvent('sulla:open-conversations-secretary', { detail: { tabId: backgroundTab.id, start: false } })), 80);
+      }
+      break;
+    }
     // My Account moved into Preferences › Account & Cloud.
     if (mode === 'account') {
       openSingleTab('preferences', 'account');
@@ -671,7 +684,7 @@ function onAgentCommand(_event: any, args: any) {
     const url = args.url || 'about:blank';
     const tab = createTab(url);
 
-    router.push(`/Browser/${ tab.id }`);
+    if (args.active !== false) router.push(`/Browser/${ tab.id }`);
     break;
   }
   case 'support:open-session': {

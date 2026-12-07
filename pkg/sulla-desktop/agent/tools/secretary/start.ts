@@ -5,39 +5,15 @@
 
 import { BaseTool, ToolResponse } from '../base';
 
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { getSecretaryModeState } from '@pkg/main/secretaryModeState';
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 
-/*
-  sulla secretary/start — open (or focus) a Secretary Mode tab and auto-
-  start the listening session. This closes the gap where the keyboard
-  shortcut / tray menu only opened the tab but left the user to click
-  START manually.
-
-  Flow: dispatch `agent-command` with `{ command: 'start-secretary' }`
-  to the main agent window. AgentRouter.vue creates a secretary tab (or
-  focuses an existing one) and broadcasts a `sulla:secretary-start`
-  window event. SecretaryMode.vue listens for that event and calls its
-  own startSession() — the same code path the START button runs.
-
-  Idempotent: if a session is already listening, reports that and does
-  nothing. Does NOT create a second listening tab.
-*/
+/** Agent requests offer a background Secretary tab; listening still needs a human click on START. */
 export class SecretaryStartWorker extends BaseTool {
   name = '';
   description = '';
 
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
-    // Starting Secretary Mode opens a tab, focuses the window and starts the
-    // microphone: only the human's own top-level chat agent may do that.
-    if (!TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground) {
-      return {
-        successBoolean: false,
-        responseString: 'secretary/start is unavailable to delegated jobs and other callers outside top-level Desktop chat because it opens Secretary Mode in front of the human and starts listening.',
-      };
-    }
-
     const current = getSecretaryModeState();
 
     if (current.listening) {
@@ -47,7 +23,7 @@ export class SecretaryStartWorker extends BaseTool {
       };
     }
 
-    const sent = sendToAgentWindow({ command: 'start-secretary' });
+    const sent = sendToAgentWindow({ command: 'open-tab', mode: 'secretary', background: true, agentRequest: true });
 
     if (!sent) {
       return {
@@ -58,7 +34,7 @@ export class SecretaryStartWorker extends BaseTool {
 
     return {
       successBoolean: true,
-      responseString: 'Starting Secretary Mode — listening session is opening. If the microphone permission prompt appears, approve it to begin transcription.',
+      responseString: 'Opened in the background; the human can switch to it and press START to begin listening.',
     };
   }
 }
@@ -75,7 +51,5 @@ function sendToAgentWindow(payload: Record<string, unknown>): boolean {
   } else {
     dispatch();
   }
-  agentWindow.focus();
-
   return true;
 }

@@ -8,7 +8,7 @@ import type { ToolManifest } from '../registry';
 export const secretaryToolManifests: ToolManifest[] = [
   {
     name:        'start',
-    description: 'Start Secretary Mode — opens (or focuses) a Secretary tab and auto-begins the listening session. Use when the user asks to "start taking notes", "enter secretary mode", "listen to my meeting", etc. Idempotent — reports "already listening" if a session is active. Requires microphone permission.',
+    description: 'Offer Secretary Mode in a background tab. The human switches to it and presses START to begin listening; this tool never focuses the window or starts the microphone. Reports "already listening" when a session is active.',
     category:    'secretary',
     schemaDef:   {},
     operationTypes: ['execute'],

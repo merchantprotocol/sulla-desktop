@@ -55,7 +55,7 @@ export const browserToolManifests: ToolManifest[] = [
       title:     { type: 'string', optional: true },
       url:       { type: 'string', optional: true, description: 'Required when action=upsert and assetType=browser.' },
       content:   { type: 'string', optional: true, description: 'Document HTML/markdown content (for assetType=document).' },
-      active:    { type: 'boolean', optional: true, default: false, description: 'Defaults to false (background). true takes the human’s view and is only honoured for a top-level Desktop chat agent.' },
+      active:    { type: 'boolean', optional: true, default: false, description: 'Accepted for compatibility; agent-created tabs always open in the background and never take the human’s view.' },
       collapsed: { type: 'boolean', optional: true, default: true },
       refKey:    { type: 'string', optional: true },
     },

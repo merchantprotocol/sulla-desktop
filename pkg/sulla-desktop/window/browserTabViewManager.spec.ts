@@ -13,7 +13,7 @@ vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAU
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
-  const BrowserWindow = { fromWebContents: () => null, getFocusedWindow: () => null };
+  const BrowserWindow = { fromWebContents: vi.fn(() => null), getFocusedWindow: () => null };
   return {
     default: { app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow },
     app,
@@ -39,9 +39,30 @@ import { WindowOverlayLayers } from './WindowOverlayLayers';
 const ownerWindow = (id: number) => ({
   id,
   isDestroyed: () => false,
+  isFocused: vi.fn(() => true),
   once: vi.fn(),
+  removeListener: vi.fn(),
+  webContents: { isDestroyed: () => false, send: vi.fn() },
   contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
 });
+
+const fakePopupWindow = () => {
+  let focused = false;
+  const contents = Object.assign(new EventEmitter(), {
+    setWindowOpenHandler: vi.fn(),
+    isDestroyed: vi.fn(() => false),
+  }) as unknown as Electron.WebContents;
+  const window = Object.assign(new EventEmitter(), {
+    webContents: contents,
+    isDestroyed: vi.fn(() => false),
+    isFocused: vi.fn(() => focused),
+    setFocused: vi.fn((value: boolean) => { focused = value; }),
+    show: vi.fn(() => { focused = true; }),
+    focus: vi.fn(() => { focused = true; }),
+    close: vi.fn(),
+  }) as unknown as Electron.BrowserWindow;
+  return { contents, window };
+};
 
 const managerWith = (tabId: string, view: any, owner: any) => {
   const manager = Object.create(BrowserTabViewManager.prototype) as any;
@@ -758,9 +779,15 @@ describe('foreground authority for visible browser tabs', () => {
         loadURL: async() => {}, getTitle: () => '', isLoading: () => false,
       } as unknown as Electron.WebContents;
       vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
-      return { webContents, openPopup: () => setWindowOpenHandler.mock.calls[0][0]({
-        url: 'https://login.example.test/', disposition: 'new-window', features: 'width=500,height=600',
-      } as Electron.HandlerDetails) };
+      const popupDetails = { url: 'https://login.example.test/', disposition: 'new-window', features: 'width=500,height=600' } as Electron.HandlerDetails;
+      return {
+        webContents,
+        edge,
+        openPopup: () => setWindowOpenHandler.mock.calls[0][0](popupDetails),
+        openNewTab: (disposition: 'foreground-tab' | 'background-tab' | 'default' | 'new-window' = 'foreground-tab', features = '') => setWindowOpenHandler.mock.calls[0][0]({
+          url: 'https://target.example.test/', disposition, features,
+        } as Electron.HandlerDetails),
+      };
     }
 
     function cleanup() {
@@ -770,20 +797,140 @@ describe('foreground authority for visible browser tabs', () => {
     return { manager, owner, nextView, cleanup };
   }
 
-  it('denies popups from parked tabs or synthetic input, but allows a native popup after human selection', () => {
+  it('keeps page-initiated new tabs in the opener window and honors Chromium background disposition', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
-      const { openPopup, webContents } = nextView();
+      const { edge, webContents, openNewTab } = nextView();
+      const caller = new TabCaller('background-worker');
+      const { assetId } = tabRegistry.open({ assetId: 'page-open-tab', url: 'https://example.test', ownerWindow: owner, caller });
+
+      // A featureless window.open may be reported as `new-window`; it is still
+      // a background tab request, not a native popup.
+      expect(openNewTab('new-window')).toEqual({ action: 'deny' });
+      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
+        command: 'open-url', url: 'https://target.example.test/', active: false,
+      });
+
+      expect(openNewTab('foreground-tab')).toEqual({ action: 'deny' });
+      expect(owner.webContents.send).toHaveBeenCalledWith('agent-command', {
+        command: 'open-url', url: 'https://target.example.test/', active: false,
+      });
+
+      manager.setFocusedTab('another-tab', undefined, undefined, owner);
+      edge.emit('input-event', {}, { type: 'mouseDown' });
+      openNewTab('foreground-tab');
+      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
+        command: 'open-url', url: 'https://target.example.test/', active: false,
+      });
+
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+      owner.isFocused.mockReturnValue(false);
+      edge.emit('input-event', {}, { type: 'mouseDown' });
+      openNewTab('foreground-tab');
+      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
+        command: 'open-url', url: 'https://target.example.test/', active: false,
+      });
+      owner.isFocused.mockReturnValue(true);
+
+      edge.emit('input-event', {}, { type: 'mouseDown' });
+      openNewTab('background-tab');
+      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
+        command: 'open-url', url: 'https://target.example.test/', active: false,
+      });
+
+      edge.emit('input-event', {}, { type: 'mouseDown' });
+      openNewTab('foreground-tab');
+      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
+        command: 'open-url', url: 'https://target.example.test/', active: true,
+      });
+      openNewTab('foreground-tab');
+      expect(owner.webContents.send).toHaveBeenLastCalledWith('agent-command', {
+        command: 'open-url', url: 'https://target.example.test/', active: false,
+      });
+      expect(webContents.isDestroyed()).toBe(false);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('creates popups hidden and closes them unless a fresh native gesture authorized the immediate opener', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    try {
+      const { openPopup, webContents, edge } = nextView();
       const caller = new TabCaller('background-worker');
       const { assetId } = tabRegistry.open({ assetId: 'popup-tab', url: 'https://example.test', ownerWindow: owner, caller });
 
       expect(manager.getFocusedTab(owner)).toBeNull();
-      expect(openPopup()).toEqual({ action: 'deny' });
+      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { show: false } });
+      const unattended = fakePopupWindow();
+      edge.emit('did-create-window', unattended.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
+      expect(unattended.window.close).toHaveBeenCalledOnce();
+
       tabRegistry.setActive(assetId);
       manager.setFocusedTab(assetId, undefined, undefined, owner);
-      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false });
+      edge.emit('input-event', {}, { type: 'mouseDown' });
+      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { show: false } });
+      expect(openPopup()).toMatchObject({ action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { show: false } });
+      const popup = fakePopupWindow();
+      edge.emit('did-create-window', popup.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
+      popup.contents.emit('ready-to-show');
+      expect(popup.window.show).toHaveBeenCalledOnce();
+      expect(popup.window.focus).toHaveBeenCalledOnce();
+      const repeatedGesturePopup = fakePopupWindow();
+      edge.emit('did-create-window', repeatedGesturePopup.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
+      expect(repeatedGesturePopup.window.close).toHaveBeenCalledOnce();
+
+      edge.emit('input-event', {}, { type: 'mouseDown' });
+      expect(openPopup()).toMatchObject({ action: 'allow' });
+      manager.setFocusedTab('another-tab', undefined, undefined, owner);
+      const movedAway = fakePopupWindow();
+      edge.emit('did-create-window', movedAway.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
+      expect(movedAway.window.close).toHaveBeenCalledOnce();
+
       markSyntheticInput(webContents);
-      expect(openPopup()).toEqual({ action: 'deny' });
+      expect(openPopup()).toMatchObject({ action: 'allow', overrideBrowserWindowOptions: { show: false } });
+      const synthetic = fakePopupWindow();
+      edge.emit('did-create-window', synthetic.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
+      expect(synthetic.window.close).toHaveBeenCalledOnce();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('allows a focused nested sign-in popup only from its own fresh gesture', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    try {
+      const { edge, webContents, openPopup } = nextView();
+      const caller = new TabCaller('background-worker');
+      const { assetId } = tabRegistry.open({ assetId: 'nested-popup-tab', url: 'https://example.test', ownerWindow: owner, caller });
+      tabRegistry.setActive(assetId);
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+      edge.emit('input-event', {}, { type: 'mouseDown' });
+      expect(openPopup()).toMatchObject({ action: 'allow' });
+
+      const first = fakePopupWindow();
+      edge.emit('did-create-window', first.window, { url: 'https://login.example.test/', features: 'width=500,height=600' });
+      first.contents.emit('ready-to-show');
+      expect(first.window.focus).toHaveBeenCalledOnce();
+
+      first.contents.emit('input-event', {}, { type: 'mouseDown' });
+      const nestedHandler = first.contents.setWindowOpenHandler.mock.calls[0][0];
+      expect(nestedHandler({ url: 'https://accounts.example.test/', disposition: 'new-window', features: 'width=400,height=500' } as Electron.HandlerDetails)).toMatchObject({
+        action: 'allow', outlivesOpener: false, overrideBrowserWindowOptions: { show: false },
+      });
+      const nested = fakePopupWindow();
+      first.contents.emit('did-create-window', nested.window, { url: 'https://accounts.example.test/', features: 'width=400,height=500' });
+      nested.contents.emit('ready-to-show');
+      expect(nested.window.show).toHaveBeenCalledOnce();
+      expect(nested.window.focus).toHaveBeenCalledOnce();
+
+      first.window.setFocused(false);
+      first.contents.emit('input-event', {}, { type: 'mouseDown' });
+      const hiddenHandler = first.contents.setWindowOpenHandler.mock.calls[0][0];
+      expect(hiddenHandler({ url: 'https://accounts.example.test/', disposition: 'new-window', features: 'width=400,height=500' } as Electron.HandlerDetails)).toMatchObject({ action: 'allow' });
+      const hidden = fakePopupWindow();
+      first.contents.emit('did-create-window', hidden.window, { url: 'https://accounts.example.test/', features: 'width=400,height=500' });
+      expect(hidden.window.close).toHaveBeenCalledOnce();
     } finally {
       cleanup();
     }
@@ -823,9 +970,51 @@ describe('foreground authority for visible browser tabs', () => {
 
       await chrome.tabs.update(human.id, { active: true });
       const foreground = new TabCaller(background.threadId, undefined, true);
-      expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(true);
-      expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
-      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+      expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(false);
+      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
+      expect(manager.getFocusedTab(owner)).toBe(human.id);
+    } finally {
+      ownerLookup.mockRestore();
+      cleanup();
+    }
+  });
+
+  it('allows a selected user-tab identity to be copied but keeps graph-owned tabs access-checked', async() => {
+    const { manager, owner, nextView, cleanup } = setup();
+    const chrome = ChromeApiService.getInstance(manager);
+    const ownerLookup = vi.spyOn(chrome as any, 'ownerWindow').mockReturnValue(owner);
+    const caller = new TabCaller('copy-worker');
+    try {
+      nextView();
+      const selectedUserTab = tabRegistry.open({
+        assetId: 'selected-user-tab', url: 'https://human.example/old', origin: 'user', ownerWindow: owner,
+      });
+      manager.setFocusedTab(selectedUserTab.assetId, undefined, undefined, owner);
+      tabRegistry.setActive(selectedUserTab.assetId);
+
+      nextView();
+      const copy = await chrome.tabs.update(selectedUserTab.assetId, { url: 'https://agent.example/new' }, caller);
+      expect(copy?.id).not.toBe(selectedUserTab.assetId);
+      expect(tabRegistry.get(selectedUserTab.assetId)?.url).toBe('https://human.example/old');
+      expect(tabRegistry.get(copy!.id)?.url).toBe('https://agent.example/new');
+      expect(tabRegistry.getActiveAssetId()).toBe(selectedUserTab.assetId);
+      expect(manager.getFocusedTab(owner)).toBe(selectedUserTab.assetId);
+
+      const graphOwner = { kind: 'graph' as const, sessionId: 'owner-one' };
+      const graphCaller = new TabCaller('graph-worker-one', graphOwner);
+      nextView();
+      const graphTab = tabRegistry.open({
+        assetId: 'graph-owned-tab', url: 'https://graph.example/old', owner: graphOwner, caller: graphCaller, ownerWindow: owner,
+      });
+      manager.setFocusedTab(graphTab.assetId, undefined, undefined, owner);
+      tabRegistry.setActive(graphTab.assetId);
+      const differentGraph = new TabCaller('graph-worker-two', { kind: 'graph', sessionId: 'owner-two' });
+
+      await expect(chrome.tabs.update(graphTab.assetId, { url: 'https://attack.example/' }, differentGraph))
+        .rejects.toThrow('Browser tab is not available to this caller.');
+      expect(tabRegistry.get(graphTab.assetId)?.url).toBe('https://graph.example/old');
+      expect(tabRegistry.getActiveAssetId()).toBe(graphTab.assetId);
+      expect(manager.getFocusedTab(owner)).toBe(graphTab.assetId);
     } finally {
       ownerLookup.mockRestore();
       cleanup();

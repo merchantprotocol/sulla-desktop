@@ -14,12 +14,12 @@ import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmu
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { BrowserPermissionPolicy, SitePermissionStore, originOf } from '@pkg/main/browserTabs/browserPermissions';
 import { BROWSER_SESSION_PARTITION, getBrowserSession } from '@pkg/main/browserTabs/browserSession';
-import { isRecentSyntheticInput } from '@pkg/main/browserTabs/syntheticInput';
+import { consumeRecentNativeUserGesture, isRecentSyntheticInput, markNativeUserGesture } from '@pkg/main/browserTabs/syntheticInput';
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
 import { safeSend } from '@pkg/utils/safeSend';
 import { usesContainerVaultAuthority } from '@pkg/vault-broker';
-import { getWindow, openUrlInApp, windowMapping } from '@pkg/window';
+import { getWindow, windowMapping } from '@pkg/window';
 import { buildContextMenuInjection } from '@pkg/window/browserContextMenu';
 import { BrowserLoginVault } from '@pkg/window/browserLoginVault';
 import { WindowOverlayLayers } from '@pkg/window/WindowOverlayLayers';
@@ -1542,13 +1542,23 @@ export class BrowserTabViewManager {
    * has no opener to postMessage the credential back to, so accounts.google.com
    * bounces through /restart → /signin/oauth → /accountchooser forever.
    */
-  private buildWindowOpenHandler() {
+  private buildWindowOpenHandler(
+    sourceContents: Electron.WebContents,
+    sourceTabId: string,
+    ownerForPopup: () => Electron.BrowserWindow | null,
+    popupAuthorizations: boolean[],
+    openerIsHuman: () => boolean,
+  ) {
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
       if (this.isPopupRequest(details)) {
+        const recentGesture = consumeRecentNativeUserGesture(sourceContents);
+        const nativeGesture = recentGesture && !isRecentSyntheticInput(sourceContents);
+        popupAuthorizations.push(nativeGesture && openerIsHuman());
         return {
           action:                        'allow',
           outlivesOpener:                false,
           overrideBrowserWindowOptions:  {
+            show:             false,
             autoHideMenuBar: true,
             // Deliberately no width/height here — Electron already derives
             // those from `details.features`, and hardcoding them would
@@ -1564,24 +1574,34 @@ export class BrowserTabViewManager {
         };
       }
 
-      openUrlInApp(details.url);
+      const recentGesture = consumeRecentNativeUserGesture(sourceContents);
+      const nativeGesture = recentGesture && !isRecentSyntheticInput(sourceContents);
+      const foreground = nativeGesture && openerIsHuman() && details.disposition !== 'background-tab';
+      this.openPageUrlInOwner(ownerForPopup(), details.url, foreground);
 
       return { action: 'deny' };
     };
   }
 
+  /** Deliver page opens to their existing owner without creating or focusing a Desktop window. */
+  private openPageUrlInOwner(owner: Electron.BrowserWindow | null, url: string, active: boolean): void {
+    if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return;
+    try {
+      const protocol = new URL(url).protocol;
+      if (protocol !== 'http:' && protocol !== 'https:') return;
+    } catch { return }
+    safeSend(owner.webContents, 'agent-command', { command: 'open-url', url, active });
+  }
+
   /**
    * True when the page asked for a popup window rather than a new tab.
    *
-   * Chromium reports `new-window` for `window.open` calls that carry window
-   * features; `features` is also non-empty in that case. Anything else —
-   * `foreground-tab`, `background-tab`, `default` — is a link the user would
-   * expect to land in a Sulla tab.
+   * Featureless `window.open` and target=_blank are tab requests even when
+   * Chromium reports `new-window`; only a request carrying window features
+   * should create a native popup.
    */
   private isPopupRequest(details: Electron.HandlerDetails): boolean {
-    if (details.disposition !== 'new-window' && !details.features) {
-      return false;
-    }
+    if (!details.features?.trim()) return false;
 
     // Only real web content gets a native window; never javascript:, file:,
     // data: or app:// URLs, which would escape the browser sandbox.
@@ -1599,20 +1619,39 @@ export class BrowserTabViewManager {
    * same window-open policy, console forwarding, and a guard so a popup can
    * never outlive the app window it belongs to.
    */
-  private configurePopupWindow(popup: Electron.BrowserWindow, url: string, ownerForPopup: () => Electron.BrowserWindow | null): void {
+  private configurePopupWindow(
+    popup: Electron.BrowserWindow,
+    url: string,
+    sourceTabId: string,
+    ownerForPopup: () => Electron.BrowserWindow | null,
+    authorized: boolean,
+    openerIsHuman: () => boolean,
+  ): void {
     console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
-    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler());
+    const nestedAuthorizations: boolean[] = [];
+    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(popup.webContents, sourceTabId, ownerForPopup, nestedAuthorizations, openerIsHuman));
+    popup.webContents.on('input-event', (_event, input) => {
+      if (input.type === 'mouseDown' || input.type === 'rawKeyDown' || input.type === 'keyDown') {
+        markNativeUserGesture(popup.webContents);
+      }
+    });
     popup.webContents.on('did-create-window', (nested, details) => {
-      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup);
+      const immediateOpenerIsHuman = () => {
+        const owner = ownerForPopup();
+        return !!owner && !owner.isDestroyed() && !popup.isDestroyed() && popup.isFocused();
+      };
+      this.configurePopupWindow(nested, details.url, sourceTabId, ownerForPopup, nestedAuthorizations.shift() === true, immediateOpenerIsHuman);
     });
 
     popup.webContents.on('console-message', (event) => {
       console.log(`[BrowserTabView:popup@${ event.lineNumber }] [${ event.level }] ${ event.message }`);
     });
 
+    let closing = false;
     const closePopup = () => {
-      if (!popup.isDestroyed()) {
+      if (!closing && !popup.isDestroyed()) {
+        closing = true;
         popup.close();
       }
     };
@@ -1625,28 +1664,40 @@ export class BrowserTabViewManager {
     };
     bindOwnerClose();
 
-    popup.once('ready-to-show', () => popup.focus());
+    const closeUnlessAuthorized = () => {
+      if (!authorized || !openerIsHuman()) closePopup();
+    };
+    closeUnlessAuthorized();
+
+    popup.once('ready-to-show', () => {
+      if (!authorized || closing || popup.isDestroyed() || !openerIsHuman()) {
+        closePopup();
+        return;
+      }
+      popup.show();
+      popup.focus();
+    });
   }
 
   private attachListeners(tabId: string, view: WebContentsView): void {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    // Parked pages and synthetic clicks must not open foreground UI.
-    // A tab the human selects follows the normal popup policy.
-    const openWindow = this.buildWindowOpenHandler();
-    wc.setWindowOpenHandler(details => {
+    // Each page open is tied to its immediate opener and consumes at most one
+    // recent native gesture. Background dispositions and non-focused openers
+    // stay in this owner window without taking the human's foreground.
+    const popupAuthorizations: boolean[] = [];
+    const openerIsHuman = () => {
       const owner = currentOwner();
-      if (!owner || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc)) return { action: 'deny' };
-      return openWindow(details);
-    });
+      return !!owner && !owner.isDestroyed() && owner.isFocused() && this.focusedFor(owner) === tabId;
+    };
+    wc.setWindowOpenHandler(this.buildWindowOpenHandler(wc, tabId, currentOwner, popupAuthorizations, openerIsHuman));
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
     // session/handlers the tab views use so nested popups behave too.
     wc.on('did-create-window', (popup, details) => {
-      const owner = currentOwner();
-      if (owner) this.configurePopupWindow(popup, details.url, currentOwner);
+      this.configurePopupWindow(popup, details.url, tabId, currentOwner, popupAuthorizations.shift() === true, openerIsHuman);
     });
 
     const sendState = () => {
@@ -1702,6 +1753,7 @@ export class BrowserTabViewManager {
       if (input.type !== 'mouseDown' && input.type !== 'rawKeyDown' && input.type !== 'keyDown') return;
       const now = Date.now();
       if (isRecentSyntheticInput(wc, now)) return;
+      markNativeUserGesture(wc, now);
       this.lastPageUserInputAt = now;
       if (now - lastUserInputAt < 1_000) return;
       lastUserInputAt = now;

@@ -120,6 +120,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/composables/TabAgentHeaderLifecycle.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupMenuActions.spec.ts',
     'pkg/sulla-desktop/composables/TabGroupPopoverBridge.spec.ts',
+    'pkg/sulla-desktop/pages/BrowserTabViewCreation.spec.ts',
     // Conversations Discover (S4)
     'pkg/sulla-desktop/pages/conversations/DiscoveryDirectoryModel.spec.ts',
     'pkg/sulla-desktop/pages/conversations/components/CreateConversationServerDialogDraft.spec.ts',

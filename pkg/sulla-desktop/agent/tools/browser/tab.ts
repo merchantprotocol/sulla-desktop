@@ -79,19 +79,19 @@ export class BrowserTabWorker extends BaseTool {
     const title = typeof input.title === 'string' && input.title.trim().length > 0 ? input.title.trim() : 'Website';
 
     const wantsActivation = input.active === true;
-    const active = wantsActivation && caller.canTakeForeground;
+    let actualAssetId = assetId;
     // Remember the tab as this caller's own: browser tools called without an
     // assetId act here, not on whatever the human has in front of them.
     try {
-      tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active, caller });
+      actualAssetId = tabRegistry.open({ assetId, url, title, origin: 'agent', owner: this.owner, viewport: input.viewport, active: false, caller }).assetId;
     } catch (error) {
       return { successBoolean: false, responseString: (error as Error).message };
     }
-    if (active) tabRegistry.requestActivation(assetId, caller);
-
-    const result = await this.readPageState(assetId, title, url, caller);
-    if (wantsActivation && !active && result.successBoolean) {
-      result.responseString = `Tab upserted in the background: active:true is only available to a top-level Desktop chat agent.\n\n${ result.responseString }`;
+    const result = await this.readPageState(actualAssetId, title, url, caller);
+    if (actualAssetId !== assetId && result.successBoolean) {
+      result.responseString = `The requested tab is currently being viewed by the human, so I left it unchanged and opened a new background tab (${ actualAssetId }) instead.\n\n${ result.responseString }`;
+    } else if (wantsActivation && result.successBoolean) {
+      result.responseString = `Opened in the background; the human can switch to it.\n\n${ result.responseString }`;
     }
     return result;
   }

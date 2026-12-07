@@ -86,7 +86,7 @@ beforeEach(() => {
   desktop.window = { webContents, focus: vi.fn(), show: vi.fn(), moveTop: vi.fn() };
 });
 
-describe('files/open from a caller without foreground authority', () => {
+describe('files/open from agents', () => {
   it('opens a hidden delegated job\'s Files tab in the background even when it asks for focus', async() => {
     // risk: focus theft — live acceptance saw a hidden job's files/open {placement:'tab', focus:true} switch the human to a Files tab.
     const result = await new FilesOpenProbe().run({ path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true }, hiddenDelegatedJob);
@@ -109,21 +109,22 @@ describe('files/open from a caller without foreground authority', () => {
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 
-  it('keeps focusing the Files tab for the human\'s own top-level chat agent', async() => {
-    await new FilesOpenProbe().run({ path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true }, topLevelChat);
+  it('keeps a top-level agent Files open in the background even when focus is requested', async() => {
+    const result = await new FilesOpenProbe().run({ path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true }, topLevelChat);
 
-    expect(openFilesCommands()[0].focus).toBe(true);
-    expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+    expect(openFilesCommands()[0]).toMatchObject({ focus: false, agentRequest: true });
+    expect(JSON.parse(result.responseString)).toMatchObject({ message: 'Opened in the background; the human can switch to it.' });
+    expect(desktop.window.focus).not.toHaveBeenCalled();
   });
-  it('still focuses the human\'s own open right after a background open of the same file in the same thread', async() => {
-    // risk: focus — the short retry cache must not replay a background result to a caller that may take the foreground.
+  it('deduplicates a repeated same-thread Files open because all agent requests have the same background policy', async() => {
     const recentOpens = new RecentFileOpenRegistry();
     const input = { path: '/mnt/sulla-files/Projects/demo/notes.md', placement: 'tab', focus: true };
     await new FilesOpenProbe(recentOpens).run(input, { threadId: 'chat-thread' });
     await new FilesOpenProbe(recentOpens).run(input, topLevelChat);
 
-    expect(openFilesCommands().map(command => command.focus)).toEqual([false, true]);
-    expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+    expect(openFilesCommands()).toHaveLength(1);
+    expect(openFilesCommands()[0]).toMatchObject({ focus: false, agentRequest: true });
+    expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 
   it('still deduplicates an identical repeated background open', async() => {
@@ -162,30 +163,29 @@ describe('files/open from a caller without foreground authority', () => {
   });
 });
 
-describe('secretary/start from a caller without foreground authority', () => {
-  it('refuses a hidden delegated job without opening a tab, starting the mic or focusing the window', async() => {
-    // risk: focus theft + privacy — a background job must not open Secretary Mode and start listening in front of the human.
+describe('secretary/start from agents', () => {
+  it('opens a hidden delegated job\'s Secretary tab in the background without starting the mic', async() => {
     const result = await new SecretaryProbe().run(hiddenDelegatedJob);
 
-    expect(result.successBoolean).toBe(false);
-    expect(result.responseString).toMatch(/delegated/i);
-    expect(agentCommands()).toEqual([]);
+    expect(result.successBoolean).toBe(true);
+    expect(result.responseString).toMatch(/opened in the background.*press START/i);
+    expect(agentCommands()).toEqual([{ command: 'open-tab', mode: 'secretary', background: true, agentRequest: true }]);
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 
   it('refuses a signed delegated worker even with a stale visible-chat flag', async() => {
     const result = await new SecretaryProbe().run({ threadId: 'worker-thread', desktopChatVisible: true }, signed('worker-thread', 'agent-job-child'));
 
-    expect(result.successBoolean).toBe(false);
-    expect(agentCommands()).toEqual([]);
+    expect(result.successBoolean).toBe(true);
+    expect(agentCommands()).toEqual([{ command: 'open-tab', mode: 'secretary', background: true, agentRequest: true }]);
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 
-  it('still starts Secretary Mode for the human\'s own top-level chat agent', async() => {
+  it('keeps a top-level Secretary request in the background until the human starts listening', async() => {
     const result = await new SecretaryProbe().run(topLevelChat);
 
     expect(result.successBoolean).toBe(true);
-    expect(agentCommands()).toEqual([{ command: 'start-secretary' }]);
-    expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+    expect(agentCommands()).toEqual([{ command: 'open-tab', mode: 'secretary', background: true, agentRequest: true }]);
+    expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 });

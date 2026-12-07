@@ -13,7 +13,6 @@ import { FilesOpenCallBudget } from './FilesOpenCallBudget';
 import { InlineFileReferenceMessageFactory } from './InlineFileReferenceMessage';
 import { recentFileOpenRegistry } from './RecentFileOpenRegistry';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import type { RecentFileOpenCoordinator } from './RecentFileOpenRegistry';
 import type { ChatPaneShowPort } from '@pkg/main/chatPane/ChatPaneContracts';
@@ -157,14 +156,12 @@ export class FilesOpenWorker extends FilesTool {
     console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } reason=${ decision.kind === 'inline' ? 'visible-desktop-chat' : decision.kind === 'pane' ? 'requested-pane' : decision.reason }`);
     if (decision.kind === 'reject') throw new Error(decision.message);
     const threadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
-    // Only the human's own top-level chat agent may bring the Files tab and
-    // window forward; every other caller opens it in the background. The
-    // effective focus is part of the retry key so a cached background open is
-    // never replayed to a caller that may take the foreground. Focus only
-    // applies to the Files tab route; inline and pane opens ignore it.
-    const focus = decision.kind === 'legacy-tab' && input.focus !== false && TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground;
-    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit', ...(decision.kind === 'legacy-tab' ? [focus] : [])]) : '';
-    return budget.run('waiting for the file open result', () => this.recentOpenRegistry.openOnce(key, () => this.present({ ...input, focus }, fileId, collectionId, resolvedPath, fileKind, decision, budget)));
+    // Agent tool calls never focus a window or select a mode, including calls
+    // from the top-level chat agent. The Files renderer creates a fresh
+    // background tab for agent requests rather than navigating a visible one.
+    const focus = false;
+    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit']) : '';
+    return budget.run('waiting for the file open result', () => this.recentOpenRegistry.openOnce(key, () => this.present({ ...input, focus, agentRequest: true }, fileId, collectionId, resolvedPath, fileKind, decision, budget)));
   }
 
   private async present(input:any, fileId:string, collectionId:string, resolvedPath:string, fileKind:'file' | 'folder', decision:Exclude<FileOpenRouteDecision, { kind:'reject' }>, budget:FilesOpenCallBudget):Promise<ToolResponse> {
@@ -192,13 +189,17 @@ export class FilesOpenWorker extends FilesTool {
       return { successBoolean: true, responseString: JSON.stringify({ opened: false, reason }) };
     }
     const result = await budget.run('waiting for the Desktop to acknowledge the Files tab', () => this.requestOpenResult(agentWindow, input, fileId, collectionId, resolvedPath, fileKind, budget));
-    if (input.focus) agentWindow.focus();
     const reason = decision.reason === 'requested-tab'
       ? (fileKind === 'folder' && input.placement !== 'tab' ? 'That folder was opened in the Files tab; inline cards are for files.' : undefined)
       : decision.reason === 'sub-agent'
         ? 'Inline cards only appear in a visible Desktop chat; this hidden sub-agent call was opened in the Files tab instead.'
         : 'Inline cards only appear in a visible Desktop chat; this call was opened in the Files tab instead.';
-    return { successBoolean: true, responseString: JSON.stringify({ ...result, ...(reason ? { reason } : {}) }) };
+    const response = {
+      ...result,
+      ...(reason ? { reason } : {}),
+      ...(input.agentRequest === true && result.opened ? { message: 'Opened in the background; the human can switch to it.' } : {}),
+    };
+    return { successBoolean: true, responseString: JSON.stringify(response) };
   }
 
   /** Pane route: main delivers to the owning chat if it is open; nothing is focused or opened otherwise. */
@@ -275,7 +276,7 @@ export class FilesOpenWorker extends FilesTool {
         try {
           const requestedMode = input.mode ?? 'edit';
           const mode = fileKind === 'file' ? this.openDestinationRouter.resolve(resolvedPath, requestedMode).mode : requestedMode;
-          agentWindow.webContents.send('agent-command', { command: 'open-files-item', requestId, fileId, path: resolvedPath, collectionId, kind: fileKind, mode, focus: input.focus !== false });
+          agentWindow.webContents.send('agent-command', { command: 'open-files-item', requestId, fileId, path: resolvedPath, collectionId, kind: fileKind, mode, focus: false, agentRequest: true });
         } catch (error) {
           finish(undefined, error instanceof Error ? error : new Error(String(error)));
         }

@@ -894,9 +894,9 @@ export async function openWorkspaceTab(request: WorkspaceTabRequest): Promise<vo
 }
 
 /** Open one durable Paper tab per Files identity and focus it. */
-export function openDocumentTab(documentFile: { fileId: string; path: string; collectionId?: string }, focus = true): BrowserTab {
+export function openDocumentTab(documentFile: { fileId: string; path: string; collectionId?: string }, focus = true, forceNewBackground = false): BrowserTab {
   const { createTab } = useBrowserTabs();
-  const existing = tabs.find(tab => tab.mode === 'paper' && tab.documentFile?.fileId === documentFile.fileId);
+  const existing = forceNewBackground ? undefined : tabs.find(tab => tab.mode === 'paper' && tab.documentFile?.fileId === documentFile.fileId);
   const tab = existing ?? createTab('about:blank', {
     mode: 'paper',
     title: documentFile.path.split('/').at(-1) || 'Paper',

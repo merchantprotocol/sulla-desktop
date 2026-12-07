@@ -66,6 +66,8 @@ export class TabRegistry {
   private readonly callerTabs = new Map<string, string>();
   /** assetId -> every TabCaller.key that opened or navigated that tab while it has been open. */
   private readonly tabOpeners = new Map<string, Set<string>>();
+  /** Preserve upsert identity when the requested tab is protected by a human selection. */
+  private readonly backgroundCopies = new Map<string, string>();
 
   constructor(private readonly accessPolicy: TabAccessPolicy = new TabAccessPolicy()) {}
 
@@ -93,11 +95,11 @@ export class TabRegistry {
   }
 
   private wouldDisplaceSelection(assetId: string, caller?: TabCaller): boolean {
-    if (!caller || caller.canTakeForeground) return false;
-    if (this.activeAssetId === assetId) return true;
+    // Trusted UI callers may intentionally navigate or close the selected tab.
+    if (!caller) return false;
     const manager = BrowserTabViewManager.getInstance();
     const owner = manager.getOwnerWindow(assetId);
-    return !!owner && manager.getFocusedTab(owner) === assetId;
+    return !!owner && !owner.isDestroyed() && owner.isFocused?.() === true && manager.getFocusedTab(owner) === assetId;
   }
 
   /** Plan safe evictions before creating a tab so a refused open has no side effects. */
@@ -168,23 +170,37 @@ export class TabRegistry {
     if (this.sameOwner(reserved, owner)) this.owners.delete(assetId);
   }
 
-  /**
-   * Open or update a tab. Re-entrant: same assetId + URL is a no-op.
-   * `active: false` opens or navigates the tab in the background: the
-   * current active tab is left untouched. User opens remain active by
-   * default; agent opens require explicit intent and foreground authority.
-   * `caller` remembers the tab as that
-   * caller's own, so its later tool calls without an assetId land here.
-   */
+  /** Upsert by assetId; keep agent opens background and scope omitted-asset tools to their caller. */
   open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller }): TabRecord {
     const trusted = !input.caller && !input.owner;
-    const activate = trusted ? input.active !== false : input.active === true && input.caller?.canTakeForeground === true;
+    const activate = trusted && input.active !== false;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError();
     }
 
     const existing = this.records.get(input.assetId);
+    if (existing && !trusted && this.wouldDisplaceSelection(input.assetId, input.caller)) {
+      // A selected user tab is only an ID collision; selected agent tabs keep access checks.
+      if (!input.caller) throw new Error(TabAccessPolicy.refusalMessage);
+      if (existing.origin === 'agent') {
+        this.accessPolicy.assertCanAccess(existing, input.caller, this.tabOpeners.get(existing.assetId) ?? new Set<string>());
+        if (!this.sameOwner(existing.owner, input.owner)) throw this.ownershipError();
+      }
+      const callerKey = input.caller?.key ?? (input.owner ? `${ input.owner.kind }:${ input.owner.sessionId }` : undefined);
+      const alias = callerKey ? `${ callerKey }\0${ input.assetId }` : undefined;
+      const previousCopyId = alias ? this.backgroundCopies.get(alias) : undefined;
+      const previousCopy = previousCopyId ? this.records.get(previousCopyId) : undefined;
+      const reusable = !!input.caller && !!previousCopy && !this.wouldDisplaceSelection(previousCopy.assetId, input.caller) &&
+        this.accessPolicy.canAccess(previousCopy, input.caller, this.tabOpeners.get(previousCopy.assetId) ?? new Set<string>());
+      let replacementId = reusable ? previousCopy!.assetId : `${ input.assetId }-agent-background`;
+      let suffix = 2;
+      while (this.records.has(replacementId) && !(reusable && replacementId === previousCopyId)) {
+        replacementId = `${ input.assetId }-agent-background-${ suffix++ }`;
+      }
+      if (alias) this.backgroundCopies.set(alias, replacementId);
+      return this.open({ ...input, assetId: replacementId, active: false });
+    }
     if (existing) {
       if (input.caller) {
         this.accessPolicy.assertCanAccess(existing, input.caller, this.tabOpeners.get(input.assetId) ?? new Set<string>());
@@ -246,19 +262,6 @@ export class TabRegistry {
     return record;
   }
 
-  /** Route explicit activation through the owning shell, never native focus gates. */
-  requestActivation(assetId: string, caller: TabCaller): void {
-    const record = this.records.get(assetId);
-    if (!record) return;
-    this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
-    if (!caller.canTakeForeground) return;
-    const window = BrowserTabViewManager.getInstance().getOwnerWindow(assetId);
-    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
-    // Carry the record with the request: the coalesced tabs:change broadcast
-    // may not have run yet, so the renderer must mirror before navigating.
-    window.webContents.send('tabs:request-activation', { ...record });
-  }
-
   close(assetId: string, caller?: TabCaller): boolean {
     const record = this.records.get(assetId);
     if (!record) return false;
@@ -272,6 +275,9 @@ export class TabRegistry {
     this.tabOpeners.delete(assetId);
     for (const [key, remembered] of this.callerTabs) {
       if (remembered === assetId) this.callerTabs.delete(key);
+    }
+    for (const [key, copyId] of this.backgroundCopies) {
+      if (copyId === assetId || key.endsWith(`\0${ assetId }`)) this.backgroundCopies.delete(key);
     }
     if (this.activeAssetId === assetId) {
       // Hand the human's screen back to their own most recent tab; a
@@ -346,7 +352,7 @@ export class TabRegistry {
     if (!record) return;
     if (caller) {
       this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
-      if (!caller.canTakeForeground) return;
+      return;
     }
     this.activeAssetId = assetId;
     record.lastAccessedAt = Date.now();
