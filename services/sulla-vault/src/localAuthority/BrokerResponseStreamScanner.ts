@@ -21,6 +21,8 @@ export interface BrokerResponseStreamScanOptions {
   maxBytes: number;
   /** Whole-body inspectors may impose a smaller cap than the streaming response limit. */
   maxBufferedBytes?: number;
+  /** Reports cumulative raw upstream bytes without retaining or exposing response contents. */
+  onBytesSeen?(bytes: number): void;
   /** Lets whole-body inspectors reserve for each raw chunk before they retain it. */
   onBufferedBytes?(bytesBuffered: number): void;
   /** Delay response headers until a whole-body inspector has approved its bounded output. */
@@ -60,6 +62,7 @@ export class BrokerResponseStreamScanner {
       highWaterMark: 16 * 1024,
       write: (chunk: Buffer, _encoding, callback) => {
         receivedBytes += chunk.byteLength;
+        options.onBytesSeen?.(receivedBytes);
         if (receivedBytes > options.maxBytes) {
           callback(new LocalVaultError('response_too_large', 502, 'Broker stream exceeded the size limit'));
           return;

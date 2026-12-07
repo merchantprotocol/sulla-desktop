@@ -38,6 +38,8 @@ export type LocalVaultErrorCode =
 export interface LocalVaultErrorResponse {
   error:   LocalVaultErrorCode | string;
   message: string;
+  /** Non-retryable provider-response error type understood by Claude Code. */
+  type?: string;
   /** Present only for approval_required; contains no secret or credential ref. */
   operationId?: string;
   /** Clerk-only safe display context; contains neither a credential nor request body. */

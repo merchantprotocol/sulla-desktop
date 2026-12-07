@@ -52,7 +52,7 @@ export class CredentialByteStreamGuard implements CredentialResponseChunkGuard {
   private assertNoEcho(value: Buffer): void {
     if (this.variants.some(variant => value.includes(variant))) {
       this.pending = Buffer.alloc(0);
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential', undefined, undefined, 'credential_echo');
     }
   }
 }

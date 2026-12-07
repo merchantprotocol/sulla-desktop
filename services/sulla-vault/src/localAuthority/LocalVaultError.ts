@@ -27,6 +27,8 @@ export class LocalVaultError extends Error {
       changes: Record<string, string>;
     },
     public readonly retryAfterSeconds?: number,
+    /** Stable validator/check identifier; never includes response or credential content. */
+    public readonly checkName?: string,
   ) {
     super(message);
     this.name = 'LocalVaultError';

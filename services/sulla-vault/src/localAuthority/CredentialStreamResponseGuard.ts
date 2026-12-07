@@ -38,10 +38,10 @@ export class CredentialStreamResponseGuard {
 
   push(chunk: Buffer): Buffer[] {
     this.inspectedBytes += chunk.byteLength;
-    if (this.inspectedBytes > this.maxBytes) throw this.unsupported('Credential-bearing response exceeded the inspection bound');
+    if (this.inspectedBytes > this.maxBytes) throw this.unsupported('Credential-bearing response exceeded the inspection bound', 'response_size_limit');
     if (this.format === 'json') {
       if (!this.jsonBuffer || this.jsonLength + chunk.byteLength > this.jsonBuffer.byteLength) {
-        throw this.unsupported('Credential-bearing response exceeded the inspection bound');
+        throw this.unsupported('Credential-bearing response exceeded the inspection bound', 'json_buffer_limit');
       }
       chunk.copy(this.jsonBuffer, this.jsonLength);
       this.jsonLength += chunk.byteLength;
@@ -49,13 +49,13 @@ export class CredentialStreamResponseGuard {
     }
     let decoded: string;
     try { decoded = this.decoder.decode(chunk, { stream: true }); }
-    catch { throw this.unsupported('Credential-bearing response is not valid UTF-8'); }
+    catch { throw this.unsupported('Credential-bearing response is not valid UTF-8', 'invalid_utf8_chunk'); }
     if (!decoded) return [];
     if (this.format === 'text') return this.scan(decoded);
     this.pendingFrame += decoded;
     const output = this.format === 'ndjson' ? this.consumeNdjson(false) : this.consumeEventStream(false);
     if (Buffer.byteLength(this.pendingFrame, 'utf8') > this.maxFrameBytes) {
-      throw this.unsupported('Credential-bearing response frame exceeded the inspection bound');
+      throw this.unsupported('Credential-bearing response frame exceeded the inspection bound', 'frame_size_limit');
     }
     return output;
   }
@@ -64,19 +64,19 @@ export class CredentialStreamResponseGuard {
     if (this.format === 'json') {
       let raw: string;
       try { raw = this.decoder.decode(this.jsonBuffer?.subarray(0, this.jsonLength)); }
-      catch { this.releaseJsonBuffer(); throw this.unsupported('Credential-bearing response is not valid UTF-8'); }
+      catch { this.releaseJsonBuffer(); throw this.unsupported('Credential-bearing response is not valid UTF-8', 'invalid_utf8_body'); }
       this.releaseJsonBuffer();
       if (!raw) return [];
       let scrubbed: string;
       try { scrubbed = BrokerCredentialFields.scrubJsonResponse(raw, this.secrets, this.maxBytes); }
-      catch { throw this.unsupported('Credential-bearing JSON response could not be inspected safely'); }
+      catch { throw this.unsupported('Credential-bearing JSON response could not be inspected safely', 'json_response_inspection'); }
       // The complete bounded body is decoded and scrubbed once, so chunk boundaries are immaterial.
       // BrokerResponseStreamScanner relays this approved buffer directly without retaining a second copy.
       return [Buffer.from(scrubbed, 'utf8')];
     }
     let finalText: string;
     try { finalText = this.decoder.decode(); }
-    catch { throw this.unsupported('Credential-bearing response ended with invalid UTF-8'); }
+    catch { throw this.unsupported('Credential-bearing response ended with invalid UTF-8', 'invalid_utf8_body'); }
     if (this.format === 'text') return [...this.scan(finalText), ...this.flushMatcher()];
     this.pendingFrame += finalText;
     const frames = this.format === 'ndjson' ? this.consumeNdjson(true) : this.consumeEventStream(true);
@@ -100,10 +100,10 @@ export class CredentialStreamResponseGuard {
 
   private scanJsonLine(line: string, ending: string): Buffer[] {
     if (!line.trim()) return this.emitFrame(`${ line }${ ending }`);
-    if (Buffer.byteLength(line, 'utf8') > this.maxFrameBytes) throw this.unsupported('Credential-bearing JSON frame exceeded the inspection bound');
+    if (Buffer.byteLength(line, 'utf8') > this.maxFrameBytes) throw this.unsupported('Credential-bearing JSON frame exceeded the inspection bound', 'json_frame_size_limit');
     let safe: string;
     try { safe = BrokerCredentialFields.scrubJsonResponse(line, this.secrets, this.maxFrameBytes); }
-    catch { throw this.unsupported('Credential-bearing JSON frame could not be inspected safely'); }
+    catch { throw this.unsupported('Credential-bearing JSON frame could not be inspected safely', 'json_frame_inspection'); }
     return this.emitFrame(`${ safe }${ ending }`);
   }
 
@@ -118,7 +118,7 @@ export class CredentialStreamResponseGuard {
       output.push(...this.scanEventFrame(frame, ending));
     }
     if (Buffer.byteLength(this.pendingFrame, 'utf8') > this.maxFrameBytes) {
-      throw this.unsupported('Credential-bearing event frame exceeded the inspection bound');
+      throw this.unsupported('Credential-bearing event frame exceeded the inspection bound', 'event_frame_size_limit');
     }
     if (final && this.pendingFrame.length) {
       output.push(...this.scanEventFrame(this.pendingFrame, '\n\n'));
@@ -128,7 +128,7 @@ export class CredentialStreamResponseGuard {
   }
 
   private scanEventFrame(frame: string, ending: string): Buffer[] {
-    if (Buffer.byteLength(frame, 'utf8') > this.maxFrameBytes) throw this.unsupported('Credential-bearing event frame exceeded the inspection bound');
+    if (Buffer.byteLength(frame, 'utf8') > this.maxFrameBytes) throw this.unsupported('Credential-bearing event frame exceeded the inspection bound', 'event_frame_size_limit');
     const lines = frame.split(/\r?\n/);
     const dataValues: string[] = [];
     for (const line of lines) {
@@ -141,10 +141,10 @@ export class CredentialStreamResponseGuard {
       if (data === '[DONE]') safeData = data;
       else if (BrokerCredentialFields.looksLikeJsonResponse(data)) {
         try { safeData = BrokerCredentialFields.scrubJsonResponse(data, this.secrets, this.maxFrameBytes); }
-        catch { throw this.unsupported('Credential-bearing event JSON could not be inspected safely'); }
+        catch { throw this.unsupported('Credential-bearing event JSON could not be inspected safely', 'event_json_inspection'); }
       } else {
         if (BrokerCredentialFields.hasUnsupportedTextEncoding(data)) {
-          throw this.unsupported('Credential-bearing event uses an unsupported text escape');
+          throw this.unsupported('Credential-bearing event uses an unsupported text escape', 'unsupported_text_encoding');
         }
         safeData = BrokerCredentialFields.redact(data, [...this.secrets]);
       }
@@ -160,7 +160,7 @@ export class CredentialStreamResponseGuard {
         safeLines.push(...(safeData ?? '').split('\n').map((part, index) => `data:${ index === 0 ? ' ' : '' }${ part }`));
       } else {
         if (BrokerCredentialFields.hasUnsupportedTextEncoding(line)) {
-          throw this.unsupported('Credential-bearing event uses an unsupported text escape');
+          throw this.unsupported('Credential-bearing event uses an unsupported text escape', 'unsupported_text_encoding');
         }
         safeLines.push(BrokerCredentialFields.redact(line, [...this.secrets]));
       }
@@ -178,7 +178,7 @@ export class CredentialStreamResponseGuard {
 
   private scan(value: string, rejectUnsupportedEncoding = true): Buffer[] {
     if (rejectUnsupportedEncoding && BrokerCredentialFields.hasUnsupportedTextEncoding(value)) {
-      throw this.unsupported('Credential-bearing text uses an unsupported escape representation');
+      throw this.unsupported('Credential-bearing text uses an unsupported escape representation', 'unsupported_text_encoding');
     }
     const safe = this.matcher?.push(value, rejectUnsupportedEncoding) ?? '';
     return safe ? [Buffer.from(safe, 'utf8')] : [];
@@ -199,7 +199,7 @@ export class CredentialStreamResponseGuard {
     // Line-break-bearing credentials need the rolling cross-frame matcher (and its holdback).
     if (this.matcher) return this.scan(value, false);
     if (this.variants.some(variant => value.includes(variant))) {
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential', undefined, undefined, 'credential_echo');
     }
     return value ? [Buffer.from(value, 'utf8')] : [];
   }
@@ -209,8 +209,8 @@ export class CredentialStreamResponseGuard {
     this.jsonLength = 0;
   }
 
-  private unsupported(message: string): LocalVaultError {
-    return new LocalVaultError('invalid_upstream_response', 502, message, 'response_uninspectable');
+  private unsupported(message: string, checkName: string): LocalVaultError {
+    return new LocalVaultError('invalid_upstream_response', 502, message, 'response_uninspectable', undefined, undefined, checkName);
   }
 }
 
@@ -229,12 +229,12 @@ class CredentialTextMatcher {
     const combined = this.pending + value;
     if (rejectUnsupportedEncoding && BrokerCredentialFields.hasUnsupportedTextEncoding(combined)) {
       this.pending = '';
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing text uses an unsupported escape representation', 'response_uninspectable');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing text uses an unsupported escape representation', 'response_uninspectable', undefined, undefined, 'unsupported_text_encoding');
     }
     const match = this.firstMatch(combined);
     if (match >= 0) {
       this.pending = '';
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential', undefined, undefined, 'credential_echo');
     }
     // Raw text keeps a fixed look-behind so escape sequences split across chunks stay visible to the
     // encoding check. Already-inspected frames only hold the suffix that could still begin a variant.
@@ -249,7 +249,7 @@ class CredentialTextMatcher {
   finish(): string {
     if (this.firstMatch(this.pending) >= 0) {
       this.pending = '';
-      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential');
+      throw new LocalVaultError('invalid_upstream_response', 502, 'Upstream response echoed a credential', 'upstream_echoed_credential', undefined, undefined, 'credential_echo');
     }
     const safe = this.pending;
     this.pending = '';

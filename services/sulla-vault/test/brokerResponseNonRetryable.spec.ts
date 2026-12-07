@@ -110,19 +110,18 @@ describe('Vault response inspection rejections', () => {
 
     const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
     const body = JSON.parse(response.body) as {
-      type?: string; error?: { type?: string; message?: string }; code?: string; reason?: string; retryable?: boolean;
+      type?: string; error?: string; message?: string; reason?: string; retryable?: boolean;
     };
 
     expect(response.status).toBe(502);
     expect(response.headers['x-should-retry']).toBe('false');
     expect(body).toMatchObject({
-      type: 'error',
-      error: { type: 'invalid_request_error' },
-      code: 'invalid_upstream_response',
+      type: 'invalid_request_error',
+      error: 'invalid_upstream_response',
       reason: 'response_uninspectable',
       retryable: false,
     });
-    expect(body.error?.message).toMatch(/vault.*blocked.*safely/i);
+    expect(body.message).toMatch(/vault.*blocked.*safely/i);
     expect(JSON.stringify(body)).not.toContain(TEST_CREDENTIAL);
     expect(JSON.stringify(body)).not.toContain(PRIVATE_UPSTREAM_MARKER);
 
