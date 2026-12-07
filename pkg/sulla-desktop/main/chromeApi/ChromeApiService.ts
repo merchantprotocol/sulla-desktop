@@ -550,6 +550,8 @@ export class ChromeApiService implements ChromeApi {
           hiddenView.webContents.loadURL(props.url).catch((err) => {
             console.error(`[ChromeApi] Hidden tab navigate failed tabId=${ tabId }:`, err);
           });
+        } else if (caller && tabRegistry.get(tabId)) {
+          tabRegistry.updateAgentUrl(tabId, props.url, caller);
         } else {
           this.tabViewManager.navigateTo(tabId, props.url);
         }
@@ -574,7 +576,7 @@ export class ChromeApiService implements ChromeApi {
       const tab = await this.buildTabInfo(tabId, caller);
 
       if (tab) {
-        this.tabUpdatedEvent.emit(tabId, { url: props.url, status: tab.status }, tab);
+        this.tabUpdatedEvent.emit(tabId, { url: tab.url, status: tab.status }, tab);
       }
 
       return tab;

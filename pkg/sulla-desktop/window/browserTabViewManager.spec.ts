@@ -759,7 +759,7 @@ describe('foreground authority for visible browser tabs', () => {
       const setWindowOpenHandler = vi.fn<(handler: (details: Electron.HandlerDetails) => Electron.WindowOpenHandlerResponse) => void>();
       const webContents = {
         ...edge.contents, session: browserSession, ipc: new EventEmitter(), setWindowOpenHandler,
-        loadURL: async() => {}, getTitle: () => '', isLoading: () => false,
+        loadURL: vi.fn(async() => {}), getTitle: () => '', isLoading: () => false,
       } as unknown as Electron.WebContents;
       vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
       return { webContents, emitInput: (input: Electron.InputEvent) => edge.emit('input-event', {}, input), openPage: (url: string) => setWindowOpenHandler.mock.calls[0][0]({
@@ -836,7 +836,7 @@ describe('foreground authority for visible browser tabs', () => {
       expect(tabRegistry.getActiveAssetId()).toBe(human.id);
       expect(manager.getFocusedTab(owner)).toBe(human.id);
 
-      nextView();
+      const agentPage = nextView();
       const agent = await chrome.tabs.create({ url: 'https://agent.test', active: true }, background);
       expect(agent.active).toBe(false);
       expect(tabRegistry.getActiveAssetId()).toBe(human.id);
@@ -854,6 +854,15 @@ describe('foreground authority for visible browser tabs', () => {
       await chrome.tabs.update(agent.id, { active: false }, background);
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
       expect(manager.getFocusedTab(owner)).toBe(agent.id);
+
+      vi.mocked(agentPage.webContents.loadURL).mockClear();
+      await chrome.tabs.update(agent.id, { url: 'https://agent-next.test' }, background);
+      expect(tabRegistry.get(agent.id)).toMatchObject({ url: 'https://agent.test', suggestedUrl: 'https://agent-next.test', agentSuggestion: true });
+      expect(agentPage.webContents.loadURL).not.toHaveBeenCalled();
+
+      await chrome.tabs.update(agent.id, { active: true });
+      expect(agentPage.webContents.loadURL).toHaveBeenCalledWith('https://agent-next.test');
+      expect(tabRegistry.get(agent.id)).toMatchObject({ url: 'https://agent-next.test', agentSuggestion: false });
 
       await chrome.tabs.update(human.id, { active: true });
       const foreground = new TabCaller(background.threadId, undefined, true);

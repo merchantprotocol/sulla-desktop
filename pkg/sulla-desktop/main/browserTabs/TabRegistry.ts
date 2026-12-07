@@ -36,6 +36,9 @@ export interface TabRecord {
   origin:         'user' | 'agent';
   /** Agent requested a human click; cleared on selection. */
   agentSuggestion?: boolean;
+  /** Agent-requested navigation held until the human selects this tab. */
+  suggestedUrl?: string;
+  suggestedTitle?: string;
   /** Scheduled-graph session that exclusively owns this tab, when applicable. */
   owner?:         TabOwner;
   /** ms since epoch — used only for sorting display. No eviction, no idle sweep. */
@@ -96,6 +99,10 @@ export class TabRegistry {
 
   private wouldDisplaceSelection(assetId: string, caller?: TabCaller): boolean {
     if (!caller) return false;
+    return this.isHumanVisible(assetId);
+  }
+
+  private isHumanVisible(assetId: string): boolean {
     if (this.activeAssetId === assetId) return true;
     const manager = BrowserTabViewManager.getInstance();
     const owner = manager.getOwnerWindow(assetId);
@@ -133,6 +140,37 @@ export class TabRegistry {
 
   private ownershipError(): Error {
     return new Error(TabAccessPolicy.refusalMessage);
+  }
+
+  private navigateRecord(record: TabRecord, url: string, title?: string): void {
+    const changedUrl = record.url !== url;
+    record.url = url;
+    record.title = title ?? record.title;
+    delete record.suggestedUrl;
+    delete record.suggestedTitle;
+    if (!changedUrl) return;
+    const manager = BrowserTabViewManager.getInstance();
+    manager.wakeView(record.assetId);
+    manager.getWebContents(record.assetId)?.loadURL(url).catch(() => {});
+  }
+
+  private updateAgentNavigation(record: TabRecord, url: string, title?: string): void {
+    if (record.url !== url && this.isHumanVisible(record.assetId)) {
+      record.suggestedUrl = url;
+      if (title !== undefined) record.suggestedTitle = title;
+      record.agentSuggestion = true;
+      return;
+    }
+    this.navigateRecord(record, url, title);
+  }
+
+  /** Agent navigation may update a parked tab immediately, but a human-visible tab requires acceptance. */
+  updateAgentUrl(assetId: string, url: string, caller: TabCaller): void {
+    const record = this.records.get(assetId);
+    this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
+    this.updateAgentNavigation(record!, url);
+    record!.lastAccessedAt = Date.now();
+    this.notify();
   }
 
   /**
@@ -199,11 +237,20 @@ export class TabRegistry {
       }
       if (input.viewport !== undefined) BrowserTabViewManager.getInstance().setAgentViewport(input.assetId, input.viewport);
       const sameUrl = existing.url === input.url;
-      existing.title = input.title ?? existing.title;
-      existing.url = input.url;
+      const deferNavigation = isAgentRequest && !sameUrl && this.isHumanVisible(input.assetId);
+      if (deferNavigation) {
+        existing.suggestedUrl = input.url;
+        existing.suggestedTitle = input.title;
+        existing.agentSuggestion = true;
+      } else {
+        existing.title = input.title ?? existing.title;
+        existing.url = input.url;
+        delete existing.suggestedUrl;
+        delete existing.suggestedTitle;
+      }
       existing.lastAccessedAt = Date.now();
       if (agentSuggestion) existing.agentSuggestion = true;
-      if (!sameUrl) {
+      if (!sameUrl && !deferNavigation) {
         // Navigate the existing tab.
         const manager = BrowserTabViewManager.getInstance();
         manager.wakeView(input.assetId);
@@ -356,6 +403,7 @@ export class TabRegistry {
       return;
     }
     this.activeAssetId = assetId;
+    if (record.suggestedUrl) this.navigateRecord(record, record.suggestedUrl, record.suggestedTitle);
     record.agentSuggestion = false;
     record.lastAccessedAt = Date.now();
     this.notify();
