@@ -22,6 +22,7 @@ import { TranscriptReporting } from '@pkg/pages/chat/components/transcript/toolG
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import type { Message } from '@pkg/pages/chat/models/Message';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
+import { VoiceTranscriptTagger } from '@pkg/pages/chat/services/VoiceTranscriptTagger';
 import { createMessageDispatcher } from '../../../database/models/MessageDispatcher';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
@@ -137,6 +138,7 @@ class TranscriptFixture {
     lastMappedHash: new Map(),
     lastRawSignature: new Map(),
     persistentArtifacts: new Set(),
+    voiceTranscriptTagger: new VoiceTranscriptTagger(),
   }) as PersonaAdapter & { syncMessages(): void };
   readonly reporting = new TranscriptReporting();
   readonly emitted: Record<string, unknown>[] = [];
@@ -156,6 +158,13 @@ class TranscriptFixture {
   emit(data: Record<string, unknown>): void {
     this.emitted.push({ ...data });
     this.dispatcher.dispatch(this.context as any, 'fixture-agent', 'fixture-thread', { type: 'assistant_message', data } as any);
+    this.adapter.syncMessages();
+  }
+
+  startTurn(id = 'fixture-user-turn'): void {
+    this.context.messages.push({
+      id, channelId: 'fixture-agent', threadId: 'fixture-thread', role: 'user', kind: 'text', content: 'Please check this.',
+    });
     this.adapter.syncMessages();
   }
 
@@ -250,6 +259,12 @@ class TranscriptFixture {
 
   replyTexts(): string[] {
     return this.chat.messages.value.filter((message): message is Extract<Message, { kind: 'sulla' }> => message.kind === 'sulla').map(message => message.text);
+  }
+
+  displayedAssistantText(): string[] {
+    return this.chat.messages.value
+      .filter((message): message is Extract<Message, { kind: 'sulla' | 'streaming' }> => message.kind === 'sulla' || message.kind === 'streaming')
+      .map(message => message.text);
   }
 
   expectVisibleReplies(expected: string[]): void {
@@ -1245,6 +1260,75 @@ it('dispatches one final reply when a provider returns text without streaming to
   expect(detailedReplies).toEqual([finalReply]);
   expect(fixture.emitted.filter(message => message.kind === 'text').map(message => message.content)).toEqual([finalReply]);
   expect(fixture.lastStateMessages.filter(message => message.role === 'assistant').map(message => message.content)).toEqual([finalReply]);
+});
+
+// risk: user-facing accuracy — a standalone final may be a second provider call in the same human turn,
+// and must not repeat narration already shown in live segments.
+it.each([
+  {
+    scenario: 'a final summary repeats multiple narration segments',
+    segments: ['I checked the config.', 'The validation passed.'],
+    summary: 'Summary: the configuration is valid and the deployment can proceed without additional changes.',
+  },
+  {
+    scenario: 'the final answer is much longer than its streamed prefix',
+    segments: ['Run:'],
+    summary: 'The install command completed successfully, all tests passed, and the generated report is ready to review.',
+  },
+])('shows same-turn streamed text once when $scenario', ({ segments, summary }) => {
+  const fixture = new TranscriptFixture();
+  fixture.startTurn();
+  const replyStreamId = 'provider-call';
+  segments.forEach((content, replySegment) => {
+    fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId, replySegment });
+    fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replySegment, replyDisposition: 'interim' });
+  });
+  const final = `${ segments.join('\n\n') }\n\n${ summary }`;
+
+  fixture.emit({ content: final, role: 'assistant', kind: 'text', standaloneReply: true });
+
+  expect(fixture.displayedAssistantText().join('\n\n')).toBe(final);
+});
+
+// risk: user-facing accuracy — duplicate adjacent narration bubbles from one turn should appear once.
+it('shows an identical back-to-back streamed narration segment only once', () => {
+  const fixture = new TranscriptFixture();
+  fixture.startTurn();
+  const content = 'I am checking the logs now.';
+  fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 0 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0 });
+  fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 1 });
+
+  expect(fixture.displayedAssistantText()).toEqual([content]);
+});
+
+// risk: user-facing accuracy — turn-local prefix reconciliation must not drop a different final message.
+it('keeps a distinct final message beside same-turn narration', () => {
+  const fixture = new TranscriptFixture();
+  fixture.startTurn();
+  const narration = 'I am checking the logs now.';
+  const final = 'The logs show the job failed because the config is missing.';
+  fixture.emit({ content: narration, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 0 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0 });
+
+  fixture.emit({ content: final, role: 'assistant', kind: 'text', standaloneReply: true });
+
+  expect(fixture.displayedAssistantText()).toEqual([narration, final]);
+});
+
+// risk: user-facing accuracy — deterministic reconciliation must keep the existing protocol-wrapper stripping.
+it('strips AGENT_DONE around a final that extends streamed text', () => {
+  const fixture = new TranscriptFixture();
+  fixture.startTurn();
+  const prefix = 'The fix is complete.';
+  const final = `${ prefix } The targeted checks passed.`;
+  fixture.emit({ content: prefix, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 0 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0 });
+
+  fixture.emit({ content: `<AGENT_DONE>${ final }</AGENT_DONE>`, role: 'assistant', kind: 'text', standaloneReply: true });
+
+  expect(fixture.displayedAssistantText().join(' ')).toBe(final);
+  expect(fixture.displayedAssistantText().join(' ')).not.toContain('<AGENT_DONE>');
 });
 
 // risk: data accuracy — text from a fresh call must not be reconciled with earlier calls' sealed streams.
