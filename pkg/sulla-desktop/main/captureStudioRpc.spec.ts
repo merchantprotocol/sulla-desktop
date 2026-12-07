@@ -1,3 +1,8 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { openCaptureStudio } = vi.hoisted(() => ({ openCaptureStudio: vi.fn() }));
