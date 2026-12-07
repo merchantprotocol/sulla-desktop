@@ -154,7 +154,7 @@ describe('Vault credential response streaming', () => {
     expect(String(warnings.mock.calls[0][0])).not.toContain(prepared.secrets[0]);
   });
 
-  it('destroys an SSE response promptly when a complete frame cannot be inspected', async() => {
+  it('finishes an SSE response promptly with a parsed terminal error when a frame cannot be inspected', async() => {
     const upstream = await listen((_request, response) => {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.end('data: {"delta":}\n\n');
@@ -163,14 +163,28 @@ describe('Vault credential response streaming', () => {
     const { sender, prepared, input } = senderFor(upstream.port);
     const sink = new RecordingSink();
     const send = sender.sendStream(prepared, input, sink, new CallTimeline('synthetic-call-id', true, undefined, new VaultCallMetrics(), () => {}));
-    await expect(Promise.race([
-      send,
-      new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('mid-stream inspection failure did not settle')), 1_000)),
-    ])).resolves.toBeUndefined();
+    const result = await Promise.race([
+      send.then(() => ({ kind: 'resolved' as const }), error => ({ kind: 'rejected' as const, error })),
+      new Promise<{ kind: 'timed_out' }>(resolve => setTimeout(() => resolve({ kind: 'timed_out' }), 1_000)),
+    ]);
 
+    expect(result).toMatchObject({ kind: 'rejected', error: { code: 'invalid_upstream_response', status: 502 } });
     expect(sink.statuses).toEqual([200]);
-    expect(sink.destroyedWith).toMatchObject({ code: 'invalid_upstream_response', status: 502 });
-    expect(sink.ended).toBe(false);
+    const terminalFrames = sink.body.split(/\r?\n\r?\n/).filter(frame => frame.trim()).map(frame => {
+      const lines = frame.split(/\r?\n/);
+      return {
+        event: lines.find(line => line.startsWith('event:'))?.slice(6).trim(),
+        data: JSON.parse(lines.filter(line => line.startsWith('data:'))
+          .map(line => line.slice(5).replace(/^ /, '')).join('\n')) as unknown,
+      };
+    });
+    expect(terminalFrames).toHaveLength(1);
+    expect(terminalFrames[0]).toMatchObject({
+      event: 'error',
+      data: { type: 'error', error: { type: 'invalid_request_error' }, retryable: false },
+    });
+    expect(sink.ended).toBe(true);
+    expect(sink.destroyedWith).toBeUndefined();
   });
 
   it('forwards each complete inspected SSE frame before a delayed later frame arrives', async() => {
