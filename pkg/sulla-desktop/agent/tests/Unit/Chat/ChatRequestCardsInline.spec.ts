@@ -264,6 +264,22 @@ describe('requests answered from their chat cards', () => {
     expect(controller.send).not.toHaveBeenCalled();
   });
 
+  it('submits a typed answer note from the inline card control', async() => {
+    // risk: inline typed feedback is lost or sent under a shape the decision service rejects.
+    const { transcript } = fixture();
+    await flushPromises();
+    const note = 'I checked the preview and it looks good.';
+    const choice = transcript.getComponent(ToolQuestion);
+    await choice.get('input[aria-label="Your own answer to: Where?"]').setValue(note);
+    await choice.get('.qc-submit').trigger('click');
+    await flushPromises();
+
+    expect(submissions()).toEqual([
+      ['decisions:resolve', { id: question.id, conversationId: owner, action: 'answered', answers: [{ question: 'Where?', selected: [note] }] }],
+    ]);
+    expect(choice.props('msg')).toMatchObject({ status: 'answered' });
+  });
+
   it('keeps a legacy card without a saved request, and a support session\'s questions, on their existing routes', async() => {
     // risk: routing a reply to the wrong conversation — only a saved request may settle through Decide.
     const primary = fixture({}, true);

@@ -125,14 +125,17 @@ describe('who may read and answer waiting-on-you decisions', () => {
 
     const host = chatTabSender(makeOwner(12));
     const helper = makeOwner(18);
-    helper.webContents.mainFrame.url = 'app://./agent.html?tabHost=1';
     await expect(count(eventFrom(host))).rejects.toThrow('Only the Desktop application can read the decision count.');
     await expect(count(eventFrom(helper.webContents))).rejects.toThrow('Only the Desktop application can read the decision count.');
+    shell.webContents.mainFrame.url = `${ APP_PAGE }?tabHost=1`;
+    await expect(count(eventFrom(shell.webContents))).rejects.toThrow('Only the Desktop application can read the decision count.');
+    shell.webContents.mainFrame.url = APP_PAGE;
     await expect(count(eventFrom(shell.webContents, { url: APP_PAGE }))).rejects.toThrow('Only the Desktop application can read the decision count.');
 
     harness.changed(records[0]);
     expect(shell.webContents.send).toHaveBeenCalledWith('decisions:count-changed');
     expect(shell.webContents.send.mock.calls.find(([channel]) => channel === 'decisions:count-changed')).toEqual(['decisions:count-changed']);
+    expect(helper.webContents.send).not.toHaveBeenCalledWith('decisions:count-changed');
   });
 
   it('accepts only a same-document hash route while retaining the full boot query', async() => {

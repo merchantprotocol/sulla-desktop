@@ -26,6 +26,7 @@ vi.mock('electron', () => ({
     setBackgroundColor = vi.fn();
   },
 }));
+vi.mock('@pkg/main/startup/AppStartupTelemetry', () => ({ AppStartupTelemetry: { startupId: 'test-startup' } }));
 
 import { InternalTabViewManager } from './internalTabViewManager';
 
@@ -469,6 +470,18 @@ describe('InternalTabViewManager', () => {
       expect(instance.tabs.get('welcome').view.webContents).toBe(liveSender);
       expect(liveSender.close).not.toHaveBeenCalled();
     }
+
+    const nextOwner = ownerWindow(402);
+    expect(instance.moveToWindow('welcome', nextOwner)).toBe(true);
+    instance.markTransferring('welcome', true);
+    instance.activate(nextOwner, 'welcome', 'other', bounds, forged);
+    expect(instance.tabs.get('welcome').view.webContents).toBe(liveSender);
+    instance.markTransferring('welcome', false);
+    instance.tabs.get('welcome').view.webContents.listeners['render-process-gone']();
+    expect(instance.tabs.get('welcome').crashed).toBe(true);
+    instance.reload(nextOwner, 'welcome');
+    expect(liveSender.reload).toHaveBeenCalledOnce();
+    expect(instance.isDecisionSurface(liveSender)).toBe(true);
 
     instance.notifyTabUpdate(liveSender, 'welcome', { id: 'welcome', mode: 'paper', title: 'Paper' });
     instance.notifyTabUpdate(liveSender, 'welcome', forged);
