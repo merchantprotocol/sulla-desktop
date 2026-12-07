@@ -1278,8 +1278,8 @@ it.each([
 ])('shows same-turn streamed text once when $scenario', ({ segments, summary }) => {
   const fixture = new TranscriptFixture();
   fixture.startTurn();
-  const replyStreamId = 'provider-call';
   segments.forEach((content, replySegment) => {
+    const replyStreamId = `provider-call-${ replySegment }`;
     fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId, replySegment });
     fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replySegment, replyDisposition: 'interim' });
   });
@@ -1320,14 +1320,14 @@ it('keeps a distinct final message beside same-turn narration', () => {
 it('strips AGENT_DONE around a final that extends streamed text', () => {
   const fixture = new TranscriptFixture();
   fixture.startTurn();
-  const prefix = 'The fix is complete.';
-  const final = `${ prefix } The targeted checks passed.`;
+  const prefix = '**The fix is complete.**';
+  const final = `${ prefix }\n\nThe targeted checks passed.\n\nRun \`npm test\`.`;
   fixture.emit({ content: prefix, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 0 });
   fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0 });
 
   fixture.emit({ content: `<AGENT_DONE>${ final }</AGENT_DONE>`, role: 'assistant', kind: 'text', standaloneReply: true });
 
-  expect(fixture.displayedAssistantText().join(' ')).toBe(final);
+  expect(fixture.displayedAssistantText()).toEqual([final]);
   expect(fixture.displayedAssistantText().join(' ')).not.toContain('<AGENT_DONE>');
 });
 
