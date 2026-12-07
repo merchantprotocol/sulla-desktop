@@ -20,6 +20,8 @@ COPY services/sulla-vault/src/sullaCloudRelay.ts ./services/sulla-vault/src/sull
 # IntegrationService (loaded by the catalog) recognizes human website-login handles with this
 # dependency-free helper shared with the Vault authority.
 COPY services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts ./services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts
+# WebsiteLoginMetadata validates wildcard sites against the Public Suffix List (tldts, in package.json).
+COPY services/sulla-vault/src/localAuthority/PublicSuffixPolicy.ts ./services/sulla-vault/src/localAuthority/PublicSuffixPolicy.ts
 # The settings model the catalog loads imports the primary color tokens (dependency-free).
 COPY pkg/sulla-desktop/config/primaryColor.ts ./pkg/sulla-desktop/config/primaryColor.ts
 # The startup migrations share the built-in agent rename table with Desktop.

@@ -8,134 +8,147 @@ import { describe, expect, it } from 'vitest';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
 import { WebsiteLoginMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata';
 import { WebsiteLoginFillOutcomeObserver } from '../../../../main/startup/WebsiteLoginFillOutcomeObserver';
+import { WebsiteLoginVisibleError } from '../../../../main/startup/WebsiteLoginVisibleError';
 
-interface SyntheticOutcomeState {
-  mfa_required: boolean;
-  signed_in: boolean;
-  has_error: boolean;
-  password_input_present: boolean;
-  visible_error_text: string;
-}
+const FILLED_ORIGIN = 'https://staging.ripplecore-synthetic.com';
+const SECRET = 'Synthetic-Secret-42';
+const fields = { username: true, password: true };
 
-class SyntheticLoginPage extends EventEmitter {
-  url = 'https://login.ripplecore.app/sign-in';
+type SubmitAnswer = 'observed' | 'refused' | 'unobserved';
+interface PageState { outcome_reason: string; password_input_present: boolean }
+
+/** A synthetic sign-in tab: answers the observer's isolated-world scripts by kind. */
+class SyntheticSignInTab extends EventEmitter {
+  url = `${ FILLED_ORIGIN }/sign-in`;
+  scripts: string[] = [];
 
   constructor(
-    private readonly inspection: SyntheticOutcomeState,
+    private readonly submitAnswer: SubmitAnswer,
+    private readonly afterSubmit: PageState,
     private readonly redirectTo?: string,
-    private readonly reflectedError?: string,
-    private readonly filledSecret?: string,
   ) { super(); }
 
   getURL(): string { return this.url; }
 
-  async executeJavaScriptInIsolatedWorld(worldId: number, scripts: Array<{ code: string }>): Promise<unknown> {
+  async executeJavaScriptInIsolatedWorld(_worldId: number, scripts: Array<{ code: string }>): Promise<unknown> {
     const code = scripts[0]?.code ?? '';
-    if (worldId === 7313) return true;
-    if (code.includes("const key = '__sullaVaultFillOutcomeState'")) {
-      if (this.redirectTo) {
+    this.scripts.push(code);
+    if (code.includes('requestSubmit')) {
+      if (this.submitAnswer === 'observed' && this.redirectTo) {
         this.url = this.redirectTo;
-        this.emit('did-navigate', {}, this.url, 200, 'OK', true);
+        this.emit('did-navigate', {}, this.redirectTo, 200, 'OK', true);
       }
-      return true;
+      return this.submitAnswer;
     }
-    if (code.includes('const explicitErrors')) {
-      if (!this.reflectedError) return this.inspection;
-      const errorNode = { getClientRects: () => [{}], innerText: `Incorrect password: ${ this.reflectedError }`, textContent: '' };
-      const document = {
-        querySelectorAll: (selector: string) => selector.includes('[role="alert"]') ? [errorNode] : [],
-        querySelector: (selector: string) => selector === 'input[type="password"]' ? {} : null,
-        getElementById: () => null,
-      };
-      return runInNewContext(code, {
-        document,
-        location: { pathname: '/sign-in' },
-        getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
-        __sullaVaultFillOutcomeState: { secrets: this.filledSecret ? [this.filledSecret] : [] },
-      });
-    }
+    if (code.includes('outcome_reason')) return this.afterSubmit;
     return true;
   }
 }
 
 const metadata = new WebsiteLoginMetadata();
-const savedSite = metadata.sitePartsFrom('https://*.ripplecore.app')!;
-const fields = { username: true, password: true };
 
-function setup(inspection: Partial<SyntheticOutcomeState> = {}, redirectTo?: string, reflectedError?: string, filledSecret?: string) {
-  const state: SyntheticOutcomeState = {
-    mfa_required: false,
-    signed_in: false,
-    has_error: false,
-    password_input_present: true,
-    visible_error_text: 'No visible error.',
-    ...inspection,
-  };
-  const page = new SyntheticLoginPage(state, redirectTo, reflectedError, filledSecret);
-  const guard = CredentialFilledDocumentGuard.forWebContents(page as any, metadata);
-  guard.markCredentialFilled(savedSite, true);
-  return { page, guard, startingGeneration: guard.getDocumentGeneration() };
+async function observe(tab: SyntheticSignInTab, submit = true) {
+  const guard = CredentialFilledDocumentGuard.forWebContents(tab as any, metadata);
+  guard.markCredentialFilled(metadata.sitePartsFrom(FILLED_ORIGIN)!, true);
+  const attempt = { key: '__sullaFillAttempt_test', deadline: Date.now() + 2_000 };
+  return new WebsiteLoginFillOutcomeObserver(metadata, 7311, 300).observe(
+    tab as any, guard, FILLED_ORIGIN, fields, submit, guard.getDocumentGeneration(), new AbortController().signal, attempt,
+  );
 }
 
 describe('website-login fill outcome', () => {
-  it('accepts only a positive signed-in marker for a same-document success', async() => {
-    const { page, guard, startingGeneration } = setup({ signed_in: true });
-    const result = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 0)
-      .observe(page as any, guard, savedSite, true, fields, true, startingGeneration);
+  it('runs nothing in the page and reports unknown unless submit is requested', async() => {
+    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'none', password_input_present: false });
+    const result = await observe(tab, false);
 
-    expect(result).toMatchObject({ fields, submit_observed: true, authenticated: true, outcome: 'accepted' });
+    expect(result).toMatchObject({ fields, submit_observed: false, authenticated: false, outcome: 'unknown', reason: 'none' });
+    expect(tab.scripts).toEqual([]);
   });
 
-  it('rejects a same-page wrong-password state and redacts split, case-folded values', async() => {
-    const secret = '  SYNTHETIC-secret-42  ';
-    const reflected = 's y n t h e t i c - s e c r e t - 4 2';
-    const { page, guard, startingGeneration } = setup({ has_error: true }, undefined, reflected, secret);
-    const result = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 0)
-      .observe(page as any, guard, savedSite, true, fields, true, startingGeneration);
+  it('accepts only after a full navigation back to the filled origin with no password input', async() => {
+    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'none', password_input_present: false }, `${ FILLED_ORIGIN }/home`);
+    const result = await observe(tab);
 
-    expect(result.outcome).toBe('rejected');
-    expect(result.reason).toBe('invalid_credentials');
-    expect(result.visible_error_text).toContain('[redacted]');
-    expect(result.visible_error_text).not.toContain(secret.trim());
-    expect(result.visible_error_text).not.toContain(reflected);
-    expect(result.visible_error_text.length).toBeLessThanOrEqual(200);
+    expect(result).toMatchObject({ submit_observed: true, authenticated: true, outcome: 'accepted', new_origin: FILLED_ORIGIN });
   });
 
-  it('reports MFA without promoting a verification step to authentication', async() => {
-    const { page, guard, startingGeneration } = setup({ mfa_required: true });
-    const result = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 0)
-      .observe(page as any, guard, savedSite, true, fields, true, startingGeneration);
+  it('does not accept a redirect to a sibling host the saved wildcard would also allow', async() => {
+    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'none', password_input_present: false }, 'https://other.ripplecore-synthetic.com/home');
+    const result = await observe(tab);
 
-    expect(result).toMatchObject({ authenticated: false, outcome: 'mfa_required', reason: 'mfa_required' });
+    expect(result).toMatchObject({ authenticated: false, outcome: 'unknown' });
+    expect(result).not.toHaveProperty('new_origin');
   });
 
-  it('leaves submit disabled unless explicitly requested', async() => {
-    const { page, guard, startingGeneration } = setup();
-    const result = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 0)
-      .observe(page as any, guard, savedSite, true, fields, false, startingGeneration);
+  it('does not treat a same-document success without navigation as authentication', async() => {
+    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'none', password_input_present: false });
+    const result = await observe(tab);
 
-    expect(result).toMatchObject({ fields, submit_observed: false, authenticated: false, outcome: 'unknown', reason: 'unknown' });
+    expect(result).toMatchObject({ submit_observed: true, authenticated: false, outcome: 'timed_out' });
   });
 
-  it('accepts a full navigation to a matching wildcard subdomain only', async() => {
-    const { page, guard, startingGeneration } = setup({ password_input_present: false }, 'https://staging.ripplecore.app/home');
-    const result = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 0)
-      .observe(page as any, guard, savedSite, true, fields, true, startingGeneration);
+  it('reports a same-page wrong password with a fixed message', async() => {
+    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'invalid_credentials', password_input_present: true });
+    const result = await observe(tab);
 
-    expect(result).toMatchObject({ outcome: 'accepted', authenticated: true, new_origin: 'https://staging.ripplecore.app' });
+    expect(result).toMatchObject({ outcome: 'rejected', reason: 'invalid_credentials', authenticated: false });
+    expect(result.visible_error).toBe(WebsiteLoginVisibleError.message('invalid_credentials'));
   });
 
-  it('does not accept a sibling redirect or a same-document route change', async() => {
-    const sibling = setup({ password_input_present: false }, 'https://evilripplecore.app/home');
-    const denied = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 0)
-      .observe(sibling.page as any, sibling.guard, savedSite, true, fields, true, sibling.startingGeneration);
-    expect(denied.outcome).not.toBe('accepted');
-    expect(denied.new_origin).toBeUndefined();
+  it('reports MFA without promoting it to authentication', async() => {
+    const tab = new SyntheticSignInTab('observed', { outcome_reason: 'mfa_required', password_input_present: false });
+    const result = await observe(tab);
 
-    const sameDocument = setup({ password_input_present: false });
-    sameDocument.page.url = 'https://staging.ripplecore.app/home'; // pushState does not emit did-navigate.
-    const unchanged = await new WebsiteLoginFillOutcomeObserver(metadata, 7311, 0)
-      .observe(sameDocument.page as any, sameDocument.guard, savedSite, true, fields, true, sameDocument.startingGeneration);
-    expect(unchanged.outcome).not.toBe('accepted');
+    expect(result).toMatchObject({ outcome: 'mfa_required', reason: 'mfa_required', authenticated: false });
+  });
+
+  it('reports a refused submit without claiming the form was sent', async() => {
+    const tab = new SyntheticSignInTab('refused', { outcome_reason: 'none', password_input_present: true });
+    const result = await observe(tab);
+
+    expect(result).toMatchObject({ submit_observed: false, authenticated: false, outcome: 'unknown', reason: 'submit_refused' });
+  });
+
+  it('maps an unrecognized page value to none instead of passing it through', async() => {
+    const tab = new SyntheticSignInTab('observed', { outcome_reason: `Wrong password ${ SECRET }`, password_input_present: true });
+    const result = await observe(tab);
+
+    expect(JSON.stringify(result)).not.toContain(SECRET);
+  });
+});
+
+describe('isolated-world error classifier', () => {
+  function classify(errorText: string): unknown {
+    const node = {
+      getClientRects: () => [{}],
+      matches: () => true,
+      text: errorText,
+    };
+    const document = {
+      querySelectorAll: () => [node],
+      createTreeWalker: (root: { text: string }) => {
+        let done = false;
+        return { nextNode: () => {
+          if (done) return null;
+          done = true;
+          return { substringData: (start: number, count: number) => root.text.substr(start, count) };
+        } };
+      },
+    };
+    return runInNewContext(`(${ WebsiteLoginVisibleError.classifierSource() })()`, {
+      document, NodeFilter: { SHOW_TEXT: 4 }, getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    });
+  }
+
+  it('returns only a fixed code even when the page reflects the filled secret', () => {
+    for (const reflected of [SECRET, SECRET.toUpperCase(), SECRET.split('').join(' '), `${ SECRET.slice(0, 8) }​${ SECRET.slice(8) }`]) {
+      const code = classify(`Incorrect password for ${ reflected }`);
+      expect(code).toBe('invalid_credentials');
+      expect(WebsiteLoginVisibleError.message(WebsiteLoginVisibleError.reason(code))).not.toContain(SECRET.slice(0, 6));
+    }
+  });
+
+  it('classifies an unrecognized explicit error as unknown_error, not page text', () => {
+    expect(classify(`Something odd happened ${ SECRET }`)).toBe('unknown_error');
   });
 });

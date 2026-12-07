@@ -8,7 +8,7 @@ import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/Cred
 import { WebsiteLoginMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata';
 
 class SyntheticWebContents extends EventEmitter {
-  url = 'https://login.ripplecore.app/sign-in';
+  url = 'https://staging.ripplecore.app/sign-in';
   noPasswordInput = true;
 
   getURL(): string { return this.url; }
@@ -19,7 +19,8 @@ class SyntheticWebContents extends EventEmitter {
 }
 
 const metadata = new WebsiteLoginMetadata();
-const site = metadata.sitePartsFrom('https://*.ripplecore.app')!;
+// Main marks the fill with the concrete tab origin it authorized, never the saved wildcard rule.
+const site = metadata.sitePartsFrom('https://staging.ripplecore.app')!;
 
 function setup() {
   const webContents = new SyntheticWebContents();
@@ -68,5 +69,10 @@ describe('credential-filled document content restriction', () => {
     await finishNavigation(denied.webContents, 'https://evilripplecore.app/home');
     expect(denied.guard.isCredentialContentRestricted()).toBe(true);
     expect(denied.guard.isCredentialFillTainted()).toBe(true);
+
+    // A sibling the saved wildcard would also allow is still not the filled origin.
+    const sibling = setup();
+    await finishNavigation(sibling.webContents, 'https://other.ripplecore.app/home');
+    expect(sibling.guard.isCredentialContentRestricted()).toBe(true);
   });
 });
