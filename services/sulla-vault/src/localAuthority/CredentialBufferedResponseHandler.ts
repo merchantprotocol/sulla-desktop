@@ -112,7 +112,10 @@ export class CredentialBufferedResponseHandler {
     let body: unknown = raw;
     if (responseType === 'json' && raw) {
       try { body = JSON.parse(raw); } catch {
-        if (responseSucceeded || declaredJson) throw this.guardFailure('Expected a JSON response', 'upstream_not_json');
+        if (responseSucceeded || declaredJson) {
+          if (inspectBody) throw this.guardFailure('Expected a JSON response', 'upstream_not_json');
+          throw new LocalVaultError('invalid_upstream_response', 502, 'Expected a JSON response', 'upstream_not_json');
+        }
       }
     }
     return { headers, body };

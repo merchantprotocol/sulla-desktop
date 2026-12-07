@@ -13,6 +13,7 @@ import { VaultHttpError } from './VaultRequestInput.js';
 import type { VaultCallInstrumentation } from '../observability/VaultCallInstrumentation.js';
 
 const SAFE_CAPACITY_REASONS = Object.freeze(['memory_budget']);
+const SAFE_NON_GUARD_REASONS = Object.freeze(['upstream_not_json']);
 
 /**
  * The vault's last middleware: maps vault, request, unique-violation, database and upstream
@@ -38,7 +39,8 @@ export class VaultErrorHandler {
         const retryable = interruptedResponse || error.code === 'upstream_failed' || error.code === 'upstream_timeout' ||
           (error.code === 'VAULT_BUSY' && error.status === 503);
         const trustedLocalReason = LocalVaultError.safeTransportReason(error.reason) ||
-          (error.code === 'VAULT_BUSY' && error.status === 503 && SAFE_CAPACITY_REASONS.includes(error.reason ?? ''));
+          (error.code === 'VAULT_BUSY' && error.status === 503 && SAFE_CAPACITY_REASONS.includes(error.reason ?? '')) ||
+          (error.code === 'invalid_upstream_response' && SAFE_NON_GUARD_REASONS.includes(error.reason ?? ''));
         const responseReason = guardRejection
           ? LocalVaultError.safeGuardReason(error.reason) ? error.reason : undefined
           : trustedLocalReason ? error.reason : undefined;

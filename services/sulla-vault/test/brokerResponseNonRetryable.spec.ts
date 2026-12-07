@@ -4,12 +4,13 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import express from 'express';
-import { request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
+import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage, type Server } from 'node:http';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BrokerStreamSink } from '../src/localAuthority/LocalAuthorityTypes.js';
 import { LocalVaultError } from '../src/localAuthority/LocalVaultError.js';
+import { CredentialBufferedResponseHandler } from '../src/localAuthority/CredentialBufferedResponseHandler.js';
 import { BrokerExecutionRoutes } from '../src/http/BrokerExecutionRoutes.js';
 import { VaultErrorHandler } from '../src/http/VaultErrorHandler.js';
 import { CallTimeline, VaultCallMetrics } from '../src/observability/CallTimeline.js';
@@ -285,6 +286,32 @@ describe('Vault response inspection rejections', () => {
     expect(response.headers['x-sulla-vault-error-reason']).toBe('memory_budget');
     expect(response.headers['x-should-retry']).toBe('true');
     expect(body).toMatchObject({ reason: 'memory_budget', retryable: true });
+  });
+
+  it('keeps malformed unredacted JSON as a non-guard upstream_not_json error', async() => {
+    const failure = (() => {
+      try {
+        new CredentialBufferedResponseHandler().process(Buffer.from('{malformed'), {
+          statusCode: 400, headers: { 'content-type': 'application/json' },
+        } as IncomingMessage, 'json', [], false, 1024);
+      } catch (error) {
+        return error;
+      }
+      throw new Error('Malformed JSON unexpectedly passed through');
+    })();
+    expect(failure).toMatchObject({ code: 'invalid_upstream_response', status: 502, reason: 'upstream_not_json', guardRejection: false });
+
+    const app = express();
+    app.post('/v1/broker/execute-stream', (_request, _response, next) => next(failure));
+    new VaultErrorHandler().register(app);
+    const response = await requestBroker(await listen(app));
+    const body = JSON.parse(response.body) as { error?: string; reason?: string; retryable?: boolean };
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-should-retry']).toBeUndefined();
+    expect(response.headers['x-sulla-vault-error-reason']).toBe('upstream_not_json');
+    expect(body).toMatchObject({ error: 'invalid_upstream_response', reason: 'upstream_not_json' });
+    expect(body.retryable).toBeUndefined();
   });
 
   it('classifies chunked unframed text that crosses the inspection cap as a non-retryable guard rejection', async() => {
