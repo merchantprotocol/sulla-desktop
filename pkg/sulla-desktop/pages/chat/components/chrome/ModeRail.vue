@@ -35,7 +35,7 @@
           type="button"
           :class="['mode-btn', { active: isActive(item, idx) }]"
           :data-tooltip="item.label"
-          :data-noir-tooltip="item.mode === 'decide' && pending.length ? `Decide · ${pending.length} waiting` : (item.tooltip ?? item.label)"
+          :data-noir-tooltip="item.mode === 'decide' && pendingCount ? `Decide · ${pendingCount} waiting` : (item.tooltip ?? item.label)"
           :aria-label="item.label"
           :aria-current="isActive(item, idx) ? 'page' : undefined"
           @click="$emit('set-mode', item.mode, item.subTab)"
@@ -45,10 +45,10 @@
             v-html="item.icon"
           />
           <span
-            v-if="item.mode === 'decide' && pending.length"
+            v-if="item.mode === 'decide' && pendingCount"
             class="decision-badge"
-            :aria-label="`${pending.length} decisions waiting`"
-          >{{ pending.length }}</span>
+            :aria-label="`${pendingCount} decisions waiting`"
+          >{{ pendingCount }}</span>
           <span class="item-label">{{ item.label }}</span>
           <span
             class="shortcut-hint"
@@ -181,13 +181,13 @@
 import DOMPurify from 'dompurify';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
-import { useDecisions } from '@pkg/composables/useDecisions';
+import { useDecisionCount } from '@pkg/composables/useDecisionCount';
 
 import type { ComponentPublicInstance, CSSProperties } from 'vue';
 
 const EXPANDED_STORAGE_KEY = 'sulla:mode-rail-expanded';
 
-const { pending } = useDecisions();
+const { count: pendingCount } = useDecisionCount();
 const props = defineProps<{
   active?:        string;
   activeSubTab?:  string;

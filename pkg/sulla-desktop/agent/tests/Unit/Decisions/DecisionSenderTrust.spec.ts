@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRouter, createWebHashHistory } from 'vue-router';
 
 import { initSullaApprovalEvents } from '@pkg/main/sullaApprovalEvents';
+import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 // Electron's BrowserWindow.fromWebContents only knows a window's own renderer (and, for <webview>
@@ -25,7 +26,7 @@ const harness = vi.hoisted(() => ({
 vi.mock('electron', () => {
   const BrowserWindow = {
     fromWebContents: (contents: any) => harness.windows.find(window => window.webContents === contents) ?? harness.guests.get(contents) ?? null,
-    getAllWindows:   () => [],
+    getAllWindows:   () => harness.windows,
   };
   class WebContentsView {
     webContents: any = { loadURL: vi.fn(), on: vi.fn(), isDestroyed: () => false, close: vi.fn(), send: vi.fn() };
@@ -35,7 +36,7 @@ vi.mock('electron', () => {
   const electron = { app: { isPackaged: true }, BrowserWindow, WebContentsView };
   return { ...electron, default: electron };
 });
-vi.mock('@pkg/window', () => ({ windowMapping: {} }));
+vi.mock('@pkg/window', () => ({ windowMapping: { 'main-agent': 1 } }));
 vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { subscribe: vi.fn(listener => { harness.changed.mockImplementation(listener); return () => undefined }), list: harness.list, resolve: harness.resolve, listForConversation: harness.list } }));
 vi.mock('@pkg/agent/tools/toolRuntime', () => ({ toolRuntime: { start: vi.fn() } }));
 vi.mock('@pkg/agent/services/DecisionExpirySweeper', () => ({ DecisionExpirySweeper: class { start() {} } }));
@@ -105,6 +106,33 @@ describe('who may read and answer waiting-on-you decisions', () => {
     harness.changed(answer);
     expect(sender.send).toHaveBeenCalledWith('decisions:changed', answer);
     router.afterEach(() => undefined);
+  });
+
+  it('gives only the verified shell a number-only pending count and event refresh', async() => {
+    // risk: the shell badge must work without granting the shell decision records or access to list/resolve.
+    const shell = makeOwner(1);
+    const now = Date.now();
+    const records: any[] = [
+      { id: 'live-question', kind: 'question', status: 'pending', attention: 'active', expiresAt: now + 60_000 },
+      { id: 'answered-question', kind: 'question', status: 'answered', attention: 'answered', expiresAt: now + 60_000 },
+    ];
+    harness.list.mockResolvedValue(records);
+    const count = harness.handlers.get('decisions:pending-count')!;
+    const expected = new DecisionActionability({ now: () => now }).filterHumanActionable(records, now).length;
+
+    await expect(count(eventFrom(shell.webContents))).resolves.toBe(expected);
+    await expect(harness.handlers.get('decisions:list')!(eventFrom(shell.webContents))).rejects.toThrow('Only the Desktop application can decide.');
+
+    const host = chatTabSender(makeOwner(12));
+    const helper = makeOwner(18);
+    helper.webContents.mainFrame.url = 'app://./agent.html?tabHost=1';
+    await expect(count(eventFrom(host))).rejects.toThrow('Only the Desktop application can read the decision count.');
+    await expect(count(eventFrom(helper.webContents))).rejects.toThrow('Only the Desktop application can read the decision count.');
+    await expect(count(eventFrom(shell.webContents, { url: APP_PAGE }))).rejects.toThrow('Only the Desktop application can read the decision count.');
+
+    harness.changed(records[0]);
+    expect(shell.webContents.send).toHaveBeenCalledWith('decisions:count-changed');
+    expect(shell.webContents.send.mock.calls.find(([channel]) => channel === 'decisions:count-changed')).toEqual(['decisions:count-changed']);
   });
 
   it('accepts only a same-document hash route while retaining the full boot query', async() => {

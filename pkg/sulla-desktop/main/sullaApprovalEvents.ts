@@ -7,8 +7,10 @@ import { DecisionExpirySweeper } from '@pkg/agent/services/DecisionExpirySweeper
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import { toolRegistry } from '@pkg/agent/tools';
 import { toolRuntime } from '@pkg/agent/tools/toolRuntime';
+import Electron from 'electron';
 import { agentWindowFromSender, isDesktopUiFrame } from '@pkg/window/agentWindowTrust';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
+import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { TeamsAgentDraftError, TeamsAgentDraftWriter } from './TeamsAgentDraftWriter';
 import { TeamsDraftWriteFlow } from './TeamsDraftWriteFlow';
 import { getSullaFilesWatcher } from './sullaFilesWatcher';
@@ -38,8 +40,20 @@ const console = Logging.background;
 const ipcMainProxy = getIpcMainProxy(console);
 
 export function initSullaApprovalEvents(): void {
+  const trustedShell = (event: Pick<Electron.IpcMainInvokeEvent, 'sender' | 'senderFrame'>): boolean => {
+    const { sender, senderFrame } = event;
+    if (!senderFrame || senderFrame !== sender.mainFrame || agentWindowFromSender(sender)?.webContents !== sender) return false;
+    try {
+      const url = new URL(senderFrame.url);
+      return url.protocol === 'app:' && url.host === '.' && url.pathname === '/agent.html' && !url.searchParams.has('tabHost');
+    } catch { return false }
+  };
   decisionService.subscribe(record => {
     InternalTabViewManager.getInstance().broadcastDecisionChanged(record);
+    for (const window of Electron.BrowserWindow.getAllWindows()) {
+      const sender = window.webContents;
+      if (trustedShell({ sender, senderFrame: sender.mainFrame })) sender.send('decisions:count-changed');
+    }
   });
   // Agent file publish requests: once the human decides in Decide or chat,
   // apply that same decision to Files as the human (agents cannot publish).
@@ -76,6 +90,10 @@ export function initSullaApprovalEvents(): void {
     // Chat tabs live in WebContentsViews, which BrowserWindow.fromWebContents does not resolve.
     if (!isDesktopUiFrame(event.sender, event.senderFrame)) throw new Error('Only the Desktop application can decide.');
   };
+  ipcMainProxy.handle('decisions:pending-count', async(event) => {
+    if (!trustedShell(event)) throw new Error('Only the Desktop application can read the decision count.');
+    return new DecisionActionability({ now: () => Date.now() }).filterHumanActionable(await decisionService.list()).length;
+  });
   ipcMainProxy.handle('decisions:list', async(event) => { trusted(event); return decisionService.list(); });
   ipcMainProxy.handle('decisions:conversation', async(event, conversationId, before) => { trusted(event); return decisionService.listForConversation(conversationId, before); });
   ipcMainProxy.handle('decisions:transcript', (event, conversationId, ids) => { trusted(event); return decisionService.listTranscriptDecisions(conversationId, ids); });

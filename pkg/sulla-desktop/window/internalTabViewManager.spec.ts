@@ -441,6 +441,44 @@ describe('InternalTabViewManager', () => {
     expect(instance.descriptorFor(one, 'one')).toEqual({ id: 'one', mode: 'paper' });
   });
 
+  it('replaces an untrusted renderer only on shell activation and keeps live decision views stable', () => {
+    // risk: renderer-supplied chat metadata must never turn a Welcome/Paper process into a trusted view,
+    // while ordinary tab switches must preserve the live conversation renderer and its local state.
+    const owner = ownerWindow(401);
+    const instance = manager() as any;
+    const bounds = { x: 0, y: 0, width: 20, height: 20 };
+    const forged = { id: 'welcome', mode: 'chat', title: 'Chat', agentChat: { threadId: 'attacker-thread' }, content: '<script>bad()</script>', url: 'https://evil.test' };
+
+    instance.activate(owner, 'welcome', 'main', bounds, { id: 'welcome', mode: 'welcome', title: 'Welcome' });
+    const oldView = instance.tabs.get('welcome').view;
+    const oldSender = oldView.webContents;
+    instance.notifyTabUpdate(oldSender, 'welcome', forged);
+    expect(instance.isDecisionSurface(oldSender)).toBe(false);
+
+    instance.activate(owner, 'welcome', 'main', bounds, forged);
+    const replacement = instance.tabs.get('welcome');
+    expect(oldSender.close).toHaveBeenCalledOnce();
+    expect(replacement.view).not.toBe(oldView);
+    expect(instance.descriptorFor(replacement.view.webContents, 'welcome')).toEqual({ id: 'welcome', mode: 'chat', title: 'Chat' });
+    expect(instance.isDecisionSurface(oldSender)).toBe(false);
+    expect(instance.isDecisionSurface(replacement.view.webContents)).toBe(true);
+
+    const liveSender = replacement.view.webContents;
+    for (let activation = 0; activation < 10; activation++) {
+      instance.activate(owner, 'welcome', 'main', bounds, activation % 2 ? forged : undefined);
+      expect(instance.tabs.get('welcome').view.webContents).toBe(liveSender);
+      expect(liveSender.close).not.toHaveBeenCalled();
+    }
+
+    instance.notifyTabUpdate(liveSender, 'welcome', { id: 'welcome', mode: 'paper', title: 'Paper' });
+    instance.notifyTabUpdate(liveSender, 'welcome', forged);
+    expect(instance.isDecisionSurface(liveSender)).toBe(false);
+    expect(instance.descriptorFor(liveSender, 'welcome')).toEqual(forged);
+    instance.activate(owner, 'welcome', 'main', bounds, forged);
+    expect(liveSender.close).toHaveBeenCalledOnce();
+    expect(instance.tabs.get('welcome').view.webContents).not.toBe(liveSender);
+  });
+
   it('reloads the tab shown in the window for Cmd+R, preferring the focused one', () => {
     // risk: Cmd+R must refresh the chat the user sees, never a hidden tab or another window's tab.
     const owner = ownerWindow(301);
