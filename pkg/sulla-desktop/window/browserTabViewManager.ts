@@ -364,7 +364,7 @@ export class BrowserTabViewManager {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
-  createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow: Electron.BrowserWindow | null = this.activeAgentWindow(), viewport?: AgentViewport): void {
+  createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow: Electron.BrowserWindow | null = this.activeAgentWindow(), viewport?: AgentViewport, origin: 'user' | 'agent' = tabRegistry.get(tabId)?.origin ?? 'agent'): void {
     // Idempotent: if the view already exists, just navigate (if URL changed)
     // and cache the new bounds. Actual attach/visibility state is driven
     // exclusively by `focusedTabId` via reconcileVisibility.
@@ -406,6 +406,7 @@ export class BrowserTabViewManager {
         // registered preloads are not reliably inherited by WebContentsView,
         // leaving window.sullaBridge undefined on both user and agent tabs.
         preload:              BROWSER_TAB_PRELOAD_PATH,
+        disableDialogs:       origin === 'agent',
         // Set this before the renderer is created. Electron documents that
         // backgroundThrottling also controls the Page Visibility API; setting
         // it after construction can leave the initial document hidden.

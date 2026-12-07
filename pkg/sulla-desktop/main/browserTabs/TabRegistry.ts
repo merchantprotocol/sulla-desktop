@@ -224,6 +224,7 @@ export class TabRegistry {
       input.bounds ?? { x: 0, y: 0, width: 0, height: 0 },
       input.ownerWindow,
       input.viewport,
+      input.origin ?? 'agent',
     );
 
     const record: TabRecord = {

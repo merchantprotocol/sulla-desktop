@@ -1041,4 +1041,97 @@ describe('agent-origin native browser surfaces', () => {
     }
   });
 
+  it('disables JavaScript dialogs before agent views load and keeps human views enabled', () => {
+    // risk: page alert/confirm/prompt can interrupt the human even when an agent tab never opens a window
+    const previous = (BrowserTabViewManager as any).instance;
+    const owner = ownerWindow(503);
+    const browserSession = {};
+    const options: any[] = [];
+    const manager = Object.create(BrowserTabViewManager.prototype) as any;
+    manager.views = new Map();
+    manager.owners = new Map();
+    manager.focusedTabIds = new Map();
+    manager.trackedOwnerWindowIds = new Set();
+    manager.awaitingOwnerBounds = new Set();
+    manager.transferringTabs = new Set();
+    manager.latestBounds = new Map();
+    manager.viewHealth = new Map();
+    manager.lastActiveAt = new Map();
+    manager.retryTimers = new Map();
+    manager.sleepingTabs = new Set();
+    manager.captureBounds = new WeakMap();
+    manager.appliedPlacement = new WeakMap();
+    manager.faviconUrls = new Map();
+    manager.pendingCredentials = new Map();
+    manager.viewCreatedListeners = new Set();
+    manager.agentViewports = new AgentViewportPolicy();
+    manager.parkedEmulation = { track: vi.fn(), apply: vi.fn() };
+    manager.ensureSession = () => browserSession;
+    manager.activeAgentWindow = () => owner;
+    manager.attachListeners = vi.fn();
+    manager.startHealthMonitor = vi.fn();
+    manager.trackOwnerWindow = vi.fn();
+    manager.reconcileVisibility = vi.fn();
+    manager.destroyView = vi.fn();
+    manager.newViewHealth = () => ({ captureFailures: 0, stuckScrolls: 0, probeInFlight: false, recovering: false, lastRecoveryAt: 0, recoveryStage: null });
+    vi.mocked(WebContentsView).mockReset().mockImplementation((viewOptions: any) => {
+      options.push(viewOptions);
+      return {
+        webContents: {
+          session: browserSession,
+          setBackgroundThrottling: vi.fn(),
+          on: vi.fn(),
+          loadURL: vi.fn().mockResolvedValue(undefined),
+        },
+        setBounds: vi.fn(),
+      } as any;
+    });
+    const restore = useRegistryManager(manager);
+    const baseId = `native-dialogs-${ Date.now() }`;
+    const agentId = `${ baseId }-agent`;
+    const humanId = `${ baseId }-human`;
+    try {
+      tabRegistry.open({ assetId: agentId, url: 'https://agent-dialog.example', origin: 'agent', ownerWindow: owner, bounds: { x: 0, y: 0, width: 640, height: 480 }, active: false });
+      tabRegistry.open({ assetId: humanId, url: 'https://human-dialog.example', origin: 'user', ownerWindow: owner, bounds: { x: 0, y: 0, width: 640, height: 480 }, active: false });
+      expect(options.map(option => option.webPreferences.disableDialogs)).toEqual([true, false]);
+    } finally {
+      tabRegistry.close(agentId);
+      tabRegistry.close(humanId);
+      restore();
+      vi.mocked(WebContentsView).mockReset();
+    }
+  });
+
+  it('disables JavaScript dialogs when ChromeApiService constructs a hidden view', async() => {
+    // risk: a hidden agent tab can otherwise block the browser session with a page modal
+    const options: any[] = [];
+    const contents: any = {
+      session: undefined,
+      once: vi.fn(),
+      setWindowOpenHandler: vi.fn(),
+      loadURL: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn(),
+      getURL: () => 'https://hidden-dialog.example/',
+      getTitle: () => 'Hidden tab',
+      isLoading: () => false,
+    };
+    vi.mocked(WebContentsView).mockReset().mockImplementation((viewOptions: any) => {
+      options.push(viewOptions);
+      return { webContents: { ...contents, session: viewOptions.webPreferences.session } } as any;
+    });
+    const service = Reflect.construct(ChromeApiService as any, [
+      { getWebRequestFixer: () => new EventEmitter() },
+      { prepare: vi.fn(), detach: vi.fn() },
+    ]) as any;
+    service.ownerWindow = () => null;
+    service.attachWebNavigationListeners = vi.fn();
+    service.buildTabInfo = vi.fn().mockResolvedValue({ id: 'hidden-tab', url: 'https://hidden-dialog.example/' });
+    try {
+      await service.tabs.create({ url: 'https://hidden-dialog.example/', hidden: true });
+      expect(options[0].webPreferences.disableDialogs).toBe(true);
+    } finally {
+      vi.mocked(WebContentsView).mockReset();
+    }
+  });
+
 });

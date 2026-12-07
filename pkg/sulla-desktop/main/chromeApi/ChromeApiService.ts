@@ -470,6 +470,7 @@ export class ChromeApiService implements ChromeApi {
             webSecurity:      true,
             contextIsolation: false,
             nodeIntegration:  false,
+            disableDialogs:   true,
             session:          browserSession,
           },
         });
