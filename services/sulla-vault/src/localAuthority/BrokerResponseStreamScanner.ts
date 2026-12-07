@@ -23,6 +23,8 @@ export interface BrokerResponseStreamScanOptions {
   maxBytes: number;
   /** Whole-body inspectors may impose a smaller cap than the streaming response limit. */
   maxBufferedBytes?: number;
+  /** Produces the classification used when a whole-body inspection bound is crossed. */
+  inspectionLimitError?(): Error;
   /** Reports cumulative raw upstream bytes without retaining or exposing response contents. */
   onBytesSeen?(bytes: number): void;
   /** Lets whole-body inspectors reserve for each raw chunk before they retain it. */
@@ -53,7 +55,7 @@ export class BrokerResponseStreamScanner {
       for (const chunk of chunks) {
         bufferedBytes += chunk.byteLength;
         if (bufferedBytes > maxBufferedBytes) {
-          return new LocalVaultError('response_too_large', 502, 'Broker response exceeded the inspection limit');
+          return options.inspectionLimitError?.() ?? new LocalVaultError('response_too_large', 502, 'Broker response exceeded the inspection limit');
         }
         bufferedChunks.push(chunk);
       }
@@ -70,7 +72,7 @@ export class BrokerResponseStreamScanner {
           return;
         }
         if (buffered && receivedBytes > maxBufferedBytes) {
-          callback(new LocalVaultError('response_too_large', 502, 'Broker response exceeded the inspection limit'));
+          callback(options.inspectionLimitError?.() ?? new LocalVaultError('response_too_large', 502, 'Broker response exceeded the inspection limit'));
           return;
         }
         try { options.onBufferedBytes?.(receivedBytes); }

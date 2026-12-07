@@ -31,9 +31,9 @@ export class BrokerStreamResponseHandler {
   ): Promise<Response> {
     const streamRequest = { ...request, responseType: request.responseType ?? 'stream' } as BrokerExecuteRequest;
     const response = await this.dispatch(streamRequest, signal, bridgeCallId, onRequestSent);
-    // Provider errors remain streamed; only Vault's explicit pre-header denial marker is fatal.
-    if (!response.ok && response.headers.get('x-sulla-vault-error') &&
-        response.headers.get('x-should-retry')?.toLowerCase() === 'false') {
+    // Any trusted Vault marker is a local denial. The response body discriminator
+    // lets the caller distinguish the fixed non-retryable guard denial from other local errors.
+    if (!response.ok && response.headers.get('x-sulla-vault-error')) {
       await this.rejectVaultDenial(response, streamRequest);
     }
     return response;

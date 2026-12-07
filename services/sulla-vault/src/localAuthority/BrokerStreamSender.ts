@@ -280,10 +280,7 @@ export class BrokerStreamSender {
             : undefined;
           let reservedInspectionBytes = 0;
           if (bufferUnframedTextUntilInspected && declaredBufferedBytes !== undefined && declaredBufferedBytes > MAX_CREDENTIAL_RESPONSE_FRAME_BYTES) {
-            fail(new LocalVaultError(
-              'invalid_upstream_response', 502, 'Credential-bearing unframed text exceeds its safe inspection bound',
-              'response_uninspectable', undefined, undefined, 'unframed_text_inspection_limit', true,
-            ), request, response);
+            fail(this.unframedTextInspectionLimitError(), request, response);
             return;
           }
           if (bufferJsonUntilInspected && declaredBufferedBytes !== undefined) {
@@ -328,6 +325,7 @@ export class BrokerStreamSender {
             signal: abortController.signal,
             maxBytes: streamLimit,
             maxBufferedBytes: MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
+            inspectionLimitError: bufferUnframedTextUntilInspected ? () => this.unframedTextInspectionLimitError() : undefined,
             bufferUntilComplete: bufferUntilInspected,
             guardBuffersUntilComplete: bufferJsonUntilInspected,
             onBufferedBytes: bufferUntilInspected ? bytesBuffered => {
@@ -388,6 +386,13 @@ export class BrokerStreamSender {
     if (!/^\d+$/.test(raw)) return undefined;
     const bytes = Number(raw);
     return Number.isSafeInteger(bytes) ? bytes : undefined;
+  }
+
+  private unframedTextInspectionLimitError(): LocalVaultError {
+    return new LocalVaultError(
+      'invalid_upstream_response', 502, 'Credential-bearing unframed text exceeds its safe inspection bound',
+      'response_uninspectable', undefined, undefined, 'unframed_text_inspection_limit', true,
+    );
   }
 
   private credentialJsonInspectionReservationBytes(bytes: number, roundUpToStep = false): number {

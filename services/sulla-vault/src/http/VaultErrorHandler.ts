@@ -28,17 +28,22 @@ export class VaultErrorHandler {
       }
       if (error instanceof LocalVaultError) {
         timeline?.fail(error);
-        // Egress failures and memory-budget refusals are transient; callers can retry after the pressure clears.
+        // Egress failures and memory-budget refusals are transient. Only an
+        // interrupted response body shares invalid_upstream_response with guards.
         const guardRejection = error.code === 'invalid_upstream_response' && error.guardRejection;
-        const retryable = error.code === 'invalid_upstream_response' ? !guardRejection :
-          error.code === 'upstream_failed' || error.code === 'upstream_timeout' ||
+        const interruptedResponse = error.code === 'invalid_upstream_response' && !guardRejection &&
+          error.reason === 'upstream_response_incomplete';
+        const retryable = interruptedResponse || error.code === 'upstream_failed' || error.code === 'upstream_timeout' ||
           (error.code === 'VAULT_BUSY' && error.status === 503);
+        const responseReason = guardRejection
+          ? LocalVaultError.safeGuardReason(error.reason) ? error.reason : undefined
+          : LocalVaultError.safeTransportReason(error.reason) ? error.reason : undefined;
         if (request.path.startsWith('/v1/broker/')) {
           response.setHeader('X-Sulla-Vault-Error', error.code);
           if (guardRejection) response.setHeader('X-Should-Retry', 'false');
           else if (retryable) response.setHeader('X-Should-Retry', 'true');
           if (error.status === 400 || error.status === 413) response.setHeader('Connection', 'close');
-          if (guardRejection && LocalVaultError.safeGuardReason(error.reason)) response.setHeader('X-Sulla-Vault-Error-Reason', error.reason);
+          if (responseReason) response.setHeader('X-Sulla-Vault-Error-Reason', responseReason);
           if (retryable && error.status !== 499) response.setHeader('Retry-After', String(error.retryAfterSeconds ?? UPSTREAM_RETRY_AFTER_SECONDS));
         }
         response.status(error.status).json({
@@ -51,7 +56,7 @@ export class VaultErrorHandler {
               : error.message,
           ...(error.code === 'approval_required' ? { operationId: error.message } : {}),
           ...(error.code === 'approval_required' && error.approvalContext ? { approvalContext: error.approvalContext } : {}),
-          ...(guardRejection && LocalVaultError.safeGuardReason(error.reason) ? { reason: error.reason } : {}),
+          ...(responseReason ? { reason: responseReason } : {}),
           ...(guardRejection ? { retryable: false } : {}),
           ...(retryable && error.status !== 499 ? { retryable: true } : {}),
         });

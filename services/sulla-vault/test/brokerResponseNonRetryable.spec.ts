@@ -230,13 +230,65 @@ describe('Vault response inspection rejections', () => {
     new VaultErrorHandler().register(app);
 
     const response = await requestBroker(await listen(app));
-    const body = JSON.parse(response.body) as { error?: string; type?: string; message?: string; retryable?: boolean };
+    const body = JSON.parse(response.body) as { error?: string; type?: string; message?: string; reason?: string; retryable?: boolean };
 
     expect(response.status).toBe(502);
     expect(response.headers['x-should-retry']).toBe('true');
-    expect(body).toMatchObject({ error: 'invalid_upstream_response', retryable: true });
+    expect(response.headers['x-sulla-vault-error-reason']).toBe('upstream_response_incomplete');
+    expect(body).toMatchObject({ error: 'invalid_upstream_response', reason: 'upstream_response_incomplete', retryable: true });
     expect(body.type).not.toBe('invalid_request_error');
     expect(body.message).toBe('Upstream JSON response ended before completion');
+  });
+
+  it('does not mark a deterministic OAuth rejection as retryable', async() => {
+    const app = express();
+    app.post('/v1/broker/execute-stream', (_request, _response, next) => {
+      next(new LocalVaultError('invalid_upstream_response', 502, 'OAuth upstream rejected the request (HTTP 400)'));
+    });
+    new VaultErrorHandler().register(app);
+
+    const response = await requestBroker(await listen(app));
+    const body = JSON.parse(response.body) as { error?: string; retryable?: boolean };
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-should-retry']).toBeUndefined();
+    expect(response.headers['retry-after']).toBeUndefined();
+    expect(body).toEqual({ error: 'invalid_upstream_response', message: 'OAuth upstream rejected the request (HTTP 400)' });
+  });
+
+  it('preserves a trusted connection failure diagnostic in the broker response', async() => {
+    const app = express();
+    app.post('/v1/broker/execute-stream', (_request, _response, next) => {
+      next(new LocalVaultError('upstream_failed', 502, 'Broker upstream connection failed', 'connect_ECONNREFUSED'));
+    });
+    new VaultErrorHandler().register(app);
+
+    const response = await requestBroker(await listen(app));
+    const body = JSON.parse(response.body) as { reason?: string; retryable?: boolean };
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-sulla-vault-error-reason']).toBe('connect_ECONNREFUSED');
+    expect(body).toMatchObject({ reason: 'connect_ECONNREFUSED', retryable: true });
+  });
+
+  it('classifies chunked unframed text that crosses the inspection cap as a non-retryable guard rejection', async() => {
+    const upstream = await LocalUpstream.listen((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
+      response.write(Buffer.alloc(512 * 1024, 'x'));
+      response.end(Buffer.alloc(512 * 1024 + 1, 'x'));
+    });
+    activeUpstreams.push(upstream);
+    const { sender, prepared, input } = credentialStreamSender(upstream.port, TEST_CREDENTIAL);
+    const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
+    const body = JSON.parse(response.body) as { error?: string; type?: string; reason?: string; retryable?: boolean };
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-should-retry']).toBe('false');
+    expect(response.headers['x-sulla-vault-error-reason']).toBe('response_uninspectable');
+    expect(body).toMatchObject({
+      error: 'invalid_upstream_response', type: 'invalid_request_error', reason: 'response_uninspectable', retryable: false,
+    });
+    expect(response.body).not.toContain('x'.repeat(64));
   });
 
   it('rejects an unframed text response before headers so the client gets a readable denial', async() => {

@@ -13,6 +13,7 @@ export class LocalVaultError extends Error {
     'upstream_media_type_unsupported',
     'upstream_not_json',
   ]);
+  private static readonly SAFE_TRANSPORT_REASONS = Object.freeze(['upstream_response_incomplete']);
 
   constructor(
     public readonly code: string,
@@ -47,6 +48,13 @@ export class LocalVaultError extends Error {
 
   static safeGuardReason(reason: unknown): reason is string {
     return typeof reason === 'string' && this.SAFE_GUARD_REASONS.includes(reason);
+  }
+
+  static safeTransportReason(reason: unknown): reason is string {
+    return typeof reason === 'string' && (
+      this.SAFE_TRANSPORT_REASONS.includes(reason) ||
+      /^(?:dns|connect|tls|socket)_[A-Za-z0-9_.:-]{1,48}$/.test(reason)
+    );
   }
 
   static asGuardRejection(error: unknown): Error {

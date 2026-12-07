@@ -13,7 +13,8 @@ import {
   type ProviderCliBridgeLease,
   type ProviderCliBridgeOptions,
 } from '../../../../vault-broker/providerCliBridge';
-import { LocalVaultBrokerClient } from '../../../../vault-broker';
+import { LocalVaultBrokerClient, VaultApprovalRequiredError } from '../../../../vault-broker';
+import { VaultBrokerError } from '../../../../vault-broker/VaultBrokerError';
 import { providerBridgeActivity } from '../../../../vault-broker/ProviderBridgeActivity';
 import { SystemTurnTimingClock, TurnTiming } from '../../../services/TurnTiming';
 import { CliFaultError } from '../../../languagemodels/cliFaultRecovery';
@@ -62,6 +63,10 @@ class TerminalVaultRejectionBroker extends FakeBroker {
   executeProviderStream = async(request: unknown, _signal: AbortSignal | undefined, callId: string, onRequestSent?: () => void) => {
     onRequestSent?.();
     this.calls.push(request);
+    const requestBody = (request as { body?: { stream?: unknown } }).body;
+    if (requestBody?.stream !== true) {
+      throw new VaultBrokerError('invalid_upstream_response', 'Synthetic Vault guard rejection', 502, 'response_uninspectable');
+    }
     const body = JSON.stringify({
       type: 'error',
       error: { type: 'invalid_request_error', message: 'The Vault blocked this provider response because it could not inspect it safely; it will not be retried.' },
@@ -758,8 +763,8 @@ describe('provider bridge never falsely denies a healthy container job', () => {
 });
 
 describe('Claude Code non-streaming fallback after Vault stream denial', () => {
-  it('answers the matching fallback locally instead of issuing a second upstream POST', async() => {
-    // risk: Claude Code retries a mid-stream terminal Vault denial as stream=false and duplicates the provider POST
+  it('allows one stream:false fallback to reach Vault and receive the fixed denial', async() => {
+    // risk: Claude Code retries a mid-stream terminal Vault denial without the Vault stopping the second request.
     const broker = new TerminalVaultRejectionBroker();
     const { send } = await openBridge({
       provider: 'claude-code',
@@ -793,6 +798,47 @@ describe('Claude Code non-streaming fallback after Vault stream denial', () => {
       error: { type: 'invalid_request_error' },
       retryable: false,
     });
-    expect(broker.calls).toHaveLength(1);
+    expect(broker.calls).toHaveLength(2);
+  });
+});
+
+describe('Vault stream error dispatch', () => {
+  const request = {
+    claims: { sub: 'principal-1', agent_id: 'agent-1', pod_id: 'pod-1' },
+    operation: 'provider.cli',
+    ref: { integrationId: 'anthropic', accountId: 'synthetic' },
+    url: 'https://api.anthropic.com/v1/messages',
+    method: 'POST',
+    body: { model: 'synthetic', stream: true },
+    injections: [],
+  } as Parameters<LocalVaultBrokerClient['executeProviderStream']>[0];
+
+  it('dispatches trusted approval_required 428 through the normal stream error handler', async() => {
+    // risk: the stream wrapper must not bypass the owner's approval flow for a trusted Vault denial.
+    const transport = vi.fn(async() => Response.json({ error: 'approval_required', message: 'operation-17', operationId: 'operation-17' }, {
+      status: 428,
+      headers: { 'x-sulla-vault-error': 'approval_required' },
+    }));
+    const client = new LocalVaultBrokerClient('https://127.0.0.1:30135', { serviceId: 'sulla-tools', serviceToken: 'fixture' }, transport, transport);
+
+    await expect(client.executeProviderStream(request, undefined, '123e4567-e89b-42d3-a456-426614174000')).rejects.toBeInstanceOf(VaultApprovalRequiredError);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it('invalidates the cached principal on a trusted invalid_caller_identity 403', async() => {
+    // risk: a stale signed principal must be invalidated when a streamed broker call is denied.
+    const invalidatePrincipal = vi.fn();
+    const transport = vi.fn(async() => Response.json({ error: 'invalid_caller_identity', message: 'Broker principal is not unlocked' }, {
+      status: 403,
+      headers: { 'x-sulla-vault-error': 'invalid_caller_identity' },
+    }));
+    const client = new LocalVaultBrokerClient(
+      'https://127.0.0.1:30135', { serviceId: 'sulla-tools', serviceToken: 'fixture' }, transport, transport, invalidatePrincipal,
+    );
+
+    await expect(client.executeProviderStream(request, undefined, '123e4567-e89b-42d3-a456-426614174000')).rejects.toMatchObject({
+      code: 'invalid_caller_identity', status: 403,
+    });
+    expect(invalidatePrincipal).toHaveBeenCalledTimes(1);
   });
 });
