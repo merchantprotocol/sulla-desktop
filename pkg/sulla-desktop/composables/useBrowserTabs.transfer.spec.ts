@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { adoptTransferredTab, applyTransferAdoption, type BrowserTab, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder } from './useBrowserTabs';
+import { adoptTransferredTab, applyTransferAdoption, type BrowserTab, persistActiveTabId, releaseTransferredTab, shouldEnsureOneTab, shouldCloseAfterTransfer, shouldPersistTabList, tabDropIndexInVisualOrder, useBrowserTabs } from './useBrowserTabs';
 
 // useBrowserTabs registers ipcRenderer listeners at module load. Mock the typed
 // wrapper so the spec never loads the real 'electron' package (binary path only in Node).
@@ -24,6 +24,33 @@ describe('tab-host persistence isolation', () => {
     expect(shouldPersistTabList('?tabHost=1&tabId=one')).toBe(false);
     expect(shouldPersistTabList('?windowKey=main')).toBe(true);
   });
+});
+
+describe('new tab descriptor intent', () => {
+  it('keeps the requested initial subview for the first Conversations mount', () => {
+    const store = useBrowserTabs();
+    const tab = store.createTab('about:blank', {
+      mode: 'conversations', initialSubview: 'secretary',
+    });
+
+    try {
+      expect(tab).toMatchObject({ mode: 'conversations', initialSubview: 'secretary' });
+    } finally {
+      store.releaseTab(tab.id);
+    }
+  });
+
+  it('stores the main-issued browser identity on the renderer descriptor', () => {
+    const store = useBrowserTabs();
+    const tab = store.createTab('https://agent-url.example/', { assetId: 'main-issued-agent-asset' });
+
+    try {
+      expect(tab.assetId).toBe('main-issued-agent-asset');
+    } finally {
+      store.releaseTab(tab.id);
+    }
+  });
+
 });
 
 describe('early tab transfer adoption', () => {
