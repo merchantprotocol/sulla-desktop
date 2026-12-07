@@ -17,6 +17,7 @@ import { BrowserTabWorker } from '../../../tools/browser/tab';
 import { ClickElementWorker } from '../../../tools/browser/click';
 import { SetFieldWorker } from '../../../tools/browser/fill';
 import { CredentialFilledDocumentGuard } from '../../../../main/browserTabs/CredentialFilledDocumentGuard';
+import { ScreenshotFieldRedaction } from '../../../../main/browserTabs/ScreenshotFieldRedaction';
 import { GuestBridge } from '../../../../main/browserTabs/GuestBridge';
 import { tabRegistry } from '../../../../main/browserTabs/TabRegistry';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/WebsiteLoginAutofillHandler';
@@ -146,7 +147,8 @@ function createHandler(webContents: SyntheticWebContents, broker: SyntheticFillB
 }
 
 function createBridge(webContents: SyntheticWebContents): GuestBridge {
-  return new GuestBridge(webContents as any, TAB_ID, { capture: vi.fn() } as any, vi.fn() as any);
+  return new GuestBridge(webContents as any, TAB_ID, { capture: vi.fn() } as any, vi.fn() as any,
+    new ScreenshotFieldRedaction({ warn: vi.fn() }));
 }
 
 function setToolState(worker: { setState: (state: unknown) => void }): void {

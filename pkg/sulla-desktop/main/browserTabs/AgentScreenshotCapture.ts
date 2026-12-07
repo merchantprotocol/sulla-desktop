@@ -69,8 +69,8 @@ class CaptureDeadlineExceeded extends Error {}
 export class AgentScreenshotCapture {
   private readonly tails = new WeakMap<WebContents, Promise<void>>();
 
-  capture(wc: WebContents, begin: BeginCapture, options: CaptureOptions = {}, overlays?: CaptureOverlays,
-    redaction?: CaptureRedaction): Promise<CapturedScreenshot> {
+  capture(wc: WebContents, begin: BeginCapture, redaction: CaptureRedaction, options: CaptureOptions = {},
+    overlays?: CaptureOverlays): Promise<CapturedScreenshot> {
     const scale = options.scale ?? 1;
     if (scale !== 1 && scale !== 2) throw new Error('scale must be 1 or 2');
     return this.serialize(wc, async() => {
@@ -79,18 +79,17 @@ export class AgentScreenshotCapture {
       let redactionAttempted = false;
       let redactionCleanupStarted = false;
       const removeRedaction = async() => {
-        if (!redaction || !redactionAttempted || redactionCleanupStarted) return;
+        if (!redactionAttempted || redactionCleanupStarted) return;
         redactionCleanupStarted = true;
         await this.until(redaction.remove(), Date.now() + 1000);
       };
       try {
-        if (redaction) {
-          redactionAttempted = true;
-          await this.until(redaction.apply(), deadline);
-        }
+        redactionAttempted = true;
+        await this.until(redaction.apply(), deadline);
         placement = begin(options.viewport);
+        const settleDeadline = Math.min(deadline, Date.now() + AgentScreenshotCapture.settleBudgetMs);
         const screenshot = await this.withDebugger(wc, (command, deadline) =>
-          this.captureOne(wc, placement!, scale, options, command, deadline, overlays), deadline);
+          this.captureOne(wc, placement!, scale, options, command, deadline, settleDeadline, overlays), deadline);
         await removeRedaction();
         // Cleanup can yield (e.g. removing the grid or redaction). Don't return
         // a parked result if focus won during that final part of the transaction.
@@ -205,13 +204,13 @@ export class AgentScreenshotCapture {
   }
 
   private async captureOne(wc: WebContents, placement: CapturePlacement, devicePixelRatio: 1 | 2,
-    options: CaptureOptions, command: PageCommand, deadline: number, overlays?: CaptureOverlays): Promise<CapturedScreenshot> {
+    options: CaptureOptions, command: PageCommand, deadline: number, settleDeadline: number,
+    overlays?: CaptureOverlays): Promise<CapturedScreenshot> {
     const { displayDpr, parkedViewport } = placement;
     const liveHumanView = !parkedViewport;
     const readViewport = (): Promise<AgentViewport> => this.until(
       wc.executeJavaScript('({ width: window.innerWidth, height: window.innerHeight })'), deadline);
-    const readiness = parkedViewport ? await this.observeParkedViewport(wc, placement, parkedViewport,
-      deadline - AgentScreenshotCapture.captureBudgetMs + AgentScreenshotCapture.settleBudgetMs) : undefined;
+    const readiness = parkedViewport ? await this.observeParkedViewport(wc, placement, parkedViewport, settleDeadline) : undefined;
     const fallback = readiness?.settled === false;
     const viewport = parkedViewport ?? await readViewport();
     let overlaysAttempted = false;

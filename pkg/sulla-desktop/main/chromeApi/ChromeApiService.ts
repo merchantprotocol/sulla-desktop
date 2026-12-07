@@ -29,6 +29,8 @@ import { ChromeEventImpl } from './chromeEvent';
 
 import type { SullaWebRequestFixer } from '@pkg/SullaWebRequestFixer';
 import type { CaptureOptions } from '@pkg/main/browserTabs/AgentScreenshotCapture';
+import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
+import type { ScreenshotFieldRedaction } from '@pkg/main/browserTabs/ScreenshotFieldRedaction';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
 import type { TabCaller } from '@pkg/main/browserTabs/TabCaller';
@@ -223,7 +225,8 @@ export class ChromeApiService implements ChromeApi {
   // Storage
   private localStorage = new SullaStorageArea('local');
 
-  private constructor(tabViewManager: BrowserTabViewManager, private readonly hiddenLayout: HiddenTabLayout, tabAccessPolicy = new TabAccessPolicy()) {
+  private constructor(tabViewManager: BrowserTabViewManager, private readonly hiddenLayout: HiddenTabLayout,
+    private readonly screenshotFieldRedaction: ScreenshotFieldRedaction, tabAccessPolicy = new TabAccessPolicy()) {
     this.tabViewManager = tabViewManager;
     this.tabAccessPolicy = tabAccessPolicy;
     this.bindWebRequestFixer();
@@ -338,6 +341,7 @@ export class ChromeApiService implements ChromeApi {
       ChromeApiService.instance = new ChromeApiService(
         tabViewManager,
         new HiddenTabLayout(tabViewManager.agentViewports, tabViewManager.parkedEmulation),
+        tabViewManager.screenshotFieldRedaction,
         new TabAccessPolicy(),
       );
     }
@@ -620,16 +624,19 @@ export class ChromeApiService implements ChromeApi {
     return this.withHiddenTabOperation(tabId, async() => {
       const view = this.hiddenViews.get(tabId);
       if (!view || view.webContents.isDestroyed()) throw new Error('Hidden tab not found');
+      const webContents = view.webContents;
+      const redaction = this.screenshotFieldRedaction.forWebContents(webContents,
+        () => CredentialFilledDocumentGuard.forWebContents(webContents).isCredentialFilledDocument());
       const parkedOwner = this.hiddenLayout.owner(view);
       const window = parkedOwner ?? this.ownerWindow();
       if (!window || window.isDestroyed()) throw new Error('Cannot capture without a browser window');
-      return this.hiddenLayout.whileAwake(view.webContents, async() => {
+      return this.hiddenLayout.whileAwake(webContents, async() => {
         try {
           if (!parkedOwner) this.hiddenLayout.prepare(view, window);
-          return await this.tabViewManager.agentScreenshots.capture(view.webContents,
-            once => this.tabViewManager.beginHiddenCapture(view, window, once), options);
+          return await this.tabViewManager.agentScreenshots.capture(webContents,
+            once => this.tabViewManager.beginHiddenCapture(view, window, once), redaction, options);
         } finally {
-          if (!parkedOwner && !view.webContents.isDestroyed()) {
+          if (!parkedOwner && !webContents.isDestroyed()) {
             this.hiddenLayout.detach(view);
             this.hiddenLayout.prepare(view, null);
           }

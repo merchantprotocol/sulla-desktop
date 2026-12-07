@@ -38,16 +38,6 @@ const HAS_FILLED_PASSWORD_FIELD_SCRIPT = `(function() {
   return false;
 })()`;
 
-const SCREENSHOT_FIELD_REDACTION_SCRIPT = `(function(redactAllFields) {
-  if (!document.documentElement) return false;
-  var selector = redactAllFields ? 'input, textarea, select' : 'input[type="password"], input[data-sulla-password-field]';
-  var style = document.createElement('style');
-  style.setAttribute('data-sulla-field-redaction', '1');
-  style.textContent = selector + ' { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }';
-  (document.head || document.documentElement).appendChild(style);
-  return true;
-})`;
-
 /**
  * Background Browse Tool — open a hidden tab, navigate, read or capture content, close.
  *
@@ -180,29 +170,9 @@ export class BackgroundBrowseWorker extends BaseTool {
         }
 
         const bridge = tabRegistry.bridge(String(input.tabId), caller);
-        const webContents = BrowserTabViewManager.getInstance().getWebContents(String(input.tabId));
-        const guard = webContents ? CredentialFilledDocumentGuard.forWebContents(webContents) : null;
-        const redactAllFields = bridge?.isCredentialFilledDocument() ?? guard?.isCredentialFilledDocument() ?? false;
-        let redactionApplied = false;
-        const injected = await chrome.scripting.executeScript({
-          target: { tabId: input.tabId },
-          code: `(${ SCREENSHOT_FIELD_REDACTION_SCRIPT })(${ redactAllFields })`,
+        const screenshot = await chrome.captureHiddenTabScreenshot(input.tabId, {
+          viewport: input.viewport, fullPage: input.fullPage, scale: input.scale,
         }, caller);
-        if (injected[0]?.result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
-        redactionApplied = true;
-        let screenshot;
-        try {
-          screenshot = await chrome.captureHiddenTabScreenshot(input.tabId, {
-            viewport: input.viewport, fullPage: input.fullPage, scale: input.scale,
-          }, caller);
-        } finally {
-          if (redactionApplied) {
-            await chrome.scripting.executeScript({
-              target: { tabId: input.tabId },
-              code: `document.querySelectorAll('[data-sulla-field-redaction]').forEach(el => el.remove())`,
-            }, caller);
-          }
-        }
 
         if (!screenshot) {
           return {

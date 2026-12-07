@@ -278,7 +278,8 @@ export class TabRegistry {
     // A bridge means an agent is about to drive this tab: make sure a slept
     // background tab is awake (compositor + timers) before it does.
     manager.wakeView(assetId);
-    return new GuestBridge(wc, assetId, manager.agentScreenshots, once => manager.beginTabCapture(assetId, wc, once));
+    return new GuestBridge(wc, assetId, manager.agentScreenshots, once => manager.beginTabCapture(assetId, wc, once),
+      manager.screenshotFieldRedaction);
   }
 
   /** Guard registry-owned tabs before an agent reaches a secondary browser API path. */

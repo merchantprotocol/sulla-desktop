@@ -11,6 +11,7 @@ import { SullaWebRequestFixer } from '@pkg/SullaWebRequestFixer';
 import { AgentScreenshotCapture, type CapturePlacement } from '@pkg/main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy, type AgentViewport } from '@pkg/main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
+import { ScreenshotFieldRedaction } from '@pkg/main/browserTabs/ScreenshotFieldRedaction';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { BrowserPermissionPolicy, SitePermissionStore, originOf } from '@pkg/main/browserTabs/browserPermissions';
 import { BROWSER_SESSION_PARTITION, getBrowserSession } from '@pkg/main/browserTabs/browserSession';
@@ -200,6 +201,7 @@ export class BrowserTabViewManager {
 
   private constructor(readonly agentViewports: AgentViewportPolicy, readonly agentScreenshots: AgentScreenshotCapture,
     readonly parkedEmulation: ParkedViewportEmulation,
+    readonly screenshotFieldRedaction: ScreenshotFieldRedaction,
     /** Views (the vault popup) kept above whichever page view this manager promotes. */
     readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console)) {}
 
@@ -210,7 +212,10 @@ export class BrowserTabViewManager {
   static getInstance(): BrowserTabViewManager {
     if (!BrowserTabViewManager.instance) {
       const viewports = new AgentViewportPolicy();
-      BrowserTabViewManager.instance = new BrowserTabViewManager(viewports, new AgentScreenshotCapture(), new ParkedViewportEmulation());
+      const screenshots = new AgentScreenshotCapture();
+      const screenshotFieldRedaction = new ScreenshotFieldRedaction(console);
+      BrowserTabViewManager.instance = new BrowserTabViewManager(viewports, screenshots,
+        new ParkedViewportEmulation(), screenshotFieldRedaction);
     }
 
     return BrowserTabViewManager.instance;

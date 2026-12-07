@@ -26,6 +26,9 @@ import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } fro
 import { GuestBridge } from '../main/browserTabs/GuestBridge';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
+import { CredentialFilledDocumentGuard } from '../main/browserTabs/CredentialFilledDocumentGuard';
+import { ScreenshotFieldRedaction } from '../main/browserTabs/ScreenshotFieldRedaction';
+import { ChromeApiService } from '../main/chromeApi/ChromeApiService';
 import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
@@ -232,6 +235,8 @@ class CaptureEdge extends EventEmitter {
   rect = { ...pane };
   emulated?: { width: number; height: number };
   throttled = true;
+  private nextInsertedCssKey = 0;
+  readonly insertedCss = new Map<string, string>();
   get size() {
     return this.emulated ?? (this.rect.x < 0 ? { width: 0, height: 0 } : { width: this.rect.width, height: this.rect.height });
   }
@@ -247,10 +252,18 @@ class CaptureEdge extends EventEmitter {
     throw new Error(`Disallowed capture command: ${ name }`);
   });
   readonly executeJavaScript = vi.fn(async(_code: string) => this.size);
+  readonly insertCSS = vi.fn(async(css: string) => {
+    const key = `capture-edge-css-${ ++this.nextInsertedCssKey }`;
+    this.insertedCss.set(key, css);
+    return key;
+  });
+  readonly removeInsertedCSS = vi.fn(async(key: string) => { this.insertedCss.delete(key) });
   readonly contents = {
     debugger: this, isDestroyed: () => this.destroyed, isCrashed: () => this.crashed,
     isLoadingMainFrame: () => false, getURL: () => this.live ? 'about:blank' : '', getOSProcessId: () => 42,
     executeJavaScript: this.executeJavaScript,
+    insertCSS: this.insertCSS,
+    removeInsertedCSS: this.removeInsertedCSS,
     on: this.on.bind(this),
     getBackgroundThrottling: () => this.throttled,
     setBackgroundThrottling: vi.fn((enabled: boolean) => { this.throttled = enabled }),
@@ -266,7 +279,9 @@ function fixture(focused = false, displayDpr = 1, persisted: typeof laptop | nul
   const owner = { ...ownerWindow(101), getBounds: () => ({ x: displayDpr === 2 ? 2000 : 0 }) };
   const wc = edge.contents as unknown as Electron.WebContents;
   const service = new AgentScreenshotCapture();
-  const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [new AgentViewportPolicy(), service, new ParkedViewportEmulation()]);
+  const screenshotFieldRedaction = new ScreenshotFieldRedaction({ warn: vi.fn() });
+  const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any,
+    [new AgentViewportPolicy(), service, new ParkedViewportEmulation(), screenshotFieldRedaction]);
   // Seed Electron's registered view and owner without launching Chromium.
   (manager as any).views.set('tab', edge.view);
   (manager as any).owners.set('tab', owner);
@@ -279,7 +294,8 @@ function fixture(focused = false, displayDpr = 1, persisted: typeof laptop | nul
   edge.contents.enableDeviceEmulation.mockClear();
   edge.contents.disableDeviceEmulation.mockClear();
   const capture = (options?: CaptureOptions, overlays?: CaptureOverlays) =>
-    service.capture(wc, once => manager.beginTabCapture('tab', wc, once), options, overlays);
+    service.capture(wc, once => manager.beginTabCapture('tab', wc, once),
+      screenshotFieldRedaction.forWebContents(wc, () => false), options, overlays);
   return { edge, wc, owner, manager, service, focus, capture };
 }
 
@@ -291,7 +307,7 @@ describe('parked renderer liveness', () => {
       loadURL: vi.fn(async() => {}) };
     vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
     const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [
-      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(),
+      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(), new ScreenshotFieldRedaction({ warn: vi.fn() }),
     ]);
     vi.spyOn(manager as any, 'ensureSession').mockReturnValue(webContents.session);
     try {
@@ -638,7 +654,9 @@ describe('native screenshot transactions', () => {
     const layout = new HiddenTabLayout(manager.agentViewports, manager.parkedEmulation);
     layout.prepare(edge.view as any, owner as any, laptop);
     expect(edge.size).toEqual(laptop);
-    const captureHidden = () => service.capture(wc, once => manager.beginHiddenCapture(edge.view as any, owner as any, once), { viewport: phone });
+    const redaction = new ScreenshotFieldRedaction({ warn: vi.fn() });
+    const captureHidden = () => service.capture(wc, once => manager.beginHiddenCapture(edge.view as any, owner as any, once),
+      redaction.forWebContents(wc, () => false), { viewport: phone });
     expect((await captureHidden()).metadata.viewport).toEqual(phone);
     expect(edge.size).toEqual(laptop);
     edge.captureFrame.mockRejectedValueOnce(new Error('closed'));
@@ -715,7 +733,7 @@ describe('parked agent viewport and drawable bounds together', () => {
       loadURL: vi.fn(async() => {}) };
     vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
     const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [
-      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(),
+      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(), new ScreenshotFieldRedaction({ warn: vi.fn() }),
     ]);
     vi.spyOn(manager as any, 'ensureSession').mockReturnValue(webContents.session);
     try {
@@ -755,7 +773,7 @@ describe('vault popup stays above the page view', () => {
     const owner = { ...ownerWindow(141), contentView, setContentProtection: vi.fn(), getBounds: () => ({ x: 0 }) };
     const page = new CaptureEdge();
     const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [
-      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(),
+      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(), new ScreenshotFieldRedaction({ warn: vi.fn() }),
     ]);
     (manager as any).views.set('page', page.view);
     (manager as any).owners.set('page', owner);
@@ -819,8 +837,17 @@ describe('vault popup stays above the page view', () => {
 
 class ScreenshotDebugger extends EventEmitter {
   private attached = false;
-  readonly redactionCounts: number[] = [];
-  readonly redactionTokens: string[][] = [];
+  readonly insertedCssAtCapture: Array<Array<{ key: string; css: string }>> = [];
+  readonly fieldSelectorsAtCapture: string[][] = [];
+  private captureGate: Promise<void> | null = null;
+  private signalCaptureStarted: (() => void) | null = null;
+
+  blockNextCapture(): { started: Promise<void>; release: () => void } {
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { this.signalCaptureStarted = resolve });
+    this.captureGate = new Promise<void>(resolve => { release = resolve });
+    return { started, release };
+  }
 
   constructor(private readonly contents: ScreenshotWebContents) { super() }
 
@@ -833,8 +860,19 @@ class ScreenshotDebugger extends EventEmitter {
       cssContentSize: { height: 600 }, cssVisualViewport: { pageX: 0, pageY: 0 },
     };
     if (name === 'Page.captureScreenshot') {
-      this.redactionCounts.push(this.contents.redactionStyles.size);
-      this.redactionTokens.push(Array.from(this.contents.redactionStyles.values()));
+      this.signalCaptureStarted?.();
+      this.signalCaptureStarted = null;
+      if (this.captureGate) {
+        const gate = this.captureGate;
+        this.captureGate = null;
+        await gate;
+      }
+      this.insertedCssAtCapture.push(Array.from(this.contents.insertedCss, ([key, css]) => ({ key, css })));
+      this.fieldSelectorsAtCapture.push([
+        ...Array.from(this.contents.insertedCss.values(), css => css.startsWith('input, textarea, select')
+          ? 'input, textarea, select'
+          : 'input[type="password"], input[data-sulla-password-field]'),
+      ]);
       return { data: 'encoded' };
     }
     throw new Error(`Disallowed screenshot command: ${ name }`);
@@ -842,30 +880,36 @@ class ScreenshotDebugger extends EventEmitter {
 }
 
 class ScreenshotWebContents extends EventEmitter {
-  readonly redactionStyles = new Map<number, string>();
+  readonly insertedCss = new Map<string, string>();
   readonly debugger = new ScreenshotDebugger(this);
-  neverResolveRedaction = false;
-  private nextStyleId = 0;
+  neverResolveCssInsertion = false;
+  rejectNextCssInsertion = false;
+  rejectNextCssRemoval = false;
+  private nextCssKey = 0;
 
   isDestroyed(): boolean { return false }
 
+  readonly insertCSS = vi.fn((css: string, _options?: { cssOrigin?: 'author' | 'user' }): Promise<string> => {
+    if (this.neverResolveCssInsertion) return new Promise<string>(() => {});
+    if (this.rejectNextCssInsertion) {
+      this.rejectNextCssInsertion = false;
+      return Promise.reject(new Error('synthetic insertCSS failure'));
+    }
+    const key = `inserted-css-${ ++this.nextCssKey }`;
+    this.insertedCss.set(key, css);
+    return Promise.resolve(key);
+  });
+
+  readonly removeInsertedCSS = vi.fn((key: string): Promise<void> => {
+    if (this.rejectNextCssRemoval) {
+      this.rejectNextCssRemoval = false;
+      return Promise.reject(new Error('synthetic removeInsertedCSS failure'));
+    }
+    this.insertedCss.delete(key);
+    return Promise.resolve();
+  });
+
   readonly executeJavaScript = vi.fn((code: string): Promise<unknown> => {
-    if (code.includes("setAttribute('data-sulla-field-redaction'")) {
-      if (this.neverResolveRedaction) return new Promise<unknown>(() => {});
-      const token = code.match(/setAttribute\('data-sulla-field-redaction',\s*["']([^"']+)["']\)/)?.[1] ?? 'legacy';
-      this.redactionStyles.set(++this.nextStyleId, token);
-      return Promise.resolve(true);
-    }
-    if (code.includes('querySelectorAll') && code.includes('data-sulla-field-redaction')) {
-      const token = code.match(/querySelectorAll\('\[data-sulla-field-redaction="([^"]+)"\]'\)/)?.[1];
-      if (token === undefined) this.redactionStyles.clear();
-      else {
-        for (const [id, styleToken] of this.redactionStyles) {
-          if (styleToken === token) this.redactionStyles.delete(id);
-        }
-      }
-      return Promise.resolve(undefined);
-    }
     if (code.includes('window.innerWidth')) return Promise.resolve({ width: 800, height: 600 });
     throw new Error(`Unexpected page script: ${ code }`);
   });
@@ -873,30 +917,55 @@ class ScreenshotWebContents extends EventEmitter {
 
 function createScreenshotBridge(contents: ScreenshotWebContents): GuestBridge {
   const begin = () => ({ resized: false, displayDpr: 1, assertCurrent: () => {}, release: () => {} });
-  return new GuestBridge(contents as any, 'screenshot-test', new AgentScreenshotCapture(), begin as any);
+  return new GuestBridge(contents as any, 'screenshot-test', new AgentScreenshotCapture(), begin as any,
+    new ScreenshotFieldRedaction({ warn: vi.fn() }));
+}
+
+function createHiddenScreenshotService(contents: ScreenshotWebContents): { chrome: ChromeApiService; logger: { warn: ReturnType<typeof vi.fn> } } {
+  const owner = { isDestroyed: () => false };
+  const view = { webContents: contents };
+  const logger = { warn: vi.fn() };
+  const manager = {
+    agentScreenshots: new AgentScreenshotCapture(),
+    beginHiddenCapture: () => ({ resized: false, displayDpr: 1, assertCurrent: () => {}, release: () => {} }),
+  };
+  const service = Object.create(ChromeApiService.prototype) as any;
+  service.hiddenViews = new Map([['hidden-screenshot-test', view]]);
+  service.hiddenTabOperationTails = new Map();
+  service.hiddenLayout = {
+    owner: () => owner,
+    whileAwake: (_wc: unknown, operation: () => unknown) => operation(),
+    prepare: vi.fn(),
+    detach: vi.fn(),
+  };
+  service.tabViewManager = manager;
+  service.screenshotFieldRedaction = new ScreenshotFieldRedaction(logger);
+  return { chrome: service as ChromeApiService, logger };
 }
 
 describe('agent screenshot field redaction', () => {
-  it('keeps a redaction style in place for every serialized concurrent capture', async() => {
+  it('keeps exactly one native mask active for every serialized concurrent capture', async() => {
     const contents = new ScreenshotWebContents();
     const bridge = createScreenshotBridge(contents);
-    bridge.markCredentialFilledDocument();
 
     await Promise.all(Array.from({ length: 3 }, () => bridge.captureScreenshot()));
 
-    expect(contents.debugger.redactionCounts).toEqual([1, 1, 1]);
-    const tokens = contents.debugger.redactionTokens.flat();
-    expect(new Set(tokens).size).toBe(3);
-    expect(contents.redactionStyles.size).toBe(0);
+    expect(contents.debugger.insertedCssAtCapture).toHaveLength(3);
+    expect(contents.debugger.insertedCssAtCapture.map(active => active.length)).toEqual([1, 1, 1]);
+    const keys = contents.debugger.insertedCssAtCapture.flat().map(style => style.key);
+    expect(new Set(keys).size).toBe(3);
+    expect(contents.insertCSS.mock.calls.map(([, options]) => options)).toEqual([
+      { cssOrigin: 'user' }, { cssOrigin: 'user' }, { cssOrigin: 'user' },
+    ]);
+    expect(contents.insertedCss.size).toBe(0);
   });
 
-  it('bounds a never-resolving redaction injection and never captures without it', async() => {
+  it('bounds a never-resolving insertCSS and never captures without the mask', async() => {
     vi.useFakeTimers();
     try {
       const contents = new ScreenshotWebContents();
-      contents.neverResolveRedaction = true;
+      contents.neverResolveCssInsertion = true;
       const bridge = createScreenshotBridge(contents);
-      bridge.markCredentialFilledDocument();
       const startedAt = Date.now();
       let settled = false;
       let failure: unknown;
@@ -911,10 +980,115 @@ describe('agent screenshot field redaction', () => {
       expect(settled).toBe(true);
       expect(Date.now() - startedAt).toBeLessThan(15_000);
       expect(failure).toMatchObject({ message: 'Timed out capturing browser viewport' });
-      expect(contents.debugger.redactionCounts).toEqual([]);
+      expect(contents.debugger.insertedCssAtCapture).toEqual([]);
       if (settled) await pending;
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('fails closed when native field-redaction insertion rejects', async() => {
+    const contents = new ScreenshotWebContents();
+    contents.rejectNextCssInsertion = true;
+    const bridge = createScreenshotBridge(contents);
+
+    await expect(bridge.captureScreenshot()).rejects.toThrow('Browser screenshot field redaction is unavailable.');
+    expect(contents.debugger.insertedCssAtCapture).toEqual([]);
+  });
+
+  it('masks every concurrent hidden-tab capture at capture time', async() => {
+    const contents = new ScreenshotWebContents();
+    const { chrome } = createHiddenScreenshotService(contents);
+
+    await Promise.all([
+      chrome.captureHiddenTabScreenshot('hidden-screenshot-test'),
+      chrome.captureHiddenTabScreenshot('hidden-screenshot-test'),
+    ]);
+
+    expect(contents.debugger.insertedCssAtCapture).toHaveLength(2);
+    for (const active of contents.debugger.insertedCssAtCapture) {
+      expect(active).toHaveLength(1);
+      expect(active[0].css).toContain('input[type="password"], input[data-sulla-password-field]');
+    }
+    expect(contents.insertedCss.size).toBe(0);
+  });
+
+  it('uses the credential-filled scope at the queued capture apply time', async() => {
+    const contents = new ScreenshotWebContents();
+    const bridge = createScreenshotBridge(contents);
+    const firstCapture = contents.debugger.blockNextCapture();
+    const first = bridge.captureScreenshot();
+    await firstCapture.started;
+
+    const queued = bridge.captureScreenshot();
+    bridge.markCredentialFilledDocument();
+    firstCapture.release();
+    await Promise.all([first, queued]);
+
+    expect(contents.debugger.fieldSelectorsAtCapture).toEqual([
+      ['input[type="password"], input[data-sulla-password-field]'],
+      ['input, textarea, select'],
+    ]);
+  });
+
+  it('keeps a foreign insertedCSS key while each GuestBridge capture owns one mask key', async() => {
+    const contents = new ScreenshotWebContents();
+    contents.insertedCss.set('foreign-style-key', '.foreign { color: red }');
+    const bridge = createScreenshotBridge(contents);
+
+    await Promise.all(Array.from({ length: 3 }, () => bridge.captureScreenshot()));
+
+    expect(contents.debugger.insertedCssAtCapture).toHaveLength(3);
+    const ownKeys = new Set<string>();
+    for (const active of contents.debugger.insertedCssAtCapture) {
+      expect(active).toHaveLength(2);
+      expect(active.map(style => style.key)).toContain('foreign-style-key');
+      expect(active.map(style => style.css).some(css => css.includes('input[type="password"]'))).toBe(true);
+      ownKeys.add(active.find(style => style.key !== 'foreign-style-key')!.key);
+    }
+    expect(ownKeys.size).toBe(3);
+    expect(Array.from(contents.insertedCss.keys())).toEqual(['foreign-style-key']);
+  });
+
+  it('rejects a never-resolving native CSS insertion at the capture deadline without taking a screenshot', async() => {
+    vi.useFakeTimers();
+    try {
+      const contents = new ScreenshotWebContents();
+      contents.neverResolveCssInsertion = true;
+      const { chrome } = createHiddenScreenshotService(contents);
+      let settled = false;
+      let failure: unknown;
+      const pending = chrome.captureHiddenTabScreenshot('hidden-screenshot-test').then(() => { settled = true }, error => {
+        settled = true;
+        failure = error;
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(10_001);
+
+      expect(settled).toBe(true);
+      expect(failure).toMatchObject({ message: 'Timed out capturing browser viewport' });
+      expect(contents.debugger.insertedCssAtCapture).toEqual([]);
+      await pending;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('retries a rejected insertedCSS removal on the next capture', async() => {
+    const contents = new ScreenshotWebContents();
+    contents.rejectNextCssRemoval = true;
+    const { chrome, logger } = createHiddenScreenshotService(contents);
+
+    await chrome.captureHiddenTabScreenshot('hidden-screenshot-test');
+    const firstKey = contents.debugger.insertedCssAtCapture[0]?.[0]?.key;
+    await chrome.captureHiddenTabScreenshot('hidden-screenshot-test');
+
+    expect(firstKey).toBeDefined();
+    expect(contents.removeInsertedCSS.mock.calls.filter(([key]) => key === firstKey)).toHaveLength(2);
+    expect(contents.insertedCss.size).toBe(0);
+    expect(contents.debugger.insertedCssAtCapture[0].some(style => style.key === firstKey)).toBe(true);
+    expect(contents.debugger.insertedCssAtCapture[1].some(style => style.key === firstKey)).toBe(false);
+    expect(logger.warn).toHaveBeenCalledOnce();
   });
 });

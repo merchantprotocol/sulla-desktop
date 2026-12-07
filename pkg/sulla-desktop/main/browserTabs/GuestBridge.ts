@@ -18,10 +18,9 @@
 // CDP-based methods (screenshot, trusted mouse/keyboard events) use
 // `webContents` APIs directly — no guest-side code needed.
 
-import { randomUUID } from 'node:crypto';
-
-import type { AgentScreenshotCapture, BeginCapture, CaptureOptions, CaptureOverlays, CaptureRedaction } from './AgentScreenshotCapture';
+import type { AgentScreenshotCapture, BeginCapture, CaptureOptions, CaptureOverlays } from './AgentScreenshotCapture';
 import { CredentialFilledDocumentGuard } from './CredentialFilledDocumentGuard';
+import type { ScreenshotFieldRedaction } from './ScreenshotFieldRedaction';
 import { markSyntheticInput } from './syntheticInput';
 
 import type { WebContents } from 'electron';
@@ -34,7 +33,8 @@ export class GuestBridge {
   private readonly credentialGuard: CredentialFilledDocumentGuard;
 
   constructor(private readonly wc: WebContents, public readonly assetId: string,
-    private readonly screenshots: AgentScreenshotCapture, private readonly beginCapture: BeginCapture) {
+    private readonly screenshots: AgentScreenshotCapture, private readonly beginCapture: BeginCapture,
+    private readonly screenshotFieldRedaction: ScreenshotFieldRedaction) {
     this.credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc);
   }
 
@@ -253,29 +253,9 @@ export class GuestBridge {
 
   // ── Screenshot capture (Chrome DevTools Protocol) ────────────────
   async captureScreenshot(options: CaptureOptions = {}, overlays?: CaptureOverlays) {
-    const redactFormFields = this.credentialGuard.isCredentialFilledDocument();
-    const cssSelector = redactFormFields
-      ? 'input, textarea, select'
-      : 'input[type="password"], input[data-sulla-password-field]';
-    const redactionToken = randomUUID();
-    const redaction: CaptureRedaction = {
-      apply: async() => {
-        const result = await this.exec(`(function() {
-          if (!document.documentElement) return false;
-          var style = document.createElement('style');
-          style.setAttribute('data-sulla-field-redaction', ${ JSON.stringify(redactionToken) });
-          style.textContent = ${ JSON.stringify(`${ cssSelector } { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }`) };
-          (document.head || document.documentElement).appendChild(style);
-          return true;
-        })()`);
-        if (result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
-      },
-      remove: async() => {
-        await this.exec(`document.querySelectorAll('[data-sulla-field-redaction=${ JSON.stringify(redactionToken) }]').forEach(el => el.remove())`);
-      },
-    };
-
-    return this.screenshots.capture(this.wc, this.beginCapture, options, overlays, redaction);
+    const redaction = this.screenshotFieldRedaction.forWebContents(this.wc,
+      () => CredentialFilledDocumentGuard.forWebContents(this.wc).isCredentialFilledDocument());
+    return this.screenshots.capture(this.wc, this.beginCapture, redaction, options, overlays);
   }
 
   /** Agent input — stamped so the tab doesn't mistake it for the human. */
