@@ -69,7 +69,7 @@ export class BrokerResponseStreamScanner {
           callback(new LocalVaultError('response_too_large', 502, 'Broker stream exceeded the size limit'));
           return;
         }
-        if (buffered && options.guardBuffersUntilComplete && receivedBytes > maxBufferedBytes) {
+        if (buffered && receivedBytes > maxBufferedBytes) {
           callback(new LocalVaultError('response_too_large', 502, 'Broker response exceeded the inspection limit'));
           return;
         }

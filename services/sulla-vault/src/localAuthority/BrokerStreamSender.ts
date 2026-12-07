@@ -243,15 +243,30 @@ export class BrokerStreamSender {
             )
             : undefined);
           const bufferJsonUntilInspected = credentialFormat === 'json';
-          const declaredJsonBytes = bufferJsonUntilInspected
+          const bufferUnframedTextUntilInspected = credentialFormat === 'text';
+          const bufferUntilInspected = bufferJsonUntilInspected || bufferUnframedTextUntilInspected;
+          const declaredBufferedBytes = bufferUntilInspected
             ? this.contentLengthBytes(response.headers['content-length'])
             : undefined;
           let reservedInspectionBytes = 0;
-          if (bufferJsonUntilInspected && declaredJsonBytes !== undefined) {
+          if (bufferUnframedTextUntilInspected && declaredBufferedBytes !== undefined && declaredBufferedBytes > MAX_CREDENTIAL_RESPONSE_FRAME_BYTES) {
+            fail(new LocalVaultError(
+              'invalid_upstream_response', 502, 'Credential-bearing unframed text exceeds its safe inspection bound',
+              'response_uninspectable', undefined, undefined, 'unframed_text_inspection_limit', true,
+            ), request, response);
+            return;
+          }
+          if (bufferJsonUntilInspected && declaredBufferedBytes !== undefined) {
             // Reserve the known, bounded body working set before the first byte can enter the inspector.
-            reservedInspectionBytes = this.credentialJsonInspectionReservationBytes(declaredJsonBytes);
+            reservedInspectionBytes = this.credentialJsonInspectionReservationBytes(declaredBufferedBytes);
             if (!sink.reserveResponseBytes(reservedInspectionBytes)) {
               // Whole-body JSON has not sent downstream headers yet, so reject cleanly and ask the caller to retry.
+              fail(this.jsonInspectionBusyError(), request, response);
+              return;
+            }
+          } else if (bufferUnframedTextUntilInspected && declaredBufferedBytes !== undefined) {
+            reservedInspectionBytes = declaredBufferedBytes;
+            if (!sink.reserveResponseBytes(reservedInspectionBytes)) {
               fail(this.jsonInspectionBusyError(), request, response);
               return;
             }
@@ -266,12 +281,12 @@ export class BrokerStreamSender {
             signal: abortController.signal,
             maxBytes: streamLimit,
             maxBufferedBytes: MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
-            bufferUntilComplete: bufferJsonUntilInspected,
+            bufferUntilComplete: bufferUntilInspected,
             guardBuffersUntilComplete: bufferJsonUntilInspected,
-            onBufferedBytes: bufferJsonUntilInspected ? bytesBuffered => {
-              const reservationBytes = this.credentialJsonInspectionReservationBytes(
-                bytesBuffered, declaredJsonBytes === undefined,
-              );
+            onBufferedBytes: bufferUntilInspected ? bytesBuffered => {
+              const reservationBytes = bufferJsonUntilInspected
+                ? this.credentialJsonInspectionReservationBytes(bytesBuffered, declaredBufferedBytes === undefined)
+                : bytesBuffered;
               if (reservationBytes <= reservedInspectionBytes) return;
               if (!sink.reserveResponseBytes(reservationBytes)) throw this.jsonInspectionBusyError();
               reservedInspectionBytes = reservationBytes;
