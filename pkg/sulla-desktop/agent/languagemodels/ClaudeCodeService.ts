@@ -1607,6 +1607,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           // tool_use block starts, thinking starts.
           const ev = parsed?.event;
           if (ev) {
+            if (ev.type === 'content_block_start') assistantMessages.noteBlockStart(ev.index);
             if (ev.type === 'message_start') {
               callbacks.onModelRequestStart?.();
               thinkingStream.finishBlock();
