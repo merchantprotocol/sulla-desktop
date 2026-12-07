@@ -3,12 +3,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { ConversationHistoryModel } from '../../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../../utils/sullaPaths';
 import { BaseTool, ToolResponse } from '../base';
+import {
+  ChatStallTraceRecordProjector,
+  sanitizeConversationLogId,
+  type ChatStallTraceEpisode,
+  type ChatStallTraceProjection,
+} from './ChatStallTraceRecordProjector';
 
 /**
  * Log files with no embedded thread/conversation id — global infra logs,
@@ -31,12 +38,15 @@ const MAX_BYTES_PER_FILE = 512 * 1024;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 
-// Matches the sanitization SullaLogger applies when building filenames
-// (resolveFilePath / resolveJsonlPath in SullaLogger.ts) — must stay in
-// sync with that logic or thread-id lookups silently miss.
-function sanitizeId(id: string): string {
-  return id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 200);
+export interface SearchConversationLogsDependencies {
+  resolveLogsDir: () => string;
+  getFileAssociations: (threadId: string) => Promise<{ log_file: string | null }>;
 }
+
+const DEFAULT_DEPENDENCIES: SearchConversationLogsDependencies = {
+  resolveLogsDir: () => resolveSullaLogsDir(),
+  getFileAssociations: threadId => ConversationHistoryModel.getFileAssociations(threadId),
+};
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -79,22 +89,46 @@ export class SearchConversationLogsWorker extends BaseTool {
   name = '';
   description = '';
 
+  private readonly traceProjector = new ChatStallTraceRecordProjector();
+
+  constructor(private readonly dependencies: SearchConversationLogsDependencies = DEFAULT_DEPENDENCIES) {
+    super();
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const threadId = typeof input.thread_id === 'string' ? input.thread_id.trim() : '';
-    const keyword = typeof input.keyword === 'string' ? input.keyword.trim().toLowerCase() : '';
+    const rawKeyword = typeof input.keyword === 'string' ? input.keyword : '';
+    const diagnosticMode = input.diagnostic_mode;
+    if (diagnosticMode !== undefined && diagnosticMode !== 'chat_stall_trace') {
+      return { successBoolean: false, responseString: 'Unsupported diagnostic mode.' };
+    }
+    if (diagnosticMode === 'chat_stall_trace' && rawKeyword.length > 512) {
+      return { successBoolean: true, responseString: 'No chat stall trace records matched the provided filter.' };
+    }
+    const keyword = rawKeyword.trim().toLowerCase();
     const days = input.days !== undefined && Number.isFinite(Number(input.days)) ? Number(input.days) : undefined;
     const since = typeof input.since === 'string' ? input.since.trim() : '';
     const limit = Math.min(Math.max(Number(input.limit) || DEFAULT_LIMIT, 1), MAX_LIMIT);
 
     let dir: string;
     try {
-      dir = resolveSullaLogsDir();
+      dir = this.dependencies.resolveLogsDir();
     } catch (err: any) {
-      return { successBoolean: false, responseString: `Could not resolve log directory: ${ err?.message || err }` };
+      return {
+        successBoolean: false,
+        responseString: diagnosticMode === 'chat_stall_trace'
+          ? 'Could not resolve the local trace log directory.'
+          : `Could not resolve log directory: ${ err?.message || err }`,
+      };
     }
 
     if (!fs.existsSync(dir)) {
-      return { successBoolean: true, responseString: `Log directory ${ dir } does not exist yet — no logs to search.` };
+      return {
+        successBoolean: true,
+        responseString: diagnosticMode === 'chat_stall_trace'
+          ? 'The local chat-stall trace log directory does not exist yet.'
+          : `Log directory ${ dir } does not exist yet — no logs to search.`,
+      };
     }
 
     let cutoffMs: number | undefined;
@@ -108,14 +142,14 @@ export class SearchConversationLogsWorker extends BaseTool {
     let candidates: string[];
 
     if (threadId) {
-      const safeId = sanitizeId(threadId);
+      const safeId = sanitizeConversationLogId(threadId);
       const logPattern = new RegExp(`_${ escapeRegExp(safeId) }\\.log$`);
       const jsonlName = `conv_${ safeId }.jsonl`;
       const allFiles = fs.readdirSync(dir);
       candidates = allFiles.filter(f => logPattern.test(f) || f === jsonlName);
 
       try {
-        const assoc = await ConversationHistoryModel.getFileAssociations(threadId);
+        const assoc = await this.dependencies.getFileAssociations(threadId);
         if (assoc.log_file) {
           const base = path.basename(assoc.log_file);
           if (!candidates.includes(base) && fs.existsSync(path.join(dir, base))) {
@@ -127,6 +161,9 @@ export class SearchConversationLogsWorker extends BaseTool {
       }
 
       if (candidates.length === 0) {
+        if (diagnosticMode === 'chat_stall_trace') {
+          return { successBoolean: true, responseString: 'No chat stall trace JSONL file found for the requested thread.' };
+        }
         return {
           successBoolean: true,
           responseString: `No log files found for thread ${ threadId } (looked for *_${ safeId }.log and ${ jsonlName }).`,
@@ -157,7 +194,7 @@ export class SearchConversationLogsWorker extends BaseTool {
         };
       }
 
-      if (!keyword) {
+      if (!keyword && diagnosticMode !== 'chat_stall_trace') {
         const preview = candidates.slice(0, limit).join('\n');
         const overflow = candidates.length > limit
           ? `\n… (${ candidates.length - limit } more — narrow with keyword or a shorter window)`
@@ -167,6 +204,10 @@ export class SearchConversationLogsWorker extends BaseTool {
           responseString: `${ candidates.length } thread-scoped log file(s) in the recency window:\n${ preview }${ overflow }`,
         };
       }
+    }
+
+    if (diagnosticMode === 'chat_stall_trace') {
+      return this.searchChatStallTrace(dir, candidates, threadId, keyword, rawKeyword, limit);
     }
 
     if (!keyword) {
@@ -209,5 +250,116 @@ export class SearchConversationLogsWorker extends BaseTool {
       successBoolean: true,
       responseString: `${ matches.length } matching line(s) for "${ keyword }":\n${ matches.join('\n') }`,
     };
+  }
+
+  private searchChatStallTrace(
+    dir: string,
+    candidates: string[],
+    requestedThreadId: string,
+    keyword: string,
+    rawKeyword: string,
+    limit: number,
+  ): ToolResponse {
+    const jsonlFiles = candidates.filter(file => file.endsWith('.jsonl')).slice(0, MAX_FILES_SCANNED);
+    const timeline: ChatStallTraceProjection[] = [];
+    const typeMarker = /"type"\s*:\s*"chat_stall_trace"/;
+
+    for (const filename of jsonlFiles) {
+      let content: string;
+      try {
+        const filePath = path.join(dir, filename);
+        if (!fs.lstatSync(filePath).isFile()) continue;
+        content = readTail(filePath, MAX_BYTES_PER_FILE);
+        // A bounded tail can begin in the middle of a JSONL row; never treat that fragment as a record.
+        if (fs.statSync(filePath).size > MAX_BYTES_PER_FILE) {
+          const firstBoundary = content.indexOf('\n');
+          content = firstBoundary < 0 ? '' : content.slice(firstBoundary + 1);
+        }
+      } catch {
+        continue;
+      }
+
+      const lines = content.split('\n');
+      for (let index = lines.length - 1; index >= 0; index--) {
+        const line = lines[index];
+        if (!typeMarker.test(line)) continue;
+        let row: unknown;
+        try { row = JSON.parse(line) } catch { continue }
+        const projected = this.traceProjector.project(row, filename, requestedThreadId || undefined);
+        if (!projected) continue;
+        if (timeline.some(event => event.threadId === projected.threadId && event.eventId === projected.eventId)) continue;
+        if (keyword && !this.matchesTraceKeyword(projected, keyword, rawKeyword)) continue;
+        this.keepMostRecent(timeline, projected, limit);
+      }
+    }
+
+    timeline.sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts) || a.eventId.localeCompare(b.eventId));
+    const episodes = this.buildEpisodes(timeline);
+    if (timeline.length === 0) {
+      return {
+        successBoolean: true,
+        responseString: `No chat stall trace records matched across ${ jsonlFiles.length } thread JSONL log file(s).`,
+      };
+    }
+
+    return {
+      successBoolean: true,
+      responseString: JSON.stringify({ mode: 'chat_stall_trace', episodes, timeline }, null, 2),
+    };
+  }
+
+  private matchesTraceKeyword(record: ChatStallTraceProjection, keyword: string, rawKeyword: string): boolean {
+    if (JSON.stringify(record).toLowerCase().includes(keyword)) return true;
+    if (rawKeyword.length === 0 || rawKeyword.length > 512) return false;
+    const lookup = /^[a-f0-9]{64}$/i.test(rawKeyword)
+      ? rawKeyword.toLowerCase()
+      : createHash('sha256').update(rawKeyword, 'utf8').digest('hex');
+    return [record.runId, record.clientRunId, record.callId].some(identifier => identifier === lookup);
+  }
+
+  private buildEpisodes(timeline: ChatStallTraceProjection[]): ChatStallTraceEpisode[] {
+    const episodes: ChatStallTraceEpisode[] = [];
+    const active = new Map<string, ChatStallTraceEpisode>();
+    for (const event of timeline) {
+      if ((event.phase !== 'stall_enter' && event.phase !== 'stall_clear') || !event.indicator) continue;
+      const run = event.runId ?? event.clientRunId;
+      const key = run ? `${ event.threadId }:${ run }:${ event.indicator }` : undefined;
+      if (event.phase === 'stall_enter' && event.transition === 'entered') {
+        const episode: ChatStallTraceEpisode = {
+          eventId: event.eventId,
+          threadId: event.threadId,
+          ...(event.runId !== undefined ? { runId: event.runId } : {}),
+          ...(event.clientRunId !== undefined ? { clientRunId: event.clientRunId } : {}),
+          indicator: event.indicator,
+          startedAt: event.ts,
+          ...(event.quietMs !== undefined ? { quietMs: event.quietMs } : {}),
+          ...(event.lastActivityAt !== undefined ? { lastActivityAt: event.lastActivityAt } : {}),
+        };
+        episodes.push(episode);
+        if (key) active.set(key, episode);
+      } else if (event.phase === 'stall_clear' && event.transition === 'cleared') {
+        const episode = key ? active.get(key) : undefined;
+        if (!key || !episode) continue;
+        episode.clearEventId = event.eventId;
+        episode.clearedAt = event.ts;
+        active.delete(key);
+      }
+    }
+    return episodes;
+  }
+
+  private keepMostRecent(timeline: ChatStallTraceProjection[], candidate: ChatStallTraceProjection, limit: number): void {
+    let lower = 0;
+    let upper = timeline.length;
+    while (lower < upper) {
+      const middle = Math.floor((lower + upper) / 2);
+      const candidateIsNewer = Date.parse(candidate.ts) > Date.parse(timeline[middle].ts)
+        || (candidate.ts === timeline[middle].ts && candidate.eventId.localeCompare(timeline[middle].eventId) < 0);
+      if (candidateIsNewer) upper = middle;
+      else lower = middle + 1;
+    }
+    if (lower >= limit) return;
+    timeline.splice(lower, 0, candidate);
+    if (timeline.length > limit) timeline.pop();
   }
 }

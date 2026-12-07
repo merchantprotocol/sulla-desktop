@@ -5,7 +5,7 @@
 
 import { BaseTool, ToolResponse } from '../base';
 import { contractCandidate, contractReturnStatus, normalizeContract, validateContractResult } from './contract';
-import { deliverJobCompletion, returnedJobResult } from './jobDelivery';
+import { AcceptedResultHandoff, deliverJobCompletion, returnedJobResult } from './jobDelivery';
 import { emitSubAgentExchange } from './jobExchange';
 import { completeJob, findTaskByThread, recordTaskReturn } from './jobRegistry';
 import { safeFinishDelegationByRef } from '../../database/models/AgentDelegationModel';
@@ -26,6 +26,10 @@ import type { AgentJob } from './jobRegistry';
 export class ReturnResultWorker extends BaseTool {
   name = '';
   description = '';
+
+  constructor(private readonly acceptedResultHandoff = new AcceptedResultHandoff(agentJobProvider.delivery)) {
+    super();
+  }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const threadId = String(this.state?.metadata?.threadId ?? '').trim();
@@ -78,16 +82,22 @@ export class ReturnResultWorker extends BaseTool {
 
     const status = contractReturnStatus(contract, candidate);
     const summary = contract.schema && typeof input.summary === 'string' && input.summary.trim() ? input.summary.trim() : undefined;
+    const acceptedResult = returnedJobResult({ ...task, result: candidate, summary }, task.label || task.agentId, task.threadId ?? '');
     let recorded: AgentJob;
     try {
       recorded = await recordTaskReturn(job.jobId, taskIndex, {
         result: candidate,
         summary,
         status: status === 'failed' ? 'error' : status,
+        acceptedResult,
       });
     } catch (err) {
       return { successBoolean: false, responseString: (err as Error).message };
     }
+
+    // Acceptance is the delivery point; the runner may still be blocked in
+    // provider cleanup. The inbox key coalesces this with later settlement.
+    await this.acceptedResultHandoff.deliver(recorded, taskIndex);
 
     // Returning the contract is the terminal action for this delegated turn.
     // AgentNode reads this after tool execution (and in its error path) so it
@@ -114,7 +124,7 @@ export class ReturnResultWorker extends BaseTool {
       }
       return {
         successBoolean: true,
-        responseString: `Contract "${ contract.name }" returned for job ${ job.jobId }. End your turn now; your parent receives it when this run ends.`,
+        responseString: `Contract "${ contract.name }" returned for job ${ job.jobId } and offered to your parent now. End your turn; runner cleanup and job settlement continue separately.`,
       };
     }
 
@@ -129,9 +139,11 @@ export class ReturnResultWorker extends BaseTool {
 
 async function finishRecoveredJob(job: AgentJob): Promise<void> {
   if (!job.tasks.every(task => task.returnedAt)) return;
-  const results = job.tasks.map(task => returnedJobResult(task, task.label, task.threadId ?? ''));
+  const results = job.tasks.map(task => task.acceptedResult ?? returnedJobResult(task, task.label, task.threadId ?? ''));
   await completeJob(job.jobId, results);
-  await deliverJobCompletion(job, results);
+  const taskOrder = job.tasks.map((_task, taskIndex) => taskIndex)
+    .sort((left, right) => (job.tasks[left].returnedAt ?? 0) - (job.tasks[right].returnedAt ?? 0) || left - right);
+  for (const taskIndex of taskOrder) await deliverJobCompletion(job, [results[taskIndex]], taskIndex);
   const { agentJobLifecycle } = await import('../../services/AgentJobLifecycleService');
   for (const task of job.tasks) agentJobLifecycle.wake(task.threadId ?? '');
 }

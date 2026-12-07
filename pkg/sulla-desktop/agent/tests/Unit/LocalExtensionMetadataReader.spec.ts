@@ -55,6 +55,22 @@ describe('LocalExtensionMetadataReader', () => {
     })]);
   });
 
+  // risk: permissions — a contribution-only extension can request the existing theme grant without registering an action callback.
+  it('lists theme contribution hooks from disk without requiring an availability action hook', async() => {
+    const functions = path.join(root, 'functions');
+    await writeManifest(functions, 'theme-only', 'function.yaml', [
+      'name: Theme only', 'hooks:', '  - theme_contributions', '  - not_a_hook',
+    ].join('\n'));
+
+    const rows = await reader({ functionsDirs: [functions] }).list();
+
+    expect(rows).toEqual([expect.objectContaining({
+      extensionId: 'function:theme-only',
+      hooks: ['theme_contributions'],
+      grants: {},
+    })]);
+  });
+
   // risk: permissions — a function that requests nothing and shows no UI is not a permission row.
   it('skips a function with neither hooks nor UI contributions', async() => {
     const functions = path.join(root, 'functions');

@@ -45,6 +45,7 @@ import * as threatProxy from '@pkg/main/threat-proxy';
 import { registerCaptureStudioTracking } from '@pkg/main/captureStudioTracking';
 import { registerMoreMenuIpc } from '@pkg/main/moreMenuWindow';
 import { registerTabContextMenuIpc } from '@pkg/main/tabContextMenuWindow';
+import { registerModeRailTooltipIpc } from '@pkg/main/modeRailTooltipWindow';
 import { registerTeleprompterIpc } from '@pkg/main/teleprompterWindow';
 import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
 import { CaptureStudioDisplayMediaPolicy } from '@pkg/main/CaptureStudioDisplayMediaPolicy';
@@ -848,6 +849,12 @@ async function checkForBackendLock() {
 
 async function initUI() {
   // Registered before any window opens so a renderer never invokes a missing handler.
+  try {
+    registerModeRailTooltipIpc();
+  } catch (err) {
+    console.error('[Mode Rail Tooltip] Failed to register:', err);
+  }
+
   // Initialize audio-driver subsystem (mic + speaker capture, gateway streaming)
   // Registers IPC handlers in the main process — no window reference needed.
   try {

@@ -28,7 +28,7 @@ import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '..
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
 import { CliStallRecoveryPolicy } from './CliStallRecoveryPolicy';
 import { SuspendAwareClockFactory } from '../services/SuspendAwareClock';
-import { ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
+import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostics, type ModelCliDiagnosticRun } from './ModelCliErrorDiagnostics';
 import { CODEX_SAFE_DEFAULT_MODEL, CodexModelResolver } from './CodexModelResolver';
 import { codexSandboxArgs, CODEX_MEMORY_CONFIG_OVERRIDES, CODEX_NATIVE_SPAWN_FEATURE_PINS } from './codexSandboxPolicy';
 import { CodexToolEventEmitter } from './codexToolEvents';
@@ -369,7 +369,7 @@ export class CodexService extends BaseLanguageModel {
     private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
     private readonly modelResolver: CodexModelResolver = new CodexModelResolver(CODEX_SAFE_DEFAULT_MODEL, line => log.info(line)),
-    private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line)),
+    private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
   ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
@@ -1086,6 +1086,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           ? `Codex stalled: no output for ${ quietTimeoutMinutes } minutes (rate-limited by OpenAI: ${ latestRateLimitReason })`
           : `Codex stalled: no output for ${ quietTimeoutMinutes } minutes`);
       const startStallWatchdog = () => {
+        options.diagnosticRun?.processStarted();
         liveness.start();
         stallEvidence.event('spawn');
         stallTimer = setInterval(() => {
@@ -1103,6 +1104,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             hungTool = verdict.tool;
           }
           stalled = true;
+          options.diagnosticRun?.timeout();
           stopStallWatchdog();
           // Evidence is captured before the kill, but the write is bounded: teardown always runs.
           void stallEvidence.recordRunStallWithin({ child: proc, providerPid: codexPid, stderr: stderrBuffer, promptLength: prompt.length, liveness, messages })
@@ -1371,6 +1373,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
       proc.stdout.on('data', (chunk) => {
         if (settled) return;
+        options.diagnosticRun?.activity();
         stallEvidence.event('stdout_chunk'); liveness.touch();
         try { callbacks.onLiveness?.() } catch { /* liveness reporting is best-effort */ }
         stdoutBuffer += chunk.toString('utf-8');
@@ -1408,6 +1411,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       });
 
       proc.on('close', async(code, signal) => {
+        options.diagnosticRun?.processExited(options.signal?.aborted ? 'cancelled'
+          : stalled ? 'timeout'
+            : code === 0 ? 'completed'
+              : code === null && signal ? 'unknown' : 'failed');
         logRunPhase();
         if (settled) return;
         if (stdoutBuffer.trim()) {

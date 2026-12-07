@@ -9,6 +9,7 @@ import type { ReportingLevel } from '../../models/ReportingLevel';
 import type { RunState } from '../../models/RunState';
 import { TranscriptReporting } from './toolGroups';
 import { TypingIndicatorState, type TypingIndicatorAgent, type TypingIndicatorInput } from './TypingIndicatorState';
+import type { ChatStallTraceSource } from '@pkg/agent/services/ChatStallTraceRecorder';
 
 /** The scoped sub-agent fields the typing bubble reads (a PresentedThreadAgent satisfies it). */
 export interface TypingIndicatorAgentSource {
@@ -53,15 +54,22 @@ export class TypingIndicatorInputBuilder {
     const streaming = currentTurn.filter((message): message is StreamingMessage => message.kind === 'streaming');
     const agents = source.agents.map(agent => this.agent(agent));
     const runAt = 'startedAt' in runState ? runState.startedAt : 'at' in runState ? runState.at : 0;
-    const activityAt = Math.max(
-      runAt,
-      source.threadUpdatedAt,
+    const activityCandidates: Array<{ at: number; source: ChatStallTraceSource }> = [
+      { at: runAt, source: 'root_turn' },
+      { at: source.threadUpdatedAt, source: 'chat_activity' },
       ...source.agents.flatMap(agent => [
         TypingIndicatorState.timestamp(agent.row.lastActivityAt),
         TypingIndicatorState.timestamp(agent.row.lastCheckinAt),
         TypingIndicatorState.timestamp(agent.row.toolInFlight?.since),
-      ]),
-    );
+      ].map(at => ({ at, source: 'agent_activity' as const }))),
+    ];
+    const lastActivity = activityCandidates.reduce((latest, candidate) => candidate.at > latest.at ? candidate : latest,
+      { at: 0, source: 'unknown' as const });
+    const activityAt = lastActivity.at;
+    const currentUserMessage = [...source.messages].reverse().find(message => message.kind === 'user');
+    const clientRunId = runState.phase === 'thinking' || runState.phase === 'tool' || runState.phase === 'streaming' || runState.phase === 'awaiting_approval'
+      ? String(runState.messageId)
+      : currentUserMessage ? String(currentUserMessage.id) : undefined;
     const activityKey = JSON.stringify([
       source.threadId, runState.phase, runAt, remoteRunning,
       runState.phase === 'tool' ? runState.tool : '',
@@ -80,6 +88,8 @@ export class TypingIndicatorInputBuilder {
         this.hasVisibleFinalReply(currentTurn, source.reportingLevel)),
       retryAvailable: source.retryAvailable,
       activityAt,
+      ...(clientRunId ? { clientRunId } : {}),
+      activitySource: lastActivity.source,
       activityKey,
     };
   }

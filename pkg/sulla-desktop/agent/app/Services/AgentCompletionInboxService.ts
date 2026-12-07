@@ -21,6 +21,8 @@ export interface PendingCompletion {
   jobId: string;
   taskIndex: number;
   results: AgentJobResult[];
+  /** This result came from the durable return_result acceptance point, not runner settlement. */
+  acceptedResult?: boolean;
   failureReason?: string;
   terminal?: AgentTerminalNotice;
   notice?: string;
@@ -79,6 +81,13 @@ export class AgentCompletionInboxService extends Service {
     return this.enqueueInternal(channel, threadId, completion, false);
   }
 
+  /** Replays a durable winner and reissues its wake hint even if this process already has the queued identity. */
+  replay(channel: string, threadId: string, completion: PendingCompletion, notify = true): boolean {
+    const inserted = this.enqueueInternal(channel, threadId, completion, false);
+    if (notify) this.notifyReady(channel, threadId);
+    return inserted;
+  }
+
   private enqueueInternal(channel: string, threadId: string, completion: PendingCompletion, dispatch: boolean): boolean {
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key) ?? { entries: [], stopped: false };
@@ -86,7 +95,13 @@ export class AgentCompletionInboxService extends Service {
     const entryKey = this.entryKey(completion);
     const duplicate = this.claimedKeys.has(entryKey) || this.acknowledgedKeys.has(entryKey) || this.backoff.isWaiting(entryKey) ||
       inbox.entries.some(entry => this.entryKey(entry) === entryKey);
-    if (!duplicate) inbox.entries.push(queuedCompletion);
+    if (!duplicate) {
+      inbox.entries.push(queuedCompletion);
+      // Accepted returns carry their durable returnedAt as queuedAtMs. Sorting
+      // by that timestamp repairs post-persistence scheduling inversions while
+      // remaining stable for equal timestamps and ordinary FIFO inbox entries.
+      inbox.entries.sort((left, right) => (left.queuedAtMs ?? 0) - (right.queuedAtMs ?? 0));
+    }
     this.inboxes.set(key, inbox);
     if (dispatch && !inbox.stopped && !duplicate) this.idleDispatcher.dispatch(channel, threadId);
     return !duplicate;
@@ -156,7 +171,10 @@ export class AgentCompletionInboxService extends Service {
     if (this.backoff.isWaiting(key)) return;
     const inboxKey = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(inboxKey) ?? { entries: [], stopped: false };
-    if (!inbox.entries.some(existing => this.entryKey(existing) === key)) inbox.entries.push(entry);
+    if (!inbox.entries.some(existing => this.entryKey(existing) === key)) {
+      inbox.entries.push(entry);
+      inbox.entries.sort((left, right) => (left.queuedAtMs ?? 0) - (right.queuedAtMs ?? 0));
+    }
     this.inboxes.set(inboxKey, inbox);
   }
 

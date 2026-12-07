@@ -129,6 +129,7 @@ import type { ReportingLevel } from '../../models/ReportingLevel';
 import type { UserMessage } from '../../models/Message';
 import { TypingIndicatorState } from './TypingIndicatorState';
 import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
+import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
@@ -255,7 +256,21 @@ const canRetryLatestUserMessage = computed(() => {
   return Boolean(message?.text.trim() && !message.attachments?.length);
 });
 
-const typingState = new TypingIndicatorState();
+const traceClient = new ChatStallTraceClient(ipcRenderer);
+const typingState = new TypingIndicatorState(undefined, transition => {
+  traceClient.record({
+    threadId: controller.thread.value.backendThreadId ?? controller.thread.value.id,
+    ...(transition.clientRunId ? { clientRunId: transition.clientRunId } : {}),
+    phase: transition.transition === 'entered' ? 'stall_enter' : 'stall_clear',
+    indicator: transition.indicator,
+    transition: transition.transition,
+    source: transition.source,
+    activitySource: transition.activitySource,
+    quietMs: transition.quietMs,
+    lastActivityAt: transition.lastActivityAt,
+    at: transition.at,
+  });
+});
 const typingIndicator = typingState.state;
 const typingInputBuilder = new TypingIndicatorInputBuilder(reporting);
 const typingInput = computed(() => typingInputBuilder.build({
@@ -271,7 +286,22 @@ const typingInput = computed(() => typingInputBuilder.build({
   retryAvailable: canRetryLatestUserMessage.value,
 }));
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
-onBeforeUnmount(() => typingState.dispose());
+const stopSnapshotUnsubscribe = controller.on('stopRequested', () => {
+  const snapshot = typingInput.value;
+  if (!controller.isRunning.value && !controller.remoteRunning.value) return;
+  const now = Date.now();
+  const lastActivityAt = snapshot.activityAt > 0 ? snapshot.activityAt : now;
+  traceClient.record({
+    threadId: controller.thread.value.backendThreadId ?? controller.thread.value.id,
+    ...(snapshot.clientRunId ? { clientRunId: snapshot.clientRunId } : {}),
+    phase: 'stop_snapshot', source: 'user_stop',
+    activitySource: snapshot.activitySource ?? 'unknown',
+    quietMs: Math.max(0, now - lastActivityAt),
+    lastActivityAt,
+    at: now,
+  });
+});
+onBeforeUnmount(() => { typingState.dispose(); stopSnapshotUnsubscribe(); });
 
 const showTodayMarker = computed(() => controller.messages.value.length > 0);
 const todayLabel = computed(() => {
@@ -302,8 +332,7 @@ defineExpose({ scroller, scrollToBottom });
   mask-image: linear-gradient(to top, transparent var(--tr-fade-end), #000 calc(var(--tr-fade-end) + 56px));
 }
 .scroller.has-scroll-pill {
-  /* Reserve a lane between the transcript and composer for the jump control. */
-  bottom: calc(var(--composer-h, 140px) + 72px);
+  /* The jump control overlays the transcript; it must not resize the viewport. */
   mask-image: none;
 }
 .transcript-standard .scroller {

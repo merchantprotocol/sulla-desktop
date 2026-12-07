@@ -39,12 +39,14 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import DOMPurify from 'dompurify';
+import { ChatLinkTargetPolicy } from '../../messages/ChatLinkTargetPolicy';
 import { ShortCellMarker } from './ShortCellMarker';
 
 const props = defineProps<{ html: string }>();
 
 const hostEl = ref<HTMLDivElement | null>(null);
 const shortCellMarker = new ShortCellMarker();
+const chatLinkTargetPolicy = new ChatLinkTargetPolicy();
 let shadow: ShadowRoot | null = null;
 let themeObserver: MutationObserver | null = null;
 // Last markup written to the shadow root. Rewriting innerHTML tears down
@@ -170,7 +172,12 @@ function render(html: string): void {
     FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'base'],
     FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
   });
-  const markup = safe;
+  const container = document.createElement('template');
+  container.innerHTML = safe;
+  // Preserve native activation while sharing the sanitized URL policy with
+  // ordinary Markdown replies.
+  chatLinkTargetPolicy.apply(container.content);
+  const markup = container.innerHTML;
 
   if (markup === lastMarkup) {
     syncTheme();
