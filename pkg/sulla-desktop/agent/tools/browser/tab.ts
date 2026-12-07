@@ -108,7 +108,6 @@ export class BrowserTabWorker extends BaseTool {
     }
 
     try {
-      const startedSensitive = bridge.isCredentialFillTainted();
       const pageTitle = await bridge.getPageTitle();
       const pageUrl = await bridge.getPageUrl();
 
@@ -128,11 +127,11 @@ export class BrowserTabWorker extends BaseTool {
       parts.push(`# ${ projected?.title ?? (pageTitle || fallbackTitle) }`);
       parts.push(`**URL**: ${ projected?.url ?? (pageUrl || fallbackUrl) }`);
 
-      if (tree && (!projected || startedSensitive)) {
+      if (tree) {
         parts.push(`**Stats**: ${ stats.tokens ?? '?' } tokens | ${ stats.interactiveCount ?? '?' } interactive | depth ${ stats.depth ?? '?' }`);
         parts.push('');
         parts.push(tree);
-      } else if (text && !projected) {
+      } else if (text) {
         parts.push('', text.substring(0, 2000));
       }
 

@@ -23,15 +23,12 @@ export class GetPageSnapshotWorker extends BaseTool {
     if (!isBridgeResolved(result)) return result;
 
     const mode = input.mode || 'dehydrated';
-    const startedSensitive = result.bridge.isCredentialFillTainted();
-
     try {
       if (mode === 'dehydrated') {
         const title = await result.bridge.getPageTitle();
         const url = await result.bridge.getPageUrl();
         let dehydrated = await result.bridge.getDehydratedSnapshot();
         const projected = result.bridge.getCredentialFilledProjection();
-        if (projected && !startedSensitive) dehydrated = null;
         dehydrated ??= { tree: '', stats: {} };
         const stats = dehydrated.stats || {};
         const parts: string[] = [];
@@ -48,15 +45,9 @@ export class GetPageSnapshotWorker extends BaseTool {
       const title = await result.bridge.getPageTitle();
       const url = await result.bridge.getPageUrl();
       let markdown = await result.bridge.getActionableMarkdown();
-      let readerContent = startedSensitive ? null : await result.bridge.getReaderContent();
+      let readerContent = result.bridge.isCredentialContentRestricted() ? null : await result.bridge.getReaderContent();
       let scrollInfo = await result.bridge.getScrollInfo();
       const projected = result.bridge.getCredentialFilledProjection();
-      if (projected && !startedSensitive) {
-        markdown = '';
-        readerContent = null;
-        scrollInfo = { ...scrollInfo, moreBelow: false };
-      }
-
       const parts: string[] = [];
       parts.push(`[asset: ${ result.assetId }]`);
       parts.push(`# ${ projected?.title ?? title }`);

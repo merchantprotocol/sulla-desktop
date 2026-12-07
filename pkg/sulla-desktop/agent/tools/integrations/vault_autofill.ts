@@ -5,6 +5,7 @@
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
+import type { WebsiteLoginAutofillResult } from '@pkg/main/startup/VaultTransferIpc';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
@@ -38,6 +39,8 @@ interface VaultAutofillToolResponse extends ToolResponse {
 interface WebsiteLoginTargetLookup {
   target: WebsiteLoginTarget | null;
   reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied' | 'incomplete';
+  siteMatchFailureReason?: string;
+  itemId?: string;
 }
 
 /**
@@ -91,8 +94,8 @@ export class VaultAutofillWorker extends BaseTool {
 
       const agentIdentity = this.credentialAccess.attributableAgentIdFrom((this.state as any)?.metadata, this.executionContext);
       const agentId = agentIdentity ?? this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const { target, reason } = await this.findTarget(service, input, agentId, agentIdentity, assetId);
-      if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
+      const { target, reason, siteMatchFailureReason, itemId } = await this.findTarget(service, input, agentId, agentIdentity, assetId);
+      if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found', { siteMatchFailureReason, itemId });
 
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
         accountId:            target.accountId,
@@ -102,11 +105,12 @@ export class VaultAutofillWorker extends BaseTool {
         executionContext: this.executionContext,
         origin:               target.origin,
         displayNameCandidate: target.displayNameCandidate,
+        submit: input?.submit === true,
       });
 
       const accountName = target.humanItem ? 'Saved login' : result.accountNameSafe ? target.accountName : 'Website login';
       const fillReason = result.reason ?? (result.allowed ? undefined : 'policy_denied');
-      return this.response(result.filled, accountName, target.origin, fillReason);
+      return this.response(result.filled, accountName, target.origin, fillReason, result);
     } catch {
       return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'unavailable');
     }
@@ -130,6 +134,8 @@ export class VaultAutofillWorker extends BaseTool {
     let hiddenHumanSelected = false;
     let firstAllowedTarget: WebsiteLoginTarget | null = null;
     let callerOnlyTarget: WebsiteLoginTarget | null = null;
+    let siteMatchFailureReason: string | undefined;
+    let itemId: string | undefined;
     for (const account of accounts) {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
@@ -175,7 +181,12 @@ export class VaultAutofillWorker extends BaseTool {
           missingUrl = true;
           continue;
         }
-        if (requestedSite) originMismatch = true;
+        if (requestedSite) {
+          originMismatch = true;
+          const failures = savedSites.map(site => this.websiteLoginMetadata.siteMatchFailureReason(site, requestedSite, humanLogin));
+          siteMatchFailureReason ??= failures.find(value => value && value !== 'different host') ?? 'different host';
+          if (humanLogin) itemId ??= this.websiteLoginMetadata.humanItemIdFromAccountId(account.account_id) ?? undefined;
+        }
         continue;
       }
       const origin = this.websiteLoginMetadata.originFrom(matchingSite);
@@ -217,7 +228,11 @@ export class VaultAutofillWorker extends BaseTool {
     }
 
     if (callerOnlyTarget || firstAllowedTarget) return { target: callerOnlyTarget ?? firstAllowedTarget };
-    return { target: null, reason: hiddenHumanSelected ? 'not_found' : notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
+    return {
+      target: null,
+      reason: hiddenHumanSelected ? 'not_found' : notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found',
+      ...(originMismatch ? { siteMatchFailureReason, itemId } : {}),
+    };
   }
 
   /** Same metadata rule the fill handler enforces; a read failure propagates and fails closed. */
@@ -246,18 +261,34 @@ export class VaultAutofillWorker extends BaseTool {
     accountName: string,
     origin: string,
     reason?: string,
+    details: Partial<WebsiteLoginAutofillResult> & { siteMatchFailureReason?: string; itemId?: string } = {},
   ): VaultAutofillToolResponse {
-    const result = { filled, accountName, origin };
+    const fields = details.fields ?? { username: filled, password: filled };
+    const result = {
+      filled,
+      accountName,
+      origin,
+      fields,
+      submit_observed: details.submit_observed ?? false,
+      authenticated: details.authenticated ?? false,
+      outcome: details.outcome ?? 'unknown',
+      outcome_reason: details.outcome_reason ?? 'unknown',
+      visible_error_text: details.visible_error_text ?? 'No visible error.',
+      ...(details.new_origin ? { new_origin: details.new_origin } : {}),
+      ...(details.siteMatchFailureReason ? { siteMatchFailureReason: details.siteMatchFailureReason } : {}),
+      ...(details.itemId ? { itemId: details.itemId } : {}),
+      ...(reason ? { reason } : {}),
+    };
     const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
     const nextStep = filled
       ? ' This tab stays restricted after sign-in: use its listed buttons (e.g. Continue) to finish, then open the site in a new tab to keep working.'
       : '';
     return {
       successBoolean: filled,
-      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ nextStep }`,
-      result: reason ? { ...result, reason } : result,
+      responseString: `${ prefix }filled=${ filled }; fields=${ JSON.stringify(fields) }; submit_observed=${ result.submit_observed }; authenticated=${ result.authenticated }; outcome=${ result.outcome }; outcome_reason=${ result.outcome_reason }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ details.siteMatchFailureReason ? `; siteMatchFailureReason=${ details.siteMatchFailureReason }` : '' }${ details.itemId ? `; itemId=${ details.itemId }` : '' }${ result.visible_error_text !== 'No visible error.' ? `; visible_error_text=${ JSON.stringify(result.visible_error_text) }` : '' }${ nextStep }`,
+      result,
       // Callers (ToolExecutor, the relay tunnel) show error text first; the structured result is not readable there.
-      ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin) }),
+      ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin, details) }),
     };
   }
 }

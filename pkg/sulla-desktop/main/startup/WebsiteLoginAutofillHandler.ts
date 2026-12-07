@@ -26,6 +26,8 @@ import type { IsolatedWorldFillTarget } from './IsolatedWorldLoginFiller';
 import { MainProcessFillKey } from './MainProcessFillKey';
 import { TabFillSingleFlight } from './TabFillSingleFlight';
 import { WebsiteLoginPageScripts } from './WebsiteLoginPageScripts';
+import { WebsiteLoginFillOutcomeObserver } from './WebsiteLoginFillOutcomeObserver';
+import type { WebsiteLoginFillObservation, WebsiteLoginFilledFields } from './WebsiteLoginFillOutcomeObserver';
 
 
 const console = Logging.sulla;
@@ -38,6 +40,7 @@ export interface WebsiteLoginAutofillInput {
   executionContext?:      ToolExecutionContext;
   origin?:                string;
   displayNameCandidate?:  string;
+  submit?:                boolean;
 }
 
 /** The main-process handler exposes only decisions, never a page result or credential. */
@@ -45,6 +48,15 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
+  fields:           WebsiteLoginFilledFields;
+  submit_observed:  boolean;
+  authenticated:    boolean;
+  outcome:          WebsiteLoginFillObservation['outcome'];
+  outcome_reason:   WebsiteLoginFillObservation['reason'];
+  visible_error_text: string;
+  new_origin?:      string;
+  siteMatchFailureReason?: string;
+  itemId?:           string;
   reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable' | 'page_scripted' | 'approval_required' | 'screen_recording_active';
 }
 
@@ -73,6 +85,7 @@ export class WebsiteLoginAutofillHandler {
     private readonly pageScripts: WebsiteLoginPageScripts = new WebsiteLoginPageScripts(websiteLoginMetadata),
     private readonly tabs: Pick<TabRegistry, 'updateMeta'> = tabRegistry,
     private readonly captureGate = CredentialCaptureGate.processWide(),
+    private readonly outcomeObserver: WebsiteLoginFillOutcomeObserver = new WebsiteLoginFillOutcomeObserver(websiteLoginMetadata),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -81,7 +94,7 @@ export class WebsiteLoginAutofillHandler {
     if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
     // One fill per tab at a time: a duplicate concurrent request shares the running fill.
-    const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null]);
+    const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null, input.submit === true]);
     const outcome = await this.singleFlight.run(tabId, requestKey, signal => this.fillOnce(input, accountId, tabId, signal));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
     // A fill that hung (page, vault or dialog) past the deadline: the slot is already free.
@@ -125,7 +138,7 @@ export class WebsiteLoginAutofillHandler {
 
       if (input.origin !== undefined) {
         if (!savedSites.some(savedSite => matchesSavedSite(savedSite, input.origin))) {
-          return this.finish(accountId, false, false, false, 'origin_mismatch');
+          return this.finish(accountId, false, false, false, 'origin_mismatch', undefined, this.siteMismatchDetails(savedSites, input.origin, humanLogin, accountId));
         }
       }
 
@@ -133,7 +146,7 @@ export class WebsiteLoginAutofillHandler {
         const currentUrl = this.tabViewManager.getWebContents(tabId)?.getURL();
         if (!currentUrl) return this.finish(accountId, true, false, false, 'tab_unavailable');
         if (!savedSites.some(savedSite => matchesSavedSite(savedSite, currentUrl))) {
-          return this.finish(accountId, false, false, false, 'origin_mismatch');
+          return this.finish(accountId, false, false, false, 'origin_mismatch', undefined, this.siteMismatchDetails(savedSites, currentUrl, humanLogin, accountId));
         }
         if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, currentUrl)) {
           return this.finish(accountId, false, false, false, 'policy_denied');
@@ -166,7 +179,7 @@ export class WebsiteLoginAutofillHandler {
       const targetUrl = webContents.getURL();
       const targetOrigin = this.websiteLoginMetadata.originFrom(targetUrl);
       const savedSite = savedSites.find(value => matchesSavedSite(value, targetUrl));
-      if (!targetOrigin || !savedSite) return this.finish(accountId, false, false, false, 'origin_mismatch');
+      if (!targetOrigin || !savedSite) return this.finish(accountId, false, false, false, 'origin_mismatch', undefined, this.siteMismatchDetails(savedSites, targetUrl, humanLogin, accountId));
       if (humanLogin) {
         if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, targetUrl)) {
           return this.finish(accountId, false, false, false, 'policy_denied');
@@ -174,7 +187,7 @@ export class WebsiteLoginAutofillHandler {
       }
       const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
       if (!savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
-      const documentGuard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
+      const documentGuard = CredentialFilledDocumentGuard.forWebContents(webContents as any, this.websiteLoginMetadata);
       if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
       if (humanLogin && this.isInsecurePage(targetUrl) && !this.isLoopbackHttp(targetUrl)) {
         return this.finish(accountId, false, false, false, 'policy_denied');
@@ -187,7 +200,7 @@ export class WebsiteLoginAutofillHandler {
         this.tabViewManager.wakeView(tabId);
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSite, savedSiteParts, targetOrigin,
-          input.displayNameCandidate, documentGuard, signal, agentId || undefined, humanLogin,
+          input.displayNameCandidate, documentGuard, signal, agentId || undefined, humanLogin, input.submit === true,
         );
       }
 
@@ -204,7 +217,7 @@ export class WebsiteLoginAutofillHandler {
         if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
 
         const tabOrigin = this.websiteLoginMetadata.originFrom(webContents.getURL());
-        if (!tabOrigin || !matchesSavedSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch');
+        if (!tabOrigin || !matchesSavedSite(savedSite, tabOrigin)) return this.finish(accountId, false, false, false, 'origin_mismatch', undefined, this.siteMismatchDetails(savedSites, tabOrigin, humanLogin, accountId));
         const action = await this.brokerProvider().prepareWebsiteLoginFill(
           accountId, publicKey, tabOrigin, input.displayNameCandidate, agentId || undefined, humanLogin || undefined,
         );
@@ -221,20 +234,26 @@ export class WebsiteLoginAutofillHandler {
         if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
         // Mark before the renderer receives the fill action. This closes the
         // eval_js race while the page is applying the credential.
-        documentGuard.markCredentialFilled();
+        documentGuard.markCredentialFilled(savedSiteParts, humanLogin);
         this.tabs.updateMeta(tabId, {
           url: this.websiteLoginMetadata.safeFilledDocumentUrl(webContents.getURL()),
           title: 'Credential-filled page',
         });
 
+        const fillStartGeneration = documentGuard.getDocumentGeneration();
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,
           this.pageScripts.buildFillScript(keySlot, savedSiteParts, action, humanLogin),
         );
         keyConsumed = true;
 
-        const filled = executionResult === true;
-        return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed');
+        const fields = this.fieldsFromExecution(executionResult);
+        const filled = fields.username && fields.password;
+        if (!filled) return this.finish(accountId, true, false, action.accountNameSafe, 'fill_failed');
+        const observation = await this.outcomeObserver.observe(
+          webContents as any, documentGuard, savedSiteParts, humanLogin, fields, input.submit === true, fillStartGeneration,
+        );
+        return this.finish(accountId, true, true, action.accountNameSafe, undefined, observation);
       } finally {
         if (!keyConsumed) await this.discardPageKey(tabId, keySlot);
       }
@@ -264,6 +283,7 @@ export class WebsiteLoginAutofillHandler {
     signal: AbortSignal,
     agentId?: string,
     humanItem = false,
+    submitRequested = false,
   ): Promise<WebsiteLoginAutofillResult> {
     // Human-owned credentials never use the main-process HTTP plaintext fallback.
     if (humanItem) return this.finish(accountId, false, false, false, 'policy_denied');
@@ -290,16 +310,20 @@ export class WebsiteLoginAutofillHandler {
 
       if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
       if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
-      documentGuard.markCredentialFilled();
+      documentGuard.markCredentialFilled(savedSiteParts, humanItem);
       this.tabs.updateMeta(tabId, {
         url: this.websiteLoginMetadata.safeFilledDocumentUrl(target.getURL()),
         title: 'Credential-filled page',
       });
 
-      const outcome = await this.isolatedFiller.fill(target, savedSiteParts, credentials);
-      if (outcome === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
-      const filled = outcome === 'filled';
-      return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed');
+      const fillResult = await this.isolatedFiller.fillFields(target, savedSiteParts, credentials);
+      if (fillResult.status === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
+      const filled = fillResult.fields.username && fillResult.fields.password;
+      if (!filled) return this.finish(accountId, true, false, action.accountNameSafe, 'fill_failed');
+      const observation = await this.outcomeObserver.observe(
+        target as any, documentGuard, savedSiteParts, humanItem, fillResult.fields, submitRequested, documentGeneration,
+      );
+      return this.finish(accountId, true, true, action.accountNameSafe, undefined, observation);
     } finally {
       fillKey.dispose();
       if (credentials) {
@@ -316,6 +340,8 @@ export class WebsiteLoginAutofillHandler {
     filled: boolean,
     accountNameSafe = false,
     reason?: WebsiteLoginAutofillResult['reason'],
+    observation?: WebsiteLoginFillObservation,
+    siteMismatch?: { siteMatchFailureReason?: string; itemId?: string },
   ): WebsiteLoginAutofillResult {
     if (accountId) {
       // Legacy account IDs can encode usernames; keep the audit reference opaque.
@@ -323,7 +349,43 @@ export class WebsiteLoginAutofillHandler {
       console.log(`[Vault] Autofill ${ filled ? 'succeeded' : 'failed' } for account ${ accountRef }`);
     }
 
-    return { allowed, filled, accountNameSafe, ...(reason ? { reason } : {}) };
+    const fields = observation?.fields ?? { username: filled, password: filled };
+    return {
+      allowed,
+      filled,
+      accountNameSafe,
+      fields,
+      submit_observed: observation?.submit_observed ?? false,
+      authenticated: observation?.authenticated ?? false,
+      outcome: observation?.outcome ?? 'unknown',
+      outcome_reason: observation?.reason ?? 'unknown',
+      visible_error_text: observation?.visible_error_text ?? 'No visible error.',
+      ...(observation?.new_origin ? { new_origin: observation.new_origin } : {}),
+      ...(siteMismatch?.siteMatchFailureReason ? { siteMatchFailureReason: siteMismatch.siteMatchFailureReason } : {}),
+      ...(siteMismatch?.itemId ? { itemId: siteMismatch.itemId } : {}),
+      ...(reason ? { reason } : {}),
+    };
+  }
+
+  private siteMismatchDetails(
+    savedSites: readonly string[],
+    tabUrl: unknown,
+    humanLogin: boolean,
+    accountId: string,
+  ): { siteMatchFailureReason: string; itemId?: string } {
+    const failures = savedSites.map(site => this.websiteLoginMetadata.siteMatchFailureReason(site, tabUrl, humanLogin));
+    const siteMatchFailureReason = failures.find(value => value && value !== 'different host') ?? failures.find(Boolean) ?? 'different host';
+    const itemId = humanLogin ? this.websiteLoginMetadata.humanItemIdFromAccountId(accountId) ?? undefined : undefined;
+    return { siteMatchFailureReason, ...(itemId ? { itemId } : {}) };
+  }
+
+  private fieldsFromExecution(value: unknown): WebsiteLoginFilledFields {
+    if (value === true) return { username: true, password: true };
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return { username: false, password: false };
+    const fields = (value as Record<string, unknown>).fields;
+    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return { username: false, password: false };
+    const record = fields as Record<string, unknown>;
+    return { username: record.username === true, password: record.password === true };
   }
 
   /** Plain-http pages outside loopback are not secure contexts, so the page key cannot be created. */

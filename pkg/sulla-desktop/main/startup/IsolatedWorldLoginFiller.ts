@@ -9,6 +9,11 @@ import type { WebsiteLoginFillCredentials } from './MainProcessFillKey';
 /** Outcome codes only; the renderer never returns field values. */
 export type IsolatedWorldFillOutcome = 'filled' | 'origin_changed' | 'no_form' | 'failed';
 
+export interface IsolatedWorldLoginFillResult {
+  status: IsolatedWorldFillOutcome;
+  fields: { username: boolean; password: boolean };
+}
+
 /** The subset of Electron.WebContents the filler needs. */
 export interface IsolatedWorldFillTarget {
   getURL(): string;
@@ -43,15 +48,38 @@ export class IsolatedWorldLoginFiller {
     credentials: WebsiteLoginFillCredentials,
     humanItem = false,
   ): Promise<IsolatedWorldFillOutcome> {
-    if (!this.frameStillMatches(target, savedSite, humanItem)) return 'origin_changed';
+    return (await this.fillFields(target, savedSite, credentials, humanItem)).status;
+  }
+
+  async fillFields(
+    target: IsolatedWorldFillTarget,
+    savedSite: WebsiteLoginSiteParts,
+    credentials: WebsiteLoginFillCredentials,
+    humanItem = false,
+  ): Promise<IsolatedWorldLoginFillResult> {
+    const empty = { status: 'failed' as IsolatedWorldFillOutcome, fields: { username: false, password: false } };
+    if (!this.frameStillMatches(target, savedSite, humanItem)) return { ...empty, status: 'origin_changed' };
 
     let code = this.buildScript(savedSite, credentials, humanItem);
     try {
       const outcome = await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code }], false);
-      return outcome === 'filled' || outcome === 'origin_changed' || outcome === 'no_form' ? outcome : 'failed';
+      if (outcome === 'filled') return { status: 'filled', fields: { username: true, password: true } };
+      if (outcome === 'origin_changed' || outcome === 'no_form') return { status: outcome, fields: { username: false, password: false } };
+      if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) return empty;
+      const value = outcome as Record<string, unknown>;
+      const rawFields = value.fields && typeof value.fields === 'object' && !Array.isArray(value.fields)
+        ? value.fields as Record<string, unknown>
+        : {};
+      const status = value.status === 'filled' || value.status === 'origin_changed' || value.status === 'no_form'
+        ? value.status
+        : 'failed';
+      return {
+        status,
+        fields: { username: rawFields.username === true, password: rawFields.password === true },
+      };
     } catch {
       // The script source holds the credential; never log or rethrow the error.
-      return 'failed';
+      return empty;
     } finally {
       code = '';
     }
@@ -86,9 +114,13 @@ export class IsolatedWorldLoginFiller {
         var matchesSite = ${ matchesSiteSource };
         var savedSite = ${ JSON.stringify(savedSite) };
         var credentials = ${ payload };
+        var result = { status: 'failed', fields: { username: false, password: false } };
         try {
           if (location.protocol !== 'http:' ||
-              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port }, ${ humanItem })) return 'origin_changed';
+              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port }, ${ humanItem })) {
+            result.status = 'origin_changed';
+            return result;
+          }
           var isVisible = function(el) {
             if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
             var style = getComputedStyle(el);
@@ -122,20 +154,25 @@ export class IsolatedWorldLoginFiller {
             }
             if (usernameField) passwordField = candidate;
           }
-          if (!passwordField || !usernameField) return 'no_form';
+          if (!passwordField || !usernameField) {
+            result.status = 'no_form';
+            return result;
+          }
           var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
           var write = function(el, value) {
             setter.call(el, value);
             el.dispatchEvent(new Event('input', { bubbles: true }));
             el.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
           };
           usernameField.setAttribute('data-sulla-credential-field', '1');
           passwordField.setAttribute('data-sulla-credential-field', '1');
-          write(usernameField, credentials.username);
-          write(passwordField, credentials.password);
-          return 'filled';
+          result.fields.username = Boolean(write(usernameField, credentials.username));
+          result.fields.password = Boolean(write(passwordField, credentials.password));
+          result.status = result.fields.username && result.fields.password ? 'filled' : 'failed';
+          return result;
         } catch (error) {
-          return 'failed';
+          return result;
         } finally {
           credentials.username = '';
           credentials.password = '';

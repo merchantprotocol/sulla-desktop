@@ -45,7 +45,7 @@ export class WebsiteLoginPageScripts {
     `;
   }
 
-  /** Decrypts only inside the target page and returns the bridge's boolean. */
+  /** Decrypts only inside the target page and returns per-field booleans. */
   buildFillScript(keySlot: string, savedSite: WebsiteLoginSiteParts, action: BrokerWebsiteLoginFillAction, humanItem = false): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const encryptedAction = JSON.stringify({
@@ -100,7 +100,7 @@ export class WebsiteLoginPageScripts {
               !bridge.markCredentialField(form.usernameHandle) || !bridge.markCredentialField(form.passwordHandle)) return false;
           var usernameOk = bridge.setValue(form.usernameHandle, credentials.username);
           var passwordOk = bridge.setValue(form.passwordHandle, credentials.password);
-          return Boolean(usernameOk && passwordOk);
+          return { fields: { username: Boolean(usernameOk), password: Boolean(passwordOk) } };
         } catch {
           return false;
         } finally {

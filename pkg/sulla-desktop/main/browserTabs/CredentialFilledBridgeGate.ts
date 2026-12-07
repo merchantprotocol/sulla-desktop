@@ -15,15 +15,19 @@ export class CredentialFilledBridgeGate {
     private readonly credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc)) {}
 
   async readDocumentContent(read: () => Promise<unknown>): Promise<unknown> {
-    if (this.isCredentialFillTainted()) return undefined;
+    if (this.isCredentialContentRestricted()) return undefined;
     const generation = this.credentialGuard.getDocumentGeneration();
     const result = await read();
-    return this.isCredentialFillTainted() ||
+    return this.isCredentialContentRestricted() ||
       this.credentialGuard.getDocumentGeneration() !== generation ? undefined : result;
   }
 
   isCredentialFillTainted(): boolean {
     return this.credentialGuard.isCredentialFillTainted();
+  }
+
+  isCredentialContentRestricted(): boolean {
+    return this.credentialGuard.isCredentialContentRestricted();
   }
 
   getCredentialFilledProjection(): { title: string; url: string } | null {
@@ -99,7 +103,7 @@ export class CredentialFilledBridgeGate {
     const result = await this.readDocumentContent(() => execInPage(
       `window.__sulla ? window.__sulla.dehydrate(${ JSON.stringify(options) }) : null`,
     ));
-    if (!this.isCredentialFillTainted()) {
+    if (!this.isCredentialContentRestricted()) {
       return result && typeof result === 'object' && !Array.isArray(result)
         ? result as { tree?: string; stats?: Record<string, unknown> }
         : null;

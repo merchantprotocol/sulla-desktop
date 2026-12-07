@@ -55,6 +55,10 @@ export class GuestBridge {
     return this.credentialGate.isCredentialFillTainted();
   }
 
+  isCredentialContentRestricted(): boolean {
+    return this.credentialGate.isCredentialContentRestricted();
+  }
+
   getCredentialFilledProjection(): { title: string; url: string } | null {
     return this.credentialGate.getCredentialFilledProjection();
   }
@@ -70,7 +74,7 @@ export class GuestBridge {
   }
 
   async getPageHtml(): Promise<string> {
-    if (this.isCredentialFillTainted()) {
+    if (this.isCredentialContentRestricted()) {
       const reduced = await this.credentialGate.reducedMarkdown();
       // All labels and handles are from a fixed vocabulary in the isolated view.
       return '<pre>' + reduced + '</pre>';
@@ -79,6 +83,7 @@ export class GuestBridge {
   }
 
   execInPage(code: string): Promise<unknown> {
+    if (this.isCredentialFillTainted()) return Promise.resolve(undefined);
     return this.credentialGate.readDocumentContent(() => this.exec(code));
   }
 
@@ -105,21 +110,21 @@ export class GuestBridge {
   // ── Guest bridge methods (DOM helpers from window.sullaBridge) ────
   async getActionableMarkdown(): Promise<string> {
     const markdown = await this.readPageWorld('getActionableMarkdown');
-    if (!this.isCredentialFillTainted()) return String(markdown || '');
+    if (!this.isCredentialContentRestricted()) return String(markdown || '');
     return this.credentialGate.reducedMarkdown();
   }
 
   getDehydratedSnapshot(maxTokens?: number): Promise<{ tree?: string; stats?: Record<string, unknown> } | null> {
-    return this.credentialGate.getDehydratedSnapshot(code => this.execInPage(code), maxTokens);
+    return this.credentialGate.getDehydratedSnapshot(code => this.exec(code), maxTokens);
   }
 
   async getPageText(): Promise<string> {
-    if (this.isCredentialFillTainted()) return this.credentialGate.reducedMarkdown();
+    if (this.isCredentialContentRestricted()) return this.credentialGate.reducedMarkdown();
     return String((await this.readPageWorld('getPageText')) || '');
   }
 
   async click(handle: string): Promise<boolean> {
-    return this.isCredentialFillTainted()
+    return this.isCredentialContentRestricted()
       ? this.credentialGate.clickReducedControl(handle)
       : !!(await this.readPageWorld('click', handle));
   }
@@ -148,7 +153,7 @@ export class GuestBridge {
   async getReaderContent(maxChars?: number): Promise<{
     title: string; url: string; content: string; contentLength: number; truncated: boolean;
   } | null> {
-    if (this.isCredentialFillTainted()) {
+    if (this.isCredentialContentRestricted()) {
       const reduced = await this.credentialGate.reducedMarkdown();
       const content = reduced.slice(0, maxChars);
       const page = this.getCredentialFilledProjection();
@@ -157,9 +162,10 @@ export class GuestBridge {
     const result = await this.readPageWorld('getReaderContent', maxChars ?? null);
     if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
     const r = result as Record<string, unknown>;
+    const projection = this.getCredentialFilledProjection();
     return {
-      title:         String(r.title || ''),
-      url:           String(r.url || ''),
+      title:         projection?.title ?? String(r.title || ''),
+      url:           projection?.url ?? String(r.url || ''),
       content:       String(r.content || ''),
       contentLength: Number(r.contentLength) || 0,
       truncated:     r.truncated === true,
@@ -187,7 +193,7 @@ export class GuestBridge {
   async scrollAndCapture(direction: 'up' | 'down' = 'down'): Promise<{
     newContent: string; scrollInfo: Record<string, unknown>; noNewContent: boolean;
   }> {
-    if (this.isCredentialFillTainted()) {
+    if (this.isCredentialContentRestricted()) {
       const newContent = await this.credentialGate.reducedMarkdown(direction);
       return { newContent, scrollInfo: {}, noNewContent: !newContent };
     }
@@ -206,7 +212,7 @@ export class GuestBridge {
   }
 
   async searchInPage(query: string): Promise<{ matches: { index: number; context: string }[]; total: number; query: string }> {
-    if (this.isCredentialFillTainted()) {
+    if (this.isCredentialContentRestricted()) {
       const reduced = await this.credentialGate.reducedMarkdown();
       const matches = reduced.split('\n').flatMap((context) => {
         const index = query ? context.toLowerCase().indexOf(query.toLowerCase()) : -1;

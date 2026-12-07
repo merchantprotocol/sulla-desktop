@@ -132,12 +132,13 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:        'vault_autofill',
-    description: 'Autofill a login form in a browser tab (assetId) with a saved website login. Use the account_id from vault/list or the item ID returned by vault/create_password. Matching is by host name (http and https match). Without account_id, autofill matches the current page host and prefers a login created by this agent before other logins this agent may use; the remaining order is unchanged. Success is returned only after the tab proves the expected fields are non-empty. The password is injected directly into the browser and never appears in this conversation. On refusal the error says why: not allowed, no matching login, wrong site, vault locked, or fill failed.',
+    description: 'Fill a login form in a browser tab (assetId) with a saved website login. Use the account_id from vault/list or the item ID returned by vault/create_password. Matching is by the saved host rule. Without account_id, matches the current page and prefers a login created by this agent. Set submit=true to submit the form; the result reports per-field fill booleans and a bounded safe outcome (accepted, rejected, MFA, timed out, or unknown). Passwords never appear in the response. On refusal the error explains the safe match failure and item ID when available.',
     category:    'vault',
     schemaDef:   {
       origin:     { type: 'string', optional: true, description: 'Website origin to match (e.g. "https://github.com"). If omitted, autofill uses the current tab host.' },
       account_id: { type: 'string', optional: true, description: 'Specific website login ID from vault/list or vault/create_password. If omitted, prefers this agent\'s own login for the current host.' },
       assetId:    { type: 'string', optional: true, description: 'Specific browser tab assetId to fill, including a background tab. If omitted, targets the active tab.' },
+      submit:     { type: 'boolean', optional: true, description: 'Submit the detected login form after filling it and return a bounded outcome; defaults to false.' },
     },
     operationTypes: ['update'],
     loader:         () => import('./vault_autofill'),

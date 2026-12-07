@@ -8,12 +8,12 @@
  * the reason code, never an account id, username or secret.
  */
 export class VaultAutofillRefusalText {
-  messageFor(reason: string, origin: string): string {
+  messageFor(reason: string, origin: string, details: { siteMatchFailureReason?: string; itemId?: string } = {}): string {
     const site = origin && origin !== 'unknown' ? origin : 'this site';
-    return `${ this.sentenceFor(reason, site) } (reason: ${ reason })`;
+    return `${ this.sentenceFor(reason, site, details) } (reason: ${ reason })`;
   }
 
-  private sentenceFor(reason: string, site: string): string {
+  private sentenceFor(reason: string, site: string, details: { siteMatchFailureReason?: string; itemId?: string }): string {
     switch (reason) {
     case 'policy_denied':
       return `Not allowed: this agent may not autofill the saved login for ${ site }. The human can add this agent to that login's allow-list in the vault.`;
@@ -22,7 +22,7 @@ export class VaultAutofillRefusalText {
     case 'missing_url':
       return `No matching login: the saved login has no website address, so it cannot be matched to ${ site }.`;
     case 'origin_mismatch':
-      return `Wrong site: the page's host does not match the saved login for ${ site }. Logins match by host name only.`;
+      return `Wrong site: the page's host does not match the saved login for ${ site }${ this.siteMismatchDetails(details) }.`;
     case 'origin_changed':
       return `Page changed: the tab left ${ site } while the login was being filled, so nothing was filled. Open the login page again and retry.`;
     case 'page_scripted':
@@ -46,5 +46,15 @@ export class VaultAutofillRefusalText {
     default:
       return `Vault unavailable: the saved login for ${ site } could not be read. Try again.`;
     }
+  }
+
+  private siteMismatchDetails(details: { siteMatchFailureReason?: string; itemId?: string }): string {
+    const reasons = ['different host', 'http not allowed', 'port differs', 'saved site is a wildcard over a public suffix', 'invalid wildcard pattern'];
+    const reason = reasons.includes(details.siteMatchFailureReason ?? '') ? details.siteMatchFailureReason : undefined;
+    const itemId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(details.itemId ?? '')
+      ? details.itemId
+      : undefined;
+    const parts = [reason ? `refused because ${ reason }` : '', itemId ? `saved login item ${ itemId }` : ''].filter(Boolean);
+    return parts.length ? ` (${ parts.join('; ') })` : '';
   }
 }

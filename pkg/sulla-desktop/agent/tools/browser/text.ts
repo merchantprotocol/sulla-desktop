@@ -22,7 +22,7 @@ export class GetPageTextWorker extends BaseTool {
     if (!isBridgeResolved(result)) return result;
 
     try {
-      if (result.bridge.isCredentialFillTainted()) {
+      if (result.bridge.isCredentialContentRestricted()) {
         const text = await result.bridge.getPageText();
         const page = result.bridge.getCredentialFilledProjection()!;
         return {
@@ -52,7 +52,6 @@ export class GetPageTextWorker extends BaseTool {
 
       const scrollInfo = await result.bridge.getScrollInfo();
       const projected = result.bridge.getCredentialFilledProjection();
-      if (projected) return { successBoolean: true, responseString: `[asset: ${ result.assetId }] Page "${ projected.title }" (${ projected.url }) has no visible text content.` };
       const scrollNote = scrollInfo.moreBelow
         ? `\n\n---\nScroll: ${ scrollInfo.percent }% — more content below. Use browse_page(action: 'scroll_down') to continue.`
         : '';
