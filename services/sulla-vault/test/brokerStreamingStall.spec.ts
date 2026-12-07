@@ -11,6 +11,7 @@ import fc from 'fast-check';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BrokerExecuteRequest } from '../src/contracts.js';
+import { BrokerExecutionService } from '../src/localAuthority/BrokerExecutionService.js';
 import { BrokerCredentialFields } from '../src/localAuthority/BrokerCredentialFields.js';
 import { BrokerStreamSender } from '../src/localAuthority/BrokerStreamSender.js';
 import { CredentialStreamResponseGuard } from '../src/localAuthority/CredentialStreamResponseGuard.js';
@@ -96,7 +97,7 @@ afterEach(async() => {
   vi.restoreAllMocks();
 });
 
-function senderFor(port: number): { sender: BrokerStreamSender; prepared: PreparedBrokerRequest; input: BrokerExecuteRequest } {
+function senderFor(port: number): { sender: BrokerStreamSender; host: LocalAuthorityHost; prepared: PreparedBrokerRequest; input: BrokerExecuteRequest } {
   const target = Object.assign(new URL(`https://synthetic.example:${ port }/v1/messages`), {
     pinnedAddress: '127.0.0.1', pinnedFamily: 4 as const,
   });
@@ -110,6 +111,7 @@ function senderFor(port: number): { sender: BrokerStreamSender; prepared: Prepar
   Object.assign(host, { parts: { upstream } });
   return {
     sender: new BrokerStreamSender(host),
+    host,
     prepared: {
       target,
       headers: { accept: 'text/event-stream', 'content-type': 'application/json' },
@@ -209,6 +211,41 @@ describe('Vault credential response streaming', () => {
     expect(sink.body).toContain('"first"');
     await sending;
     expect(sink.body).toContain('"second"');
+  });
+
+  it('records a mid-stream credential rejection as a denial for the audit caller', async() => {
+    const upstream = await listen((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end('data: {"delta":}\n\n');
+    });
+    activeUpstreams.push(upstream);
+    const { sender, host, prepared, input } = senderFor(upstream.port);
+    const sink = new RecordingSink();
+    const auditBrokerDenial = vi.fn();
+    const audit = vi.fn();
+    const brokerUpstream = host.parts.upstream;
+    Object.assign(host, { parts: {
+      upstream: brokerUpstream,
+      brokerRequests: {
+        validateBrokerRequestIdentity: () => {},
+        prepareBrokerRequest: async() => prepared,
+      },
+      streams: sender,
+      brokerAudit: { auditBrokerDenial, audit },
+    } });
+    const service = new BrokerExecutionService(host);
+
+    const result = await Promise.race([
+      service.executeStream(input, 'synthetic-service', 'synthetic-token', sink)
+        .then(() => ({ kind: 'resolved' as const }), error => ({ kind: 'rejected' as const, error })),
+      new Promise<{ kind: 'timed_out' }>(resolve => setTimeout(() => resolve({ kind: 'timed_out' }), 1_000)),
+    ]);
+
+    expect(result).toMatchObject({ kind: 'rejected', error: { code: 'invalid_upstream_response', guardRejection: true } });
+    expect(auditBrokerDenial).toHaveBeenCalledWith(input, 'invalid_upstream_response');
+    expect(audit).not.toHaveBeenCalled();
+    expect(sink.ended).toBe(true);
+    expect(sink.destroyedWith).toBeUndefined();
   });
 
   it('redacts or rejects every response credential variant under randomized network chunk splits', () => {
