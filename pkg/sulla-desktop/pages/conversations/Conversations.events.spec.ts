@@ -11,7 +11,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
-vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, on: vi.fn(), removeListener: vi.fn() } }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke, on: vi.fn(), send: vi.fn(), removeListener: vi.fn() } }));
 vi.mock('@pkg/pages/SecretaryMode.vue', () => ({ default: { name: 'SecretaryMode', render: () => null } }));
 
 import Conversations from './Conversations.vue';
