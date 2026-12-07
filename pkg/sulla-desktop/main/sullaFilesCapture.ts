@@ -151,7 +151,7 @@ export class SullaFilesCaptureService {
     }
     if (!status.recording) {
       const command = options.setup ? 'recorder.setup' : 'recorder.start';
-      const result = await callCaptureStudio<RecorderResult>(command, { screen: true, mic: input.mic, camera: input.camera }, { timeoutMs: 30_000 });
+      const result = await callCaptureStudio<RecorderResult>(command, { screen: true, mic: input.mic, camera: input.camera }, { timeoutMs: 30_000, openIfMissing: true });
 
       return { recording: Boolean(result.recording ?? result.started), setup: result.setup, error: result.reason };
     }

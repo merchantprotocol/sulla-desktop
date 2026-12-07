@@ -18,7 +18,7 @@ export class CameraListWorker extends BaseTool {
 
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
     try {
-      const devices = await callCaptureStudio<CameraDevice[]>('camera.list', {}, { timeoutMs: 8_000 });
+      const devices = await callCaptureStudio<CameraDevice[]>('camera.list', {}, { timeoutMs: 8_000, openIfMissing: false });
       if (!Array.isArray(devices) || devices.length === 0) {
         return { successBoolean: true, responseString: 'No camera devices enumerable — check OS permissions.' };
       }

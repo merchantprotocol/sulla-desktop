@@ -58,6 +58,8 @@ interface CallOptions {
   timeoutMs?: number;
   /** How long to wait for a CaptureStudio to register after we auto-open it. */
   openWaitMs?: number;
+  /** Explicit UI-triggered callers may preserve the legacy open-on-demand behavior. */
+  openIfMissing?: boolean;
 }
 
 let activeContents: WebContents | null = null;
@@ -95,12 +97,15 @@ export async function callCaptureStudio<T = unknown>(
   params: Record<string, unknown> = {},
   opts: CallOptions = {},
 ): Promise<T> {
-  const { timeoutMs = 10_000, openWaitMs = 6_000 } = opts;
+  const { timeoutMs = 10_000, openWaitMs = 6_000, openIfMissing = false } = opts;
 
   if (!isCaptureStudioReady()) {
-    // Bring up the window if it's missing. openCaptureStudio() creates
-    // or focuses. Either way, the renderer will dispatch RPC_REGISTER
-    // once it mounts.
+    if (!openIfMissing) {
+      throw new Error('Capture Studio is not open. Ask the human to open Capture Studio, then retry.');
+    }
+
+    // Only explicit UI callers may bring up the window; agent tools fail
+    // closed above so a query cannot activate Capture Studio or its owner.
     openCaptureStudio();
     await waitForRegister(openWaitMs);
   }
