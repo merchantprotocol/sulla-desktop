@@ -114,6 +114,14 @@ export class InternalTabViewManager {
     return !!tab && this.isLiveDecisionTab(tab);
   }
 
+  /** Revoke a hosted renderer's decision access without accepting any new authority. */
+  revokeDecisionAuthority(sender: Electron.WebContents, tabId: string): boolean {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.view.webContents !== sender) return false;
+    tab.decisionUrl = undefined;
+    return true;
+  }
+
   broadcastDecisionChanged(record: DecisionRecord): void {
     for (const tab of this.tabs.values()) {
       if (this.isLiveDecisionTab(tab)) tab.view.webContents.send('decisions:changed', record);
