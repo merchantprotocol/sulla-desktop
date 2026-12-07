@@ -254,11 +254,22 @@ export class ProviderCliBridgeResponsePolicy {
     response.destroy();
     return;
   }
-  response.writeHead(status, { 'content-type': 'application/json', ...extra.headers });
-  response.end(JSON.stringify({
-    // The CLI prints only `message`; carry the denial code so app logs say which gate refused.
-    error: { type: code, message: extra.message ?? `Provider bridge request denied (${ code }${ extra.reason ? `: ${ extra.reason }` : '' })`, ...(extra.reason ? { reason: extra.reason } : {}) },
-  }));
+  const nonRetryableResponse = code === 'invalid_request_error';
+  response.writeHead(status, {
+    'content-type': 'application/json',
+    ...extra.headers,
+    ...(nonRetryableResponse ? { 'x-should-retry': 'false' } : {}),
+  });
+  const error = {
+    type: code,
+    message: extra.message ?? (nonRetryableResponse
+      ? 'The Vault blocked this provider response because it could not inspect it safely; it will not be retried.'
+      : `Provider bridge request denied (${ code }${ extra.reason ? `: ${ extra.reason }` : '' })`),
+    ...(extra.reason ? { reason: extra.reason } : {}),
+  };
+  response.end(JSON.stringify(nonRetryableResponse
+    ? { type: 'error', error, retryable: false }
+    : { error }));
   }
 }
 
@@ -273,7 +284,7 @@ export interface ProviderBridgeFailure {
   /** HTTP status returned to the provider CLI. */
   status:     number;
   /** Bridge error type returned to the CLI and written to the perf log. */
-  type:       'provider_bridge_unavailable' | 'provider_bridge_failed';
+  type:       'provider_bridge_unavailable' | 'provider_bridge_failed' | 'invalid_request_error';
   /** Error name and code (no message text, which could echo caller data). */
   errorName:  string;
   errorCode?: string;
@@ -298,9 +309,9 @@ export class ProviderCliBridgeFailurePolicy {
   const value = error as { name?: unknown; code?: unknown; status?: unknown; reason?: unknown; retryable?: unknown; message?: unknown; cause?: unknown } | undefined;
   const errorName = ProviderCliBridgeFailurePolicy.safeToken(value?.name) ?? (error instanceof Error ? 'Error' : typeof error);
   const errorCode = ProviderCliBridgeFailurePolicy.safeToken(value?.code);
-  const failure = (transient: boolean, reason?: string): ProviderBridgeFailure => ({
+  const failure = (transient: boolean, reason?: string, type?: ProviderBridgeFailure['type']): ProviderBridgeFailure => ({
     status: transient ? 503 : 502,
-    type:   transient ? 'provider_bridge_unavailable' : 'provider_bridge_failed',
+    type:   type ?? (transient ? 'provider_bridge_unavailable' : 'provider_bridge_failed'),
     errorName,
     errorCode,
     reason,
@@ -310,6 +321,9 @@ export class ProviderCliBridgeFailurePolicy {
   if (value?.name === 'VaultBrokerError') {
     const status = typeof value.status === 'number' ? value.status : 0;
     const transient = value.retryable === true || TRANSIENT_BROKER_CODES.includes(String(value.code)) || status === 503 || status === 504;
+    if (value.code === 'invalid_upstream_response') {
+      return failure(false, ProviderCliBridgeFailurePolicy.safeToken(value.reason) ?? errorCode, 'invalid_request_error');
+    }
     return failure(transient, ProviderCliBridgeFailurePolicy.safeToken(value.reason) ?? errorCode);
   }
   // Desktop could not reach the vault container at all (Node fetch or Electron net).
