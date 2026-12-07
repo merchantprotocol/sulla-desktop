@@ -181,11 +181,12 @@ describe('secretary/start from a caller without foreground authority', () => {
     expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 
-  it('still starts Secretary Mode for the human\'s own top-level chat agent', async() => {
+  it('shows Secretary Mode as a suggestion to the human\'s own top-level chat agent', async() => {
     const result = await new SecretaryProbe().run(topLevelChat);
 
     expect(result.successBoolean).toBe(true);
-    expect(agentCommands()).toEqual([{ command: 'start-secretary' }]);
-    expect(desktop.window.focus).toHaveBeenCalledTimes(1);
+    expect(result.responseString).toMatch(/shown as a suggestion/i);
+    expect(agentCommands()).toEqual([{ command: 'open-tab', mode: 'secretary', suggestion: true }]);
+    expect(desktop.window.focus).not.toHaveBeenCalled();
   });
 });

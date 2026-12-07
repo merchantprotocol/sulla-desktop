@@ -10,16 +10,13 @@ import { getSecretaryModeState } from '@pkg/main/secretaryModeState';
 import { getActiveAgentWindow } from '@pkg/window/agentWindows';
 
 /*
-  sulla secretary/start — open (or focus) a Secretary Mode tab and auto-
-  start the listening session. This closes the gap where the keyboard
-  shortcut / tray menu only opened the tab but left the user to click
-  START manually.
+  sulla secretary/start — offer a Secretary Mode tab to the human. Agents
+  must not move the human's view or start listening without an explicit
+  human action.
 
-  Flow: dispatch `agent-command` with `{ command: 'start-secretary' }`
-  to the main agent window. AgentRouter.vue creates a secretary tab (or
-  focuses an existing one) and broadcasts a `sulla:secretary-start`
-  window event. SecretaryMode.vue listens for that event and calls its
-  own startSession() — the same code path the START button runs.
+  Flow: dispatch `agent-command` with `{ command: 'open-tab', mode:
+  'secretary', suggestion: true }` to an existing agent window. The human
+  selects the suggested tab and explicitly presses START to listen.
 
   Idempotent: if a session is already listening, reports that and does
   nothing. Does NOT create a second listening tab.
@@ -29,12 +26,11 @@ export class SecretaryStartWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
-    // Starting Secretary Mode opens a tab, focuses the window and starts the
-    // microphone: only the human's own top-level chat agent may do that.
+    // Only the human's own top-level chat may offer the Secretary suggestion.
     if (!TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground) {
       return {
         successBoolean: false,
-        responseString: 'secretary/start is unavailable to delegated jobs and other callers outside top-level Desktop chat because it opens Secretary Mode in front of the human and starts listening.',
+        responseString: 'secretary/start is unavailable to delegated jobs and other callers outside top-level Desktop chat.',
       };
     }
 
@@ -47,7 +43,7 @@ export class SecretaryStartWorker extends BaseTool {
       };
     }
 
-    const sent = sendToAgentWindow({ command: 'start-secretary' });
+    const sent = sendToAgentWindow({ command: 'open-tab', mode: 'secretary', suggestion: true });
 
     if (!sent) {
       return {
@@ -58,7 +54,7 @@ export class SecretaryStartWorker extends BaseTool {
 
     return {
       successBoolean: true,
-      responseString: 'Starting Secretary Mode — listening session is opening. If the microphone permission prompt appears, approve it to begin transcription.',
+      responseString: 'Secretary Mode is shown as a suggestion. Select it, then press START to begin listening.',
     };
   }
 }
@@ -75,7 +71,5 @@ function sendToAgentWindow(payload: Record<string, unknown>): boolean {
   } else {
     dispatch();
   }
-  agentWindow.focus();
-
   return true;
 }
