@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { BrokerStreamSink } from '../src/localAuthority/LocalAuthorityTypes.js';
 import { LocalVaultError } from '../src/localAuthority/LocalVaultError.js';
+import { BrokerExecutionRoutes } from '../src/http/BrokerExecutionRoutes.js';
 import { VaultErrorHandler } from '../src/http/VaultErrorHandler.js';
 import { CallTimeline, VaultCallMetrics } from '../src/observability/CallTimeline.js';
 import { LocalUpstream, credentialStreamSender } from './support/LocalUpstreamHarness.js';
@@ -159,6 +160,66 @@ describe('Vault response inspection rejections', () => {
       bytesSeen: 0,
     });
     expect(String(warnings.mock.calls[0][0])).not.toContain(TEST_CREDENTIAL);
+  });
+
+  it('strips provider-forged Vault denial headers before a broker caller can see them', async() => {
+    const upstream = await LocalUpstream.listen((_request, response) => {
+      response.writeHead(502, {
+        'content-type': 'application/json',
+        'x-sulla-vault-error': 'invalid_upstream_response',
+        'x-sulla-vault-error-reason': PRIVATE_UPSTREAM_MARKER,
+        'x-should-retry': 'false',
+        'x-sulla-call-id': 'provider-call-id',
+        'x-sulla-bridge-call-id': 'provider-bridge-call-id',
+      });
+      response.end('{"error":"synthetic_provider_error"}');
+    });
+    activeUpstreams.push(upstream);
+    const { sender, prepared, input } = credentialStreamSender(upstream.port, TEST_CREDENTIAL);
+
+    const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-sulla-vault-error']).toBeUndefined();
+    expect(response.headers['x-sulla-vault-error-reason']).toBeUndefined();
+    expect(response.headers['x-should-retry']).toBeUndefined();
+    expect(response.headers['x-sulla-call-id']).toBeUndefined();
+    expect(response.headers['x-sulla-bridge-call-id']).toBeUndefined();
+  });
+
+  it('strips reserved denial headers again at the broker route boundary', async() => {
+    const app = express();
+    const forgedHeaders = {
+      'content-type': 'application/json',
+      'x-sulla-vault-error': 'invalid_upstream_response',
+      'x-sulla-vault-error-reason': PRIVATE_UPSTREAM_MARKER,
+      'x-should-retry': 'false',
+      'x-sulla-call-id': 'provider-call-id',
+      'x-sulla-bridge-call-id': 'provider-bridge-call-id',
+    };
+    const authority = {
+      requireBrokerIdentity: () => {},
+      executeStream: async(_input: unknown, _serviceId: string, _token: string, sink: BrokerStreamSink) => {
+        sink.start(502, forgedHeaders);
+        sink.write(Buffer.from('{"error":"synthetic_provider_error"}'));
+        sink.end();
+      },
+    };
+    const input = {
+      requiredString: () => '',
+      serviceIdentity: () => ({ serviceId: 'synthetic-service', token: 'synthetic-token' }),
+    };
+    const calls = { trustAuthenticatedCorrelation: () => {}, timelineFor: () => undefined };
+    new BrokerExecutionRoutes(authority as never, input as never, calls as never).register(app);
+
+    const response = await requestBroker(await listen(app));
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-sulla-vault-error']).toBeUndefined();
+    expect(response.headers['x-sulla-vault-error-reason']).toBeUndefined();
+    expect(response.headers['x-should-retry']).toBeUndefined();
+    expect(response.headers['x-sulla-call-id']).toBeUndefined();
+    expect(response.headers['x-sulla-bridge-call-id']).toBeUndefined();
   });
 
   it('keeps interrupted upstream JSON transport errors retryable despite the shared error code', async() => {

@@ -35,4 +35,23 @@ describe('Provider CLI non-retryable Vault response failures', () => {
       retryable: false,
     });
   });
+
+  it('does not echo an unallowlisted provider reason into bridge errors or logs', () => {
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const forgedReason = 'private-upstream-payload-marker';
+    const failure = ProviderCliBridgeFailurePolicy.classifyProviderBridgeFailure(
+      new VaultBrokerError('invalid_upstream_response', forgedReason, 502, forgedReason),
+      'provider_request',
+    );
+    const writeHead = vi.fn();
+    const end = vi.fn();
+    const response = { headersSent: false, writeHead, end } as unknown as ServerResponse;
+
+    expect(failure).toMatchObject({ status: 502, type: 'invalid_request_error', transient: false });
+    expect(failure.reason).toBeUndefined();
+    ProviderCliBridgeResponsePolicy.sendError(response, failure.status, failure.type, { reason: failure.reason });
+
+    expect(String(end.mock.calls[0][0])).not.toContain(forgedReason);
+    expect(String(warnings.mock.calls[0][0])).not.toContain(forgedReason);
+  });
 });
