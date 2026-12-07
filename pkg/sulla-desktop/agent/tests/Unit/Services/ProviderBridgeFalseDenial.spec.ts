@@ -58,6 +58,22 @@ class FakeBroker {
   };
 }
 
+class TerminalVaultRejectionBroker extends FakeBroker {
+  executeProviderStream = async(request: unknown, _signal: AbortSignal | undefined, callId: string, onRequestSent?: () => void) => {
+    onRequestSent?.();
+    this.calls.push(request);
+    const body = JSON.stringify({
+      type: 'error',
+      error: { type: 'invalid_request_error', message: 'The Vault blocked this provider response because it could not inspect it safely; it will not be retried.' },
+      retryable: false,
+    });
+    return new Response(`id: ${ callId }\nevent: error\ndata: ${ body }\n\n`, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  };
+}
+
 /**
  * Talks to the bridge over loopback with node:http. The agent spec setup
  * replaces global fetch with a guard that refuses every request, and the
@@ -738,5 +754,45 @@ describe('provider bridge never falsely denies a healthy container job', () => {
     expect(timing).not.toContain('openai_code=');
     expect(timing).not.toContain(secret);
     expect(timing).not.toContain('slow down');
+  });
+});
+
+describe('Claude Code non-streaming fallback after Vault stream denial', () => {
+  it('answers the matching fallback locally instead of issuing a second upstream POST', async() => {
+    // risk: Claude Code retries a mid-stream terminal Vault denial as stream=false and duplicates the provider POST
+    const broker = new TerminalVaultRejectionBroker();
+    const { send } = await openBridge({
+      provider: 'claude-code',
+      context: bridgeContext('claude-code'),
+      broker,
+    });
+    const streamedBody = JSON.stringify({
+      model: 'claude-3-7-sonnet-20250219',
+      max_tokens: 32,
+      messages: [{ role: 'user', content: 'Synthetic loopback replay prompt' }],
+      stream: true,
+    });
+    const replayBody = JSON.stringify({
+      model: 'claude-3-7-sonnet-20250219',
+      max_tokens: 32,
+      messages: [{ role: 'user', content: 'Synthetic loopback replay prompt' }],
+      stream: false,
+    });
+
+    const streamed = await send(streamedBody);
+    const streamedText = await streamed.text();
+    const replay = await send(replayBody);
+    const replayBodyText = await replay.text();
+
+    expect(streamed.status).toBe(200);
+    expect(streamedText).toContain('event: error');
+    expect(replay.status).toBe(502);
+    expect(replay.headers.get('x-should-retry')).toBe('false');
+    expect(JSON.parse(replayBodyText)).toMatchObject({
+      type: 'error',
+      error: { type: 'invalid_request_error' },
+      retryable: false,
+    });
+    expect(broker.calls).toHaveLength(1);
   });
 });

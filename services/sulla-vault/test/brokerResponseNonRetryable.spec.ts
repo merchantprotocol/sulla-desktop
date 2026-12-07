@@ -273,15 +273,17 @@ describe('Vault response inspection rejections', () => {
     const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
     const records = response.body.split(/\r?\n\r?\n/).filter(frame => frame.trim()).map(frame => {
       const lines = frame.split(/\r?\n/);
+      const id = lines.find(line => line.startsWith('id:'))?.slice(3).trim();
       const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
       const data = lines.filter(line => line.startsWith('data:'))
         .map(line => line.slice(5).replace(/^ /, '')).join('\n');
-      return { event, data: JSON.parse(data) as unknown };
+      return { ...(id ? { id } : {}), event, data: JSON.parse(data) as unknown };
     });
 
     expect(records).toEqual([
       { event: undefined, data: { type: 'delta', text: approvedText } },
       {
+        id: TEST_REQUEST_ID,
         event: 'error',
         data: {
           type: 'error',
@@ -310,16 +312,18 @@ describe('Vault response inspection rejections', () => {
     const body = response.body;
     const events = body.split(/\r?\n\r?\n/).filter(frame => frame.trim()).map(frame => {
       const lines = frame.split(/\r?\n/);
+      const id = lines.find(line => line.startsWith('id:'))?.slice(3).trim();
       const event = lines.find(line => line.startsWith('event:'))?.slice(6).trim();
       const data = lines.filter(line => line.startsWith('data:'))
         .map(line => line.slice(5).replace(/^ /, '')).join('\n');
-      return { event, data: JSON.parse(data) as unknown };
+      return { ...(id ? { id } : {}), event, data: JSON.parse(data) as unknown };
     });
 
     expect(response.status).toBe(200);
     expect(events).toEqual([
       { event: undefined, data: { type: 'delta', text: 'safe' } },
       {
+        id: TEST_REQUEST_ID,
         event: 'error',
         data: {
           type: 'error',

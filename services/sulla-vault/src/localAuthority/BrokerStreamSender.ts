@@ -136,7 +136,7 @@ export class BrokerStreamSender {
         timeline?.fail(failure);
         abortController.abort(failure);
         if (outputStarted) {
-          const terminalError = isResponseRejection ? this.nonRetryableResponseEvent(responseFormat) : undefined;
+          const terminalError = isResponseRejection ? this.nonRetryableResponseEvent(responseFormat, timeline?.callId) : undefined;
           if (terminalError) {
             try {
               const separator = this.recordSeparator(responseFormat);
@@ -405,14 +405,15 @@ export class BrokerStreamSender {
     return new LocalVaultError('VAULT_BUSY', 503, 'Vault is busy inspecting a credential-bearing JSON response', 'memory_budget');
   }
 
-  private nonRetryableResponseEvent(format: CredentialStreamFormat | undefined): Buffer | undefined {
+  private nonRetryableResponseEvent(format: CredentialStreamFormat | undefined, callId?: string): Buffer | undefined {
     if (format !== 'event-stream' && format !== 'ndjson') return undefined;
     const data = JSON.stringify({
       type: 'error',
       error: { type: 'invalid_request_error', message: NON_RETRYABLE_RESPONSE_MESSAGE },
       retryable: false,
     });
-    return Buffer.from(format === 'event-stream' ? `event: error\ndata: ${ data }\n\n` : `${ data }\n`, 'utf8');
+    const trustedId = typeof callId === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(callId) ? callId : 'unknown';
+    return Buffer.from(format === 'event-stream' ? `id: ${ trustedId }\nevent: error\ndata: ${ data }\n\n` : `${ data }\n`, 'utf8');
   }
 
   private recordSeparator(format: CredentialStreamFormat | undefined): string | undefined {

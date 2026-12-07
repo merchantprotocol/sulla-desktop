@@ -25,6 +25,9 @@ const UNAVAILABLE_MESSAGE = 'Sulla provider bridge is temporarily unavailable';
 const MAX_PROVIDER_ERROR_BODY_BYTES = 8 * 1024;
 const MAX_PROVIDER_REASON_CHARS = 240;
 const MAX_SSE_EVENT_CHARS = 64 * 1024;
+const MAX_CACHED_VAULT_REJECTIONS = 32;
+const VAULT_REJECTION_REPLAY_TTL_MS = 30_000;
+const VAULT_TERMINAL_REJECTION_MESSAGE = 'The Vault blocked this provider response because it could not inspect it safely; it will not be retried.';
 
 /** Detects text-bearing SSE events without retaining their payload in logs. */
 class ProviderResponseTextDetector {
@@ -147,6 +150,36 @@ export class ProviderCliBridgeService {
       : safe;
   }
 
+  private promptFingerprint(body: unknown, key: Buffer): string | undefined {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return undefined;
+    const normalized = { ...(body as Record<string, unknown>) };
+    delete normalized.stream;
+    const serialized = JSON.stringify(normalized, (_key, value: unknown) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+      const record = value as Record<string, unknown>;
+      return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
+    });
+    return serialized === undefined ? undefined : crypto.createHmac('sha256', key).update(serialized).digest('hex');
+  }
+
+  private isTrustedVaultRejectionEvent(record: string, callId: string): boolean {
+    const lines = record.split(/\r?\n/);
+    const idLine = lines.find(line => line.startsWith('id:'));
+    const eventLine = lines.find(line => line.startsWith('event:'));
+    if (idLine?.slice(3).trimStart() !== callId || eventLine?.slice(6).trim() !== 'error') return false;
+    const data = lines.filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n');
+    if (!data) return false;
+    let parsed: unknown;
+    try { parsed = JSON.parse(data) as unknown } catch { return false }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const payload = parsed as Record<string, unknown>;
+    const error = payload.error && typeof payload.error === 'object' && !Array.isArray(payload.error)
+      ? payload.error as Record<string, unknown>
+      : undefined;
+    return payload.type === 'error' && payload.retryable === false &&
+      error?.type === 'invalid_request_error' && error.message === VAULT_TERMINAL_REJECTION_MESSAGE;
+  }
+
   async create(options: ProviderCliBridgeOptions): Promise<ProviderCliBridgeLease> {
   const definition = ProviderCliBridgeTools.assertIdentity(options);
   if (options.signal?.aborted) throw new ProviderBridgeRevokedError();
@@ -162,6 +195,35 @@ export class ProviderCliBridgeService {
     authMode:  options.authMode,
   });
   const runId = options.runId?.trim() || options.turnTiming?.runId || crypto.randomUUID();
+
+  // Keep only opaque fingerprints for a brief, bounded window. Claude Code
+  // 2.1.329 may replay a terminal streamed error once as stream:false.
+  const rejectedPromptReplays = new Map<string, number>();
+  const replayFingerprintKey = crypto.randomBytes(32);
+  const pruneRejectedPromptReplays = (now: number) => {
+    for (const [fingerprint, expiresAt] of rejectedPromptReplays) {
+      if (expiresAt <= now) rejectedPromptReplays.delete(fingerprint);
+    }
+  };
+  const consumeRejectedPromptReplay = (fingerprint: string): boolean => {
+    const now = Date.now();
+    pruneRejectedPromptReplays(now);
+    const expiresAt = rejectedPromptReplays.get(fingerprint);
+    if (expiresAt === undefined) return false;
+    rejectedPromptReplays.delete(fingerprint);
+    return expiresAt > now;
+  };
+  const rememberRejectedPrompt = (fingerprint: string) => {
+    const now = Date.now();
+    pruneRejectedPromptReplays(now);
+    rejectedPromptReplays.delete(fingerprint);
+    while (rejectedPromptReplays.size >= MAX_CACHED_VAULT_REJECTIONS) {
+      const oldest = rejectedPromptReplays.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      rejectedPromptReplays.delete(oldest);
+    }
+    rejectedPromptReplays.set(fingerprint, now + VAULT_REJECTION_REPLAY_TTL_MS);
+  };
 
   const broker = options.broker ?? this.requireBroker();
   const capability = crypto.randomBytes(32).toString('base64url');
@@ -266,6 +328,17 @@ export class ProviderCliBridgeService {
       requestBodyReadMs = performance.now() - bodyStartedAt;
       bodyBytes = bodyResult.bytes;
 
+      const streamingRequest = bodyResult.body !== null && typeof bodyResult.body === 'object' &&
+        (bodyResult.body as { stream?: unknown }).stream === true;
+      const requestPromptFingerprint = definition.cli === 'claude-code'
+        ? this.promptFingerprint(bodyResult.body, replayFingerprintKey)
+        : undefined;
+      if (definition.cli === 'claude-code' && !streamingRequest && requestPromptFingerprint &&
+          consumeRejectedPromptReplay(requestPromptFingerprint)) {
+        deny(502, 'invalid_request_error', { reason: 'response_uninspectable' });
+        return;
+      }
+
       const context = identity.context;
       const headers = ProviderCliBridgeTools.requestHeaders(request.headers);
       const workspaceId = options.workspaceId?.trim();
@@ -306,8 +379,6 @@ export class ProviderCliBridgeService {
         vaultRequestSentAt = sentAt;
         timeToVaultMs = sentAt - startedAt;
       });
-      const streamingRequest = bodyResult.body !== null && typeof bodyResult.body === 'object' &&
-        (bodyResult.body as { stream?: unknown }).stream === true;
       let upstream: Response;
       if (streamingRequest) {
         upstream = await new Promise<Response>((resolve, reject) => {
@@ -354,6 +425,12 @@ export class ProviderCliBridgeService {
       if (upstream.status >= 400) {
         console.warn(`[ProviderCliBridge] upstream ${ definition.integration } ${ upstreamPath } returned ${ upstream.status }`);
       }
+      const trackVaultRejectionReplay = definition.cli === 'claude-code' && streamingRequest &&
+        requestPromptFingerprint !== undefined && upstream.status === 200 &&
+        upstream.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
+      const sseDecoder = trackVaultRejectionReplay ? new TextDecoder() : undefined;
+      let pendingSseRecord = '';
+      let sawVaultRejection = false;
       response.writeHead(upstream.status, ProviderCliBridgeTools.responseHeaders(upstream.headers));
       response.flushHeaders();
       stage = 'upstream_stream';
@@ -392,6 +469,13 @@ export class ProviderCliBridgeService {
             if (done || response.destroyed) { clearBodyDeliveryDeadline(); break; }
             if (value.byteLength > 0) clearBodyDeliveryDeadline();
             else continue;
+            if (sseDecoder && !sawVaultRejection) {
+              pendingSseRecord += sseDecoder.decode(value, { stream: true });
+              if (pendingSseRecord.length > MAX_SSE_EVENT_CHARS) pendingSseRecord = pendingSseRecord.slice(-MAX_SSE_EVENT_CHARS);
+              const records = pendingSseRecord.split(/\r?\n\r?\n/);
+              pendingSseRecord = records.pop() ?? '';
+              sawVaultRejection = records.some(record => this.isTrustedVaultRejectionEvent(record, callId));
+            }
             providerBridgeActivity.mark(identity.context.pod_id);
             // Model output (reasoning included) keeps the run's stall clock alive; error bodies do not.
             if (status < 400) providerBridgeActivity.markModelOutput(identity.context.pod_id);
@@ -470,6 +554,7 @@ export class ProviderCliBridgeService {
           ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         }, requestRunId);
       }
+      if (sawVaultRejection && requestPromptFingerprint) rememberRejectedPrompt(requestPromptFingerprint);
       response.end();
     } catch (error) {
       if (deliveryDeadlineExceeded) return;
