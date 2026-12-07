@@ -31,8 +31,10 @@ export class WebsiteLoginMetadata {
   /**
    * Canonical, unique http(s) origins from encrypted Login URIs whose saved
    * matcher can be enforced with origin-only metadata. A Bitwarden `domain`
-   * matcher is represented as its exact origin plus a safe HTTPS wildcard.
-   * Path-based, `never`, and unknown rules are excluded rather than widened.
+   * matcher is represented as its exact origin plus a safe HTTPS wildcard
+   * directly below that host; this is intentionally narrower than Bitwarden's
+   * registrable-domain matching. Path-based, `never`, and unknown rules are
+   * excluded rather than widened.
    */
   originsFromItemUris(value: unknown): string[] {
     if (!Array.isArray(value)) return [];
@@ -77,7 +79,9 @@ export class WebsiteLoginMetadata {
     try {
       const url = new URL(value);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-      return { protocol: url.protocol, hostname: url.hostname.toLowerCase().replace(/\.$/, ''), port: url.port };
+      // Keep the trailing dot: URL host matching intentionally fails closed
+      // between `example.test` and `example.test.`.
+      return { protocol: url.protocol, hostname: url.hostname.toLowerCase(), port: url.port };
     } catch {
       return null;
     }
@@ -118,7 +122,7 @@ export class WebsiteLoginMetadata {
   savedSiteIssue(value: unknown): string | null {
     const saved = this.sitePartsFrom(value);
     if (!saved || !saved.hostname.includes('*')) return null;
-    const host = saved.hostname.toLowerCase().replace(/\.$/, '');
+    const host = saved.hostname.toLowerCase();
     if (!host.startsWith('*.') || host.indexOf('*', 1) !== -1 || host.slice(2).split('.').some(label => !label)) {
       return 'invalid wildcard pattern';
     }
@@ -135,8 +139,8 @@ export class WebsiteLoginMetadata {
     const saved = this.sitePartsFrom(savedValue);
     const tab = this.sitePartsFrom(tabValue);
     if (!saved || !tab) return 'different host';
-    const savedHost = saved.hostname.toLowerCase().replace(/\.$/, '');
-    const tabHost = tab.hostname.toLowerCase().replace(/\.$/, '');
+    const savedHost = saved.hostname.toLowerCase();
+    const tabHost = tab.hostname.toLowerCase();
     const wildcard = savedHost.includes('*');
     if (wildcard) {
       const issue = this.savedSiteIssue(savedValue);
@@ -194,8 +198,8 @@ export class WebsiteLoginMetadata {
     if (!savedIsWeb || !tabIsWeb || typeof saved.hostname !== 'string' || typeof tab.hostname !== 'string' ||
         typeof saved.port !== 'string' || typeof tab.port !== 'string') return false;
 
-    const savedHost = saved.hostname.toLowerCase().replace(/\.$/, '');
-    const tabHost = tab.hostname.toLowerCase().replace(/\.$/, '');
+    const savedHost = saved.hostname.toLowerCase();
+    const tabHost = tab.hostname.toLowerCase();
     if (prohibitHttpsDowngrade && saved.protocol === 'https:' && tab.protocol === 'http:') return false;
     if (!savedHost.includes('*')) return savedHost === tabHost && saved.port === tab.port;
 
@@ -203,7 +207,8 @@ export class WebsiteLoginMetadata {
     // matches subdomains (not the apex), and is refused over common public
     // and multi-tenant suffixes. This method is serialized into the page, so
     // all helpers and data intentionally live inside its closure-free body.
-    if (!savedHost.startsWith('*.') || savedHost.indexOf('*', 1) !== -1 || tabHost.includes('*')) return false;
+    if (!savedHost.startsWith('*.') || savedHost.indexOf('*', 1) !== -1 || tabHost.includes('*') ||
+        savedHost.endsWith('.') || tabHost.endsWith('.')) return false;
     if (saved.protocol !== 'https:' || tab.protocol !== 'https:') return false;
     const base = savedHost.slice(2);
     const labels = base.split('.');

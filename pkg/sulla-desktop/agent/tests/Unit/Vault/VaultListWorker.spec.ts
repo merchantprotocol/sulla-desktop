@@ -142,6 +142,25 @@ describe('VaultListWorker', () => {
     expect(result.responseString).not.toContain(created.fixture.values.password);
   });
 
+  it('labels a wildcard saved over a multi-tenant suffix as refused, not usable', async() => {
+    const worker = new TestVaultListWorker(new InMemoryWebsiteIntegrationService([
+      {
+        accountId: '11111111-1111-4111-8111-111111111111',
+        label: 'Saved login',
+        values: {
+          llm_access: 'autofill',
+          agents: JSON.stringify(['qa-agent']),
+          website_url: 'https://*.github.io',
+        },
+      },
+    ]));
+
+    const result = await worker.list();
+
+    expect(result.responseString).toContain('https://*.github.io');
+    expect(result.responseString).toContain('(refused: saved site is a wildcard over a public suffix)');
+  });
+
   it('omits none, metadata, and logins outside the caller allow-list', async() => {
     const worker = new TestVaultListWorker(new InMemoryWebsiteIntegrationService([
       {

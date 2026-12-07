@@ -40,7 +40,7 @@ export class VaultListWorker extends BaseTool {
       const visibleHumanAccountIds = new Set(visibleHumanAccounts.map(account => account.account_id));
       const eligibleAccounts = accounts.filter(account =>
         !this.websiteAccounts.isHumanWebsiteLogin('website', account) || visibleHumanAccountIds.has(account.account_id));
-      const visibleAccounts: Array<{ accountId: string | undefined; name: string; origin: string }> = [];
+      const visibleAccounts: Array<{ accountId: string | undefined; name: string; origin: string; siteIssue?: string }> = [];
 
       for (const acct of eligibleAccounts) {
         const formValues = await service.getFormValues('website', acct.account_id, { strict: true, agentContext: this.executionContext });
@@ -68,6 +68,7 @@ export class VaultListWorker extends BaseTool {
           accountId: this.safeAccountIdFrom(acct),
           name: acct.humanItem === true ? 'Saved login' : this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
           origin,
+          siteIssue: this.websiteLoginMetadata.savedSiteIssue(websiteUrl) ?? undefined,
         });
       }
 
@@ -78,8 +79,8 @@ export class VaultListWorker extends BaseTool {
         };
       }
 
-      const lines = visibleAccounts.map(({ accountId, name, origin }) =>
-        `- ${ name }: ${ origin }${ accountId ? ` (account_id: ${ accountId })` : '' }`);
+      const lines = visibleAccounts.map(({ accountId, name, origin, siteIssue }) =>
+        `- ${ name }: ${ origin }${ accountId ? ` (account_id: ${ accountId })` : '' }${ siteIssue ? ` (refused: ${ siteIssue })` : '' }`);
 
       return {
         successBoolean: true,
