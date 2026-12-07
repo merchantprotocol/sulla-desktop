@@ -109,7 +109,7 @@
           <ChatFilesDrawer
             :open="true"
             embedded
-            @close="selectDrawerTab('sulla')"
+            @close="closeDrawer"
             @open-files="openFiles"
           />
         </template>
@@ -908,7 +908,7 @@ onBeforeUnmount(() => {
 
 // The left rail's File Explorer button toggles this chat's Files drawer. Only the
 // visible chat answers, and it tells the rail its state so the button shows pressed.
-const chatFiles = new ChatFilesDrawerState(window, () => props.isActive !== false);
+const chatFiles = new ChatFilesDrawerState(window);
 
 function toggleDrawer(): void {
   if (props.isActive === false) return;
