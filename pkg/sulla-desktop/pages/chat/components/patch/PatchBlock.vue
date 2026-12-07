@@ -40,7 +40,7 @@
       >
         <span class="pb-n">{{ line.n }}</span>
         <span class="pb-op">{{ line.op === 'add' ? '+' : line.op === 'remove' ? '−' : '' }}</span>
-        <span v-html="line.text" />
+        <span>{{ line.text }}</span>
       </div>
       <button
         v-if="hiddenCount"
@@ -167,11 +167,9 @@ function open(): void {
 }
 function copyPatch(): void {
   const text = flatLines.value.map((line) => {
-    const node = document.createElement('span');
-    node.innerHTML = line.text;
     const prefix = line.op === 'add' ? '+' : line.op === 'remove' ? '-' : ' ';
 
-    return `${ prefix }${ node.textContent ?? '' }`;
+    return `${ prefix }${ line.text }`;
   }).join('\n');
 
   navigator.clipboard?.writeText(text).then(() => {
