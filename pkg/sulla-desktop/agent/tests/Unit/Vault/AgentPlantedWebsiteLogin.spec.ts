@@ -907,6 +907,23 @@ describe('human-owned website Login items', () => {
     expect(output).not.toContain(HUMAN_PASSWORD);
   });
 
+  // RR-02: a caller-supplied origin pins the destination; a sibling the same wildcard allows is not a substitute.
+  it('refuses when the supplied origin is a different sibling than the tab, before any vault work', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const handle = plant(store, HUMAN_ITEM_ID, { urls: ['https://*.ripplecore-synthetic.com'] });
+    const wired = wire(store);
+    const tabs = new SyntheticTabViewManager('https://staging.ripplecore-synthetic.com/login');
+    const broker = new SyntheticWebsiteLoginFillBroker(wired.fill);
+    const worker = new TestVaultAutofillWorker(wired.service, tabs, broker, true);
+
+    const result = await worker.fill(CREATOR_AGENT_ID, {
+      assetId: 'synthetic-tab', origin: 'https://admin.ripplecore-synthetic.com', account_id: handle,
+    });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+  });
+
   it('uses only top-level fields and saved URIs for a standalone human login (R6-01, R5-03)', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const accountId = `item-${ HUMAN_ITEM_ID }`;
