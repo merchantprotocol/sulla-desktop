@@ -79,7 +79,7 @@
         -->
         <template v-for="tab in browserTabs" :key="tab.id">
           <div
-            v-if="openedTabIds.has(tab.id) && shouldUseDedicatedTabView(tab)"
+            v-if="openedTabIds.has(tab.id) && processPerTab && tab.mode !== 'browser'"
             :ref="(element) => setInternalTabElement(tab.id, element)"
             class="browser-tab-layer internal-browser-tab-layer"
           >
@@ -237,9 +237,6 @@ const openedTabIds = reactive(new Set<string>());
 const processPerTab = localStorage.getItem('tabs.processPerTab') !== 'false';
 const nativeContentPolicy = new AgentRouterNativeContentPolicy(processPerTab);
 const nativeContentActive = computed(() => nativeContentPolicy.isActive(route.path, browserTabs, openedTabIds));
-function shouldUseDedicatedTabView(tab: BrowserTabDescriptor): boolean {
-  return nativeContentPolicy.shouldUseDedicatedView(tab.mode);
-}
 const internalTabElements = new Map<string, HTMLElement>();
 const internalTabObservers = new Map<string, ResizeObserver>();
 const crashedInternalTabIds = reactive(new Set<string>());
@@ -266,7 +263,7 @@ function reloadInternalTab(tabId: string) {
   crashedInternalTabIds.delete(tabId);
   void ipcRenderer.invoke('internal-tab-view:reload' as any, tabId).catch(() => undefined);
 }
-const internalTabRoute = (id: string) => route.path === `/Browser/${ id }` && browserTabs.some(tab => tab.id === id && shouldUseDedicatedTabView(tab));
+const internalTabRoute = (id: string) => route.path === `/Browser/${ id }` && browserTabs.some(tab => tab.id === id && tab.mode !== 'browser');
 // Sent with activation so a new tab's renderer knows its tab before the tab list is saved.
 function internalTabDescriptor(id: string): unknown {
   const tab = browserTabs.find(candidate => candidate.id === id);
@@ -298,27 +295,10 @@ watch(() => route.path, async(path, previous) => {
   const id = /^\/Browser\/(.+)$/.exec(path)?.[1];
   if (!id) return;
   openedTabIds.add(id);
-  if (!browserTabs.some(tab => tab.id === id && shouldUseDedicatedTabView(tab))) return;
   await nextTick();
   const element = internalTabElements.get(id);
   if (element) void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id)).catch(() => undefined);
 }, { immediate: true });
-watch(() => browserTabs.map(tab => `${ tab.id }:${ tab.mode }`).join(','), async() => {
-  const id = /^\/Browser\/(.+)$/.exec(route.path)?.[1];
-  if (!id) return;
-  const tab = browserTabs.find(candidate => candidate.id === id);
-  if (!tab) return;
-  if (!shouldUseDedicatedTabView(tab)) {
-    void ipcRenderer.invoke('internal-tab-view:close' as any, id).catch(() => undefined);
-    return;
-  }
-  openedTabIds.add(id);
-  await nextTick();
-  const element = internalTabElements.get(id);
-  if (element && internalTabRoute(id)) {
-    void ipcRenderer.invoke('internal-tab-view:activate' as any, id, new URLSearchParams(window.location.search).get('windowKey') || 'main', internalTabBounds(element), internalTabDescriptor(id)).catch(() => undefined);
-  }
-});
 watch(() => browserTabs.map(tab => tab.id).join(','), (joined, old) => {
   if (!processPerTab) return;
   const active = new Set(joined ? joined.split(',') : []);

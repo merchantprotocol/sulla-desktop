@@ -11,10 +11,6 @@ interface NativeContentTab {
 export class AgentRouterNativeContentPolicy {
   constructor(private readonly processPerTab: boolean) {}
 
-  shouldUseDedicatedView(mode: string): boolean {
-    return mode !== 'browser' && (this.processPerTab || ['chat', 'conversations', 'secretary', 'decide'].includes(mode));
-  }
-
   isActive(routePath: string, tabs: readonly NativeContentTab[], openedTabIds: ReadonlySet<string>): boolean {
     const tabId = /^\/Browser\/(.+)$/.exec(routePath)?.[1];
     if (!tabId || !openedTabIds.has(tabId)) return false;
