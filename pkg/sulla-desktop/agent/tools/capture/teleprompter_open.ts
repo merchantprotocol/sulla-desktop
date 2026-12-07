@@ -12,7 +12,7 @@ export class TeleprompterOpenWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(_input: any): Promise<ToolResponse> {
-    openTeleprompterWindow();
+    openTeleprompterWindow({ origin: 'agent' });
     return { successBoolean: true, responseString: 'Teleprompter window opened.' };
   }
 }

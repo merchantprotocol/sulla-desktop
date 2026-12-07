@@ -36,7 +36,7 @@ export class TeleprompterScriptWorker extends BaseTool {
     }
 
     const wasOpen = isTeleprompterOpen();
-    if (!wasOpen) openTeleprompterWindow();
+    if (!wasOpen) openTeleprompterWindow({ origin: 'agent' });
     // Wait for did-finish-load before sending the script — otherwise the
     // renderer hasn't registered its IPC handlers yet and webContents.send
     // is silently dropped.

@@ -180,6 +180,7 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/pages/chat/components/chrome/ModeRailTooltip.spec.ts',
     'pkg/sulla-desktop/main/modeRailTooltipWindow.spec.ts',
     'pkg/sulla-desktop/main/captureStudioRpc.spec.ts',
+    'pkg/sulla-desktop/main/teleprompterWindow.spec.ts',
   ];
 }
 

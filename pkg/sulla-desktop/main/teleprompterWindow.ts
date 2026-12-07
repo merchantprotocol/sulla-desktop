@@ -33,10 +33,13 @@ const MARGIN = 16;
  * Uses the same pattern as heartbeatNotification — app.getAppPath() for
  * reliable HTML resolution in both dev and packaged builds.
  */
-export function openTeleprompterWindow(): BrowserWindow {
+export function openTeleprompterWindow(options: { origin?: 'agent' | 'human' } = {}): BrowserWindow {
+  const agentOrigin = options.origin === 'agent';
   if (prompterWindow && !prompterWindow.isDestroyed()) {
-    prompterWindow.show();
-    prompterWindow.focus();
+    if (!agentOrigin) {
+      prompterWindow.show();
+      prompterWindow.focus();
+    }
     return prompterWindow;
   }
 
@@ -83,7 +86,11 @@ export function openTeleprompterWindow(): BrowserWindow {
 
   prompterWindow.webContents.on('did-finish-load', () => {
     if (!prompterWindow || prompterWindow.isDestroyed()) return;
-    prompterWindow.show();
+    if (agentOrigin) {
+      if (!prompterWindow.isVisible()) prompterWindow.showInactive();
+    } else {
+      prompterWindow.show();
+    }
     console.log('[TeleprompterWindow] Opened', { x, y, width: WIN_WIDTH, height: WIN_HEIGHT });
   });
 
