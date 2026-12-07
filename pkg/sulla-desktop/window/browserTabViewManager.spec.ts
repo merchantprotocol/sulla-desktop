@@ -258,10 +258,13 @@ class CaptureEdge extends EventEmitter {
     return key;
   });
   readonly removeInsertedCSS = vi.fn(async(key: string) => { this.insertedCss.delete(key) });
+  /** Field-mask verification: no field still paints once the mask is in. */
+  readonly executeJavaScriptInIsolatedWorld = vi.fn(async() => 0);
   readonly contents = {
     debugger: this, isDestroyed: () => this.destroyed, isCrashed: () => this.crashed,
     isLoadingMainFrame: () => false, getURL: () => this.live ? 'about:blank' : '', getOSProcessId: () => 42,
     executeJavaScript: this.executeJavaScript,
+    executeJavaScriptInIsolatedWorld: this.executeJavaScriptInIsolatedWorld,
     insertCSS: this.insertCSS,
     removeInsertedCSS: this.removeInsertedCSS,
     on: this.on.bind(this),
@@ -887,7 +890,12 @@ class ScreenshotWebContents extends EventEmitter {
   rejectNextCssInsertion = false;
   rejectNextCssRemoval = false;
   neverResolveNextCssRemoval = false;
+  /** Fields the page still paints after the mask is applied (page rules can outrank it). */
+  unmaskedFieldsAfterMask = 0;
   private nextCssKey = 0;
+
+  readonly executeJavaScriptInIsolatedWorld = vi.fn((_worldId: number, _scripts: Array<{ code: string }>): Promise<unknown> =>
+    Promise.resolve(this.insertedCss.size > 0 ? this.unmaskedFieldsAfterMask : 1));
 
   isDestroyed(): boolean { return false }
 
@@ -1099,6 +1107,16 @@ describe('agent screenshot field redaction', () => {
     expect(contents.debugger.insertedCssAtCapture[0].some(style => style.key === firstKey)).toBe(true);
     expect(contents.debugger.insertedCssAtCapture[1].some(style => style.key === firstKey)).toBe(false);
     expect(logger.warn).toHaveBeenCalledOnce();
+  });
+
+  it('refuses to capture when a page rule still paints a field after masking', async() => {
+    const contents = new ScreenshotWebContents();
+    contents.unmaskedFieldsAfterMask = 1;
+    const bridge = createScreenshotBridge(contents);
+
+    await expect(bridge.captureScreenshot()).rejects.toThrow('Browser screenshot field redaction is unavailable.');
+    expect(contents.debugger.insertedCssAtCapture).toEqual([]);
+    expect(contents.insertedCss.size).toBe(0);
   });
 
   it('retries a removal that never settles on the next capture', async() => {

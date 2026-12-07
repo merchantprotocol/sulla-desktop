@@ -14,8 +14,36 @@ export class ScreenshotFieldRedaction {
     '-webkit-text-stroke: 0 !important; text-shadow: none !important; caret-color: transparent !important; ' +
     'transition: none !important; animation: none !important;';
 
-  /** Three ID-level :not()s let this author-origin sheet outrank page author rules, including !important ones. */
-  private static readonly specificityBoost = ':not(#sulla-field-redaction):not(#sulla-field-redaction):not(#sulla-field-redaction)';
+  /** Adds ID-level specificity three times while still matching every element (`*`), so no field ID can opt out. */
+  private static readonly specificityBoost = ':is(*, #sulla-field-redaction)'.repeat(3);
+
+  /** Separate JS world so page scripts can't patch getComputedStyle to fake a mask. */
+  private static readonly verificationWorldId = 1_000_017;
+
+  /**
+   * Count matching fields (document plus open shadow roots) that would still paint glyphs.
+   * Specificity can't beat every page rule (cascade layers, inline !important), so the
+   * computed style decides.
+   */
+  private static verificationScript(fields: string): string {
+    return `(function(selector) {
+      var unmasked = 0;
+      var visit = function(root) {
+        var matches = root.querySelectorAll(selector);
+        for (var i = 0; i < matches.length; i++) {
+          var style = getComputedStyle(matches[i]);
+          var fill = style.webkitTextFillColor;
+          // Only a fully transparent rgba() counts; any other colour syntax fails closed.
+          var hiddenFill = fill === 'transparent' || /^rgba\\(\\s*[\\d.]+,\\s*[\\d.]+,\\s*[\\d.]+,\\s*0(\\.0+)?\\s*\\)$/.test(fill);
+          if (!hiddenFill || style.webkitTextStrokeWidth !== '0px' || style.textShadow !== 'none') unmasked++;
+        }
+        var all = root.querySelectorAll('*');
+        for (var j = 0; j < all.length; j++) if (all[j].shadowRoot) visit(all[j].shadowRoot);
+      };
+      visit(document);
+      return unmasked;
+    })(${ JSON.stringify(fields) })`;
+  }
 
   /** Keys whose removal hasn't been confirmed yet (rejected, or still pending past the cleanup bound). */
   private readonly pendingRemovals = new WeakMap<WebContents, string[]>();
@@ -46,18 +74,29 @@ export class ScreenshotFieldRedaction {
           : 'input[type="password"], input[data-sulla-password-field]';
         const css = `:is(${ fields })${ ScreenshotFieldRedaction.specificityBoost } { ${ ScreenshotFieldRedaction.maskDeclarations } }`;
 
+        let key: string;
         try {
           // Author origin on purpose: Electron 40's removeInsertedCSS() only
           // removes author sheets, so a user-origin mask would never come off.
-          const key = await webContents.insertCSS(css, { cssOrigin: 'author' });
-          insertedCssKey = key;
-          // apply() can finish after its capture deadline. If cleanup already
-          // ran while insertCSS was pending, remove the late-installed handle.
-          if (removalRequested) {
-            insertedCssKey = undefined;
-            await removeKey(key);
-          }
+          key = await webContents.insertCSS(css, { cssOrigin: 'author' });
         } catch {
+          throw new Error('Browser screenshot field redaction is unavailable.');
+        }
+        insertedCssKey = key;
+        // apply() can finish after its capture deadline. If cleanup already
+        // ran while insertCSS was pending, remove the late-installed handle.
+        if (removalRequested) {
+          insertedCssKey = undefined;
+          await removeKey(key);
+          return;
+        }
+
+        // Fail closed: never capture while any matching field still paints its value.
+        const unmasked = await webContents.executeJavaScriptInIsolatedWorld(ScreenshotFieldRedaction.verificationWorldId,
+          [{ code: ScreenshotFieldRedaction.verificationScript(fields) }]).catch(() => -1);
+        if (unmasked !== 0) {
+          if (insertedCssKey === key) insertedCssKey = undefined;
+          await removeKey(key);
           throw new Error('Browser screenshot field redaction is unavailable.');
         }
       },
