@@ -97,7 +97,7 @@ export class CredentialBufferedResponseHandler {
       throw this.guardFailure('Credential-bearing text uses an unsupported escape representation', 'response_uninspectable');
     }
 
-    const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
+    const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key|x-sulla-vault-error|x-sulla-vault-error-reason|x-sulla-call-id|x-sulla-bridge-call-id|x-sulla-git-request-id|x-should-retry)$/i;
     const headers: Record<string, string> = {};
     for (const [name, value] of Object.entries(response.headers)) {
       if (rejectJsonEcho && (name === 'transfer-encoding' || name === 'trailer')) continue;

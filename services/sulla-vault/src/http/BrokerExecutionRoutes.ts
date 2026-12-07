@@ -12,6 +12,15 @@ import type { CallTimeline } from '../observability/CallTimeline.js';
 import type { VaultCallInstrumentation } from '../observability/VaultCallInstrumentation.js';
 import type { BrokerStreamRequestContext } from './AdmissionController.js';
 
+const RESERVED_UPSTREAM_RESPONSE_HEADERS = Object.freeze([
+  'x-sulla-call-id',
+  'x-sulla-bridge-call-id',
+  'x-sulla-git-request-id',
+  'x-sulla-vault-error',
+  'x-sulla-vault-error-reason',
+  'x-should-retry',
+]);
+
 /** Brokered execution: buffered and streamed requests, and relay sessions (create, NDJSON events, send, close). */
 export class BrokerExecutionRoutes {
   constructor(
@@ -89,7 +98,7 @@ export class BrokerExecutionRoutes {
             timeline?.setStatus(status);
             response.status(status);
             for (const [name, value] of Object.entries(headers)) {
-              if (['x-sulla-call-id', 'x-sulla-bridge-call-id'].includes(name.toLowerCase())) continue;
+              if (RESERVED_UPSTREAM_RESPONSE_HEADERS.includes(name.toLowerCase())) continue;
               response.setHeader(name, value);
             }
             response.flushHeaders();

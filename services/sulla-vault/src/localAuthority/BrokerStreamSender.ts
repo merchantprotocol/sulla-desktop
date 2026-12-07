@@ -255,7 +255,7 @@ export class BrokerStreamSender {
             fail(new LocalVaultError('invalid_upstream_response', 502, 'Streaming adapter requires a textual upstream response', 'upstream_media_type_unsupported', undefined, undefined, 'response_media_type'), request, response);
             return;
           }
-          const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key)$/i;
+          const blockedResponseHeaders = /^(set-cookie|cookie|authorization|proxy-authenticate|www-authenticate|x-api-key|connection|keep-alive|proxy-connection|te|trailer|transfer-encoding|upgrade|x-sulla-vault-error|x-sulla-vault-error-reason|x-sulla-call-id|x-sulla-bridge-call-id|x-sulla-git-request-id|x-should-retry)$/i;
           const outputHeaders: Record<string, string> = {};
           for (const [name, value] of Object.entries(response.headers)) {
             if (blockedResponseHeaders.test(name) || typeof value !== 'string' || BrokerCredentialFields.redact(name, prepared.secrets) !== name) continue;
