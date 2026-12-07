@@ -244,7 +244,10 @@ export class AgentScreenshotCapture {
       placement.assertCurrent();
       // Final layout (placement, settle, overlays) can switch on page rules
       // that beat the mask, e.g. at a responsive breakpoint: prove it here.
-      await this.until(redaction.verify(), deadline);
+      await this.until(redaction.verify(), deadline).catch((error: unknown) => {
+        // A hung verifier means masking wasn't proven; don't report it as a layout failure.
+        throw error instanceof CaptureDeadlineExceeded ? new CaptureRedactionUnavailable() : error;
+      });
       placement.assertCurrent();
       const { data } = await command('Page.captureScreenshot', {
         format, ...(format === 'jpeg' ? { quality: options.quality ?? 80 } : {}),
