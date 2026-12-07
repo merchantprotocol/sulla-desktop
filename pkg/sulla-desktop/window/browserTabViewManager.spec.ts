@@ -831,43 +831,55 @@ describe('foreground authority for visible browser tabs', () => {
     }
   });
 
-  it('keeps Chrome API create and update in sync without letting a background caller change focus', async() => {
+  it('keeps Chrome API create and update from stealing focus in either window for a top-level agent', async() => {
     const { manager, owner, nextView, cleanup } = setup();
+    const secondOwner = ownerWindow(144) as unknown as Electron.BrowserWindow;
     const chrome = ChromeApiService.getInstance(manager);
     // Supply the native window without bootstrapping Desktop's window registry.
-    const ownerLookup = vi.spyOn(chrome as any, 'ownerWindow').mockReturnValue(owner);
-    const background = new TabCaller('background-worker');
+    let currentOwner = owner;
+    const ownerLookup = vi.spyOn(chrome as any, 'ownerWindow').mockImplementation(() => currentOwner);
+    const topLevelAgent = TabCaller.fromToolState({ metadata: { threadId: 'top-level-chat', desktopChatVisible: true } });
     try {
       nextView();
-      const human = await chrome.tabs.create({ url: 'https://human.test', active: true });
-      expect(human.active).toBe(true);
-      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
-      expect(manager.getFocusedTab(owner)).toBe(human.id);
+      const firstHuman = await chrome.tabs.create({ url: 'https://human-a.test', active: true });
+      expect(firstHuman.active).toBe(true);
+
+      currentOwner = secondOwner;
+      nextView();
+      const secondHuman = await chrome.tabs.create({ url: 'https://human-b.test', active: true });
+      expect(secondHuman.active).toBe(true);
+      expect(tabRegistry.getActiveAssetId()).toBe(secondHuman.id);
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(secondHuman.id);
 
       nextView();
-      const agent = await chrome.tabs.create({ url: 'https://agent.test', active: true }, background);
+      const agent = await chrome.tabs.create({ url: 'https://agent.test', active: true }, topLevelAgent);
       expect(agent.active).toBe(false);
-      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
-      expect(manager.getFocusedTab(owner)).toBe(human.id);
+      expect(tabRegistry.getActiveAssetId()).toBe(secondHuman.id);
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(secondHuman.id);
 
-      expect((await chrome.tabs.update(agent.id, { active: true }, background))?.active).toBe(false);
-      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
-      expect(manager.getFocusedTab(owner)).toBe(human.id);
+      expect((await chrome.tabs.update(agent.id, { active: true }, topLevelAgent))?.active).toBe(false);
+      expect(tabRegistry.getActiveAssetId()).toBe(secondHuman.id);
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(secondHuman.id);
 
       expect((await chrome.tabs.update(agent.id, { active: true }))?.active).toBe(true);
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
-      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(agent.id);
 
-      // The worker owns this tab, but still can't clear it after UI selection.
-      await chrome.tabs.update(agent.id, { active: false }, background);
+      // The agent owns this tab, but still can't clear it after UI selection.
+      await chrome.tabs.update(agent.id, { active: false }, topLevelAgent);
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
-      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(agent.id);
 
-      await chrome.tabs.update(human.id, { active: true });
-      const foreground = new TabCaller(background.threadId, undefined, true);
+      await chrome.tabs.update(firstHuman.id, { active: true });
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      const foreground = new TabCaller(topLevelAgent.threadId, undefined, true);
       expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(true);
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
-      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(agent.id);
     } finally {
       ownerLookup.mockRestore();
       cleanup();
