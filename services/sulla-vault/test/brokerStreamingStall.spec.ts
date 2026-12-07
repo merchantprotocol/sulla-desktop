@@ -366,8 +366,7 @@ describe('Vault credential response streaming', () => {
       }
     }
   });
-  it.fails('does not emit a credential reconstructed across decoded SSE deltas split inside a UTF-8 character', () => {
-    // Flip this to it() when fix/vault-response-uninspectable adds the decoded-delta guard.
+  it('does not emit a credential reconstructed across decoded SSE deltas split inside a UTF-8 character', () => {
     const secret = 'synthetic-prefix-雪-credential-0123456789';
     const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ delta: { text } }) }\n\n`;
     const bytes = Buffer.from(`${ frame('synthetic-prefix-') }${ frame('雪-credential-0123456789') }`, 'utf8');
@@ -407,6 +406,58 @@ describe('Vault credential response streaming', () => {
       .join('');
 
     expect(assembledDelta).not.toContain(secret);
+  });
+  it.each([
+    ['two deltas', ['synthetic-prefix-', '雪-credential-0123456789']],
+    ['three deltas', ['synthetic-', 'prefix-雪-', 'credential-0123456789']],
+  ])('redacts one credential split across %s', (_name, pieces) => {
+    const secret = 'synthetic-prefix-雪-credential-0123456789';
+    const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }) }\n\n`;
+    const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
+    const output = pieces.flatMap(text => guard.push(Buffer.from(frame(text), 'utf8')));
+    output.push(...guard.finish());
+    const emitted = Buffer.concat(output).toString('utf8');
+    const deltas = emitted.split(/\r?\n\r?\n/).filter(Boolean).map(event => {
+      const data = event.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).replace(/^ /, '');
+      return data ? (JSON.parse(data) as { delta?: { text?: string } }).delta?.text ?? '' : '';
+    }).join('');
+
+    expect(deltas).not.toContain(secret);
+    expect(deltas).toContain('[REDACTED]');
+  });
+  it('keeps credential holdback isolated by interleaved content block index', () => {
+    const secret = 'synthetic-prefix-雪-credential-0123456789';
+    const frame = (index: number, text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } }) }\n\n`;
+    const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
+    const output = [
+      frame(0, 'synthetic-prefix-'), frame(1, 'independent block'), frame(0, '雪-credential-0123456789'),
+    ].flatMap(value => guard.push(Buffer.from(value, 'utf8')));
+    output.push(...guard.finish());
+    const assembled = new Map<number, string>();
+    for (const event of Buffer.concat(output).toString('utf8').split(/\r?\n\r?\n/).filter(Boolean)) {
+      const data = event.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).replace(/^ /, '');
+      if (!data) continue;
+      const payload = JSON.parse(data) as { index?: number; delta?: { text?: string } };
+      if (typeof payload.index === 'number') assembled.set(payload.index, `${ assembled.get(payload.index) ?? '' }${ payload.delta?.text ?? '' }`);
+    }
+
+    expect(assembled.get(0)).not.toContain(secret);
+    expect(assembled.get(0)).toContain('[REDACTED]');
+    expect(assembled.get(1)).toBe('independent block');
+  });
+  it('preserves text without a credential candidate across decoded deltas', () => {
+    const pieces = ['ordinary ', 'model text ', 'continues'];
+    const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }) }\n\n`;
+    const guard = new CredentialStreamResponseGuard(['synthetic-credential-0123456789'], 'event-stream', 4096);
+    const output = pieces.flatMap(text => guard.push(Buffer.from(frame(text), 'utf8')));
+    output.push(...guard.finish());
+    const emitted = Buffer.concat(output).toString('utf8');
+    const deltas = emitted.split(/\r?\n\r?\n/).filter(Boolean).map(event => {
+      const data = event.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).replace(/^ /, '');
+      return data ? (JSON.parse(data) as { delta?: { text?: string } }).delta?.text ?? '' : '';
+    }).join('');
+
+    expect(deltas).toBe(pieces.join(''));
   });
   it('delivers a complete safe SSE frame promptly when a line-break-bearing credential is present', () => {
     // risk: availability — the cross-frame fallback must not withhold whole safe frames until the stream ends.
