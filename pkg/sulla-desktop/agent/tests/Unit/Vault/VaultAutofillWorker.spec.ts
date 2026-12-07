@@ -222,7 +222,12 @@ describe('VaultAutofillWorker', () => {
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test/' });
 
     expect(result.successBoolean).toBe(true);
-    expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    // RR-08: exact schema on success; every extra field is a fixed boolean or vocabulary value.
+    expect(result.result).toEqual({
+      filled: true, accountName: 'Personal mail', origin: 'https://login.example.test',
+      fields: { username: true, password: true }, submit_observed: false, authenticated: false,
+      outcome: 'unknown', outcome_reason: 'none', visible_error: 'No visible error.',
+    });
     expect(result.responseString).toContain('filled=true');
     expect(result.responseString).toMatch(/restricted.*Continue.*new tab/);
     expect(result.responseString).not.toContain(username);
