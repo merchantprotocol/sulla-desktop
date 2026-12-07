@@ -14,7 +14,12 @@ const harness = vi.hoisted(() => ({
   started: [] as string[],
 }));
 
-vi.mock('electron', () => ({ BrowserWindow: { fromWebContents: () => true, getAllWindows: () => [] } }));
+vi.mock('electron', () => {
+  // The event sender below is a Desktop window's own renderer.
+  const electron = { app: { isPackaged: true }, BrowserWindow: { fromWebContents: (webContents: unknown) => ({ webContents, isDestroyed: () => false }), getAllWindows: () => [] } };
+  return { ...electron, default: electron };
+});
+vi.mock('@pkg/window', () => ({ windowMapping: {} }));
 vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { subscribe: vi.fn(() => () => undefined), find: harness.find, resolve: harness.resolve } }));
 vi.mock('@pkg/agent/tools/toolRuntime', () => ({ toolRuntime: { start: () => { harness.started.push('outcome listener') } } }));
 vi.mock('@pkg/agent/services/DecisionExpirySweeper', () => ({ DecisionExpirySweeper: class { start() { harness.started.push('expiry sweep') } } }));

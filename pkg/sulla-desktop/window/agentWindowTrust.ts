@@ -25,6 +25,20 @@ export function agentWindowFromSender(sender: Electron.WebContents): Electron.Br
   try { return Electron.BrowserWindow.fromWebContents(sender) ?? null } catch { return null }
 }
 
+/**
+ * True only for the top-level page of Sulla's own UI: a Desktop window's own renderer or a
+ * registered chat tab view, showing a local app page. Web pages, <webview> guests (which resolve
+ * to their embedding window), sub-frames and tabs that navigated away are refused.
+ */
+export function isDesktopUiFrame(sender: Electron.WebContents, senderFrame: Electron.WebFrameMain | null | undefined): boolean {
+  if (!senderFrame || senderFrame !== sender.mainFrame || !/^(file:|app:)/.test(senderFrame.url || '')) return false;
+  if (InternalTabViewManager.getInstance().resolveOwner(sender)) return true;
+  try {
+    const window = Electron.BrowserWindow.fromWebContents(sender);
+    return !!window && !window.isDestroyed() && window.webContents === sender;
+  } catch { return false }
+}
+
 /** Validate the renderer identity and boot tuple used by startup-only IPC. */
 export function isTrustedStartupSender(sender: Electron.WebContents, windowKey: string | undefined, startupId: string, browserSession: Electron.Session): boolean {
   if (!windowKey || !/^[a-zA-Z0-9_:-]{1,100}$/.test(windowKey)) return false;
