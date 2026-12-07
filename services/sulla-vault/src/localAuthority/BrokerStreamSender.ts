@@ -72,6 +72,9 @@ export class BrokerStreamSender {
       let aborted = false;
       let bytesSeen = 0;
       let responseFormat: CredentialStreamFormat | undefined;
+      let outputBytesWritten = 0;
+      let outputTail = '';
+      let outputRecordBoundary = false;
       let current: ClientRequest | undefined;
       const abortController = new AbortController();
       let settled = false;
@@ -113,7 +116,12 @@ export class BrokerStreamSender {
         if (outputStarted) {
           const terminalError = isResponseRejection ? this.nonRetryableResponseEvent(responseFormat) : undefined;
           if (terminalError) {
-            try { sink.write(terminalError); sink.end(); }
+            try {
+              const separator = this.recordSeparator(responseFormat);
+              if (outputBytesWritten > 0 && separator && !outputRecordBoundary) sink.write(Buffer.from(separator, 'utf8'));
+              sink.write(terminalError);
+              sink.end();
+            }
             catch { sink.destroy(failure); }
           } else sink.destroy(failure);
           // A readable terminal response is still a denial for the audit caller.
@@ -271,9 +279,26 @@ export class BrokerStreamSender {
               return;
             }
           }
+          const trackedSink: BrokerStreamSink = {
+            start: (status, responseHeaders) => sink.start(status, responseHeaders),
+            write: chunk => {
+              const accepted = sink.write(chunk);
+              outputBytesWritten += chunk.byteLength;
+              outputTail = `${ outputTail }${ chunk.toString('latin1') }`.slice(-4);
+              outputRecordBoundary = responseFormat === 'event-stream'
+                ? /(?:\r?\n\r?\n)$/.test(outputTail)
+                : responseFormat === 'ndjson' && /(?:\r?\n)$/.test(outputTail);
+              return accepted;
+            },
+            onceDrain: callback => sink.onceDrain(callback),
+            reserveResponseBytes: bytes => sink.reserveResponseBytes(bytes),
+            end: () => sink.end(),
+            destroy: error => sink.destroy(error),
+            onAbort: callback => sink.onAbort(callback),
+          };
           void this.responseScanner.pipe({
             response,
-            sink,
+            sink: trackedSink,
             status: response.statusCode ?? 502,
             headers: outputHeaders,
             guard: credentialGuard,
@@ -366,6 +391,12 @@ export class BrokerStreamSender {
       retryable: false,
     });
     return Buffer.from(format === 'event-stream' ? `event: error\ndata: ${ data }\n\n` : `${ data }\n`, 'utf8');
+  }
+
+  private recordSeparator(format: CredentialStreamFormat | undefined): string | undefined {
+    if (format === 'event-stream') return '\n\n';
+    if (format === 'ndjson') return '\n';
+    return undefined;
   }
 
   /** The bare media type for error messages; never echoes parameters or anything credential-shaped. */
