@@ -1289,7 +1289,7 @@ it.each([
 
   expect(fixture.displayedAssistantText().join('\n\n')).toBe(final);
   expect(fixture.context.messages.filter(message => message.kind === 'streaming').every(message => message.transcriptHidden)).toBe(true);
-  expect(fixture.context.messages.find(message => message.kind === 'text')?.content).toBe(final);
+  expect(fixture.context.messages.find(message => message.role === 'assistant' && message.kind === 'text')?.content).toBe(final);
   expect(fixture.reporting.entries(fixture.chat.messages.value, 'fatal').filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '')).toEqual([final]);
 });
 
@@ -1299,7 +1299,7 @@ it('keeps identical stream segments as separate occurrences without a matching f
   fixture.startTurn();
   const content = 'I am checking the logs now.';
   fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 0 });
-  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0, replyDisposition: 'interim' });
   fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 1 });
 
   expect(fixture.displayedAssistantText()).toEqual([content, content]);
@@ -1326,7 +1326,7 @@ it('strips AGENT_DONE around a final that extends streamed text', () => {
   const prefix = '**The fix is complete.**';
   const final = `${ prefix }\n\nThe targeted checks passed.\n\nRun \`npm test\`.`;
   fixture.emit({ content: prefix, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 0 });
-  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0, replyDisposition: 'interim' });
 
   fixture.emit({ content: `<AGENT_DONE>${ final }</AGENT_DONE>`, role: 'assistant', kind: 'text', standaloneReply: true });
 
@@ -1345,12 +1345,12 @@ it('keeps the final immutable after a late packet, and unhides the segment if it
   fixture.emit({ content: final, role: 'assistant', kind: 'text', ...stream, standaloneReply: true, agentReporting: 'brief', replyDisposition: 'final' });
   fixture.emit({ content: 'Run:', role: 'assistant', kind: 'streaming', ...stream });
 
-  expect(fixture.context.messages.find(message => message.kind === 'text')?.content).toBe(final);
+  expect(fixture.context.messages.find(message => message.role === 'assistant' && message.kind === 'text')?.content).toBe(final);
   expect(fixture.context.messages.find(message => message.kind === 'streaming')).toMatchObject({ content: 'Run:', transcriptHidden: true });
   expect(fixture.displayedAssistantText()).toEqual([final]);
 
   fixture.emit({ content: 'Run: check failed', role: 'assistant', kind: 'streaming', ...stream });
-  expect(fixture.context.messages.find(message => message.kind === 'text')?.content).toBe(final);
+  expect(fixture.context.messages.find(message => message.role === 'assistant' && message.kind === 'text')?.content).toBe(final);
   expect(fixture.context.messages.find(message => message.kind === 'streaming')).toMatchObject({ content: 'Run: check failed', transcriptHidden: false });
   expect(fixture.displayedAssistantText()).toEqual(['Run: check failed', final]);
 });
@@ -1380,8 +1380,10 @@ it('keeps standalone occurrences around tool work and text from a different spea
   fixture.emit({ content: 'Ready to deploy.', role: 'assistant', kind: 'streaming', replyStreamId: 'speaker-a', replyRunId: 'same-turn', replySegment: 0, replyAttribution: { agent: 'Deploy Agent' } });
   fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'speaker-a', replyRunId: 'same-turn', replySegment: 0, replyDisposition: 'interim' });
   fixture.emit({ content: 'Ready', role: 'assistant', kind: 'text', standaloneReply: true, replyRunId: 'same-turn', replyAttribution: { agent: 'Review Agent' } });
+  fixture.emit({ content: 'Agreed.', role: 'assistant', kind: 'text', standaloneReply: true, replyAttribution: { agent: 'Research Agent' } });
+  fixture.emit({ content: 'Agreed.', role: 'assistant', kind: 'text', standaloneReply: true, replyAttribution: { agent: 'Build Agent' } });
 
-  expect(fixture.displayedAssistantText()).toEqual(['Passed.', 'Passed.', 'Ready to deploy.', 'Ready']);
+  expect(fixture.displayedAssistantText()).toEqual(['Passed.', 'Passed.', 'Ready to deploy.', 'Ready', 'Agreed.', 'Agreed.']);
   expect(fixture.context.messages.filter(message => message.kind === 'streaming').every(message => !message.transcriptHidden)).toBe(true);
 });
 

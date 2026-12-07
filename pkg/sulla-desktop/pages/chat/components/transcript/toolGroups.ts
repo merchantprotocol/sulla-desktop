@@ -83,6 +83,7 @@ export class TranscriptReporting {
     const decisionsById = new Map(decisionRecords.map(record => [record.id, record]));
     const legacyFinalReplyIds = level === 'fatal' ? this.briefReplySelector.legacyFinalReplyIds(messages, runIsLive) : undefined;
     for (const message of messages) {
+      if (message.transcriptHidden) continue;
       if (seen.has(message.id)) continue;
       seen.add(message.id);
       for (const entry of this.project(message, level, needsHumanDecision, viewLevel)) {

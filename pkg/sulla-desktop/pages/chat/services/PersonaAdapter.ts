@@ -819,6 +819,10 @@ export class PersonaAdapter {
       // it again would create a duplicate card that updates can never reach.
       const existingIndex = indexById.get(mapped.id);
       const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
+      if (mapped.kind === 'streaming' || mapped.kind === 'sulla') {
+        if (b.transcriptHidden === true) mapped.transcriptHidden = true;
+        else if (existing?.transcriptHidden) mapped.transcriptHidden = false;
+      }
       if (this.seen.has(b.id) || existing) {
         this.seen.add(b.id);
         this.controller.updateMessage(mapped.id, this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped)) as Partial<Message>, existingIndex);
@@ -920,7 +924,7 @@ export class PersonaAdapter {
     const remoteA2aStopSignature = remoteA2aStop ? JSON.stringify([
       remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
     ]) : '';
-    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
+    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.replyRunId ?? '' }|${ b.transcriptHidden === true }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
   }
 
   private syncRunState(running: boolean): void {
@@ -1317,6 +1321,7 @@ export class PersonaAdapter {
           agentReporting: b.agentReporting,
           ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
           ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
+          ...(typeof b.replyRunId === 'string' ? { replyRunId: b.replyRunId } : {}),
           ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
           fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
           fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
@@ -1329,8 +1334,10 @@ export class PersonaAdapter {
         text:      b.content ?? '',
         startedAt: createdAt,
         ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
+        ...(typeof b.replyRunId === 'string' ? { replyRunId: b.replyRunId } : {}),
         decisionFollowUpId: b.decisionFollowUpId,
         agentReporting: b.agentReporting,
+        ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
       } satisfies StreamingMessage;
     }
 
@@ -1361,6 +1368,9 @@ export class PersonaAdapter {
       text:  b.content ?? '',
       decisionFollowUpId: b.decisionFollowUpId,
       agentReporting: b.agentReporting,
+      ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
+      ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
+      ...(typeof b.replyRunId === 'string' ? { replyRunId: b.replyRunId } : {}),
       ...(b.terminalRunError === true ? { terminalRunError: true } : {}),
       ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
       fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,

@@ -281,7 +281,7 @@ export class MessageDispatcher {
     else map.set(key, [message]);
   }
 
-  private replyVisibilityScope(ctx: DispatchContext, msg: WebSocketMessage): ReplyVisibilityScope {
+  private replyVisibilityScope(ctx: DispatchContext, agentId: string, threadId: string, msg: WebSocketMessage): ReplyVisibilityScope {
     const index = this.transcriptIndex(ctx.messages);
     const data = msg.data && typeof msg.data === 'object' ? msg.data as Record<string, unknown> : {};
     const runId = typeof data.replyRunId === 'string' ? data.replyRunId
@@ -302,8 +302,12 @@ export class MessageDispatcher {
         return cached?.index ?? -1;
       },
       streamUpdated: message => {
+        const previousRunId = message.replyRunId;
         message.replyRunId ??= runId;
         message.replyBoundaryId ??= index.boundaryId;
+        if (!previousRunId && message.replyRunId) {
+          this.addIndexed(index.streamsByRun, replyIdentityKey(message, message.replyRunId), message);
+        }
         this.refreshReplyVisibility(ctx.messages, message);
       },
       finalAdded: message => {
@@ -371,7 +375,7 @@ export class MessageDispatcher {
     if (handler) {
       if (handler === handleChatMessage && msg.id && this.isRepeatedChatEvent(ctx, agentId, threadId, msg)) return;
       if (handler === handleChatMessage) {
-        const visibility = this.replyVisibilityScope(ctx, msg);
+        const visibility = this.replyVisibilityScope(ctx, agentId, threadId, msg);
         handleChatMessage(ctx, agentId, threadId, msg, visibility);
       } else handler(ctx, agentId, threadId, msg);
       const data = msg.data as any;
@@ -942,10 +946,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       // A late chunk of a segment a tool card already sealed only updates its
       // text; the thinking that followed that tool card is still live.
       const resumedOpenBubble = !(ctx.messages[existingIdx] as any)._completed;
-      ctx.messages[existingIdx] = {
-        ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate,
-        ...(replyVisibility?.runId ? { replyRunId: replyVisibility.runId } : {}),
-      };
+      Object.assign(ctx.messages[existingIdx], { content: finalContent, ...referenceUpdate });
       replyVisibility?.streamUpdated(ctx.messages[existingIdx]);
       // Text resumed in the same open bubble after thinking: this agent's thinking is over.
       for (let i = existingIdx + 1; resumedOpenBubble && i < ctx.messages.length; i++) {
@@ -1290,6 +1291,7 @@ function handleThreadRestored(ctx: DispatchContext, agentId: string, msgThreadId
 
   if (restoredMessages.length > 0 && ctx.messages.length === 0) {
     console.log(`[MessageDispatcher] Restoring ${ restoredMessages.length } messages from thread ${ data.threadId }`);
+    let boundaryId = 'restored-initial';
     for (const m of restoredMessages) {
       if ((m.metadata)?._conversationSummary) continue;
       const remoteA2a = new RemoteA2aMetadataReader().read('remote_a2a_card', { threadId: msgThreadId, metadata: m.metadata });
@@ -1303,15 +1305,26 @@ function handleThreadRestored(ctx: DispatchContext, agentId: string, msgThreadId
       // like the live remote_a2a_card event, so don't render that untrusted envelope twice.
       const content = remoteA2a.kind === 'valid' ? '' : stripProtocolTagsForUi(contentToString(m.content));
       if (!content.trim() && remoteA2a.kind !== 'valid') continue;
-      ctx.messages.push({
+      const message: ChatMessage = {
         id:        id || `restored_${ Date.now() }_${ Math.random().toString(36).slice(2, 6) }`,
         channelId: agentId,
         threadId:  msgThreadId,
         role,
         content,
+        replyBoundaryId: boundaryId,
+        ...(typeof m.replyRunId === 'string' ? { replyRunId: m.replyRunId } : {}),
+        ...(typeof m.replyStreamId === 'string' ? { replyStreamId: m.replyStreamId } : {}),
+        ...(Number.isInteger(m.replySegment) ? { replySegment: m.replySegment } : {}),
+        ...(m.replyDisposition === 'interim' || m.replyDisposition === 'final' ? { replyDisposition: m.replyDisposition } : {}),
+        ...(m.replyAttribution && typeof m.replyAttribution === 'object' ? { replyAttribution: m.replyAttribution } : {}),
+        ...(m.agentReporting === 'brief' || m.agentReporting === 'standard' ? { agentReporting: m.agentReporting } : {}),
+        ...(typeof m.decisionFollowUpId === 'string' ? { decisionFollowUpId: m.decisionFollowUpId } : {}),
         ...(remoteA2a.kind === 'valid' ? { metadata: remoteA2a.metadata } : {}),
         ...(typeof m.kind === 'string' && m.kind ? { kind: m.kind } : {}),
-      });
+      };
+      if (message.kind === 'streaming' && message.replyDisposition === 'interim') (message as ChatMessage & { _completed?: boolean })._completed = true;
+      ctx.messages.push(message);
+      if (isReplyBoundary(message)) boundaryId = message.id;
     }
   }
 }
