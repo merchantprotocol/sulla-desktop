@@ -1,0 +1,173 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import express from 'express';
+import { request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { BrokerStreamSink } from '../src/localAuthority/LocalAuthorityTypes.js';
+import { VaultErrorHandler } from '../src/http/VaultErrorHandler.js';
+import { CallTimeline, VaultCallMetrics } from '../src/observability/CallTimeline.js';
+import { LocalUpstream, credentialStreamSender } from './support/LocalUpstreamHarness.js';
+
+const TEST_REQUEST_ID = 'synthetic-request-id';
+const TEST_CREDENTIAL = 'synthetic-vault-credential-never-log-0123456789';
+const PRIVATE_UPSTREAM_MARKER = 'private-upstream-payload-marker';
+const activeUpstreams: LocalUpstream[] = [];
+const activeServers: Server[] = [];
+
+afterEach(async() => {
+  await Promise.all(activeUpstreams.splice(0).map(upstream => upstream.close()));
+  await Promise.all(activeServers.splice(0).map(server => new Promise<void>(resolve => {
+    server.closeAllConnections();
+    if (!server.listening) { resolve(); return; }
+    server.close(() => resolve());
+  })));
+  vi.restoreAllMocks();
+});
+
+function timeline(): CallTimeline {
+  return new CallTimeline(TEST_REQUEST_ID, true, undefined, new VaultCallMetrics(), () => {});
+}
+
+function brokerApp(
+  sender: ReturnType<typeof credentialStreamSender>['sender'],
+  prepared: ReturnType<typeof credentialStreamSender>['prepared'],
+  input: ReturnType<typeof credentialStreamSender>['input'],
+): express.Express {
+  const app = express();
+  app.post('/v1/broker/execute-stream', (_request, response, next) => {
+    const sink: BrokerStreamSink = {
+      start(status, headers) {
+        response.status(status);
+        for (const [name, value] of Object.entries(headers)) response.setHeader(name, value);
+        response.flushHeaders();
+      },
+      write: chunk => response.write(chunk),
+      onceDrain: callback => {
+        response.once('drain', callback);
+        return () => response.removeListener('drain', callback);
+      },
+      reserveResponseBytes: () => true,
+      end: () => response.end(),
+      destroy: error => response.destroy(error),
+      onAbort: () => {},
+    };
+    void sender.sendStream(prepared, input, sink, timeline()).catch(next);
+  });
+  new VaultErrorHandler().register(app);
+  return app;
+}
+
+async function listen(app: express.Express): Promise<string> {
+  const server = app.listen(0, '127.0.0.1');
+  activeServers.push(server);
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.once('listening', () => { server.off('error', reject); resolve(); });
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Synthetic broker server did not bind');
+  return `http://127.0.0.1:${ address.port }/v1/broker/execute-stream`;
+}
+
+function requestBroker(url: string): Promise<{ status: number; headers: IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(url, { method: 'POST' }, response => {
+      const chunks: Buffer[] = [];
+      response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+      response.once('error', reject);
+      response.once('end', () => resolve({
+        status: response.statusCode ?? 0,
+        headers: response.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    request.once('error', reject);
+    request.setTimeout(3_000, () => request.destroy(new Error('Synthetic broker request timed out')));
+    request.end();
+  });
+}
+
+function logRecord(warnings: ReturnType<typeof vi.spyOn>): Record<string, unknown> {
+  const line = String(warnings.mock.calls[0]?.[0] ?? '');
+  return JSON.parse(line.slice(line.indexOf('{')));
+}
+
+describe('Vault response inspection rejections', () => {
+  it('returns pre-output inspection failures as a non-retryable HTTP error and logs only safe metadata', async() => {
+    const upstreamBody = `{"private":"${ PRIVATE_UPSTREAM_MARKER }",`;
+    const upstream = await LocalUpstream.listen((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(upstreamBody);
+    });
+    activeUpstreams.push(upstream);
+    const { sender, prepared, input } = credentialStreamSender(upstream.port, TEST_CREDENTIAL);
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
+    const body = JSON.parse(response.body) as {
+      type?: string; error?: { type?: string; message?: string }; code?: string; reason?: string; retryable?: boolean;
+    };
+
+    expect(response.status).toBe(502);
+    expect(response.headers['x-should-retry']).toBe('false');
+    expect(body).toMatchObject({
+      type: 'error',
+      error: { type: 'invalid_request_error' },
+      code: 'invalid_upstream_response',
+      reason: 'response_uninspectable',
+      retryable: false,
+    });
+    expect(body.error?.message).toMatch(/vault.*blocked.*safely/i);
+    expect(JSON.stringify(body)).not.toContain(TEST_CREDENTIAL);
+    expect(JSON.stringify(body)).not.toContain(PRIVATE_UPSTREAM_MARKER);
+
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(logRecord(warnings)).toMatchObject({
+      rejectionClass: 'response_uninspectable',
+      checkName: 'json_response_inspection',
+      providerHost: 'synthetic.example',
+      requestId: TEST_REQUEST_ID,
+      bytesSeen: Buffer.byteLength(upstreamBody),
+    });
+    expect(String(warnings.mock.calls[0][0])).not.toContain(TEST_CREDENTIAL);
+    expect(String(warnings.mock.calls[0][0])).not.toContain(PRIVATE_UPSTREAM_MARKER);
+  });
+
+  it('ends a started SSE response with a safe non-retryable terminal error event instead of resetting it', async() => {
+    const upstreamBody = `data: {"type":"delta","text":"safe"}\n\ndata: {"private":"${ PRIVATE_UPSTREAM_MARKER }",}\n\n`;
+    const upstream = await LocalUpstream.listen((_request, response) => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(upstreamBody);
+    });
+    activeUpstreams.push(upstream);
+    const { sender, prepared, input } = credentialStreamSender(upstream.port, TEST_CREDENTIAL);
+    const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const response = await requestBroker(await listen(brokerApp(sender, prepared, input)));
+    const body = response.body;
+    const errorData = body.split(/\r?\n/).filter(line => line.startsWith('data: ')).at(-1)?.slice(6);
+    const event = errorData ? JSON.parse(errorData) as { type?: string; error?: { type?: string }; retryable?: boolean } : {};
+
+    expect(response.status).toBe(200);
+    expect(body).toContain('event: error');
+    expect(event).toMatchObject({ type: 'error', error: { type: 'invalid_request_error' }, retryable: false });
+    expect(body).not.toContain(TEST_CREDENTIAL);
+    expect(body).not.toContain(PRIVATE_UPSTREAM_MARKER);
+    expect(body).toContain('safe');
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(logRecord(warnings)).toMatchObject({
+      rejectionClass: 'response_uninspectable',
+      checkName: 'event_json_inspection',
+      providerHost: 'synthetic.example',
+      requestId: TEST_REQUEST_ID,
+      bytesSeen: expect.any(Number),
+    });
+    expect(String(warnings.mock.calls[0][0])).not.toContain(TEST_CREDENTIAL);
+    expect(String(warnings.mock.calls[0][0])).not.toContain(PRIVATE_UPSTREAM_MARKER);
+  });
+});

@@ -176,6 +176,7 @@ if (agentTestConfig.test) {
     'services/sulla-vault/test/StartupFailureReporter.spec.ts',
     'services/sulla-vault/test/brokerStreamingAdmission.spec.ts',
     'services/sulla-vault/test/brokerStreamingStall.spec.ts',
+    'services/sulla-vault/test/brokerResponseNonRetryable.spec.ts',
     'services/sulla-vault/test/vaultObservability.spec.ts',
     'pkg/sulla-desktop/main/update/index.spec.ts',
     'pkg/sulla-desktop/pages/chat/components/chrome/ModeRailTooltip.spec.ts',
