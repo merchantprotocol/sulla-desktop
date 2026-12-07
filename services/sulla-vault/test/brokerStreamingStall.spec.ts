@@ -449,8 +449,8 @@ describe('Vault credential response streaming', () => {
     const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
     const output = [
       frame(0, 'Mon'),
-      `event: content_block_stop\ndata: ${ JSON.stringify({ type: 'content_block_stop', index: 0 }) }\n\n`,
       frame(1, 'day is sunny.'),
+      `event: content_block_stop\ndata: ${ JSON.stringify({ type: 'content_block_stop', index: 0 }) }\n\n`,
     ].flatMap(value => guard.push(Buffer.from(value, 'utf8')));
     output.push(...guard.finish());
 
