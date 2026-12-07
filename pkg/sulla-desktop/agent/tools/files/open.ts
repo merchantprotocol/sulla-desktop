@@ -157,8 +157,13 @@ export class FilesOpenWorker extends FilesTool {
     console.log(`[files/open] route thread=${ metadata?.threadId || '(none)' } placement=${ input.placement ?? 'default' } eligible=${ decision.kind === 'inline' ? 'yes' : 'no' } decision=${ decision.kind } reason=${ decision.kind === 'inline' ? 'visible-desktop-chat' : decision.kind === 'pane' ? 'requested-pane' : decision.reason }`);
     if (decision.kind === 'reject') throw new Error(decision.message);
     const threadId = typeof metadata?.threadId === 'string' ? metadata.threadId.trim() : '';
-    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit']) : '';
-    return budget.run('waiting for the file open result', () => this.recentOpenRegistry.openOnce(key, () => this.present(input, fileId, collectionId, resolvedPath, fileKind, decision, budget)));
+    // Only the human's own top-level chat agent may bring the Files tab and
+    // window forward; every other caller opens it in the background. The
+    // effective focus is part of the retry key so a cached background open is
+    // never replayed to a caller that may take the foreground.
+    const focus = input.focus !== false && TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground;
+    const key = threadId ? JSON.stringify([threadId, fileId || resolvedPath, decision.kind, input.mode ?? 'edit', focus]) : '';
+    return budget.run('waiting for the file open result', () => this.recentOpenRegistry.openOnce(key, () => this.present({ ...input, focus }, fileId, collectionId, resolvedPath, fileKind, decision, budget)));
   }
 
   private async present(input:any, fileId:string, collectionId:string, resolvedPath:string, fileKind:'file' | 'folder', decision:Exclude<FileOpenRouteDecision, { kind:'reject' }>, budget:FilesOpenCallBudget):Promise<ToolResponse> {
@@ -185,11 +190,8 @@ export class FilesOpenWorker extends FilesTool {
         : 'Inline cards only show in a visible Desktop chat; no Files tab is available for this call.';
       return { successBoolean: true, responseString: JSON.stringify({ opened: false, reason }) };
     }
-    // Only the human's own top-level chat agent may bring the Files tab and
-    // window forward; every other caller opens it in the background.
-    const focus = input.focus !== false && TabCaller.fromToolState(this.state, undefined, this.executionContext).canTakeForeground;
-    const result = await budget.run('waiting for the Desktop to acknowledge the Files tab', () => this.requestOpenResult(agentWindow, { ...input, focus }, fileId, collectionId, resolvedPath, fileKind, budget));
-    if (focus) agentWindow.focus();
+    const result = await budget.run('waiting for the Desktop to acknowledge the Files tab', () => this.requestOpenResult(agentWindow, input, fileId, collectionId, resolvedPath, fileKind, budget));
+    if (input.focus) agentWindow.focus();
     const reason = decision.reason === 'requested-tab'
       ? (fileKind === 'folder' && input.placement !== 'tab' ? 'That folder was opened in the Files tab; inline cards are for files.' : undefined)
       : decision.reason === 'sub-agent'
