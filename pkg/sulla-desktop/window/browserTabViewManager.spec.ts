@@ -1134,4 +1134,94 @@ describe('agent-origin native browser surfaces', () => {
     }
   });
 
+  it('cancels agent and hidden page downloads without changing human tab downloads', () => {
+    // risk: attachment navigation on an agent page can trigger Electron's native Save dialog
+    vi.mocked(BrowserWindow.fromWebContents).mockReturnValue(null);
+    const manager = Object.create(BrowserTabViewManager.prototype) as any;
+    manager.createView = vi.fn();
+    manager.destroyView = vi.fn();
+    manager.views = new Map();
+    const restore = useRegistryManager(manager);
+    const baseId = `native-download-${ Date.now() }`;
+    const agentId = `${ baseId }-agent`;
+    const humanId = `${ baseId }-human`;
+    const agentContents = { id: 901 };
+    const humanContents = { id: 902 };
+    try {
+      tabRegistry.open({ assetId: agentId, url: 'https://agent-download.example', origin: 'agent', active: false });
+      tabRegistry.open({ assetId: humanId, url: 'https://human-download.example', origin: 'user', active: false });
+      manager.views.set(agentId, { webContents: agentContents });
+      manager.views.set(humanId, { webContents: humanContents });
+
+      const agentEvent = { preventDefault: vi.fn() };
+      const agentItem = { cancel: vi.fn() };
+      manager.handleWillDownload(agentEvent, agentItem, agentContents);
+      expect(agentEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(agentItem.cancel).toHaveBeenCalledOnce();
+
+      const hiddenEvent = { preventDefault: vi.fn() };
+      const hiddenItem = { cancel: vi.fn() };
+      manager.handleWillDownload(hiddenEvent, hiddenItem, { id: 903 });
+      expect(hiddenEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(hiddenItem.cancel).toHaveBeenCalledOnce();
+
+      const humanEvent = { preventDefault: vi.fn() };
+      const humanItem = { cancel: vi.fn() };
+      manager.handleWillDownload(humanEvent, humanItem, humanContents);
+      expect(humanEvent.preventDefault).not.toHaveBeenCalled();
+      expect(humanItem.cancel).not.toHaveBeenCalled();
+
+      const explicitApiEvent = { preventDefault: vi.fn() };
+      const explicitApiItem = { cancel: vi.fn() };
+      manager.handleWillDownload(explicitApiEvent, explicitApiItem, null);
+      expect(explicitApiEvent.preventDefault).not.toHaveBeenCalled();
+      expect(explicitApiItem.cancel).not.toHaveBeenCalled();
+    } finally {
+      tabRegistry.close(agentId);
+      tabRegistry.close(humanId);
+      restore();
+    }
+  });
+
+  it('cancels Chrome API downloads without a save path and keeps explicit-path downloads noninteractive', async() => {
+    // risk: agent chrome.downloads.download without a filename can enter the native Save dialog
+    const downloadSession = new EventEmitter() as any;
+    downloadSession.downloadURL = vi.fn();
+    vi.mocked(session.fromPartition).mockReset().mockReturnValue(downloadSession);
+    const service = Reflect.construct(ChromeApiService as any, [
+      { getWebRequestFixer: () => new EventEmitter() },
+      { prepare: vi.fn(), detach: vi.fn() },
+    ]) as any;
+    const makeDownload = (url: string) => ({
+      getURL: () => url,
+      getURLChain: () => [url],
+      getTotalBytes: () => 12,
+      getFilename: () => 'payload.bin',
+      getReceivedBytes: () => 12,
+      setSavePath: vi.fn(),
+      cancel: vi.fn(),
+      on: vi.fn(),
+      once: vi.fn(),
+    });
+    try {
+      const explicitUrl = 'https://agent-download.example/explicit.bin';
+      await service.downloads.download({ url: explicitUrl, filename: '/tmp/agent-explicit.bin' });
+      const explicitEvent = { preventDefault: vi.fn() };
+      const explicitItem = makeDownload(explicitUrl);
+      downloadSession.emit('will-download', explicitEvent, explicitItem, null);
+      expect(explicitEvent.preventDefault).not.toHaveBeenCalled();
+      expect(explicitItem.setSavePath).toHaveBeenCalledWith('/tmp/agent-explicit.bin');
+
+      const implicitUrl = 'https://agent-download.example/implicit.bin';
+      await service.downloads.download({ url: implicitUrl });
+      const implicitEvent = { preventDefault: vi.fn() };
+      const implicitItem = makeDownload(implicitUrl);
+      downloadSession.emit('will-download', implicitEvent, implicitItem, null);
+      expect(implicitEvent.preventDefault).toHaveBeenCalledOnce();
+      expect(implicitItem.cancel).toHaveBeenCalledOnce();
+    } finally {
+      vi.mocked(session.fromPartition).mockReset();
+    }
+  });
+
 });

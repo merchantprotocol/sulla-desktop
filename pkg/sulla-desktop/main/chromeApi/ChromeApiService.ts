@@ -1187,16 +1187,28 @@ export class ChromeApiService implements ChromeApi {
       // user's login. Match on URL so a download the user starts at the same
       // moment isn't claimed by this request.
       const sess = getBrowserSession();
-      const onWillDownload = (_event: Electron.Event, electronItem: Electron.DownloadItem) => {
+      const onWillDownload = (event: Electron.Event, electronItem: Electron.DownloadItem, webContents: Electron.WebContents | null) => {
+        // This listener owns only downloads explicitly started through the
+        // Chrome API's session.downloadURL call. Page-initiated downloads are
+        // handled by BrowserTabViewManager so human pages keep their Save UI.
+        if (webContents) return;
         const chain = electronItem.getURLChain?.() ?? [];
         if (electronItem.getURL() !== options.url && !chain.includes(options.url)) return;
         sess.removeListener('will-download', onWillDownload);
         clearTimeout(claimTimeout);
+
+        if (!options.filename) {
+          event.preventDefault();
+          electronItem.cancel();
+          item.state = 'interrupted';
+          this.downloadChangedEvent.emit({ id: downloadId, state: { current: item.state } });
+          console.log('[ChromeApi] canceled agent download without an explicit save path');
+          return;
+        }
+
         this.electronDownloads.set(downloadId, electronItem);
 
-        if (options.filename) {
-          electronItem.setSavePath(options.filename);
-        }
+        electronItem.setSavePath(options.filename);
 
         item.totalBytes = electronItem.getTotalBytes();
         item.filename = electronItem.getFilename();

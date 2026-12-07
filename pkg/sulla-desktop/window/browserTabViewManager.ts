@@ -262,7 +262,7 @@ export class BrowserTabViewManager {
       // cleared when Electron exits.  Real browsers like Chrome also persist
       // session cookies when "Continue where you left off" is enabled.
       sess.cookies.flushStore().catch(() => {});
-      sess.on('will-download', () => {}); // ensure session stays alive
+      sess.on('will-download', (event, item, webContents) => this.handleWillDownload(event, item, webContents));
 
       // Promote session cookies to persistent ONLY for localhost services.
       // External sites (github.com, etc.) rely on persist:sulla-browser which
@@ -353,11 +353,26 @@ export class BrowserTabViewManager {
 
       const tabId = [...this.views].find(([, view]) => view.webContents === wc)?.[0];
       const agentOrigin = !!tabId && tabRegistry.get(tabId)?.origin === 'agent';
-      if (agentOrigin) console.log('[BrowserTabView] denying an undecided site permission request from an agent-origin tab');
+      if (agentOrigin) console.log('[BrowserTabView] suppressing a site permission prompt for an agent-origin tab');
 
       policy.request({ permission, origin, details: details as any, userVisible: !agentOrigin && isUserVisible(wc) })
         .then(callback, () => callback(false));
     });
+  }
+
+  private handleWillDownload(event: Electron.Event, item: Electron.DownloadItem, webContents: Electron.WebContents | null | undefined): void {
+    if (!webContents) return; // ChromeApiService's explicit downloadURL path owns its save-path decision.
+
+    const tabId = [...this.views].find(([, view]) => view.webContents === webContents)?.[0];
+    const agentOrigin = !!tabId && tabRegistry.get(tabId)?.origin === 'agent';
+    let belongsToWindow = false;
+    try { belongsToWindow = !!Electron.BrowserWindow.fromWebContents(webContents); } catch { /* destroyed contents */ }
+    const hiddenView = !tabId && !belongsToWindow;
+    if (!agentOrigin && !hiddenView) return;
+
+    event.preventDefault();
+    item.cancel();
+    console.log(`[BrowserTabView] canceled download from ${ agentOrigin ? 'agent-origin' : 'hidden' } browser view`);
   }
 
   // ---------------------------------------------------------------------------
