@@ -351,7 +351,11 @@ export class BrowserTabViewManager {
       const origin = originOf((details as any)?.requestingUrl) ?? originOf(wc.getURL());
       const permissionParent = this.ownerFor([...this.views.keys()].find(id => this.views.get(id)?.webContents === wc) ?? '');
 
-      policy.request({ permission, origin, details: details as any, userVisible: isUserVisible(wc) })
+      const tabId = [...this.views].find(([, view]) => view.webContents === wc)?.[0];
+      const agentOrigin = !!tabId && tabRegistry.get(tabId)?.origin === 'agent';
+      if (agentOrigin) console.log('[BrowserTabView] denying an undecided site permission request from an agent-origin tab');
+
+      policy.request({ permission, origin, details: details as any, userVisible: !agentOrigin && isUserVisible(wc) })
         .then(callback, () => callback(false));
     });
   }

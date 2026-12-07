@@ -4,7 +4,7 @@
 
 import { EventEmitter } from 'node:events';
 
-import { session, WebContentsView } from 'electron';
+import { app, BrowserWindow, dialog, session, WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -12,12 +12,14 @@ vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }))
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
-  const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
-  const BrowserWindow = { fromWebContents: () => null, getFocusedWindow: () => null };
+  const app = { on: () => {}, off: () => {}, getPath: vi.fn(() => '/tmp'), quit: () => {}, isPackaged: false, dock: undefined };
+  const dialog = { showMessageBox: vi.fn().mockResolvedValue({ response: 1 }) };
+  const BrowserWindow = { fromWebContents: vi.fn(() => null), getFocusedWindow: vi.fn(() => null) };
   return {
-    default: { app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow },
+    default: { app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow, dialog },
     app,
     BrowserWindow,
+    dialog,
     session: { fromPartition: vi.fn() },
     WebContentsView: vi.fn(),
   };
@@ -977,4 +979,66 @@ describe('vault popup stays above the page view', () => {
     expect(contentView.top()).toBe(page.view);
     vault.destroy();
   });
+});
+
+describe('agent-origin native browser surfaces', () => {
+  function useRegistryManager(manager: any) {
+    const previous = (BrowserTabViewManager as any).instance;
+    (BrowserTabViewManager as any).instance = manager;
+    return () => { (BrowserTabViewManager as any).instance = previous; };
+  }
+
+  it('denies undecided agent permissions across windows while preserving the human prompt path', async() => {
+    // risk: an agent-selected tab in window B can raise a native sheet over the human's window A
+    vi.mocked(dialog.showMessageBox).mockReset().mockResolvedValue({ response: 1 } as any);
+    const restoreGetPath = vi.spyOn(app, 'getPath').mockImplementation(() => { throw new Error('no persisted permissions in this test'); });
+    const humanWindow = ownerWindow(501);
+    const agentOwner = ownerWindow(502);
+    const manager = Object.create(BrowserTabViewManager.prototype) as any;
+    manager.createView = vi.fn();
+    manager.destroyView = vi.fn();
+    manager.views = new Map();
+    manager.owners = new Map();
+    manager.focusedTabIds = new Map();
+    manager.activeAgentWindow = () => humanWindow;
+    const restore = useRegistryManager(manager);
+    const agentId = `native-permission-agent-${ Date.now() }`;
+    const humanId = `${ agentId }-human`;
+    const handlers: Record<string, (handler: (...args: any[]) => void) => void> = {};
+    const permissionSession = {
+      setPermissionCheckHandler: (handler: (...args: any[]) => void) => { handlers.check = handler; },
+      setPermissionRequestHandler: (handler: (...args: any[]) => void) => { handlers.request = handler; },
+    };
+    try {
+      tabRegistry.open({ assetId: agentId, url: 'https://agent-permission.example', origin: 'agent', ownerWindow: agentOwner, active: false });
+      const agentContents = { getURL: () => 'https://agent-permission.example/' };
+      manager.views.set(agentId, { webContents: agentContents });
+      manager.owners.set(agentId, agentOwner);
+      manager.focusedTabIds.set(agentOwner.id, agentId);
+      (manager as any).installPermissionPolicy(permissionSession);
+
+      const agentDecision = vi.fn();
+      handlers.request(agentContents, 'geolocation', agentDecision, { requestingUrl: 'https://agent-permission.example/' });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(agentDecision).toHaveBeenCalledWith(false);
+      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+
+      tabRegistry.open({ assetId: humanId, url: 'https://human-permission.example', origin: 'user', ownerWindow: agentOwner, active: false });
+      const humanContents = { getURL: () => 'https://human-permission.example/' };
+      manager.views.set(humanId, { webContents: humanContents });
+      manager.owners.set(humanId, agentOwner);
+      manager.focusedTabIds.set(agentOwner.id, humanId);
+      const humanDecision = vi.fn();
+      handlers.request(humanContents, 'geolocation', humanDecision, { requestingUrl: 'https://human-permission.example/' });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(dialog.showMessageBox).toHaveBeenCalledWith(humanWindow, expect.objectContaining({ buttons: ['Block', 'Allow'] }));
+      expect(humanDecision).toHaveBeenCalledWith(true);
+    } finally {
+      tabRegistry.close(agentId);
+      tabRegistry.close(humanId);
+      restore();
+      restoreGetPath.mockRestore();
+    }
+  });
+
 });
