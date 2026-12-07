@@ -36,7 +36,7 @@ export class VaultLoginOutcomeWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const assetId = typeof input?.assetId === 'string' ? input.assetId.trim() : '';
-    if (!assetId) return this.result({ outcome: 'unknown', outcome_reason: 'none' });
+    if (!assetId) return this.result({ outcome: 'unknown', reason: 'none' });
 
     try {
       tabRegistry.assertCanAccess(assetId, TabCaller.fromToolState(this.state));
@@ -48,7 +48,7 @@ export class VaultLoginOutcomeWorker extends BaseTool {
       const observation = await this.handlerFactory().inspectOutcome(assetId);
       return this.result(observation);
     } catch {
-      return this.result({ outcome: 'unknown', outcome_reason: 'none' });
+      return this.result({ outcome: 'unknown', reason: 'none' });
     }
   }
 
