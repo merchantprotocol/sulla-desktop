@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { WebsiteLoginVisibleError } from './WebsiteLoginVisibleError';
 import { createHash } from 'node:crypto';
 
 import Logging from '@pkg/utils/logging';
@@ -17,7 +18,7 @@ export interface WebsiteLoginAutofillResult {
   authenticated: boolean;
   outcome: WebsiteLoginFillObservation['outcome'];
   outcome_reason: WebsiteLoginFillObservation['reason'];
-  visible_error_text: string;
+  visible_error: string;
   new_origin?: string;
   siteMatchFailureReason?: string;
   itemId?: string;
@@ -37,8 +38,8 @@ export class WebsiteLoginAutofillResultFactory {
       submit_observed: false,
       authenticated: false,
       outcome: 'unknown',
-      reason: 'unknown',
-      visible_error_text: 'No visible error.',
+      reason: 'none',
+      visible_error: 'No visible error.',
     };
   }
 
@@ -62,7 +63,7 @@ export class WebsiteLoginAutofillResultFactory {
     }
     const fields = observation?.fields ?? { username: filled, password: filled };
     const outcome = observation?.outcome ?? 'unknown';
-    const outcomeReason = observation?.reason ?? 'unknown';
+    const outcomeReason = WebsiteLoginVisibleError.reason(observation?.reason);
     return {
       allowed,
       filled,
@@ -72,7 +73,7 @@ export class WebsiteLoginAutofillResultFactory {
       authenticated: observation?.authenticated ?? false,
       outcome,
       outcome_reason: outcomeReason,
-      visible_error_text: observation?.visible_error_text ?? 'No visible error.',
+      visible_error: WebsiteLoginVisibleError.message(outcomeReason),
       ...(observation?.new_origin ? { new_origin: observation.new_origin } : {}),
       ...(siteMismatch?.siteMatchFailureReason ? { siteMatchFailureReason: siteMismatch.siteMatchFailureReason } : {}),
       ...(siteMismatch?.itemId ? { itemId: siteMismatch.itemId } : {}),

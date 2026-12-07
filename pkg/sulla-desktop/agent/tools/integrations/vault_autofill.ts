@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { WebsiteLoginVisibleError } from '@pkg/main/startup/WebsiteLoginVisibleError';
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
 import type { WebsiteLoginAutofillResult } from '@pkg/main/startup/VaultTransferIpc';
@@ -266,6 +267,7 @@ export class VaultAutofillWorker extends BaseTool {
     details: Partial<WebsiteLoginAutofillResult> & { siteMatchFailureReason?: string; itemId?: string } = {},
   ): VaultAutofillToolResponse {
     const fields = details.fields ?? { username: filled, password: filled };
+    const outcomeReason = WebsiteLoginVisibleError.reason(details.outcome_reason);
     const result = {
       filled,
       accountName,
@@ -274,8 +276,8 @@ export class VaultAutofillWorker extends BaseTool {
       submit_observed: details.submit_observed ?? false,
       authenticated: details.authenticated ?? false,
       outcome: details.outcome ?? 'unknown',
-      outcome_reason: details.outcome_reason ?? 'unknown',
-      visible_error_text: details.visible_error_text ?? 'No visible error.',
+      outcome_reason: outcomeReason,
+      visible_error: WebsiteLoginVisibleError.message(outcomeReason),
       ...(details.new_origin ? { new_origin: details.new_origin } : {}),
       ...(details.siteMatchFailureReason ? { siteMatchFailureReason: details.siteMatchFailureReason } : {}),
       ...(details.itemId ? { itemId: details.itemId } : {}),
@@ -287,7 +289,7 @@ export class VaultAutofillWorker extends BaseTool {
       : '';
     return {
       successBoolean: filled,
-      responseString: `${ prefix }filled=${ filled }; fields=${ JSON.stringify(fields) }; submit_observed=${ result.submit_observed }; authenticated=${ result.authenticated }; outcome=${ result.outcome }; outcome_reason=${ result.outcome_reason }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ details.siteMatchFailureReason ? `; siteMatchFailureReason=${ details.siteMatchFailureReason }` : '' }${ details.itemId ? `; itemId=${ details.itemId }` : '' }${ result.visible_error_text !== 'No visible error.' ? `; visible_error_text=${ JSON.stringify(result.visible_error_text) }` : '' }${ nextStep }`,
+      responseString: `${ prefix }filled=${ filled }; fields=${ JSON.stringify(fields) }; submit_observed=${ result.submit_observed }; authenticated=${ result.authenticated }; outcome=${ result.outcome }; outcome_reason=${ result.outcome_reason }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ details.siteMatchFailureReason ? `; siteMatchFailureReason=${ details.siteMatchFailureReason }` : '' }${ details.itemId ? `; itemId=${ details.itemId }` : '' }${ result.visible_error !== 'No visible error.' ? `; visible_error=${ JSON.stringify(result.visible_error) }` : '' }${ nextStep }`,
       result,
       // Callers (ToolExecutor, the relay tunnel) show error text first; the structured result is not readable there.
       ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin, details) }),

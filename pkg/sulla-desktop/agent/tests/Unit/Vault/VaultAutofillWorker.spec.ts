@@ -470,10 +470,10 @@ describe('VaultAutofillWorker', () => {
 
     // Only fixed booleans, fixed enums and the fixed no-error message may cross this boundary.
     expect(Object.keys(result).sort()).toEqual([
-      'accountNameSafe', 'allowed', 'authenticated', 'fields', 'filled', 'outcome', 'outcome_reason', 'reason', 'submit_observed', 'visible_error_text',
+      'accountNameSafe', 'allowed', 'authenticated', 'fields', 'filled', 'outcome', 'outcome_reason', 'reason', 'submit_observed', 'visible_error',
     ]);
     expect(result.fields).toEqual({ username: false, password: false });
-    expect(result).toMatchObject({ outcome: 'unknown', outcome_reason: 'unknown', visible_error_text: 'No visible error.', submit_observed: false, authenticated: false });
+    expect(result).toMatchObject({ outcome: 'unknown', outcome_reason: 'none', visible_error: 'No visible error.', submit_observed: false, authenticated: false });
     expect(result).not.toHaveProperty('username');
     expect(result).not.toHaveProperty('password');
     expect(result).toMatchObject({ allowed: true, filled: false, accountNameSafe: true, reason: 'fill_failed' });

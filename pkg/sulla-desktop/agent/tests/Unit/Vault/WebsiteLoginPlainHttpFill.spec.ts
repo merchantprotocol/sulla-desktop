@@ -568,7 +568,7 @@ describe('Website login fill on plain-http pages (A8)', () => {
       const timedOut = {
         allowed: true, filled: false, accountNameSafe: false, reason: 'fill_failed',
         fields: { username: false, password: false }, submit_observed: false, authenticated: false,
-        outcome: 'timed_out', outcome_reason: 'unknown', visible_error_text: 'No visible error.',
+        outcome: 'timed_out', outcome_reason: 'none', visible_error: 'No visible error.',
       };
       expect(results).toEqual([timedOut, timedOut]);
       expect(broker.requests).toHaveLength(1);

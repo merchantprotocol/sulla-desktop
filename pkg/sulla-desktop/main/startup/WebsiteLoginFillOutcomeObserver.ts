@@ -9,7 +9,7 @@ import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/local
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 
 export type WebsiteLoginOutcome = 'accepted' | 'rejected' | 'mfa_required' | 'timed_out' | 'unknown';
-export type WebsiteLoginOutcomeReason = 'invalid_credentials' | 'account_not_found' | 'mfa_required' | 'rate_limited' | 'captcha' | 'unknown';
+import { WebsiteLoginVisibleError, type WebsiteLoginOutcomeReason } from './WebsiteLoginVisibleError';
 
 export interface WebsiteLoginFilledFields {
   username: boolean;
@@ -22,7 +22,7 @@ export interface WebsiteLoginFillObservation {
   authenticated: boolean;
   outcome: WebsiteLoginOutcome;
   reason: WebsiteLoginOutcomeReason;
-  visible_error_text: string;
+  visible_error: string;
   new_origin?: string;
 }
 
@@ -31,9 +31,8 @@ type WebsiteLoginOutcomeTarget = Pick<WebContents, 'getURL' | 'executeJavaScript
 interface WebsiteLoginOutcomeState {
   mfa_required: boolean;
   signed_in: boolean;
-  has_error: boolean;
   password_input_present: boolean;
-  visible_error_text: string;
+  outcome_reason: WebsiteLoginOutcomeReason;
 }
 
 const VAULT_FILL_WORLD_ID = 7311;
@@ -59,7 +58,7 @@ export class WebsiteLoginFillOutcomeObserver {
   ): Promise<WebsiteLoginFillObservation> {
     // Without a requested submit nothing was captured in the page, so there is nothing to observe or clear.
     if (!submitRequested || !fields.username || !fields.password) {
-      return this.observation(fields, false, 'unknown', 'unknown', 'No visible error.');
+      return this.observation(fields, false, 'unknown', 'none');
     }
     let submitObserved = false;
     try {
@@ -68,7 +67,7 @@ export class WebsiteLoginFillOutcomeObserver {
         if (!submitObserved && documentGuard.getDocumentGeneration() > startingDocumentGeneration) submitObserved = true;
       }
       if (!submitObserved) {
-        return this.observation(fields, false, 'unknown', 'unknown', 'No visible error.');
+        return this.observation(fields, false, 'unknown', 'none');
       }
 
       const deadline = Date.now() + this.timeoutMs;
@@ -77,14 +76,14 @@ export class WebsiteLoginFillOutcomeObserver {
         try {
           state = await this.inspect(target);
         } catch {
-          if (Date.now() >= deadline) return this.observation(fields, true, 'timed_out', 'unknown', 'Visible error omitted.');
+          if (Date.now() >= deadline) return this.observation(fields, true, 'timed_out', 'none');
           await new Promise(resolve => setTimeout(resolve, OUTCOME_POLL_MS));
           continue;
         }
-        const reason = this.reasonFor(state.visible_error_text);
-        if (state.mfa_required) return this.observation(fields, true, 'mfa_required', 'mfa_required', 'Verification required.');
-        if (state.signed_in) return this.observation(fields, true, 'accepted', 'unknown', 'No visible error.');
-        if (state.has_error) return this.observation(fields, true, 'rejected', reason, state.visible_error_text);
+        const reason = state.outcome_reason;
+        if (state.mfa_required || reason === 'mfa_required') return this.observation(fields, true, 'mfa_required', 'mfa_required');
+        if (state.signed_in) return this.observation(fields, true, 'accepted', 'none');
+        if (reason !== 'none') return this.observation(fields, true, 'rejected', reason);
 
         const navigated = documentGuard.getDocumentGeneration() > startingDocumentGeneration;
         const currentUrl = this.currentUrl(target);
@@ -94,13 +93,13 @@ export class WebsiteLoginFillOutcomeObserver {
           ? this.websiteLoginMetadata.matchesHumanLoginSite(savedUrl, currentUrl)
           : this.websiteLoginMetadata.matchesSite(savedUrl, currentUrl);
         if (navigated && allowedDestination && state.password_input_present === false) {
-          return this.observation(fields, true, 'accepted', 'unknown', 'No visible error.', this.websiteLoginMetadata.originFrom(currentUrl) ?? undefined);
+          return this.observation(fields, true, 'accepted', 'none', this.websiteLoginMetadata.originFrom(currentUrl) ?? undefined);
         }
-        if (Date.now() >= deadline) return this.observation(fields, true, 'timed_out', 'unknown', 'No visible error.');
+        if (Date.now() >= deadline) return this.observation(fields, true, 'timed_out', 'none');
         await new Promise(resolve => setTimeout(resolve, OUTCOME_POLL_MS));
       } while (true);
     } catch {
-      return this.observation(fields, submitObserved, 'unknown', 'unknown', 'Visible error omitted.');
+      return this.observation(fields, submitObserved, 'unknown', 'none');
     } finally {
       await this.clearCapturedValues(target);
     }
@@ -111,7 +110,6 @@ export class WebsiteLoginFillOutcomeObserver {
     submitObserved: boolean,
     outcome: WebsiteLoginOutcome,
     reason: WebsiteLoginOutcomeReason,
-    visibleErrorText: string,
     newOrigin?: string,
   ): WebsiteLoginFillObservation {
     return {
@@ -120,7 +118,7 @@ export class WebsiteLoginFillOutcomeObserver {
       authenticated: outcome === 'accepted',
       outcome,
       reason,
-      visible_error_text: visibleErrorText.slice(0, 200),
+      visible_error: WebsiteLoginVisibleError.message(reason),
       ...(newOrigin ? { new_origin: newOrigin } : {}),
     };
   }
@@ -129,21 +127,13 @@ export class WebsiteLoginFillOutcomeObserver {
     const result = await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code: `
       (() => {
         const key = '__sullaVaultFillOutcomeState';
-        const previous = globalThis[key];
-        if (previous && Array.isArray(previous.secrets)) previous.secrets.fill('');
-        const secrets = [];
-        const fields = document.querySelectorAll('input[data-sulla-credential-field="1"]');
-        for (let i = 0; i < fields.length; i++) {
-          const value = String(fields[i].value || '');
-          if (value) secrets.push(value);
-        }
         const password = document.querySelector('input[data-sulla-credential-field="1"][type="password"]');
         const form = password && password.closest ? password.closest('form') : null;
         if (!form) {
-          globalThis[key] = { secrets: secrets, submitObserved: false };
+          globalThis[key] = { submitObserved: false };
           return false;
         }
-        const state = { secrets: secrets, submitObserved: false };
+        const state = { submitObserved: false };
         globalThis[key] = state;
         form.addEventListener('submit', () => { state.submitObserved = true; }, { once: true, capture: true });
         const submitter = form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
@@ -165,52 +155,7 @@ export class WebsiteLoginFillOutcomeObserver {
           const style = getComputedStyle(node);
           return style.display !== 'none' && style.visibility !== 'hidden';
         };
-        const textFrom = (node) => String(node && (node.innerText || node.textContent) || '').replace(/\\s+/g, ' ').trim();
-        const state = globalThis.__sullaVaultFillOutcomeState;
-        const secrets = state && Array.isArray(state.secrets) ? state.secrets.filter(value => typeof value === 'string' && value) : [];
-        const errors = [];
-        let hasError = false;
-        const addError = (node, isError) => {
-          if (!visible(node)) return;
-          const text = textFrom(node);
-          if (isError) hasError = true;
-          if (text) errors.push(text);
-        };
-        const explicitErrors = document.querySelectorAll('[role="alert"], .cl-formFieldErrorText, [data-field-error="true"]');
-        for (let i = 0; i < explicitErrors.length; i++) addError(explicitErrors[i], true);
-        const liveRegions = document.querySelectorAll('[aria-live]:not([aria-live="off"])');
-        for (let i = 0; i < liveRegions.length; i++) {
-          const text = textFrom(liveRegions[i]);
-          if (/\\b(error|invalid|incorrect|wrong|failed|not found|try again|too many|captcha|verification required)\\b/i.test(text)) addError(liveRegions[i], true);
-        }
-        const invalid = document.querySelectorAll('[aria-invalid="true"]');
-        for (let i = 0; i < invalid.length; i++) {
-          hasError = true;
-          const field = invalid[i];
-          const errorId = field.getAttribute('aria-errormessage');
-          const byId = errorId ? document.getElementById(errorId) : null;
-          if (byId) addError(byId, true);
-          const parent = field.closest('[data-field], .cl-formField, .form-field');
-          const siblingError = parent && parent.querySelector('[role="alert"], .cl-formFieldErrorText, [data-field-error="true"]');
-          if (siblingError) addError(siblingError, true);
-        }
-        const visibleText = errors.join(' ').slice(0, 1000);
-        const redacted = (secret) => {
-          if (secret.length > 512) return null;
-          const chars = Array.from(secret.trim().replace(/\\s+/g, ''));
-          if (!chars.length) return '';
-          const special = '\\\\^$.*+?()[]{}|';
-          const pattern = chars.map(char => special.indexOf(char) >= 0 ? '\\\\' + char : char).join('\\\\s*');
-          try { return new RegExp(pattern, 'gi'); } catch { return null; }
-        };
-        let safeError = visibleText;
-        for (let i = 0; i < secrets.length; i++) {
-          const pattern = redacted(secrets[i]);
-          if (!pattern) safeError = 'Visible error omitted.';
-          else safeError = safeError.replace(pattern, '[redacted]');
-        }
-        if (!secrets.length && hasError) safeError = 'Visible error omitted.';
-        if (!safeError) safeError = 'No visible error.';
+        const reason = (${ WebsiteLoginVisibleError.classifierSource() })();
         const mfaInput = document.querySelectorAll('input');
         let mfaRequired = false;
         for (let i = 0; i < mfaInput.length; i++) {
@@ -226,9 +171,8 @@ export class WebsiteLoginFillOutcomeObserver {
         return {
           mfa_required: mfaRequired,
           signed_in: signedIn,
-          has_error: hasError,
           password_input_present: document.querySelector('input[type="password"]') !== null,
-          visible_error_text: safeError.slice(0, 200),
+          outcome_reason: reason,
         };
       })()
     ` }], false);
@@ -237,19 +181,9 @@ export class WebsiteLoginFillOutcomeObserver {
     return {
       mfa_required: value.mfa_required === true,
       signed_in: value.signed_in === true,
-      has_error: value.has_error === true,
       password_input_present: value.password_input_present !== false,
-      visible_error_text: typeof value.visible_error_text === 'string' ? value.visible_error_text.slice(0, 200) : 'Visible error omitted.',
+      outcome_reason: WebsiteLoginVisibleError.reason(value.outcome_reason),
     };
-  }
-
-  private reasonFor(text: string): WebsiteLoginOutcomeReason {
-    const normalized = text.toLowerCase();
-    if (/captcha|robot|challenge/.test(normalized)) return 'captcha';
-    if (/rate.?limit|too many|try again later|temporarily blocked/.test(normalized)) return 'rate_limited';
-    if (/account (?:was )?not found|no account|user not found|email not found|not registered/.test(normalized)) return 'account_not_found';
-    if (/invalid|incorrect|wrong password|credentials do not match/.test(normalized)) return 'invalid_credentials';
-    return 'unknown';
   }
 
   private currentUrl(target: WebsiteLoginOutcomeTarget): string {
@@ -260,8 +194,6 @@ export class WebsiteLoginFillOutcomeObserver {
     try {
       await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code: `
         (() => {
-          const state = globalThis.__sullaVaultFillOutcomeState;
-          if (state && Array.isArray(state.secrets)) state.secrets.fill('');
           try { delete globalThis.__sullaVaultFillOutcomeState; } catch {}
           return true;
         })()
