@@ -2123,6 +2123,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       };
       const emitProvider = async(content: string, kind: string, replyStreamId?: string, replyDisposition?: 'interim' | 'final', replySegment?: number) => {
         const metadata = run.state.metadata as any;
+        const replyRunId = typeof metadata.runId === 'string' ? metadata.runId
+          : typeof metadata.clientRunId === 'string' ? metadata.clientRunId : undefined;
         const channel = metadata.parentWsChannel || metadata.wsChannel;
         const threadId = metadata.parentConversationId || metadata.threadId;
         if (!channel || !threadId) return;
@@ -2130,6 +2132,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
           type: 'assistant_message',
           data: {
             content, role: 'assistant', kind, thread_id: threadId, timestamp: Date.now(),
+            ...(replyRunId ? { replyRunId } : {}),
             ...(replyStreamId ? { replyStreamId } : {}),
             ...(replyStreamId && replySegment !== undefined ? { replySegment } : {}),
             ...(replyDisposition ? { replyDisposition } : {}),

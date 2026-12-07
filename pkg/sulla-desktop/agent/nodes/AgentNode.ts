@@ -415,6 +415,7 @@ export class AgentNode extends BaseNode {
         if (!isDuplicate && !alreadyStreamed) {
           await this.wsChatMessage(state, userVisibleText, 'assistant', 'text', {
             standaloneReply: true, // This provider call emitted no UI stream to reconcile.
+            replyRunId: reply.metadata.replyRunId,
             replyAttribution: this.recordedReplyAttribution(state, reply.metadata.model),
             agentReporting: this.replyReporting(reply.content),
           });

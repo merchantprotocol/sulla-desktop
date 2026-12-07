@@ -33,6 +33,12 @@ export interface ChatMessage {
   /** Wire event IDs folded into this thought record, including its first chunk. */
   thinkingEventIds?: string[];
   replyStreamId?: string;
+  /** Logical agent run shared by interim stream segments and its final reply. */
+  replyRunId?: string;
+  /** Dispatcher-local interval between non-agent transcript boundaries. */
+  replyBoundaryId?: string;
+  /** Interim narration hidden only while a matching final fully contains it. */
+  transcriptHidden?: boolean;
   /** Text segment of the reply stream; a closed bubble reopens only for its own segment. */
   replySegment?: number;
   /** Whether this closed text segment is a turn-ending answer or interim narration. */

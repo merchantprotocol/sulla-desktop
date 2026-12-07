@@ -262,9 +262,9 @@ class TranscriptFixture {
   }
 
   displayedAssistantText(): string[] {
-    return this.chat.messages.value
-      .filter((message): message is Extract<Message, { kind: 'sulla' | 'streaming' }> => message.kind === 'sulla' || message.kind === 'streaming')
-      .map(message => message.text);
+    return this.reporting.entries(this.chat.messages.value, 'info')
+      .filter(entry => entry.kind === 'card' && (entry.message.kind === 'sulla' || entry.message.kind === 'streaming'))
+      .map(entry => entry.kind === 'card' ? entry.message.text : '');
   }
 
   expectVisibleReplies(expected: string[]): void {
@@ -1275,23 +1275,26 @@ it.each([
     segments: ['Run:'],
     summary: 'The install command completed successfully, all tests passed, and the generated report is ready to review.',
   },
-])('shows same-turn streamed text once when $scenario', ({ segments, summary }) => {
+])('keeps the immutable final and hides only contained interim segments when $scenario', ({ segments, summary }) => {
   const fixture = new TranscriptFixture();
   fixture.startTurn();
   segments.forEach((content, replySegment) => {
     const replyStreamId = `provider-call-${ replySegment }`;
-    fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId, replySegment });
-    fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replySegment, replyDisposition: 'interim' });
+    fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId, replyRunId: 'logical-run', replySegment });
+    fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId, replyRunId: 'logical-run', replySegment, replyDisposition: 'interim' });
   });
   const final = `${ segments.join('\n\n') }\n\n${ summary }`;
 
-  fixture.emit({ content: final, role: 'assistant', kind: 'text', standaloneReply: true });
+  fixture.emit({ content: final, role: 'assistant', kind: 'text', standaloneReply: true, replyRunId: 'logical-run', agentReporting: 'brief', replyDisposition: 'final' });
 
   expect(fixture.displayedAssistantText().join('\n\n')).toBe(final);
+  expect(fixture.context.messages.filter(message => message.kind === 'streaming').every(message => message.transcriptHidden)).toBe(true);
+  expect(fixture.context.messages.find(message => message.kind === 'text')?.content).toBe(final);
+  expect(fixture.reporting.entries(fixture.chat.messages.value, 'fatal').filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla').map(entry => entry.kind === 'card' && entry.message.kind === 'sulla' ? entry.message.text : '')).toEqual([final]);
 });
 
 // risk: user-facing accuracy — duplicate adjacent narration bubbles from one turn should appear once.
-it('shows an identical back-to-back streamed narration segment only once', () => {
+it('keeps identical stream segments as separate occurrences without a matching final', () => {
   const fixture = new TranscriptFixture();
   fixture.startTurn();
   const content = 'I am checking the logs now.';
@@ -1299,7 +1302,7 @@ it('shows an identical back-to-back streamed narration segment only once', () =>
   fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0 });
   fixture.emit({ content, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 1 });
 
-  expect(fixture.displayedAssistantText()).toEqual([content]);
+  expect(fixture.displayedAssistantText()).toEqual([content, content]);
 });
 
 // risk: user-facing accuracy — turn-local prefix reconciliation must not drop a different final message.
@@ -1309,7 +1312,7 @@ it('keeps a distinct final message beside same-turn narration', () => {
   const narration = 'I am checking the logs now.';
   const final = 'The logs show the job failed because the config is missing.';
   fixture.emit({ content: narration, role: 'assistant', kind: 'streaming', replyStreamId: 'provider-call', replySegment: 0 });
-  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0 });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'provider-call', replySegment: 0, replyDisposition: 'interim' });
 
   fixture.emit({ content: final, role: 'assistant', kind: 'text', standaloneReply: true });
 
@@ -1329,6 +1332,72 @@ it('strips AGENT_DONE around a final that extends streamed text', () => {
 
   expect(fixture.displayedAssistantText()).toEqual([final]);
   expect(fixture.displayedAssistantText().join(' ')).not.toContain('<AGENT_DONE>');
+});
+
+// risk: user-facing accuracy — a late update may change a hidden segment, never the authoritative final.
+it('keeps the final immutable after a late packet, and unhides the segment if it adds unmatched text', () => {
+  const fixture = new TranscriptFixture();
+  fixture.startTurn();
+  const stream = { replyStreamId: 'provider-call', replyRunId: 'logical-run', replySegment: 0 };
+  fixture.emit({ content: 'Run:', role: 'assistant', kind: 'streaming', ...stream });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', ...stream, replyDisposition: 'interim' });
+  const final = 'Run: all checks passed.';
+  fixture.emit({ content: final, role: 'assistant', kind: 'text', ...stream, standaloneReply: true, agentReporting: 'brief', replyDisposition: 'final' });
+  fixture.emit({ content: 'Run:', role: 'assistant', kind: 'streaming', ...stream });
+
+  expect(fixture.context.messages.find(message => message.kind === 'text')?.content).toBe(final);
+  expect(fixture.context.messages.find(message => message.kind === 'streaming')).toMatchObject({ content: 'Run:', transcriptHidden: true });
+  expect(fixture.displayedAssistantText()).toEqual([final]);
+
+  fixture.emit({ content: 'Run: check failed', role: 'assistant', kind: 'streaming', ...stream });
+  expect(fixture.context.messages.find(message => message.kind === 'text')?.content).toBe(final);
+  expect(fixture.context.messages.find(message => message.kind === 'streaming')).toMatchObject({ content: 'Run: check failed', transcriptHidden: false });
+  expect(fixture.displayedAssistantText()).toEqual(['Run: check failed', final]);
+});
+
+// risk: user-facing accuracy — packet boundaries do not affect full-text containment.
+it('hides a packet-split interim segment only after its full text is contained in the final', () => {
+  const fixture = new TranscriptFixture();
+  fixture.startTurn();
+  const stream = { replyStreamId: 'packet-call', replyRunId: 'logical-run', replySegment: 0 };
+  fixture.emit({ content: 'Check', role: 'assistant', kind: 'streaming', ...stream });
+  fixture.emit({ content: 'Checking now.', role: 'assistant', kind: 'streaming', ...stream });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', ...stream, replyDisposition: 'interim' });
+  const final = 'Checking now. Summary: ready.';
+  fixture.emit({ content: final, role: 'assistant', kind: 'text', ...stream, standaloneReply: true });
+
+  expect(fixture.context.messages.find(message => message.kind === 'streaming')).toMatchObject({ content: 'Checking now.', transcriptHidden: true });
+  expect(fixture.displayedAssistantText()).toEqual([final]);
+});
+
+// risk: speaker and message boundaries, not matching text, decide whether a live segment can hide.
+it('keeps standalone occurrences around tool work and text from a different speaker', () => {
+  const fixture = new TranscriptFixture();
+  fixture.startTurn();
+  fixture.emit({ content: 'Passed.', role: 'assistant', kind: 'text', standaloneReply: true });
+  fixture.dispatchRaw({ type: 'progress', data: { phase: 'tool_call', toolRunId: 'between', toolName: 'exec', args: { command: 'true' } } });
+  fixture.emit({ content: 'Passed.', role: 'assistant', kind: 'text', standaloneReply: true });
+  fixture.emit({ content: 'Ready to deploy.', role: 'assistant', kind: 'streaming', replyStreamId: 'speaker-a', replyRunId: 'same-turn', replySegment: 0, replyAttribution: { agent: 'Deploy Agent' } });
+  fixture.emit({ content: '', role: 'assistant', kind: 'streaming_complete', replyStreamId: 'speaker-a', replyRunId: 'same-turn', replySegment: 0, replyDisposition: 'interim' });
+  fixture.emit({ content: 'Ready', role: 'assistant', kind: 'text', standaloneReply: true, replyRunId: 'same-turn', replyAttribution: { agent: 'Review Agent' } });
+
+  expect(fixture.displayedAssistantText()).toEqual(['Passed.', 'Passed.', 'Ready to deploy.', 'Ready']);
+  expect(fixture.context.messages.filter(message => message.kind === 'streaming').every(message => !message.transcriptHidden)).toBe(true);
+});
+
+// risk: persisted turns keep all finals and apply the same strict interim-only suppression.
+it('restores an interim segment hidden beside its immutable final', () => {
+  const fixture = new TranscriptFixture();
+  fixture.dispatchRaw({ type: 'thread_restored', data: { messages: [
+    { id: 'restored-user', role: 'user', kind: 'user', content: 'Check this.' },
+    { id: 'restored-stream', role: 'assistant', kind: 'streaming', content: 'Narration.', replyStreamId: 'restored-call', replyRunId: 'restored-run', replySegment: 0, replyDisposition: 'interim', replyAttribution: { agent: 'Build Agent' } },
+    { id: 'restored-final', role: 'assistant', kind: 'text', content: 'Narration. Summary: complete.', replyStreamId: 'restored-call', replyRunId: 'restored-run', replyDisposition: 'final', agentReporting: 'brief', replyAttribution: { agent: 'Build Agent' } },
+  ] } });
+
+  expect(fixture.context.messages.find(message => message.id === 'restored-stream')).toMatchObject({ transcriptHidden: true });
+  expect(fixture.context.messages.find(message => message.id === 'restored-final')?.content).toBe('Narration. Summary: complete.');
+  expect(fixture.displayedAssistantText()).toEqual(['Narration. Summary: complete.']);
+  expect(fixture.reporting.entries(fixture.chat.messages.value, 'fatal').filter(entry => entry.kind === 'card' && entry.message.kind === 'sulla')).toHaveLength(1);
 });
 
 // risk: data accuracy — text from a fresh call must not be reconciled with earlier calls' sealed streams.

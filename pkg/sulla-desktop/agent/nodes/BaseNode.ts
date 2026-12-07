@@ -1773,6 +1773,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     let lastWsStreamingSendAt = 0;
     // Provider boundaries preserve one continuous reply; tool work advances its visible segment.
     const replyStreamId = randomUUID();
+    const replyRunId = typeof state.metadata.runId === 'string' ? state.metadata.runId
+      : typeof state.metadata.clientRunId === 'string' ? state.metadata.clientRunId : replyStreamId;
     const segments = new StreamSegmentPolicy(() => randomUUID());
     const replyAttribution = this.recordedReplyAttribution(state, provider.getModel());
     // Keep main's stable per-provider-call id plus numbered bubble guard, while
@@ -1785,7 +1787,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       nodeRunContext?.turnTiming?.markFirstVisibleText();
       wsStreamingSendCount++;
       lastWsStreamingSendAt = Date.now();
-      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment: currentReplySegment(), replyAttribution })
+      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyRunId, replyStreamId, replySegment: currentReplySegment(), replyAttribution })
         .catch(error => console.warn(`[${ this.name }] live reply send failed:`, error));
       segments.markVisible();
       streamingOpen = true;
@@ -1829,7 +1831,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       flushOpenSegmentText();
       if (streamingOpen) {
         this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-          replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim',
+          replyRunId, replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim',
         });
       }
       streamingOpen = false;
@@ -2112,13 +2114,13 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         const endsTurn = !!reply && (!reply.metadata.tool_calls?.length || agentReporting === 'brief');
         if (reply && (streamingWsSent || streamingOpen)) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, replySegment: segments.finalSegmentIndex,
+            replyRunId, replyStreamId, replySegment: segments.finalSegmentIndex,
             replyDisposition: endsTurn ? 'final' : 'interim', reportedModel, agentReporting,
           });
           streamingOpen = false;
         } else if (streamingOpen) {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim', reportedModel,
+            replyRunId, replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim', reportedModel,
           });
           streamingOpen = false;
         }
@@ -2131,6 +2133,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     if (!reply) {
       return null;
     }
+
+    reply.metadata.replyRunId = replyRunId;
 
     if (reply.content?.trim() || reply.metadata.tool_calls?.length) {
       const used = { model: reply.metadata.reportedModel || provider.getModel(), modelEvidence: reply.metadata.reportedModel ? 'provider' as const : 'unconfirmed' as const, provider: provider.getProviderId?.() || provider.getProviderName?.() || 'unknown', effort: provider.getEffort?.() ?? null, source: 'resolved' as const };
@@ -2357,6 +2361,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         thread_id:   threadId,
         timestamp:   Date.now(),
         modelStatus: (state.metadata as any).resolvedModelStatus,
+        ...(typeof (state.metadata as any).runId === 'string' ? { replyRunId: (state.metadata as any).runId } : {}),
         ...(extras ?? {}),
         ...(messageType === 'assistant_message' && role === 'assistant' && followUp?.threadId === threadId &&
           (kind === 'streaming' || kind === 'streaming_complete' || kind === 'text' || !kind)

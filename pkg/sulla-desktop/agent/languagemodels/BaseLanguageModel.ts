@@ -147,6 +147,8 @@ export interface NormalizedResponse {
     parsed_content?:         any;
     rawProviderContent?:     any;
     streamingEmitted?:       boolean;
+    /** Stable orchestration identity shared by stream events and the final message. */
+    replyRunId?:              string;
     /** The graph already persisted and displayed this assistant message. */
     reusedAssistantMessage?: boolean;
   };

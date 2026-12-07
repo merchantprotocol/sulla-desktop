@@ -134,6 +134,44 @@ type RemoteA2aMetadataRead =
   | { kind: 'invalid' }
   | { kind: 'valid'; threadId: string; metadata: RemoteA2aMessageMetadata };
 
+interface ReplyTranscriptIndex {
+  length: number;
+  boundaryId: string;
+  streamsByRun: Map<string, ChatMessage[]>;
+  finalsByRun: Map<string, ChatMessage[]>;
+  streamsByBoundary: Map<string, ChatMessage[]>;
+  finalsByBoundary: Map<string, ChatMessage[]>;
+  streamSegments: Map<string, { message: ChatMessage; index: number }>;
+}
+
+interface ReplyVisibilityScope {
+  runId?: string;
+  boundaryId: string;
+  findSegment(replyStreamId: string, replySegment: number): number;
+  streamUpdated(message: ChatMessage): void;
+  finalAdded(message: ChatMessage): void;
+}
+
+function replyIdentityKey(message: ChatMessage, identity: string): string {
+  return JSON.stringify([message.channelId, message.threadId ?? '', message.replyAttribution?.agent ?? '', message.decisionFollowUpId ?? '', identity]);
+}
+
+function normalizedReplyText(text: string): string {
+  return text.trim().replace(/\s+/g, ' ');
+}
+
+function isFinalReply(message: ChatMessage): boolean {
+  return message.role === 'assistant' && (message.kind === undefined || message.kind === 'text' || message.kind === 'sulla');
+}
+
+function isReplyBoundary(message: ChatMessage): boolean {
+  return message.kind !== 'streaming' && message.kind !== 'thinking';
+}
+
+function streamSegmentKey(agentId: string, threadId: string, replyStreamId: string, replySegment: number): string {
+  return JSON.stringify([agentId, threadId, replyStreamId, replySegment]);
+}
+
 /** Accepts remote A2A provenance only on the dedicated backend event with an explicit chat thread. */
 class RemoteA2aMetadataReader {
   read(type: string, payload: unknown): RemoteA2aMetadataRead {
@@ -199,12 +237,122 @@ class RemoteA2aMetadataReader {
 export class MessageDispatcher {
   private readonly handlers = new Map<string, MessageHandler>();
   private readonly recentChatEvents = new Set<string>();
+  private readonly transcriptIndexes = new WeakMap<ChatMessage[], ReplyTranscriptIndex>();
   private restoredChatEvents = false;
 
   constructor(private readonly remoteA2aMetadataReader = new RemoteA2aMetadataReader()) {}
 
   register(type: string, handler: MessageHandler): void {
     this.handlers.set(type, handler);
+  }
+
+  private transcriptIndex(messages: ChatMessage[]): ReplyTranscriptIndex {
+    let index = this.transcriptIndexes.get(messages);
+    if (!index) {
+      index = { length: 0, boundaryId: 'initial', streamsByRun: new Map(), finalsByRun: new Map(), streamsByBoundary: new Map(), finalsByBoundary: new Map(), streamSegments: new Map() };
+      this.transcriptIndexes.set(messages, index);
+    }
+    if (messages.length < index.length) {
+      index = { length: 0, boundaryId: 'initial', streamsByRun: new Map(), finalsByRun: new Map(), streamsByBoundary: new Map(), finalsByBoundary: new Map(), streamSegments: new Map() };
+      this.transcriptIndexes.set(messages, index);
+    }
+    for (let i = index.length; i < messages.length; i++) {
+      const message = messages[i];
+      message.replyBoundaryId ??= index.boundaryId;
+      if (message.kind === 'streaming') {
+        if (message.replyStreamId !== undefined && message.replySegment !== undefined) {
+          index.streamSegments.set(streamSegmentKey(message.channelId, message.threadId ?? '', message.replyStreamId, message.replySegment), { message, index: i });
+        }
+        if (message.replyRunId) this.addIndexed(index.streamsByRun, replyIdentityKey(message, message.replyRunId), message);
+        if (message.replyBoundaryId) this.addIndexed(index.streamsByBoundary, replyIdentityKey(message, message.replyBoundaryId), message);
+      } else if (isFinalReply(message)) {
+        if (message.replyRunId) this.addIndexed(index.finalsByRun, replyIdentityKey(message, message.replyRunId), message);
+        if (message.replyBoundaryId) this.addIndexed(index.finalsByBoundary, replyIdentityKey(message, message.replyBoundaryId), message);
+      }
+      if (isReplyBoundary(message)) index.boundaryId = message.id;
+    }
+    index.length = messages.length;
+    return index;
+  }
+
+  private addIndexed(map: Map<string, ChatMessage[]>, key: string, message: ChatMessage): void {
+    const rows = map.get(key);
+    if (rows) rows.push(message);
+    else map.set(key, [message]);
+  }
+
+  private replyVisibilityScope(ctx: DispatchContext, msg: WebSocketMessage): ReplyVisibilityScope {
+    const index = this.transcriptIndex(ctx.messages);
+    const data = msg.data && typeof msg.data === 'object' ? msg.data as Record<string, unknown> : {};
+    const runId = typeof data.replyRunId === 'string' ? data.replyRunId
+      : typeof data.runId === 'string' ? data.runId
+        : typeof data.replyStreamId === 'string' ? data.replyStreamId : undefined;
+    return {
+      runId,
+      boundaryId: index.boundaryId,
+      findSegment: (replyStreamId, replySegment) => {
+        let current = this.transcriptIndex(ctx.messages);
+        const key = streamSegmentKey(agentId, threadId, replyStreamId, replySegment);
+        let cached = current.streamSegments.get(key);
+        if (cached && ctx.messages[cached.index] !== cached.message) {
+          this.transcriptIndexes.delete(ctx.messages);
+          current = this.transcriptIndex(ctx.messages);
+          cached = current.streamSegments.get(key);
+        }
+        return cached?.index ?? -1;
+      },
+      streamUpdated: message => {
+        message.replyRunId ??= runId;
+        message.replyBoundaryId ??= index.boundaryId;
+        this.refreshReplyVisibility(ctx.messages, message);
+      },
+      finalAdded: message => {
+        message.replyRunId ??= runId;
+        message.replyBoundaryId ??= index.boundaryId;
+        this.refreshReplyVisibility(ctx.messages, message);
+      },
+    };
+  }
+
+  private relatedRows(index: ReplyTranscriptIndex, message: ChatMessage, streams: boolean): ChatMessage[] {
+    const rows: ChatMessage[] = [];
+    const seen = new Set<ChatMessage>();
+    const runMap = streams ? index.streamsByRun : index.finalsByRun;
+    const boundaryMap = streams ? index.streamsByBoundary : index.finalsByBoundary;
+    const add = (list: ChatMessage[] | undefined, allow: (row: ChatMessage) => boolean) => {
+      for (const row of list ?? []) if (!seen.has(row) && allow(row)) { seen.add(row); rows.push(row); }
+    };
+    if (message.replyRunId) add(runMap.get(replyIdentityKey(message, message.replyRunId)), row => row.replyRunId === message.replyRunId);
+    add(boundaryMap.get(replyIdentityKey(message, message.replyBoundaryId ?? '')), row => !message.replyRunId || !row.replyRunId);
+    return rows;
+  }
+
+  private refreshReplyVisibility(messages: ChatMessage[], message: ChatMessage): void {
+    const index = this.transcriptIndex(messages);
+    const canHide = (segment: ChatMessage, final: ChatMessage): boolean => {
+      if (segment.kind !== 'streaming' || segment.role !== 'assistant' || segment.replyDisposition !== 'interim' ||
+        (segment as ChatMessage & { _completed?: boolean })._completed !== true || !isFinalReply(final)) return false;
+      if (segment.channelId !== final.channelId || segment.threadId !== final.threadId ||
+        segment.replyAttribution?.agent !== final.replyAttribution?.agent || segment.decisionFollowUpId !== final.decisionFollowUpId) return false;
+      if (segment.replyRunId && final.replyRunId ? segment.replyRunId !== final.replyRunId
+        : segment.replyBoundaryId !== final.replyBoundaryId) return false;
+      const normalizedSegment = normalizedReplyText(segment.content);
+      const normalizedFinal = normalizedReplyText(final.content);
+      return !!normalizedSegment && normalizedFinal.includes(normalizedSegment);
+    };
+
+    if (message.kind === 'streaming') {
+      message.transcriptHidden = this.relatedRows(index, message, false).some(final => canHide(message, final));
+      return;
+    }
+    if (isFinalReply(message)) {
+      for (const segment of this.relatedRows(index, message, true)) segment.transcriptHidden = canHide(segment, message);
+    }
+  }
+
+  private refreshRestoredVisibility(messages: ChatMessage[]): void {
+    this.transcriptIndex(messages);
+    for (const message of messages) if (message.kind === 'streaming') this.refreshReplyVisibility(messages, message);
   }
 
   dispatch(ctx: DispatchContext, agentId: string, threadId: string, msg: WebSocketMessage): void {
@@ -215,13 +363,17 @@ export class MessageDispatcher {
     }
     if (remoteA2a.kind === 'valid') {
       this.appendRemoteA2aMessage(ctx, agentId, remoteA2a.threadId, remoteA2a.metadata);
+      this.transcriptIndex(ctx.messages);
       return;
     }
 
     const handler = this.handlers.get(msg.type);
     if (handler) {
       if (handler === handleChatMessage && msg.id && this.isRepeatedChatEvent(ctx, agentId, threadId, msg)) return;
-      handler(ctx, agentId, threadId, msg);
+      if (handler === handleChatMessage) {
+        const visibility = this.replyVisibilityScope(ctx, msg);
+        handleChatMessage(ctx, agentId, threadId, msg, visibility);
+      } else handler(ctx, agentId, threadId, msg);
       const data = msg.data as any;
       if (data?.modelStatus && typeof data.modelStatus.model === 'string' && !data.readinessWaitId) {
         for (let index = ctx.messages.length - 1; index >= 0; index--) {
@@ -229,6 +381,8 @@ export class MessageDispatcher {
           if (message.channelId === agentId && message.threadId === threadId) { message.modelStatus = data.modelStatus; break }
         }
       }
+      this.transcriptIndex(ctx.messages);
+      if (handler === handleThreadRestored) this.refreshRestoredVisibility(ctx.messages);
     } else {
       console.log('[MessageDispatcher] Unhandled message type:', msg.type);
     }
@@ -285,37 +439,7 @@ export class MessageDispatcher {
 
 // ─── Handler: chat / assistant / system messages ────────────────
 
-// Return the last bubble's content, or undefined if the final needs its own bubble.
-function reconcileStreamSegments(segments: string[], final: string, allowMultiStreamMerge: boolean): string | undefined {
-  if (!segments.length) return undefined;
-  const last = segments[segments.length - 1];
-  if (segments.length === 1) {
-    // A single stream bubble can be replaced by the authoritative final when
-    // it is an exact prefix, regardless of how much longer the final is.
-    const prefix = last.trim();
-    const incoming = final.trim();
-    if (incoming === prefix || incoming.startsWith(prefix)) return final;
-    if (prefix.startsWith(incoming)) return last;
-  }
-  let rest = final;
-  for (const [index, segment] of segments.entries()) {
-    // Only whitespace at a known segment boundary is normalized. The actual
-    // words must match exactly, so unrelated adjacent replies remain visible.
-    const candidate = rest.replace(/^(?:[ \t]*\r?\n)+|^[ \t]+/, '');
-    const prefix = segment.trim();
-    if (!prefix) return undefined;
-    if (prefix.startsWith(candidate.trim())) return last; // final is already visible in a stream segment
-    if (index === segments.length - 1) {
-      if (candidate.startsWith(prefix) && allowMultiStreamMerge) return candidate;
-      return undefined;
-    }
-    if (!candidate.startsWith(prefix)) return undefined;
-    rest = candidate.slice(prefix.length);
-  }
-  return undefined;
-}
-
-function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage): void {
+function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage, replyVisibility?: ReplyVisibilityScope): void {
   if (msg.data && typeof msg.data === 'object' && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, msg.data as Record<string, unknown>)) return;
   const creationTime = Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {};
   const activity = msg.data as { kind?: string; role?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity']; metadata?: { source?: string } } | null;
@@ -461,6 +585,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
           message.replyStreamId !== replyStreamId) continue;
         (message as ChatMessage & { _completed?: boolean })._completed = true;
         if (reportedModel) message.replyAttribution = { ...message.replyAttribution, model: reportedModel };
+        replyVisibility?.streamUpdated(message);
       }
       return;
     }
@@ -472,6 +597,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
           console.log(`[ThinkingTrace] CLOSED thinking bubble id=${ m.id } reason=sentinel:${ kindRaw } (channel=${ agentId }, msgThreadId=${ msgThreadId }, bubbleThreadId=${ m.threadId })`);
         }
         (ctx.messages[i] as any)._completed = true;
+        if (target === 'streaming') replyVisibility?.streamUpdated(ctx.messages[i]);
         break;
       }
     }
@@ -784,9 +910,6 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
 
   const replyBoundary = (message: ChatMessage) => message.role === 'user' || message.kind === 'tool_approval' ||
     message.kind === 'tool_question' || (message.threadId && message.threadId !== msgThreadId);
-  const turnStartIndex = ctx.messages.findLastIndex(message => message.role === 'user' &&
-    (!message.threadId || message.threadId === msgThreadId));
-
   // ── Streaming: update in-place, but respect segment boundaries ──
   if (kind === 'streaming' && role === 'assistant') {
     // Streaming chunks carry the FULL accumulated text-so-far, not deltas.
@@ -797,9 +920,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     // between two chunks of one segment; arrival order must never copy the
     // reply into a second bubble. (An unnumbered id may span several bubbles
     // split by boundaries, so it keeps the open-bubble rule below.)
-    let existingIdx = replySegment === undefined ? -1 : ctx.messages.findLastIndex(m =>
-      m.kind === 'streaming' && m.role === 'assistant' && m.channelId === agentId && m.threadId === msgThreadId &&
-      m.replyStreamId === replyStreamId && m.replySegment === replySegment);
+    let existingIdx = replySegment === undefined ? -1 : replyVisibility?.findSegment(replyStreamId ?? '', replySegment) ?? -1;
     // Next: an open streaming bubble of this reply — replace its content.
     for (let i = ctx.messages.length - 1; existingIdx === -1 && i >= 0; i--) {
       const m = ctx.messages[i];
@@ -821,7 +942,11 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       // A late chunk of a segment a tool card already sealed only updates its
       // text; the thinking that followed that tool card is still live.
       const resumedOpenBubble = !(ctx.messages[existingIdx] as any)._completed;
-      ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
+      ctx.messages[existingIdx] = {
+        ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate,
+        ...(replyVisibility?.runId ? { replyRunId: replyVisibility.runId } : {}),
+      };
+      replyVisibility?.streamUpdated(ctx.messages[existingIdx]);
       // Text resumed in the same open bubble after thinking: this agent's thinking is over.
       for (let i = existingIdx + 1; resumedOpenBubble && i < ctx.messages.length; i++) {
         const m = ctx.messages[i];
@@ -845,10 +970,6 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
         break;
       }
     }
-    const previousReply = turnStartIndex < 0 ? undefined : ctx.messages.slice(turnStartIndex + 1).findLast(message =>
-      message.role === 'assistant' && message.kind === 'streaming' && message.channelId === agentId &&
-      message.threadId === msgThreadId && message.decisionFollowUpId === decisionFollowUpId);
-    if (previousReply?.content === finalContent) return;
     // A fresh view may first see a later chunk, so numbered segments derive
     // their row ID from the producer's segment identity, not its first packet.
     const id = replySegment === undefined
@@ -866,9 +987,12 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       ...(decisionFollowUpId ? { decisionFollowUpId } : {}),
       ...(replyAttribution ? { replyAttribution } : {}),
       ...(replyStreamId ? { replyStreamId } : {}),
+      ...(replyVisibility?.runId ? { replyRunId: replyVisibility.runId } : {}),
+      ...(replyVisibility ? { replyBoundaryId: replyVisibility.boundaryId } : {}),
       ...(replySegment !== undefined ? { replySegment } : {}),
       ...referenceUpdate,
     });
+    replyVisibility?.streamUpdated(ctx.messages.at(-1)!);
     return;
   }
 
@@ -908,61 +1032,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     return;
   }
 
-  // ── Non-streaming assistant message: reconcile with any streaming segments ──
+  // ── Non-streaming assistant message: keep the delivered final in its own row ──
   if (role === 'assistant') {
-    const sameTurnStreamIndexes: number[] = [];
-    for (let i = turnStartIndex + 1; turnStartIndex >= 0 && i < ctx.messages.length; i++) {
-      const message = ctx.messages[i];
-      if (message.kind === 'streaming' && message.role === 'assistant' && message.channelId === agentId &&
-        message.threadId === msgThreadId && message.decisionFollowUpId === decisionFollowUpId) sameTurnStreamIndexes.push(i);
-    }
-    // Collect recent assistant streaming bubbles (our segmented view of this
-    // turn). Walk back until we hit a user message or non-assistant kind.
-    const recentStreamIndexes: number[] = [];
-    for (let i = ctx.messages.length - 1; i >= 0; i--) {
-      const m = ctx.messages[i];
-      if (replyBoundary(m) || m.role !== 'assistant') break;
-      if (m.kind === 'streaming' && m.threadId === msgThreadId && belongsToReply(m)) recentStreamIndexes.push(i);
-    }
-
-    const streamIndexes = sameTurnStreamIndexes.length ? sameTurnStreamIndexes : recentStreamIndexes.slice().reverse();
-    if (!terminalRunError && streamIndexes.length > 0 && (data?.standaloneReply !== true || sameTurnStreamIndexes.length > 0)) {
-      // The user has already seen the streaming segments. NEVER wipe them
-      // here — abort messages, error notices, and other status pings would
-      // erase the actual response content (this is the bug where hitting
-      // Stop blanked everything except thinking bubbles).
-      //
-      // Two cases:
-      //   1. Incoming content is the post-stream "full reply" dump (matches
-      //      the concatenated segments). Drop it — segments already cover it.
-      //   2. Incoming content is something else (status, error, abort,
-      //      separate follow-up). Let it through as a new bubble alongside
-      //      the segments.
-      const lastSegment = streamIndexes[streamIndexes.length - 1];
-      // A user-message boundary is the turn identity: its live segments can be
-      // reconciled even when separate provider calls used different stream IDs.
-      const lastStreamId = ctx.messages[lastSegment].replyStreamId;
-      const allowMultiStreamMerge = sameTurnStreamIndexes.length > 0 || streamIndexes.length === 1 ||
-        (lastStreamId !== undefined && streamIndexes.every(i => ctx.messages[i].replyStreamId === lastStreamId));
-      const segments = streamIndexes.map(i => ctx.messages[i].content);
-      const tail = reconcileStreamSegments(segments, finalContent, allowMultiStreamMerge);
-      if (tail !== undefined) {
-        if (tail !== ctx.messages[lastSegment].content) ctx.messages[lastSegment] = { ...ctx.messages[lastSegment], content: tail };
-        if (explicitReferences?.length) ctx.messages[lastSegment] = { ...ctx.messages[lastSegment], ...referenceUpdate };
-        // Close any open thinking bubble and swallow the duplicate dump.
-        for (let i = ctx.messages.length - 1; i >= 0; i--) {
-          const m = ctx.messages[i];
-          if (m.kind === 'thinking' && m.role === 'assistant' && !(m as any)._completed) {
-            (ctx.messages[i] as any)._completed = true;
-            break;
-          }
-        }
-        return;
-      }
-      // Different content — keep the segments, fall through and append the
-      // incoming message as a new bubble below them.
-    }
-
     // Mark any open thinking bubble as completed
     for (let i = ctx.messages.length - 1; i >= 0; i--) {
       const m = ctx.messages[i];
@@ -986,6 +1057,10 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     ...(agentReporting ? { agentReporting } : {}),
     ...(decisionFollowUpId ? { decisionFollowUpId } : {}),
     ...(replyAttribution ? { replyAttribution } : {}),
+    ...(role === 'assistant' && replyStreamId ? { replyStreamId } : {}),
+    ...(role === 'assistant' && replyVisibility?.runId ? { replyRunId: replyVisibility.runId } : {}),
+    ...(role === 'assistant' && replyVisibility ? { replyBoundaryId: replyVisibility.boundaryId } : {}),
+    ...(role === 'assistant' && (data?.replyDisposition === 'interim' || data?.replyDisposition === 'final') ? { replyDisposition: data.replyDisposition } : {}),
     ...referenceUpdate,
   };
 
@@ -1011,6 +1086,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     role: message.role, kind: message.kind, contentChars: message.content.length, content: message.content.slice(0, 120),
   });
   ctx.messages.push(message);
+  replyVisibility?.finalAdded(message);
 
   if (role === 'assistant') {
     ctx.registry.setLoading(agentId, false);

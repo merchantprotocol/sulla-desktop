@@ -45,6 +45,10 @@ export interface MessageBase {
   readonly kind:      MessageKind;
   readonly createdAt: number;
   readonly turnId?:   string;  // groups messages that belong to one logical turn
+  /** Shared backend run identity for related streamed segments and final replies. */
+  replyRunId?:        string;
+  /** True only while this interim stream row is safely suppressed by its final. */
+  transcriptHidden?:  boolean;
   /** For pinning/bookmarking */
   agentReporting?: 'brief' | 'standard';
   pinned?:            boolean;
