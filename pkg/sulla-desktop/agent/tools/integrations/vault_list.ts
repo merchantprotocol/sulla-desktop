@@ -50,9 +50,6 @@ export class VaultListWorker extends BaseTool {
         }
 
         const agents = this.websiteLoginMetadata.agentAllowListFrom(storedValues['agents']);
-        const websiteUrl = storedValues['website_url'];
-        const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
-        if (!origin) continue;
 
         const llmAccess = this.credentialAccess.levelFor({
           storedLevel: agents === null ? 'none' : storedValues['llm_access'],
@@ -64,12 +61,16 @@ export class VaultListWorker extends BaseTool {
           continue;
         }
 
-        visibleAccounts.push({
-          accountId: this.safeAccountIdFrom(acct),
-          name: acct.humanItem === true ? 'Saved login' : this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
-          origin,
-          siteIssue: this.websiteLoginMetadata.savedSiteIssue(websiteUrl) ?? undefined,
-        });
+        const origins = this.websiteLoginMetadata.originsFromMetadata(
+          acct.humanItem === true && storedValues.website_urls !== undefined
+            ? storedValues.website_urls
+            : [storedValues.website_url],
+        );
+        const accountId = this.safeAccountIdFrom(acct);
+        const name = acct.humanItem === true ? 'Saved login' : this.accountNameFrom(acct.label, acct.account_id, storedValues.username);
+        for (const origin of origins) {
+          visibleAccounts.push({ accountId, name, origin, siteIssue: this.websiteLoginMetadata.savedSiteIssue(origin) ?? undefined });
+        }
       }
 
       if (visibleAccounts.length === 0) {

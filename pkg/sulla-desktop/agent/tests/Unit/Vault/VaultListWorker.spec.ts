@@ -77,9 +77,18 @@ describe('VaultListWorker', () => {
         values: {
           llm_access: 'autofill',
           agents: JSON.stringify(['qa-agent']),
-          website_url: 'https://person:secret@login.example.test/sign-in?session=private',
+          website_url: 'https://login.example.test/sign-in?session=private',
           username,
           password,
+        },
+      },
+      {
+        accountId: 'userinfo-account',
+        label: 'Invalid userinfo rule',
+        values: {
+          llm_access: 'autofill',
+          agents: JSON.stringify(['qa-agent']),
+          website_url: 'https://person:secret@login.example.test/sign-in?session=private',
         },
       },
       {
@@ -117,6 +126,7 @@ describe('VaultListWorker', () => {
     expect(result.responseString).not.toContain(username);
     expect(result.responseString).not.toContain(password);
     expect(result.responseString).not.toContain('person:secret@login.example.test');
+    expect(result.responseString).not.toContain('Invalid userinfo rule');
     expect(result.responseString).not.toContain('full-login-user-marker');
     expect(result.responseString).not.toContain('full-login-password-marker');
     expect(result.responseString).not.toContain('backup-user@example.test');

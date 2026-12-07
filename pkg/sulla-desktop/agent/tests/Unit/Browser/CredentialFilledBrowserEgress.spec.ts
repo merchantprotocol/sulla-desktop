@@ -143,6 +143,7 @@ class SyntheticWebContents extends EventEmitter {
       const world = {
         document: this.document, location: this.currentUrl, getComputedStyle: this.window.getComputedStyle,
         Event: this.window.Event, InputEvent: this.window.Event, HTMLInputElement: this.window.HTMLInputElement,
+        crypto: this.window.crypto, atob: this.window.atob, TextDecoder, setTimeout,
       };
       context = createContext(Object.assign(world, { window: world }));
       this.isolatedContexts.set(worldId, context);

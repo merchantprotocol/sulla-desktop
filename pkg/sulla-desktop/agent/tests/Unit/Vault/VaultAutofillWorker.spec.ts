@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { runInNewContext } from 'node:vm';
 import { webcrypto } from 'node:crypto';
-import { TextDecoder } from 'node:util';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -24,6 +22,8 @@ import { CredentialCaptureGate } from '../../../../main/browserTabs/CredentialCa
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
 import { AgentWebsiteLoginTestFixtureBuilder } from '../../Support/Vault/AgentWebsiteLoginTestFixture';
+
+import { SyntheticLoginFillWorld } from '../../Support/Vault/SyntheticLoginFillWorld';
 
 interface LoginFixture {
   accountId: string;
@@ -94,50 +94,31 @@ class FakeTabViewManager {
   readonly filledFields = { username: '', password: '' };
   executeResult: unknown;
   private executionCount = 0;
-  private readonly pageWindow: Record<string, any>;
+  private readonly isolatedWorld: SyntheticLoginFillWorld;
 
   constructor(
     public targetUrl = 'https://login.example.test/sign-in',
     private readonly availableAssetId = 'tab-one',
     secureContext = true,
   ) {
-    const location = new URL(targetUrl);
-    this.pageWindow = {
-      // Plain-http pages are not secure contexts, so the page has no WebCrypto.
-      crypto: secureContext ? cachedWebsiteLoginPageCrypto.crypto : undefined,
-      atob: globalThis.atob,
-      location: {
-        origin: location.origin,
-        href: targetUrl,
-        protocol: location.protocol,
-        hostname: location.hostname,
-        port: location.port,
-      },
-      sullaBridge: {
-        detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
-        markCredentialField: () => true,
-        setValue: (handle: string, value: string) => {
-          if (handle === 'username') this.filledFields.username = value;
-          if (handle === 'password') this.filledFields.password = value;
-          return true;
-        },
-      },
-    };
+    this.isolatedWorld = new SyntheticLoginFillWorld(this.filledFields, targetUrl,
+      secureContext ? cachedWebsiteLoginPageCrypto.crypto : undefined);
   }
 
   /** BrowserTabViewManager.wakeView: this synthetic tab never sleeps. */
   wakeView(_tabId: string): void {}
 
-  getWebContents(tabId: string): { getURL: () => string } | null {
-    return tabId === this.availableAssetId ? { getURL: () => this.targetUrl } : null;
-  }
-
-  async executeJavaScript(tabId: string, script: string): Promise<unknown> {
-    this.scripts.push({ tabId, script });
-    this.executionCount++;
-    if (this.executeResult !== undefined && this.executionCount === 2) return this.executeResult;
-    const result = await runInNewContext(script, { window: this.pageWindow, TextDecoder, URL });
-    return result && typeof result === 'object' ? JSON.parse(JSON.stringify(result)) : result;
+  getWebContents(tabId: string) {
+    return tabId === this.availableAssetId ? {
+      getURL: () => this.targetUrl,
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, [{ code }]: Array<{ code: string }>) => {
+        this.scripts.push({ tabId, script: code });
+        this.executionCount++;
+        if (this.executeResult !== undefined && this.executionCount === 2) return this.executeResult;
+        const result = await this.isolatedWorld.run(code);
+        return result && typeof result === 'object' ? JSON.parse(JSON.stringify(result)) : result;
+      },
+    } : null;
   }
 }
 
@@ -450,7 +431,7 @@ describe('VaultAutofillWorker', () => {
   });
 
   // risk: credential egress through the page execution result
-  it('returns only booleans from the main-process handler even if executeJavaScript returns secrets', async() => {
+  it('returns only booleans from the main-process handler even if isolated execution returns secrets', async() => {
     const { tabs, service, broker } = createWorker({ executeResult: { username, password } });
     const handler = new WebsiteLoginAutofillHandler(
       () => service as any,

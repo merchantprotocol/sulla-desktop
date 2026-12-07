@@ -2,7 +2,7 @@
 // A8: a website login fills on a plain-http page of the same hostname. Plain-http
 // pages are not secure contexts (no WebCrypto), so the page-key exchange cannot run
 // there; main fills from the trusted side through an isolated world instead.
-import { runInNewContext } from 'node:vm';
+import { createContext, runInContext, runInNewContext, type Context } from 'node:vm';
 import { webcrypto } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 
@@ -84,10 +84,13 @@ class FakeLoginPage {
   readonly passwordInput: FakeInput;
   readonly pageWindow: Record<string, any>;
   navigateBeforeIsolatedRun: string | null = null;
+  isolatedCrypto: unknown;
   private url: URL;
+  private readonly isolatedWorlds = new Map<number, Context>();
 
   constructor(targetUrl: string, readonly tabId = 'tab-one') {
     this.url = new URL(targetUrl);
+    this.isolatedCrypto = this.isSecureContext() ? webcrypto : undefined;
     this.usernameInput = new FakeInput('email', 'email', 'login-email', this.form);
     this.passwordInput = new FakeInput('password', 'password', 'login-password', this.form);
     this.form.inputs.push(this.usernameInput, this.passwordInput);
@@ -108,7 +111,10 @@ class FakeLoginPage {
     };
   }
 
-  navigate(next: string): void { this.url = new URL(next); }
+  navigate(next: string): void {
+    this.url = new URL(next);
+    this.isolatedWorlds.clear();
+  }
 
   observeEvent(event: unknown, target: FakeInput): void {
     // What a page listener can read from the event object itself (not target.value).
@@ -125,13 +131,21 @@ class FakeLoginPage {
       executeJavaScriptInIsolatedWorld: async(worldId: number, scripts: Array<{ code: string }>) => {
         page.isolatedRuns.push({ worldId, code: scripts.map(script => script.code).join('\n') });
         if (page.navigateBeforeIsolatedRun) page.navigate(page.navigateBeforeIsolatedRun);
-        return runInNewContext(scripts[0].code, {
-          location: page.locationParts(),
-          document: { querySelectorAll: (selector: string) => page.form.querySelectorAll(selector), body: page.form },
-          HTMLInputElement: FakeInput,
-          Event: FakeEvent,
-          getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
-        });
+        let context = page.isolatedWorlds.get(worldId);
+        if (!context) {
+          const world = {
+            get location() { return page.locationParts(); },
+            get crypto() { return page.isolatedCrypto; },
+            atob: globalThis.atob, TextDecoder,
+            document: { querySelectorAll: (selector: string) => page.form.querySelectorAll(selector), body: page.form },
+            HTMLInputElement: FakeInput,
+            Event: FakeEvent,
+            getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
+          };
+          context = createContext(Object.assign(world, { window: world }));
+          page.isolatedWorlds.set(worldId, context);
+        }
+        return runInContext(scripts[0].code, context);
       },
     };
   }
@@ -603,7 +617,15 @@ describe('Website login fill on plain-http pages (A8)', () => {
       await new Promise(resolve => setTimeout(resolve, 200));
 
       expect(broker.requests).toHaveLength(1);
-      expect(page.isolatedRuns).toHaveLength(0);
+      // HTTPS generates and discards the key in the isolated world; it must not run a write.
+      if (targetUrl.startsWith('https:')) {
+        expect(page.isolatedRuns.map(run => run.worldId)).toEqual([7311, 7311]);
+        expect(page.isolatedRuns[0].code).toContain('exportKey');
+        expect(page.isolatedRuns[1].code).toMatch(/^delete window\[/);
+      } else {
+        expect(page.isolatedRuns).toHaveLength(0);
+      }
+      expect(page.mainWorldScripts).toEqual([]);
       expect(page.bridgeSetValueCalls).toEqual([]);
       expect(page.usernameInput.value).toBe('');
       expect(page.passwordInput.value).toBe('');
