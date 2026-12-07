@@ -8,7 +8,7 @@ import { TextDecoder } from 'node:util';
 import { MAX_CREDENTIAL_RESPONSE_FRAME_BYTES } from './LocalAuthorityLimits.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
-import { CredentialDeltaHoldback } from './CredentialDeltaHoldback.js';
+import { CredentialDeltaHoldback, type CredentialDeltaKind } from './CredentialDeltaHoldback.js';
 
 export type CredentialStreamFormat = 'json' | 'text' | 'ndjson' | 'event-stream';
 
@@ -36,7 +36,16 @@ export class CredentialStreamResponseGuard {
     else if (format === 'text' || this.variants.some(variant => /[\r\n]/.test(variant))) {
       this.matcher = new CredentialTextMatcher(secrets);
     }
-    if (format === 'event-stream') this.decodedDeltas = new CredentialDeltaHoldback(this.variants);
+    if (format === 'event-stream') {
+      const longestVariantBytes = Math.max(0, ...this.variants.map(variant => Buffer.byteLength(variant, 'utf8')));
+      // One response-wide budget counts held frames plus all three assembled-stream suffixes.
+      this.decodedDeltas = new CredentialDeltaHoldback(
+        this.variants,
+        maxFrameBytes + longestVariantBytes,
+        128,
+        checkName => this.unsupported('Credential-bearing decoded delta exceeded the pending inspection bound', checkName),
+      );
+    }
   }
 
   push(chunk: Buffer): Buffer[] {
@@ -139,8 +148,9 @@ export class CredentialStreamResponseGuard {
       const value = this.eventDataValue(line);
       if (value !== undefined) dataValues.push(value);
     }
-    const releasedDeltas: Buffer[] = [];
     let safeData: string | undefined;
+    let eventType = eventName ?? '';
+    let decodedDelta: { kind: CredentialDeltaKind; text: string } | undefined;
     if (dataValues.length) {
       const data = dataValues.join('\n');
       if (data === '[DONE]') safeData = data;
@@ -151,20 +161,16 @@ export class CredentialStreamResponseGuard {
         catch { /* The bounded structured validator below rejects malformed JSON. */ }
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const payload = parsed as Record<string, unknown>;
-          const eventType = eventName || (typeof payload.type === 'string' ? payload.type : '');
-          const index = typeof payload.index === 'number' && Number.isSafeInteger(payload.index) ? payload.index : undefined;
-          if (eventType === 'content_block_stop') releasedDeltas.push(...this.flushDecodedDeltas(index));
-          else if (eventType === 'message_stop') releasedDeltas.push(...this.flushDecodedDeltas());
-          if (eventType === 'content_block_delta' && index !== undefined && payload.delta && typeof payload.delta === 'object' && !Array.isArray(payload.delta)) {
-            const delta = payload.delta as Record<string, unknown>;
-            if (typeof delta.text === 'string' && this.decodedDeltas) {
-              delta.text = this.decodedDeltas.push(index, delta.text);
-              inspectedData = JSON.stringify(payload) ?? data;
-            }
-          }
+          eventType = typeof payload.type === 'string' ? payload.type : eventType;
+          decodedDelta = this.clientDecodedDelta(payload, eventType);
+          try {
+            if (decodedDelta) inspectedData = JSON.stringify(payload) ?? data;
+            safeData = BrokerCredentialFields.scrubJsonResponse(inspectedData, this.secrets, this.maxFrameBytes);
+          } catch { throw this.unsupported('Credential-bearing event JSON could not be inspected safely', 'event_json_inspection'); }
+        } else {
+          try { safeData = BrokerCredentialFields.scrubJsonResponse(inspectedData, this.secrets, this.maxFrameBytes); }
+          catch { throw this.unsupported('Credential-bearing event JSON could not be inspected safely', 'event_json_inspection'); }
         }
-        try { safeData = BrokerCredentialFields.scrubJsonResponse(inspectedData, this.secrets, this.maxFrameBytes); }
-        catch { throw this.unsupported('Credential-bearing event JSON could not be inspected safely', 'event_json_inspection'); }
       } else {
         if (BrokerCredentialFields.hasUnsupportedTextEncoding(data)) {
           throw this.unsupported('Credential-bearing event uses an unsupported text escape', 'unsupported_text_encoding');
@@ -189,18 +195,33 @@ export class CredentialStreamResponseGuard {
       }
     }
     const safeFrame = `${ safeLines.join('\n') }${ ending }`;
-    return [...releasedDeltas, ...this.emitFrame(safeFrame)];
+    if (Buffer.byteLength(safeFrame, 'utf8') > this.maxFrameBytes) {
+      throw this.unsupported('Credential-bearing event frame exceeded the inspection bound', 'event_frame_output_limit');
+    }
+    const currentFrame = Buffer.from(safeFrame, 'utf8');
+    const readyFrames = eventType === 'error' && this.decodedDeltas
+      ? [...this.decodedDeltas.flush(), currentFrame]
+      : this.decodedDeltas?.push(currentFrame, decodedDelta) ?? [currentFrame];
+    const output: Buffer[] = [];
+    for (const readyFrame of readyFrames) {
+      output.push(...this.emitFrame(readyFrame.toString('utf8')));
+    }
+    if (eventType === 'error') output.push(...this.flushMatcher());
+    return output;
   }
 
-  private flushDecodedDeltas(index?: number): Buffer[] {
+  private clientDecodedDelta(payload: Record<string, unknown>, eventType: string): { kind: CredentialDeltaKind; text: string } | undefined {
+    if (eventType !== 'content_block_delta' || !payload.delta || typeof payload.delta !== 'object' || Array.isArray(payload.delta)) return undefined;
+    const delta = payload.delta as Record<string, unknown>;
+    if (delta.type === 'text_delta' && typeof delta.text === 'string') return { kind: 'text', text: delta.text };
+    if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') return { kind: 'partial_json', text: delta.partial_json };
+    if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') return { kind: 'thinking', text: delta.thinking };
+    return undefined;
+  }
+
+  private flushDecodedDeltas(): Buffer[] {
     if (!this.decodedDeltas) return [];
-    return this.decodedDeltas.flush(index).flatMap(({ index: blockIndex, text }) => {
-      const payload = { type: 'content_block_delta', index: blockIndex, delta: { type: 'text_delta', text } };
-      let data: string;
-      try { data = BrokerCredentialFields.scrubJsonResponse(JSON.stringify(payload), this.secrets, this.maxFrameBytes); }
-      catch { throw this.unsupported('Credential-bearing event JSON could not be inspected safely', 'event_json_inspection'); }
-      return this.emitFrame(`event: content_block_delta\ndata: ${ data }\n\n`);
-    });
+    return this.decodedDeltas.flush().flatMap(frame => this.emitFrame(frame.toString('utf8')));
   }
 
   private eventDataValue(line: string): string | undefined {

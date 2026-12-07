@@ -131,6 +131,25 @@ function senderFor(port: number): { sender: BrokerStreamSender; host: LocalAutho
   };
 }
 
+function assembleClientDelta(output: readonly Buffer[], kind: 'text' | 'partial_json' | 'thinking' = 'text'): string {
+  const field = kind === 'text' ? 'text' : kind;
+  const deltaType = kind === 'text' ? 'text_delta' : kind === 'partial_json' ? 'input_json_delta' : 'thinking_delta';
+  const values: string[] = [];
+  for (const event of Buffer.concat([...output]).toString('utf8').split(/\r?\n\r?\n/).filter(Boolean)) {
+    const data = event.split(/\r?\n/)
+      .filter(line => line.startsWith('data:'))
+      .map(line => line.slice('data:'.length).replace(/^ /, ''))
+      .join('\n');
+    if (!data || data === '[DONE]') continue;
+    let payload: { type?: unknown; delta?: Record<string, unknown> };
+    try { payload = JSON.parse(data) as typeof payload; } catch { continue; }
+    if (payload.type === 'content_block_delta' && payload.delta?.type === deltaType && typeof payload.delta[field] === 'string') {
+      values.push(payload.delta[field] as string);
+    }
+  }
+  return values.join('');
+}
+
 describe('Vault credential response streaming', () => {
   it('settles invalid whole-body JSON inspection before sending response headers', async() => {
     const upstream = await listen((_request, response) => {
@@ -410,40 +429,95 @@ describe('Vault credential response streaming', () => {
   it.each([
     ['two deltas', ['synthetic-prefix-', '雪-credential-0123456789']],
     ['three deltas', ['synthetic-', 'prefix-雪-', 'credential-0123456789']],
-  ])('redacts one credential split across %s', (_name, pieces) => {
+  ])('rejects a credential split across %s without releasing its held bytes', (_name, pieces) => {
     const secret = 'synthetic-prefix-雪-credential-0123456789';
     const frame = (text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }) }\n\n`;
     const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
-    const output = pieces.flatMap(text => guard.push(Buffer.from(frame(text), 'utf8')));
-    output.push(...guard.finish());
-    const emitted = Buffer.concat(output).toString('utf8');
-    const deltas = emitted.split(/\r?\n\r?\n/).filter(Boolean).map(event => {
-      const data = event.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).replace(/^ /, '');
-      return data ? (JSON.parse(data) as { delta?: { text?: string } }).delta?.text ?? '' : '';
-    }).join('');
+    const output: Buffer[] = [];
+    let rejected = false;
+    for (const text of pieces) {
+      try { output.push(...guard.push(Buffer.from(frame(text), 'utf8'))); }
+      catch { rejected = true; break; }
+    }
 
-    expect(deltas).not.toContain(secret);
-    expect(deltas).toContain('[REDACTED]');
+    expect(rejected).toBe(true);
+    expect(assembleClientDelta(output)).not.toContain(secret);
   });
-  it('keeps credential holdback isolated by interleaved content block index', () => {
-    const secret = 'synthetic-prefix-雪-credential-0123456789';
+  it('preserves client-visible text order across interleaved benign blocks', () => {
+    const secret = 'Monday-potential-credential-0123456789';
     const frame = (index: number, text: string) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index, delta: { type: 'text_delta', text } }) }\n\n`;
     const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
     const output = [
-      frame(0, 'synthetic-prefix-'), frame(1, 'independent block'), frame(0, '雪-credential-0123456789'),
+      frame(0, 'Mon'),
+      `event: content_block_stop\ndata: ${ JSON.stringify({ type: 'content_block_stop', index: 0 }) }\n\n`,
+      frame(1, 'day is sunny.'),
     ].flatMap(value => guard.push(Buffer.from(value, 'utf8')));
     output.push(...guard.finish());
-    const assembled = new Map<number, string>();
-    for (const event of Buffer.concat(output).toString('utf8').split(/\r?\n\r?\n/).filter(Boolean)) {
-      const data = event.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).replace(/^ /, '');
-      if (!data) continue;
-      const payload = JSON.parse(data) as { index?: number; delta?: { text?: string } };
-      if (typeof payload.index === 'number') assembled.set(payload.index, `${ assembled.get(payload.index) ?? '' }${ payload.delta?.text ?? '' }`);
+
+    expect(assembleClientDelta(output)).toBe('Monday is sunny.');
+  });
+  it.each([
+    ['content block boundary', `event: content_block_stop\ndata: ${ JSON.stringify({ type: 'content_block_stop', index: 0 }) }\n\n`],
+    ['message boundary', `event: message_stop\ndata: ${ JSON.stringify({ type: 'message_stop' }) }\n\n`],
+  ])('detects client-assembled text credentials across a %s', (_boundary, boundary) => {
+    const secret = 'synthetic-prefix-credential-0123456789';
+    const frame = (text: string, index?: number) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', ...(index === undefined ? {} : { index }), delta: { type: 'text_delta', text } }) }\n\n`;
+    const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
+    const output = [...guard.push(Buffer.from(frame('synthetic-prefix-'), 'utf8'))];
+    output.push(...guard.push(Buffer.from(boundary, 'utf8')));
+
+    expect(() => guard.push(Buffer.from(frame('credential-0123456789', 4), 'utf8'))).toThrow();
+    expect(assembleClientDelta(output)).not.toContain(secret);
+  });
+  it.each([
+    ['partial_json', { type: 'input_json_delta', partial_json: 'synthetic-prefix-' }, { type: 'input_json_delta', partial_json: 'credential-0123456789' }],
+    ['thinking', { type: 'thinking_delta', thinking: 'synthetic-prefix-' }, { type: 'thinking_delta', thinking: 'credential-0123456789' }],
+  ] as const)('detects credentials split across client-assembled %s deltas', (kind, firstDelta, secondDelta) => {
+    const secret = 'synthetic-prefix-credential-0123456789';
+    const frame = (delta: object, index: number) => `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', index, delta }) }\n\n`;
+    const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
+    const output = [...guard.push(Buffer.from(frame(firstDelta, 0), 'utf8'))];
+
+    expect(() => guard.push(Buffer.from(frame(secondDelta, 1), 'utf8'))).toThrow();
+    expect(assembleClientDelta(output, kind)).not.toContain(secret);
+  });
+  it('accepts a client-visible text delta with no index', () => {
+    const guard = new CredentialStreamResponseGuard(['synthetic-credential-0123456789'], 'event-stream', 4096);
+    const frame = `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'index-free text' } }) }\n\n`;
+
+    expect(assembleClientDelta(guard.push(Buffer.from(frame, 'utf8')))).toBe('index-free text');
+  });
+  it('classifies a decoded delta by payload type before the SSE event name', () => {
+    const secret = 'synthetic-prefix-credential-0123456789';
+    const frame = (text: string) => `event: message_stop\ndata: ${ JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text } }) }\n\n`;
+    const guard = new CredentialStreamResponseGuard([secret], 'event-stream', 4096);
+    const output = [...guard.push(Buffer.from(frame('synthetic-prefix-'), 'utf8'))];
+
+    expect(() => guard.push(Buffer.from(frame('credential-0123456789'), 'utf8'))).toThrow();
+    expect(assembleClientDelta(output)).not.toContain(secret);
+  });
+  it('flushes pending benign text before a provider error event', () => {
+    const prefix = 'synthetic-prefix-';
+    const guard = new CredentialStreamResponseGuard(['synthetic-prefix-credential-0123456789'], 'event-stream', 4096);
+    const delta = `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: prefix } }) }\n\n`;
+    const providerError = `event: error\ndata: ${ JSON.stringify({ type: 'error', error: { message: 'synthetic provider failure' } }) }\n\n`;
+    const output = [...guard.push(Buffer.from(delta, 'utf8')), ...guard.push(Buffer.from(providerError, 'utf8'))];
+    const emitted = Buffer.concat(output).toString('utf8');
+
+    expect(assembleClientDelta(output)).toBe(prefix);
+    expect(emitted.indexOf('event: content_block_delta')).toBeLessThan(emitted.indexOf('event: error'));
+  });
+  it('fails closed when aggregate decoded-delta pending bytes exceed the budget', () => {
+    const guard = new CredentialStreamResponseGuard(['synthetic-credential-0123456789'], 'event-stream', 4096, 256);
+    const prefix = `event: content_block_delta\ndata: ${ JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'synthetic-' } }) }\n\n`;
+    guard.push(Buffer.from(prefix, 'utf8'));
+    let failure: unknown;
+    for (let index = 0; index < 100 && !failure; index++) {
+      try { guard.push(Buffer.from(': ping\n\n', 'utf8')); }
+      catch (error) { failure = error; }
     }
 
-    expect(assembled.get(0)).not.toContain(secret);
-    expect(assembled.get(0)).toContain('[REDACTED]');
-    expect(assembled.get(1)).toBe('independent block');
+    expect(failure).toMatchObject({ reason: 'response_uninspectable', checkName: 'decoded_delta_pending_bytes' });
   });
   it('preserves text without a credential candidate across decoded deltas', () => {
     const pieces = ['ordinary ', 'synthetic-prefix-', ' not-a-credential ', 'continues'];
