@@ -8,7 +8,7 @@ import { DecisionExpirySweeper } from '@pkg/agent/services/DecisionExpirySweeper
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import { toolRegistry } from '@pkg/agent/tools';
 import { toolRuntime } from '@pkg/agent/tools/toolRuntime';
-import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
+import { agentWindowFromSender, isDesktopUiFrame } from '@pkg/window/agentWindowTrust';
 import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 import { TeamsAgentDraftError, TeamsAgentDraftWriter } from './TeamsAgentDraftWriter';
 import { TeamsDraftWriteFlow } from './TeamsDraftWriteFlow';
@@ -77,8 +77,8 @@ export function initSullaApprovalEvents(): void {
   toolRuntime.start();
   new DecisionExpirySweeper(decisionService, undefined, (message, error) => console.error(message, error)).start();
   const trusted = (event: Electron.IpcMainInvokeEvent) => {
-    if (!BrowserWindow.fromWebContents(event.sender) || event.senderFrame !== event.sender.mainFrame ||
-        !/^(file:|app:)/.test(event.senderFrame?.url || '')) throw new Error('Only the Desktop application can decide.');
+    // Chat tabs live in WebContentsViews, which BrowserWindow.fromWebContents does not resolve.
+    if (!isDesktopUiFrame(event.sender, event.senderFrame)) throw new Error('Only the Desktop application can decide.');
   };
   ipcMainProxy.handle('decisions:list', async(event) => { trusted(event); return decisionService.list(); });
   ipcMainProxy.handle('decisions:conversation', async(event, conversationId, before) => { trusted(event); return decisionService.listForConversation(conversationId, before); });
