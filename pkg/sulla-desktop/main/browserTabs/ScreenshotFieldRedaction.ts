@@ -9,7 +9,16 @@ export interface ScreenshotFieldRedactionLogger {
 
 /** Owns native CSS handles used to mask form fields during agent screenshots. */
 export class ScreenshotFieldRedaction {
-  private readonly failedRemovals = new WeakMap<WebContents, string[]>();
+  /** Hide glyph fill, stroke, shadow and caret; stop transitions so an old visible value can't still be painting. */
+  private static readonly maskDeclarations = 'color: transparent !important; -webkit-text-fill-color: transparent !important; ' +
+    '-webkit-text-stroke: 0 !important; text-shadow: none !important; caret-color: transparent !important; ' +
+    'transition: none !important; animation: none !important;';
+
+  /** Three ID-level :not()s let this author-origin sheet outrank page author rules, including !important ones. */
+  private static readonly specificityBoost = ':not(#sulla-field-redaction):not(#sulla-field-redaction):not(#sulla-field-redaction)';
+
+  /** Keys whose removal hasn't been confirmed yet (rejected, or still pending past the cleanup bound). */
+  private readonly pendingRemovals = new WeakMap<WebContents, string[]>();
 
   constructor(private readonly logger: ScreenshotFieldRedactionLogger) {}
 
@@ -18,25 +27,29 @@ export class ScreenshotFieldRedaction {
     let removalRequested = false;
 
     const removeKey = async(key: string): Promise<void> => {
+      // Record first: if removal never settles, the capture's cleanup bound
+      // gives up on this promise and the next capture must still retry it.
+      this.rememberPendingRemoval(webContents, key);
       try {
         await webContents.removeInsertedCSS(key);
-        this.forgetFailedRemoval(webContents, key);
+        this.forgetPendingRemoval(webContents, key);
       } catch (error) {
-        this.rememberFailedRemoval(webContents, key);
         this.logger.warn('Browser screenshot field redaction CSS could not be removed; it will be retried on the next capture.', error);
       }
     };
 
     return {
       apply: async() => {
-        await this.retryFailedRemovals(webContents);
-        const selector = isCredentialFilledDocument()
+        await this.retryPendingRemovals(webContents);
+        const fields = isCredentialFilledDocument()
           ? 'input, textarea, select'
           : 'input[type="password"], input[data-sulla-password-field]';
-        const css = `${ selector } { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; caret-color: transparent !important; }`;
+        const css = `:is(${ fields })${ ScreenshotFieldRedaction.specificityBoost } { ${ ScreenshotFieldRedaction.maskDeclarations } }`;
 
         try {
-          const key = await webContents.insertCSS(css, { cssOrigin: 'user' });
+          // Author origin on purpose: Electron 40's removeInsertedCSS() only
+          // removes author sheets, so a user-origin mask would never come off.
+          const key = await webContents.insertCSS(css, { cssOrigin: 'author' });
           insertedCssKey = key;
           // apply() can finish after its capture deadline. If cleanup already
           // ran while insertCSS was pending, remove the late-installed handle.
@@ -58,28 +71,28 @@ export class ScreenshotFieldRedaction {
     };
   }
 
-  private async retryFailedRemovals(webContents: WebContents): Promise<void> {
-    for (const key of [...(this.failedRemovals.get(webContents) ?? [])]) {
+  private async retryPendingRemovals(webContents: WebContents): Promise<void> {
+    for (const key of [...(this.pendingRemovals.get(webContents) ?? [])]) {
       try {
         await webContents.removeInsertedCSS(key);
-        this.forgetFailedRemoval(webContents, key);
+        this.forgetPendingRemoval(webContents, key);
       } catch (error) {
         this.logger.warn('Browser screenshot field redaction CSS could not be removed; it will be retried on the next capture.', error);
       }
     }
   }
 
-  private rememberFailedRemoval(webContents: WebContents, key: string): void {
-    const pending = this.failedRemovals.get(webContents) ?? [];
+  private rememberPendingRemoval(webContents: WebContents, key: string): void {
+    const pending = this.pendingRemovals.get(webContents) ?? [];
     if (!pending.includes(key)) pending.push(key);
-    this.failedRemovals.set(webContents, pending);
+    this.pendingRemovals.set(webContents, pending);
   }
 
-  private forgetFailedRemoval(webContents: WebContents, key: string): void {
-    const pending = this.failedRemovals.get(webContents);
+  private forgetPendingRemoval(webContents: WebContents, key: string): void {
+    const pending = this.pendingRemovals.get(webContents);
     if (!pending) return;
     const remaining = pending.filter(pendingKey => pendingKey !== key);
-    if (remaining.length > 0) this.failedRemovals.set(webContents, remaining);
-    else this.failedRemovals.delete(webContents);
+    if (remaining.length > 0) this.pendingRemovals.set(webContents, remaining);
+    else this.pendingRemovals.delete(webContents);
   }
 }

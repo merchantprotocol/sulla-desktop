@@ -869,7 +869,7 @@ class ScreenshotDebugger extends EventEmitter {
       }
       this.insertedCssAtCapture.push(Array.from(this.contents.insertedCss, ([key, css]) => ({ key, css })));
       this.fieldSelectorsAtCapture.push([
-        ...Array.from(this.contents.insertedCss.values(), css => css.startsWith('input, textarea, select')
+        ...Array.from(this.contents.insertedCss.values(), css => css.includes('textarea')
           ? 'input, textarea, select'
           : 'input[type="password"], input[data-sulla-password-field]'),
       ]);
@@ -881,10 +881,12 @@ class ScreenshotDebugger extends EventEmitter {
 
 class ScreenshotWebContents extends EventEmitter {
   readonly insertedCss = new Map<string, string>();
+  private readonly insertedCssOrigins = new Map<string, 'author' | 'user'>();
   readonly debugger = new ScreenshotDebugger(this);
   neverResolveCssInsertion = false;
   rejectNextCssInsertion = false;
   rejectNextCssRemoval = false;
+  neverResolveNextCssRemoval = false;
   private nextCssKey = 0;
 
   isDestroyed(): boolean { return false }
@@ -897,6 +899,7 @@ class ScreenshotWebContents extends EventEmitter {
     }
     const key = `inserted-css-${ ++this.nextCssKey }`;
     this.insertedCss.set(key, css);
+    this.insertedCssOrigins.set(key, _options?.cssOrigin ?? 'author');
     return Promise.resolve(key);
   });
 
@@ -905,7 +908,13 @@ class ScreenshotWebContents extends EventEmitter {
       this.rejectNextCssRemoval = false;
       return Promise.reject(new Error('synthetic removeInsertedCSS failure'));
     }
-    this.insertedCss.delete(key);
+    if (this.neverResolveNextCssRemoval) {
+      this.neverResolveNextCssRemoval = false;
+      return new Promise<void>(() => {});
+    }
+    // Electron 40 removes with Chromium's default author origin only: a
+    // user-origin sheet stays installed and the call still resolves.
+    if ((this.insertedCssOrigins.get(key) ?? 'author') === 'author') this.insertedCss.delete(key);
     return Promise.resolve();
   });
 
@@ -955,7 +964,7 @@ describe('agent screenshot field redaction', () => {
     const keys = contents.debugger.insertedCssAtCapture.flat().map(style => style.key);
     expect(new Set(keys).size).toBe(3);
     expect(contents.insertCSS.mock.calls.map(([, options]) => options)).toEqual([
-      { cssOrigin: 'user' }, { cssOrigin: 'user' }, { cssOrigin: 'user' },
+      { cssOrigin: 'author' }, { cssOrigin: 'author' }, { cssOrigin: 'author' },
     ]);
     expect(contents.insertedCss.size).toBe(0);
   });
@@ -1090,5 +1099,28 @@ describe('agent screenshot field redaction', () => {
     expect(contents.debugger.insertedCssAtCapture[0].some(style => style.key === firstKey)).toBe(true);
     expect(contents.debugger.insertedCssAtCapture[1].some(style => style.key === firstKey)).toBe(false);
     expect(logger.warn).toHaveBeenCalledOnce();
+  });
+
+  it('retries a removal that never settles on the next capture', async() => {
+    vi.useFakeTimers();
+    try {
+      const contents = new ScreenshotWebContents();
+      contents.neverResolveNextCssRemoval = true;
+      const { chrome } = createHiddenScreenshotService(contents);
+
+      const first = chrome.captureHiddenTabScreenshot('hidden-screenshot-test').catch(error => error);
+      await vi.advanceTimersByTimeAsync(1_001);
+      await first;
+      const firstKey = contents.debugger.insertedCssAtCapture[0]?.[0]?.key;
+      expect(firstKey).toBeDefined();
+      expect(contents.insertedCss.has(firstKey!)).toBe(true);
+
+      await chrome.captureHiddenTabScreenshot('hidden-screenshot-test');
+
+      expect(contents.removeInsertedCSS.mock.calls.filter(([key]) => key === firstKey)).toHaveLength(2);
+      expect(contents.insertedCss.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
