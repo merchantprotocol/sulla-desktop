@@ -164,7 +164,6 @@ export function clerkFailure(error: unknown): ClerkError {
     if (error.code === 'vault_locked') return new ClerkError(423, 'Unlock the Vault to use Clerk.');
     if (error.code === 'invalid_operation' && error.status === 400) return new ClerkError(400, error.message.replace(/sk_(?:live|test)_[A-Za-z0-9_-]+/g, '[REDACTED]'));
     if (error.code === 'invalid_operation' && error.status === 409) return new ClerkError(409, 'Clerk settings changed. Start a new request.');
-    if (error.code === 'clerk_agent_not_allowed') return new ClerkError(403, error.message);
     if (error.code === 'clerk_write_outcome_unknown') return new ClerkError(502, error.message);
     if (error.code === 'policy_denied') return new ClerkError(403, 'Clerk authorization was denied, expired, or the connection changed. Nothing further was sent.');
     if (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout') {
