@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { DecisionAnswerOriginPolicy } from './DecisionAnswerOriginPolicy';
 
 export interface DecisionQueryClient {
   query<T>(sql: string, params?: unknown[]): Promise<T[]>;
@@ -12,10 +13,14 @@ export interface DecisionQueryClient {
 
 /** Persists decision answers and their durable chat transcript/mailbox effects through one query client. */
 export class DecisionAnswerRepository {
-  constructor(private readonly client: DecisionQueryClient) {}
+  constructor(
+    private readonly client: DecisionQueryClient,
+    private readonly originPolicy = new DecisionAnswerOriginPolicy(client),
+  ) {}
 
   /** The answer, exact-thread transcript entry, and durable inbox message commit together. */
-  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string, options: { retainOnly?: boolean } = {}): Promise<DecisionRecord | undefined> {
+  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
+    options: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null } = {}): Promise<DecisionRecord | undefined> {
     const messageId = `decision-answer:${ record.id }`;
     const transcriptMessageId = `user_${ messageId }`;
     const transcriptRowId = `${ record.conversationId }:${ transcriptMessageId }`;
@@ -34,29 +39,28 @@ export class DecisionAnswerRepository {
     const humanExpectedHolder = actor.kind === 'human' && record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent'
       ? record.route.holderIndex : null;
     const humanExpectedThread = humanExpectedHolder === null ? '' : record.route?.chain[humanExpectedHolder]?.threadId ?? '';
+    const verifiedOrigin = options.originHeaderId
+      ? { id: options.originHeaderId, agentId: options.originAgentId ?? null }
+      : await this.originPolicy.find(record, { actorKind: actor.kind, allowHiddenPlaceholder: humanAnswer && options.retainOnly === true });
+    if (!verifiedOrigin?.id) return undefined;
+    const originAgentId = options.originHeaderId ? options.originAgentId ?? null : verifiedOrigin.agentId;
+    const originPredicate = this.originPolicy.predicate('origin', 'decision', {
+      conversationId: '$2',
+      mayUseHiddenPlaceholder: `($10::text='human' AND $14::text='unavailable')`,
+    });
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH eligible_origin AS MATERIALIZED (
       SELECT origin.id,origin.agent_id
-      FROM conversation_history origin
-      WHERE origin.type IN ('chat','graph') AND (origin.id=$2 OR origin.thread_id=$2) AND origin.deleted_at IS NULL
-        AND (NOT COALESCE(origin.hidden,FALSE) OR (
-          origin.hidden=TRUE AND origin.source='thread-placeholder' AND origin.id=$2 AND origin.thread_id=$2
-          AND $10::text='human' AND $14::text='unavailable'
-          AND EXISTS (SELECT 1 FROM human_decisions custody
-            WHERE custody.id=$1 AND custody.record->>'conversationId'=$2
-              AND NULLIF(custody.record#>>'{payload,askerJobId}','') IS NOT NULL
-              AND custody.record#>>'{payload,askerTaskIndex}' ~ '^[0-9]+$'
-              AND (custody.record#>>'{requestedBy,jobId}' IS NULL OR custody.record#>>'{requestedBy,jobId}'=custody.record#>>'{payload,askerJobId}')
-              AND (custody.record#>>'{requestedBy,taskIndex}' IS NULL OR custody.record#>>'{requestedBy,taskIndex}'=custody.record#>>'{payload,askerTaskIndex}'))
-        ))
-      ORDER BY (NOT COALESCE(origin.hidden,FALSE)) DESC,(origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
-        origin.last_active_at DESC NULLS LAST
-      LIMIT 1
+      FROM human_decisions decision
+      JOIN conversation_history origin ON TRUE
+      WHERE decision.id=$1 AND decision.record->>'conversationId'=$2
+        AND origin.id=$19 AND origin.agent_id IS NOT DISTINCT FROM $20::text
+        AND ${ originPredicate }
     ), chosen AS (
       UPDATE human_decisions SET status='answered',record=record || jsonb_build_object('status','answered','attention','answered','answerDelivery',$14::text,'answers',$3::jsonb,'answerAttempt',$7::text,'answeredBy',$8::jsonb) ||
         CASE WHEN record ? 'route' THEN jsonb_build_object('route', CASE WHEN status='answered' THEN record->'route' ELSE
           COALESCE(record->'route','{}'::jsonb) || jsonb_build_object('history', COALESCE(record#>'{route,history}','[]'::jsonb) || $12::jsonb) END) ELSE '{}'::jsonb END, updated_at=NOW()
       WHERE id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2
-        AND ($10::text<>'human' OR EXISTS (SELECT 1 FROM eligible_origin))
+        AND EXISTS (SELECT 1 FROM eligible_origin)
         AND (status='expired' OR (status IN ('pending','deferred') AND ($10::text='human' OR record#>>'{payload,answerRoute}'='inbox'))
           OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$8::jsonb AND record->'answers'=$3::jsonb)
           -- One human retry of an answered row whose delivery was recovered as interrupted; this update moves
@@ -72,16 +76,7 @@ export class DecisionAnswerRepository {
     ), queued AS (
       INSERT INTO agent_inbox_messages(message_id,receiver_channel,receiver_thread_id,sender,kind,body,ids,receiver_agent_id,delivered_at)
       SELECT $4,record->>'channel',$2,$9,$10,$5,$6::jsonb,
-        CASE WHEN $10::text='human' THEN COALESCE(
-          NULLIF((SELECT agent_id FROM eligible_origin),''),
-          (SELECT receiver_origin.agent_id FROM conversation_history receiver_origin
-            WHERE receiver_origin.type IN ('chat','graph') AND (receiver_origin.id=$2 OR receiver_origin.thread_id=$2)
-              AND receiver_origin.deleted_at IS NULL AND NOT COALESCE(receiver_origin.hidden,FALSE)
-              AND NULLIF(receiver_origin.agent_id,'') IS NOT NULL
-            ORDER BY (receiver_origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
-              receiver_origin.last_active_at DESC NULLS LAST,receiver_origin.id DESC LIMIT 1))
-          ELSE (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
-            ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1) END,
+        (SELECT NULLIF(agent_id,'') FROM eligible_origin),
         CASE WHEN $14='unavailable' THEN NOW() ELSE NULL END
       FROM chosen
       ON CONFLICT(message_id) DO UPDATE SET sender=EXCLUDED.sender,kind=EXCLUDED.kind,body=EXCLUDED.body,ids=EXCLUDED.ids,receiver_agent_id=EXCLUDED.receiver_agent_id,delivered_at=EXCLUDED.delivered_at,lease_owner=NULL,lease_expires_at=NULL RETURNING message_id
@@ -103,7 +98,7 @@ export class DecisionAnswerRepository {
     ) SELECT chosen.record FROM chosen
       CROSS JOIN (SELECT count(*) FROM queued) queuedReceipt
       LEFT JOIN (SELECT count(*) FROM transcript) transcriptReceipt ON TRUE
-      LEFT JOIN (SELECT count(*) FROM refreshed) headerReceipt ON TRUE`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', delivery, transcriptRowId, transcriptMessageId, humanExpectedHolder, humanExpectedThread]);
+      LEFT JOIN (SELECT count(*) FROM refreshed) headerReceipt ON TRUE`, [record.id, record.conversationId, JSON.stringify(answers), messageId, body, JSON.stringify({ messageId, threadId: record.conversationId, answerAttempt: attempt, decisionDelivery }), attempt, JSON.stringify(actor), humanAnswer ? 'you' : 'system:decision', humanAnswer ? 'human' : 'decision', expectedHolder, JSON.stringify(history), actor.kind === 'agent' ? actor.threadId : '', delivery, transcriptRowId, transcriptMessageId, humanExpectedHolder, humanExpectedThread, verifiedOrigin.id, originAgentId]);
     return rows[0]?.record;
   }
 

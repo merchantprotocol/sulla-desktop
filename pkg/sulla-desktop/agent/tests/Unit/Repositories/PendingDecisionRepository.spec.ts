@@ -47,6 +47,23 @@ describe('PendingDecisionRepository', () => {
     expect(params).toEqual(['child-thread']);
   });
 
+  it('preflights graph origins only through the persisted asker task and returns the exact header', async() => {
+    // risk: authorization — a graph history row must be tied to the decision's exact delegated task before it can receive an answer.
+    const record = { id: 'delegated-question', conversationId: 'graph-thread', kind: 'question',
+      answeredBy: { kind: 'human' } } as any;
+    const client = new DecisionQueryFixture(async() => [{ id: 'graph-thread', agentId: 'asker-agent', type: 'graph' }]);
+    const repository = new PendingDecisionRepository(client);
+
+    await expect(repository.findConversation(record, { actorKind: 'human' })).resolves.toEqual({ id: 'graph-thread', agentId: 'asker-agent', type: 'graph' });
+    const [sql, params] = client.spy.mock.calls[0];
+    expect(sql).toContain("origin.type='graph'");
+    expect(sql).toContain("asker_task.thread_id=decision.record->>'conversationId'");
+    expect(sql).toContain("asker_task.task_index::text=decision.record#>>'{payload,askerTaskIndex}'");
+    expect(sql).toContain('asker_task.agent_id=origin.agent_id');
+    expect(sql).toContain("decision.record#>>'{requestedBy,jobId}'");
+    expect(params).toEqual(['delegated-question', 'graph-thread', 'human', false]);
+  });
+
   it('reuses the pending Decide approval for a Files publish request', async() => {
     // risk: irreversible side effects — retrying publication must not create duplicate human approvals.
     const record = { id:'decision-1', kind:'approval', status:'pending' } as any;
@@ -117,7 +134,7 @@ describe('PendingDecisionRepository', () => {
     const record = { id: 'question-agent-answer', conversationId: 'chat', channel: 'sulla-desktop', kind: 'question', status: 'pending', answeredBy: { kind: 'agent', agentId: 'coding-manager', label: 'Coding Manager' } } as any;
     const client = new DecisionQueryFixture(async() => [{ record }]);
     const repository = new PendingDecisionRepository(client);
-    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], '[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');
+    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], '[Decision answered by Coding Manager]\nPick a color\nColor?: Blue', { originHeaderId: 'chat', originAgentId: 'worker' });
     const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("SELECT $4,record->>'channel',$2,$9,$10");
     expect(params?.[8]).toBe('system:decision');
@@ -133,7 +150,7 @@ describe('PendingDecisionRepository', () => {
       answeredBy: { kind: 'agent', threadId: 'parent-thread' } } as any;
     const client = new DecisionQueryFixture(async() => []);
     const repository = new PendingDecisionRepository(client);
-    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], 'Parent answer');
+    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], 'Parent answer', { originHeaderId: 'chat', originAgentId: 'worker' });
     await repository.recordJobAnswer(record, [{ question: 'Color?', selected: ['Blue'] }]);
 
     expect(client.spy).toHaveBeenCalledTimes(2);
@@ -149,56 +166,11 @@ describe('PendingDecisionRepository', () => {
     // risk: data accuracy — the retry CAS matches only an active, interrupted, answered row and the same update closes it.
     const client = new DecisionQueryFixture(async() => []);
     await new PendingDecisionRepository(client).queueLateAnswer({ id: 'd', conversationId: 'c', status: 'answered', answeredBy: { kind: 'human' } } as any,
-      [{ question: 'Q', selected: ['A'] }], 'retry');
+      [{ question: 'Q', selected: ['A'] }], 'retry', { originHeaderId: 'chat', originAgentId: 'worker' });
     const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'");
     expect(sql).toContain("jsonb_build_object('status','answered','attention','answered','answerDelivery',$14::text");
     expect(params?.[13]).toBe('queued');
-  });
-
-  it('delivers a human option-plus-note answer for a live delegated graph question', async() => {
-    // risk: user communication — a graph-origin inbox question must commit the selected option and note once, not report "This request changed".
-    const record: DecisionRecord = {
-      id: 'graph-question', conversationId: 'graph-thread', channel: 'sulla-desktop', title: 'Pick a color',
-      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: 10_000,
-      payload: { answerRoute: 'inbox', askerJobId: 'graph-job', askerTaskIndex: '0' },
-      questions: [{ question: 'Color?', options: [{ label: 'Blue' }] }],
-    };
-    const answers = [{ question: 'Color?', selected: ['Blue (after the smoke test)'] }];
-    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const, answers };
-    const saved = { ...record, status: 'answered' as const, attention: 'answered' as const,
-      answerDelivery: 'queued' as const, answeredBy: { kind: 'human' as const }, answers };
-    const client = new DecisionQueryFixture(async(sql) => {
-      if (sql.includes('FROM agent_job_tasks')) {
-        return [{ jobId: 'graph-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'graph-thread' }];
-      }
-      if (sql.includes('WITH eligible_origin AS MATERIALIZED')) {
-        // Represents one visible conversation_history row of type=graph; the query admits it only when explicitly allowed.
-        return /origin\.type\s+IN\s*\(\s*'chat'\s*,\s*'graph'\s*\)/.test(sql) ? [{ record: saved }] : [];
-      }
-      return [];
-    });
-    const repository = new PendingDecisionRepository(client);
-    const sender = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(repository, { find: vi.fn(async() => ({ id: record.conversationId })) }, sender);
-
-    await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, response)).resolves.toEqual({
-      settled: true, conversationId: record.conversationId, late: true,
-    });
-
-    expect(client.spy).toHaveBeenCalledTimes(2);
-    const [sql, params] = client.spy.mock.calls[1];
-    expect(sql).toMatch(/origin\.type IN \('chat',\s*'graph'\)/);
-    expect(sql).toMatch(/receiver_origin\.type IN \('chat',\s*'graph'\)/);
-    expect(sql).toContain("id=$1 AND record->>'kind'='question' AND record->>'conversationId'=$2");
-    expect(sql).toContain("status IN ('pending','deferred') AND ($10::text='human' OR record#>>'{payload,answerRoute}'='inbox')");
-    expect(sql).toContain("COALESCE(record#>>'{payload,lateAnswerDelivered}','false') <> 'true'");
-    expect(params?.[2]).toBe(JSON.stringify(answers));
-    expect(params?.[4]).toContain('Answer: Blue (after the smoke test)');
-    expect(JSON.parse(String(params?.[7]))).toEqual({ kind: 'human' });
-    expect(params?.[8]).toBe('you');
-    expect(params?.[9]).toBe('human');
-    expect(sender.send).toHaveBeenCalledExactlyOnceWith(record.channel, expect.objectContaining({ type: 'decision_answer_queued' }));
   });
 
   it('marks a successfully sent delegated answer delivered only while queued', async() => {
@@ -332,6 +304,8 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     };
     await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
       [record.id, 'human-override-session', record.status, JSON.stringify(record)]);
+    await database.query('INSERT INTO conversation_history (id,thread_id,agent_id,type) VALUES ($1,$1,$2,$3)',
+      [record.conversationId, 'chat-owner', 'chat']);
     const answers = [{ question: 'Which?', selected: ['A'] }];
     const history = [{ threadId: 'root-thread', agentId: 'human', action: 'answered' as const, at: 2 }];
 
@@ -363,24 +337,22 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     const record: DecisionRecord = {
       id, conversationId, channel: 'sulla-desktop', title: 'Pick a color?', kind: 'question', status: 'pending', attention: 'active',
       createdAt: 1, expiresAt: 1_000_000, payload: { answerRoute: 'inbox', askerJobId: jobId, askerTaskIndex: '0' },
+      requestedBy: { jobId, taskIndex: 0 },
       questions: [{ question: 'Color?', options: [{ label: 'Blue' }] }],
     };
     const response = { id, conversationId, action: 'answered' as const,
       answers: [{ question: 'Color?', selected: ['Blue (after the smoke test)'] }] };
-    const task = { jobId, taskIndex: 0, jobStatus: 'running', taskStatus: 'parked' };
-    const decisions = {
-      queueLateAnswer: (...args: Parameters<typeof repository.queueLateAnswer>) => repository.queueLateAnswer(...args),
-      findById: (decisionId: string) => repository.findById(decisionId),
-      taskForThread: async() => task,
-      markQuestionAnswerUnavailable: (decisionId: string, attempt?: string, threadId?: string) => repository.markQuestionAnswerUnavailable(decisionId, attempt, threadId),
-      markQuestionAnswerDelivered: (decisionId: string) => repository.markQuestionAnswerDelivered(decisionId),
-      markJobAnswerDelivered: (decisionId: string) => repository.markJobAnswerDelivered(decisionId),
-    };
     const sender = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(decisions as any,
-      { find: vi.fn(async() => ({ id: conversationId })) }, sender);
+    const jobMessages = { send: vi.fn(async() => true) };
+    const handler = new LateDecisionAnswerHandler(repository,
+      { find: (decision, options) => repository.findConversation(decision, options) }, sender, jobMessages);
 
     try {
+      await jobs.insertJob({
+        jobId, status: 'running', createdAt: Date.now(), finishedAt: null, taskCount: 1, results: [],
+        visibility: 'hidden', parentChannel: record.channel, parentThreadId: `${ conversationId }-parent`,
+        tasks: [{ agentId: 'graph-worker', label: 'graph worker', prompt: 'test', status: 'parked', threadId: conversationId, spawnMode: 'async' }],
+      } as any);
       await database.query('INSERT INTO conversation_history (id, thread_id, agent_id, type) VALUES ($1, $1, $2, $3)',
         [conversationId, 'graph-worker', 'graph']);
       await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)',
@@ -400,15 +372,17 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       expect(transcript[0]).toMatchObject({ role: 'user' });
       expect(transcript[0].content).toContain('Answer: Blue (after the smoke test)');
       const inbox = await database.query<{ kind: string; body: string; delivered_at: Date | null }>(
-        'SELECT kind, body, delivered_at FROM agent_inbox_messages WHERE message_id=$1', [messageId]);
+        'SELECT kind, body, delivered_at, receiver_agent_id FROM agent_inbox_messages WHERE message_id=$1', [messageId]);
       expect(inbox).toHaveLength(1);
-      expect(inbox[0]).toMatchObject({ kind: 'human', delivered_at: null });
+      expect(inbox[0]).toMatchObject({ kind: 'human', delivered_at: null, receiver_agent_id: 'graph-worker' });
       expect(inbox[0].body).toContain('Answer: Blue (after the smoke test)');
+      expect(jobMessages.send).not.toHaveBeenCalled();
     } finally {
       await database.query('DELETE FROM agent_inbox_messages WHERE message_id=$1', [messageId]);
       await database.query('DELETE FROM conversation_messages WHERE id=$1', [transcriptId]);
       await database.query('DELETE FROM human_decisions WHERE id=$1', [id]);
       await database.query('DELETE FROM conversation_history WHERE id=$1', [conversationId]);
+      await database.query('DELETE FROM agent_jobs WHERE job_id=$1', [jobId]);
     }
   });
 
@@ -425,6 +399,8 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       ], history: [] },
     };
     await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)', [id, 'retry-session', 'answered', JSON.stringify(record)]);
+    await database.query('INSERT INTO conversation_history (id,thread_id,agent_id,type) VALUES ($1,$1,$2,$3)',
+      [record.conversationId, 'chat-owner', 'chat']);
     const answers = [{ question: 'Which?', selected: ['B'] }];
 
     const [first, second] = await Promise.all([
