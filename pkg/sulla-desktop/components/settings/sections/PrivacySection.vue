@@ -10,9 +10,12 @@ import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
 
+import { AGENT_SCREENSHOT_MASKING_SETTING_KEY } from '@pkg/agent/services/AgentScreenshotMaskingSetting';
 import { useEngineSettings } from '@pkg/composables/preferences/useEngineSettings';
+import { useSullaSetting } from '@pkg/composables/preferences/useSullaSetting';
 
 const { get, set, isLocked } = useEngineSettings();
+const maskAgentScreenshotPasswordFields = useSullaSetting(AGENT_SCREENSHOT_MASKING_SETTING_KEY, false, 'boolean', { refreshOnFocus: true });
 // "Allow administrator access" was removed: nothing in Sulla reads
 // application.adminAccess or asks for an administrator password, so it did nothing.
 </script>
@@ -50,6 +53,19 @@ const { get, set, isLocked } = useEngineSettings();
           :disabled="isLocked('application.telemetry.enabled')"
           label="Share anonymous usage statistics"
           @update:model-value="set('application.telemetry.enabled', $event)"
+        />
+      </PrefRow>
+    </PrefCard>
+
+    <PrefCard title="Agent screenshots">
+      <PrefRow
+        title="Mask password fields in agent screenshots"
+        subtitle="When off, password fields appear normally in agent screenshots."
+      >
+        <PrefToggle
+          :model-value="maskAgentScreenshotPasswordFields.value.value"
+          label="Mask password fields in agent screenshots"
+          @update:model-value="maskAgentScreenshotPasswordFields.save($event)"
         />
       </PrefRow>
     </PrefCard>
