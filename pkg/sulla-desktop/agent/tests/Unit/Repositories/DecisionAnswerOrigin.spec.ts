@@ -1,0 +1,272 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { randomUUID } from 'node:crypto';
+
+import { PostgresConnection } from '@sulla/foundation/postgres';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
+import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
+import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
+import { TestDatabase } from '../../Support/TestDatabase';
+
+import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
+
+const postgresSuite = TestDatabase.available() ? describe : describe.skip;
+const database = new TestDatabase();
+
+postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreSQL', () => {
+  let repository: PendingDecisionRepository;
+  let jobs: AgentJobRepository;
+
+  beforeAll(async() => {
+    await database.initialize();
+    repository = new PendingDecisionRepository({ query: async(sql, params) => database.query(sql, params) as any });
+    jobs = new AgentJobRepository(new PostgresConnection({ async query<T>(sql: string, bindings?: readonly unknown[]) {
+      const rows = await database.query<T & Record<string, unknown>>(sql, [...(bindings ?? [])]);
+      return { rows, rowCount: rows.length };
+    } }));
+  }, 60_000);
+
+  afterAll(async() => { await database.dispose() });
+
+  const makeRecord = (id: string, conversationId: string, jobId?: string, taskIndex = 0): DecisionRecord => ({
+    id, conversationId, channel: 'sulla-desktop', title: 'Pick a color?', kind: 'question', status: 'pending', attention: 'active',
+    createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+    payload: { answerRoute: 'inbox', ...(jobId ? { askerJobId: jobId, askerTaskIndex: String(taskIndex) } : {}) },
+    ...(jobId ? { requestedBy: { jobId, taskIndex } } : {}),
+    questions: [{ question: 'Color?', options: [{ label: 'Blue' }, { label: 'Red' }] }],
+  });
+
+  const makeHandler = () => {
+    const sender = { send: vi.fn(async() => true) };
+    const jobMessages = { send: vi.fn(async() => true) };
+    const handler = new LateDecisionAnswerHandler(repository,
+      { find: (record, options) => repository.findConversation(record, options) }, sender, jobMessages);
+    return { handler, sender, jobMessages };
+  };
+
+  const answer = (record: DecisionRecord): DecisionResponse => ({
+    id: record.id, conversationId: record.conversationId, action: 'answered',
+    answers: [{ question: 'Color?', selected: ['Blue (after the smoke test)'] }],
+  });
+
+  async function seedJob(input: {
+    jobId: string;
+    threadId: string;
+    agentId?: string;
+    jobStatus?: string;
+    taskStatus?: string;
+  }): Promise<void> {
+    const now = Date.now();
+    await jobs.insertJob({
+      jobId: input.jobId, status: 'running', createdAt: now, finishedAt: null, taskCount: 1, results: [],
+      visibility: 'hidden', parentChannel: 'sulla-desktop', parentThreadId: `${ input.threadId }-parent`,
+      tasks: [{ agentId: input.agentId ?? 'asking-agent', label: 'asking task', prompt: 'test',
+        status: input.taskStatus ?? 'parked', threadId: input.threadId, spawnMode: 'async' }],
+    } as any);
+    if (input.jobStatus && input.jobStatus !== 'running') {
+      await database.query('UPDATE agent_jobs SET status=$2,finished_at=CASE WHEN $2 IN (\'completed\',\'stopped\',\'failed\') THEN NOW() ELSE finished_at END WHERE job_id=$1',
+        [input.jobId, input.jobStatus]);
+    }
+  }
+
+  async function seedGraphHeader(threadId: string, agentId = 'asking-agent', lastActive?: string): Promise<void> {
+    await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type,last_active_at)
+      VALUES ($1,$1,$2,'graph',COALESCE($3::timestamptz,NOW()))`, [threadId, agentId, lastActive ?? null]);
+  }
+
+  async function seedDecision(record: DecisionRecord): Promise<void> {
+    await database.query('INSERT INTO human_decisions (id,session_id,status,record) VALUES ($1,$2,$3,$4::jsonb)',
+      [record.id, `session-${ record.id }`, record.status, JSON.stringify(record)]);
+  }
+
+  async function cleanup(record: DecisionRecord, headerIds: string[], jobIds: string[] = []): Promise<void> {
+    await database.query('DELETE FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`]);
+    await database.query('DELETE FROM conversation_messages WHERE id=$1 OR conversation_id=ANY($2::text[])',
+      [`${ record.conversationId }:user_decision-answer:${ record.id }`, headerIds]);
+    await database.query('DELETE FROM human_decisions WHERE id=$1', [record.id]);
+    await database.query('DELETE FROM conversation_history WHERE id=ANY($1::text[])', [headerIds]);
+    if (jobIds.length) await database.query('DELETE FROM agent_jobs WHERE job_id=ANY($1::text[])', [jobIds]);
+  }
+
+  describe('delegated task custody and answer delivery', () => {
+    it('settles a parked graph task once, with one transcript, inbox row, and wake', async() => {
+      // risk: user communication — a live graph answer must be durable in the graph header and wake its asker exactly once.
+      const id = `graph-parked-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const response = answer(record);
+      const { handler, sender, jobMessages } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, taskStatus: 'parked' });
+        await seedGraphHeader(threadId);
+        await seedDecision(record);
+        const candidate = { ...record, answeredBy: { kind: 'human' as const } };
+
+        await expect(handler.handle(candidate, response)).resolves.toMatchObject({ settled: true, conversationId: threadId });
+        await expect(handler.handle(candidate, response)).resolves.toMatchObject({ settled: true, conversationId: threadId });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'queued', answers: response.answers });
+
+        const transcript = await database.query<{ id: string; conversation_id: string; role: string; content: string }>(
+          'SELECT id,conversation_id,role,content FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(transcript).toHaveLength(1);
+        expect(transcript[0]).toMatchObject({ conversation_id: threadId, role: 'user' });
+        expect(transcript[0].content).toContain('Answer: Blue (after the smoke test)');
+        const inbox = await database.query<{ kind: string; receiver_thread_id: string; receiver_agent_id: string; delivered_at: Date | null }>(
+          'SELECT kind,receiver_thread_id,receiver_agent_id,delivered_at FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        expect(inbox).toHaveLength(1);
+        expect(inbox[0]).toMatchObject({ kind: 'human', receiver_thread_id: threadId, receiver_agent_id: 'asking-agent', delivered_at: null });
+        expect(sender.send).toHaveBeenCalledOnce();
+        expect(jobMessages.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
+    it('retains a stopped graph task answer without waking it', async() => {
+      // risk: data loss — a stopped asker cannot receive a wake, but the human answer must still be retained.
+      const id = `graph-stopped-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const response = answer(record);
+      const { handler, sender } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, jobStatus: 'stopped', taskStatus: 'stopped' });
+        await seedGraphHeader(threadId);
+        await seedDecision(record);
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, response)).resolves.toMatchObject({ settled: true });
+
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: response.answers });
+        const transcript = await database.query<{ conversation_id: string }>(
+          'SELECT conversation_id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(transcript).toEqual([{ conversation_id: threadId }]);
+        const inbox = await database.query<{ delivered_at: Date | null; delivery: string }>(
+          `SELECT delivered_at,ids->>'decisionDelivery' AS delivery FROM agent_inbox_messages WHERE message_id=$1`, [`decision-answer:${ id }`]);
+        expect(inbox).toHaveLength(1);
+        expect(inbox[0].delivered_at).toBeTruthy();
+        expect(inbox[0].delivery).toBe('retained');
+        expect(sender.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
+    it('keeps a completed graph answer retained instead of waking a finished task', async() => {
+      // risk: user communication — a completed graph task cannot be reopened by an answer wake.
+      const id = `graph-completed-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const { handler, sender } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, jobStatus: 'completed', taskStatus: 'completed' });
+        await seedGraphHeader(threadId);
+        await seedDecision(record);
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'unavailable' });
+        expect(sender.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
+    it('routes a mixed chat/graph collision only to the chat header when the graph agent is not the asker', async() => {
+      // risk: authorization — a non-asker graph row must never steal the transcript or receiver identity from the verified origin.
+      const id = `graph-collision-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const chatHeaderId = `${ id }-chat-header`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const { handler } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, agentId: 'asking-agent', taskStatus: 'parked' });
+        await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type,last_active_at)
+          VALUES ($1,$2,'not-the-asker-agent','graph',NOW()+INTERVAL '1 minute')`, [threadId, threadId]);
+        await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type,last_active_at)
+          VALUES ($1,$2,'chat-owner','chat',NOW()-INTERVAL '1 minute')`, [chatHeaderId, threadId]);
+        await seedDecision(record);
+
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
+        const transcript = await database.query<{ conversation_id: string }>(
+          'SELECT conversation_id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(transcript).toEqual([{ conversation_id: chatHeaderId }]);
+        const inbox = await database.query<{ receiver_agent_id: string }>(
+          'SELECT receiver_agent_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        expect(inbox).toEqual([{ receiver_agent_id: 'chat-owner' }]);
+      } finally {
+        await cleanup(record, [threadId, chatHeaderId], [jobId]);
+      }
+    });
+
+    it.each([
+      { name: 'missing askerJobId', payload: { answerRoute: 'inbox', askerTaskIndex: '0' }, requestedBy: undefined, taskThreadSuffix: 'thread' },
+      { name: 'task thread mismatch', payload: (jobId: string) => ({ answerRoute: 'inbox', askerJobId: jobId, askerTaskIndex: '0' }), requestedBy: undefined, taskThreadSuffix: 'other-thread' },
+      { name: 'requestedBy mismatch', payload: (jobId: string) => ({ answerRoute: 'inbox', askerJobId: jobId, askerTaskIndex: '0' }), requestedBy: { jobId: 'wrong-job', taskIndex: 0 }, taskThreadSuffix: 'thread' },
+    ])('refuses graph custody without writing when $name', async(testCase) => {
+      // risk: authorization — an unproven or contradictory asker must leave the decision and both durable destinations untouched.
+      const id = `graph-unproven-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const actualJobId = `${ id }-job`;
+      const claimedJobId = testCase.name === 'task thread mismatch' ? `${ id }-wrong-job` : actualJobId;
+      const baseRecord = makeRecord(id, threadId, actualJobId);
+      const record: DecisionRecord = {
+        ...baseRecord,
+        payload: typeof testCase.payload === 'function' ? testCase.payload(claimedJobId) : testCase.payload,
+        requestedBy: testCase.requestedBy ?? (testCase.name === 'missing askerJobId' ? undefined : { jobId: claimedJobId, taskIndex: 0 }),
+      };
+      const actualTaskThreadId = testCase.taskThreadSuffix === 'other-thread' ? `${ threadId }-other` : threadId;
+      const seededJobId = testCase.taskThreadSuffix === 'other-thread' ? claimedJobId : actualJobId;
+      const { handler, sender } = makeHandler();
+
+      try {
+        await seedJob({ jobId: seededJobId, threadId: actualTaskThreadId, taskStatus: 'parked' });
+        await seedGraphHeader(threadId);
+        await seedDecision(record);
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({
+          settled: false, conversationId: threadId,
+        });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'pending' });
+        const inbox = await database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        const transcript = await database.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(inbox).toHaveLength(0);
+        expect(transcript).toHaveLength(0);
+        expect(sender.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [seededJobId]);
+      }
+    });
+
+    it('preserves ordinary chat-origin answer delivery', async() => {
+      // risk: regression — restricting graph origins must not change the established chat answer path.
+      const id = `chat-answer-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const record = makeRecord(id, threadId);
+      const { handler, sender } = makeHandler();
+
+      try {
+        await database.query('INSERT INTO conversation_history (id,thread_id,agent_id,type) VALUES ($1,$1,$2,$3)',
+          [threadId, 'chat-owner', 'chat']);
+        await seedDecision(record);
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'queued' });
+        const transcript = await database.query<{ conversation_id: string }>(
+          'SELECT conversation_id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(transcript).toEqual([{ conversation_id: threadId }]);
+        const inbox = await database.query<{ receiver_agent_id: string; delivered_at: Date | null }>(
+          'SELECT receiver_agent_id,delivered_at FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        expect(inbox).toEqual([{ receiver_agent_id: 'chat-owner', delivered_at: null }]);
+        expect(sender.send).toHaveBeenCalledOnce();
+      } finally {
+        await cleanup(record, [threadId]);
+      }
+    });
+  });
+});

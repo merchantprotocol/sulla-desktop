@@ -4,18 +4,26 @@
 
 import type { DecisionRecord } from '@pkg/shared/decisions';
 import { DecisionAnswerRepository, type DecisionQueryClient } from './DecisionAnswerRepository';
+import { DecisionAnswerOriginPolicy, type DecisionAnswerOrigin, type DecisionAnswerOriginOptions } from './DecisionAnswerOriginPolicy';
 import { DecisionExpiryRepository, type DecisionExpiryScope } from './DecisionExpiryRepository';
 import { DecisionRouteTransitionSqlBuilder, type DecisionRoutePatch, type DecisionSettlementStatus, type DecisionTransitionActor } from './DecisionRouteTransitionSqlBuilder';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import type { DecisionCardHop } from '../services/DecisionCardTargetResolver';
 
 export class PendingDecisionRepository {
+  private readonly answerOriginPolicy: DecisionAnswerOriginPolicy;
+  private readonly answerPersistence: DecisionAnswerRepository;
+
   constructor(
     private readonly client: DecisionQueryClient,
     private readonly transitions = new DecisionRouteTransitionSqlBuilder(),
     private readonly expiry = new DecisionExpiryRepository(client),
-    private readonly answerPersistence = new DecisionAnswerRepository(client),
-  ) {}
+    answerPersistence?: DecisionAnswerRepository,
+    answerOriginPolicy?: DecisionAnswerOriginPolicy,
+  ) {
+    this.answerOriginPolicy = answerOriginPolicy ?? new DecisionAnswerOriginPolicy(client);
+    this.answerPersistence = answerPersistence ?? new DecisionAnswerRepository(client, this.answerOriginPolicy);
+  }
 
   async claimHolder(id: string, expectedHolderIndex: number, actor: DecisionTransitionActor, routePatch: DecisionRoutePatch): Promise<boolean> {
     const query = this.transitions.claimHolder('question', id, expectedHolderIndex, actor, routePatch);
@@ -177,10 +185,12 @@ export class PendingDecisionRepository {
     return rows[0] ?? null;
   }
 
-  async taskForThread(threadId: string): Promise<AgentJobTaskTarget | null> {
+  async taskForThread(threadId: string, expected?: { jobId: string; taskIndex: number }): Promise<AgentJobTaskTarget | null> {
+    const expectedTaskClause = expected ? ' AND job_id=$2 AND task_index=$3' : '';
+    const params = expected ? [threadId, expected.jobId, expected.taskIndex] : [threadId];
     const rows = await this.client.query<AgentJobTaskTarget>(`WITH candidate_tasks AS MATERIALIZED (
         SELECT job_id, task_index, thread_id, label, agent_id FROM agent_job_tasks
-        WHERE thread_id = $1 AND thread_id IS NOT NULL
+        WHERE thread_id = $1 AND thread_id IS NOT NULL${ expectedTaskClause }
       )
       SELECT j.job_id AS "jobId", j.status AS "jobStatus", candidate.task_index AS "taskIndex",
         (j.tasks -> candidate.task_index)->>'status' AS "taskStatus", candidate.thread_id AS "threadId",
@@ -188,7 +198,7 @@ export class PendingDecisionRepository {
         j.parent_job_id AS "parentJobId", (j.tasks -> candidate.task_index)->>'spawnMode' AS "spawnMode",
         candidate.label AS label, candidate.agent_id AS "agentId"
       FROM candidate_tasks candidate JOIN agent_jobs j ON j.job_id = candidate.job_id
-      ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1`, [threadId]);
+      ORDER BY j.created_at DESC, candidate.task_index ASC LIMIT 1`, params);
     return rows[0] ? { ...rows[0], taskIndex: Number(rows[0].taskIndex) } : null;
   }
 
@@ -207,12 +217,13 @@ export class PendingDecisionRepository {
       FROM family WHERE decision.record->>'conversationId'=family.id AND NOT COALESCE(record->'relatedConversationIds','[]'::jsonb) ? $1`, [conversationId]);
   }
 
-  async findConversation(conversationId: string, options: { allowHiddenPlaceholder?: boolean } = {}): Promise<{ id: string } | null> {
-    const rows = await this.client.query<{ id: string }>(`SELECT id FROM conversation_history
+  async findConversation(recordOrConversationId: DecisionRecord | string, options: DecisionAnswerOriginOptions = {}): Promise<DecisionAnswerOrigin | null> {
+    if (typeof recordOrConversationId !== 'string') return this.answerOriginPolicy.find(recordOrConversationId, options);
+    const rows = await this.client.query<DecisionAnswerOrigin>(`SELECT id,agent_id AS "agentId",type FROM conversation_history
       WHERE type='chat' AND (thread_id=$1 OR id=$1) AND deleted_at IS NULL
         AND (NOT COALESCE(hidden,FALSE) OR ($2::boolean AND hidden=TRUE AND source='thread-placeholder' AND id=$1 AND thread_id=$1))
       ORDER BY (NOT COALESCE(hidden,FALSE)) DESC,(source IS DISTINCT FROM 'thread-placeholder') DESC,last_active_at DESC NULLS LAST
-      LIMIT 1`, [conversationId, options.allowHiddenPlaceholder === true]);
+      LIMIT 1`, [recordOrConversationId, options.allowHiddenPlaceholder === true]);
     return rows[0] ?? null;
   }
 
@@ -320,7 +331,8 @@ export class PendingDecisionRepository {
   }
 
   /** The answer, exact-thread transcript entry, and durable inbox message commit together. */
-  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string, options: { retainOnly?: boolean } = {}): Promise<DecisionRecord | undefined> {
+  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
+    options: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null } = {}): Promise<DecisionRecord | undefined> {
     return this.answerPersistence.queueLateAnswer(record, answers, body, options);
   }
 

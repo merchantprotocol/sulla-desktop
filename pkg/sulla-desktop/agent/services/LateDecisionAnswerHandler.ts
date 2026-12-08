@@ -5,12 +5,13 @@
 
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import type { DecisionAnswerOrigin } from '../repositories/DecisionAnswerOriginPolicy';
 import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
 import { DecisionAnswererLabel } from './DecisionAnswererLabel';
 import { DecisionAnswerDelivery } from './DecisionAnswerDelivery';
 
 export interface LateAnswerConversationRepository {
-  find(conversationId: string, options?: { allowHiddenPlaceholder?: boolean }): Promise<{ id: string } | null>;
+  find(record: DecisionRecord, options?: { actorKind?: 'human' | 'agent'; allowHiddenPlaceholder?: boolean }): Promise<DecisionAnswerOrigin | null>;
 }
 
 export interface LateAnswerMessageSender {
@@ -22,9 +23,10 @@ export interface LateAnswerJobMessageSender {
 }
 
 interface LateAnswerDecisionRepository {
-  queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string, options?: { retainOnly?: boolean }): Promise<DecisionRecord | undefined>;
+  queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
+    options?: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null }): Promise<DecisionRecord | undefined>;
   findById(id: string): Promise<DecisionRecord | undefined>;
-  taskForThread?(threadId: string): Promise<AgentJobTaskTarget | null>;
+  taskForThread?(threadId: string, expected?: { jobId: string; taskIndex: number }): Promise<AgentJobTaskTarget | null>;
   markQuestionAnswerUnavailable?(id: string, attempt?: string, conversationId?: string): Promise<boolean | void>;
   markQuestionAnswerDelivered?(id: string): Promise<boolean>;
   recordJobAnswer?(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined>;
@@ -61,24 +63,35 @@ export class LateDecisionAnswerHandler {
     const actor = record.answeredBy ?? { kind: 'human' as const };
     const answerText = answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ');
     const envelope = `[Decision answered by ${ this.answererLabels.label(actor) ?? 'agent' }]\n${ record.title }\n${ answerText }`;
-    const asker = await this.decisions.taskForThread?.(record.conversationId);
+    const askerJobId = record.payload?.askerJobId;
+    const askerTaskIndex = Number(record.payload?.askerTaskIndex);
+    const expectedAsker = typeof askerJobId === 'string' && askerJobId.trim() && Number.isSafeInteger(askerTaskIndex) && askerTaskIndex >= 0
+      ? { jobId: askerJobId, taskIndex: askerTaskIndex } : undefined;
+    const asker = await this.decisions.taskForThread?.(record.conversationId, expectedAsker);
     const jobId = record.payload?.askerJobId ?? asker?.jobId;
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
-    const retainOnly = actor.kind === 'human' && Boolean(jobId) && (!asker || asker.jobId !== jobId
+    const taskCannotReceive = !asker || asker.jobId !== jobId
       || (Number.isInteger(taskIndex) && asker.taskIndex !== taskIndex)
-      || !this.taskStatusPolicy.admitsOrdinaryHumanInput(asker.jobStatus, asker.taskStatus));
-    const conversation = await this.conversations.find(record.conversationId, {
+      || !this.taskStatusPolicy.admitsOrdinaryHumanInput(asker.jobStatus, asker.taskStatus);
+    const retainOnly = actor.kind === 'human' && Boolean(jobId) && taskCannotReceive;
+    const origin = await this.conversations.find(record, {
+      actorKind: actor.kind,
       allowHiddenPlaceholder: this.mayRetainHiddenPlaceholder(record, actor, retainOnly),
     });
-    if (!conversation) {
+    if (!origin) {
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'The original chat is no longer available. The question was not closed.' };
     }
+    // A delegated graph is a task mailbox, not a finished chat. Terminal graph tasks retain
+    // the answer without sending a wake; ordinary chat follow-up behavior remains unchanged.
+    const graphTaskCannotWake = origin.type === 'graph' && (!asker || asker.jobId !== jobId || asker.taskIndex !== taskIndex
+      || !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus));
+    const retainGraphAnswer = actor.kind === 'human' && Boolean(jobId) && graphTaskCannotWake;
     if (actor.kind === 'human') {
-      return this.handleHumanChatAnswer(record, answers, retainOnly);
+      return this.handleHumanChatAnswer(record, answers, retainOnly || retainGraphAnswer, origin);
     }
     if (jobId && Number.isInteger(taskIndex) && taskIndex >= 0) return this.handleJobAnswer(record, answers, envelope, jobId, taskIndex, asker);
     const body = envelope;
-    const queued = await this.decisions.queueLateAnswer(record, answers, body);
+    const queued = await this.decisions.queueLateAnswer(record, answers, body, { originHeaderId: origin.id, originAgentId: origin.agentId });
     if (!queued) {
       const existing = await this.decisions.findById(record.id);
       if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, actor, answers)) return { settled: true, conversationId: record.conversationId, late: true, reason: existing.answerDelivery === 'unavailable' ? 'The answer is recorded, but its original asker is no longer available.' : 'Answer queued in the original chat.' };
@@ -89,9 +102,12 @@ export class LateDecisionAnswerHandler {
     return { settled: true, conversationId: record.conversationId, late: true, reason: 'Answer queued in the original chat.' };
   }
 
-  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>, retainOnly: boolean): Promise<LateAnswerReceipt> {
+  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>, retainOnly: boolean,
+    origin: DecisionAnswerOrigin): Promise<LateAnswerReceipt> {
     const message = this.humanMessage(record, answers);
-    const saved = await this.decisions.queueLateAnswer(record, answers, message, { retainOnly });
+    const saved = await this.decisions.queueLateAnswer(record, answers, message, {
+      retainOnly, originHeaderId: origin.id, originAgentId: origin.agentId,
+    });
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
