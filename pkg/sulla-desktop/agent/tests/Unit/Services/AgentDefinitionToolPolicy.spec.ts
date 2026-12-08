@@ -26,8 +26,8 @@ describe('AgentDefinitionToolPolicy', () => {
 
   it('keeps exec as a full catalog grant when a definition also lists named tools', () => {
     // risk: permissions — a definition containing exec must retain its historical full-catalog grant.
-    const metadata = { agent: { tools: ['exec', 'files/search'] } };
-    expect(policy.definitionToolNames(metadata)).toEqual(['exec', 'files/search']);
+    const metadata = { agent: { tools: ['exec', 'files_read'] } };
+    expect(policy.definitionToolNames(metadata)).toBeNull();
     expect(policy.scopes(metadata)).toEqual(['*']);
     expect(policy.allows(metadata, 'github/list_prs')).toBe(true);
     expect(policy.allows(metadata, 'docker/ps')).toBe(true);
