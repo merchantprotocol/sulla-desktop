@@ -87,7 +87,7 @@ export function buildGraphToolHandler(
     if (!awarenessPolicy.allowsTool(execution.state.metadata, tool)) {
       return { content: [{ type: 'text', text: `sulla_tool: '${ tool }' is not available to this agent.` }], isError: true };
     }
-    if (!sessionAllowsTool(allowedTools, tool, execution.state.metadata, awarenessPolicy, true)) {
+    if (!sessionAllowsTool(allowedTools, tool, execution.state.metadata, awarenessPolicy)) {
       return {
         content: [{ type: 'text', text: `sulla_tool: "${ tool }" is not in this agent's configured tool surface. Allowed: ${ allowedTools.join(', ') }` }],
         isError: true,
