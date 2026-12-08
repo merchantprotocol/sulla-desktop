@@ -386,6 +386,7 @@ export class CodexService extends BaseLanguageModel {
       }, {
         signal:   options.signal,
         canRetry: () => true,
+        podId:    currentAgentContainerRuntime()?.podId,
         onRetry:  (error, attempt) => run.retry(error, attempt),
       });
     });
@@ -445,6 +446,7 @@ export class CodexService extends BaseLanguageModel {
     }, {
       signal:   options.signal,
       canRetry: () => !toolStarted,
+      podId:    currentAgentContainerRuntime()?.podId,
       onRetry:  (error, attempt) => run.retry(error, attempt),
     }));
     if (streamedText && !result.text) result.text = streamedText;

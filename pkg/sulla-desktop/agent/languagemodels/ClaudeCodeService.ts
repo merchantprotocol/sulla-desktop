@@ -508,6 +508,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     }, {
       signal:   options.signal,
       canRetry: () => true,
+      podId:    currentAgentContainerRuntime()?.podId,
       maxAttempts: options.disableCliRecovery ? 1 : undefined,
       onRetry:  (error, attempt) => run.retry(error, attempt),
     }));
@@ -585,6 +586,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     }, {
       signal:   options.signal,
       canRetry: () => !toolStarted,
+      podId:    currentAgentContainerRuntime()?.podId,
       maxAttempts: options.disableCliRecovery ? 1 : undefined,
       onRetry:  (error, attempt) => run.retry(error, attempt),
     }));
