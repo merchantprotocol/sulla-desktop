@@ -161,7 +161,7 @@ describe('broker call instrumentation', () => {
     const fixture = new BrokerRouteFixture();
     fixtures.push(fixture);
     fixture.executeStream.mockImplementationOnce(async(_input: unknown, _serviceId: string, _token: string | undefined, sink: {
-      start(status: number, headers: Record<string, string>): void;
+      start(status: number, headers: Record<string, string | string[]>): void;
       write(chunk: Buffer): boolean;
       end(): void;
     }) => {
@@ -240,7 +240,7 @@ describe('broker call instrumentation', () => {
     const fixture = new BrokerRouteFixture();
     fixtures.push(fixture);
     fixture.executeStream.mockImplementationOnce(async(_input: unknown, _serviceId: string, _token: string | undefined, sink: {
-      start(status: number, headers: Record<string, string>): void;
+      start(status: number, headers: Record<string, string | string[]>): void;
       write(chunk: Buffer): boolean;
       onAbort(callback: () => void): void;
     }, _timeline?: CallTimeline) => {
@@ -323,7 +323,7 @@ describe('broker call instrumentation', () => {
     const fixture = new BrokerRouteFixture();
     fixtures.push(fixture);
     fixture.executeStream.mockImplementationOnce(async(_input: unknown, _serviceId: string, _token: string | undefined, sink: {
-      start(status: number, headers: Record<string, string>): void;
+      start(status: number, headers: Record<string, string | string[]>): void;
       write(chunk: Buffer): boolean;
       destroy(error: Error): void;
     }, timeline?: CallTimeline) => {

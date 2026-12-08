@@ -171,12 +171,12 @@ describe('E9 localAuthority pure helpers (legacy == current)', () => {
 
 });
 
-describe('broker credential string redaction', () => {
-  it('redacts sensitive credential variants after buffered response chunks are assembled', () => {
-    // risk: secret disclosure — buffered provider responses must redact raw and encoded credential variants.
+describe('credential text redaction used for display metadata', () => {
+  it('redacts raw and encoded credential variants from approved display text', () => {
+    // risk: secret disclosure — non-response display metadata should not echo configured authentication values.
     const secrets = ['s3cr3t-token', 'a b+c', ''];
     const inputs = [['hello s3cr3t-token world'], ['Bearer s3cr', '3t-token tail'], ['xx s3cr3t-tok', 'en yy a%20b%2Bc', ' zz'], ['Token s3cr3t-token'], ['', 'plain'], ['a b+c|Bot s3cr3t-token']];
-    const result = inputs.map(chunks => BrokerCredentialFields.redact(chunks.join(''), secrets));
+    const result = inputs.map(chunks => BrokerCredentialFields.redactText(chunks.join(''), secrets));
     expect(result).toEqual([
       'hello [REDACTED] world', '[REDACTED] tail', 'xx [REDACTED] yy [REDACTED] zz', '[REDACTED]', 'plain', '[REDACTED]|[REDACTED]',
     ]);
@@ -265,7 +265,7 @@ describe('E9 localAuthority gates that need no database (legacy == current)', ()
     await E9DualRun.same(E9DualRun.script([
       ...cases.map(([name, input]) => [`execute ${ name }`, (authority: Authority) => authority.execute(input as never, 'broker', E9_TOKENS.broker)] as [string, (authority: Authority) => unknown]),
       ['execute wrong broker token', authority => authority.execute(request as never, 'broker', E9_TOKENS.files)],
-      ['stream locked', authority => authority.executeStream(request as never, 'broker', E9_TOKENS.broker, { start() {}, write: () => true, onceDrain() {}, reserveResponseBytes: () => true, end() {}, destroy() {}, onAbort() {} })],
+      ['stream locked', authority => authority.executeStream(request as never, 'broker', E9_TOKENS.broker, { start() {}, write: () => true, onceDrain() {}, end() {}, destroy() {}, onAbort() {} })],
       ['list items bad claims', authority => authority.listBrokerItems({ sub: 'x' } as never, 'broker', E9_TOKENS.broker)],
       ['list items locked', authority => authority.listBrokerItems(claims as never, 'broker', E9_TOKENS.broker)],
       ['list items wrong token', authority => authority.listBrokerItems(claims as never, 'files', E9_TOKENS.broker)],

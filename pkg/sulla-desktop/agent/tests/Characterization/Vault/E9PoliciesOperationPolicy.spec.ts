@@ -301,14 +301,14 @@ describe('E9 policies: operationPolicy helpers (legacy == live)', () => {
   const operations = [...Object.keys(legacy.BROKER_OPERATION_POLICIES), ...universe.specialOperations,
     'sulla-cloud.cloud-files.anything', 'sulla-cloud.sharesX', 'sulla-cloud.cloud-files.'];
 
-  it('brokerTransferLimits returns the same caps for every operation', () => {
+  it('brokerRequestLimit preserves request-body budgets for every operation', () => {
     for (const operation of operations) {
-      expect(live.brokerTransferLimits(operation), operation).toEqual(legacy.brokerTransferLimits(operation));
+      expect(live.brokerRequestLimit(operation), operation).toBe(legacy.brokerTransferLimits(operation).request);
     }
-    expect(live.brokerTransferLimits('sulla-cloud.files-sync')).toEqual({ request: 6 * 1024 * 1024, response: 6 * 1024 * 1024 });
-    expect(live.brokerTransferLimits('provider.transcription')).toEqual({ request: 17 * 1024 * 1024, response: 1_048_576 });
-    expect(live.brokerTransferLimits('sulla-cloud.shares.content')).toEqual({ request: 25 * 1024 * 1024, response: 1_048_576 });
-    expect(live.brokerTransferLimits('github.api')).toEqual({ request: 1_048_576, response: 1_048_576 });
+    expect(live.brokerRequestLimit('sulla-cloud.files-sync')).toBe(6 * 1024 * 1024);
+    expect(live.brokerRequestLimit('provider.transcription')).toBe(17 * 1024 * 1024);
+    expect(live.brokerRequestLimit('sulla-cloud.shares.content')).toBe(25 * 1024 * 1024);
+    expect(live.brokerRequestLimit('github.api')).toBe(1_048_576);
   });
 
   it('isTrustedFilesCloudCall trusts only Files on its own Sulla Cloud login', () => {

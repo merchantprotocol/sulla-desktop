@@ -92,7 +92,7 @@ describe('E9 policies: OperationPolicy and TrustedIntegrationOrigins classes', (
     const policy = new OperationPolicy();
     expect(BROKER_OPERATION_POLICIES).toEqual(legacyOperation.BROKER_OPERATION_POLICIES);
     for (const operation of [...Object.keys(legacyOperation.BROKER_OPERATION_POLICIES), 'nope']) {
-      expect(policy.transferLimits(operation)).toEqual(legacyOperation.brokerTransferLimits(operation));
+      expect(policy.requestLimit(operation)).toBe(legacyOperation.brokerTransferLimits(operation).request);
     }
   });
 

@@ -23,7 +23,7 @@ import { AgentMailboxCloudLane } from '../sullaCloudSession/AgentMailboxCloudLan
 import type { SullaCloudSessionManager } from '../sullaCloudSession/SullaCloudSessionManager.js';
 import { SullaCloudSessionManagerFactory } from '../sullaCloudSession/SullaCloudSessionManagerFactory.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { APPROVAL_TTL_MS, MAX_CREDENTIAL_BYTES, MAX_FILES_SYNC_UPLOAD_BYTES, MAX_RESPONSE_BYTES, MAX_STREAM_BYTES } from './LocalAuthorityLimits.js';
+import { APPROVAL_TTL_MS, MAX_CREDENTIAL_BYTES, MAX_FILES_SYNC_UPLOAD_BYTES, MAX_REQUEST_BYTES, MAX_STREAM_BYTES } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
@@ -158,8 +158,8 @@ export class SullaCloudService {
     const body = input.bodyEncoding === 'base64' && typeof input.body === 'string' ? Buffer.from(input.body, 'base64') : input.body;
     const pinned = await this.host.parts.upstream.validateTarget(target.toString());
     const result = await this.host.parts.upstream.send(
-      pinned, method, headers, body, input.responseType ?? 'json', [credential], this.host.generation, true,
-      target.pathname.endsWith('/bundle') ? MAX_STREAM_BYTES : /^\/files-sync\/v1\/uploads\//.test(target.pathname) ? MAX_FILES_SYNC_UPLOAD_BYTES : MAX_RESPONSE_BYTES,
+      pinned, method, headers, body, input.responseType ?? 'json', this.host.generation,
+      target.pathname.endsWith('/bundle') ? MAX_STREAM_BYTES : /^\/files-sync\/v1\/uploads\//.test(target.pathname) ? MAX_FILES_SYNC_UPLOAD_BYTES : MAX_REQUEST_BYTES,
     );
     await this.host.parts.brokerAudit.audit(request, item, false, null);
     return result;
@@ -175,9 +175,9 @@ export class SullaCloudService {
       },
       accessToken: request => this.freshSullaCloudAccessToken(request, true),
     }, {
-      send: async(request, target, headers, secrets) => this.host.parts.upstream.send(
-        await this.host.parts.upstream.validateTarget(target.toString()), request.method, headers, request.body, 'json', secrets, this.host.generation, true,
-        MAX_RESPONSE_BYTES, MAX_RESPONSE_BYTES, request.operation, SULLA_CLOUD_INTEGRATION_ID,
+      send: async(request, target, headers, _secrets) => this.host.parts.upstream.send(
+        await this.host.parts.upstream.validateTarget(target.toString()), request.method, headers, request.body, 'json', this.host.generation,
+        MAX_REQUEST_BYTES,
       ),
       audit: (request, item) => this.host.parts.brokerAudit.audit(request, item as ItemRow, false, null),
     }, (code, status, message) => new LocalVaultError(code, status, message));
@@ -197,7 +197,7 @@ export class SullaCloudService {
       items: this.host.itemRepository, state: this.host.integrationStateRepository, revocations: this.host.revocationRepository,
       serialize: (name, work) => this.host.parts.brokerExecution.withCredentialQueue({ integrationId: SULLA_CLOUD_INTEGRATION_ID, accountId: name }, work),
       postJson: async(url, body) => {
-        const result = await this.host.parts.upstream.send(await this.host.parts.upstream.validateTarget(url), 'POST', { 'content-type': 'application/json' }, body, 'json', [body.refreshToken], this.host.generation, false);
+        const result = await this.host.parts.upstream.send(await this.host.parts.upstream.validateTarget(url), 'POST', { 'content-type': 'application/json' }, body, 'json', this.host.generation);
         return { status: result.status, body: result.body };
       },
     }).create();

@@ -8,7 +8,7 @@ import type { IncomingMessage } from 'node:http';
 
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import { brokerTransferLimits, FILES_SYNC_OPERATION } from '../operationPolicy.js';
+import { FILES_SYNC_OPERATION } from '../operationPolicy.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { ClerkAuthority } from './ClerkAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
@@ -74,8 +74,7 @@ export class BrokerExecutionService {
       signal?.throwIfAborted();
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
-        input.responseType ?? 'json', prepared.secrets, prepared.generation, true, prepared.maxRequestBytes,
-        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline, signal,
+        input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal,
       );
       signal?.throwIfAborted();
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
@@ -166,8 +165,7 @@ export class BrokerExecutionService {
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
-        input.responseType === 'text' ? 'text' : 'json', prepared.secrets, prepared.generation, false,
-        prepared.maxRequestBytes, brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline,
+        input.responseType === 'text' ? 'text' : 'json', prepared.generation, prepared.maxRequestBytes, timeline,
       );
       if (result.status < 200 || result.status >= 300) {
         // Status and the standard OAuth error code (e.g. invalid_grant) only, so the audit says why without copying response text.

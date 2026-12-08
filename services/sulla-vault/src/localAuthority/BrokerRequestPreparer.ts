@@ -9,10 +9,10 @@ import { validateCatalogRequest } from '../catalogPolicy.js';
 import type { BrokerExecuteRequest } from '../contracts.js';
 import { validateEnterpriseGatewayHttp } from '../gatewayPolicy.js';
 import { validateOAuthDestination } from '../oauthPolicy.js';
-import { brokerTransferLimits, isTrustedFilesCloudCall, validateItemHttpOperation, validateOperation } from '../operationPolicy.js';
+import { brokerRequestLimit, isTrustedFilesCloudCall, validateItemHttpOperation, validateOperation } from '../operationPolicy.js';
 import { buildTranscriptionProviderRequest } from '../transcriptionPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { APPROVAL_TTL_MS, BROKER_IDENTIFIER_PATTERN, MAX_CREDENTIAL_BYTES, MAX_RESPONSE_BYTES, UUID_PATTERN } from './LocalAuthorityLimits.js';
+import { APPROVAL_TTL_MS, BROKER_IDENTIFIER_PATTERN, MAX_CREDENTIAL_BYTES, MAX_REQUEST_BYTES, UUID_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
@@ -105,9 +105,8 @@ export class BrokerRequestPreparer {
         target,
         headers: { ...(input.headers ?? {}) },
         body: input.body,
-        secrets: [],
         generation,
-        maxRequestBytes: MAX_RESPONSE_BYTES,
+        maxRequestBytes: MAX_REQUEST_BYTES,
       };
     }
     const item = await this.loadBrokerItem(input, input.operation.startsWith('oauth.') ? null : target.hostname, false, timeline);
@@ -155,10 +154,6 @@ export class BrokerRequestPreparer {
       const ruleHeaderNames = new Set(checked.proxy.rules.map(rule => rule.name.toLowerCase()));
       ruleHeaderNames.add('authorization');
       const headers = Object.fromEntries(Object.entries(input.headers ?? {}).filter(([name]) => !ruleHeaderNames.has(name.toLowerCase())));
-      const secrets: string[] = [];
-      const rememberSecret = (value: string) => {
-        secrets.push(value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value), new URLSearchParams({ v: value }).toString().slice(2));
-      };
       for (const rule of checked.proxy.rules) {
         let value: string | undefined;
         if (rule.scheme === 'Basic') {
@@ -167,23 +162,18 @@ export class BrokerRequestPreparer {
           }
           if (Buffer.byteLength(plaintext.username) + Buffer.byteLength(plaintext.password) > MAX_CREDENTIAL_BYTES) throw new LocalVaultError('policy_denied', 403, 'Credential field exceeds the broker limit');
           value = `Basic ${ Buffer.from(`${ plaintext.username }:${ plaintext.password }`).toString('base64') }`;
-          rememberSecret(plaintext.username);
-          rememberSecret(plaintext.password);
-          rememberSecret(Buffer.from(`${ plaintext.username }:${ plaintext.password }`).toString('base64'));
         } else {
           const source = BrokerCredentialFields.proxySource(plaintext, rule.source);
           if (typeof source !== 'string') throw new LocalVaultError('credential_field_missing', 404, 'Agent usage source is unavailable');
           if (Buffer.byteLength(source) > MAX_CREDENTIAL_BYTES) throw new LocalVaultError('policy_denied', 403, 'Credential field exceeds the broker limit');
           value = rule.scheme === 'raw' ? source : `${ rule.scheme } ${ source }`;
-          rememberSecret(source);
         }
         if (rule.target === 'header' && /[^\t\x20-\x7e\x80-\xff]/.test(value)) throw new LocalVaultError('policy_denied', 403, 'Agent usage value is not a valid HTTP header');
-        rememberSecret(value);
         if (rule.target === 'header') headers[rule.name] = value;
         else target.searchParams.set(rule.name, value);
       }
       this.host.requireGeneration(generation);
-      return { target, headers, body: input.body, secrets, generation, maxRequestBytes: MAX_RESPONSE_BYTES, item, plaintext };
+      return { target, headers, body: input.body, generation, maxRequestBytes: MAX_REQUEST_BYTES, item, plaintext };
     }
     let effectivePolicy = itemPolicy;
     if (input.operation.startsWith('oauth.')) {
@@ -239,7 +229,6 @@ export class BrokerRequestPreparer {
     if (timeline) timeline.measureSync('policyMs', () => BrokerCredentialFields.deriveChatgptAccountRoutingForRequest(input, plaintext));
     else BrokerCredentialFields.deriveChatgptAccountRoutingForRequest(input, plaintext);
 
-    const secrets: string[] = [];
     const headers: Record<string, string> = { ...(input.headers ?? {}) };
     let body: unknown = input.bodyEncoding === 'base64' && typeof input.body === 'string'
       ? Buffer.from(input.body, 'base64')
@@ -251,7 +240,6 @@ export class BrokerRequestPreparer {
           : undefined);
       if (typeof value !== 'string') throw new LocalVaultError('credential_field_missing', 404, 'Requested credential field is unavailable');
       if (Buffer.byteLength(value) > MAX_CREDENTIAL_BYTES) throw new LocalVaultError('policy_denied', 403, 'Credential field exceeds the broker limit');
-      secrets.push(value);
       const basicClientId = injection.scheme === 'BasicClient' ? BrokerCredentialFields.credentialField(plaintext, 'client_id') : undefined;
       if (injection.scheme === 'BasicClient' && typeof basicClientId !== 'string') {
         throw new LocalVaultError('credential_field_missing', 404, 'OAuth client identity is unavailable');
@@ -261,7 +249,6 @@ export class BrokerRequestPreparer {
         : injection.scheme === 'BasicClient'
           ? `Basic ${ Buffer.from(`${ basicClientId }:${ value }`).toString('base64') }`
         : injection.scheme && injection.scheme !== 'raw' ? `${ injection.scheme } ${ value }` : value;
-      secrets.push(injected);
       if (injection.target === 'header') {
         if (!/^[A-Za-z0-9-]+$/.test(injection.name)) throw new LocalVaultError('invalid_injection', 400, 'Invalid header injection name');
         headers[injection.name] = injected;
@@ -302,9 +289,8 @@ export class BrokerRequestPreparer {
       target,
       headers,
       body,
-      secrets,
       generation,
-      maxRequestBytes: brokerTransferLimits(input.operation).request,
+      maxRequestBytes: brokerRequestLimit(input.operation),
       item,
       plaintext,
     };

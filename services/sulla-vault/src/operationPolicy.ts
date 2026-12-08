@@ -16,14 +16,14 @@ import { TrustedIntegrationOrigins } from './operationPolicies/TrustedIntegratio
 export type { BrokerOperationPolicy } from './operationPolicies/BrokerOperationPolicy.js';
 export { TRUSTED_INTEGRATION_ORIGINS, TrustedIntegrationOrigins } from './operationPolicies/TrustedIntegrationOrigins.js';
 
-const DEFAULT_TRANSFER_BYTES = 1_048_576;
+const DEFAULT_REQUEST_BYTES = 1_048_576;
 const TRANSCRIPTION_REQUEST_BYTES = 17 * 1024 * 1024;
-const FILES_SYNC_TRANSFER_BYTES = 6 * 1024 * 1024;
+const FILES_SYNC_REQUEST_BYTES = 6 * 1024 * 1024;
 // Fits a full-screen Retina capture; base64 in the 36 MB desktop JSON body limit.
 const SHARE_CONTENT_REQUEST_BYTES = 25 * 1024 * 1024;
 const CODEX_CLIENT_VERSION = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/;
 
-/** The only operation that may use responseType 'base64' and the 6 MiB Files sync limits. */
+/** The Files sync operation uses its larger request-body budget. */
 export const FILES_SYNC_OPERATION = 'sulla-cloud.files-sync';
 
 export const BROKER_OPERATION_POLICIES: Readonly<Record<string, BrokerOperationPolicy>> = {
@@ -37,12 +37,12 @@ export const BROKER_OPERATION_POLICIES: Readonly<Record<string, BrokerOperationP
 export class OperationPolicy {
   constructor(private readonly policies: Readonly<Record<string, BrokerOperationPolicy>> = BROKER_OPERATION_POLICIES) {}
 
-  /** Request and response byte caps for the generic (non-streaming) broker execute path. */
-  transferLimits(operation: string): { request: number; response: number } {
-    if (operation === FILES_SYNC_OPERATION || operation === 'sulla-cloud.cloud-files.content') return { request: FILES_SYNC_TRANSFER_BYTES, response: FILES_SYNC_TRANSFER_BYTES };
-    if (operation === 'provider.transcription') return { request: TRANSCRIPTION_REQUEST_BYTES, response: DEFAULT_TRANSFER_BYTES };
-    if (operation === 'sulla-cloud.shares.content') return { request: SHARE_CONTENT_REQUEST_BYTES, response: DEFAULT_TRANSFER_BYTES };
-    return { request: DEFAULT_TRANSFER_BYTES, response: DEFAULT_TRANSFER_BYTES };
+  /** Request-body byte limits for the generic (non-streaming) broker execute path. */
+  requestLimit(operation: string): number {
+    if (operation === FILES_SYNC_OPERATION || operation === 'sulla-cloud.cloud-files.content') return FILES_SYNC_REQUEST_BYTES;
+    if (operation === 'provider.transcription') return TRANSCRIPTION_REQUEST_BYTES;
+    if (operation === 'sulla-cloud.shares.content') return SHARE_CONTENT_REQUEST_BYTES;
+    return DEFAULT_REQUEST_BYTES;
   }
 
   /** Files' own Cloud calls (shares, encrypted backup, catalog) on the owner's Sulla Cloud login. */
@@ -138,9 +138,9 @@ export class OperationPolicy {
   }
 }
 
-/** @deprecated use OperationPolicy.transferLimits — E9 alias, removed in final cleanup */
-export function brokerTransferLimits(operation: string): { request: number; response: number } {
-  return new OperationPolicy().transferLimits(operation);
+/** @deprecated use OperationPolicy.requestLimit — E9 alias, removed in final cleanup */
+export function brokerRequestLimit(operation: string): number {
+  return new OperationPolicy().requestLimit(operation);
 }
 
 /** @deprecated use OperationPolicy.isTrustedFilesCloudCall — E9 alias, removed in final cleanup */

@@ -6,7 +6,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { AgentPolicyGate } from './AgentPolicyGate.js';
-import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { ClerkEndpointBlocklist } from './ClerkEndpointBlocklist.js';
 import { ClerkKeyFormat } from './ClerkKeyFormat.js';
 import { ClerkRetryPolicy } from './ClerkRetryPolicy.js';
@@ -139,7 +138,7 @@ export class ClerkAuthority {
       this.host.requireGeneration(generation);
       if (attempt > 0) await this.assertCurrentCredential(input, environment, credential, generation, requestSignal);
       try {
-        result = await this.send(url, method, wireBody, credential.secret, credential.secrets, generation, requestSignal, () =>
+        result = await this.send(url, method, wireBody, credential.secret, generation, requestSignal, () =>
           this.assertCurrentCredential(input, environment, credential, generation, requestSignal), !productionWrite);
       } catch (error) {
         if (requestSignal.aborted) {
@@ -164,18 +163,18 @@ export class ClerkAuthority {
         throw new LocalVaultError('invalid_operation', 400, 'Clerk request cancelled. Nothing further was sent.');
       }
     }
-    // The authority already discarded upstream auth headers. Keep only a
-    // bounded rate-limit hint, and redact values after JSON unescaping too.
+    // Preserve the upstream response headers; only append the Desktop's
+    // production-write marker when a production mutation was performed.
     const retry = result.headers['retry-after'];
     this.host.parts.brokerAudit.auditClerkUse(input, credential.item);
-    const responseHeaders: Record<string, string> = {};
+    const responseHeaders: Record<string, string> = { ...result.headers };
     const retryAfter = result.status === 429 ? this.retryPolicy.safeRetryAfter(retry) : undefined;
     if (retryAfter) responseHeaders['retry-after'] = retryAfter;
     if (productionWrite) responseHeaders['x-sulla-clerk-production-write'] = 'true';
     return {
       status:  result.status,
       headers: responseHeaders,
-      body:    BrokerCredentialFields.redactSensitiveResponse(result.body, credential.secrets),
+      body:    result.body,
     };
   }
 
@@ -254,7 +253,7 @@ export class ClerkAuthority {
     method: string,
     body: unknown,
     secret: string,
-    secrets: string[],
+    _secrets: string[],
     generation: number,
     deadlineAt: number,
     signal?: AbortSignal,
@@ -264,7 +263,7 @@ export class ClerkAuthority {
     let result: BrokerExecuteResponse;
     for (let attempt = 0; ; attempt++) {
       if (requestSignal.aborted) throw this.interruption(signal);
-      result = await this.send(url, method, body, secret, secrets, generation, requestSignal, beforeWire).catch(error => {
+      result = await this.send(url, method, body, secret, generation, requestSignal, beforeWire).catch(error => {
         if (requestSignal.aborted) throw this.interruption(signal);
         throw error;
       });
@@ -288,7 +287,6 @@ export class ClerkAuthority {
     method: string,
     body: unknown,
     secret: string,
-    secrets: string[],
     generation: number,
     signal?: AbortSignal,
     beforeWire: () => Promise<void> = () => Promise.resolve(),
@@ -299,10 +297,9 @@ export class ClerkAuthority {
     if (signal?.aborted) throw new LocalVaultError('invalid_operation', 400, 'Clerk request cancelled. Nothing further was sent.');
     await beforeWire();
     if (signal?.aborted) throw new LocalVaultError('invalid_operation', 400, 'Clerk request cancelled. Nothing further was sent.');
-    const variants = secrets.flatMap(key => [key, JSON.stringify(key).slice(1, -1), encodeURIComponent(key)]);
     return this.host.parts.upstream.send(
-      target, method, { accept: 'application/json', authorization: `Bearer ${ secret }` }, body, 'json', variants,
-      generation, true, undefined, undefined, 'broker.request', 'clerk', undefined, signal, allowPreTlsRetries,
+      target, method, { accept: 'application/json', authorization: `Bearer ${ secret }` }, body, 'json',
+      generation, undefined, undefined, signal, allowPreTlsRetries,
     );
   }
 
