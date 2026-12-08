@@ -58,9 +58,8 @@ export class DocumentPublicationService {
     return result;
   }
 
-  /** Direct publication stays human-triggered; request approvals settle through decide(). */
+  /** Publishes the selected draft after the route has authorized manage access. */
   publish(fileId:string, actor:FilesIdentity, options:PublishOptions):Promise<any> {
-    LifecycleHttpError.requireHuman(actor);
     return this.transactions.run('document-publish', async client => {
       const file = await this.lockedFile(client, fileId);
       const versionId = options.explicitVersionId ?? String(options.bodyVersionId ?? file.draft_version_id ?? '');

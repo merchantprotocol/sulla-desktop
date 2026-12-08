@@ -78,10 +78,9 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
     expect((await pool.query("SELECT count(*)::int n FROM journal WHERE file_id=$1 AND op='put'", [fileId])).rows[0].n).toBe(1);
   });
 
-  // risk: permissions — direct publication stays human-only; stale or retained files cannot be published.
-  it('refuses agent, stale-draft and retention-locked publication without changing the draft', async() => {
+  // risk: permissions — stale or retention-locked drafts cannot be published.
+  it('refuses stale-draft and retention-locked publication without changing the draft', async() => {
     const { fileId, v2 } = await document();
-    await expect(publication.publish(fileId, agent, {})).rejects.toMatchObject({ status: 403 });
     await expect(publication.publish(fileId, human, { requireExpectedDraft: true, expectedDraftVersionId: randomUUID() })).rejects.toMatchObject({ status: 409 });
     await pool.query("UPDATE files SET retention_mode='retain-until',retain_until=NOW()+interval '1 day' WHERE id=$1", [fileId]);
     await expect(publication.publish(fileId, human, {})).rejects.toMatchObject({ status: 423 });

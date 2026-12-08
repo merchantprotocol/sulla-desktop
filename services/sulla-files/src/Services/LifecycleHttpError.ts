@@ -12,10 +12,4 @@ export class LifecycleHttpError {
   }
 
   static isAgent(actor:FilesIdentity):boolean { return Boolean(actor.agentId || actor.jobId || actor.threadId) }
-
-  /** Throws 403 unless the actor is a human (not an agent run, job or thread). */
-  static requireHuman(actor:FilesIdentity):FilesIdentity {
-    if (LifecycleHttpError.isAgent(actor)) throw LifecycleHttpError.of(403, 'human identity required');
-    return actor;
-  }
 }

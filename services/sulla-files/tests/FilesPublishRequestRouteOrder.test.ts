@@ -72,8 +72,8 @@ describe('publish request listing route precedence (real app routing, recorded d
     expect(reply).toEqual({ status: 200, body: { requests: [] } });
   });
 
-  it('still refuses an agent identity (403) and a missing credential (401)', async() => {
-    expect((await get(`/v1/files/publish-requests?status=approved&fileId=${ FILE }`, token({ agent_id: 'qa-agent', job_id: 'job-1' }))).status).toBe(403);
+  it('allows an agent identity to list requests and still refuses a missing credential', async() => {
+    expect((await get(`/v1/files/publish-requests?status=approved&fileId=${ FILE }`, token({ agent_id: 'qa-agent', job_id: 'job-1' })))).toMatchObject({ status: 200, body: { requests: [expect.objectContaining({ file_id: FILE, status: 'approved' })] } });
     expect((await get(`/v1/files/publish-requests?status=approved&fileId=${ FILE }`, null)).status).toBe(401);
   });
 
@@ -102,6 +102,39 @@ describe.skipIf(!databaseUrl)('publish request listing route precedence (real ap
     expect((await fixture.request(`/v1/files/publish-requests/${ requested.body.id }/approve`, 'POST', { body: {} })).status).toBe(200);
   }, 60_000);
   afterAll(() => fixture.stop());
+
+  it('lets an agent publish its current draft directly through Files', async() => {
+    // risk: irreversible side effects — an agent can publish only the draft version it selected.
+    const agent = { agent_id: 'qa-agent', job_id: 'agent-job-direct-publish' };
+    const path = 'Use Cases/agents/qa-agent-direct-publish/agent.yaml';
+    const content = Buffer.from('Synthetic agent manifest for direct publication.');
+    const created = await fixture.request('/v1/fuse/files?collectionId=' + fixture.collectionId + '&path=' + encodeURIComponent(path),
+      'POST', { token: fixture.token(agent), body: content, headers: { 'content-type': 'application/octet-stream' } });
+    expect(created.status).toBe(201);
+    const original = await fixture.request('/v1/files/' + created.body.id, 'GET', { token: fixture.token(agent) });
+    const editedContent = Buffer.from('Edited synthetic agent manifest for direct publication.');
+    await fixture.request('/v1/fuse/files/' + created.body.id + '/content/stream', 'PUT', {
+      token: fixture.token(agent),
+      body: editedContent,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'if-match': '"' + original.body.current_version_id + '"',
+        'x-sulla-source-hash': createHash('sha256').update(content).digest('hex'),
+      },
+    });
+    const draft = await fixture.request('/v1/files/' + created.body.id, 'GET', { token: fixture.token(agent) });
+    const versionId = draft.body.draft_version_id;
+    expect(versionId).toBeTruthy();
+    expect(versionId).not.toBe(original.body.current_version_id);
+
+    const published = await fixture.request('/v1/files/' + created.body.id + '/versions/' + versionId + '/publish', 'POST', {
+      token: fixture.token(agent), body: { comment: 'publish at Jonathon’s request' },
+    });
+    expect(published.status).toBe(200);
+    expect(published.body).toMatchObject({ draft_version_id: null, published_version_id: versionId });
+    const current = await fixture.request('/v1/files/' + created.body.id, 'GET', { token: fixture.token(agent) });
+    expect(current.body).toMatchObject({ draft_version_id: null, published_version_id: versionId });
+  }, 60_000);
 
   it('lets an agent approve and publish the latest edited Use Case draft', async() => {
     // risk: irreversible side effects — approval must publish the exact current draft through Files, not a prior edit.
@@ -144,9 +177,9 @@ describe.skipIf(!databaseUrl)('publish request listing route precedence (real ap
     expect(reply.body.requests).toEqual([expect.objectContaining({ file_id: fileId, version_id: versionId, status: 'approved', path })]);
   });
 
-  it('keeps the file filter, agent refusal, credential check and file detail route', async() => {
+  it('keeps the file filter, agent request listing, credential check and file detail route', async() => {
     expect(await fixture.request(`/v1/files/publish-requests?status=approved&fileId=${ randomUUID() }`)).toMatchObject({ status: 200, body: { requests: [] } });
-    expect((await fixture.request(`/v1/files/publish-requests?status=approved&fileId=${ fileId }`, 'GET', { token: fixture.token({ agent_id: 'qa-agent', job_id: 'job-1' }) })).status).toBe(403);
+    expect((await fixture.request(`/v1/files/publish-requests?status=approved&fileId=${ fileId }`, 'GET', { token: fixture.token({ agent_id: 'qa-agent', job_id: 'job-1' }) })).status).toBe(200);
     expect((await fixture.request(`/v1/files/publish-requests?status=approved&fileId=${ fileId }`, 'GET', { token: null })).status).toBe(401);
     expect(await fixture.request(`/v1/files/${ fileId }`)).toMatchObject({ status: 200, body: { id: fileId, path } });
   });
