@@ -37,7 +37,7 @@ export class DecisionAnswerRepository {
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH eligible_origin AS MATERIALIZED (
       SELECT origin.id,origin.agent_id
       FROM conversation_history origin
-      WHERE origin.type='chat' AND (origin.id=$2 OR origin.thread_id=$2) AND origin.deleted_at IS NULL
+      WHERE origin.type IN ('chat','graph') AND (origin.id=$2 OR origin.thread_id=$2) AND origin.deleted_at IS NULL
         AND (NOT COALESCE(origin.hidden,FALSE) OR (
           origin.hidden=TRUE AND origin.source='thread-placeholder' AND origin.id=$2 AND origin.thread_id=$2
           AND $10::text='human' AND $14::text='unavailable'
@@ -75,7 +75,7 @@ export class DecisionAnswerRepository {
         CASE WHEN $10::text='human' THEN COALESCE(
           NULLIF((SELECT agent_id FROM eligible_origin),''),
           (SELECT receiver_origin.agent_id FROM conversation_history receiver_origin
-            WHERE receiver_origin.type='chat' AND (receiver_origin.id=$2 OR receiver_origin.thread_id=$2)
+            WHERE receiver_origin.type IN ('chat','graph') AND (receiver_origin.id=$2 OR receiver_origin.thread_id=$2)
               AND receiver_origin.deleted_at IS NULL AND NOT COALESCE(receiver_origin.hidden,FALSE)
               AND NULLIF(receiver_origin.agent_id,'') IS NOT NULL
             ORDER BY (receiver_origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
