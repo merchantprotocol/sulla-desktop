@@ -163,7 +163,7 @@ describe('persistent questions', () => {
       markQuestionAnswerUnavailable: vi.fn(async() => undefined),
     };
     const sender = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn().mockResolvedValue({ id: 'thread-a' }) }, sender, jobMessages);
+    const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn().mockResolvedValue({ id: 'thread-a', agentId: 'asking-channel', type: 'graph' as const }) }, sender, jobMessages);
     const service = new DecisionService(handler, { decisions: f.decisions as any, pendingDecisions: repository as any,
       askerWaiter: new DecisionAskerWaiter({ park: parking } as any) });
     const request = await service.requestQuestion(input);

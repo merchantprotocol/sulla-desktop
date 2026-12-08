@@ -14,6 +14,8 @@ import { DecisionService } from '../../../services/DecisionService';
 import { PublishApprovalCoordinator } from '../../../tools/files/PublishApprovalCoordinator';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 
+import type { DecisionRecord } from '@pkg/shared/decisions';
+
 describe('DecisionService', () => {
   const activeInboxAnswer = async(task?: any) => {
     let stored: any;
@@ -34,7 +36,7 @@ describe('DecisionService', () => {
     };
     const wake = vi.fn(async() => true);
     const handler = new LateDecisionAnswerHandler(pendingDecisions as any,
-      { find: vi.fn(async() => ({ id: 'origin-chat' })) }, { send: wake });
+      { find: vi.fn(async(record: DecisionRecord) => ({ id: record.conversationId, agentId: null, type: 'chat' as const })) }, { send: wake });
     const service = new DecisionService(handler, {
       decisions: decisions as any,
       pendingDecisions: pendingDecisions as any,
@@ -97,7 +99,7 @@ describe('DecisionService', () => {
       }),
     };
     const send = vi.fn(async() => true);
-    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn(async() => ({ id: 'restarted-chat' })) }, { send });
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn(async(record: DecisionRecord) => ({ id: record.conversationId, agentId: null, type: 'chat' as const })) }, { send });
     const settle = vi.fn(async() => true);
     const service = new DecisionService(handler, { decisions: { settle } as any, pendingDecisions: pendingDecisions as any });
     const response = { id: stored.id, conversationId: stored.conversationId, action: 'answered' as const,
@@ -116,7 +118,7 @@ describe('DecisionService', () => {
     const approval = { id: 'approval-answer-attempt', conversationId: 'approval-origin', channel: 'chat', title: 'Publish?', kind: 'approval',
       status: 'pending', attention: 'active', createdAt: 1, expiresAt: 2, payload: { toolName: 'publish_preview' } } as any;
     const queueLateAnswer = vi.fn();
-    const lateAnswer = new LateDecisionAnswerHandler({ queueLateAnswer } as any, { find: vi.fn(async() => ({ id: 'approval-chat' })) }, { send: vi.fn() });
+    const lateAnswer = new LateDecisionAnswerHandler({ queueLateAnswer } as any, { find: vi.fn(async(record: DecisionRecord) => ({ id: record.conversationId, agentId: null, type: 'chat' as const })) }, { send: vi.fn() });
     const expirePending = vi.fn(async() => undefined);
     const service = new DecisionService(lateAnswer, {
       decisions: { expirePending } as any, pendingDecisions: { findById: vi.fn(async() => approval) } as any,
@@ -481,7 +483,7 @@ describe('DecisionService', () => {
       openRoutedQuestions: vi.fn(async() => []),
     };
     const handler = new LateDecisionAnswerHandler(pendingDecisions as any,
-      { find: vi.fn(async() => ({ id: 'child-thread' })) }, wake, jobMessages);
+      { find: vi.fn(async(record: DecisionRecord) => ({ id: record.conversationId, agentId: 'asking-channel', type: 'graph' as const })) }, wake, jobMessages);
     const service = new DecisionService(handler, { pendingDecisions: pendingDecisions as any, decisions: { listRecent: vi.fn() } as any });
     const changed: any[] = [];
     service.subscribe(record => changed.push(record));

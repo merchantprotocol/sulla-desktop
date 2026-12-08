@@ -127,7 +127,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await insert(record);
     await db.query("INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES('legacy-pending-chat','legacy-pending-thread','legacy-agent','chat')");
     const send = vi.fn(async() => true);
-    const handler = new LateDecisionAnswerHandler(decisions, { find: threadId => decisions.findConversation(threadId) }, { send });
+    const handler = new LateDecisionAnswerHandler(decisions, { find: record => decisions.findConversation(record) }, { send });
     const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const,
       answers: [{ question: 'Choose?', selected: ['A'] }] };
 
@@ -154,7 +154,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await db.query("INSERT INTO conversation_history(id,thread_id,type,hidden,source) VALUES('placeholder-origin-thread','placeholder-origin-thread','chat',TRUE,'thread-placeholder')");
     const send = vi.fn(async() => true);
     const queue = vi.spyOn(decisions, 'queueLateAnswer');
-    const handler = new LateDecisionAnswerHandler(decisions, { find: threadId => decisions.findConversation(threadId) }, { send });
+    const handler = new LateDecisionAnswerHandler(decisions, { find: record => decisions.findConversation(record) }, { send });
 
     await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
       answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({
@@ -181,7 +181,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await db.query(`INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES
       ('closed-placeholder-job','stopped',1,'[{"threadId":"closed-placeholder-thread","agentId":"worker","status":"stopped"}]'::jsonb)`);
     const send = vi.fn(async() => true);
-    const handler = new LateDecisionAnswerHandler(decisions, { find: (threadId, options) => decisions.findConversation(threadId, options) }, { send });
+    const handler = new LateDecisionAnswerHandler(decisions, { find: (record, options) => decisions.findConversation(record, options) }, { send });
 
     await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
       answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({

@@ -277,6 +277,34 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
       }
     });
 
+    it('prefers the custody-verified graph header over a visible chat header for the same conversation', async() => {
+      // risk: routing — the verified graph header is the asker's thread and owns the answer receiver identity.
+      const id = `graph-chat-collision-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const chatHeaderId = `${ id }-chat-header`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const { handler } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, taskStatus: 'parked' });
+        await seedGraphHeader(threadId, 'graph-channel-agent', true);
+        await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type,last_active_at)
+          VALUES ($1,$2,'chat-owner','chat',NOW()+INTERVAL '1 minute')`, [chatHeaderId, threadId]);
+        await seedDecision(record);
+
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
+        const transcript = await database.query<{ conversation_id: string }>(
+          'SELECT conversation_id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(transcript).toEqual([{ conversation_id: threadId }]);
+        const inbox = await database.query<{ receiver_agent_id: string }>(
+          'SELECT receiver_agent_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        expect(inbox).toEqual([{ receiver_agent_id: 'graph-channel-agent' }]);
+      } finally {
+        await cleanup(record, [threadId, chatHeaderId], [jobId]);
+      }
+    });
+
     it.each([
       { name: 'missing askerJobId', payload: { answerRoute: 'inbox', askerTaskIndex: '0' }, requestedBy: undefined, taskThreadSuffix: 'thread' },
       { name: 'task thread mismatch', payload: (jobId: string) => ({ answerRoute: 'inbox', askerJobId: jobId, askerTaskIndex: '0' }), requestedBy: undefined, taskThreadSuffix: 'other-thread' },

@@ -14,7 +14,10 @@ const response = { id: record.id, conversationId: record.conversationId, action:
 function fixture() {
   const decisions = { queueLateAnswer: vi.fn().mockResolvedValue({ ...record, status: 'answered', attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers }), findById: vi.fn(), taskForThread: vi.fn(),
     markQuestionAnswerUnavailable: vi.fn(), markQuestionAnswerDelivered: vi.fn().mockResolvedValue(true), markJobAnswerDelivered: vi.fn().mockResolvedValue(true) };
-  const send = vi.fn().mockResolvedValue(true); const conversations = { find: vi.fn().mockResolvedValue({ id: 'thread-1' }) };
+  const send = vi.fn().mockResolvedValue(true); const conversations = { find: vi.fn(async(record: DecisionRecord) => {
+    const graph = Boolean(record.payload?.askerJobId);
+    return { id: record.conversationId, agentId: graph ? 'asking-channel' : null, type: graph ? 'graph' as const : 'chat' as const };
+  }) };
   return { decisions, send, conversations, handler: new LateDecisionAnswerHandler(decisions, conversations, { send }) };
 }
 describe('durable late answers', () => {
@@ -142,7 +145,7 @@ describe('durable late answers', () => {
     };
     const jobMessages = { send: vi.fn(async() => true) };
     const sender = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn().mockResolvedValue({ id: delegated.conversationId }) }, sender, jobMessages);
+    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn().mockResolvedValue({ id: delegated.conversationId, agentId: 'asking-channel', type: 'graph' as const }) }, sender, jobMessages);
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true, reason: 'Answer queued in the delegated task mailbox.' });
     expect(decisions.recordJobAnswer).toHaveBeenCalledWith(delegated, response.answers);
@@ -160,7 +163,7 @@ describe('durable late answers', () => {
     };
     const jobMessages = { send: vi.fn(async() => true) };
     const sender = { send: vi.fn() };
-    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn().mockResolvedValue({ id: 'thread-1' }) }, sender, jobMessages);
+    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn().mockResolvedValue({ id: delegated.conversationId, agentId: 'asking-channel', type: 'graph' as const }) }, sender, jobMessages);
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true, reason: expect.stringContaining('retained in the original chat') });
     expect(decisions.queueLateAnswer).toHaveBeenCalledOnce();

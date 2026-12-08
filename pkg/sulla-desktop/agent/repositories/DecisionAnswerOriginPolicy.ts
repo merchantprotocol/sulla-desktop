@@ -39,8 +39,8 @@ export class DecisionAnswerOriginPolicy {
       JOIN conversation_history origin ON origin.id=$2 OR origin.thread_id=$2
       WHERE decision.id=$1 AND decision.record->>'kind'='question' AND decision.record->>'conversationId'=$2
         AND ${ predicate }
-      ORDER BY (NOT COALESCE(origin.hidden,FALSE)) DESC,
-        (origin.source IS DISTINCT FROM 'thread-placeholder') DESC,origin.last_active_at DESC NULLS LAST
+      ORDER BY (origin.type='graph') DESC, (NOT COALESCE(origin.hidden,FALSE)) DESC,
+        (origin.source IS DISTINCT FROM 'thread-placeholder') DESC, origin.last_active_at DESC NULLS LAST, origin.id DESC
       LIMIT 1`, [record.id, record.conversationId, actorKind, options.allowHiddenPlaceholder === true]);
     return rows[0] ?? null;
   }
