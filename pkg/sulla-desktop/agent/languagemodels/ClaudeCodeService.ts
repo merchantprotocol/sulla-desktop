@@ -525,6 +525,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const turn: ClaudeTurnState = { handedOff: false };
     return runWithCliFaultRecovery('Claude Code', attempt => this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), {}, options, false, turn), {
       signal:   options.signal,
+      podId:    currentAgentContainerRuntime()?.podId,
       canRetry: () => true,
       maxAttempts: options.disableCliRecovery ? 1 : undefined,
       onRetry:  (error, attempt) => logClaudeRetry(error, attempt, messages),
@@ -599,6 +600,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
       const turn: ClaudeTurnState = { handedOff: false };
       const result = await runWithCliFaultRecovery('Claude Code', attempt => this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, options, false, turn), {
         signal:   options.signal,
+        podId:    currentAgentContainerRuntime()?.podId,
         canRetry: () => !toolStarted,
         maxAttempts: options.disableCliRecovery ? 1 : undefined,
         onRetry:  (error, attempt) => logClaudeRetry(error, attempt, messages),

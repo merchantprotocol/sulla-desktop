@@ -8,7 +8,9 @@ import {
   legacyProviderFailure,
 } from './failures';
 import { InfrastructureFailure, ProviderBridgeDeniedFailure, isProviderBridgeDenial } from './providerRecovery';
-import { VaultAvailabilityGate, VaultLockedError, VaultUnavailableError, type VaultGate } from './vaultGate';
+import {
+  VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN, VaultAvailabilityGate, VaultLockedError, VaultUnavailableError, type VaultGate,
+} from './vaultGate';
 
 export const CLI_RECOVERY_MAX_ATTEMPTS = 2;
 export const CLI_RECOVERY_BACKOFF_MS = 750;
@@ -195,12 +197,14 @@ export async function runWithCliFaultRecovery<T>(
     /** Told when the run pauses for a locked or unreachable vault. */
     onVaultWait?: (kind: 'locked' | 'unreachable') => void;
     vaultGate?:   VaultGate;
+    /** Provider bridge lease identity shared by this CLI run and its bridge requests. */
+    podId?:       string;
   },
 ): Promise<T> {
   const maxAttempts = options.maxAttempts ?? CLI_RECOVERY_MAX_ATTEMPTS;
   const vaultGate = options.vaultGate ?? new VaultAvailabilityGate();
   let lastFault: CliFaultError | undefined;
-  let vaultWaited = false;
+  let vaultWaits = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (options.signal?.aborted) throw abortError();
@@ -211,18 +215,27 @@ export async function runWithCliFaultRecovery<T>(
       if (isAbortFailure(error, options.signal)) throw abortError();
       // The CLI only saw failed requests; the bridge recorded that the vault was the cause.
       // Retry briefly without spending an attempt, then surface a typed Vault failure.
-      const vault = vaultGate.failureSince(attemptStartedAt);
+      const vault = vaultGate.failureSince(attemptStartedAt, options.podId);
       if (vault) {
-        if (!vaultWaited && options.canRetry()) {
-          vaultWaited = true;
+        if (vaultWaits < VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN) {
+          vaultWaits++;
           options.onVaultWait?.(vault);
-          if (await vaultGate.waitUntilAvailable(options.signal)) {
+          if (await vaultGate.waitUntilAvailable(options.signal, options.podId)) {
+            if (!options.canRetry()) throw error;
             attempt--;
             continue;
           }
           if (options.signal?.aborted) throw abortError();
+          throw vault === 'locked' ? new VaultLockedError(error) : new VaultUnavailableError(error);
         }
-        throw vault === 'locked' ? new VaultLockedError(error) : new VaultUnavailableError(error);
+        if (vault === 'locked') throw new VaultLockedError(error);
+        // Three gates reported the vault available; do not mislabel a later CLI
+        // failure as a vault outage just because this pod has another old record.
+        if (isCliFault(error)) {
+          lastFault = error;
+          break;
+        }
+        throw error;
       }
       if (isContainerLifecycleLost(error)) throw new ContainerLifecycleLostError(error);
       // The account cannot use this model: every re-run fails the same way, and

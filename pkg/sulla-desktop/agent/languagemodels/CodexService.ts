@@ -380,6 +380,7 @@ export class CodexService extends BaseLanguageModel {
     const runOptions = { ...options, diagnosticRunId: crypto.randomUUID() };
     return runWithCliFaultRecovery('Codex', attempt => this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), {}, runOptions), {
       signal:   options.signal,
+      podId:    currentAgentContainerRuntime()?.podId,
       canRetry: () => true,
       onRetry:  (error, attempt) => failureDiagnostics.retry(error, attempt, options.conversationId ?? '__default__', runOptions.diagnosticRunId),
     });
@@ -435,6 +436,7 @@ export class CodexService extends BaseLanguageModel {
       };
       const result = await runWithCliFaultRecovery('Codex', attempt => this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, runOptions), {
         signal:   options.signal,
+        podId:    currentAgentContainerRuntime()?.podId,
         canRetry: () => !toolStarted,
         onRetry:  (error, attempt) => failureDiagnostics.retry(error, attempt, options.conversationId ?? '__default__', runOptions.diagnosticRunId),
       });

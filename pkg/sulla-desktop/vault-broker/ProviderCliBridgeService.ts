@@ -350,7 +350,8 @@ export class ProviderCliBridgeService {
           ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
         });
       }
-      if (upstream.status === 423) vaultHealthMonitor.record('locked'); else vaultHealthMonitor.recordSuccess();
+      if (upstream.status === 423) vaultHealthMonitor.record('locked', context.pod_id);
+      else vaultHealthMonitor.recordSuccess(context.pod_id);
       if (upstream.status >= 400) {
         console.warn(`[ProviderCliBridge] upstream ${ definition.integration } ${ upstreamPath } returned ${ upstream.status }`);
       }
@@ -504,9 +505,12 @@ export class ProviderCliBridgeService {
         return;
       }
       const failure = ProviderCliBridgeFailurePolicy.classifyProviderBridgeFailure(error, stage);
-      const brokerStatus = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : undefined;
+      const brokerFailure = error as { name?: unknown; status?: unknown };
+      const brokerStatus = brokerFailure?.name === 'VaultBrokerError' && typeof brokerFailure.status === 'number'
+        ? brokerFailure.status
+        : undefined;
       const vaultKind = VaultHealthMonitor.failureKind(brokerStatus, failure.errorCode === 'vault_locked' ? 'vault_locked' : failure.reason);
-      if (vaultKind) vaultHealthMonitor.record(vaultKind);
+      if (vaultKind) vaultHealthMonitor.record(vaultKind, identity.context.pod_id);
       const safeType = ProviderCliBridgeFailurePolicy.safeToken(failure.type);
       const safeCode = ProviderCliBridgeFailurePolicy.safeToken(failure.errorCode);
       const safeReason = ProviderCliBridgeFailurePolicy.safeToken(failure.reason);

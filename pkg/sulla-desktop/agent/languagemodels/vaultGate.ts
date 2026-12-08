@@ -12,15 +12,16 @@ import { vaultHealthMonitor, type VaultFailureKind, type VaultHealthMonitor } fr
 import { VaultLocked, VaultUnreachable } from './failures';
 
 export interface VaultGate {
-  /** Vault cause recorded by the provider bridge at or after `since` (ms epoch). */
-  failureSince(since: number): VaultFailureKind | undefined;
+  /** Vault cause recorded by the provider bridge at or after `since` for this run (ms epoch). */
+  failureSince(since: number, podId?: string): VaultFailureKind | undefined;
   /** Returns true when available, false only when aborted; rejects with a typed vault error otherwise. */
-  waitUntilAvailable(signal?: AbortSignal): Promise<boolean>;
+  waitUntilAvailable(signal?: AbortSignal, podId?: string): Promise<boolean>;
 }
 
-export const VAULT_UNAVAILABLE_RETRY_TIMEOUT_MS = 5_000;
-export const VAULT_RETRY_INITIAL_BACKOFF_MS = 100;
-const VAULT_RETRY_MAX_BACKOFF_MS = 500;
+export const VAULT_UNAVAILABLE_RETRY_TIMEOUT_MS = 60_000;
+export const VAULT_RETRY_INITIAL_BACKOFF_MS = 500;
+export const VAULT_RETRY_MAX_BACKOFF_MS = 8_000;
+export const VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN = 3;
 
 export type VaultAvailability = 'unlocked' | 'locked' | 'unreachable';
 export type VaultAvailabilityProbe = (signal: AbortSignal) => Promise<VaultAvailability>;
@@ -36,10 +37,15 @@ export class VaultLockedError extends VaultLocked {
 
 /** Bounded unavailable-vault failure while preserving existing VaultUnreachable classification. */
 export class VaultUnavailableError extends VaultUnreachable {
-  constructor(cause?: unknown) {
+  readonly waitedMs: number;
+
+  constructor(cause?: unknown, waitedMs = VAULT_UNAVAILABLE_RETRY_TIMEOUT_MS) {
     super('vault', { status: 503, cause });
     this.name = 'VaultUnavailableError';
-    this.message = 'vault is unavailable';
+    this.waitedMs = Math.max(0, waitedMs);
+    const seconds = Math.max(1, Math.ceil(this.waitedMs / 1_000));
+    const unit = seconds === 1 ? 'second' : 'seconds';
+    this.message = `The Password Vault couldn't be reached for ${ seconds } ${ unit }. You can resume or retry this agent.`;
   }
 }
 
@@ -63,28 +69,31 @@ export class VaultAvailabilityGate implements VaultGate {
     }
   }
 
-  failureSince(since: number): VaultFailureKind | undefined {
-    return this.health.failureSince(since);
+  failureSince(since: number, podId?: string): VaultFailureKind | undefined {
+    return this.health.failureSince(since, podId);
   }
 
-  async waitUntilAvailable(signal?: AbortSignal): Promise<boolean> {
-    const deadline = Date.now() + Math.max(0, this.timeoutMs);
+  async waitUntilAvailable(signal?: AbortSignal, podId?: string): Promise<boolean> {
+    const startedAt = Date.now();
+    const deadline = startedAt + Math.max(0, this.timeoutMs);
     let backoffMs = Math.max(1, this.initialBackoffMs);
 
     while (!signal?.aborted) {
       const remainingMs = deadline - Date.now();
 
-      if (remainingMs <= 0) throw new VaultUnavailableError();
+      if (remainingMs <= 0) throw new VaultUnavailableError(undefined, Date.now() - startedAt);
       const availability = await this.probeWithin(remainingMs, signal);
 
       if (availability === 'aborted' || signal?.aborted) return false;
       if (availability === 'locked') throw new VaultLockedError();
       if (availability === 'unlocked') {
-        this.health.recordSuccess();
+        this.health.recordSuccess(podId);
 
         return true;
       }
-      if (availability === 'timed-out' || Date.now() >= deadline) throw new VaultUnavailableError();
+      if (availability === 'timed-out' || Date.now() >= deadline) {
+        throw new VaultUnavailableError(undefined, Date.now() - startedAt);
+      }
       if (!await this.waitBeforeRetry(Math.min(backoffMs, deadline - Date.now()), signal)) return false;
       backoffMs = Math.min(backoffMs * 2, VAULT_RETRY_MAX_BACKOFF_MS);
     }
@@ -163,9 +172,11 @@ export class VaultAvailabilityGate implements VaultGate {
 export class VaultUnreachableRecovery {
   constructor(private readonly gate: VaultGate = new VaultAvailabilityGate()) {}
 
-  async replayPrimary<T>(failure: VaultUnreachable, replay: () => Promise<T>, signal?: AbortSignal, unsafeToReplay = false): Promise<T> {
+  async replayPrimary<T>(
+    failure: VaultUnreachable, replay: () => Promise<T>, signal?: AbortSignal, unsafeToReplay = false, podId?: string,
+  ): Promise<T> {
     if (unsafeToReplay) throw failure;
-    if (!await this.gate.waitUntilAvailable(signal)) {
+    if (!await this.gate.waitUntilAvailable(signal, podId)) {
       if (signal?.aborted) throw signal.reason ?? new Error('Operation aborted');
       throw new VaultUnavailableError(failure);
     }
