@@ -14,6 +14,7 @@ import { ManifestChunkRegistry } from './ManifestChunkRegistry.js';
 import { loadFileContent } from './preview.js';
 import { registerResidencyRoutes } from './residencyHttp.js';
 import { SharesService } from './shares.js';
+import type { ShareCloudBroker } from './Services/ShareCloudGateway.js';
 import { CatalogSyncService } from './cloudRemote/catalogSync.js';
 import { DesktopRequestSyncService } from './cloudRemote/desktopRequests.js';
 import { Store } from './store.js';
@@ -138,6 +139,7 @@ export interface FilesApplicationDependencies {
   indexer?:IndexingQueue;
   chunkStore?:Store;
   cloudSync?:CloudSyncService;
+  shareCloudBroker?:ShareCloudBroker;
   /** Drops the served principal's cached keys when Desktop signs out or locks. */
   profileCaches?:{ invalidateCurrent():void };
 }
@@ -202,7 +204,7 @@ export class FilesApplication {
   private core(app:express.Express):FilesCore {
     const { db, config, filesLifecycle, chunkStore } = this.dependencies;
     const store = chunkStore ?? new Store(config.chunkRoot);
-    const shares = new SharesService(db, config, store);
+    const shares = new SharesService(db, config, store, { cloudBroker: this.dependencies.shareCloudBroker });
     const ready = () => filesLifecycle ? filesLifecycle.ready : Boolean(config.keyring?.unlocked);
     app.locals.catalogSync = new CatalogSyncService(db, config, ready);
     app.locals.desktopRequests = new DesktopRequestSyncService(db, config, store, shares);
@@ -371,6 +373,7 @@ export function createApp(
   indexer?:IndexingQueue,
   chunkStore?:Store,
   cloudSync?:CloudSyncService,
+  shareCloudBroker?:ShareCloudBroker,
 ) {
-  return new FilesApplication({ db, config, manager, search, onUnlock, onLock, onRecover, residency, filesLifecycle, bootstrapAuthority, indexer, chunkStore, cloudSync }).build();
+  return new FilesApplication({ db, config, manager, search, onUnlock, onLock, onRecover, residency, filesLifecycle, bootstrapAuthority, indexer, chunkStore, cloudSync, shareCloudBroker }).build();
 }
