@@ -16,9 +16,6 @@ export class AgentDefinitionToolPolicy {
       .filter((name): name is string => typeof name === 'string')
       .map(name => name.trim())
       .filter(Boolean))];
-    // `exec` has historically exposed the full Sulla CLI catalog, even when
-    // an agent definition also lists individual tools.
-    if (names.includes('exec')) return null;
     return names.length ? names : null;
   }
 

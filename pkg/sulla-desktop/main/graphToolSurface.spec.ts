@@ -57,17 +57,18 @@ describe('graph-bound question tool surface', () => {
 
   it('allows catalog tools from a container session when exec is listed', async() => {
     // risk: permissions — an exec-enabled container must retain access to the full catalog.
-    const state = graphState('container-child', ['exec', 'files_read']);
+    const state = graphState('container-child', ['exec', 'files/search']);
     const allowed = resolveGraphToolSurface(state.metadata, new AgentAwarenessPolicy())!;
+    const executionContext: ToolExecutionContext = {
+      v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: 'synthetic-user', org_id: 'synthetic-org',
+      agent_id: 'synthetic-agent', pod_id: 'synthetic-pod', thread_id: 'container-child', job_id: 'synthetic-job',
+      device_id: 'synthetic-device', scopes: ['*'], iat: 1, exp: 9999999999,
+      jti: 'synthetic-jti', request_id: 'synthetic-request',
+    };
     const call = vi.fn(async() => ({ success: true, result: 'docker is available' }));
     const getTool = vi.fn(async() => ({ name: 'docker/ps', metadata: { category: 'docker' }, call }));
     const handler = buildGraphToolHandler(allowed, getTool,
-      {
-        state,
-        executionContext: {} as ToolExecutionContext,
-        resolveClerkCaller: async() => ({}),
-        executionTarget: () => undefined,
-      }, new AgentAwarenessPolicy());
+      { state, executionContext, resolveClerkCaller: async() => ({}), executionTarget: () => undefined }, new AgentAwarenessPolicy());
 
     const result = await handler({ tool: 'docker/ps' }, { signal: new AbortController().signal });
 

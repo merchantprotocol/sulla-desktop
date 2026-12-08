@@ -15,12 +15,13 @@ export function sessionAllowsTool(
   toolName: string,
   metadata: unknown,
   awarenessPolicy: AgentAwarenessPolicy,
+  execGrantsCatalog = true,
 ): boolean {
   if (!awarenessPolicy.allowsTool(metadata, toolName)) return false;
   if (!Array.isArray(allowed) || allowed.length === 0) return true;
   if (allowed.includes(toolName)) return true;
 
-  return allowed.includes('exec');
+  return execGrantsCatalog && allowed.includes('exec');
 }
 
 /** Installation token or a currently-live graph-bound container token. */
