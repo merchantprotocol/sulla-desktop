@@ -54,7 +54,6 @@ import { BrokerHttpBody } from './localAuthority/BrokerHttpBody.js';
 import { LocalAuthorityCrypto } from './localAuthority/LocalAuthorityCrypto.js';
 import type { UnlockedKeys } from './localAuthority/LocalAuthorityTypes.js';
 import { LocalVaultError } from './localAuthority/LocalVaultError.js';
-import { SullaCloudDesktopRoutePolicy } from './localAuthority/SullaCloudDesktopRoutePolicy.js';
 import { ProfileScopedMap } from './profiles/ProfileScopedMap.js';
 import { CredentialReadCache } from './localAuthority/CredentialReadCache.js';
 
@@ -68,8 +67,6 @@ export function extractBoundedChatgptAccountId(...tokens: unknown[]): string | u
 
 /** Pure helpers exposed for specs (same functions as before E9, now static methods that never use `this`). */
 export const localAuthorityTestHooks = {
-  allowsByoUsageCloudRequest:             SullaCloudDesktopRoutePolicy.allowsByoUsageCloudRequest,
-  allowsSullaCloudDesktopRequest:         SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest,
   credentialField:                        BrokerCredentialFields.credentialField,
   operationDigest:                        LocalAuthorityCrypto.operationDigest,
   privateAddress:                         BrokerAddressPolicy.privateAddress,

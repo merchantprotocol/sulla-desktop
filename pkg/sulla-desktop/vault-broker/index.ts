@@ -322,11 +322,6 @@ export class LocalVaultBrokerClient {
     path: string, request: BrokerExecuteRequest, signal?: AbortSignal,
     transport = this.transport, bridgeCallId?: string, onRequestSent?: () => void,
   ): Promise<Response> {
-    if (!request.claims?.sub || !request.claims.agent_id || !request.claims.pod_id) {
-      const error = new VaultBrokerError('invalid_caller_identity', 'Vault broker request has incomplete caller claims', 401);
-      this.observeError(error);
-      throw error;
-    }
     try {
       const headers = ProviderCallCorrelation.headersWithBridgeCallId(await this.serviceHeaders(true), bridgeCallId);
       onRequestSent?.();

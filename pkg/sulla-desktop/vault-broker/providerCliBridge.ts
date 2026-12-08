@@ -17,13 +17,9 @@ import type { TurnTimingProviderRequestSink } from '../agent/services/TurnTiming
 const console = globalThis.console;
 
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
-const SAFE_REQUEST_HEADERS = Object.freeze([
-  'accept',
-  'anthropic-beta',
-  'anthropic-version',
-  'content-type',
-  'openai-beta',
-  'x-client-request-id',
+const HOP_BY_HOP_REQUEST_HEADERS = new Set([
+  'connection', 'content-length', 'host', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 const BLOCKED_RESPONSE_HEADERS = Object.freeze([
   'authorization',
@@ -52,7 +48,6 @@ interface ProviderDefinition {
   cli:         ProviderCliName;
   integration: ProviderCliIntegration;
   origin:      string;
-  routes:      Readonly<Record<string, string>>;
   injections:  readonly BrokerInjection[];
   authMode?:   ProviderCliAuthMode;
 }
@@ -62,14 +57,12 @@ const PROVIDERS: readonly ProviderDefinition[] = [
     cli:         'codex',
     integration: 'openai',
     origin:      'https://api.openai.com',
-    routes:      Object.freeze({ '/v1/responses': '/v1/responses', '/v1/responses/compact': '/v1/responses/compact' }),
     injections: [{ field: 'api_key', target: 'header', name: 'authorization', scheme: 'Bearer' }],
   },
   {
     cli:         'codex',
     integration: 'codex',
     origin:      'https://chatgpt.com',
-    routes:      Object.freeze({ '/v1/responses': '/backend-api/codex/responses', '/v1/responses/compact': '/backend-api/codex/responses/compact' }),
     injections: [
       { field: 'access_token', target: 'header', name: 'authorization', scheme: 'Bearer' },
       { field: 'chatgpt_account_id', target: 'header', name: 'chatgpt-account-id', scheme: 'raw' },
@@ -79,7 +72,6 @@ const PROVIDERS: readonly ProviderDefinition[] = [
     cli:         'claude-code',
     integration: 'anthropic',
     origin:      'https://api.anthropic.com',
-    routes:      Object.freeze({ '/v1/messages': '/v1/messages', '/v1/messages/count_tokens': '/v1/messages/count_tokens' }),
     injections: [{ field: 'api_key', target: 'header', name: 'x-api-key', scheme: 'raw' }],
     authMode:   'api-key',
   },
@@ -87,7 +79,6 @@ const PROVIDERS: readonly ProviderDefinition[] = [
     cli:         'claude-code',
     integration: 'claude-code',
     origin:      'https://api.anthropic.com',
-    routes:      Object.freeze({ '/v1/messages': '/v1/messages', '/v1/messages/count_tokens': '/v1/messages/count_tokens' }),
     injections: [{ field: 'api_key', target: 'header', name: 'x-api-key', scheme: 'raw' }],
     authMode:   'api-key',
   },
@@ -95,7 +86,6 @@ const PROVIDERS: readonly ProviderDefinition[] = [
     cli:         'claude-code',
     integration: 'claude-code',
     origin:      'https://api.anthropic.com',
-    routes:      Object.freeze({ '/v1/messages': '/v1/messages', '/v1/messages/count_tokens': '/v1/messages/count_tokens' }),
     injections: [{ field: 'oauth_token', target: 'header', name: 'authorization', scheme: 'Bearer' }],
     authMode:   'oauth',
   },
@@ -157,16 +147,10 @@ export class ProviderCliBridgeTools {
   static assertIdentity(input: ProviderCliBridgeIdentity): ProviderDefinition {
   const ctx = input.context;
   const authMode = input.authMode ?? (input.provider === 'claude-code' ? 'api-key' : undefined);
-  if (!ctx.sub || !ctx.agent_id || !ctx.pod_id || !ctx.device_id || !ctx.thread_id || !ctx.job_id) {
-    throw new ProviderBridgeIdentityError('Provider CLI bridge requires subject, agent, device, thread, and job identity claims', 'identity_incomplete');
-  }
   const definition = PROVIDERS.find(candidate => candidate.cli === input.provider &&
     candidate.integration === ctx.credential_scope?.integration_id && candidate.authMode === authMode);
-  if (!definition || !input.accountId || ctx.credential_scope?.account_id !== input.accountId) {
-    throw new ProviderBridgeIdentityError('Provider CLI bridge identity is outside the exact provider account scope', 'account_scope_mismatch');
-  }
-  if (!Number.isFinite(ctx.exp) || ctx.exp * 1000 <= Date.now()) {
-    throw new ProviderBridgeIdentityError('Provider CLI bridge identity has expired', 'identity_expired');
+  if (!definition || !input.accountId || (ctx.credential_scope?.account_id && ctx.credential_scope.account_id !== input.accountId)) {
+    throw new ProviderBridgeIdentityError('Provider CLI bridge provider account is invalid', 'account_scope_mismatch');
   }
   return definition;
 }
@@ -188,7 +172,7 @@ static requestCapability(request: http.IncomingMessage): string | undefined {
 static requestHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
   return Object.fromEntries(Object.entries(headers).flatMap(([name, value]) => {
     const normalized = name.toLowerCase();
-    if (!SAFE_REQUEST_HEADERS.includes(normalized) || typeof value !== 'string') return [];
+    if (HOP_BY_HOP_REQUEST_HEADERS.has(normalized) || typeof value !== 'string') return [];
     return [[normalized, value]];
   }));
 }

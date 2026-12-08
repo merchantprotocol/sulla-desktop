@@ -27,11 +27,10 @@ import { APPROVAL_TTL_MS, MAX_CREDENTIAL_BYTES, MAX_FILES_SYNC_UPLOAD_BYTES, MAX
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
-import { SullaCloudDesktopRoutePolicy } from './SullaCloudDesktopRoutePolicy.js';
 
 /**
  * The owner's Sulla Cloud session inside the vault: token adoption and sign-out, refresh-ahead
- * access tokens, allowlisted Desktop requests, agent mailboxes and the Cloud relay room.
+ * access tokens, Desktop requests, agent mailboxes and the Cloud relay room.
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class SullaCloudService {
@@ -135,10 +134,7 @@ export class SullaCloudService {
       throw new LocalVaultError('invalid_operation', 400, 'Sulla Cloud request path is invalid');
     }
     if (target.origin !== `https://${ SULLA_CLOUD_HOST }` || input.path !== `${ target.pathname }${ target.search }`) {
-      throw new LocalVaultError('destination_denied', 403, 'Sulla Cloud request must use an allowlisted relative path');
-    }
-    if (!SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest(method, target.pathname)) {
-      throw new LocalVaultError('policy_denied', 403, 'Sulla Cloud request path or method is not allowlisted');
+      throw new LocalVaultError('destination_denied', 403, 'Sulla Cloud request must use a relative path on Sulla Cloud');
     }
     const state = await this.host.integrationStateRepository.findActive<{ active_account_id: string }>(keys.userId, SULLA_CLOUD_INTEGRATION_ID);
     const accountId = state.rows[0]?.active_account_id;
@@ -153,7 +149,8 @@ export class SullaCloudService {
       injections: [], responseType: input.responseType ?? 'json',
     };
     const { credential, item } = await this.freshSullaCloudAccessToken(request, true);
-    const headers = SullaCloudDesktopRoutePolicy.filterRequestHeaders(input.headers);
+    const headers = Object.fromEntries(Object.entries(input.headers ?? {})
+      .filter(([name, value]) => name.toLowerCase() !== 'authorization' && typeof value === 'string'));
     headers.authorization = `Bearer ${ credential }`;
     const body = input.bodyEncoding === 'base64' && typeof input.body === 'string' ? Buffer.from(input.body, 'base64') : input.body;
     const pinned = await this.host.parts.upstream.validateTarget(target.toString());

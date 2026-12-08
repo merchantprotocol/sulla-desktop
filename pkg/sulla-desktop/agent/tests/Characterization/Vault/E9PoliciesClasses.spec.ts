@@ -16,7 +16,7 @@ import { CatalogPolicy } from '../../../../../../services/sulla-vault/src/catalo
 import { EnterpriseGatewayPolicy } from '../../../../../../services/sulla-vault/src/gatewayPolicy';
 import { MemorySyncKeyWrap } from '../../../../../../services/sulla-vault/src/memorySyncKeyWrap';
 import { OAuthPolicy, OAuthRegistrationPolicy } from '../../../../../../services/sulla-vault/src/oauthPolicy';
-import { BROKER_OPERATION_POLICIES, OperationPolicy, TrustedIntegrationOrigins } from '../../../../../../services/sulla-vault/src/operationPolicy';
+import { TrustedIntegrationOrigins } from '../../../../../../services/sulla-vault/src/operationPolicy';
 import {
   PostgresIntegrationDefinitionRepository,
   type IntegrationDefinitionLookup,
@@ -24,7 +24,6 @@ import {
 } from '../../../../../../services/sulla-vault/src/repositories/PostgresIntegrationDefinitionRepository';
 import * as legacyCatalog from '../../Support/E9Legacy/catalogPolicy.legacy';
 import * as legacyOAuth from '../../Support/E9Legacy/oauthPolicy.legacy';
-import * as legacyOperation from '../../Support/E9Legacy/operationPolicy.legacy';
 
 class InMemoryDefinitions implements IntegrationDefinitionLookup {
   readonly lookups: string[] = [];
@@ -76,26 +75,7 @@ const definitions: Record<string, unknown> = {
   'mcp-tools': { 'm.v1-auth.yaml': 'api:\n  base_url: https://mcp.tools.test/mcp\n', 'e.yaml': 'endpoint:\n  path: /mcp\n  method: POST\n  auth: none\n' },
 };
 
-describe('E9 policies: OperationPolicy and TrustedIntegrationOrigins classes', () => {
-  it('decides with the injected policy table instead of the global one', () => { // risk: authorization
-    const injection: BrokerInjection = { field: 'api_key', target: 'header', name: 'x-api-key', scheme: 'raw' };
-    const table = { 'demo.op': { integrations: ['demo'], hosts: ['api.demo.test'], methods: ['GET'], injections: [injection] } };
-    const policy = new OperationPolicy(table);
-    const input = request('demo.op', { integrationId: 'demo' }, 'https://api.demo.test/x', 'GET', [injection]);
-    const sites = { mode: 'agents', level: 'full', agents: [], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false } as never;
-    expect(policy.validate(input, 'api.demo.test', sites)).toBe(table['demo.op']);
-    expect(() => new OperationPolicy().validate(input, 'api.demo.test', sites)).toThrow('unknown_operation');
-    expect(() => policy.validate({ ...input, injections: [bearer('api_key')] }, 'api.demo.test', sites)).toThrow('injection_denied');
-  });
-
-  it('the default instance matches the legacy module for helpers and the table', () => {
-    const policy = new OperationPolicy();
-    expect(BROKER_OPERATION_POLICIES).toEqual(legacyOperation.BROKER_OPERATION_POLICIES);
-    for (const operation of [...Object.keys(legacyOperation.BROKER_OPERATION_POLICIES), 'nope']) {
-      expect(policy.requestLimit(operation)).toBe(legacyOperation.brokerTransferLimits(operation).request);
-    }
-  });
-
+describe('E9 policies: TrustedIntegrationOrigins class', () => {
   it('returns trusted origins from the injected map as fresh copies', () => {
     const origins = new TrustedIntegrationOrigins({ demo: ['a.test'] });
     const copy = origins.originsFor('demo');

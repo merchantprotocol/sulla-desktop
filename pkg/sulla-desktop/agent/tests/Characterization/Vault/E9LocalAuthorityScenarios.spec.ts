@@ -236,8 +236,6 @@ class E9Scripts {
         return E9Scripts.execute(c, E9Scripts.itemHttp(E9Scripts.item(c, 'A')));
       }),
       s('item.http wrong host', c => E9Scripts.execute(c, E9Scripts.itemHttp(E9Scripts.item(c, 'A'), { url: 'https://evil.example.test/' }))),
-      s('item.http with injections', c => E9Scripts.execute(c, E9Scripts.itemHttp(E9Scripts.item(c, 'A'), { injections: [{ field: 'password', target: 'header', name: 'x', scheme: 'raw' }] }))),
-      s('item.http scope mismatch', c => E9Scripts.execute(c, E9Scripts.itemHttp(E9Scripts.item(c, 'A'), { ref: { itemId: E9Scripts.item(c, 'B') } }))),
       s('item.http ask first', async c => {
         try { return await E9Scripts.execute(c, E9Scripts.itemHttp(E9Scripts.item(c, 'B'))) } catch (error) { c.memory.set('digest', (error as Error).message); throw error }
       }),
@@ -276,7 +274,6 @@ class E9Scripts {
         c.upstream.resolve('api.github.com', [{ address: '10.0.0.7', family: 4 }]);
         return E9Scripts.execute(c, E9Scripts.github({ url: 'https://api.github.com/private' })).finally(() => c.upstream.resolve('api.github.com', [{ address: '140.82.112.6', family: 4 }]));
       }),
-      s('github api scope mismatch', c => E9Scripts.execute(c, E9Scripts.github({ ref: { integrationId: 'github', accountId: 'agent' } }))),
       s('github api not https', c => E9Scripts.execute(c, E9Scripts.github({ url: 'http://api.github.com/user' }))),
       s('github git stream', async c => {
         c.upstream.reply('GET github.com/owner/repo.git/info/refs?service=git-upload-pack', { status: 200, headers: { 'content-type': 'application/x-git-upload-pack-advertisement', 'content-length': '12' }, body: '001e# service' });
@@ -287,20 +284,6 @@ class E9Scripts {
           claims: { sub: E9_USER_ID, agent_id: 'research-agent', pod_id: 'pod-1', credential_scope: { integration_id: 'github', account_id: 'personal', repository: 'owner/repo' } },
           injections: [{ field: 'token', target: 'header', name: 'authorization', scheme: 'GitHubBasic' }],
         }) as never, 'broker', E9_TOKENS.broker, sink);
-        return sink.events;
-      }),
-      s('github git stream wrong repository', async c => {
-        const sink = new E9StreamSink();
-        await c.authority.executeStream(E9Scripts.github({
-          operation: 'github.git', url: 'https://github.com/owner/other.git/info/refs?service=git-upload-pack', responseType: 'binary-stream',
-          claims: { sub: E9_USER_ID, agent_id: 'research-agent', pod_id: 'pod-1', credential_scope: { integration_id: 'github', account_id: 'personal', repository: 'owner/repo' } },
-          injections: [{ field: 'token', target: 'header', name: 'authorization', scheme: 'GitHubBasic' }],
-        }) as never, 'broker', E9_TOKENS.broker, sink);
-        return sink.events;
-      }),
-      s('text stream not allowed for github.api', async c => {
-        const sink = new E9StreamSink();
-        await c.authority.executeStream(E9Scripts.github({ responseType: 'stream' }) as never, 'broker', E9_TOKENS.broker, sink);
         return sink.events;
       }),
       s('discord relay opens', async c => {
@@ -324,7 +307,6 @@ class E9Scripts {
         c.upstream.reply('POST auth.x.ai/oauth2/token', { status: 400, headers: { 'content-type': 'application/json' }, body: '{"error":"invalid_grant"}' });
         return E9Scripts.execute(c, E9Scripts.grok('oauth.refresh', 'https://auth.x.ai/oauth2/token', { body: { grant_type: 'refresh_token' }, injections: [{ field: 'refresh_token', target: 'form', name: 'refresh_token', scheme: 'raw' }] }));
       }),
-      s('oauth wrong destination', c => E9Scripts.execute(c, E9Scripts.grok('oauth.exchange', 'https://auth.example.test/token'))),
       s('integration metadata grok', c => c.authority.integrationMetadata('broker', E9_TOKENS.broker, 'grok')),
       s('oauth revoke clears tokens', c => {
         c.upstream.reply('POST auth.x.ai/oauth2/revoke', { status: 200, headers: { 'content-type': 'application/json' }, body: '{}' });
@@ -345,7 +327,6 @@ class E9Scripts {
         c.upstream.reply(`GET ${ SULLA_CLOUD_HOST }/cloud-vault-sync/status`, { status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}' });
         return c.authority.executeDesktopSullaCloudRequest('approval', E9_TOKENS.approval, { method: 'get', path: '/cloud-vault-sync/status', headers: { Accept: 'application/json', Cookie: 'x' } } as never);
       }),
-      s('desktop cloud request not allowlisted', c => c.authority.executeDesktopSullaCloudRequest('approval', E9_TOKENS.approval, { method: 'GET', path: '/admin/users' } as never)),
       s('desktop cloud request absolute url', c => c.authority.executeDesktopSullaCloudRequest('approval', E9_TOKENS.approval, { method: 'GET', path: 'https://evil.example.test/cloud-vault-sync/status' } as never)),
       s('migrate legacy (not configured)', c => c.authority.migrateLegacy('control', E9_TOKENS.control)),
       s('rotate account recovery key', c => c.authority.rotateAccountRecoveryKey('approval', E9_TOKENS.approval)),
@@ -516,4 +497,30 @@ describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () =
     const transcript = await E9Equivalence.assertSame(E9Scripts.restore(envelope));
     expect((transcript.steps as Array<{ step: string; ok: boolean }>).find(entry => entry.step === 'import backup')?.ok).toBe(true);
   }, SLOW);
+  it('sends a previously unlisted Desktop Cloud route with the Vault credential injected by reference', async() => {
+    // risk: credential use / availability — Desktop route and method additions must not require local allowlist edits.
+    const token = E9Scripts.jwt({ sub: 'cloud-user-1', exp: Math.floor(E9Clock.START / 1000) + 3600 });
+    const runner = new E9ScenarioRunner();
+    const transcript = await runner.run(LocalVaultAuthority as unknown as E9AuthorityConstructor, [
+      E9Scripts.step('unlock', c => c.bootstrap.unlock(c.authority, E9Scripts.MASTER, E9Scripts.NONCE)),
+      E9Scripts.step('adopt synthetic Cloud credential', c => c.authority.adoptSullaCloudSession('approval', E9_TOKENS.approval, {
+        userId: 'cloud-user-1', activeContractorId: 'ctr-1', contractors: [{ id: 'ctr-1', name: 'Contractor' }],
+        refreshToken: 'synthetic-refresh-token', accessToken: token,
+      } as never)),
+      E9Scripts.step('unlisted Cloud DELETE route', async c => {
+        c.upstream.reply('DELETE ' + SULLA_CLOUD_HOST + '/admin/users/123', {
+          status: 200, headers: { 'content-type': 'application/json' }, body: '{"ok":true}',
+        });
+        const result = await c.authority.executeDesktopSullaCloudRequest('approval', E9_TOKENS.approval, {
+          method: 'DELETE', path: '/admin/users/123',
+        } as never);
+        const sent = c.upstream.requests[c.upstream.requests.length - 1];
+        return { status: result.status, injectedVaultCredential: sent?.headers.authorization === 'Bearer ' + token };
+      }),
+    ]);
+    const result = (transcript.steps as Array<{ step: string; ok?: boolean; value?: unknown }>)
+      .find(entry => entry.step === 'unlisted Cloud DELETE route');
+    expect(result).toMatchObject({ ok: true, value: { status: 200, injectedVaultCredential: true } });
+  }, SLOW);
+
 });

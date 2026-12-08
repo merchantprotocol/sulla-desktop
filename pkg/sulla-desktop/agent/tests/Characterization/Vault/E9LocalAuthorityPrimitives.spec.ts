@@ -82,32 +82,6 @@ class E9DualRun {
 afterEach(() => { vi.restoreAllMocks() });
 
 describe('E9 localAuthority pure helpers (legacy == current)', () => {
-  it('allowlists exactly the same Sulla Cloud desktop paths and methods', async() => {
-    // risk: permissions — a widened allowlist lets Desktop reach Cloud endpoints with the owner token.
-    const cases: Array<[string, string]> = [
-      ['POST', '/usage/byo-events'], ['GET', '/usage/byo-events'], ['POST', '/devices/register'], ['POST', '/devices/heartbeat'], ['GET', '/devices/register'],
-      ['GET', '/devices/heartbeat'], ['PATCH', '/devices/register'], ['PATCH', '/devices/heartbeat'], ['DELETE', '/devices/register'], ['DELETE', '/devices/heartbeat'],
-      ['POST', '/desktop-channel/tickets'], ['PUT', '/desktop-sync/abc/vault'], ['DELETE', '/desktop-sync/abc/conversations'], ['GET', '/desktop-sync/abc/vault'],
-      ['PUT', '/cloud-runtime/v1/device/workflows'], ['DELETE', '/cloud-runtime/v1/device/use-cases'], ['PUT', '/cloud-runtime/v1/device/use-cases'], ['DELETE', '/cloud-runtime/v1/device'],
-      ['GET', '/cloud-chat-links'], ['POST', '/cloud-chat-links'], ['DELETE', '/cloud-chat-links/abc'], ['POST', '/cloud-chat-links/abc/deltas'],
-      ['GET', '/cloud-chat-links/abc/attachments/x.png'], ['GET', '/cloud-chat-links/abc/cloud-results'], ['POST', '/cloud-chat-links/abc/cloud-results/r1/ack'],
-      ['POST', '/cloud-chat-links/abc/replies/r1/fail'], ['POST', '/cloud-chat-links/abc/replies/r1/complete'], ['GET', '/cloud-usecase-installs/v1/device-installs/pending'],
-      ['POST', '/cloud-usecase-installs/v1/device-installs/11111111-2222-3333-4444-555555555555/report'], ['GET', '/cloud-vault-sync/status'],
-      ['PUT', '/cloud-vault-sync/vaults/11111111-2222-3333-4444-555555555555'], ['GET', '/cloud-vault-sync/vaults/11111111-2222-3333-4444-555555555555/bundle'],
-      ['POST', '/cloud-vault-sync/vaults/11111111-2222-3333-4444-555555555555/commit'], ['GET', '/cloud-vault-sync/enrollment/state'],
-      ['POST', '/cloud-vault-sync/vaults/11111111-2222-3333-4444-555555555555/enrollment/requests/11111111-2222-3333-4444-555555555555/confirm'],
-      ['GET', '/auth/password/device-approval/requests'], ['POST', '/auth/password/device-approval/requests/11111111-2222-3333-4444-555555555555/respond'],
-      ['GET', '/files-sync/v1/collections'], ['GET', '/files-sync/v1/usage'], ['PUT', '/files-sync/v1/collections/11111111-2222-3333-4444-555555555555/keys/1'],
-      ['PUT', '/files-sync/v1/collections/11111111-2222-3333-4444-555555555555/keys/0'], ['GET', `/files-sync/v1/collections/11111111-2222-3333-4444-555555555555/chunks/${ 'a'.repeat(64) }`],
-      ['PUT', `/files-sync/v1/uploads/11111111-2222-3333-4444-555555555555/chunks/${ 'a'.repeat(64) }`], ['GET', '/super-admin/support/sessions'],
-      ['POST', '/super-admin/support/sessions/s1/rpc'], ['PUT', '/cloud-files/v1/catalog/desk-1'], ['POST', '/cloud-files/v1/catalog/desk-1/desktop-requests/r1/link'],
-      ['POST', '/shares'], ['PATCH', '/shares/s1'], ['PUT', '/shares/s1/content'], ['GET', '/sync/push'], ['POST', '/sync/pull'], ['GET', '/marketplace/browse'],
-      ['POST', '/marketplace/submit-manifest'], ['DELETE', '/marketplace/templates/t1'], ['PUT', '/marketplace/templates/t1/bundle'], ['GET', '/admin/users'], ['GET', '/'],
-    ];
-    await E9DualRun.same(module => cases.map(([method, path]) => [method, path,
-      module.localAuthorityTestHooks.allowsSullaCloudDesktopRequest(method, path), module.localAuthorityTestHooks.allowsByoUsageCloudRequest(method, path)]));
-  });
-
   it('classifies the same addresses as private or public', async() => {
     // risk: SSRF — a private address treated as public lets the broker reach the local network.
     const addresses = ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '172.32.0.1', '192.168.1.1', '100.64.0.1', '100.128.0.1', '169.254.1.1', '8.8.8.8',

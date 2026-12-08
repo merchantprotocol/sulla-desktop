@@ -33,7 +33,7 @@ import { makeLoginVerifier } from '../../../../../../services/sulla-vault/src/au
 import { BitwardenExportImporter, type BitwardenExportUpload, type BitwardenImportPreview } from '../../../../../../services/sulla-vault/src/bitwarden/BitwardenExportImporter.js';
 import { validateCatalogRequest } from '../../../../../../services/sulla-vault/src/catalogPolicy.js';
 import { enterpriseGatewayOrigin, validateEnterpriseGatewayHttp } from '../../../../../../services/sulla-vault/src/gatewayPolicy.js';
-import { brokerTransferLimits, FILES_SYNC_OPERATION, isTrustedFilesCloudCall, trustedOriginsForIntegration, validateItemHttpOperation, validateOperation } from '../../../../../../services/sulla-vault/src/operationPolicy.js';
+import { brokerTransferLimits, FILES_SYNC_OPERATION, isTrustedFilesCloudCall, trustedOriginsForIntegration, validateItemHttpOperation, validateOperation } from './operationPolicy.legacy.js';
 import { isNativeOAuthIntegration, validateOAuthDestination } from '../../../../../../services/sulla-vault/src/oauthPolicy.js';
 import { pinnedAddressesLookup, pinnedLookup, type PinnedAddress } from '../../../../../../services/sulla-vault/src/pinnedLookup.js';
 import {
