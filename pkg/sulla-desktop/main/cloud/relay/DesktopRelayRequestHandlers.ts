@@ -235,7 +235,10 @@ export class DesktopRelayRequestHandlers {
     const settled = new Promise<void>(resolve => { settle = resolve });
     this.claims.set(conversationId, { id, settled });
     try {
-      if (this.chat.admitRelayThread && !await this.chat.admitRelayThread(conversationId, false, scope)) return error('thread_not_authorized');
+      if (this.chat.admitRelayThread && !await this.chat.admitRelayThread(conversationId, false, scope)) {
+        this.log.warn(`[DesktopRelay] Chat admission rejected: thread_not_authorized conversationId=${ conversationId }`);
+        return error('thread_not_authorized');
+      }
       const voiceRoute = voiceTurnRoute(msg);
       const selection = voiceRoute ?? await this.chat.validateSelection(msg);
       if (msg.relayScope && (['providerId', 'modelId', 'agentId'] as const).some(key =>
@@ -250,7 +253,10 @@ export class DesktopRelayRequestHandlers {
       const delivery = binding && await this.chat.allowScopedHistory?.() === true ? { ...binding, run: id } : undefined;
       enteredCommit = true;
       const acceptance = await this.scribe.acceptUserTurn(conversationId, id, transcriptText(turn), scope, delivery);
-      if (acceptance === 'conflict') return error('message_identity_conflict');
+      if (acceptance === 'conflict') {
+        this.log.warn(`[DesktopRelay] Chat acceptance rejected: message_identity_conflict conversationId=${ conversationId }`);
+        return error('message_identity_conflict');
+      }
       if (acceptance === 'duplicate') {
         respond({ type: 'ack', duplicate: true, ...identity });
         return;

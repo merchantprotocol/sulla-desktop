@@ -117,9 +117,9 @@ export async function mirrorMessageToClaudeMessages(input: MirrorInput): Promise
  * scribe for those conversations: every committed turn must land in
  * claude_messages regardless of whether the WebSocket delivery succeeded.
  *
- * `thread_…` ids are declined here: those conversations are desktop graph
- * chats whose turns the SullaLogger mirror already writes, and accepting
- * them would double-insert rows under differing derived ids.
+ * `thread_…` ids are desktop graph chats. Their acceptance receipt is stored
+ * here before dispatch; the normal logger mirror reuses its mobile message id
+ * and `scribeRelayTurn` leaves committed local turns to that mirror.
  *
  * Unlike the desktop mirror, relay turns may carry role 'tool' — activity
  * lines persisted so mobile's history view can show tool calls alongside
@@ -129,12 +129,6 @@ export async function admitRelayThread(thread: string, existing: boolean, scope?
   const contractor = await getActiveContractorId();
   if (!contractor || (thread.startsWith('remote_') !== Boolean(scope))
       || (scope && (contractor !== scope.accountId || await getCurrentUserId() !== scope.accountId))) return false;
-  const local = await postgresClient.query(
-    `SELECT 1 FROM conversation_history WHERE (thread_id = $1 OR id = $1)
-       AND channel_id IS DISTINCT FROM 'mobile-relay' LIMIT 1`,
-    [thread],
-  );
-  if (local.length) return false;
   if (scope) {
     const [row] = await postgresClient.query<{
       contractor_id: string; relay_workspace_id: string | null; relay_host_device_id: string | null; deleted_at: string | null;
@@ -183,12 +177,6 @@ export async function acceptRelayUserTurn(input: MirrorInput & { id: string; sco
   // authenticate the immutable workspace/host and current consent.
   const sync = !scope && await conversationSyncEnabled();
   const result = await postgresClient.transaction(async(client): Promise<'accepted' | 'duplicate' | 'conflict'> => {
-    const native = await client.query(
-      `SELECT 1 FROM conversation_history WHERE (thread_id = $1 OR id = $1)
-         AND channel_id IS DISTINCT FROM 'mobile-relay' LIMIT 1`,
-      [conversationId],
-    );
-    if (native.rows.length) return 'conflict';
     const conversation = await client.query(
       `INSERT INTO claude_conversations
          (id, contractor_id, title, status, last_message_at, last_message_preview, unread_count, created_at, updated_at, relay_workspace_id, relay_host_device_id)
