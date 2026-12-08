@@ -1,5 +1,4 @@
 {
-  "maxLines": 400,
   "extra_ignore": [
     "^services/sulla-files/scale/",
     "^services/sulla-files/experimental/",
