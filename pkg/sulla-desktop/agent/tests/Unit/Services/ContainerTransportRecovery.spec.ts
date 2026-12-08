@@ -18,7 +18,6 @@ import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
 import { BaseTool } from '../../../tools/base';
 import { ClerkWorker } from '../../../tools/clerk/ClerkWorker';
-import { clerkToolManifests } from '../../../tools/clerk/manifests';
 import { toolRegistry } from '../../../tools/registry';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { GUEST_AGENT_WORKSPACES_ROOT } from '../../../services/GuestRuntimeTransport';
@@ -106,7 +105,7 @@ const clerkAllowed = (id: string) => resolver.resolveSession(id, 'clerk_get_user
   .then(() => true, error => { if (error.status !== 403) throw error; return false; });
 
 describe('session registration authority', () => {
-  it.each(['projected', 'direct', 'nested direct', 'missing lease', 'invalid signature', 'wrong generation', 'signed forwarded'] as const)(
+  it.each(['direct', 'nested direct', 'missing lease', 'invalid signature', 'wrong generation', 'signed forwarded'] as const)(
     'checks %s on a registered live v2 session', async route => {
       const port = host['port']; host['port'] = 1;
       const name = 'clerk_get_user';
@@ -125,22 +124,7 @@ describe('session registration authority', () => {
         const forwarded = async(token: string) => policy.bindForwarded(worker(), name, launcher.id,
           { ...await verify(token), request_id: 'fixture' }, signal);
 
-        if (route === 'projected') {
-          if (!toolRegistry.isRegistered(name)) toolRegistry.registerManifests(clerkToolManifests);
-          const createWorker = vi.spyOn(toolRegistry, 'createTool');
-          const server = host['buildMcpServer'](session);
-          const client = new Client({ name: 'fixture', version: '1' });
-          const [local, peer] = InMemoryTransport.createLinkedPair();
-          try {
-            await server.connect(peer);
-            await client.connect(local);
-            const result = await client.callTool({ name: 'sulla_tool', arguments: { tool: name, args: {} } });
-            expect(createWorker).not.toHaveBeenCalled();
-            expect(broker).not.toHaveBeenCalled();
-            expect(result.isError).toBe(true);
-            expect(result.content).toEqual([{ type: 'text', text: "Clerk isn't available to restricted-tool agents in containers; use the main chat or an agent with normal tools" }]);
-          } finally { createWorker.mockRestore(); await client.close(); await server.close() }
-        } else if (route === 'signed forwarded') {
+        if (route === 'signed forwarded') {
           await forwarded(signed);
         } else if (route === 'missing lease') {
           await expect(policy.bindForwarded(worker(), name, launcher.id, undefined, signal)).rejects.toMatchObject({ status: 403 });
@@ -175,6 +159,47 @@ describe('session registration authority', () => {
       }
       expect(unexpectedBroker).not.toHaveBeenCalled();
     } finally { launcher.revoke(); unregister(); await issuer.close(); host['port'] = port }
+  });
+
+  it('does not project graph-only restrictions onto an unrestricted container session', async() => {
+    // risk: permissions — a graph-authored tool subset must not become the container's CLI capability limit.
+    const registered = host.registerSession(state, 60_000, binding);
+    const session = host.peekToolSession(registered.id)!;
+    const server = host['buildMcpServer'](session);
+    const client = new Client({ name: 'fixture', version: '1' });
+    const [local, peer] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(peer);
+      await client.connect(local);
+      const result = await client.listTools();
+      expect(session.executionContext?.scopes).toEqual(['*']);
+      expect(result.tools.map(tool => tool.name)).not.toContain('sulla_tool');
+    } finally { registered.revoke(); await client.close(); await server.close() }
+  });
+
+  it('projects only an explicit custom-definition tool limit for a container', async() => {
+    // risk: permissions — a definition allowlist must not be widened by graph policy metadata.
+    const definitionState = {
+      ...state,
+      metadata: { ...state.metadata, agent: { tools: ['files/search'] } },
+    } as ContainerTransportThreadState;
+    const registered = host.registerSession(definitionState, 60_000, binding);
+    const session = host.peekToolSession(registered.id)!;
+    const server = host['buildMcpServer'](session);
+    const client = new Client({ name: 'fixture', version: '1' });
+    const [local, peer] = InMemoryTransport.createLinkedPair();
+    const createWorker = vi.spyOn(toolRegistry, 'createTool');
+    try {
+      await server.connect(peer);
+      await client.connect(local);
+      expect(session.executionContext?.scopes).toEqual(['files/search']);
+      const result = await client.callTool({ name: 'sulla_tool', arguments: { tool: 'meta/ping', args: {} } });
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual([{
+        type: 'text', text: 'sulla_tool: "meta/ping" is not in this agent\'s configured tool surface. Allowed: files/search',
+      }]);
+      expect(createWorker).not.toHaveBeenCalled();
+    } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close() }
   });
 
   it('allows a host-local root, but a container rebind permanently removes its Clerk authority', async() => {

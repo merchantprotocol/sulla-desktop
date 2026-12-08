@@ -50,7 +50,7 @@ describe('graph-bound question tool surface', () => {
     const result = await handler({ tool: 'ask_user_question', args: { questions: [] } }, { signal: new AbortController().signal });
 
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('not in this agent\'s graph-stamped tool surface');
+    expect(result.content[0].text).toContain('not in this agent\'s configured tool surface');
     expect(getTool).not.toHaveBeenCalled();
   });
 });
