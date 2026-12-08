@@ -88,8 +88,15 @@ const state: ContainerTransportThreadState = {
 const key = deriveCapabilitySigningKey('fixture-desktop');
 const host = getMCPServerHost();
 const worker = () => { const w = new ClerkWorker(); w.name = 'clerk_get_user'; return w; };
-const unexpectedBroker = vi.fn(() => Promise.reject(new Error('unexpected broker admission')));
-const resolver = new ClerkToolSessionResolver(host, { issueLocalBrokerContext: unexpectedBroker },
+const localBrokerContext = vi.fn(async(input: { agentId: string; podId: string; jobId?: string; orgId?: string; threadId: string }) => {
+  const iat = Math.floor(Date.now() / 1_000);
+  return {
+    v: 1 as const, iss: 'sulla-desktop', aud: 'sulla-tools' as const, sub: binding.subject,
+    agent_id: input.agentId, pod_id: input.podId, job_id: input.jobId, org_id: input.orgId, thread_id: input.threadId,
+    exp: iat + 300, iat, scopes: ['clerk/*'], request_id: 'fixture-request', jti: 'fixture-broker-context',
+  };
+});
+const resolver = new ClerkToolSessionResolver(host, { issueLocalBrokerContext: localBrokerContext },
   () => null, new AgentAwarenessPolicy());
 
 function liveLauncher() {
@@ -105,7 +112,7 @@ const clerkAllowed = (id: string) => resolver.resolveSession(id, 'clerk_get_user
   .then(() => true, error => { if (error.status !== 403) throw error; return false; });
 
 describe('session registration authority', () => {
-  it.each(['direct', 'nested direct', 'missing lease', 'invalid signature', 'wrong generation', 'signed forwarded'] as const)(
+  it.each(['projected', 'direct', 'nested direct', 'missing lease', 'invalid signature', 'wrong generation', 'signed forwarded'] as const)(
     'checks %s on a registered live v2 session', async route => {
       const port = host['port']; host['port'] = 1;
       const name = 'clerk_get_user';
@@ -124,7 +131,10 @@ describe('session registration authority', () => {
         const forwarded = async(token: string) => policy.bindForwarded(worker(), name, launcher.id,
           { ...await verify(token), request_id: 'fixture' }, signal);
 
-        if (route === 'signed forwarded') {
+        if (route === 'projected') {
+          const caller = await policy.resolveSession(launcher.id, name, signal, session.state);
+          expect(caller.execution).toMatchObject({ agent_id: binding.agentId, pod_id: binding.podId, job_id: binding.jobId });
+        } else if (route === 'signed forwarded') {
           await forwarded(signed);
         } else if (route === 'missing lease') {
           await expect(policy.bindForwarded(worker(), name, launcher.id, undefined, signal)).rejects.toMatchObject({ status: 403 });
@@ -137,27 +147,27 @@ describe('session registration authority', () => {
           await expect(forwarded(signed)).rejects.toMatchObject({ status: 403 });
         } else {
           const direct = () => policy.resolve({ headers: { authorization: launcher.header } }, name, signal);
-          await expect(route === 'nested direct' ? toolSessionOrigin.withinTool(direct) : direct())
-            .rejects.toMatchObject({ status: 403, message: 'clerk_container_isolation_unavailable' });
+          const caller = await (route === 'nested direct' ? toolSessionOrigin.withinTool(direct) : direct());
+          expect(caller.execution).toMatchObject({ agent_id: binding.agentId, pod_id: binding.podId, job_id: binding.jobId });
         }
-        expect(broker).toHaveBeenCalledTimes(route === 'signed forwarded' ? 1 : 0);
+        expect(broker).toHaveBeenCalledTimes(['projected', 'direct', 'nested direct', 'signed forwarded'].includes(route) ? 1 : 0);
       } finally { broker.mockRestore(); launcher.revoke(); unregister(); await issuer.close(); host['port'] = port }
     });
 
-  it('does not trust a legacy server-side pair or a local marker on a container execution context', async() => {
+  it('keeps a valid live container lease eligible regardless of retired Clerk markers', async() => {
     const port = host['port']; host['port'] = 1;
     const { issuer, unregister, launcher } = liveLauncher();
-    unexpectedBroker.mockClear();
+    localBrokerContext.mockClear();
     try {
       const record = host.peekToolSession(launcher.id)!;
       expect(record.transportVersion).toBe('2');
       const pair = { generation: record.executionContext!.jti, expiresAt: record.expiresAt };
       for (const marker of [pair, 'local']) {
-        Object.assign(record, { clerk: marker }); // Simulate a pre-deny record, not request metadata.
-        await expect(resolver.resolveSession(launcher.id, 'clerk_get_user', new AbortController().signal))
-          .rejects.toThrow('clerk_container_isolation_unavailable');
+        Object.assign(record, { clerk: marker }); // The live lease, not this marker, owns Clerk authorization.
+        const caller = await resolver.resolveSession(launcher.id, 'clerk_get_user', new AbortController().signal);
+        expect(caller.execution).toMatchObject({ agent_id: binding.agentId, pod_id: binding.podId });
       }
-      expect(unexpectedBroker).not.toHaveBeenCalled();
+      expect(localBrokerContext).toHaveBeenCalledTimes(2);
     } finally { launcher.revoke(); unregister(); await issuer.close(); host['port'] = port }
   });
 
@@ -202,30 +212,40 @@ describe('session registration authority', () => {
     } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close() }
   });
 
-  it('allows a host-local root, but a container rebind permanently removes its Clerk authority', async() => {
+  it('allows a host-local root and a live registered container rebind', async() => {
     const port = host['port']; host['port'] = 1;
     const root = host.registerSession(state, 60_000);
     const proof = new ContainerExecutionContextFactory().create(state, 60_000, { ...binding, podId: 'desktop-main' })!;
-    const local = { issueLocalBrokerContext: vi.fn(async() => proof) };
+    const local = { issueLocalBrokerContext: vi.fn(async(input: { agentId: string; podId: string; jobId?: string; orgId?: string; threadId: string }) => ({
+      ...proof, agent_id: input.agentId, pod_id: input.podId, job_id: input.jobId, org_id: input.orgId, thread_id: input.threadId,
+      scopes: ['clerk/*'],
+    })) };
     const policy = new ClerkToolSessionResolver(host, local, () => null, new AgentAwarenessPolicy());
     const resolve = () => policy.resolveSession(root.id, 'clerk_get_user', new AbortController().signal);
+    const issuer = new ContainerSessionLeases(binding, host, ['clerk_get_user'], 'fixture', key, 60_000,
+      { replace: () => Promise.resolve(), remove: () => Promise.resolve() });
+    const unregister = agentContainerRuntimeRegistry.register(binding, issuer);
     try {
       const caller = await resolve();
       expect(caller.execution?.pod_id).toBe('desktop-main');
       host.rebindSession(root.id, state, 60_000, binding);
       expect(caller.signal?.aborted).toBe(true);
       await expect(caller.revalidate!()).rejects.toMatchObject({ status: 403, message: 'The Clerk session authorization expired.' });
+      issuer.issue(root.id);
+      const containerCaller = await resolve();
+      expect(containerCaller.execution?.pod_id).toBe(binding.podId);
+      unregister();
       await expect(resolve()).rejects.toThrow('clerk_container_isolation_unavailable');
       host.rebindSession(root.id, state, 60_000);
-      await expect(resolve()).rejects.toThrow('clerk_container_isolation_unavailable');
-      expect(local.issueLocalBrokerContext).toHaveBeenCalledTimes(1);
-    } finally { root.revoke(); host['port'] = port; }
+      expect((await resolve()).execution?.pod_id).toBe('desktop-main');
+      expect(local.issueLocalBrokerContext).toHaveBeenCalledTimes(3);
+    } finally { unregister(); root.revoke(); await issuer.close(); host['port'] = port; }
   });
 
-  it('keeps tool-created MCP sessions and their descendants ordinary even with a live issuer', async() => {
+  it('allows tool-created MCP sessions and their descendants while the live issuer owns them', async() => {
     const port = host['port']; host['port'] = 1;
     const { issuer, unregister, launcher } = liveLauncher();
-    unexpectedBroker.mockClear();
+    localBrokerContext.mockClear();
     const created: ReturnType<typeof host.registerSession>[] = [];
     class RegisterChild extends BaseTool {
       name = 'fixture'; description = '';
@@ -238,29 +258,27 @@ describe('session registration authority', () => {
     }
     const decisions = vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
     try {
-      const parent = await verifyCapabilityToken(issuer.issue(launcher.id), key, { category: 'clerk', tool: 'clerk_get_user' });
       const register = new RegisterChild();
       for (let depth = 0; depth < 2; depth++) {
         if (depth) register.executionContext = host.peekToolSession(created[0].id)!.executionContext;
         expect((await register.invoke({}, state)).success).toBe(true);
       }
       expect(created.map(child => host.peekToolSession(child.id)?.transportVersion)).toEqual(['2', '2']);
-      expect(await Promise.all(created.map(child => clerkAllowed(child.id)))).toEqual([false, false]);
+      expect(await Promise.all(created.map(child => clerkAllowed(child.id)))).toEqual([true, true]);
       const child = created[0];
       const signal = new AbortController().signal;
-      const ctx = host.peekToolSession(child.id)!.executionContext!;
-      await expect(resolver.resolve({ headers: { authorization: child.header } }, 'clerk_get_user', signal)).rejects.toMatchObject({ status: 403 });
-      await expect(resolver.bindForwarded(worker(), 'clerk_get_user', child.id, { ...parent, request_id: 'fixture' }, signal))
-        .rejects.toMatchObject({ status: 403 });
-      // Retain the original no-live-registration denial, even when the graph labels still match.
+      const direct = await resolver.resolve({ headers: { authorization: child.header } }, 'clerk_get_user', signal);
+      expect(direct.execution).toMatchObject({ agent_id: binding.agentId, pod_id: binding.podId, job_id: binding.jobId });
+      const forwarded = { ...await verifyCapabilityToken(issuer.issue(child.id), key, { category: 'clerk', tool: 'clerk_get_user' }), request_id: 'fixture' };
+      await expect(resolver.bindForwarded(worker(), 'clerk_get_user', child.id, forwarded, signal)).resolves.toBe(state);
+      // Keep the authority tied to a live Desktop registration, even when graph labels still match.
       unregister();
-      await expect(resolver.bindForwarded(worker(), 'clerk_get_user', child.id, { ...ctx, tool_session_generation: ctx.jti }, signal))
-        .rejects.toMatchObject({ status: 403 });
-      // A host-side rebind cannot promote this child into an eligible local graph.
+      expect(await clerkAllowed(child.id)).toBe(false);
+      await expect(resolver.bindForwarded(worker(), 'clerk_get_user', child.id, forwarded, signal)).rejects.toMatchObject({ status: 403 });
+      // A host-side rebind cannot promote the child after its live container registration is gone.
       host.rebindSession(child.id, state, 60_000);
       expect(await clerkAllowed(child.id)).toBe(false);
-      expect(await clerkAllowed(launcher.id)).toBe(false);
-      expect(unexpectedBroker).not.toHaveBeenCalled();
+      expect(localBrokerContext).toHaveBeenCalledTimes(4);
     } finally {
       unregister(); decisions.mockRestore(); created.forEach(child => child.revoke());
       launcher.revoke(); await issuer.close(); host['port'] = port;
@@ -316,18 +334,32 @@ function guestLauncher(version: '1' | '2') {
 
 describe('launcher compatibility', () => {
   it.each([['persistent', createAgentContainerLifecycle], ['standalone', runAgentContainer]] as const)(
-    'creates a %s container on a v1-only image with an ordinary, non-Clerk capability', async(_kind, launch) => {
-      const { files, created } = guestLauncher('1');
+    'creates a %s container on a v1-only image that can call Clerk', async(_kind, launch) => {
+      const { files, attached, detach, created } = guestLauncher('1');
       const port = host['port']; host['port'] = 1;
+      let lifecycle: Awaited<ReturnType<typeof createAgentContainerLifecycle>> | undefined;
+      let standalone: ReturnType<typeof runAgentContainer> | undefined;
       try {
-        const failure = await launch({ kind: 'chat', jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture' } as never)
-          .then(() => '', (error: Error) => error.message);
-        expect(created(), failure).toBe(true);
+        const run = { kind: 'chat' as const, jobId: 'clock', taskIndex: 0, state, provider: 'codex', instructions: 'fixture', prompt: 'fixture' };
+        if (launch === createAgentContainerLifecycle) lifecycle = await createAgentContainerLifecycle(run);
+        else {
+          standalone = runAgentContainer(run);
+          await Promise.race([attached, standalone.then(() => { throw new Error('container exited before attachment'); })]);
+        }
+        expect(created()).toBe(true);
         const proof = await verifyCapabilityToken(files.get('SULLA_API_TOKEN'), key, { category: 'meta', tool: 'ping' });
         expect(proof.tool_session_generation).toBeUndefined();
-        await expect(resolver.bindForwarded(worker(), 'clerk_get_user', files.get('SULLA_TOOL_SESSION'),
-          { ...proof, request_id: 'fixture' }, new AbortController().signal)).rejects.toThrow('clerk_container_isolation_unavailable');
-      } finally { host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution(); }
+        const caller = worker();
+        const bind = vi.spyOn(caller, 'bindClerkCaller');
+        await expect(resolver.bindForwarded(caller, 'clerk_get_user', files.get('SULLA_TOOL_SESSION'),
+          { ...proof, request_id: 'fixture' }, new AbortController().signal)).resolves.toBe(state);
+        expect(bind).toHaveBeenCalledOnce();
+      } finally {
+        detach();
+        try { await standalone; await lifecycle?.close() } finally {
+          host['port'] = port; vi.unstubAllGlobals(); vi.unstubAllEnvs(); resetAgentContainerImageResolution();
+        }
+      }
     });
 });
 
@@ -426,22 +458,27 @@ describe('launcher default transport ownership', () => {
 });
 
 describe('owned lease renewal', () => {
-  it('recovers a swept default after 16 minutes without reviving a provider, revoked launcher, or Clerk authority', async() => {
+  it('recovers a swept lease after 16 minutes and authorizes only live renewed sessions', async() => {
     const clock = vi.spyOn(Date, 'now'); const start = Date.now();
     const port = host['port']; host['port'] = 1;
     const files = new Map<string, string>();
     const leases = new ContainerSessionLeases(binding, host, ['meta/ping', 'clerk_get_user'], 'fixture', key, 900_000,
       { replace: async(n, v) => { files.set(n, v); }, remove: async n => { files.delete(n); } });
+    const unregister = agentContainerRuntimeRegistry.register(binding, leases);
     const a = host.registerSession(state, 900_000, binding);
     const b = host.registerSession(state, 900_000, binding);
     const renew = () => leases.renew(a.id, () => host.rebindSession(a.id, state, 900_000, binding));
     try {
       const proof = { ...await verifyCapabilityToken(leases.issue(a.id), key), request_id: 'held' };
-      const held = worker();
-      await expect(resolver.bindForwarded(held, held.name, a.id, proof, new AbortController().signal)).rejects.toMatchObject({ status: 403 });
+      const heldWorker = worker();
+      const bind = vi.spyOn(heldWorker, 'bindClerkCaller');
+      await expect(resolver.bindForwarded(heldWorker, heldWorker.name, a.id, proof, new AbortController().signal)).resolves.toBe(state);
+      const held = bind.mock.calls[0]?.[0];
+      if (!held) throw new Error('The live lease did not bind its Clerk caller.');
+      expect(await clerkAllowed(a.id)).toBe(true);
       await leases.prepare(b.id);
       expect(host.peekToolSession(b.id)?.clerk).toBe('ordinary');
-      expect(await clerkAllowed(b.id)).toBe(false);
+      expect(await clerkAllowed(b.id)).toBe(true);
       b.revoke();
       clock.mockReturnValue(start + 960_000);
       expect(host.peekToolSession(a.id)).toBeNull(); // Sweep before timer callback.
@@ -450,10 +487,14 @@ describe('owned lease renewal', () => {
       expect(fresh.tool_session_generation).toBe(host.peekToolSession(a.id)?.executionContext?.jti);
       expect(fresh.tool_session_generation).not.toBe(proof.tool_session_generation);
       expect(host.peekToolSession(b.id)).toBeNull();
-      expect(await clerkAllowed(a.id)).toBe(false);
+      if (!held.revalidate) throw new Error('The Clerk caller did not retain lease revalidation.');
+      await expect(held.revalidate()).rejects.toMatchObject({ status: 403 });
+      expect(await clerkAllowed(a.id)).toBe(true);
+      expect(await clerkAllowed(b.id)).toBe(false);
       a.revoke(); await expect(renew()).rejects.toThrow();
       expect(host.peekToolSession(a.id)).toBeNull();
-    } finally { a.revoke(); b.revoke(); await leases.close(); clock.mockRestore(); host['port'] = port; }
+      expect(await clerkAllowed(a.id)).toBe(false);
+    } finally { a.revoke(); b.revoke(); unregister(); await leases.close(); clock.mockRestore(); host['port'] = port; }
   });
 });
 

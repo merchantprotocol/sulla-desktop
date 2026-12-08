@@ -33,7 +33,7 @@ export interface ToolSession {
   /** Never projected into tokens, graph metadata, or caller-supplied execution contexts. */
   clerk:             ClerkSessionAuthority;
   id:                string;
-  /** Opaque Desktop-owned issuance/rebind generation used to fence Clerk approvals. */
+  /** Opaque Desktop-owned generation used to fence Clerk calls to this session issuance/rebind. */
   clerkGeneration:   string;
   /** Lease transport protocol attached by the Desktop launcher; absent means unverified. */
   transportVersion?: '1' | '2';

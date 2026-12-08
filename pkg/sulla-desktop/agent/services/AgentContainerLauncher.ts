@@ -988,7 +988,7 @@ async function ensureAgentImage(): Promise<TransportImage> {
         } catch { /* try the transport compatibility image below */ }
       }
       if (process.env.SULLA_AGENT_IMAGE) throw error;
-      // The transport-v1 fallback keeps ordinary tools usable, but Clerk requires transport v2; relaunch after the current image is available.
+      // The compatibility fallback keeps ordinary and Clerk tools usable while the configured image is unavailable.
       const compatible = [TRANSPORT_COMPATIBILITY_IMAGE, 'ghcr.io/merchantprotocol/sulla-agent:transport-v1'];
       // Check both local tags before attempting any network fallback.
       for (const ref of compatible) {

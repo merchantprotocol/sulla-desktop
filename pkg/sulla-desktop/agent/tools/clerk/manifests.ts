@@ -22,7 +22,6 @@ function manifest(name: string, description: string, schemaDef: InputSchemaDef, 
     schemaDef:       {
       ...schemaDef,
       environment,
-      ...(name !== 'get_config' ? { operationId: { type: 'string', optional: true, description: 'Retry this exact operation after its Decide approval is complete.' } } : {}),
       ...(destructive ? { confirm } : {}),
     },
     operationTypes:  [operation],
@@ -38,7 +37,7 @@ function manifest(name: string, description: string, schemaDef: InputSchemaDef, 
 
 export const clerkToolManifests: ToolManifest[] = [
   manifest('get_config', 'Read the Clerk publishable keys, connection state and instance IDs. Never returns secret keys.', {}, 'read'),
-  manifest('raw_request', 'Send a raw JSON request to the fixed Clerk Backend API. Destructive actions require explicit confirmation and, in production, Desktop Decide approval.', {
+  manifest('raw_request', 'Send a raw JSON request to the fixed Clerk Backend API. Destructive actions require explicit confirmation.', {
     path:      { type: 'string', description: 'Relative Backend API path, e.g. /users. Put query parameters in query; no hostname.' },
     method:    { type: 'enum', enum: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], default: 'GET', optional: true },
     query:     { type: 'object', optional: true, description: 'Clerk URL query parameters; arrays become repeated parameters.' },
