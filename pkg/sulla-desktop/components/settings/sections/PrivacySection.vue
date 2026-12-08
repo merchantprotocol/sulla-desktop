@@ -10,12 +10,11 @@ import PrefCard from '../PrefCard.vue';
 import PrefRow from '../PrefRow.vue';
 import PrefToggle from '../PrefToggle.vue';
 
-import { AGENT_SCREENSHOT_MASKING_SETTING_KEY } from '@pkg/agent/services/AgentScreenshotMaskingSetting';
 import { useEngineSettings } from '@pkg/composables/preferences/useEngineSettings';
 import { useSullaSetting } from '@pkg/composables/preferences/useSullaSetting';
 
 const { get, set, isLocked } = useEngineSettings();
-const maskAgentScreenshotPasswordFields = useSullaSetting(AGENT_SCREENSHOT_MASKING_SETTING_KEY, false, 'boolean', { refreshOnFocus: true });
+const maskAgentScreenshotPasswordFields = useSullaSetting('agentScreenshotMaskingEnabled', false, 'boolean', { refreshOnFocus: true });
 // "Allow administrator access" was removed: nothing in Sulla reads
 // application.adminAccess or asks for an administrator password, so it did nothing.
 </script>
