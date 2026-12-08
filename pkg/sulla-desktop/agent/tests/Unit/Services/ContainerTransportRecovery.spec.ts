@@ -7,6 +7,8 @@ import '../../Support/TestHomeEnv';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '../../../services/AgentAwarenessPolicy';
@@ -16,6 +18,7 @@ import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases
 import { toolSessionOrigin } from '../../../services/ToolSessionOrigin';
 import { BaseTool } from '../../../tools/base';
 import { ClerkWorker } from '../../../tools/clerk/ClerkWorker';
+import { toolRegistry } from '../../../tools/registry';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { GUEST_AGENT_WORKSPACES_ROOT } from '../../../services/GuestRuntimeTransport';
 import * as runner from '../../../tools/util/CommandRunner';
@@ -166,6 +169,47 @@ describe('session registration authority', () => {
       }
       expect(localBrokerContext).toHaveBeenCalledTimes(2);
     } finally { launcher.revoke(); unregister(); await issuer.close(); host['port'] = port }
+  });
+
+  it('does not project graph-only restrictions onto an unrestricted container session', async() => {
+    // risk: permissions — a graph-authored tool subset must not become the container's CLI capability limit.
+    const registered = host.registerSession(state, 60_000, binding);
+    const session = host.peekToolSession(registered.id)!;
+    const server = host['buildMcpServer'](session);
+    const client = new Client({ name: 'fixture', version: '1' });
+    const [local, peer] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(peer);
+      await client.connect(local);
+      const result = await client.listTools();
+      expect(session.executionContext?.scopes).toEqual(['*']);
+      expect(result.tools.map(tool => tool.name)).not.toContain('sulla_tool');
+    } finally { registered.revoke(); await client.close(); await server.close() }
+  });
+
+  it('projects only an explicit custom-definition tool limit for a container', async() => {
+    // risk: permissions — a definition allowlist must not be widened by graph policy metadata.
+    const definitionState = {
+      ...state,
+      metadata: { ...state.metadata, agent: { tools: ['files/search'] } },
+    } as ContainerTransportThreadState;
+    const registered = host.registerSession(definitionState, 60_000, binding);
+    const session = host.peekToolSession(registered.id)!;
+    const server = host['buildMcpServer'](session);
+    const client = new Client({ name: 'fixture', version: '1' });
+    const [local, peer] = InMemoryTransport.createLinkedPair();
+    const createWorker = vi.spyOn(toolRegistry, 'createTool');
+    try {
+      await server.connect(peer);
+      await client.connect(local);
+      expect(session.executionContext?.scopes).toEqual(['files/search']);
+      const result = await client.callTool({ name: 'sulla_tool', arguments: { tool: 'meta/ping', args: {} } });
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual([{
+        type: 'text', text: 'sulla_tool: "meta/ping" is not in this agent\'s configured tool surface. Allowed: files/search',
+      }]);
+      expect(createWorker).not.toHaveBeenCalled();
+    } finally { createWorker.mockRestore(); registered.revoke(); await client.close(); await server.close() }
   });
 
   it('allows a host-local root and a live registered container rebind', async() => {

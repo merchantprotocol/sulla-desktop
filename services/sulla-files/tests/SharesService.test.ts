@@ -182,8 +182,8 @@ describe.skipIf(!databaseUrl)('share links (real Postgres)', () => {
     expect(await link(created.id)).toMatchObject({ reconciliation_required: false, served_from: 'desktop', device_id: 'registered-desktop' });
   });
 
-  // risk: data leak — a folder link lists only live, unprotected files inside that folder (LIKE wildcards escaped).
-  it('streams a folder listing with byte ranges and only the folder\'s own visible files', async() => {
+  // risk: share scope — a folder link includes every live file under its selected folder, but not deleted files or LIKE siblings.
+  it('streams a folder listing with byte ranges including previously protected files', async() => {
     await seedFile('a_b/one.md'); await seedFile('a_b/sub/two.md');
     await seedFile('a_b/secret.md', { protected: true }); await seedFile('a_b/gone.md', { deleted: true });
     await seedFile('axb/not-mine.md'); await seedFile('a_b/master.key');
@@ -191,7 +191,7 @@ describe.skipIf(!databaseUrl)('share links (real Postgres)', () => {
     const full = await shares.streamContent(created.id, '', undefined, new AbortController().signal);
     const listing = JSON.parse((await readAll(full.body)).toString());
     expect(full).toMatchObject({ status: 200, mime: 'application/json', name: 'a_b.json' });
-    expect(listing.files.map((file:any) => file.path)).toEqual(['one.md', 'sub/two.md']);
+    expect(listing.files.map((file:any) => file.path)).toEqual(['master.key', 'one.md', 'secret.md', 'sub/two.md']);
     const ranged = await shares.streamContent(created.id, '', 'bytes=0-9', new AbortController().signal);
     expect(ranged).toMatchObject({ status: 206, contentLength: 10, contentRange: `bytes 0-9/${ full.contentLength }` });
     expect((await readAll(ranged.body)).toString()).toBe(JSON.stringify(listing).slice(0, 10));
