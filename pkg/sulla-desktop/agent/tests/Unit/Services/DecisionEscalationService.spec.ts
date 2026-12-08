@@ -89,7 +89,10 @@ class MemoryDecisionStore {
     this.put(answered);
     return structuredClone(answered);
   }
-  async find(conversationId: string): Promise<{ id: string } | null> { return { id: conversationId } }
+  async find(record: DecisionRecord): Promise<{ id: string; agentId: string | null; type: 'chat' | 'graph' } | null> {
+    const graph = Boolean(record.payload?.askerJobId);
+    return { id: record.conversationId, agentId: graph ? 'asker-channel' : null, type: graph ? 'graph' : 'chat' };
+  }
   async markJobAnswerDelivered(id: string): Promise<boolean> {
     const current = this.records.get(id);
     if (!current || current.answerDelivery !== 'queued') return false;

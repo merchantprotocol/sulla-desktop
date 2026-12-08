@@ -155,7 +155,7 @@ dbDescribe('AgentJobMessagingRepository', () => {
       canSteer: async() => true,
     };
     const holder = new DecisionHolderNotifier(holderDelivery);
-    const answerer = new LateDecisionAnswerHandler(pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true }, {
+    const answerer = new LateDecisionAnswerHandler(pending as any, { find: async(record) => ({ id: record.conversationId, agentId: null, type: 'chat' as const }) }, { send: async() => true }, {
       send: async(jobId, taskIndex, message) => {
         const target = (await messages.targetsForJob(jobId, taskIndex))[0];
         if (!target) return false;

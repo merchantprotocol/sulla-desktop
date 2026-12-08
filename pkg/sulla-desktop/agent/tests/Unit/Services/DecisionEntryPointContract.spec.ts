@@ -285,7 +285,10 @@ class DecisionStore {
         && !!row.payload?.filesPublishRequestId && row.payload?.fileId === fileId)
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))),
     latestBlockerForTask: vi.fn(async() => undefined),
-    findConversation: vi.fn(async(id: string) => ({ id })),
+    findConversation: vi.fn(async(recordOrConversationId: DecisionRecord | string) => ({
+      id: typeof recordOrConversationId === 'string' ? recordOrConversationId : recordOrConversationId.conversationId,
+      agentId: null, type: 'chat' as const,
+    })),
     queueLateAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
       const row = this.rows.get(record.id);
       if (!row || row.attention === 'answered') return undefined;
@@ -327,7 +330,7 @@ class DecisionStore {
   }));
 
   /** Real mailbox handler for durable (inbox) question answers; the wake signal is local. */
-  readonly lateAnswers = new LateDecisionAnswerHandler(this.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true });
+  readonly lateAnswers = new LateDecisionAnswerHandler(this.pending as any, { find: async(record) => ({ id: record.conversationId, agentId: null, type: 'chat' as const }) }, { send: async() => true });
 
   readonly service = new DecisionService(this.lateAnswers, {
     decisions:         this.repository as any,

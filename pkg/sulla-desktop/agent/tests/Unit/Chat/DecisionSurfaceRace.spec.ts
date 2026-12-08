@@ -94,7 +94,10 @@ class InMemoryDecisionTable {
   async listForConversation(conversationId: string): Promise<DecisionRecord[]> { return [...this.rows.values()].filter(row => row.conversationId === conversationId) }
   async listTranscriptDecisions(conversationId: string, ids: string[]): Promise<DecisionRecord[]> { return (await this.listForConversation(conversationId)).filter(row => ids.includes(row.id)) }
   async findById(id: string): Promise<DecisionRecord | undefined> { return this.rows.get(id) }
-  async findConversation(conversationId: string): Promise<{ id: string } | null> { return { id: conversationId } }
+  async findConversation(recordOrConversationId: DecisionRecord | string): Promise<{ id: string; agentId: string | null; type: 'chat' | 'graph' } | null> {
+    const conversationId = typeof recordOrConversationId === 'string' ? recordOrConversationId : recordOrConversationId.conversationId;
+    return { id: conversationId, agentId: null, type: 'chat' };
+  }
   async taskForThread(): Promise<null> { return null }
   async queueLateAnswer(record: DecisionRecord, answers: DecisionRecord['answers'], _body: string, options: { retainOnly?: boolean } = {}): Promise<DecisionRecord | undefined> {
     const row = this.rows.get(record.id);

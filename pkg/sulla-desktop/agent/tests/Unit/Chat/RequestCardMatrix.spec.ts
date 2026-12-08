@@ -132,7 +132,10 @@ class InMemoryDecisionDatabase {
     findOpenQuestion: async() => undefined,
     findById: async(id: string) => structuredClone(this.rows.get(id)),
     findApproval: async() => undefined,
-    findConversation: async(id: string) => ({ id }),
+    findConversation: async(recordOrConversationId: DecisionRecord | string) => ({
+      id: typeof recordOrConversationId === 'string' ? recordOrConversationId : recordOrConversationId.conversationId,
+      agentId: null, type: 'chat' as const,
+    }),
     preserveAncestry: async() => undefined,
     expireOpenDecisions: async() => [],
     openRoutedQuestions: async() => [],
@@ -202,7 +205,7 @@ class Desktop {
     const writer = new DecisionChatCardWriter(this.db.outbox, async() => ({
       send: async(channel: string, message: unknown) => { this.sent.push({ channel, message }); return true },
     }));
-    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true },
+    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(record) => ({ id: record.conversationId, agentId: null, type: 'chat' as const }) }, { send: async() => true },
       { send: async(jobId: string, taskIndex: number, body: string) => { this.db.mailbox.push({ jobId, taskIndex, body }); return true } });
     this.service = new DecisionService(lateAnswers, {
       decisions:         this.db.decisions as any,
