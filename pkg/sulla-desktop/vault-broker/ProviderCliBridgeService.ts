@@ -441,7 +441,7 @@ export class ProviderCliBridgeService {
       const brokerStatus = brokerFailure?.name === 'VaultBrokerError' && typeof brokerFailure.status === 'number'
         ? brokerFailure.status
         : undefined;
-      const vaultKind = VaultHealthMonitor.failureKind(brokerStatus, failure.errorCode === 'vault_locked' ? 'vault_locked' : failure.reason);
+      const vaultKind = VaultHealthMonitor.failureKind(brokerStatus, failure.reason, failure.errorCode);
       if (vaultKind) vaultHealthMonitor.record(vaultKind, identity.context.pod_id);
       const safeType = ProviderCliBridgeFailurePolicy.safeToken(failure.type);
       const safeCode = ProviderCliBridgeFailurePolicy.safeToken(failure.errorCode);
