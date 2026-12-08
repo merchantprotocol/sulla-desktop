@@ -67,7 +67,8 @@ describe('provider bridge failure classification', () => {
   });
 
   it('still recognizes explicit vault-unavailable broker failures', () => {
-    expect(VaultHealthMonitor.failureKind(503, undefined)).toBe('unreachable');
+    // A bare 503 (e.g. VAULT_BUSY capacity) is not evidence of an outage; only structured vault codes are.
+    expect(VaultHealthMonitor.failureKind(503, undefined)).toBeUndefined();
     expect(VaultHealthMonitor.failureKind(502, 'vault_starting')).toBe('unreachable');
     expect(VaultHealthMonitor.failureKind(502, 'vault_unavailable')).toBe('unreachable');
   });

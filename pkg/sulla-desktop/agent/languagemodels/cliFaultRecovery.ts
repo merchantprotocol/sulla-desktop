@@ -232,16 +232,17 @@ export async function runWithCliFaultRecovery<T>(
       return await operation(attempt);
     } catch (error) {
       if (isAbortFailure(error, options.signal)) throw abortError();
-      // This must precede vault lookup/wait: an unsafe teardown or completed
-      // tool action is terminal even when the bridge also recorded an outage.
-      if (!options.canRetry() || (isCliFault(error) && (!error.retrySafe || error.unsafeToFallback))) {
-        throw unsafeRecoveryError(error);
-      }
       // The CLI only saw failed requests; the bridge recorded that the vault was the cause.
       // Retry briefly without spending an attempt, then surface a typed Vault failure.
       const podId = currentPodId();
       const vault = vaultGate.failureSince(attemptStartedAt, podId);
       if (vault) {
+        // Checked before any vault wait: an unsafe teardown or completed tool
+        // action is terminal even when the bridge also recorded an outage.
+        // Non-vault failures keep their existing classification below.
+        if (!options.canRetry() || (isCliFault(error) && (!error.retrySafe || error.unsafeToFallback))) {
+          throw unsafeRecoveryError(error);
+        }
         if (vaultWaits < VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN) {
           vaultWaits++;
           options.onVaultWait?.(vault);
@@ -277,7 +278,9 @@ export async function runWithCliFaultRecovery<T>(
         // launch/transport fault. Wrap once so BaseNode can skip same-model
         // retries while still allowing a later category candidate.
         if (error.unsafeToFallback || error.kind === 'stall') break;
-        throw unsafeRecoveryError(error);
+        // A tool already ran: surface a fixed message, never raw CLI output.
+        if (!options.canRetry()) throw unsafeRecoveryError(error);
+        throw error;
       }
       options.onRetry?.(error, attempt + 1);
       await abortableDelay(options.backoffMs ?? CLI_RECOVERY_BACKOFF_MS, options.signal);
