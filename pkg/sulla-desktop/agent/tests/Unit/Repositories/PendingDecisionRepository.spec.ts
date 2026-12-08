@@ -116,7 +116,9 @@ describe('PendingDecisionRepository', () => {
     const record = { id: 'question-agent-answer', conversationId: 'chat', channel: 'sulla-desktop', kind: 'question', status: 'pending', answeredBy: { kind: 'agent', agentId: 'coding-manager', label: 'Coding Manager' } } as any;
     const client = new DecisionQueryFixture(async() => [{ record }]);
     const repository = new PendingDecisionRepository(client);
-    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], '[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');
+    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], '[Decision answered by Coding Manager]\nPick a color\nColor?: Blue', {
+      originHeaderId: 'chat', originAgentId: 'coding-manager',
+    });
     const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("SELECT $4,record->>'channel',record->>'conversationId',$9,$10");
     expect(params?.[8]).toBe('system:decision');
@@ -132,7 +134,9 @@ describe('PendingDecisionRepository', () => {
       answeredBy: { kind: 'agent', threadId: 'parent-thread' } } as any;
     const client = new DecisionQueryFixture(async() => []);
     const repository = new PendingDecisionRepository(client);
-    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], 'Parent answer');
+    await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], 'Parent answer', {
+      originHeaderId: 'chat', originAgentId: 'chat-owner',
+    });
     await repository.recordJobAnswer(record, [{ question: 'Color?', selected: ['Blue'] }]);
 
     expect(client.spy).toHaveBeenCalledTimes(2);
@@ -148,7 +152,7 @@ describe('PendingDecisionRepository', () => {
     // risk: data accuracy — the retry CAS matches only an active, interrupted, answered row and the same update closes it.
     const client = new DecisionQueryFixture(async() => []);
     await new PendingDecisionRepository(client).queueLateAnswer({ id: 'd', conversationId: 'c', status: 'answered', answeredBy: { kind: 'human' } } as any,
-      [{ question: 'Q', selected: ['A'] }], 'retry');
+      [{ question: 'Q', selected: ['A'] }], 'retry', { originHeaderId: 'c', originAgentId: 'chat-owner' });
     const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'");
     expect(sql).toContain("jsonb_build_object('status','answered','attention','answered','answerDelivery',$14::text");
@@ -286,6 +290,8 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     };
     await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
       [record.id, 'human-override-session', record.status, JSON.stringify(record)]);
+    await database.query('INSERT INTO conversation_history (id,thread_id,agent_id,type) VALUES ($1,$1,$2,\'chat\')',
+      [record.conversationId, 'chat-owner']);
     const answers = [{ question: 'Which?', selected: ['A'] }];
     const history = [{ threadId: 'root-thread', agentId: 'human', action: 'answered' as const, at: 2 }];
 
@@ -320,6 +326,8 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       ], history: [] },
     };
     await database.query('INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)', [id, 'retry-session', 'answered', JSON.stringify(record)]);
+    await database.query('INSERT INTO conversation_history (id,thread_id,agent_id,type) VALUES ($1,$1,$2,\'chat\')',
+      [record.conversationId, 'chat-owner']);
     const answers = [{ question: 'Which?', selected: ['B'] }];
 
     const [first, second] = await Promise.all([
