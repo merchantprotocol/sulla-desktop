@@ -8,7 +8,7 @@ import fc from 'fast-check';
 
 import { VaultHealthMonitor } from '../../../../vault-broker/vaultHealth';
 import { ModelRecoveryPolicy } from '../../../languagemodels/ModelRecoveryPolicy';
-import { CliFaultError, CliRecoveryExhaustedError, runWithCliFaultRecovery } from '../../../languagemodels/cliFaultRecovery';
+import { CliFaultError, CliRecoveryExhaustedError, UnsafeCliRecoveryError, runWithCliFaultRecovery } from '../../../languagemodels/cliFaultRecovery';
 import { vaultBrokerFailure, VaultLocked, VaultUnreachable } from '../../../languagemodels/failures';
 import { classifyLLMFailure } from '../../../languagemodels/providerRecovery';
 import { VaultAvailabilityGate } from '../../../languagemodels/vaultGate';
@@ -42,11 +42,14 @@ describe('vault health from bridge failures', () => {
     expect(vaultBrokerFailure('claude-code', new TypeError('fetch failed'))).toBeInstanceOf(VaultUnreachable);
   });
 
-  it('maps a 423 or vault_locked to locked and vault outages to unreachable', () => {
+  it('maps structured vault refusal codes to locked or unreachable without treating arbitrary 503s as outages', () => {
     expect(VaultHealthMonitor.failureKind(423, undefined)).toBe('locked');
     expect(VaultHealthMonitor.failureKind(502, 'vault_locked')).toBe('locked');
     expect(VaultHealthMonitor.failureKind(503, 'vault_unreachable_ERR_INSUFFICIENT_RESOURCES')).toBe('unreachable');
     expect(VaultHealthMonitor.failureKind(503, 'vault_starting')).toBe('unreachable');
+    expect(VaultHealthMonitor.failureKind(503, 'vault_unavailable', 'vault_unavailable')).toBe('unreachable');
+    expect(VaultHealthMonitor.failureKind(503, 'memory_budget', 'VAULT_BUSY')).toBeUndefined();
+    expect(VaultHealthMonitor.failureKind(503, undefined)).toBeUndefined();
     expect(VaultHealthMonitor.failureKind(502, 'upstream_failed')).toBeUndefined();
   });
 
@@ -147,8 +150,29 @@ describe('vault health from bridge failures', () => {
     vi.setSystemTime(new Date(1_000));
     const health = new VaultHealthMonitor();
 
-    health.record('unreachable', Date.now());
+    health.record('unreachable', undefined, Date.now());
+    health.recordSuccess(undefined);
     expect(health.failureSince(1_000, 'pod-b')).toBeUndefined();
+  });
+
+  it('does not wait or replay when fresh scoped evidence coincides with a non-retryable CLI fault', async() => {
+    const podId = 'pod-unsafe-replay';
+    const health = new VaultHealthMonitor();
+    const probe = vi.fn(async() => 'unlocked' as const);
+    const vaultGate = new VaultAvailabilityGate(health, 100, 1, probe);
+    const operation = vi.fn(async() => {
+      health.record('unreachable', podId, Date.now());
+      throw new CliFaultError('transport', 'synthetic unsafe fault', undefined, false);
+    });
+
+    const error = await runWithCliFaultRecovery('Claude Code', operation, {
+      canRetry: () => true, maxAttempts: 3, podId, vaultGate,
+    }).catch(error => error);
+
+    expect(operation).toHaveBeenCalledOnce();
+    expect(probe).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(UnsafeCliRecoveryError);
+    expect(new ModelRecoveryPolicy().canAdvance(classifyLLMFailure(error))).toBe(false);
   });
 });
 
@@ -287,9 +311,55 @@ describe('CLI recovery with a vault outage', () => {
     const error = await runWithCliFaultRecovery('Claude Code', operation, {
       canRetry: () => true, maxAttempts: 1, backoffMs: 0, vaultGate: vault,
     }).catch(error => error);
-    expect(error).toBeInstanceOf(CliRecoveryExhaustedError);
+    expect(error).toMatchObject({ name: 'VaultUnavailableError' });
     expect(vault.waits).toBe(3);
     expect(operation).toHaveBeenCalledTimes(4);
+  });
+
+  it('surfaces a sanitized infrastructure error if a tool starts during a successful vault wait', async() => {
+    let toolStarted = false;
+    const marker = 'SYNTHETIC_CLI_STDERR_SECRET_MARKER';
+    const vaultGate: VaultGate = {
+      failureSince: () => 'unreachable',
+      waitUntilAvailable: vi.fn(async() => { toolStarted = true; return true }),
+    };
+    const operation = vi.fn(async() => { throw new CliFaultError('process_exit', marker) });
+
+    const error = await runWithCliFaultRecovery('Codex', operation, {
+      canRetry: () => !toolStarted, podId: 'pod-sanitized', vaultGate,
+    }).catch(error => error);
+
+    expect(vaultGate.waitUntilAvailable).toHaveBeenCalledOnce();
+    expect(operation).toHaveBeenCalledOnce();
+    expect(error).toBeInstanceOf(UnsafeCliRecoveryError);
+    expect(error).toMatchObject({ unsafeToFallback: true });
+    expect(`${ error.name}: ${ error.message }`).not.toContain(marker);
+    expect(error.cause).toBeUndefined();
+    expect(new ModelRecoveryPolicy().canAdvance(classifyLLMFailure(error))).toBe(false);
+  });
+
+  it('keeps fresh pod-scoped vault evidence terminal after four real record-and-clear cycles', async() => {
+    const podId = 'pod-budget-exhaustion';
+    const health = new VaultHealthMonitor();
+    const probe = vi.fn(async() => 'unlocked' as const);
+    const vaultGate = new VaultAvailabilityGate(health, 100, 1, probe);
+    const operation = vi.fn(async() => {
+      health.record('unreachable', podId, Date.now());
+      throw exitFault();
+    });
+    const fallback = vi.fn();
+
+    const error = await runWithCliFaultRecovery('Claude Code', operation, {
+      canRetry: () => true, maxAttempts: 1, podId, vaultGate,
+    }).catch(error => error);
+    const recovery = classifyLLMFailure(error);
+    if (new ModelRecoveryPolicy().canAdvance(recovery)) fallback();
+
+    expect(error).toMatchObject({ name: 'VaultUnavailableError' });
+    expect(operation).toHaveBeenCalledTimes(4);
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(health.failureSince(0, podId)).toBe('unreachable');
+    expect(fallback).not.toHaveBeenCalled();
   });
 
   it('keeps retrying through a ten-second transient outage and succeeds after the probe unlocks', async() => {

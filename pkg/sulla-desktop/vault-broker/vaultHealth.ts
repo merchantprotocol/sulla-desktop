@@ -24,26 +24,27 @@ export class VaultHealthMonitor {
 
   constructor(private readonly now: () => number = () => Date.now()) {}
 
-  /** Maps a bridge failure (HTTP status and non-secret reason code) to a vault cause, if it is one. */
-  static failureKind(status: number | undefined, reason: string | undefined): VaultFailureKind | undefined {
-    if (status === 423 || reason === 'vault_locked') return 'locked';
-    if (status === 503) return 'unreachable';
-    if (reason && (reason.startsWith('vault_unreachable_') || reason === 'vault_starting' || reason === 'vault_unavailable')) return 'unreachable';
+  /** Maps a broker refusal's status and structured non-secret codes to a vault cause, if it is one. */
+  static failureKind(status: number | undefined, reason: string | undefined, brokerCode?: string): VaultFailureKind | undefined {
+    const reasonCode = reason?.toLowerCase();
+    const code = brokerCode?.toLowerCase();
+    if (status === 423 || reasonCode === 'vault_locked' || code === 'vault_locked') return 'locked';
+    // Capacity refusals are transient broker admission outcomes, not evidence
+    // that the vault is unavailable, even though their HTTP status is 503.
+    if (code === 'vault_busy' || reasonCode === 'memory_budget' || reasonCode === 'capacity' || reasonCode?.startsWith('capacity_')) return undefined;
+    if ([reasonCode, code].some(value => value === 'vault_starting' || value === 'vault_unavailable' || value?.startsWith('vault_unreachable_'))) return 'unreachable';
 
     return undefined;
   }
 
-  record(kind: VaultFailureKind, podId: string, now?: number): void;
-  /** @deprecated Unscoped bridge failures are ignored so they cannot contaminate another run. */
-  record(kind: VaultFailureKind, now?: number): void;
-  record(kind: VaultFailureKind, podIdOrNow?: string | number, now?: number): void {
-    // Compatibility with older callers, but never assign an unscoped event to a run.
-    if (typeof podIdOrNow !== 'string' || !podIdOrNow.trim()) return;
+  record(kind: VaultFailureKind, podId: string | undefined, now?: number): void {
+    // Never assign an unscoped event to a run.
+    if (!podId?.trim()) return;
 
     const recordedAt = now ?? this.now();
     this.prune(recordedAt);
-    this.failuresByPod.delete(podIdOrNow);
-    this.failuresByPod.set(podIdOrNow, { kind, at: recordedAt });
+    this.failuresByPod.delete(podId);
+    this.failuresByPod.set(podId, { kind, at: recordedAt });
     while (this.failuresByPod.size > MAX_VAULT_FAILURE_RECORDS) {
       const oldestPodId = this.failuresByPod.keys().next().value as string | undefined;
       if (oldestPodId === undefined) break;
@@ -76,8 +77,8 @@ export class VaultHealthMonitor {
 /** Process-wide monitor shared by the provider bridge and CLI recovery (same main process). */
 export const vaultHealthMonitor = new VaultHealthMonitor();
 
-/** @deprecated use vaultHealthMonitor.record(); removed in the final OOP cleanup PR. */
-export const recordVaultFailure = (kind: VaultFailureKind, now?: number): void => vaultHealthMonitor.record(kind, now);
+/** @deprecated unscoped legacy failures are ignored; use vaultHealthMonitor.record(kind, podId). */
+export const recordVaultFailure = (kind: VaultFailureKind, now?: number): void => vaultHealthMonitor.record(kind, undefined, now);
 
 /** @deprecated use vaultHealthMonitor.recordSuccess(); removed in the final OOP cleanup PR. */
 export const recordVaultSuccess = (): void => vaultHealthMonitor.recordSuccess();

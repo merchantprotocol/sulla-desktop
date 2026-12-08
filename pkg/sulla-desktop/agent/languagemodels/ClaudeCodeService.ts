@@ -523,10 +523,22 @@ export class ClaudeCodeService extends BaseLanguageModel {
   /** Non-streaming chat — buffers the whole response and returns it. */
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
     const turn: ClaudeTurnState = { handedOff: false };
-    return runWithCliFaultRecovery('Claude Code', attempt => this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), {}, options, false, turn), {
+    let attemptPodId: string | undefined;
+    let toolStarted = false;
+    const bufferedCallbacks: Partial<StreamCallbacks> = {
+      onToolStarted: () => { toolStarted = true },
+      onToolEvent:   () => { toolStarted = true },
+    };
+    return runWithCliFaultRecovery('Claude Code', attempt => {
+      attemptPodId = undefined;
+      return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), bufferedCallbacks, {
+        ...options,
+        onVaultPodId: (podId?: string) => { attemptPodId = podId },
+      }, false, turn);
+    }, {
       signal:   options.signal,
-      podId:    currentAgentContainerRuntime()?.podId,
-      canRetry: () => true,
+      podId:    () => attemptPodId,
+      canRetry: () => !toolStarted,
       maxAttempts: options.disableCliRecovery ? 1 : undefined,
       onRetry:  (error, attempt) => logClaudeRetry(error, attempt, messages),
     });
@@ -566,6 +578,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
 
     try {
       let toolStarted = false;
+      let attemptPodId: string | undefined;
       const guardedCallbacks: StreamCallbacks = {
         ...callbacks,
         onToken: (token: string) => {
@@ -598,9 +611,15 @@ export class ClaudeCodeService extends BaseLanguageModel {
         callbacks.onMessageBoundary?.();
       };
       const turn: ClaudeTurnState = { handedOff: false };
-      const result = await runWithCliFaultRecovery('Claude Code', attempt => this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, options, false, turn), {
+      const result = await runWithCliFaultRecovery('Claude Code', attempt => {
+        attemptPodId = undefined;
+        return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, {
+          ...options,
+          onVaultPodId: (podId?: string) => { attemptPodId = podId },
+        }, false, turn);
+      }, {
         signal:   options.signal,
-        podId:    currentAgentContainerRuntime()?.podId,
+        podId:    () => attemptPodId,
         canRetry: () => !toolStarted,
         maxAttempts: options.disableCliRecovery ? 1 : undefined,
         onRetry:  (error, attempt) => logClaudeRetry(error, attempt, messages),
@@ -892,7 +911,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
   private async runClaude(
     messages: ChatMessage[],
     callbacks: Partial<StreamCallbacks>,
-    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState },
+    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState; onVaultPodId?: (podId?: string) => void },
     retryWithoutSession = false,
     turn: ClaudeTurnState = { handedOff: false },
   ): Promise<{ text: string; usage?: any; reportedModel?: string }> {
@@ -1025,6 +1044,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const { oauthToken, apiKey, baseUrl, lease: authLease } = transportContext.runtime === 'guest'
       ? await this.resolveClaudeCreds(convId, options.state)
       : { oauthToken: '', apiKey: '', baseUrl: undefined, lease: undefined };
+    const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? authLease?.podId;
+    options.onVaultPodId?.(providerBridgePodId);
     markPhase('auth');
     log.log(`[ClaudeCodeService] runClaude: messages=${ messages.length } promptLen=${ prompt.length } conversationId=${ convId } session=${ existingSession ?? '(new)' } hasOAuth=${ !!oauthToken } hasApiKey=${ !!apiKey }`);
     if (transportContext.runtime === 'guest' && !oauthToken && !apiKey) {
@@ -1340,7 +1361,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const STALL_CHECK_MS = 30 * 1_000;
         const liveness = new RunLivenessClock(STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS, undefined, undefined, this.livenessClocks.create());
         const stallRecoveryPolicy = new CliStallRecoveryPolicy();
-        const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? authLease?.podId;
         const unsubscribeProviderRetry = providerBridgeActivity.subscribeRetryStatus(
           providerBridgePodId,
           event => stallEvidence.providerRetry(event.status),
