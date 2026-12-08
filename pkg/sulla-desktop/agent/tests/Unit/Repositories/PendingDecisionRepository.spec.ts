@@ -59,7 +59,6 @@ describe('PendingDecisionRepository', () => {
     expect(sql).toContain("origin.type='graph'");
     expect(sql).toContain("asker_task.thread_id=decision.record->>'conversationId'");
     expect(sql).toContain("asker_task.task_index::text=decision.record#>>'{payload,askerTaskIndex}'");
-    expect(sql).toContain('asker_task.agent_id=origin.agent_id');
     expect(sql).toContain("decision.record#>>'{requestedBy,jobId}'");
     expect(params).toEqual(['delegated-question', 'graph-thread', 'human', false]);
   });

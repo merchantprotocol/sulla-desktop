@@ -248,8 +248,8 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
       }
     });
 
-    it('routes a mixed chat/graph collision only to the chat header when the graph agent is not the asker', async() => {
-      // risk: authorization — a non-asker graph row must never steal the transcript or receiver identity from the verified origin.
+    it('routes a mixed chat/graph collision only to the chat header when graph task-thread custody does not match', async() => {
+      // risk: authorization — an unverified graph header must never steal the transcript or receiver identity from the verified chat origin.
       const id = `graph-collision-${ randomUUID() }`;
       const threadId = `${ id }-thread`;
       const chatHeaderId = `${ id }-chat-header`;
@@ -258,7 +258,7 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
       const { handler } = makeHandler();
 
       try {
-        await seedJob({ jobId, threadId, agentId: 'asking-agent', taskStatus: 'parked' });
+        await seedJob({ jobId, threadId: `${ threadId }-other`, agentId: 'asking-agent', taskStatus: 'parked' });
         await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type,last_active_at)
           VALUES ($1,$2,'not-the-asker-agent','graph',NOW()+INTERVAL '1 minute')`, [threadId, threadId]);
         await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type,last_active_at)
