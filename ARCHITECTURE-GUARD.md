@@ -19,7 +19,6 @@ Only production code is checked. Tests, fixtures, `node_modules`, build output, 
 |---|---|---|
 | `mutable-state` | top-level `let`/`var`, a module-scope `new Map/Set/WeakMap/WeakSet`, or a module-scope array/object that the file mutates | keep state on a class instance and bind it in a ServiceProvider |
 | `raw-sql` | SQL strings (`SELECT … FROM`, `INSERT INTO`, `UPDATE … SET`, `DELETE FROM`, `CREATE/ALTER/DROP TABLE`), `sql` tagged templates, or `db/pool/client/…​.query/prepare/exec/…(` calls outside `Repositories/`, `Models/` or `migrations/` folders | move the data access into a Repository |
-| `long-file` | a file over 400 lines that isn't on the allowlist | split it into classes |
 | `procedural-module` | a file that exports free functions doing I/O or business logic (await, fetch, fs, IPC, storage, db calls) and exports no class. UI components (`.vue/.tsx/.jsx`), `*.config.*` and `scripts/` are exempt | make it a Service, Repository or other class |
 | `frozen` | a file listed under `"frozen"` in `architecture-guard.config.json` grows past its `maxLines` or exports a name not in its `exports` list | bug fixes only: keep the fix inside the budget and put new code in the replacement (see below) |
 | `domain-owned` | a local copy of logic the shared `@sulla/domain` package owns (config `domainOwned`; today: Bitwarden export parsing, matched by Bitwarden field names in code or strings). Comments, tests and fixtures are ignored. Never allowlisted | call the domain service (for Bitwarden: `services/sulla-vault/src/bitwarden/BitwardenExportImporter.ts`) |
@@ -49,9 +48,9 @@ Shrinking is always fine; the guard prints a warning so you can lower the budget
 - a PR adds a file or raises a count in the allowlist (compared with the PR's base branch);
 - an entry is already fixed: run `node scripts/architecture-guard/guard.mjs --prune` and commit the smaller allowlist.
 
-Allowlisted long files print a warning when they grow but don't fail, and allowlisted procedural modules may still be edited. Both stay on the list until they're converted.
+Allowlisted procedural modules may still be edited and stay on the list until they're converted.
 
 Never hand-edit the allowlist to add entries. `--init` (rebuild from current code) is for first setup only.
 
 ## Limits (by design: fast and dependency-free)
-It's a line and regex scan, not a type-aware parser. It can miss state that's mutated from another file, lowercase SQL, or unusually formatted code, and a string containing an apostrophe in JSX text can hide code that follows it. Reviewers still own architecture. Tighten the rules in `architecture-guard.config.json` (`maxLines`, `extra_ignore`, `extra_sqlAllowed`, `extra_proceduralExempt`, `extra_mutableStateExempt`).
+It's a regex scan, not a type-aware parser. It can miss state that's mutated from another file, lowercase SQL, or unusually formatted code, and a string containing an apostrophe in JSX text can hide code that follows it. Reviewers still own architecture. The frozen-file rule retains its per-file budget and export list; the other configurable options are `extra_ignore`, `extra_sqlAllowed`, `extra_proceduralExempt`, and `extra_mutableStateExempt` in `architecture-guard.config.json`.

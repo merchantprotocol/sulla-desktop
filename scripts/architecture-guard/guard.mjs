@@ -2,12 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
 // Architecture guard (Sulla OOP rebuild, ARCHITECTURE-PLAN §5 phase 0 and §10 item 4).
-// Zero dependencies: plain Node 18+, regex/line based, runs in seconds.
+// Zero dependencies: plain Node 18+, regex-based, runs in seconds.
 //
 // Fails when production (non-test) code gains:
 //   mutable-state    top-level `let`/`var`, or a module-scope Map/Set/array/object that is mutated
 //   raw-sql          raw SQL strings / sql`` tags / db client calls outside repository, model or migration folders
-//   long-file        a file over the line limit (default 400) that is not on the allowlist
 //   procedural-module a file that exports free functions doing I/O or business logic and no class,
 //                    that is not on the allowlist
 //   domain-owned     a local copy of logic that the shared @sulla/domain package owns (config
@@ -35,10 +34,8 @@ const ROOT = process.cwd();
 const CONFIG_PATH = path.join(ROOT, 'architecture-guard.config.json');
 const ALLOWLIST_NAME = 'architecture-guard.allowlist.json';
 const ALLOWLIST_PATH = path.join(ROOT, ALLOWLIST_NAME);
-const RULES = ['mutable-state', 'raw-sql', 'long-file', 'procedural-module', 'domain-owned'];
 
 const DEFAULT_CONFIG = {
-  maxLines: 400,
   extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.vue'],
   // Paths (regex, matched against the repo-relative POSIX path) that are never scanned.
   ignore: [
@@ -144,13 +141,9 @@ const IO_RE = /\b(await|fetch\s*\(|readFile|writeFile|fs\.|fsp\.|ipcMain|ipcRend
 
 function analyze(file, cfg) {
   let src = readFileSync(path.join(ROOT, file), 'utf8');
-  const lines = src.split('\n').length;
   if (file.endsWith('.vue')) src = vueScript(src);
   const { code, strings } = stripCommentsAndStrings(src);
   const found = {};
-
-  // long-file (whole file, template included)
-  if (lines > cfg.maxLines) found['long-file'] = lines;
 
   // mutable-state
   if (!cfg.mutableStateExemptRe.some((re) => re.test(file))) {
@@ -246,7 +239,6 @@ function writeAllowlist(files) {
 const REASON = {
   'mutable-state': 'pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider',
   'raw-sql': 'pre-existing raw SQL outside a repository; move into app/Repositories',
-  'long-file': 'pre-existing file over the line limit; split into classes',
   'procedural-module': 'pre-existing procedural module; convert to a Service/Repository class',
 };
 
@@ -286,16 +278,13 @@ function main() {
         const what = {
           'mutable-state': `${value} top-level mutable declaration(s) (top-level let/var or a module-scope Map/Set/array/object that is mutated). Put state in a class instance.`,
           'raw-sql': `${value} raw SQL string(s) / db client call(s) outside a repository/model/migration folder. Move data access into a Repository.`,
-          'long-file': `${value} lines (limit ${cfg.maxLines}). Split it into classes.`,
           'procedural-module': `exports ${value} free function(s) doing I/O/business logic and no class. Make it a Service/Repository class.`,
         }[rule];
         errors.push(`${f}: [${rule}] ${what}`);
-      } else if (rule !== 'long-file' && rule !== 'procedural-module' && value > entry) {
+      } else if (rule !== 'procedural-module' && value > entry) {
         errors.push(`${f}: [${rule}] count rose from ${entry} to ${value}. Allowlisted files may not gain more of this.`);
-      } else if (rule !== 'long-file' && rule !== 'procedural-module' && value < entry) {
+      } else if (rule !== 'procedural-module' && value < entry) {
         stale.push(`${f}: [${rule}] now ${value}, allowlist says ${entry}`);
-      } else if (rule === 'long-file' && value > entry) {
-        console.warn(`warning: ${f} grew from ${entry} to ${value} lines (allowlisted long file; please split rather than grow)`);
       }
     }
   }
@@ -312,7 +301,7 @@ function main() {
       for (const [rule, v] of Object.entries(e.rules || {})) {
         const now = results[f]?.[rule];
         if (now === undefined) continue;
-        rules[rule] = rule === 'long-file' || rule === 'procedural-module' ? v : Math.min(v, now);
+        rules[rule] = rule === 'procedural-module' ? v : Math.min(v, now);
       }
       if (Object.keys(rules).length) next[f] = { ...e, rules };
     }

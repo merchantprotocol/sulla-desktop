@@ -50,6 +50,8 @@ jobs:
         run: git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
       - name: Architecture guard tests (frozen files)
         run: node --test scripts/architecture-guard/FrozenFileGuard.test.mjs
+      - name: Architecture guard regression test (long files)
+        run: node --test scripts/architecture-guard/guard.test.mjs
       - name: Architecture guard
         env:
           GUARD_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
