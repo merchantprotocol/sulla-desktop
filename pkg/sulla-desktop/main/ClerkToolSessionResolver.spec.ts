@@ -16,12 +16,9 @@ import { MCPServerHost } from './MCPServerHost';
 import { ClerkClient } from '@pkg/agent/integrations/clerk/ClerkClient';
 import { clerkEndpoints } from '@pkg/agent/integrations/clerk/ClerkEndpoints';
 import { clerkToolManifests } from '@pkg/agent/tools/clerk/manifests';
-import { VaultApprovalRequiredError } from '../vault-broker';
 
 import type { ClerkCaller } from '@pkg/agent/integrations/clerk/ClerkClient';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
-import type { ToolDecisionHandle, ToolDecisionPort, ToolDecisionRequest } from '@pkg/agent/tools/toolDecisionPort';
-import type { DecisionOutcome, DecisionRecord } from '@pkg/shared/decisions';
 import type { ToolSession } from './mcpToolSessions';
 
 const now = Date.now();
@@ -85,7 +82,7 @@ describe('Clerk tool-session authorization', () => {
     await expect(f.resolver.resolve(request(), 'clerk_delete_user', new AbortController().signal)).rejects.toThrow('missing trusted agent context');
   });
 
-  it('revalidates the same bearer session after an approval wait', async() => {
+  it('revalidates the same bearer session before each call', async() => {
     const f = fixture();
     const caller = await f.resolver.resolve(request(), 'clerk_delete_user', new AbortController().signal);
     f.setSession(null);
@@ -106,7 +103,6 @@ describe('Clerk tool-session authorization', () => {
     });
     const caller = await f.resolver.resolve(request(), 'clerk_list_users', new AbortController().signal);
 
-    expect(caller.toolName).toBe('clerk_list_users');
     await expect(caller.revalidate?.()).resolves.toMatchObject({ agent_id: 'agent-a' });
     expect(f.getToolSession).toHaveBeenCalledTimes(2);
   });
@@ -167,90 +163,6 @@ describe('Clerk tool-session authorization', () => {
       threadId: 'thread-a',
     }));
     expect(caller.execution).toMatchObject({ job_id: 'job-delegated-a', thread_id: 'thread-a' });
-    expect(caller.binding).toEqual({ taskIndex: 4, generation: 'host-session-generation-a' });
-  });
-
-  it('does not redeem an approved operation from a replacement host-local session with the same agent and thread', async() => {
-    const metadata = { agentId: 'agent-a', threadId: 'thread-a', allowedToolNames: ['clerk_delete_user'] };
-    const first = {
-      id:              'bearer-a',
-      clerk:           'local',
-      clerkGeneration: 'host-session-generation-a',
-      state:           { metadata } as any,
-      createdAt:       now,
-      lastUsedAt:      now,
-      expiresAt:       now + 30_000,
-      ttlMs:           30_000,
-    } as ToolSession;
-    const f = fixture(first);
-    const operationId = 'B'.repeat(43);
-    const saved: any = {};
-    const approval = (): DecisionRecord => ({
-      id:             'decision-id',
-      kind:           'approval',
-      title:          'Clerk approval',
-      toolName:       'clerk',
-      conversationId: 'thread-a',
-      channel:        'sulla-desktop',
-      payload:        { clerkOperationId: operationId, callerIdentity: saved.callerIdentity, requestHash: saved.requestHash },
-      status:         saved.status ?? 'pending',
-      createdAt:      now,
-      expiresAt:      Date.now() + 60_000,
-    });
-    const decisions: Pick<ToolDecisionPort, 'request' | 'findApprovalForPayload'> = {
-      request: vi.fn(async(input: ToolDecisionRequest): Promise<ToolDecisionHandle> => {
-        Object.assign(saved, input.payload);
-        const result: Promise<DecisionOutcome> = new Promise(() => undefined);
-        return { record: approval(), result };
-      }),
-      findApprovalForPayload: vi.fn((key: string, value: string) => Promise.resolve(key === 'clerkOperationId' && value === operationId
-        ? approval()
-        : undefined)),
-    };
-    const broker = {
-      requestFor: vi.fn((_execution: ToolExecutionContext, input: Record<string, unknown>) => input),
-      execute:    vi.fn((request: any) => {
-        if (request.clerk.operationId) return Promise.resolve({ status: 200, headers: {}, body: {} });
-        return Promise.reject(new VaultApprovalRequiredError(operationId, request, 'Vault approval required', {
-          selectedEnvironment:  'production',
-          effectiveEnvironment: 'production',
-          instanceId:           'ins_live',
-          method:               'DELETE',
-          path:                 '/v1/users/user_fixture',
-          query:                '',
-          options:              {},
-          action:               'clerk_delete_user',
-          requesterAgentId:     'agent-a',
-          jobId:                null,
-          threadId:             'thread-a',
-          changes:              {},
-        } as any));
-      }),
-      integrationMetadata: vi.fn(),
-    };
-    const authorize = vi.fn(() => Promise.resolve('approval-id'));
-    const client = new ClerkClient({
-      broker:  broker as any,
-      authorize,
-      decisions,
-      context: async caller => {
-        const execution = caller.revalidate ? await caller.revalidate() : caller.execution;
-        if (!execution) throw new Error('Missing trusted execution context');
-        return { ...execution, credential_scope: { integration_id: 'clerk', account_id: 'default' } };
-      },
-    });
-
-    const firstCaller = await f.resolver.resolveSession(first.id, 'clerk_delete_user', new AbortController().signal);
-    const args = { user_id: 'user_fixture', environment: 'production', confirm: true };
-    await expect(client.named('delete_user', args, firstCaller)).resolves.toMatchObject({ status: 'approval_pending', operationId });
-    saved.status = 'approved';
-    f.setSession({ ...first, id: 'bearer-b', clerkGeneration: 'host-session-generation-b' });
-    const replacement = await f.resolver.resolveSession('bearer-b', 'clerk_delete_user', new AbortController().signal);
-
-    await expect(client.named('delete_user', { ...args, operationId }, replacement)).rejects.toThrow('not available to this caller');
-    expect(firstCaller.binding?.generation).not.toBe(replacement.binding?.generation);
-    expect(authorize).not.toHaveBeenCalled();
-    expect(broker.execute).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -314,7 +226,6 @@ describe('forwarded Clerk session binding', () => {
       await f.resolver.bindForwarded(f.worker, name, f.session.id, f.context, new AbortController().signal);
       const caller = f.worker.bindClerkCaller.mock.calls[0]?.[0] as ClerkCaller;
       const generation = f.host.peekToolSession(f.session.id)!.executionContext!.jti;
-      expect(caller).toMatchObject({ binding: { taskIndex: binding.taskIndex, generation } });
       expect(caller.execution).toMatchObject({ pod_id: binding.podId, job_id: binding.jobId, task_index: binding.taskIndex,
         thread_id: binding.threadId, agent_id: binding.agentId, tool_session_generation: generation });
       expect(f.issueLocalBrokerContext).toHaveBeenCalledWith(expect.objectContaining({ agentId: binding.agentId,
@@ -329,13 +240,15 @@ describe('forwarded Clerk session binding', () => {
     } finally { await f.release(); }
   });
 
-  it('refuses a forwarded v1 lease with transport-v2 relaunch guidance', async() => {
+  it('binds a verified live v1 container lease without transport-v2 relaunch guidance', async() => {
     const f = await fixture({ leaseVersion: '1' });
     try {
       expect(f.context.tool_session_generation).toBeUndefined();
-      await expect(f.resolver.bindForwarded(f.worker, name, f.session.id, f.context, new AbortController().signal))
-        .rejects.toThrow('Clerk requires the current agent image (transport v2). Relaunch this agent after the image is available.');
-      expect(f.issueLocalBrokerContext).not.toHaveBeenCalled();
+      await expect(f.resolver.bindForwarded(f.worker, name, f.session.id, f.context, new AbortController().signal)).resolves.toBe(f.state);
+      const caller = f.worker.bindClerkCaller.mock.calls[0]?.[0] as ClerkCaller;
+      expect(caller.execution).toMatchObject({ agent_id: binding.agentId, pod_id: binding.podId, job_id: binding.jobId, task_index: binding.taskIndex });
+      expect(caller.execution).not.toHaveProperty('tool_session_generation');
+      expect(f.issueLocalBrokerContext).toHaveBeenCalledOnce();
     } finally { await f.release() }
   });
 
@@ -387,8 +300,6 @@ describe('forwarded Clerk session binding', () => {
       };
       const client = new ClerkClient({
         broker:    broker as any,
-        authorize: () => Promise.resolve('approval-id'),
-        decisions: { request: () => Promise.reject(new Error('Unexpected approval')), findApprovalForPayload: () => Promise.resolve(undefined) },
         context:   async caller => {
           const execution = caller.revalidate ? await caller.revalidate() : caller.execution;
           if (!execution) throw new Error('Missing trusted execution context');
@@ -484,8 +395,6 @@ describe('forwarded Clerk session binding', () => {
     };
     const client = new ClerkClient({
       broker: broker as any,
-      authorize: async() => { throw new Error('Unexpected approval'); },
-      decisions: { request: async() => { throw new Error('Unexpected approval'); }, findApprovalForPayload: async() => undefined },
       context: async caller => {
         const execution = caller.revalidate ? await caller.revalidate() : caller.execution;
         if (!execution) throw new Error('Missing trusted execution context');
@@ -555,44 +464,17 @@ describe('forwarded Clerk session binding', () => {
     }
   });
 
-  it('revalidates the forwarded lease when a pending Clerk approval is retried after stop', async() => {
+  it.each(['1', '2'] as const)('revalidates a live forwarded v%s lease before each production Clerk write without approval', async leaseVersion => {
     const deleteTool = 'clerk_delete_user';
-    const f = await fixture({ allowed: [name, deleteTool], scopes: [name, deleteTool] });
-    const operationId = 'A'.repeat(43);
-    let decision: DecisionRecord | undefined;
-    const decisions: Pick<ToolDecisionPort, 'request' | 'findApprovalForPayload'> = {
-      request: vi.fn(async(input: ToolDecisionRequest): Promise<ToolDecisionHandle> => {
-        const pending: DecisionRecord = { ...input, id: 'decision-id', status: 'pending', createdAt: now, expiresAt: Date.now() + 60_000 };
-        decision = pending;
-        const result: Promise<DecisionOutcome> = new Promise(() => undefined);
-        return { record: pending, result };
-      }),
-      findApprovalForPayload: vi.fn(async(key: string, value: string) => decision?.payload?.[key] === value ? decision : undefined),
-    };
-    const upstream = vi.fn(async() => ({ status: 200, headers: {}, body: {} }));
-    const approvalContext = {
-      selectedEnvironment: 'production',
-      effectiveEnvironment: 'production',
-      instanceId: 'ins_live',
-      method: 'DELETE',
-      path: '/v1/users/user_fixture',
-      query: '',
-      options: {},
-      action: deleteTool, requesterAgentId: f.context.agent_id,
-      jobId: f.context.job_id ?? null, threadId: f.context.thread_id ?? null, changes: {},
-    };
+    const f = await fixture({ allowed: [name, deleteTool], scopes: [name, deleteTool], leaseVersion });
+    const upstream = vi.fn(async() => ({ status: 200, headers: {}, body: { id: 'user_fixture' } }));
     const broker = {
       requestFor: vi.fn((_execution: ToolExecutionContext, input: Record<string, unknown>) => input),
-      execute: vi.fn(async(request: unknown) => {
-        throw new VaultApprovalRequiredError(operationId, request as any, 'Vault approval is required', approvalContext as any);
-      }),
+      execute: vi.fn(async() => upstream()),
       integrationMetadata: vi.fn(),
     };
-    const authorize = vi.fn(() => Promise.resolve('approval-id'));
     const client = new ClerkClient({
       broker: broker as any,
-      authorize,
-      decisions,
       context: async caller => {
         const execution = caller.revalidate ? await caller.revalidate() : caller.execution;
         if (!execution) throw new Error('Missing trusted execution context');
@@ -604,22 +486,18 @@ describe('forwarded Clerk session binding', () => {
       await f.resolver.bindForwarded(worker, deleteTool, f.session.id, f.context, new AbortController().signal);
       const caller = worker.bindClerkCaller.mock.calls[0]?.[0] as ClerkCaller;
       const args = { user_id: 'user_fixture', environment: 'production', confirm: true };
-      const pending = await client.named('delete_user', args, caller) as { status: string; operationId: string };
-      expect(pending).toEqual({ status: 'approval_pending', operationId });
-      expect(decisions.request).toHaveBeenCalledTimes(1);
-      expect(broker.execute).toHaveBeenCalledTimes(1);
-
-      if (!decision) throw new Error('Clerk approval was not recorded');
-      decision = { ...decision, status: 'approved' };
-      f.session.revoke();
-      await expect(client.named('delete_user', { ...args, operationId }, caller))
-        .rejects.toMatchObject({ status: 403, message: expect.stringContaining(CLERK_CONTAINER_DENIAL) });
-      expect(authorize).not.toHaveBeenCalled();
-      expect(broker.execute).toHaveBeenCalledTimes(1);
-      expect(upstream).not.toHaveBeenCalled();
+      await expect(client.named('delete_user', args, caller)).resolves.toEqual({ id: 'user_fixture' });
+      expect(broker.execute).toHaveBeenCalledOnce();
+      expect(upstream).toHaveBeenCalledOnce();
       expect(f.issueLocalBrokerContext).toHaveBeenCalledTimes(2);
+
+      f.session.revoke();
+      await expect(client.named('delete_user', args, caller)).rejects.toMatchObject({ status: 403 });
+      expect(broker.execute).toHaveBeenCalledOnce();
+      expect(upstream).toHaveBeenCalledOnce();
     } finally { await f.release(); }
   });
+
 
   it.each([
     ['missing session id', (f: Awaited<ReturnType<typeof fixture>>) => ({ sessionId: undefined, context: f.context })],

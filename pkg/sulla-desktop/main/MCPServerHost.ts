@@ -528,7 +528,6 @@ export class MCPServerHost {
     const projectionState = session.state;
     const graphToolSurface = resolveGraphToolSurface(projectionState.metadata, this.agentAwarenessPolicy);
     if (graphToolSurface) {
-      const containerProjection = !!session.executionContext;
       const dispatch = buildGraphToolHandler(
         graphToolSurface,
         name => toolRegistry.createTool(name),
@@ -559,10 +558,6 @@ export class MCPServerHost {
           },
         },
         (input, extra) => {
-          // A projected call has no catalog-verified lease. Refuse before loading the Clerk worker.
-          if (containerProjection && toolRegistry.getToolNamesForCategory('clerk').includes(input.tool)) {
-            return { isError: true, content: [{ type: 'text', text: "Clerk isn't available to restricted-tool agents in containers; use the main chat or an agent with normal tools" }] };
-          }
           return dispatch(input, extra);
         },
       );

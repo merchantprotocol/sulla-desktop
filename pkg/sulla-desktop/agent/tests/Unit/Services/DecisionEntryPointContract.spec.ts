@@ -43,8 +43,6 @@ import { AskUserQuestionWorker } from '../../../tools/meta/ask_user_question';
 import { BaseTool } from '../../../tools/base';
 import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/toolDecisionPort';
 import { FilesRequestPublishWorker } from '../../../tools/files/request_publish';
-import { ToolApprovalGate } from '../../../tools/ToolApprovalGate';
-import { ClerkApprovalCoordinator } from '../../../integrations/clerk/ClerkApprovalCoordinator';
 import { PublishApprovalRouter } from '../../../tools/files/PublishApprovalRouter';
 import { WorkflowHumanInputRequester } from '../../../workflow/WorkflowHumanInputRequester';
 import { WorkflowDecisionResumer } from '../../../workflow/WorkflowDecisionResumer';
@@ -77,8 +75,6 @@ const REGISTRY: RegisteredSite[] = [
   { file: 'agent/tools/meta/ask_user_question.ts', scope: 'AskUserQuestionWorker._validatedCall', signal: 'create:requestQuestion', why: 'ask_user_question (graph, CLI, tab, hidden sub-agent, task:true).' },
   { file: 'main/MCPServerHost.ts', scope: 'MCPServerHost.buildMcpServer', signal: 'create:requestQuestion', why: 'mcp__sulla-native__ask_user_question.' },
   { file: 'agent/tools/base.ts', scope: 'BaseTool.call', signal: 'create:request', why: 'Tool-approval policy and relayed-write gates through the registered DecisionService port.' },
-  { file: 'agent/tools/ToolApprovalGate.ts', scope: 'ToolApprovalGate.check', signal: 'create:request', why: 'The same tool-approval policy gate for the Clerk direct-proxy route (no tool instance) through the registered DecisionService port.' },
-  { file: 'agent/integrations/clerk/ClerkApprovalCoordinator.ts', scope: 'ClerkApprovalCoordinator.request', signal: 'create:request', why: 'Clerk production-change tap: one exact-request approval through the registered DecisionService port; never dispatches on approval.' },
   { file: 'agent/tools/files/request_publish.ts', scope: 'FilesRequestPublishWorker._validatedCall', signal: 'create:request', why: 'files/request_publish durable approval.' },
   { file: 'agent/services/BlockerDecisionPublisher.ts', scope: 'BlockerDecisionPublisher.publish', signal: 'create:reconcileBlockerDecision', why: 'report_progress blockers.' },
   { file: 'agent/services/BlockerDecisionPublisher.ts', scope: 'RuntimeBlockerDecisionAccess.reconcileBlockerDecision', signal: 'create:reconcileBlockerDecision', why: 'Lazy DecisionService access for blockers.' },
@@ -475,26 +471,6 @@ const ENTRY_POINTS: EntryPoint[] = [
       await store.service.resolve({ id, conversationId: 'root-chat', action: 'denied' }, { kind: 'human' });
       return pending;
     },
-  },
-  {
-    name: 'Clerk direct-proxy tool-approval gate', thread: 'root-chat', channel: 'sulla-desktop', kind: 'tool_approval',
-    run: async store => {
-      const gate = new ToolApprovalGate({ requiresApproval: async() => true, request: (input, timeout, signal) => store.service.request(input, timeout, signal) });
-      const pending = gate.check({ name: 'clerk_get_user', category: 'clerk', conversationId: 'root-chat', channel: 'sulla-desktop' });
-      await store.flush();
-      const [id] = store.rows.keys();
-      await store.service.resolve({ id, conversationId: 'root-chat', action: 'approved' }, { kind: 'human' });
-      return pending;
-    },
-  },
-  {
-    name: 'Clerk production-change tap', thread: 'root-chat', channel: 'sulla-desktop', kind: 'tool_approval',
-    run: store => new ClerkApprovalCoordinator({
-      request:                (input, timeout, signal) => store.service.request(input, timeout, signal),
-      findApprovalForPayload: async() => undefined,
-    }, async() => 'grant').request('clerk-op-1', {
-      identityHash: 'caller', requestHash: 'request', conversationId: 'root-chat', channel: 'sulla-desktop', title: 'Clerk production change?',
-    }),
   },
   {
     name: 'files/request_publish from a hidden sub-agent', thread: 'root-chat', channel: 'root-channel', kind: 'tool_approval',

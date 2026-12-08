@@ -5,7 +5,6 @@
 
 import { clerkFailure, ClerkError, type ClerkCaller, type ClerkClient } from '@pkg/agent/integrations/clerk/ClerkClient';
 import { ClerkRawRequestEnvelope } from '@pkg/agent/integrations/clerk/ClerkRawRequestEnvelope';
-import { ToolApprovalGate } from '@pkg/agent/tools/ToolApprovalGate';
 import { CLERK_ACCOUNT, clerkEndpoints } from '@pkg/agent/integrations/clerk/ClerkEndpoints';
 
 import type { Request, Response } from 'express';
@@ -14,7 +13,6 @@ export class ClerkApiRoute {
   constructor(
     private readonly client: () => ClerkClient,
     private readonly caller: (request: Request, name: string, signal: AbortSignal) => Promise<ClerkCaller>,
-    private readonly approvals: ToolApprovalGate,
   ) {}
 
   async handle(request: Request, response: Response, endpoint?: string): Promise<void> {
@@ -31,10 +29,6 @@ export class ClerkApiRoute {
         const refusal = new ClerkRawRequestEnvelope().refusal(input, endpoint === undefined ? 'proxy' : 'tool');
         if (refusal) throw new ClerkError(400, refusal);
       }
-      const approval = await this.approvals.check({
-        category: 'clerk', name: `clerk_${ name }`, conversationId: caller.conversationId, channel: caller.channel, signal: caller.signal,
-      });
-      if (approval && approval.answer.status !== 'approved') throw new ClerkError(403, 'Clerk tool approval was not granted. Nothing was sent.');
       caller.signal?.throwIfAborted();
       const clerk = this.client();
       if (endpoint !== undefined) {
@@ -45,11 +39,7 @@ export class ClerkApiRoute {
         response.json({ success: true, result });
       } else {
         const result = await clerk.raw(input, caller);
-        if (result.status === 'approval_pending') {
-          response.json({ success: true, result });
-        } else {
-          response.status(result.status === 204 ? 200 : result.status).json({ success: true, status: result.status, result: result.body ?? null });
-        }
+        response.status(result.status === 204 ? 200 : result.status).json({ success: true, status: result.status, result: result.body ?? null });
       }
     } catch (error) {
       const failure = clerkFailure(error);

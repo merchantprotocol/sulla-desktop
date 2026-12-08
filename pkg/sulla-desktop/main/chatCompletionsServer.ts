@@ -11,8 +11,6 @@ import path from 'node:path';
 import cors from 'cors';
 import express, { Request, Response, NextFunction } from 'express';
 
-import { ToolApprovalGate } from '@pkg/agent/tools/ToolApprovalGate';
-import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
 import { ClerkApiRoute } from './ClerkApiRoute';
 import { getMCPServerHost } from './MCPServerHost';
 import { ChatToolRequestSecurity } from './ChatToolRequestSecurity';
@@ -539,8 +537,8 @@ export class ChatCompletionsServer {
           operationTypes = toolRegistry.getOperationTypes(registeredName);
         }
         if (category === 'clerk') {
-          // Clerk keeps one absolute budget from request arrival (capped by its session and
-          // approval expiry) that a human wait does not extend; the caller going away still ends it.
+          // Clerk keeps one absolute budget from request arrival, capped by its session lease;
+          // the caller going away still ends it.
           const executionDeadlineAt = startedAt + Math.min(requestedDeadlineMs, CLERK_DEADLINE_MS);
           // One clock read: the checked remainder is the one handed to the timer (never <= 0).
           const remainingMs = executionDeadlineAt - Date.now();
@@ -1386,7 +1384,7 @@ export class ChatCompletionsServer {
 
   private clerkRoute(): ClerkApiRoute {
     const callerResolver = this.clerkSessionResolver();
-    return new ClerkApiRoute(createDesktopClerkClient, (request, name, signal) => callerResolver.resolve(request, name, signal), new ToolApprovalGate(toolDecisionPort.resolve()));
+    return new ClerkApiRoute(createDesktopClerkClient, (request, name, signal) => callerResolver.resolve(request, name, signal));
   }
 
   private async handleIntegrationCall(req: Request, res: Response) {
