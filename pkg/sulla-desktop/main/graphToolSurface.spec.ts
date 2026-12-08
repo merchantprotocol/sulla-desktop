@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
+import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import { buildGraphToolHandler, resolveGraphToolSurface } from './graphToolSurface';
 
 function graphState(threadId: string, allowedToolNames: string[]): BaseThreadState {
@@ -52,5 +53,26 @@ describe('graph-bound question tool surface', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain('not in this agent\'s configured tool surface');
     expect(getTool).not.toHaveBeenCalled();
+  });
+
+  it('allows catalog tools from a container session when exec is listed', async() => {
+    // risk: permissions — an exec-enabled container must retain access to the full catalog.
+    const state = graphState('container-child', ['exec', 'files_read']);
+    const allowed = resolveGraphToolSurface(state.metadata, new AgentAwarenessPolicy())!;
+    const call = vi.fn(async() => ({ success: true, result: 'docker is available' }));
+    const getTool = vi.fn(async() => ({ name: 'docker/ps', metadata: { category: 'docker' }, call }));
+    const handler = buildGraphToolHandler(allowed, getTool,
+      {
+        state,
+        executionContext: {} as ToolExecutionContext,
+        resolveClerkCaller: async() => ({}),
+        executionTarget: () => undefined,
+      }, new AgentAwarenessPolicy());
+
+    const result = await handler({ tool: 'docker/ps' }, { signal: new AbortController().signal });
+
+    expect(result).toMatchObject({ content: [{ text: 'docker is available' }] });
+    expect(getTool).toHaveBeenCalledWith('docker/ps');
+    expect(call).toHaveBeenCalledOnce();
   });
 });

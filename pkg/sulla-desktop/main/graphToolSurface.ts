@@ -9,8 +9,8 @@
  * CLI providers use their own harness and could otherwise bypass the
  * allowlist selected for the session. Host-bound sessions use the graph's
  * allowedToolNames; container sessions use an explicit custom-definition
- * allowlist. Graph allowlists treat `exec` as full Sulla catalog authority;
- * container definition limits remain exact names.
+ * allowlist. Any explicit list containing `exec` grants the full Sulla CLI
+ * catalog.
  *
  * This module exposes that effective allowlist through a `sulla_tool` MCP
  * tool and dispatches in-process to the same ToolRegistry worker as the graph.
@@ -83,13 +83,11 @@ export function buildGraphToolHandler(
 ) {
   const chatTransport = new ToolSessionChatTransport();
   return async({ tool, args }: { tool: string; args?: Record<string, unknown> }, extra: { signal: AbortSignal }): Promise<GraphToolCallResult> => {
-    // Graph surfaces treat `exec` as full Sulla catalog authority. Container
-    // definition projections pass execGrantsCatalog=false below, so their
-    // configured names remain exact.
+    // `exec` grants the full Sulla catalog for host and container sessions alike.
     if (!awarenessPolicy.allowsTool(execution.state.metadata, tool)) {
       return { content: [{ type: 'text', text: `sulla_tool: '${ tool }' is not available to this agent.` }], isError: true };
     }
-    if (!sessionAllowsTool(allowedTools, tool, execution.state.metadata, awarenessPolicy, !execution.executionContext)) {
+    if (!sessionAllowsTool(allowedTools, tool, execution.state.metadata, awarenessPolicy)) {
       return {
         content: [{ type: 'text', text: `sulla_tool: "${ tool }" is not in this agent's configured tool surface. Allowed: ${ allowedTools.join(', ') }` }],
         isError: true,

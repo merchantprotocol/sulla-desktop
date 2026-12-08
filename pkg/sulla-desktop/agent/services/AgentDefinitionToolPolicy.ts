@@ -16,16 +16,20 @@ export class AgentDefinitionToolPolicy {
       .filter((name): name is string => typeof name === 'string')
       .map(name => name.trim())
       .filter(Boolean))];
+    // `exec` has historically exposed the full Sulla CLI catalog, even when
+    // an agent definition also lists individual tools.
+    if (names.includes('exec')) return null;
     return names.length ? names : null;
   }
 
   scopes(metadata: unknown): string[] {
     const tools = this.definitionToolNames(metadata);
-    return tools ?? ['*'];
+    // Preserve the legacy CLI behavior: listing `exec` grants the full catalog.
+    return !tools || tools.includes('exec') ? ['*'] : tools;
   }
 
   allows(metadata: unknown, toolName: string): boolean {
     const tools = this.definitionToolNames(metadata);
-    return !tools || tools.includes(toolName);
+    return !tools || tools.includes('exec') || tools.includes(toolName);
   }
 }
