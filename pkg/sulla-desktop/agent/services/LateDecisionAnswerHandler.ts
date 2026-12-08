@@ -79,7 +79,10 @@ export class LateDecisionAnswerHandler {
     if (!origin) {
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'The original chat is no longer available. The question was not closed.' };
     }
-    if (actor.kind === 'human') return this.handleHumanChatAnswer(record, answers, retainOnly, origin);
+    const graphTaskCannotWake = origin.type === 'graph' && (!asker || asker.jobId !== jobId || asker.taskIndex !== taskIndex
+      || !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus));
+    const retainGraphAnswer = actor.kind === 'human' && Boolean(jobId) && graphTaskCannotWake;
+    if (actor.kind === 'human') return this.handleHumanChatAnswer(record, answers, retainOnly || retainGraphAnswer, origin);
     if (jobId && Number.isInteger(taskIndex) && taskIndex >= 0) return this.handleJobAnswer(record, answers, envelope, jobId, taskIndex, asker);
     const body = envelope;
     const queued = await this.decisions.queueLateAnswer(record, answers, body, { originHeaderId: origin.id, originAgentId: origin.agentId });
@@ -102,11 +105,9 @@ export class LateDecisionAnswerHandler {
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
-      if (existing && ['queued', 'processing', 'delivered', 'unavailable', 'interrupted'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, { kind: 'human' }, answers)) {
+      if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, { kind: 'human' }, answers)) {
         if (retainOnly && existing.answerDelivery === 'queued') {
           await this.decisions.markQuestionAnswerUnavailable?.(record.id, existing.answerAttempt, record.conversationId);
-        } else if (!retainOnly && ['queued', 'interrupted'].includes(existing.answerDelivery ?? '')) {
-          await this.wakeAnswer(record);
         }
         return retainOnly
           ? { ...receipt, reason: 'The answer is retained in the original chat; its delegated asker cannot be restarted.' }

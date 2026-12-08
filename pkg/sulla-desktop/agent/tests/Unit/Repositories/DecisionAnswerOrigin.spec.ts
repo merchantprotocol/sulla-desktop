@@ -77,6 +77,11 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
       VALUES ($1,$1,$2,'graph',$3)`, [threadId, agentId, hidden]);
   }
 
+  async function seedChatHeader(threadId: string, agentId = 'chat-owner'): Promise<void> {
+    await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type)
+      VALUES ($1,$1,$2,'chat')`, [threadId, agentId]);
+  }
+
   async function seedDecision(record: DecisionRecord): Promise<void> {
     await database.query('INSERT INTO human_decisions (id,session_id,status,record) VALUES ($1,$2,$3,$4::jsonb)',
       [record.id, `session-${ record.id }`, record.status, JSON.stringify(record)]);
@@ -146,6 +151,60 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
         const transcript = await database.query<{ conversation_id: string }>(
           'SELECT conversation_id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
         expect(transcript).toEqual([{ conversation_id: threadId }]);
+        const inbox = await database.query<{ delivered_at: Date | null; delivery: string }>(
+          `SELECT delivered_at,ids->>'decisionDelivery' AS delivery FROM agent_inbox_messages WHERE message_id=$1`, [`decision-answer:${ id }`]);
+        expect(inbox).toHaveLength(1);
+        expect(inbox[0].delivered_at).toBeTruthy();
+        expect(inbox[0].delivery).toBe('retained');
+        expect(sender.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
+    it('keeps a parked chat-origin answer queued and wakes it once', async() => {
+      // risk: regression — graph-origin routing must not alter ordinary parked chat answers.
+      const id = `chat-parked-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const { handler, sender, jobMessages } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, taskStatus: 'parked' });
+        await seedChatHeader(threadId);
+        await seedDecision(record);
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
+
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'queued' });
+        const transcript = await database.query<{ conversation_id: string }>(
+          'SELECT conversation_id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(transcript).toEqual([{ conversation_id: threadId }]);
+        const inbox = await database.query<{ receiver_agent_id: string; delivered_at: Date | null }>(
+          'SELECT receiver_agent_id,delivered_at FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        expect(inbox).toEqual([{ receiver_agent_id: 'chat-owner', delivered_at: null }]);
+        expect(sender.send).toHaveBeenCalledOnce();
+        expect(jobMessages.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
+    it('keeps a stopped chat-origin answer retained without waking it', async() => {
+      // risk: regression — stopped chat answers must retain rather than restart the asker.
+      const id = `chat-stopped-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const { handler, sender } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, jobStatus: 'stopped', taskStatus: 'stopped' });
+        await seedChatHeader(threadId);
+        await seedDecision(record);
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
+
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'unavailable' });
         const inbox = await database.query<{ delivered_at: Date | null; delivery: string }>(
           `SELECT delivered_at,ids->>'decisionDelivery' AS delivery FROM agent_inbox_messages WHERE message_id=$1`, [`decision-answer:${ id }`]);
         expect(inbox).toHaveLength(1);
