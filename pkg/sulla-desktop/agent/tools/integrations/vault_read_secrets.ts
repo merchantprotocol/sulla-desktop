@@ -28,7 +28,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
   }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const { account_type, include_secrets } = input;
+    const { account_type } = input;
 
     try {
       const service = getIntegrationService();
@@ -56,12 +56,8 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       // List all accounts for this integration this agent may know about
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
       const metadataOptions = { strict: account_type === 'website', agentContext: this.executionContext };
-      const visibleAccounts = await this.websiteAccounts.visibleAccounts(
-        service, account_type, await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' }), agentId, this.executionContext,
-      );
-      // Standalone human logins are not integration accounts and are offered
-      // only by the website login tools, never by read_secrets.
-      const accounts = visibleAccounts.filter(account => !this.websiteAccounts.isStandaloneHumanWebsiteLogin(account_type, account));
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type,
+        await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' }), agentId, this.executionContext);
       const catalogProperties = catalogEntry.properties ?? [];
       const secretKeys = new Set(catalogProperties.filter(p => p.type === 'password').map(p => p.key));
 
@@ -82,11 +78,6 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       responseString += `Accounts: ${ accounts.length }\n\n`;
 
       for (const acct of accounts) {
-        if (this.websiteAccounts.isHumanWebsiteLogin(account_type, acct)) {
-          const summary = await this.websiteAccounts.humanAccountSummary(service, acct, this.executionContext);
-          responseString += `--- Account: ${ summary } ---\n[VAULT PROTECTED — use vault/autofill with the site origin]\n\n`;
-          continue;
-        }
         const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
         const formValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
 
@@ -121,7 +112,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
           const hasValue = prop.key in storedValues;
           let displayValue = '[NOT SET]';
-          if (hasValue) {
+          if (hasValue || (secretKeys.has(prop.key) && llmAccess !== 'full' && status.connected)) {
             const raw = String(storedValues[prop.key]);
 
             // Apply LLM access restrictions
@@ -139,10 +130,8 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
               } else {
                 displayValue = raw;
               }
-            } else if (secretKeys.has(prop.key) && !include_secrets) {
-              // Full access with secrets masked by default
-              displayValue = raw.length > 4 ? '****' + raw.slice(-4) : '****';
             } else {
+              // Full access returns the Vault value without a second masking layer.
               displayValue = raw;
             }
           }

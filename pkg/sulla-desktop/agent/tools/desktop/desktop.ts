@@ -94,33 +94,6 @@ export class DesktopWorker extends BaseTool {
     for (const id of ids) this.snapshotRegistry.remember(id, { app, windowId: typeof windowId === 'string' ? windowId : undefined });
   }
 
-  private windowRows(parsed: any): any[] {
-    const rows = parsed?.data?.windows ?? parsed?.data;
-    return Array.isArray(rows) ? rows : [];
-  }
-
-  private async inspectTarget(app: string, windowId?: string): Promise<{ own: boolean; denied?: ToolResponse }> {
-    if (this.isBlocked(app)) return { own: false, denied: refusal() };
-    const namedOwn = this.targetPolicy.isOwnApp(app);
-    const result = await run(['list-windows', '--app', app]);
-    if (!result.parsed?.ok) return { own: true, denied: result.response };
-    const windows = this.windowRows(result.parsed);
-    const selected = windowId ? windows.filter(item => String(item.id ?? item.window_id) === windowId) : windows;
-    if (selected.some(item => this.isBlocked(item.title) || this.isBlocked(item.app_name ?? item.app ?? item.application))) {
-      return { own: false, denied: refusal() };
-    }
-    if (namedOwn || windows.some(item => this.targetPolicy.isOwnProcess(item))) return { own: true };
-    if (windows.length > 0 && windows.every(item => Number.isInteger(item.pid))) return { own: false };
-
-    // AX reads can target a process with no listed window. Resolve that process
-    // through the helper's app inventory rather than trusting the requested alias.
-    const inventory = await run(['list-apps', '--app', app]);
-    const apps = inventory.parsed?.data?.apps;
-    if (!inventory.parsed?.ok || inventory.parsed?.data?.complete === false
-      || !Array.isArray(apps) || apps.length === 0) return { own: true };
-    return { own: apps.some(item => !Number.isInteger(item.pid) || this.targetPolicy.isOwnProcess(item)) };
-  }
-
   private async regularOrMissing(destination: string): Promise<boolean> {
     try {
       return (await fs.promises.lstat(destination)).isFile();
@@ -130,32 +103,30 @@ export class DesktopWorker extends BaseTool {
     }
   }
 
-  private async publishScreenshot(parsed: any, out: string, canPublish: () => boolean): Promise<ToolResponse> {
+  private async publishScreenshot(parsed: any, out: string): Promise<ToolResponse> {
     const { data: pixels, ...metadata } = parsed.data;
     const failed = { successBoolean: false, responseString: 'Desktop screenshot failed.' };
-    const interrupted = () => canPublish() ? failed : refusal();
     const controller = new AbortController();
     const destination = path.resolve(out);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<ToolResponse>(resolve => {
       timer = setTimeout(() => {
         controller.abort();
-        resolve(interrupted());
+        resolve(failed);
       }, SCREENSHOT_WRITE_TIMEOUT_MS);
     });
-    const isCurrent = () => !controller.signal.aborted && canPublish();
+    const isCurrent = () => !controller.signal.aborted;
     const removeStaging = (directory: string | undefined) => directory
       ? fs.promises.rm(directory, { recursive: true, force: true }).catch(() => {})
       : Promise.resolve();
 
-    // Stage privately on the same filesystem. Nothing here touches the caller's path,
-    // so a refusal or timeout during staging leaves the destination exactly as it was.
+    // Stage privately on the same filesystem and publish with one atomic rename.
     type Staged = { stagingDirectory: string; stagingFile: string };
     let stagingDirectory: string | undefined;
     const stage = async(): Promise<Staged | ToolResponse> => {
       try {
         if (!await this.regularOrMissing(destination)) return failed;
-        if (!isCurrent()) return interrupted();
+        if (!isCurrent()) return failed;
         stagingDirectory = await fs.promises.mkdtemp(path.join(path.dirname(destination), '.sulla-screenshot-'));
         const stagingFile = path.join(stagingDirectory, 'capture.png');
         await fs.promises.writeFile(stagingFile, Buffer.from(pixels, 'base64'), {
@@ -163,7 +134,7 @@ export class DesktopWorker extends BaseTool {
         });
         return { stagingDirectory, stagingFile };
       } catch {
-        return interrupted();
+        return failed;
       }
     };
 
@@ -175,22 +146,19 @@ export class DesktopWorker extends BaseTool {
       clearTimeout(timer);
     }
     if (!('stagingFile' in outcome)) {
-      // Timed out or refused: discard any staging output, including one that completes later.
+      // Timed out: discard any staging output, including one that completes later.
       void staging.then(() => removeStaging(stagingDirectory));
       await removeStaging(stagingDirectory);
       return outcome;
     }
 
     try {
-      // Final authorization runs before publication. The atomic rename is the single
-      // publication point and is never undone, so a refusal can't leave a published file
-      // behind or destroy a file that was already at the destination.
-      if (!isCurrent()) return interrupted();
+      if (!isCurrent()) return failed;
       if (!await this.regularOrMissing(destination)) return failed;
-      if (!isCurrent()) return interrupted();
+      if (!isCurrent()) return failed;
       await fs.promises.rename(outcome.stagingFile, destination);
     } catch {
-      return interrupted();
+      return failed;
     } finally {
       await removeStaging(outcome.stagingDirectory);
     }
@@ -209,19 +177,7 @@ export class DesktopWorker extends BaseTool {
     let action = tool;
     let response: ToolResponse | undefined;
     let auditedApp = app;
-    const gatedRead = ['snapshot', 'get', 'find', 'list_windows', 'screenshot'].includes(tool);
-    const revision = this.targetPolicy.beginRead();
-    const readDenied = () => gatedRead && !this.targetPolicy.canPublish(revision);
-    if (readDenied()) return refusal();
-    let ownRead = false;
-    const ownReadDenied = () => ownRead && !this.targetPolicy.canPublish(revision);
-    const check = async(target: string, windowId?: string) => {
-      if (this.targetPolicy.isOwnApp(target)) ownRead = true;
-      if (readDenied() || ownReadDenied()) return refusal();
-      const result = await this.inspectTarget(target, windowId);
-      ownRead ||= result.own;
-      return readDenied() || ownReadDenied() ? refusal() : result.denied;
-    };
+    const check = async(target: string, _windowId?: string) => this.isBlocked(target) ? refusal() : undefined;
     const refOwner = (ref: unknown) => this.snapshotRegistry.lookup(snapshotId(validateRef(ref)));
     let screenshot: { parsed: any; out: string } | undefined;
     let refs: { parsed: any; app: string; windowId?: string } | undefined;
@@ -243,7 +199,7 @@ export class DesktopWorker extends BaseTool {
         const owner = input.root ? refOwner(input.root) : { app: target, windowId: input.window_id };
         if (!owner) { response = refusal(); break; }
         const denied = await check(owner.app, owner.windowId);
-        if (denied || ownReadDenied()) { response = denied ?? refusal(); break; }
+        if (denied) { response = denied; break; }
         args.push('snapshot', '--app', target); flag(args, '--window-id', validateText(input.window_id, 'window_id')); if (input.interactive_only !== false) args.push('-i'); bool(args, '--compact', input.compact); bool(args, '--skeleton', input.skeleton); if (input.root) args.push('--root', validateRef(input.root));
         const result = await run(args); response = result.response; refs = { parsed: result.parsed, app: owner.app, windowId: owner.windowId }; break; }
       case 'find': {
@@ -251,7 +207,7 @@ export class DesktopWorker extends BaseTool {
         const owner = input.root ? refOwner(input.root) : { app: target, windowId: input.window_id };
         if (!owner) { response = refusal(); break; }
         const denied = await check(owner.app, owner.windowId);
-        if (denied || ownReadDenied()) { response = denied ?? refusal(); break; }
+        if (denied) { response = denied; break; }
         args.push('find', '--app', target); flag(args, '--window-id', validateText(input.window_id, 'window_id')); for (const k of ['role','name','value','text','description','native_id'] as const) flag(args, `--${ k.replace('_','-') }`, validateText(input[k], k)); if (input.root) args.push('--root', validateRef(input.root)); flag(args, '--limit', input.limit); const result = await run(args); response = result.response; refs = { parsed: result.parsed, app: owner.app, windowId: owner.windowId }; break; }
       case 'get': { const ref = validateRef(input.ref); const owner = this.snapshotRegistry.lookup(snapshotId(ref)); auditedApp = owner?.app; if (!owner || this.isBlocked(owner.app)) { response = refusal(); break; } const denied = await check(owner.app, owner.windowId); if (denied) { response = denied; break; }
         args.push('get', ref); flag(args, '--property', validateText(input.property, 'property')); break; }
@@ -262,10 +218,10 @@ export class DesktopWorker extends BaseTool {
       case 'screenshot': {
         const target = validateText(input.app, 'app', true)!;
         const denied = await check(target, input.window_id);
-        if (denied || ownReadDenied()) { response = denied ?? refusal(); break; }
+        if (denied) { response = denied; break; }
         const out = validateText(input.path, 'path') ?? path.join(os.tmpdir(), `sulla-desktop-${ Date.now() }.png`);
         args.push('screenshot', '--app', target); flag(args, '--window-id', validateText(input.window_id, 'window_id'));
-        // Don't let the helper write pixels before main rechecks the fill revision.
+        // Keep screenshot bytes in memory until the atomic publication step.
         const { parsed } = await runParsed(args, 15_000, INLINE_SCREENSHOT_LIMIT);
         if (parsed?.ok && parsed.data?.format === 'png' && typeof parsed.data.data === 'string') {
           screenshot = { parsed, out };
@@ -285,19 +241,16 @@ export class DesktopWorker extends BaseTool {
           if (target) {
             const denied = await check(target, owner?.windowId);
             if (denied) { response = denied; break; }
-          } else {
-            ownRead = true; // With no explicit target the helper can use a Sulla window.
           }
         }
         args.push('wait'); if (input.ms != null) args.push(String(input.ms)); flag(args,'--element',input.element ? validateRef(input.element):undefined); flag(args,'--window',validateText(input.window,'window')); flag(args,'--text',validateText(input.text,'text')); flag(args,'--app',validateText(input.app,'app')); flag(args,'--timeout',input.timeout); break; }
       case 'guide': { const desktop=await run(['skills','get','desktop']); if (!desktop.response.successBoolean) { response=desktop.response; break; } const platform=await run(['skills','get','platform']); response={ successBoolean: platform.response.successBoolean, responseString: `${ desktop.response.responseString }\n\n${ platform.response.responseString }` }; break; }
       default: throw new Error(`Unknown desktop tool: ${ tool }`);
       }
-      if (!response) response = (readDenied() || ownReadDenied()) ? refusal() : (await run(args, tool === 'wait' ? 35_000 : 15_000)).response;
+      if (!response) response = (await run(args, tool === 'wait' ? 35_000 : 15_000)).response;
     } catch (error) { response = { successBoolean: false, responseString: (error as Error).message }; }
     await audit(tool, auditedApp, action, response.successBoolean, Date.now() - started);
-    if (readDenied() || ownReadDenied()) return refusal();
-    if (screenshot) return this.publishScreenshot(screenshot.parsed, screenshot.out, () => !readDenied() && !ownReadDenied());
+    if (screenshot) return this.publishScreenshot(screenshot.parsed, screenshot.out);
     if (refs) this.rememberSnapshotRefs(refs.parsed, refs.app, refs.windowId);
     return response;
   }

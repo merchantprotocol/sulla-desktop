@@ -88,18 +88,6 @@ export class WebsiteLoginMetadata {
     }
   }
 
-  /** Agent-visible page address for a document whose credentials were filled. */
-  safeFilledDocumentUrl(value: unknown): string {
-    if (typeof value !== 'string' || !value) return '';
-    try {
-      const url = new URL(value);
-      // Origin only: a path can carry an account identifier or a token after a credential fill.
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
-    } catch {
-      return '';
-    }
-  }
-
   /** Same canonical host and effective port; HTTPS grants never downgrade to HTTP. */
   matchesSite(savedValue: unknown, tabValue: unknown): boolean {
     const savedSite = this.sitePartsFrom(savedValue);
@@ -131,19 +119,6 @@ export class WebsiteLoginMetadata {
     } catch {
       return null;
     }
-  }
-
-  /** The linked account's restrictions are an additional gate, never an item grant. */
-  allowsLinkedAutofill(properties: Record<string, string> | undefined, agentId: string): boolean {
-    const allowList = this.agentAllowListFrom(properties?.agents);
-    const access = properties?.llm_access;
-    const grantsAutofill = !properties || !Object.hasOwn(properties, 'llm_access') || access === 'autofill' || access === 'full';
-    const rawStatus = properties?.connection_status;
-    const status = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : rawStatus;
-    return allowList !== null &&
-      (!allowList?.length || (allowList.includes(agentId) && allowList.every(id => /^[A-Za-z0-9_.:-]{1,80}$/.test(id)))) &&
-      grantsAutofill &&
-      (status === undefined || status === '' || status === 'connected' || status === 'true');
   }
 
   /** Host and normalized port are compared identically in main and the page. */

@@ -8,8 +8,6 @@ import path from 'node:path';
 
 import { desktopCapturer, screen as electronScreen } from 'electron';
 
-import { CredentialCaptureGate } from '@pkg/main/browserTabs/CredentialCaptureGate';
-import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
 import { resolveSullaHomeDir } from '@pkg/agent/utils/sullaPaths';
 import { ScreenRecordingPermission } from '@pkg/utils/screenRecordingPermission';
 
@@ -24,16 +22,7 @@ export class ScreenshotWorker extends BaseTool {
   name = '';
   description = '';
 
-  constructor(
-    private readonly captureGate = CredentialCaptureGate.processWide(),
-    private readonly surfaces = new CredentialFilledBrowserSurfaces(),
-  ) { super(); }
-
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const revision = this.captureGate.beginScreenshot(this.surfaces);
-    const denied = { successBoolean: false, responseString: CredentialCaptureGate.blockedCapture };
-    if (revision === null) return denied;
-
     const blocked = new ScreenRecordingPermission().blockedReason();
     if (blocked) return { successBoolean: false, responseString: blocked };
 
@@ -57,8 +46,6 @@ export class ScreenshotWorker extends BaseTool {
       thumbnailSize: thumbSize,
     });
 
-    if (!this.captureGate.canPublishScreenshot(this.surfaces, revision)) return denied;
-
     let source = sources[0];
     if (sourceId) {
       const match = sources.find(s => s.id === sourceId);
@@ -78,8 +65,6 @@ export class ScreenshotWorker extends BaseTool {
     if (!pngBuffer || pngBuffer.length === 0) {
       return { successBoolean: false, responseString: 'Screenshot produced an empty buffer.' };
     }
-
-    if (!this.captureGate.canPublishScreenshot(this.surfaces, revision)) return denied;
 
     // ~/sulla/captures/screenshots/YYYY-MM-DD/screenshot-{epochMs}.png
     const now = new Date();

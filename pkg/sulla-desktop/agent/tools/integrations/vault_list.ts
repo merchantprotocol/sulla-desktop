@@ -36,13 +36,9 @@ export class VaultListWorker extends BaseTool {
 
       const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const visibleHumanAccounts = await this.websiteAccounts.visibleHumanWebsiteAccounts(service, accounts, agentId, this.executionContext);
-      const visibleHumanAccountIds = new Set(visibleHumanAccounts.map(account => account.account_id));
-      const eligibleAccounts = accounts.filter(account =>
-        !this.websiteAccounts.isHumanWebsiteLogin('website', account) || visibleHumanAccountIds.has(account.account_id));
       const visibleAccounts: Array<{ accountId: string | undefined; name: string; origin: string }> = [];
 
-      for (const acct of eligibleAccounts) {
+      for (const acct of accounts) {
         const formValues = await service.getFormValues('website', acct.account_id, { strict: true, agentContext: this.executionContext });
         const storedValues: Record<string, string> = {};
         for (const fv of formValues) {
@@ -54,11 +50,13 @@ export class VaultListWorker extends BaseTool {
         const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
         if (!origin) continue;
 
-        const llmAccess = this.credentialAccess.levelFor({
-          storedLevel: agents === null ? 'none' : storedValues['llm_access'],
-          agentId,
-          agents,
-        });
+        const llmAccess = acct.humanItem === true
+          ? this.credentialAccess.levelFor({ storedLevel: storedValues['llm_access'], agentId })
+          : this.credentialAccess.levelFor({
+            storedLevel: agents === null ? 'none' : storedValues['llm_access'],
+            agentId,
+            agents,
+          });
 
         if (llmAccess !== 'autofill' && llmAccess !== 'full') {
           continue;

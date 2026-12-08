@@ -34,7 +34,6 @@ export class ClickElementWorker extends BaseTool {
       }
 
       // Read dehydrated DOM — bridge auto-waits if page is navigating/reinjecting
-      const startedSensitive = result.bridge.isCredentialFillTainted();
       const title = await result.bridge.getPageTitle();
       const url = await result.bridge.getPageUrl();
 
@@ -49,19 +48,16 @@ export class ClickElementWorker extends BaseTool {
       } catch { /* runtime not available */ }
 
       const text = !tree ? await result.bridge.getPageText().catch(() => '') : '';
-      const projected = result.bridge.getCredentialFilledProjection();
       const parts: string[] = [];
       parts.push(`[${ result.assetId }] Clicked "${ handle }"`);
-      parts.push(`# ${ projected?.title ?? title }`);
-      parts.push(`**URL**: ${ projected?.url ?? url }`);
+      parts.push(`# ${ title }`);
+      parts.push(`**URL**: ${ url }`);
 
-      if (!projected || startedSensitive) {
-        if (tree) {
-          parts.push(`**Stats**: ${ stats.tokens ?? '?' } tokens | ${ stats.interactiveCount ?? '?' } interactive | depth ${ stats.depth ?? '?' }`);
-          parts.push('', tree);
-        } else if (text) {
-          parts.push('\n' + text.substring(0, 2000));
-        }
+      if (tree) {
+        parts.push(`**Stats**: ${ stats.tokens ?? '?' } tokens | ${ stats.interactiveCount ?? '?' } interactive | depth ${ stats.depth ?? '?' }`);
+        parts.push('', tree);
+      } else if (text) {
+        parts.push('\n' + text.substring(0, 2000));
       }
 
       return { successBoolean: true, responseString: parts.join('\n') };

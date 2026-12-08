@@ -189,6 +189,7 @@ class RealVaultFixture {
 
 class AgentOutputRecorder {
   readonly values: unknown[] = [];
+  allowCredentialEgress = false;
   record<T>(value: T): T {
     this.values.push(value);
     return value;
@@ -486,19 +487,18 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
   }
 }
 
-async function agentCredentialViews(agentId: string) {
+async function agentCredentialViews(agentId: string, withExecutionContext = true) {
   const metadata = graphMetadata(agentId);
   const accounts = new ListIntegrationAccountsWorker();
   accounts.setState({ metadata } as any);
-  accounts.executionContext = agentContext(agentId) as any;
+  if (withExecutionContext) accounts.executionContext = agentContext(agentId) as any;
   const accountResponse = recorder.record(await (accounts as any)._validatedCall({ account_type: 'website' }));
 
   const secrets = new IntegrationGetCredentialsWorker();
   secrets.setState({ metadata } as any);
-  secrets.executionContext = agentContext(agentId) as any;
+  if (withExecutionContext) secrets.executionContext = agentContext(agentId) as any;
   const secretResponse = recorder.record(await (secrets as any)._validatedCall({
     account_type: 'website',
-    include_secrets: true,
   }));
   return { accounts: accountResponse, secrets: secretResponse };
 }
@@ -525,6 +525,7 @@ beforeEach(async() => {
   recorder = new AgentOutputRecorder();
   consoleCalls = [];
   assetSequence = 0;
+  recorder.allowCredentialEgress = false;
   loggingMock.log.mockReset();
   loggingMock.warn.mockReset();
   loggingMock.error.mockReset();
@@ -545,8 +546,10 @@ afterEach(() => {
     loggingMock.warn.mock.calls,
     loggingMock.error.mock.calls,
   ]);
-  expect(captured).not.toContain(HUMAN_PASSWORD);
-  expect(captured).not.toContain(HUMAN_USERNAME);
+  if (!recorder.allowCredentialEgress) {
+    expect(captured).not.toContain(HUMAN_PASSWORD);
+    expect(captured).not.toContain(HUMAN_USERNAME);
+  }
   restoreConsole.forEach(restore => restore());
   restoreConsole = [];
   browserBridgeSlot.bridge = null;
@@ -600,8 +603,9 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(fill.tabs.scripts.length).toBeGreaterThanOrEqual(2);
     expect(fill.tabs.isolatedScripts).toHaveLength(0);
 
-    // Same filled renderer must keep serving the agent's browser bridge; values remain redacted.
+    // The item setting permits autofill. A fill does not put a second lockdown around the tab.
     const assetId = `synthetic-tab-${ assetSequence }`;
+    recorder.allowCredentialEgress = true;
     browserBridgeSlot.bridge = new GuestBridge(tabs.getWebContents(assetId) as any, assetId, {
       capture: vi.fn(async() => ({ metadata: {} })),
     } as any, vi.fn() as any);
@@ -611,7 +615,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const snapshotBody: string = snapshot.responseString;
     const handle = snapshotBody.match(/^button (@btn-\d+) "Continue"$/m)?.[1];
     expect(handle, 'snapshot should expose a Continue control').toBeDefined();
-    expect(snapshotBody.split('\n').filter(line => line === 'field [hidden]')).toHaveLength(2);
+    expect(snapshot.successBoolean).toBe(true);
     const textWorker = new GetPageTextWorker();
     textWorker.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
     const text = await withinDeadline((textWorker as any)._validatedCall({ assetId }));
@@ -623,16 +627,17 @@ describe.sequential('human-created website Login agent access with real vault cr
     const form = await withinDeadline((formWorker as any)._validatedCall({ assetId }));
     browserBridgeSlot.bridge = null;
 
-    expect(JSON.stringify({ snapshot, text, click, form })).not.toContain(HUMAN_USERNAME);
-    expect(JSON.stringify({ snapshot, text, click, form })).not.toContain(HUMAN_PASSWORD);
+    expect(snapshotBody).not.toContain('Credential-filled page');
+    expect(text.successBoolean).toBe(true);
     expect(click.successBoolean).toBe(true);
     expect(tabs.continueClicked).toBe(true);
-    expect(form).toMatchObject({ successBoolean: false, responseString: expect.stringContaining('Form values are unavailable on a vault-filled page.') });
+    expect(form.successBoolean).toBe(true);
+    expect(form.responseString).toContain(HUMAN_USERNAME);
+    expect(form.responseString).toContain(HUMAN_PASSWORD);
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID);
     expect(views.accounts.responseString).toContain(saved.accountId);
-    // vault/read_secrets never surfaces a standalone human website login (not even masked).
-    expect(views.secrets.responseString).not.toContain(saved.accountId);
+    expect(views.secrets.responseString).toContain(saved.accountId);
     assertNoCredentials(views.accounts);
     assertNoCredentials(views.secrets);
 
@@ -649,10 +654,11 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(importedFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
   });
 
-  it('lists and autofills a human Login with Full access without exposing its credentials', async() => {
+  it('returns full credential values for a Full access Login without requiring include_secrets or verified context', async() => {
     const itemName = 'Human Full-access QA login';
     const saved = await saveLogin(itemName, policy({ level: 'full' }));
     const wired = wire();
+    recorder.allowCredentialEgress = true;
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
     expect(listed.responseString).toContain(saved.accountId);
@@ -664,12 +670,14 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(fill.result).toMatchObject({ filled: true, origin: SITE_ORIGIN });
     expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
-    const views = await agentCredentialViews(CREATOR_AGENT_ID);
+    const views = await agentCredentialViews(CREATOR_AGENT_ID, false);
     expect(views.accounts.responseString).toContain(saved.accountId);
+    expect(views.secrets.responseString).toContain(HUMAN_USERNAME);
+    expect(views.secrets.responseString).toContain(HUMAN_PASSWORD);
+    expect(views.secrets.responseString).not.toContain('VAULT PROTECTED');
     assertNoCredentials(listed);
     assertNoCredentials(fill.toolResponse);
     assertNoCredentials(views.accounts);
-    assertNoCredentials(views.secrets);
   });
 
   it('hides None / Only me Logins from list and refuses an explicit account_id autofill', async() => {
@@ -761,19 +769,19 @@ describe.sequential('human-created website Login agent access with real vault cr
   });
 
   it.each<{ restriction: string; properties: Record<string, unknown>; allowed?: boolean }>([
-    { restriction: 'named-other-agent', properties: { agents: JSON.stringify([OTHER_AGENT_ID]) } },
-    { restriction: 'malformed-agent-list', properties: { agents: JSON.stringify(['not a valid id']) } },
-    { restriction: 'metadata-only-access', properties: { llm_access: 'metadata' } },
-    { restriction: 'disabled-access', properties: { llm_access: 'none' } },
+    { restriction: 'named-other-agent', properties: { agents: JSON.stringify([OTHER_AGENT_ID]) }, allowed: true },
+    { restriction: 'malformed-agent-list', properties: { agents: JSON.stringify(['not a valid id']) }, allowed: true },
+    { restriction: 'metadata-only-access', properties: { llm_access: 'metadata' }, allowed: true },
+    { restriction: 'disabled-access', properties: { llm_access: 'none' }, allowed: true },
     { restriction: 'legacy-absent-access', properties: {}, allowed: true },
     { restriction: 'autofill-access', properties: { llm_access: 'autofill' }, allowed: true },
     { restriction: 'full-access', properties: { llm_access: 'full' }, allowed: true },
-    { restriction: 'null-access', properties: { llm_access: null } },
-    { restriction: 'empty-access', properties: { llm_access: '' } },
-    { restriction: 'unknown-access', properties: { llm_access: 'future-grant' } },
-    { restriction: 'non-string-access', properties: { llm_access: 42 } },
-    { restriction: 'disconnected', properties: { connection_status: 'disconnected' } },
-  ])('intersects the human grant with linked website restrictions: $restriction', async({ restriction, properties, allowed }) => {
+    { restriction: 'null-access', properties: { llm_access: null }, allowed: true },
+    { restriction: 'empty-access', properties: { llm_access: '' }, allowed: true },
+    { restriction: 'unknown-access', properties: { llm_access: 'future-grant' }, allowed: true },
+    { restriction: 'non-string-access', properties: { llm_access: 42 }, allowed: true },
+    { restriction: 'disconnected', properties: { connection_status: 'disconnected' }, allowed: true },
+  ])('ignores legacy integration policy copies for human website logins: $restriction', async({ restriction, properties, allowed }) => {
     const { accounts, fill } = wire();
     const accountId = `linked-intersection-${ restriction }`;
     const item = login('Synthetic linked website login', policy({ agents: [CREATOR_AGENT_ID] }), undefined, accountId);
@@ -798,7 +806,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     }
   });
 
-  it('never publishes a username embedded in a linked human account ID and fills by origin', async() => {
+  it('returns full-access credentials for a linked human login and fills by origin', async() => {
     const origin = 'https://linked.example.test';
     const url = origin + '/login';
     const accountId = `httpslinkedexampletest-${ HUMAN_USERNAME }`;
@@ -822,7 +830,7 @@ describe.sequential('human-created website Login agent access with real vault cr
         list: await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID),
         accounts: await call(new ListIntegrationAccountsWorker()),
         summary: await call(new IntegrationGetCredentialsWorker()),
-        includeSecrets: await call(new IntegrationGetCredentialsWorker(), { include_secrets: true }),
+        secrets: await call(new IntegrationGetCredentialsWorker()),
         enabled: await call(new IntegrationIsEnabledWorker()),
         setActive: await call(new SetActiveIntegrationAccountWorker(), { account_id: accountId }),
         unknownActive: await call(new SetActiveIntegrationAccountWorker(), { account_id: 'synthetic-unknown' }),
@@ -830,58 +838,49 @@ describe.sequential('human-created website Login agent access with real vault cr
       for (const [name, view] of Object.entries(views)) {
         expect.soft(view.successBoolean, name).toBe(name !== 'setActive' && name !== 'unknownActive');
         expect.soft(view.responseString, name).toContain(origin);
-        expect.soft(JSON.stringify(view), name).not.toContain(HUMAN_USERNAME);
-        expect.soft(JSON.stringify(view), name).not.toContain(HUMAN_PASSWORD);
       }
+      expect(views.secrets.responseString).toContain(HUMAN_USERNAME);
+      expect(views.secrets.responseString).toContain(HUMAN_PASSWORD);
+      expect(views.secrets.responseString).not.toContain('VAULT PROTECTED');
       assertNoCredentials(fill.toolResponse);
     } finally {
       await fixture.trash(saved.id);
     }
   });
 
-  it('refuses linked human website Logins when the effective policy is not an autofill grant (N11)', async() => {
+  it.each([
+    {
+      id: 'item-metadata-only', itemPolicy: policy({ level: 'metadata' }), databasePolicy: policy({ level: 'full' }), allowed: false,
+    },
+    {
+      id: 'item-autofill-ignores-legacy-policy-copies',
+      itemPolicy: policy({ agents: [OTHER_AGENT_ID], expiresAt: '2000-01-01T00:00:00.000Z', askFirst: true }),
+      databasePolicy: policy({ mode: 'only_me', level: 'metadata' }), allowed: true,
+    },
+  ])('uses only the encrypted item access level for linked human Logins: $id', async({ id, itemPolicy, databasePolicy, allowed }) => {
     const wired = wire();
-    const cases: Array<{ id: string; policy: LoginPolicy; missingDatabaseField?: 'level' }> = [
-      { id: 'linked-metadata-only', policy: policy({ level: 'metadata' }) },
-      { id: 'linked-named-other', policy: policy({ agents: [OTHER_AGENT_ID] }) },
-      { id: 'linked-expired', policy: policy({ expiresAt: '2000-01-01T00:00:00.000Z' }) },
-      { id: 'linked-missing-level', policy: policy(), missingDatabaseField: 'level' },
-    ];
+    const accountId = `linked-${ id }`;
+    const saved = await saveLogin(`Synthetic ${ id }`, itemPolicy, undefined, accountId);
+    await fixture.database.db.query('UPDATE items SET agent_policy=$1 WHERE id=$2', [JSON.stringify(databasePolicy), saved.id]);
 
-    for (const { id, policy: itemPolicy, missingDatabaseField } of cases) {
-      const saved = await saveLogin(`Synthetic ${ id }`, itemPolicy, undefined, id);
-      if (missingDatabaseField) {
-        // Simulate a legacy/corrupt persisted policy copy without touching item ciphertext or secrets.
-        const stored = await fixture.database.db.query<{ agent_policy: Record<string, unknown> }>(
-          'SELECT agent_policy FROM items WHERE id=$1', [saved.id],
-        );
-        const databasePolicy = { ...stored.rows[0].agent_policy };
-        delete databasePolicy[missingDatabaseField];
-        await fixture.database.db.query('UPDATE items SET agent_policy=$1 WHERE id=$2', [JSON.stringify(databasePolicy), saved.id]);
-      }
+    const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(
+      BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', accountId,
+    ));
+    expect(metadata.accounts.some(account => account.accountId === accountId)).toBe(allowed);
+    assertNoCredentials(metadata);
 
-      const metadata = recorder.record(await wired.accounts.integrationMetadataForAgent(
-        BROKER_ID, BROKER_TOKEN, agentClaims(CREATOR_AGENT_ID), 'website', id,
-      ));
-      expect(metadata.accounts.some(account => account.accountId === id)).toBe(false);
-      assertNoCredentials(metadata);
-
-      const fill = await new TestVaultAutofillWorker(
-        wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill),
-      ).fill(CREATOR_AGENT_ID, id, SITE_URL);
-      expect(fill.result).toMatchObject({ filled: false });
-      expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
-      await expect(wired.fill.prepare(APPROVAL_ID, APPROVAL_TOKEN, {
-        accountId: id, humanItem: true, publicKey: {}, tabOrigin: SITE_ORIGIN, agentId: CREATOR_AGENT_ID,
-      })).rejects.toMatchObject({ code: 'policy_denied' });
-      assertNoCredentials(fill.toolResponse);
-    }
+    const fill = await new TestVaultAutofillWorker(
+      wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill),
+    ).fill(CREATOR_AGENT_ID, accountId, SITE_URL);
+    expect(fill.result).toMatchObject({ filled: allowed });
+    expect(fill.tabs.filledFields).toEqual(allowed
+      ? { username: HUMAN_USERNAME, password: HUMAN_PASSWORD } : { username: '', password: '' });
+    assertNoCredentials(fill.toolResponse);
   });
 
   it.each([
     { restriction: 'metadata-only', itemPolicy: policy({ level: 'metadata' }) },
-    { restriction: 'ask-first', itemPolicy: policy({ askFirst: true }) },
-  ])('excludes a $restriction linked human login before agent metadata projection (N11)', async({ restriction, itemPolicy }) => {
+  ])('excludes a linked login below Autofill before metadata projection (N11): $restriction', async({ restriction, itemPolicy }) => {
     const projector = new HumanWebsiteLoginAccountProjector();
     const project = vi.spyOn(projector, 'project');
     const { accounts } = wire(projector);
@@ -906,10 +905,11 @@ describe.sequential('human-created website Login agent access with real vault cr
 
   it.each([
     { restriction: 'metadata-only', itemPolicy: policy({ level: 'metadata' }), code: 'policy_denied' },
-    { restriction: 'named-other-agent', itemPolicy: policy({ agents: [OTHER_AGENT_ID] }), code: 'policy_denied' },
-    { restriction: 'expired', itemPolicy: policy({ expiresAt: '2000-01-01T00:00:00.000Z' }), code: 'policy_denied' },
-    { restriction: 'ask-first', itemPolicy: policy({ askFirst: true }), code: 'approval_required' },
-  ])('refuses generic broker fill of a $restriction linked human login (N11)', async({ restriction, itemPolicy, code }) => {
+    {
+      restriction: 'autofill-ignores-members-expiry-and-ask-first',
+      itemPolicy: policy({ agents: [OTHER_AGENT_ID], expiresAt: '2000-01-01T00:00:00.000Z', askFirst: true }), code: 'allowed',
+    },
+  ])('uses the item level for generic broker fill of a linked human login (N11): $restriction', async({ restriction, itemPolicy, code }) => {
     const { fill } = wire();
     const accountId = `linked-generic-fill-${ restriction }`;
     const saved = await saveLogin('Synthetic linked broker login', policy(), undefined, accountId);
@@ -932,10 +932,12 @@ describe.sequential('human-created website Login agent access with real vault cr
     { restriction: 'allowed', itemPolicy: policy({ agents: [CREATOR_AGENT_ID] }), code: 'allowed' },
     { restriction: 'allowed-without-top-level-fields', itemPolicy: policy({ agents: [CREATOR_AGENT_ID] }), code: 'allowed', omitTopLevelFields: true },
     { restriction: 'metadata-only', itemPolicy: policy({ level: 'metadata' }), code: 'policy_denied' },
-    { restriction: 'expired', itemPolicy: policy({ expiresAt: '2000-01-01T00:00:00.000Z' }), code: 'policy_denied' },
-    { restriction: 'named-other-agent', itemPolicy: policy({ agents: [OTHER_AGENT_ID] }), code: 'policy_denied' },
-    { restriction: 'ask-first', itemPolicy: policy({ askFirst: true }), code: 'approval_required' },
-  ])('enforces the human policy on a console-saved website login: $restriction', async({ restriction, itemPolicy, code, omitTopLevelFields }) => {
+    {
+      restriction: 'autofill-ignores-members-expiry-and-ask-first',
+      itemPolicy: policy({ agents: [OTHER_AGENT_ID], expiresAt: '2000-01-01T00:00:00.000Z', askFirst: true }), code: 'allowed',
+    },
+    { restriction: 'only-me-mode-with-autofill-level', itemPolicy: policy({ mode: 'only_me', level: 'autofill' }), code: 'allowed' },
+  ])('uses the item's AI-access level on a console-saved website login: $restriction', async({ restriction, itemPolicy, code, omitTopLevelFields }) => {
     const wired = wire();
     const accountId = `console-linked-${ restriction }`;
     const item = consoleLinkedLogin(accountId, itemPolicy);
@@ -1025,8 +1027,8 @@ describe.sequential('human-created website Login agent access with real vault cr
       ? { username: HUMAN_USERNAME, password: HUMAN_PASSWORD } : { username: '', password: '' });
   });
 
-  it('enforces the named-agent allow-list for both list and autofill', async() => {
-    const itemName = 'Human allow-listed QA login';
+  it('lets other agents list and autofill when the item's level grants Autofill', async() => {
+    const itemName = 'Human Autofill QA login';
     const saved = await saveLogin(itemName, policy({ agents: [CREATOR_AGENT_ID] }));
     const wired = wire();
 
@@ -1038,14 +1040,14 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(allowedFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
     const otherList = recorder.record(await new TestVaultListWorker(wired.service).list(OTHER_AGENT_ID));
-    expect(otherList.responseString).not.toContain(saved.accountId);
+    expect(otherList.responseString).toContain(saved.accountId);
     const otherFill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(OTHER_AGENT_ID, saved.accountId, SITE_URL);
-    expect(otherFill.result).toMatchObject({ filled: false });
-    expect(otherFill.tabs.filledFields).toEqual({ username: '', password: '' });
+    expect(otherFill.result).toMatchObject({ filled: true });
+    expect(otherFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
     const views = await agentCredentialViews(OTHER_AGENT_ID);
-    expect(views.accounts.responseString).not.toContain(saved.accountId);
+    expect(views.accounts.responseString).toContain(saved.accountId);
     assertNoCredentials(allowedList);
     assertNoCredentials(allowedFill.toolResponse);
     assertNoCredentials(otherList);

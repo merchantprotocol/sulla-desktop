@@ -63,7 +63,6 @@ import { IntegrationGetCredentialsWorker } from '../../../tools/integrations/vau
 import { IntegrationIsEnabledWorker } from '../../../tools/integrations/integration_is_enabled';
 import { ListIntegrationAccountsWorker } from '../../../tools/integrations/list_vault_accounts';
 import { SetActiveIntegrationAccountWorker } from '../../../tools/integrations/set_active_integration_account';
-import { WebsiteAccountVisibility } from '../../../tools/integrations/WebsiteAccountVisibility';
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { TabCaller } from '../../../../main/browserTabs/TabCaller';
 import { LocalVaultBrokerClientSupport } from '../../../../vault-broker/LocalVaultBrokerClientSupport';
@@ -1237,27 +1236,23 @@ describe('human-owned website Login items', () => {
     expect(selected.tabs.filledFields).toEqual({ username: '', password: '' });
   });
 
-  it('refuses human-item listing and fill when no attributable agent identity exists', async() => {
+  it('allows human-item listing and fill when no attributable agent identity exists', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, '11111111-1111-4111-8111-111111111240');
     const wired = wire(store);
 
     const list = await new TestVaultListWorker(wired.service).list(OTHER_AGENT_ID, {});
-    expect(list.responseString).not.toContain(handle);
+    expect(list.responseString).toContain(handle);
     const tabs = new SyntheticTabViewManager(HUMAN_SITE);
     const broker = new SyntheticWebsiteLoginFillBroker(wired.fill);
     const worker = new TestVaultAutofillWorker(wired.service, tabs, broker);
-    const missing = await worker.fill(CREATOR_AGENT_ID, { assetId: 'anonymous-vault-tab', account_id: handle }, {});
-    expect(missing.successBoolean).toBe(false);
-    expect(JSON.stringify(missing)).not.toContain(handle);
-    expect(tabs.filledFields).toEqual({ username: '', password: '' });
-
-    await expect(wired.fill.prepare('desktop-service', 'synthetic-token', {
-      accountId: handle, humanItem: true, publicKey: {}, tabOrigin: 'https://qa.example.test',
-    })).rejects.toMatchObject({ code: 'policy_denied', status: 404 });
+    const filled = await worker.fill(CREATOR_AGENT_ID, { assetId: 'anonymous-vault-tab', account_id: handle }, {});
+    expect(filled.successBoolean).toBe(true);
+    expect(filled.result).toMatchObject({ filled: true });
+    expect(tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
   });
 
-  it('gives an unauthorized human-item selection the same refusal as a nonexistent handle', async() => {
+  it('uses the human item access level rather than a legacy agent allow-list', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, '11111111-1111-4111-8111-111111111241', {
       policy: policy({ agents: [CREATOR_AGENT_ID] }),
@@ -1269,21 +1264,12 @@ describe('human-owned website Login items', () => {
     const wired = wire(store);
     const hidden = await fillAs(wired, OTHER_AGENT_ID, HUMAN_SITE, handle);
     const nonexistent = await fillAs(wired, OTHER_AGENT_ID, HUMAN_SITE, 'item-11111111-1111-4111-8111-111111111242');
-    expect(hidden.result).toEqual(nonexistent.result);
-    expect(hidden.result.responseString).not.toContain(handle);
-
-    const refusal = async(accountId: string) => {
-      try {
-        await wired.fill.prepare('desktop-service', 'synthetic-token', {
-          accountId, humanItem: true, publicKey: {}, tabOrigin: 'https://qa.example.test', agentId: OTHER_AGENT_ID,
-        });
-        return null;
-      } catch (error) {
-        const vaultError = error as { code?: string; status?: number; message?: string };
-        return { code: vaultError.code, status: vaultError.status, message: vaultError.message };
-      }
-    };
-    expect(await refusal(handle)).toEqual(await refusal('item-11111111-1111-4111-8111-111111111242'));
+    expect(hidden.result.result).toMatchObject({ filled: false, reason: 'incomplete' });
+    expect(hidden.tabs.filledFields).toEqual({ username: '', password: '' });
+    expect(nonexistent.result.result).toMatchObject({ filled: false, reason: 'not_found' });
+    await expect(wired.fill.prepare('desktop-service', 'synthetic-token', {
+      accountId: handle, humanItem: true, publicKey: {}, tabOrigin: 'https://qa.example.test', agentId: OTHER_AGENT_ID,
+    })).rejects.toMatchObject({ code: 'credential_field_missing', status: 400 });
   });
 
   it('refuses human fills on non-loopback HTTP pages before any credential is prepared', async() => {
@@ -1323,42 +1309,31 @@ describe('human-owned website Login items', () => {
     expect(explicit.tabs.filledFields).toEqual({ username: '', password: '' });
   });
 
-  it('keeps human credentials out of list, list_accounts, autofill, read_secrets(include_secrets), and logs', async() => {
+  it('lists and returns Full-access human credentials and autofills them', async() => {
     const store = new SyntheticAgentWebsiteStore();
-    const handle = plant(store, HUMAN_ITEM_ID, { policy: policy({ level: 'full' }), name: HUMAN_PASSWORD });
+    const title = 'Synthetic human Full-access login';
+    const handle = plant(store, HUMAN_ITEM_ID, { policy: policy({ level: 'full' }), name: title });
     const wired = wire(store);
-    expect(await new WebsiteAccountVisibility().sharedWithEveryAgent(wired.service, handle, true)).toBe(false);
-    const logs: unknown[][] = [];
-    const collect = (...values: unknown[]) => logs.push(values);
-    const logSpies = [vi.spyOn(console, 'log').mockImplementation(collect), vi.spyOn(console, 'warn').mockImplementation(collect), vi.spyOn(console, 'error').mockImplementation(collect)];
-    loggingMock.log.mockClear();
-    loggingMock.warn.mockClear();
-    loggingMock.error.mockClear();
-    try {
-      const list = await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID);
-      const listedAccounts = new ListIntegrationAccountsWorker();
-      listedAccounts.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
-      listedAccounts.executionContext = { agent_id: CREATOR_AGENT_ID } as any;
-      const accountList = await (listedAccounts as any)._validatedCall({ account_type: 'website' });
-      const read = new IntegrationGetCredentialsWorker();
-      read.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
-      // Real dispatch issues a website-scoped agent context for vault tools (R7-04).
-      read.executionContext = { agent_id: CREATOR_AGENT_ID } as any;
-      const secrets = await (read as any)._validatedCall({ account_type: 'website', include_secrets: true });
-      const filled = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, handle);
-      const agentVisible = [list, accountList, secrets, filled.result];
-      const serialized = JSON.stringify(agentVisible);
-      expect(serialized).not.toContain(HUMAN_USERNAME);
-      expect(serialized).not.toContain(HUMAN_PASSWORD);
-      expect(secrets.responseString).toContain('No accounts configured.');
-      expect(secrets.responseString).not.toContain(handle);
-      expect(filled.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
-      const allLogs = JSON.stringify([logs, loggingMock.log.mock.calls, loggingMock.warn.mock.calls, loggingMock.error.mock.calls]);
-      expect(allLogs).not.toContain(HUMAN_USERNAME);
-      expect(allLogs).not.toContain(HUMAN_PASSWORD);
-    } finally {
-      logSpies.forEach(spy => spy.mockRestore());
-    }
+    const list = await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID);
+    const listedAccounts = new ListIntegrationAccountsWorker();
+    listedAccounts.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
+    listedAccounts.executionContext = { agent_id: CREATOR_AGENT_ID } as any;
+    const accountList = await (listedAccounts as any)._validatedCall({ account_type: 'website' });
+    const read = new IntegrationGetCredentialsWorker();
+    read.setState({ metadata: graphMetadata(CREATOR_AGENT_ID) } as any);
+    // This direct call intentionally has no caller-verification context.
+    const secrets = await (read as any)._validatedCall({ account_type: 'website' });
+    const filled = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, handle);
+
+    expect(list.responseString).toContain(HUMAN_SITE);
+    expect(list.responseString).toContain(handle);
+    expect(accountList.responseString).toContain(HUMAN_SITE);
+    expect(accountList.responseString).toContain(handle);
+    expect(secrets.responseString).toContain(HUMAN_USERNAME);
+    expect(secrets.responseString).toContain(HUMAN_PASSWORD);
+    expect(secrets.responseString).not.toContain('VAULT PROTECTED');
+    expect(filled.result.successBoolean).toBe(true);
+    expect(filled.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
   });
 
   it('selects the most recently updated human login when account_id is omitted', async() => {

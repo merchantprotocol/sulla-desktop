@@ -23,21 +23,17 @@ export class GetPageSnapshotWorker extends BaseTool {
     if (!isBridgeResolved(result)) return result;
 
     const mode = input.mode || 'dehydrated';
-    const startedSensitive = result.bridge.isCredentialFillTainted();
 
     try {
       if (mode === 'dehydrated') {
         const title = await result.bridge.getPageTitle();
         const url = await result.bridge.getPageUrl();
-        let dehydrated = await result.bridge.getDehydratedSnapshot();
-        const projected = result.bridge.getCredentialFilledProjection();
-        if (projected && !startedSensitive) dehydrated = null;
-        dehydrated ??= { tree: '', stats: {} };
+        const dehydrated = await result.bridge.getDehydratedSnapshot() ?? { tree: '', stats: {} };
         const stats = dehydrated.stats || {};
         const parts: string[] = [];
         parts.push(`[asset: ${ result.assetId }]`);
-        parts.push(`# Dehydrated DOM — ${ projected?.title ?? title }`);
-        parts.push(`**URL**: ${ projected?.url ?? url }`);
+        parts.push(`# Dehydrated DOM — ${ title }`);
+        parts.push(`**URL**: ${ url }`);
         parts.push(`**Stats**: ${ stats.tokens ?? '?' } tokens | ${ stats.interactiveCount ?? '?' } interactive | ${ stats.textNodes ?? '?' } text nodes | depth ${ stats.depth ?? '?' }`);
         parts.push('');
         parts.push(dehydrated.tree || '');
@@ -47,20 +43,14 @@ export class GetPageSnapshotWorker extends BaseTool {
 
       const title = await result.bridge.getPageTitle();
       const url = await result.bridge.getPageUrl();
-      let markdown = await result.bridge.getActionableMarkdown();
-      let readerContent = startedSensitive ? null : await result.bridge.getReaderContent();
-      let scrollInfo = await result.bridge.getScrollInfo();
-      const projected = result.bridge.getCredentialFilledProjection();
-      if (projected && !startedSensitive) {
-        markdown = '';
-        readerContent = null;
-        scrollInfo = { ...scrollInfo, moreBelow: false };
-      }
+      const markdown = await result.bridge.getActionableMarkdown();
+      const readerContent = await result.bridge.getReaderContent();
+      const scrollInfo = await result.bridge.getScrollInfo();
 
       const parts: string[] = [];
       parts.push(`[asset: ${ result.assetId }]`);
-      parts.push(`# ${ projected?.title ?? title }`);
-      parts.push(`**URL**: ${ projected?.url ?? url }`);
+      parts.push(`# ${ title }`);
+      parts.push(`**URL**: ${ url }`);
 
       if (scrollInfo.moreBelow) {
         parts.push(`**Scroll**: ${ scrollInfo.percent }% — more content below`);
@@ -86,7 +76,7 @@ export class GetPageSnapshotWorker extends BaseTool {
       }
 
       const raw = parts.join('\n');
-      const { responseString, detection } = wrapWithBlockingWarning(raw, readerContent?.content || markdown || '', projected?.url ?? url);
+      const { responseString, detection } = wrapWithBlockingWarning(raw, readerContent?.content || markdown || '', url);
 
       return { successBoolean: !detection.blocked, responseString };
     } catch (error) {

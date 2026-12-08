@@ -5,8 +5,6 @@
 
 import { desktopCapturer } from 'electron';
 
-import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
-
 import { BaseTool, ToolResponse } from '../base';
 
 /**
@@ -19,8 +17,6 @@ export class ListScreensWorker extends BaseTool {
   name = '';
   description = '';
 
-  constructor(private readonly surfaces = new CredentialFilledBrowserSurfaces()) { super(); }
-
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const kind = String(input.kind || 'all').trim().toLowerCase();
     const types: ('screen' | 'window')[] =
@@ -28,7 +24,6 @@ export class ListScreensWorker extends BaseTool {
       : kind === 'window' ? ['window']
       : ['screen', 'window'];
 
-    const revision = this.surfaces.beginRead();
     const sources = await desktopCapturer.getSources({
       types,
       thumbnailSize: { width: 160, height: 90 },
@@ -39,12 +34,11 @@ export class ListScreensWorker extends BaseTool {
       return { successBoolean: true, responseString: 'No capturable sources found.' };
     }
 
-    const showNames = this.surfaces.canPublish(revision);
     let screenNumber = 0;
     const lines = [`${ sources.length } source(s):\n`];
     for (const s of sources) {
       const type = s.id.startsWith('screen:') ? 'screen' : 'window';
-      const label = showNames ? s.name || '(untitled)' : (type === 'screen' ? `Screen ${ ++screenNumber }` : 'Window');
+      const label = s.name || (type === 'screen' ? `Screen ${ ++screenNumber }` : 'Window');
       lines.push(`- **${ s.id }** [${ type }] ${ label }`);
     }
 

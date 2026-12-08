@@ -56,25 +56,19 @@ export async function resolveBridge(assetId: string | undefined, caller: TabCall
   if (all.length === 0) {
     return {
       successBoolean: false,
-      responseString: 'No browser tabs are available to this caller. Open one with browser_tab(action: "upsert", assetType: "browser", url: "...").',
+      responseString: 'No browser tabs are open. Open one with browser_tab(action: "upsert", assetType: "browser", url: "...").',
     };
   }
 
   const requireBridge = (assetId: string): BridgeResolution | ToolResponse => {
-    let bridge: GuestBridge | null;
-    try {
-      bridge = tabRegistry.bridge(assetId, caller);
-    } catch {
-      return { successBoolean: false, responseString: 'Browser tab is not available to this caller.' };
-    }
+    const bridge: GuestBridge | null = tabRegistry.bridge(assetId, caller);
     if (!bridge) {
       return { successBoolean: false, responseString: 'Browser tab is unavailable. Reopen it if needed.' };
     }
     return { bridge, assetId };
   };
 
-  // No assetId provided — use the caller's own tab, else the active or only
-  // open tab when it isn't another agent's (the registry decides).
+  // No assetId provided — prefer this caller's most recent tab, else the active or only open tab.
   if (!assetId?.trim()) {
     const defaultId = tabRegistry.defaultTabFor(caller);
     if (defaultId) return requireBridge(defaultId);

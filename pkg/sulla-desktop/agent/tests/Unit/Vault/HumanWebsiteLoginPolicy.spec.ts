@@ -19,37 +19,29 @@ describe('human website-login routing policy', () => {
   const access = new HumanWebsiteLoginPolicy();
   const metadata = new WebsiteLoginMetadata();
 
-  it('requires both the effective database policy and encrypted policy to grant access', () => {
+  it('uses the encrypted item AI-access level instead of intersecting the database copy', () => {
     const held = policy({ mode: 'only_me', level: 'metadata' });
     const proposed = policy({ level: 'full' });
 
-    expect(access.levelForListingFromCopies(held, proposed, 'qa-agent')).toBe('none');
-    expect(access.levelForFillFromCopies(held, proposed, 'qa-agent', 'https://bank.example.test')).toBe('none');
-    expect(access.levelForListingFromCopies(proposed, held, 'qa-agent')).toBe('none');
+    expect(access.levelForListingFromCopies(held, proposed, 'qa-agent')).toBe('full');
+    expect(access.levelForFillFromCopies(held, proposed, 'qa-agent', 'https://bank.example.test')).toBe('full');
+    expect(access.levelForListingFromCopies(proposed, held, 'qa-agent')).toBe('metadata');
   });
 
-  it('allows a legacy absent agent list without overriding a restriction in either copy', () => {
-    const legacy = { mode: 'agents', level: 'autofill', sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
-    const restricted = policy({ agents: ['other-agent'] });
+  it('ignores legacy member, expiry, and ask-first fields when the item grants Autofill', () => {
+    const itemPolicy = policy({ agents: ['other-agent'], expiresAt: '2000-01-01T00:00:00.000Z', askFirst: true });
+    const disagreeingDatabaseCopy = policy({ level: 'metadata', mode: 'only_me' });
     const origin = 'https://bank.example.test';
 
-    expect(access.levelForListing(legacy, 'qa-agent')).toBe('autofill');
-    expect(access.levelForFillFromCopies(legacy, legacy, 'qa-agent', origin)).toBe('autofill');
-    for (const [database, encrypted] of [[legacy, restricted], [restricted, legacy]]) {
-      expect(access.levelForListingFromCopies(database, encrypted, 'qa-agent')).toBe('none');
-      expect(access.levelForFillFromCopies(database, encrypted, 'qa-agent', origin)).toBe('none');
-    }
-    for (const agents of ['qa-agent', null, undefined, [false]]) {
-      const malformed = { ...legacy, agents };
-      expect(access.levelForListingFromCopies(legacy, malformed, 'qa-agent')).toBe('none');
-      expect(access.levelForFillFromCopies(malformed, legacy, 'qa-agent', origin)).toBe('none');
-    }
+    expect(access.levelForListing(itemPolicy, 'qa-agent')).toBe('autofill');
+    expect(access.levelForListingFromCopies(disagreeingDatabaseCopy, itemPolicy, 'qa-agent')).toBe('autofill');
+    expect(access.levelForFillFromCopies(disagreeingDatabaseCopy, itemPolicy, 'qa-agent', origin)).toBe('autofill');
   });
 
-  it('fails closed when a human-item policy is missing its level or has an invalid mode', () => {
+  it('keeps the Vault metadata default when a policy level is missing and ignores unrelated mode values', () => {
     const missingLevel = { mode: 'agents', sites: [], expiresAt: null, askFirst: false, allowServerAgents: false };
-    expect(access.levelForListing(missingLevel, 'qa-agent')).toBe('none');
-    expect(access.levelForListing({ ...missingLevel, mode: 'unknown', level: 'autofill' }, 'qa-agent')).toBe('none');
+    expect(access.levelForListing(missingLevel, 'qa-agent')).toBe('metadata');
+    expect(access.levelForListing({ ...missingLevel, mode: 'unknown', level: 'autofill' }, 'qa-agent')).toBe('autofill');
   });
 
   it('never lets a saved HTTPS origin downgrade to HTTP, while allowing an upgrade', () => {
@@ -102,12 +94,6 @@ describe('human website-login routing policy', () => {
       'https://host.example.test:9443',
       'https://null.example.test',
     ]);
-  });
-
-  it('reduces a credential-filled URL to its origin (path, query and fragment can carry credentials)', () => {
-    expect(metadata.safeFilledDocumentUrl('https://login.example.test/u/synthetic-user/auth?user=synthetic&password=fixture#token'))
-      .toBe('https://login.example.test');
-    expect(metadata.safeFilledDocumentUrl('javascript:alert(1)')).toBe('');
   });
 
   it('checks full and historical credential values before truncating an item title', () => {

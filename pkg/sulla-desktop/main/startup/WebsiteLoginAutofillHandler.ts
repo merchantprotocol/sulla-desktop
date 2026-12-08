@@ -8,9 +8,6 @@ import Logging from '@pkg/utils/logging';
 
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
-import { CredentialCaptureGate } from '@pkg/main/browserTabs/CredentialCaptureGate';
-import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
-import { tabRegistry, type TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { HumanWebsiteLoginPolicy } from '../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy.js';
 import { HumanWebsiteLoginAutofillMetadata } from './HumanWebsiteLoginAutofillMetadata.js';
@@ -45,7 +42,7 @@ export interface WebsiteLoginAutofillResult {
   allowed:         boolean;
   filled:          boolean;
   accountNameSafe: boolean;
-  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable' | 'page_scripted' | 'approval_required' | 'screen_recording_active';
+  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable';
 }
 
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
@@ -71,8 +68,6 @@ export class WebsiteLoginAutofillHandler {
     private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
     private readonly humanLoginMetadata: HumanWebsiteLoginAutofillMetadata = new HumanWebsiteLoginAutofillMetadata(websiteLoginMetadata, humanWebsiteLoginPolicy),
     private readonly pageScripts: WebsiteLoginPageScripts = new WebsiteLoginPageScripts(websiteLoginMetadata),
-    private readonly tabs: Pick<TabRegistry, 'updateMeta'> = tabRegistry,
-    private readonly captureGate = CredentialCaptureGate.processWide(),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -80,32 +75,29 @@ export class WebsiteLoginAutofillHandler {
     const tabId = typeof input?.tabId === 'string' ? input.tabId.trim() : '';
     if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
-    // One fill per tab at a time: a duplicate concurrent request shares the running fill.
+    // Keep same-tab account writes atomic while leaving all browser and capture
+    // surfaces usable after the fill. Only simultaneous conflicting fills join
+    // or return the existing in-progress result.
     const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null]);
     const outcome = await this.singleFlight.run(tabId, requestKey, signal => this.fillOnce(input, accountId, tabId, signal));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
-    // A fill that hung (page, vault or dialog) past the deadline: the slot is already free.
     if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed');
     return outcome.result;
   }
 
   private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal): Promise<WebsiteLoginAutofillResult> {
-    if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
     const humanLogin = input.humanItem === true;
     const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
     const matchesSavedSite = (savedSite: unknown, target: unknown) => humanLogin
       ? this.websiteLoginMetadata.matchesHumanLoginSite(savedSite, target)
       : this.websiteLoginMetadata.matchesSite(savedSite, target);
-    if (humanLogin && !/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId)) {
-      return this.finish(accountId, false, false, false, 'policy_denied');
-    }
     try {
       const service = this.serviceProvider();
       await service.initialize();
 
       let websiteUrl: IntegrationValue | null;
       try {
-        websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId, { strict: true, agentContext: input.executionContext });
+        websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId, { strict: true });
       } catch {
         return this.finish(accountId, false, false, false, 'metadata_unavailable');
       }
@@ -113,7 +105,7 @@ export class WebsiteLoginAutofillHandler {
       let humanPolicyValue: string | undefined;
       if (humanLogin) {
         try {
-          const metadata = await this.humanLoginMetadata.forAccount(service, accountId, websiteUrl?.value, input.executionContext);
+          const metadata = await this.humanLoginMetadata.forAccount(service, accountId, websiteUrl?.value);
           savedSites = metadata.savedSites;
           humanPolicyValue = metadata.policyValue;
         } catch {
@@ -139,21 +131,15 @@ export class WebsiteLoginAutofillHandler {
           return this.finish(accountId, false, false, false, 'policy_denied');
         }
       } else {
-        // Keep agent-saved website login behavior unchanged on its legacy metadata gate.
         let accessValue: IntegrationValue | null;
-        let agentsValue: IntegrationValue | null;
         try {
-          accessValue = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true, agentContext: input.executionContext });
-          agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true, agentContext: input.executionContext });
+          accessValue = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
         } catch {
-          // A metadata read failure must not be confused with a legacy absent allow-list.
           return this.finish(accountId, false, false, false, 'metadata_unavailable');
         }
-        const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
         const level = this.credentialAccess.levelFor({
-          storedLevel: agents === null ? 'none' : accessValue?.value,
-          agentId:     input.agentId?.trim() || 'sulla',
-          agents:      agents === null ? undefined : agents,
+          storedLevel: accessValue?.value,
+          agentId:     agentId || 'sulla',
         });
         if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false, false, 'policy_denied');
       }
@@ -174,12 +160,6 @@ export class WebsiteLoginAutofillHandler {
       }
       const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
       if (!savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
-      const documentGuard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
-      if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
-      if (humanLogin && this.isInsecurePage(targetUrl) && !this.isLoopbackHttp(targetUrl)) {
-        return this.finish(accountId, false, false, false, 'policy_denied');
-      }
-
       // Plain-http pages have no WebCrypto, so the page-key exchange below cannot run there.
       // Those pages are filled from the trusted side instead; https keeps the page-key path.
       if (this.isInsecurePage(targetUrl)) {
@@ -187,7 +167,7 @@ export class WebsiteLoginAutofillHandler {
         this.tabViewManager.wakeView(tabId);
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSite, savedSiteParts, targetOrigin,
-          input.displayNameCandidate, documentGuard, signal, agentId || undefined, humanLogin,
+          input.displayNameCandidate, signal, agentId || undefined, humanLogin,
         );
       }
 
@@ -195,7 +175,6 @@ export class WebsiteLoginAutofillHandler {
       // The vault encrypts the credential for that key; the main process relays
       // only ciphertext into the page and receives a boolean from the fill.
       const keySlot = `__sullaVaultFill_${ randomUUID().replace(/-/g, '') }`;
-      const documentGeneration = documentGuard.getDocumentGeneration();
       let keyConsumed = false;
       try {
         const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.pageScripts.buildKeySetupScript(keySlot, savedSiteParts, humanLogin));
@@ -212,20 +191,10 @@ export class WebsiteLoginAutofillHandler {
 
         // Do not use a key created for one page if navigation occurred while the
         // vault prepared the encrypted payload.
-        if (documentGuard.getDocumentGeneration() !== documentGeneration) return this.finish(accountId, false, false, false, 'origin_changed');
+        if (webContents.getURL() !== targetUrl) return this.finish(accountId, false, false, false, 'origin_changed');
         if (!matchesSavedSite(savedSite, webContents.getURL())) return this.finish(accountId, false, false, false, 'origin_mismatch');
         // Past the deadline the caller has been answered and the slot is free: never write late.
         if (signal.aborted) return this.finish(accountId, true, false, false, 'fill_failed');
-
-        if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
-        if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
-        // Mark before the renderer receives the fill action. This closes the
-        // eval_js race while the page is applying the credential.
-        documentGuard.markCredentialFilled();
-        this.tabs.updateMeta(tabId, {
-          url: this.websiteLoginMetadata.safeFilledDocumentUrl(webContents.getURL()),
-          title: 'Credential-filled page',
-        });
 
         const executionResult = await this.tabViewManager.executeJavaScript(
           tabId,
@@ -239,9 +208,6 @@ export class WebsiteLoginAutofillHandler {
         if (!keyConsumed) await this.discardPageKey(tabId, keySlot);
       }
     } catch (error) {
-      if (error instanceof VaultBrokerError && error.code === 'approval_required') {
-        return this.finish(accountId, false, false, false, 'approval_required');
-      }
       // Neither exception messages nor the raw page result are safe to log or return.
       return this.finish(accountId, true, false, false, 'unavailable');
     }
@@ -249,8 +215,7 @@ export class WebsiteLoginAutofillHandler {
 
   /**
    * Main holds a one-shot key, the vault encrypts for it exactly as for a page
-   * key, main opens the envelope and writes the fields through an isolated world
-   * bound to the verified site. Only booleans and a reason code come back.
+   * key, and main writes the fields through an isolated world bound to the site.
    */
   private async fillFromTrustedSide(
     target: IsolatedWorldFillTarget,
@@ -260,25 +225,19 @@ export class WebsiteLoginAutofillHandler {
     savedSiteParts: WebsiteLoginSiteParts,
     tabOrigin: string,
     displayNameCandidate: string | undefined,
-    documentGuard: CredentialFilledDocumentGuard,
     signal: AbortSignal,
     agentId?: string,
     humanItem = false,
   ): Promise<WebsiteLoginAutofillResult> {
-    // Human-owned credentials never use the main-process HTTP plaintext fallback.
-    if (humanItem) return this.finish(accountId, false, false, false, 'policy_denied');
     const fillKey = await this.fillKeyFactory();
-    const documentGeneration = documentGuard.getDocumentGeneration();
     let credentials: { username: string; password: string } | null = null;
     try {
       const action = agentId
         ? await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate, agentId, humanItem)
         : await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate);
       if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
-      if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
 
       // Navigation while the vault prepared the envelope: drop it unopened.
-      if (documentGuard.getDocumentGeneration() !== documentGeneration) return this.finish(accountId, false, false, false, 'origin_changed');
       if (!this.websiteLoginMetadata.matchesSite(savedSite, target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
       // The page went secure meanwhile (e.g. a same-host redirect to https): plaintext never goes into an https page.
       if (!this.isInsecurePage(target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
@@ -287,14 +246,6 @@ export class WebsiteLoginAutofillHandler {
 
       credentials = fillKey.open(action);
       if (!credentials) return this.finish(accountId, true, false, false, 'fill_failed');
-
-      if (documentGuard.isScriptedDocument()) return this.finish(accountId, false, false, false, 'page_scripted');
-      if (!this.captureGate.canStartFill()) return this.finish('', false, false, false, 'screen_recording_active');
-      documentGuard.markCredentialFilled();
-      this.tabs.updateMeta(tabId, {
-        url: this.websiteLoginMetadata.safeFilledDocumentUrl(target.getURL()),
-        title: 'Credential-filled page',
-      });
 
       const outcome = await this.isolatedFiller.fill(target, savedSiteParts, credentials);
       if (outcome === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');

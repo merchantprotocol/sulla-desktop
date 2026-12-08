@@ -7,8 +7,6 @@ import { EventEmitter } from 'events';
 
 import type { Session } from 'electron';
 
-import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
-
 // ---------------------------------------------------------------------------
 // Typed webRequest event names emitted by SullaWebRequestFixer
 // ---------------------------------------------------------------------------
@@ -88,31 +86,19 @@ export class SullaWebRequestFixer extends EventEmitter {
 
   constructor(
     private readonly writeSullaWebRequestEvent: (event: SullaWebRequestLogEvent) => void,
-    private readonly surfaces = new CredentialFilledBrowserSurfaces(),
     private readonly debugLogging = process.env.SULLA_DEBUG_WEBREQUEST === '1',
   ) {
     super();
   }
 
-  private writeEvent(event: SullaWebRequestLogEvent, details?: { webContentsId?: number }): void {
+  private writeEvent(event: SullaWebRequestLogEvent, _details?: { webContentsId?: number }): void {
     if (!this.debugLogging) return;
-    const privacy = details ? this.surfaces.requestPrivacy(details) : 'ordinary';
-    if (privacy === 'credential_filled') {
-      const status = event.statusCode;
-      this.writeSullaWebRequestEvent({
-        direction: 'credential_filled_request',
-        ...(typeof status === 'number' && Number.isFinite(status) ? { statusCode: status } : {}),
-      });
-    } else if (privacy === 'unattributed') {
-      this.writeSullaWebRequestEvent({ direction: 'unattributed_request', payload: { count: 1 } });
-    } else {
-      this.writeSullaWebRequestEvent(redactWebRequestEvent(event));
-    }
+    this.writeSullaWebRequestEvent(redactWebRequestEvent(event));
   }
 
   private emitRequest(event: keyof WebRequestEventMap, details: { webContentsId?: number; url?: string }): void {
     // The same events feed browser/monitor_network and renderer webRequest IPC.
-    if (this.surfaces.requestPrivacy(details) === 'ordinary') this.emit(event, details);
+    this.emit(event, details);
   }
 
   private getUrlInfo(url: string): UrlInfo {

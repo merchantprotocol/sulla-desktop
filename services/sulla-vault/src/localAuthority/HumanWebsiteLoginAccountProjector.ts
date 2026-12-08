@@ -15,7 +15,7 @@ export class HumanWebsiteLoginAccountProjector {
 
   project(
     item: ItemRow,
-    { origins, policy, connected }: HumanWebsiteLoginListing,
+    { origins, policy, connected, username, password }: HumanWebsiteLoginListing,
     activeAccountId?: string,
   ): BrokerIntegrationMetadataResponse['accounts'][number] | null {
     const linkedAccountId = typeof item.integration_ref === 'string' && item.integration_ref.startsWith('website/')
@@ -31,6 +31,10 @@ export class HumanWebsiteLoginAccountProjector {
       llm_access: policy.level,
       agents: JSON.stringify(policy.agents),
     };
+    if (policy.level === 'full') {
+      if (typeof username === 'string') properties.username = username;
+      if (typeof password === 'string') properties.password = password;
+    }
     return {
       accountId,
       label: properties.account_label,

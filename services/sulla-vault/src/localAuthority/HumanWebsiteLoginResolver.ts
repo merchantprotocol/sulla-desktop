@@ -18,6 +18,8 @@ export interface HumanWebsiteLoginListing {
   origins: string[];
   policy: AgentPolicy;
   connected: boolean;
+  username?: string;
+  password?: string;
 }
 
 /** Resolves one saved login, never combining fields from two representations. */
@@ -29,25 +31,37 @@ export class HumanWebsiteLoginResolver {
 
   forListing(row: ItemRow, item: VaultItemPlaintext, agentId: string): HumanWebsiteLoginListing | null {
     const resolved = this.resolve(row, item, agentId);
-    if (!resolved || resolved.policy.askFirst) return null;
-    return { origins: resolved.origins, policy: resolved.policy, connected: this.isComplete(resolved) };
+    if (!resolved) return null;
+    const listing: HumanWebsiteLoginListing = {
+      origins: resolved.origins,
+      policy: resolved.policy,
+      connected: this.isComplete(resolved),
+    };
+    if (resolved.policy.level === 'full') {
+      listing.username = resolved.username;
+      listing.password = resolved.password;
+    }
+    return listing;
   }
 
   forFill(row: ItemRow, item: VaultItemPlaintext, agentId: string, tabOrigin: string) {
     const resolved = this.resolve(row, item, agentId);
-    if (!resolved || !this.policy.allowsOrigin(resolved.policy, tabOrigin) ||
+    if (!resolved || (resolved.policy.level !== 'autofill' && resolved.policy.level !== 'full') ||
         !resolved.origins.some(origin => this.metadata.matchesHumanLoginSite(origin, tabOrigin))) return null;
     return resolved;
   }
 
-  private resolve(row: ItemRow, item: VaultItemPlaintext, agentId: string) {
-    const policy = this.policy.effectivePolicyFromCopies(row.agent_policy, item.agentPolicy, agentId);
+  private resolve(row: ItemRow, item: VaultItemPlaintext, _agentId: string) {
+    const itemSetting = item.agentPolicy !== undefined
+      ? item.agentPolicy
+      : row.agent_policy !== undefined ? row.agent_policy : item.integration?.properties?.llm_access;
+    const policy = this.policy.parse(itemSetting);
     if (!policy) return null;
-    const source = this.resolveSource(row.integration_ref, item, agentId);
+    const source = this.resolveSource(row.integration_ref, item);
     return source ? { ...source, policy } : null;
   }
 
-  private resolveSource(integrationRef: ItemRow['integration_ref'], item: VaultItemPlaintext, agentId: string) {
+  private resolveSource(integrationRef: ItemRow['integration_ref'], item: VaultItemPlaintext) {
     const top = { username: item.username, password: item.password };
     const savedOrigins = this.metadata.originsFromItemUris(item.uris);
     if (integrationRef === null) {
@@ -56,11 +70,9 @@ export class HumanWebsiteLoginResolver {
 
     const integration = item.integration;
     if (integration?.integrationId !== 'website' || typeof integration.accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(integration.accountId) ||
-        integrationRef !== `website/${ integration.accountId }` ||
-        !this.metadata.allowsLinkedAutofill(integration.properties, agentId)) return null;
+        integrationRef !== `website/${ integration.accountId }`) return null;
 
     const embedded = { username: integration.properties?.username, password: integration.properties?.password };
-    if (this.conflict(top.username, embedded.username) || this.conflict(top.password, embedded.password)) return null;
     const linkedOrigin = this.metadata.originFrom(integration.properties?.website_url);
     const hasSavedUris = item.uris !== undefined && (!Array.isArray(item.uris) || item.uris.length > 0);
     if (hasSavedUris) {
@@ -70,8 +82,10 @@ export class HumanWebsiteLoginResolver {
       const origins = savedOrigins.filter(origin => origin === linkedOrigin);
       return origins.length ? { ...embedded, origins } : null;
     }
-    // Legacy integration-only items have no saved URIs and use their verified linked properties.
-    return linkedOrigin ? { ...embedded, origins: [linkedOrigin] } : null;
+    // Legacy integration-only items have no saved URIs. Prefer the item's top-level
+    // credentials when present; otherwise use the linked integration properties.
+    const credentials = this.hasPair(top) ? top : embedded;
+    return linkedOrigin && this.hasPair(credentials) ? { ...credentials, origins: [linkedOrigin] } : null;
   }
 
   private isComplete(fields: LoginFields): boolean {
@@ -84,9 +98,4 @@ export class HumanWebsiteLoginResolver {
       typeof fields.password === 'string' && !!fields.password;
   }
 
-  private conflict(top: unknown, embedded: unknown): boolean {
-    // The console writes empty placeholders even when only one representation has credentials.
-    return [top, embedded].some(value => value !== undefined && typeof value !== 'string') ||
-      (typeof top === 'string' && top.length > 0 && typeof embedded === 'string' && embedded.length > 0 && top !== embedded);
-  }
 }

@@ -29,9 +29,6 @@
 
 import { BrowserWindow, desktopCapturer, ipcMain, screen, type WebContents } from 'electron';
 
-import { CredentialCaptureGate } from './browserTabs/CredentialCaptureGate';
-import { CredentialFilledBrowserSurfaces } from './browserTabs/CredentialFilledBrowserSurfaces';
-
 import { openCaptureStudio } from '@pkg/window';
 import Logging from '@pkg/utils/logging';
 
@@ -53,7 +50,6 @@ interface PendingRpc {
   reject:  (reason: Error) => void;
   timer:   ReturnType<typeof setTimeout>;
   document: RendererDocument;
-  releaseStart?: () => void;
 }
 
 interface RpcReply {
@@ -75,11 +71,7 @@ export class CaptureStudioRpc {
   private readonly documents = new Map<WebContents, RendererDocument>();
   private readonly pending = new Map<string, PendingRpc>();
   private readonly registerWaiters: Array<() => void> = [];
-
-  constructor(
-    private readonly captureGate: CredentialCaptureGate,
-    private readonly browserSurfaces: CredentialFilledBrowserSurfaces,
-  ) {}
+  private readonly recordingDocuments = new Set<RendererDocument>();
 
   getContents(): WebContents | null {
     return this.activeDocument && !this.activeDocument.contents.isDestroyed() ? this.activeDocument.contents : null;
@@ -90,7 +82,12 @@ export class CaptureStudioRpc {
   }
 
   isRecording(): boolean {
-    return this.activeDocument !== null && this.captureGate.isRecording(this.activeDocument);
+    return this.activeDocument !== null && this.recordingDocuments.has(this.activeDocument);
+  }
+
+  private setRecording(document: RendererDocument, recording: boolean): void {
+    if (recording) this.recordingDocuments.add(document);
+    else this.recordingDocuments.delete(document);
   }
 
   private broadcastRecordingState(value: boolean): void {
@@ -125,7 +122,7 @@ export class CaptureStudioRpc {
       contents.removeListener('render-process-gone', release);
       contents.removeListener('destroyed', release);
       this.documents.delete(contents);
-      this.captureGate.setRecording(document, false);
+      this.setRecording(document, false);
       if (this.activeDocument === document) {
         this.activeDocument = null;
         this.broadcastRecordingState(false);
@@ -134,7 +131,6 @@ export class CaptureStudioRpc {
         if (rpc.document !== document) continue;
         this.pending.delete(id);
         clearTimeout(rpc.timer);
-        rpc.releaseStart?.();
         rpc.reject(new Error('CaptureStudio renderer document was replaced or closed before reply.'));
       }
     };
@@ -171,24 +167,11 @@ export class CaptureStudioRpc {
       throw new Error('CaptureStudio renderer did not come up.');
     }
 
-    // Unlike list/setup, screen.set uses a supplied source ID and never goes
-    // through the thumbnail IPC. Check again here, after any renderer wait.
-    if (command === 'screen.set' && this.browserSurfaces.hasLiveTaint()) {
-      throw new Error(CredentialCaptureGate.blockedCapture);
-    }
-
     const rpcId = `rpc_${ Date.now() }_${ Math.random().toString(36).slice(2, 8) }`;
-
-    // Renderer startup/acquisition is asynchronous. Block fills from dispatch
-    // until the renderer reports a result (even if the agent's wait times out).
-    const releaseStart = command === 'recorder.start' ? this.captureGate.beginRecordingStart(this.browserSurfaces) : undefined;
-    if (releaseStart === null) {
-      return { started: false, reason: CredentialCaptureGate.blockedCapture } as T;
-    }
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (!releaseStart) this.pending.delete(rpcId);
+        this.pending.delete(rpcId);
         reject(new Error(`CaptureStudio RPC "${ command }" timed out after ${ timeoutMs }ms.`));
       }, timeoutMs);
 
@@ -197,7 +180,6 @@ export class CaptureStudioRpc {
         reject,
         timer,
         document,
-        releaseStart,
       });
 
       try {
@@ -205,7 +187,6 @@ export class CaptureStudioRpc {
       } catch (error) {
         this.pending.delete(rpcId);
         clearTimeout(timer);
-        releaseStart?.();
         reject(error);
       }
     });
@@ -227,9 +208,6 @@ export class CaptureStudioRpc {
   }
 
   private async listSources() {
-    const revision = this.browserSurfaces.beginRead();
-    if (revision === null) throw new Error(CredentialCaptureGate.blockedCapture);
-
     const display = screen.getPrimaryDisplay();
     const sources = await desktopCapturer.getSources({
       types: ['screen', 'window'],
@@ -237,7 +215,6 @@ export class CaptureStudioRpc {
       fetchWindowIcons: true,
     });
 
-    if (!this.browserSurfaces.canPublish(revision)) throw new Error(CredentialCaptureGate.blockedCapture);
     return sources.map(source => ({ id: source.id, name: source.name, thumbnailDataUrl: source.thumbnail.toDataURL() }));
   }
 
@@ -248,9 +225,9 @@ export class CaptureStudioRpc {
     ipcMain.on(RECORDING_STATE, (event: Electron.IpcMainEvent, state: { recording?: boolean; sessionDir?: string | null }) => {
       const document = this.senderDocument(event);
       if (!document) return;
-      const wasRecording = this.captureGate.isRecording(document);
+      const wasRecording = this.recordingDocuments.has(document);
       const recording = state?.recording === true;
-      this.captureGate.setRecording(document, recording);
+      this.setRecording(document, recording);
       if (this.activeDocument === document) this.broadcastRecordingState(recording);
       if (wasRecording && !recording && state?.sessionDir) {
         import('@pkg/main/sullaFilesCapture')
@@ -274,10 +251,9 @@ export class CaptureStudioRpc {
       if (!reply || typeof reply.rpcId !== 'string') return;
       const p = this.pending.get(reply.rpcId);
       if (!p || p.document !== this.senderDocument(event)) return;
-      if (p.releaseStart && reply.ok && (reply.result as { started?: boolean } | undefined)?.started === true) {
-        this.captureGate.setRecording(p.document, true);
+      if (reply.ok && (reply.result as { started?: boolean } | undefined)?.started === true) {
+        this.setRecording(p.document, true);
       }
-      p.releaseStart?.();
       clearTimeout(p.timer);
       this.pending.delete(reply.rpcId);
       if (reply.ok) p.resolve(reply.result);
@@ -287,7 +263,7 @@ export class CaptureStudioRpc {
   }
 }
 
-const rpc = new CaptureStudioRpc(CredentialCaptureGate.processWide(), new CredentialFilledBrowserSurfaces());
+const rpc = new CaptureStudioRpc();
 
 export function getCaptureStudioContents(): WebContents | null { return rpc.getContents(); }
 export function isCaptureStudioReady(): boolean { return rpc.isReady(); }

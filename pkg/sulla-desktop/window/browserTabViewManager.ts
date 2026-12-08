@@ -11,8 +11,6 @@ import { SullaWebRequestFixer } from '@pkg/SullaWebRequestFixer';
 import { AgentScreenshotCapture, type CapturePlacement } from '@pkg/main/browserTabs/AgentScreenshotCapture';
 import { BrowserGuestConsoleForwarder } from '@pkg/main/browserTabs/BrowserGuestConsoleForwarder';
 import { AgentViewportPolicy, type AgentViewport } from '@pkg/main/browserTabs/AgentViewportPolicy';
-import { CredentialFilledWindowProtection } from '@pkg/main/browserTabs/CredentialFilledWindowProtection';
-import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { BrowserPermissionPolicy, SitePermissionStore, originOf } from '@pkg/main/browserTabs/browserPermissions';
@@ -145,16 +143,6 @@ export class BrowserTabViewManager {
 
   getOwnerWindow(tabId: string): Electron.BrowserWindow | null { return this.ownerFor(tabId) }
 
-  private safeFilledUrl(value: string): string {
-    try {
-      const url = new URL(value);
-      // Origin only after a credential fill: a path can carry an account identifier or token.
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
-    } catch {
-      return '';
-    }
-  }
-
   private windowForSender(sender: Electron.WebContents): Electron.BrowserWindow | null {
     try { return Electron.BrowserWindow.fromWebContents(sender) ?? null } catch { return null }
   }
@@ -214,8 +202,7 @@ export class BrowserTabViewManager {
   private constructor(readonly agentViewports: AgentViewportPolicy, readonly agentScreenshots: AgentScreenshotCapture,
     readonly parkedEmulation: ParkedViewportEmulation,
     /** Views (the vault popup) kept above whichever page view this manager promotes. */
-    readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console),
-    private readonly credentialProtection: CredentialFilledWindowProtection = new CredentialFilledWindowProtection()) {}
+    readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console)) {}
 
   displayDpr(window: Electron.BrowserWindow | null): number | null {
     return window && !window.isDestroyed() ? Electron.screen.getDisplayMatching(window.getBounds()).scaleFactor : null;
@@ -441,7 +428,6 @@ export class BrowserTabViewManager {
     this.parkedEmulation.apply(view.webContents, parked);
     this.views.set(tabId, view);
     this.owners.set(tabId, mainWindow);
-    this.credentialProtection.bind(view.webContents, mainWindow);
     // A hidden renderer can mount before it has layout. Never cache a
     // zero-sized human pane; until the owner supplies real layout, fall back
     // to this tab's own agent viewport rather than a second default size.
@@ -450,12 +436,9 @@ export class BrowserTabViewManager {
     this.lastActiveAt.set(tabId, Date.now());
     this.startHealthMonitor();
 
-    // Forward guest warnings/errors to the main log so preload / guest bridge
-    // failures are visible. info/debug chatter from arbitrary websites is
-    // dropped: it is noise, costs a synchronous log write per line, and can
-    // carry page data we have no business persisting.
-    new BrowserGuestConsoleForwarder(CredentialFilledDocumentGuard.forWebContents(view.webContents), console)
-      .attach(view.webContents, tabId);
+    // Keep guest warnings and errors available in the Desktop log, including
+    // their page details after a website login has been filled.
+    new BrowserGuestConsoleForwarder(console).attach(view.webContents, tabId);
 
     // Wire up event listeners that forward state to the renderer
     this.attachListeners(tabId, view);
@@ -499,7 +482,6 @@ export class BrowserTabViewManager {
 
     this.stopRetry(tabId);
     (view.webContents as any).close?.();
-    this.credentialProtection.unbind(view.webContents);
     this.views.delete(tabId);
     this.owners.delete(tabId);
     this.viewHealth.delete(tabId);
@@ -542,7 +524,7 @@ export class BrowserTabViewManager {
     const parked = this.agentViewports.parked(view.webContents);
     view.setBounds(parked);
     this.parkedEmulation.apply(view.webContents, parked);
-    this.credentialProtection.bind(view.webContents, targetWin, () => targetWin.contentView.addChildView(view, 0));
+    targetWin.contentView.addChildView(view, 0);
     this.trackOwnerWindow(targetWin);
     this.owners.set(tabId, targetWin);
     this.awaitingOwnerBounds.add(tabId);
@@ -565,13 +547,7 @@ export class BrowserTabViewManager {
     const wc = this.getWebContents(tabId);
 
     if (wc) {
-      wc.loadURL(url).catch((err) => {
-        if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
-          console.warn('[BrowserTabView] credential-filled-navigation-failed');
-        } else {
-          console.error(`[BrowserTabView] navigateTo failed for tabId=${ tabId }:`, err);
-        }
-      });
+      wc.loadURL(url).catch(err => console.error(`[BrowserTabView] navigateTo failed for tabId=${ tabId }:`, err));
     }
   }
 
@@ -807,7 +783,7 @@ export class BrowserTabViewManager {
         try {
           // addChildView on an attached view promotes it to top of z-order;
           // on a detached view, re-attaches at top. Either way: top.
-          this.credentialProtection.bind(view.webContents, mainWindow, () => mainWindow.contentView.addChildView(view));
+          mainWindow.contentView.addChildView(view);
           promoted = true;
         } catch (err) {
           console.warn(`[BrowserTabView] reconcile attach failed tabId=${ tabId }:`, err);
@@ -833,7 +809,7 @@ export class BrowserTabViewManager {
         try {
           // Ensure still attached (no-op if already attached). Index 0 puts
           // it at the bottom of z-order so focused tab overlays cleanly.
-          this.credentialProtection.bind(view.webContents, mainWindow, () => mainWindow.contentView.addChildView(view, 0));
+          mainWindow.contentView.addChildView(view, 0);
         } catch (err) {
           console.warn(`[BrowserTabView] reconcile park failed tabId=${ tabId }:`, err);
         }
@@ -1072,11 +1048,11 @@ export class BrowserTabViewManager {
         replacement.webContents.setBackgroundThrottling(false);
         if (bounds) replacement.setBounds(bounds);
         this.views.set(tabId, replacement);
-        this.credentialProtection.bind(replacement.webContents, mainWindow, () => mainWindow.contentView.addChildView(replacement));
+        mainWindow.contentView.addChildView(replacement);
         health.recoveryStage = 'recreated';
       } else {
         if (bounds) view.setBounds(bounds);
-        this.credentialProtection.bind(view.webContents, mainWindow, () => mainWindow.contentView.addChildView(view));
+        mainWindow.contentView.addChildView(view);
         health.recoveryStage = 'reattached';
       }
       this.overlays.raiseAbove(mainWindow);
@@ -1107,10 +1083,6 @@ export class BrowserTabViewManager {
     try {
       return await wc.executeJavaScript(code, true);
     } catch (err) {
-      if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
-        console.warn('[BrowserTabView] credential-filled-script-failed');
-        return undefined;
-      }
       const message = err instanceof Error ? err.message : String(err);
 
       console.error(`[BrowserTabViewManager] executeJavaScript failed for tab ${ tabId }: ${ message }`);
@@ -1181,13 +1153,7 @@ export class BrowserTabViewManager {
     const wc = this.getWebContents(tabId);
 
     if (wc) {
-      wc.loadURL(originalUrl).catch((err) => {
-        if (CredentialFilledDocumentGuard.forWebContents(wc).isCredentialFillTainted()) {
-          console.warn('[BrowserTabView] credential-filled-certificate-reload-failed');
-        } else {
-          console.error('[BrowserTabView] acceptCertificate reload failed:', err);
-        }
-      });
+      wc.loadURL(originalUrl).catch(err => console.error('[BrowserTabView] acceptCertificate reload failed:', err));
     }
   }
 
@@ -1559,8 +1525,6 @@ export class BrowserTabViewManager {
    * `target="_blank"` links and plain `window.open(url)` calls become Sulla
    * tabs — that is what the user expects from the embedded browser.
    *
-   * Deny child opens while this document or a native popup ancestor is filled.
-   *
    * Otherwise sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
    * `new-window`) must stay real popups. Denying them makes `window.open()`
    * return `null`, which silently breaks every popup-based federated login:
@@ -1569,20 +1533,14 @@ export class BrowserTabViewManager {
    * has no opener to postMessage the credential back to, so accounts.google.com
    * bounces through /restart → /signin/oauth → /accountchooser forever.
    */
-  private buildWindowOpenHandler(guard: CredentialFilledDocumentGuard) {
+  private buildWindowOpenHandler() {
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
-      if (guard.hasLiveCredentialFilledDocumentInOpenerChain()) {
-        console.log('[BrowserTabView] credential-filled-window-open-suppressed');
-
-        return { action: 'deny' };
-      }
       if (this.isPopupRequest(details)) {
         return {
           action:                        'allow',
           outlivesOpener:                false,
           overrideBrowserWindowOptions:  {
             autoHideMenuBar: true,
-            ...(guard.isCredentialFillTainted() ? { show: false } : {}),
             // Deliberately no width/height here — Electron already derives
             // those from `details.features`, and hardcoding them would
             // override the size the opener asked for.
@@ -1595,15 +1553,6 @@ export class BrowserTabViewManager {
             },
           },
         };
-      }
-
-      // The renderer's open-url command persists the supplied URL before a
-      // WebContents exists. Unlike a native popup, that path cannot inherit
-      // the opener guard, so don't forward a tainted URL through it.
-      if (guard.isCredentialFillTainted()) {
-        console.log('[BrowserTabView] credential-filled-window-open-suppressed');
-
-        return { action: 'deny' };
       }
 
       openUrlInApp(details.url);
@@ -1638,32 +1587,22 @@ export class BrowserTabViewManager {
 
   /**
    * Apply browser-tab semantics to a popup Electron just created for us:
-   * same window-open policy, console forwarding, and a guard so a popup can
-   * never outlive the app window it belongs to.
+   * same window-open policy and a popup that cannot outlive its app window.
    */
   private configurePopupWindow(
     popup: Electron.BrowserWindow,
     url: string,
     ownerForPopup: () => Electron.BrowserWindow | null,
-    openerGuard: CredentialFilledDocumentGuard,
   ): void {
-    const popupGuard = CredentialFilledDocumentGuard.forWebContents(popup.webContents);
-    popupGuard.inheritCredentialTaintFrom(openerGuard);
-    this.credentialProtection.bind(popup.webContents, popup);
-    if (!popupGuard.isCredentialFillTainted()) console.log(`[BrowserTabView] popup window opened url=${ url }`);
+    console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
-    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(popupGuard));
-    if (popupGuard.isCredentialFillTainted()) popup.show();
+    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler());
     popup.webContents.on('did-create-window', (nested, details) => {
-      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, popupGuard);
+      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup);
     });
 
     popup.webContents.on('console-message', (event) => {
-      if (popupGuard.isCredentialFillTainted()) {
-        console.log('[BrowserTabView] credential-filled-popup-console-event-suppressed');
-      } else {
-        console.log(`[BrowserTabView:popup@${ event.lineNumber }] [${ event.level }] ${ event.message }`);
-      }
+      console.log(`[BrowserTabView:popup@${ event.lineNumber }] [${ event.level }] ${ event.message }`);
     });
 
     const closePopup = () => {
@@ -1687,9 +1626,7 @@ export class BrowserTabViewManager {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    const credentialGuard = CredentialFilledDocumentGuard.forWebContents(wc);
-
-    wc.setWindowOpenHandler(this.buildWindowOpenHandler(credentialGuard));
+    wc.setWindowOpenHandler(this.buildWindowOpenHandler());
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
@@ -1697,7 +1634,7 @@ export class BrowserTabViewManager {
     wc.on('did-create-window', (popup, details) => {
       const owner = currentOwner();
       if (owner) this.configurePopupWindow(
-        popup, details.url, currentOwner, credentialGuard,
+        popup, details.url, currentOwner,
       );
     });
 
@@ -1709,12 +1646,9 @@ export class BrowserTabViewManager {
         ? this.failedUrls.get(tabId)!
         : currentUrl;
 
-      // Both consumers can persist metadata. Project sensitive state once,
-      // before sending it to either the registry or the address bar.
-      const tainted = credentialGuard.isCredentialFillTainted();
       const meta = {
-        url:       tainted ? this.safeFilledUrl(displayUrl) : displayUrl,
-        title:     tainted ? 'Credential-filled page' : wc.getTitle(),
+        url:       displayUrl,
+        title:     wc.getTitle(),
         isLoading: wc.isLoading(),
       };
 
@@ -1792,7 +1726,6 @@ export class BrowserTabViewManager {
       const frame = wc.mainFrame;
       armedMenu = {
         until: Date.now() + CONTEXT_MENU_ARM_MS,
-        generation: credentialGuard.getDocumentGeneration(),
         frame,
         owner,
         linkURL: ctx.linkURL,
@@ -1802,13 +1735,7 @@ export class BrowserTabViewManager {
 
       const script = buildContextMenuInjection(ctx);
 
-      wc.executeJavaScript(script, true).catch((err) => {
-        if (credentialGuard.isCredentialFillTainted()) {
-          console.warn('[BrowserTabView] credential-filled-context-menu-injection-failed');
-        } else {
-          console.error('[BrowserTabView] context menu injection failed:', err);
-        }
-      });
+      wc.executeJavaScript(script, true).catch(err => console.error('[BrowserTabView] context menu injection failed:', err));
     });
 
     // Handle context menu actions from the injected Shadow DOM menu.
@@ -1823,25 +1750,16 @@ export class BrowserTabViewManager {
       const menu = armedMenu;
       if (!menu || !event.senderFrame || event.senderFrame !== menu.frame) return;
       armedMenu = undefined;
-      const isCurrentMenu = () => this.getWebContents(tabId) === wc && wc.mainFrame === menu.frame &&
-        currentOwner() === menu.owner && credentialGuard.getDocumentGeneration() === menu.generation;
+      const isCurrentMenu = () => this.getWebContents(tabId) === wc && wc.mainFrame === menu.frame && currentOwner() === menu.owner;
       if (Date.now() > menu.until || !isCurrentMenu()) return;
       const action = msg.data?.action;
-      const exportsPageData = action === 'copy' || action === 'cut' || action === 'copy-image' ||
-        action === 'copy-link' || action === 'copy-image-address' || action === 'save-image' || action === 'view-source';
-      const refuseExport = () => {
-        if (!exportsPageData || !credentialGuard.isCredentialFillTainted()) return false;
-        console.warn('[BrowserTabView] credential-filled-context-menu-export-refused');
-        return true;
-      };
-      if (refuseExport()) return;
 
       // Always remove the menu element first to avoid it interfering
       // with actions like select-all or DOM-based operations.
       wc.executeJavaScript(
         'var m=document.querySelector("sulla-context-menu");if(m)m.remove();', true,
       ).catch(() => {}).then(() => {
-        if (!isCurrentMenu() || refuseExport()) return;
+        if (!isCurrentMenu()) return;
         const data = msg.data || {};
         switch (action) {
         case 'copy': wc.copy(); break;
@@ -1871,9 +1789,8 @@ export class BrowserTabViewManager {
           break;
 
         case 'view-source':
-          if (credentialGuard.isCredentialFillTainted()) break;
           wc.executeJavaScript('document.documentElement.outerHTML', true).then((html) => {
-            if (!isCurrentMenu() || credentialGuard.isCredentialFillTainted()) return;
+            if (!isCurrentMenu()) return;
             const { BrowserWindow: BW } = require('electron');
             const win = new BW({ width: 800, height: 600, title: `Source: ${ wc.getURL() }` });
 
@@ -1889,7 +1806,7 @@ export class BrowserTabViewManager {
         case 'ai-translate':
         case 'ai-explain-page':
         case 'ai-screenshot': {
-          if (credentialGuard.isCredentialFillTainted() || 'tabId' in data) break;
+          if ('tabId' in data) break;
           const fields: { url?: string; text?: string; lang?: string } = {};
           if (action === 'open-link-tab') {
             if (typeof data.url !== 'string' || !data.url ||
@@ -1936,11 +1853,7 @@ export class BrowserTabViewManager {
 
       wc.loadURL(`data:text/html;charset=utf-8,${ encodeURIComponent(certPage) }`).catch(() => {});
       this.failedUrls.set(tabId, url);
-      if (credentialGuard.isCredentialFillTainted()) {
-        console.warn('[BrowserTabView] credential-filled-certificate-error');
-      } else {
-        console.warn(`[BrowserTabView] certificate-error tabId=${ tabId } error=${ error } url=${ redactUrl(url) }`);
-      }
+      console.warn(`[BrowserTabView] certificate-error tabId=${ tabId } error=${ error } url=${ redactUrl(url) }`);
     });
 
     // Intercept the "Proceed anyway" action from the certificate warning page.
@@ -2040,11 +1953,7 @@ export class BrowserTabViewManager {
       const errorPage = buildErrorPage(validatedURL, errorCode, errorDescription);
 
       wc.loadURL(`data:text/html;charset=utf-8,${ encodeURIComponent(errorPage) }`).catch(() => {});
-      if (credentialGuard.isCredentialFillTainted()) {
-        console.warn('[BrowserTabView] credential-filled-load-failed');
-      } else {
-        console.warn(`[BrowserTabView] did-fail-load tabId=${ tabId } code=${ errorCode } desc=${ errorDescription } url=${ redactUrl(validatedURL) }`);
-      }
+      console.warn(`[BrowserTabView] did-fail-load tabId=${ tabId } code=${ errorCode } desc=${ errorDescription } url=${ redactUrl(validatedURL) }`);
 
       // Start polling — check every 5 seconds if the site is back up
       this.startRetry(tabId, validatedURL);

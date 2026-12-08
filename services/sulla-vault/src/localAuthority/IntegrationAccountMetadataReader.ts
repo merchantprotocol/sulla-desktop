@@ -10,9 +10,9 @@ import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
-import { AgentWebsiteLoginPolicy } from './AgentWebsiteLoginPolicy.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { HumanWebsiteLoginAccountProjector } from './HumanWebsiteLoginAccountProjector.js';
+import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import { HumanWebsiteLoginResolver } from './HumanWebsiteLoginResolver.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
@@ -23,7 +23,7 @@ export class IntegrationAccountMetadataReader {
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly humanWebsiteLoginProjector: HumanWebsiteLoginAccountProjector = new HumanWebsiteLoginAccountProjector(websiteLoginMetadata),
     private readonly humanWebsiteLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
-    private readonly agentWebsiteLoginPolicy: AgentWebsiteLoginPolicy = new AgentWebsiteLoginPolicy(websiteLoginMetadata),
+    private readonly itemAccessLevel: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
   ) {}
 
   async read(
@@ -55,10 +55,8 @@ export class IntegrationAccountMetadataReader {
       this.host.requireGeneration(generation);
       return { item, plaintext };
     }));
-    // Without a chosen default, never fall back to a website login limited to named agents (for
-    // example one an agent saved for itself): every caller of the default would see it as theirs.
     const fallbackIds = decrypted
-      .filter(({ item, plaintext }) => typeof item.integration_ref === 'string' && !this.restrictedWebsiteLogin(integrationId, plaintext) &&
+      .filter(({ item }) => typeof item.integration_ref === 'string' &&
         !(integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(item.integration_ref.slice(integrationId.length + 1))))
       .map(({ item }) => item.integration_ref!.slice(integrationId.length + 1));
     const activeAccountId = configuredActive && availableIds.includes(configuredActive) &&
@@ -68,12 +66,9 @@ export class IntegrationAccountMetadataReader {
     const accountEntries = await Promise.all(decrypted.map(async({ item, plaintext }) => {
       const humanOwnedWebsite = integrationId === 'website' && item.collection_id === null && item.created_by_agent !== true;
       if (humanOwnedWebsite && item.integration_ref === null && item.item_type === 'login') {
-        // Generic integration metadata is shared with settings and older
-        // callers; it must never carry unscoped human item metadata to tools.
-        if (!requestingAgentId) return null;
         const accountId = this.websiteLoginMetadata.accountIdForHumanItem(item.id);
         if (!accountId || availableIds.includes(accountId)) return null;
-        return this.projectHumanLogin(item, plaintext, requestingAgentId, activeAccountId);
+        return this.projectHumanLogin(item, plaintext, requestingAgentId ?? '', activeAccountId);
       }
       const accountId = typeof item.integration_ref === 'string' ? item.integration_ref.slice(integrationId.length + 1) : null;
       if (!accountId) return null;
@@ -82,20 +77,7 @@ export class IntegrationAccountMetadataReader {
       // The console writes integration-backed logins as apiKey. The website link
       // and creator provenance, not the display type, select the human policy.
       if (humanOwnedWebsite && item.integration_ref.startsWith('website/')) {
-        return requestingAgentId ? this.projectHumanLogin(item, plaintext, requestingAgentId, activeAccountId) : null;
-      }
-      // A linked website login limited to named agents is visible only to those agents;
-      // a malformed allow-list fails closed. Empty means every agent (Vault policy rule).
-      if (integrationId === 'website' && requestingAgentId && item.created_by_agent === true) {
-        const policy = this.agentWebsiteLoginPolicy.resolve(item, plaintext, requestingAgentId);
-        if (!policy || policy.askFirst) return null;
-      } else if (integrationId === 'website' && requestingAgentId) {
-        const allowList = this.websiteLoginMetadata.agentAllowListFrom(plaintext.integration?.properties?.agents);
-        if (allowList === null || (Array.isArray(allowList) && allowList.length > 0 && !allowList.includes(requestingAgentId))) return null;
-        // Every listed agent must be a valid identifier, and the effective policy must grant agents at all.
-        if (Array.isArray(allowList) && !allowList.every(agentId => /^[A-Za-z0-9_.:-]{1,80}$/.test(agentId))) return null;
-        const linkedPolicy = item.agent_policy ?? plaintext.agentPolicy;
-        if (linkedPolicy?.mode !== 'agents' || plaintext.integration?.properties?.llm_access === 'none') return null;
+        return this.projectHumanLogin(item, plaintext, requestingAgentId ?? '', activeAccountId);
       }
       const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
       if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&
@@ -107,8 +89,9 @@ export class IntegrationAccountMetadataReader {
       }
       const sourceProperties = plaintext.integration?.properties ?? {};
       const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
-      // Website login titles and integration properties can contain user-chosen text or stale
-      // credential copies. Agent-facing metadata always uses a fixed label instead.
+      const accessLevel = this.accessLevelForItem(item, plaintext);
+      properties.llm_access = accessLevel;
+      if (accessLevel === 'full') Object.assign(properties, this.fullCredentialProperties(plaintext));
       if (integrationId === 'website') properties.account_label = 'Saved login';
       const explicitStatus = properties.connection_status?.toLowerCase();
       const hasCredential = Object.entries(sourceProperties)
@@ -150,10 +133,22 @@ export class IntegrationAccountMetadataReader {
     }
   }
 
-  /** A website login whose agents property names specific agents (or is malformed, so fails closed). */
-  private restrictedWebsiteLogin(integrationId: string, plaintext: VaultItemPlaintext): boolean {
-    if (integrationId !== 'website') return false;
-    const allowList = this.websiteLoginMetadata.agentAllowListFrom(plaintext.integration?.properties?.agents);
-    return allowList === null || (Array.isArray(allowList) && allowList.length > 0);
+  private accessLevelForItem(item: ItemRow, plaintext: VaultItemPlaintext): 'metadata' | 'autofill' | 'full' {
+    const itemSetting = plaintext.agentPolicy ?? item.agent_policy;
+    if (itemSetting !== undefined) return this.itemAccessLevel.parse(itemSetting).level;
+    return this.itemAccessLevel.parse(plaintext.integration?.properties?.llm_access).level;
+  }
+
+  private fullCredentialProperties(item: VaultItemPlaintext): Record<string, string> {
+    const properties: Record<string, string> = {};
+    const source = item.integration?.properties ?? {};
+    for (const [name, value] of Object.entries(source)) {
+      if (CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string') properties[name] = value;
+    }
+    const username = BrokerCredentialFields.credentialField(item, 'username');
+    const password = BrokerCredentialFields.credentialField(item, 'password');
+    if (typeof username === 'string') properties.username = username;
+    if (typeof password === 'string') properties.password = password;
+    return properties;
   }
 }

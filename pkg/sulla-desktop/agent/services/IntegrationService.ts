@@ -187,15 +187,9 @@ export class IntegrationService {
   private async getLocalMetadata(
     integrationId: string,
     accountId?: string,
-    agentContext?: ToolExecutionContext,
+    _agentContext?: ToolExecutionContext,
   ): Promise<BrokerIntegrationMetadataResponse> {
     this.validateLocalMetadataIds(integrationId, accountId);
-    // Website agent reads must never use the owner-scoped renderer IPC or broker route.
-    if (agentContext && integrationId === 'website') {
-      if (this.isRendererProcess()) throw new Error('Agent website metadata is unavailable in the renderer.');
-      return configuredVaultBrokerProvider.requireConfiguredCredentialBroker()
-        .integrationMetadataForAgent(agentContext, integrationId, accountId);
-    }
     if (this.isRendererProcess()) {
       const { ipcRenderer } = require('electron');
       return ipcRenderer.invoke('vault:integration-metadata', { integrationId, accountId });
@@ -316,16 +310,11 @@ export class IntegrationService {
   }
 
   /**
-   * List all accounts for an integration. By default this is a settings helper: an unavailable
-   * vault reads as no accounts. Agent tools explicitly select the agent audience: website reads
-   * then require a verified caller and use strict, caller-scoped metadata. Settings reads stay
-   * owner-scoped when no caller is supplied.
+   * List all accounts for an integration. Agent tools use strict Vault metadata;
+   * the Vault item's AI-access level controls which values the tool can read.
    */
   async getAccounts(integrationId: string, options: AccountListOptions = {}): Promise<IntegrationAccount[]> {
     const agentWebsiteRead = options.audience === 'agent' && integrationId === 'website';
-    if (agentWebsiteRead && !options.agentContext?.agent_id?.trim()) {
-      throw new Error('Website account metadata requires a verified agent execution context.');
-    }
     const strict = options.strict || agentWebsiteRead;
     if (usesContainerVaultAuthority()) {
       const metadata = strict

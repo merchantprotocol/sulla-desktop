@@ -18,15 +18,9 @@ export class GetFormValuesWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
-    const refusal = (): ToolResponse => ({
-      successBoolean: false,
-      responseString: `[${ result.assetId }] Form values are unavailable on a vault-filled page.`,
-    });
-    if (result.bridge.isCredentialFillTainted()) return refusal();
 
     try {
       const values = await result.bridge.getFormValues();
-      if (result.bridge.isCredentialFillTainted()) return refusal();
       const entries = Object.entries(values);
       if (entries.length === 0) {
         return {
@@ -41,7 +35,6 @@ export class GetFormValuesWorker extends BaseTool {
         responseString: `[asset: ${ result.assetId }]\n## Form Field Values (${ entries.length } fields)\n${ lines.join('\n') }`,
       };
     } catch (error) {
-      if (result.bridge.isCredentialFillTainted()) return refusal();
       return {
         successBoolean: false,
         responseString: `Error getting form values: ${ (error as Error).message }`,

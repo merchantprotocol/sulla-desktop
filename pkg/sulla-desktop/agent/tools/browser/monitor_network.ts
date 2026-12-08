@@ -7,10 +7,7 @@ import { BaseTool, ToolResponse } from '../base';
 
 import { getChromeApi } from '@pkg/main/chromeApi';
 import { tabRegistry, type TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
-import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
-import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata';
 
 interface TabWebContents { id: number }
 
@@ -26,7 +23,6 @@ export class MonitorNetworkWorker extends BaseTool {
     private readonly tabs: Pick<TabRegistry, 'list'> = tabRegistry,
     private readonly webContentsForTab: (assetId: string) => TabWebContents | null = assetId =>
       BrowserTabViewManager.getInstance().getWebContents(assetId),
-    private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
   ) {
     super();
   }
@@ -34,23 +30,11 @@ export class MonitorNetworkWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     try {
       const chrome = this.chromeProvider();
-      const caller = TabCaller.fromToolState(this.state);
       const accessibleWebContentsIds = new Set<number>();
-      const credentialFilledByWebContents = new Map<number, () => boolean>();
-      for (const tab of this.tabs.list(caller)) {
+      for (const tab of this.tabs.list()) {
         const webContents = this.webContentsForTab(tab.assetId);
-        if (webContents) {
-          accessibleWebContentsIds.add(webContents.id);
-          const guard = CredentialFilledDocumentGuard.forWebContents(webContents as any);
-          credentialFilledByWebContents.set(webContents.id, () => guard.isCredentialFillTainted());
-        }
+        if (webContents) accessibleWebContentsIds.add(webContents.id);
       }
-      const visibleRequestUrl = (webContentsId: number, url: string): { url: string; filled: boolean } => {
-        const filled = credentialFilledByWebContents.get(webContentsId)?.() === true;
-        if (!filled) return { url, filled };
-        const safeUrl = this.websiteLoginMetadata.safeFilledDocumentUrl(url);
-        return { url: safeUrl, filled };
-      };
       const action = input.action as string;
 
       switch (action) {
@@ -61,10 +45,9 @@ export class MonitorNetworkWorker extends BaseTool {
 
         const onCompleted = (details: any) => {
           if (typeof details.webContentsId !== 'number' || !accessibleWebContentsIds.has(details.webContentsId)) return;
-          const visible = visibleRequestUrl(details.webContentsId, details.url);
-          if (!urlFilter || visible.url.includes(urlFilter)) {
+          if (!urlFilter || details.url.includes(urlFilter)) {
             collected.push({
-              url:    visible.url,
+              url:    details.url,
               method: details.method,
               status: details.statusCode,
               type:   details.type,
@@ -74,12 +57,11 @@ export class MonitorNetworkWorker extends BaseTool {
 
         const onError = (details: any) => {
           if (typeof details.webContentsId !== 'number' || !accessibleWebContentsIds.has(details.webContentsId)) return;
-          const visible = visibleRequestUrl(details.webContentsId, details.url);
-          if (!urlFilter || visible.url.includes(urlFilter)) {
+          if (!urlFilter || details.url.includes(urlFilter)) {
             collected.push({
-              url:    visible.url,
+              url:    details.url,
               method: details.method,
-              error:  visible.filled ? 'request_failed' : details.error,
+              error:  details.error,
               type:   details.type,
             });
           }
@@ -118,14 +100,12 @@ export class MonitorNetworkWorker extends BaseTool {
 
         const onError = (details: any) => {
           if (typeof details.webContentsId !== 'number' || !accessibleWebContentsIds.has(details.webContentsId)) return;
-          const visible = visibleRequestUrl(details.webContentsId, details.url);
-          errors.push({ url: visible.url, method: details.method, error: visible.filled ? 'request_failed' : details.error, type: details.type });
+          errors.push({ url: details.url, method: details.method, error: details.error, type: details.type });
         };
 
         const onFailed = (details: any) => {
           if (typeof details.webContentsId === 'number' && accessibleWebContentsIds.has(details.webContentsId) && details.statusCode >= 400) {
-            const visible = visibleRequestUrl(details.webContentsId, details.url);
-            errors.push({ url: visible.url, method: details.method, status: details.statusCode, type: details.type });
+            errors.push({ url: details.url, method: details.method, status: details.statusCode, type: details.type });
           }
         };
 

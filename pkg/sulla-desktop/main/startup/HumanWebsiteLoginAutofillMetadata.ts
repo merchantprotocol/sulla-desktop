@@ -20,11 +20,11 @@ export class HumanWebsiteLoginAutofillMetadata {
     service: WebsiteLoginMetadataService,
     accountId: string,
     fallbackSite?: string,
-    agentContext?: ToolExecutionContext,
+    _agentContext?: ToolExecutionContext,
   ): Promise<{ savedSites: string[]; policyValue?: string }> {
     const [websiteUrls, policy] = await Promise.all([
-      service.getIntegrationValue('website', 'website_urls', accountId, { strict: true, agentContext }),
-      service.getIntegrationValue('website', 'agent_policy', accountId, { strict: true, agentContext }),
+      service.getIntegrationValue('website', 'website_urls', accountId, { strict: true }),
+      service.getIntegrationValue('website', 'agent_policy', accountId, { strict: true }),
     ]);
     const origins = this.websiteLoginMetadata.originsFromMetadata(websiteUrls?.value);
     const candidateSites = origins.length ? origins : fallbackSite ? [fallbackSite] : [];

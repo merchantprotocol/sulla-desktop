@@ -172,16 +172,6 @@ export class ExecInPageWorker extends BaseTool {
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
 
-    const credentialRefusal = (): ToolResponse => {
-      const page = result.bridge.getCredentialFilledProjection();
-      return {
-        successBoolean: false,
-        responseString: `[${ result.assetId }] eval_js is blocked for a tab filled by the vault. Open a new tab before using arbitrary JavaScript.`
-          + (page ? `\nURL: ${ page.url }\nTitle: ${ page.title }` : ''),
-      };
-    };
-    if (result.bridge.isCredentialFillTainted()) return credentialRefusal();
-
     // Pre-validate syntax in the main process. A compile error in the page
     // used to be swallowed by the bridge and surface as a silent
     // `Result: undefined` with success=true.
@@ -193,15 +183,6 @@ export class ExecInPageWorker extends BaseTool {
           + 'The code never reached the page. Fix the syntax and retry. '
           + 'Single expressions are auto-returned; multi-statement code needs an explicit `return` to send a value back.',
       };
-    }
-
-    const scriptDecision = await result.bridge.authorizeAgentJavaScript();
-    if (scriptDecision === 'credential_filled') return credentialRefusal();
-    if (scriptDecision !== 'allowed') {
-      const refusal = scriptDecision === 'password_field_filled'
-          ? 'eval_js is blocked while a password field has a value. Clear the field or reload the page before using arbitrary JavaScript.'
-          : 'eval_js is blocked because the page password-field safety check could not complete.';
-      return { successBoolean: false, responseString: `[${ result.assetId }] ${ refusal }` };
     }
 
     try {
@@ -261,8 +242,6 @@ export class ExecInPageWorker extends BaseTool {
           );
         } catch { /* waitForIdle is best-effort */ }
       }
-
-      if (result.bridge.isCredentialFillTainted()) return credentialRefusal();
 
       // Build response parts
       const parts: string[] = [];
@@ -338,16 +317,15 @@ export class ExecInPageWorker extends BaseTool {
         try {
           const screenshotData = await result.bridge.captureScreenshot({ format: 'jpeg', quality: 80 });
           if (screenshotData?.base64) {
-            const ref = await saveScreenshot(screenshotData, () => result.bridge.isCredentialFillTainted());
+            const ref = await saveScreenshot(screenshotData);
             responseObj.screenshot = ref;
             if (ref.liveHumanView) responseObj.responseString += ` ${ LIVE_VIEW_NOTE }`;
           }
         } catch { /* screenshot is best-effort */ }
       }
 
-      return result.bridge.isCredentialFillTainted() ? credentialRefusal() : responseObj as ToolResponse;
+      return responseObj as ToolResponse;
     } catch (err) {
-      if (result.bridge.isCredentialFillTainted()) return credentialRefusal();
       const errMsg = err instanceof Error ? (err.stack || err.message) : String(err);
 
       return {

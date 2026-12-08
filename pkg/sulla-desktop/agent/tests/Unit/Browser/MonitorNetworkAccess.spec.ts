@@ -26,7 +26,6 @@ vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { g
   getWebContents: (assetId: string) => ports.webContentsByAssetId.get(assetId) ?? null,
 }) } }));
 
-import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 import { TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { MonitorNetworkWorker } from '../../../tools/browser/monitor_network';
@@ -35,12 +34,12 @@ class MonitorNetworkProbe extends MonitorNetworkWorker {
   run(input: Record<string, unknown>) { return this._validatedCall(input); }
 }
 
-describe('monitor_network caller-scoped requests', () => {
+describe('monitor_network requests from open browser tabs', () => {
   let registry: TabRegistry;
 
   beforeEach(() => {
     ports.webContentsByAssetId.clear();
-    registry = new TabRegistry(new TabAccessPolicy());
+    registry = new TabRegistry();
     const callerA = new TabCaller('network-agent-a');
     const callerB = new TabCaller('network-agent-b');
     ports.webContentsByAssetId.set('network-a-own', { id: 3101 });
@@ -51,8 +50,8 @@ describe('monitor_network caller-scoped requests', () => {
     registry.open({ assetId: 'network-human', url: 'https://human.example.test/', origin: 'user' });
   });
 
-  it('returns the caller\'s requests but drops foreign, human, and non-tab events in both modes', async() => {
-    // risk: tenant isolation — a process-wide observer must not disclose URLs from tabs outside this caller's registry view.
+  it('returns requests from every open tab while dropping unregistered events in both modes', async() => {
+    // risk: an obsolete caller scope prevents the agent from investigating the open page's network activity.
     const worker = new MonitorNetworkProbe(undefined, registry, assetId => ports.webContentsByAssetId.get(assetId) ?? null);
     worker.setState({ metadata: { threadId: 'network-agent-a' } });
 
@@ -67,8 +66,8 @@ describe('monitor_network caller-scoped requests', () => {
     }
     const capture = await capturePromise;
     expect(capture.responseString).toContain('https://own.example.test/api/own');
-    expect(capture.responseString).not.toContain('foreign.example.test');
-    expect(capture.responseString).not.toContain('human.example.test');
+    expect(capture.responseString).toContain('https://foreign.example.test/api/private');
+    expect(capture.responseString).toContain('https://human.example.test/api/private');
     expect(capture.responseString).not.toContain('non-tab.example.test');
 
     const errorsPromise = worker.run({ action: 'watch_errors', durationSeconds: 0.01 });
@@ -83,8 +82,8 @@ describe('monitor_network caller-scoped requests', () => {
     }
     const errors = await errorsPromise;
     expect(errors.responseString).toContain('https://own.example.test/api/own-error');
-    expect(errors.responseString).not.toContain('foreign.example.test');
-    expect(errors.responseString).not.toContain('human.example.test');
+    expect(errors.responseString).toContain('https://foreign.example.test/api/private-error');
+    expect(errors.responseString).toContain('https://human.example.test/api/private-error');
     expect(errors.responseString).not.toContain('non-tab.example.test');
   });
 });

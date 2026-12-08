@@ -5,9 +5,6 @@
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
-import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
-import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
@@ -80,18 +77,11 @@ export class VaultAutofillWorker extends BaseTool {
     if (!assetId) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'invalid_request');
 
     try {
-      tabRegistry.assertCanAccess(assetId, TabCaller.fromToolState(this.state));
-    } catch {
-      return { successBoolean: false, responseString: TabAccessPolicy.refusalMessage };
-    }
-
-    try {
       const service = this.serviceProvider();
       await service.initialize();
 
-      const agentIdentity = this.credentialAccess.attributableAgentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const agentId = agentIdentity ?? this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const { target, reason } = await this.findTarget(service, input, agentId, agentIdentity, assetId);
+      const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
+      const { target, reason } = await this.findTarget(service, input, agentId, assetId);
       if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
 
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
@@ -112,7 +102,7 @@ export class VaultAutofillWorker extends BaseTool {
     }
   }
 
-  private async findTarget(service: WebsiteLoginService, input: any, agentId: string, agentIdentity: string | null, tabId: string): Promise<WebsiteLoginTargetLookup> {
+  private async findTarget(service: WebsiteLoginService, input: any, agentId: string, tabId: string): Promise<WebsiteLoginTargetLookup> {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
@@ -123,29 +113,22 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
     if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
 
-    const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
+    const accounts = await service.getAccounts('website', { audience: 'agent' });
     let missingUrl = false;
     let originMismatch = false;
     let notAllowed = false;
-    let hiddenHumanSelected = false;
     let firstAllowedTarget: WebsiteLoginTarget | null = null;
-    let callerOnlyTarget: WebsiteLoginTarget | null = null;
     for (const account of accounts) {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
       const humanLogin = account.humanItem === true;
-      if (humanLogin && !agentIdentity) {
-        if (requestedAccountId) hiddenHumanSelected = true;
-        continue;
-      }
       let humanPolicyValue: string | undefined;
       if (humanLogin) {
         const policy = await service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true, agentContext: this.executionContext });
         humanPolicyValue = policy?.value;
-        const policyObject = this.humanWebsiteLoginPolicy.parse(humanPolicyValue);
         const level = this.humanWebsiteLoginPolicy.levelForListing(humanPolicyValue, agentId);
-        if (!policyObject || policyObject.askFirst || (level !== 'autofill' && level !== 'full')) {
-          if (requestedAccountId) hiddenHumanSelected = true;
+        if (level !== 'autofill' && level !== 'full') {
+          if (requestedAccountId) notAllowed = true;
           continue;
         }
       }
@@ -185,19 +168,19 @@ export class VaultAutofillWorker extends BaseTool {
       }
       // Choosing for the agent: skip logins it may not autofill. A named account still
       // reaches the handler, which refuses it with policy_denied.
-      let callerOnly = false;
       if (humanLogin) {
         const policyHost = requestedSite ?? tabUrl;
-        const policyObject = this.humanWebsiteLoginPolicy.parse(humanPolicyValue);
         const level = this.humanWebsiteLoginPolicy.levelForFill(humanPolicyValue, agentId, policyHost);
-        if (!policyObject || policyObject.askFirst || (level !== 'autofill' && level !== 'full')) continue;
+        if (level !== 'autofill' && level !== 'full') {
+          notAllowed = true;
+          continue;
+        }
       } else if (!requestedAccountId) {
         const access = await this.autofillAccess(service, account.account_id, agentId);
         if (!access.allowed) {
           notAllowed = true;
           continue;
         }
-        callerOnly = access.callerOnly;
       }
 
       const candidate = !humanLogin && typeof account.label === 'string' ? account.label.trim() : '';
@@ -210,29 +193,18 @@ export class VaultAutofillWorker extends BaseTool {
       };
       if (requestedAccountId) return { target };
       if (!firstAllowedTarget) firstAllowedTarget = target;
-      // AgentItemWriter stores exactly the creator's ID in this allow-list for its new logins.
-      // Prefer those only among the same-site candidates; otherwise retain the vault's existing
-      // first-eligible-account ordering.
-      if (requestedSite && callerOnly && !humanLogin && !callerOnlyTarget) callerOnlyTarget = target;
     }
 
-    if (callerOnlyTarget || firstAllowedTarget) return { target: callerOnlyTarget ?? firstAllowedTarget };
-    return { target: null, reason: hiddenHumanSelected ? 'not_found' : notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
+    if (firstAllowedTarget) return { target: firstAllowedTarget };
+    return { target: null, reason: notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
   }
 
-  /** Same metadata rule the fill handler enforces; a read failure propagates and fails closed. */
-  private async autofillAccess(service: WebsiteLoginService, accountId: string, agentId: string): Promise<{ allowed: boolean; callerOnly: boolean }> {
+  /** The item's AI-access level is the sole permission check for a website login. */
+  private async autofillAccess(service: WebsiteLoginService, accountId: string, agentId: string): Promise<{ allowed: boolean }> {
     const access = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true, agentContext: this.executionContext });
-    const agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true, agentContext: this.executionContext });
-    const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
-    const level = this.credentialAccess.levelFor({
-      storedLevel: agents === null ? 'none' : access?.value,
-      agentId,
-      agents:      agents === null ? undefined : agents,
-    });
+    const level = this.credentialAccess.levelFor({ storedLevel: access?.value, agentId });
     return {
       allowed: level === 'autofill' || level === 'full',
-      callerOnly: agents?.length === 1 && agents[0] === agentId,
     };
   }
 
@@ -249,12 +221,9 @@ export class VaultAutofillWorker extends BaseTool {
   ): VaultAutofillToolResponse {
     const result = { filled, accountName, origin };
     const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
-    const nextStep = filled
-      ? ' This tab stays restricted after sign-in: use its listed buttons (e.g. Continue) to finish, then open the site in a new tab to keep working.'
-      : '';
     return {
       successBoolean: filled,
-      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ nextStep }`,
+      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }`,
       result: reason ? { ...result, reason } : result,
       // Callers (ToolExecutor, the relay tunnel) show error text first; the structured result is not readable there.
       ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin) }),

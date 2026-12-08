@@ -105,7 +105,6 @@ export class BrowserTabWorker extends BaseTool {
     }
 
     try {
-      const startedSensitive = bridge.isCredentialFillTainted();
       const pageTitle = await bridge.getPageTitle();
       const pageUrl = await bridge.getPageUrl();
 
@@ -119,17 +118,16 @@ export class BrowserTabWorker extends BaseTool {
       }
 
       const text = !tree ? await bridge.getPageText() : '';
-      const projected = bridge.getCredentialFilledProjection();
       const parts: string[] = [];
       parts.push(`[asset: ${ assetId }]`);
-      parts.push(`# ${ projected?.title ?? (pageTitle || fallbackTitle) }`);
-      parts.push(`**URL**: ${ projected?.url ?? (pageUrl || fallbackUrl) }`);
+      parts.push(`# ${ pageTitle || fallbackTitle }`);
+      parts.push(`**URL**: ${ pageUrl || fallbackUrl }`);
 
-      if (tree && (!projected || startedSensitive)) {
+      if (tree) {
         parts.push(`**Stats**: ${ stats.tokens ?? '?' } tokens | ${ stats.interactiveCount ?? '?' } interactive | depth ${ stats.depth ?? '?' }`);
         parts.push('');
         parts.push(tree);
-      } else if (text && !projected) {
+      } else if (text) {
         parts.push('', text.substring(0, 2000));
       }
 
@@ -137,8 +135,8 @@ export class BrowserTabWorker extends BaseTool {
       parts.push('---');
       parts.push('**How to interact with this page:**');
       parts.push('Handle-based (preferred): `browser/click` with @btn-/@link- handles, `browser/fill` with @field- handles.');
-      if (!projected) parts.push('Pixel-based: `browser/screenshot` to identify coords, then `browser/click_at` / `browser/type_at`.');
-      if (!projected) parts.push('Escape hatch: `eval_js` runs arbitrary JS with `window.__sulla` helpers.');
+      parts.push('Pixel-based: `browser/screenshot` to identify coords, then `browser/click_at` / `browser/type_at`.');
+      parts.push('Escape hatch: `eval_js` runs arbitrary JS with `window.__sulla` helpers.');
 
       return { successBoolean: true, responseString: parts.join('\n') };
     } catch (err) {

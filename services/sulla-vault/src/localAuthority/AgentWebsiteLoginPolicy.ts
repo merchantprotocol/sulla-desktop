@@ -6,24 +6,21 @@ import type { AgentPolicy, VaultItemPlaintext } from '@sulla/vault-crypto';
 
 import { HumanWebsiteLoginPolicy } from './HumanWebsiteLoginPolicy.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
-import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
-/** Applies the item policies and the linked account restrictions to an agent-saved login. */
+/** Resolves the Vault item's AI-access level for an agent-saved login. */
 export class AgentWebsiteLoginPolicy {
   constructor(
-    private readonly metadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly itemPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
   ) {}
 
-  resolve(row: ItemRow, item: VaultItemPlaintext, agentId: string): AgentPolicy | null {
+  resolve(row: ItemRow, item: VaultItemPlaintext, _agentId: string): AgentPolicy | null {
     const integration = item.integration;
     if (integration?.integrationId !== 'website' || typeof integration.accountId !== 'string' ||
-        row.integration_ref !== `website/${ integration.accountId }` ||
-        !this.metadata.allowsLinkedAutofill(integration.properties, agentId)) return null;
-    return this.itemPolicy.effectivePolicyFromCopies(row.agent_policy, item.agentPolicy, agentId);
+        row.integration_ref !== `website/${ integration.accountId }`) return null;
+    const itemSetting = item.agentPolicy !== undefined
+      ? item.agentPolicy
+      : row.agent_policy !== undefined ? row.agent_policy : integration.properties?.llm_access;
+    return this.itemPolicy.parse(itemSetting);
   }
 
-  allowsOrigin(policy: AgentPolicy, tabOrigin: string): boolean {
-    return this.itemPolicy.allowsOrigin(policy, tabOrigin);
-  }
 }

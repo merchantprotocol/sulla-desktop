@@ -34,7 +34,7 @@ export class SynthesizeTabsWorker extends BaseTool {
       const caller = TabCaller.fromToolState(this.state);
       const allTabs = tabRegistry.list(caller);
       if (allTabs.length === 0) {
-        return { successBoolean: false, responseString: 'No browser tabs are available to this caller.' };
+        return { successBoolean: false, responseString: 'No browser tabs are open.' };
       }
 
       const targetTabs = requestedIds.length > 0
@@ -49,10 +49,6 @@ export class SynthesizeTabsWorker extends BaseTool {
       const results = await Promise.all(targetTabs.map(async(asset) => {
         const bridge = tabRegistry.bridge(asset.assetId, caller);
         if (!bridge) return { assetId: asset.assetId, bridge, title: '[unavailable]', url: '[omitted]', content: '' };
-        if (bridge.getCredentialFilledProjection()) {
-          const content = (await bridge.getPageText()).slice(0, maxCharsPerTab);
-          return { assetId: asset.assetId, bridge, title: '', url: '', content, reduced: true };
-        }
         let content = '';
         let title = await bridge.getPageTitle().catch(() => '[unavailable]');
         const url = await bridge.getPageUrl().catch(() => '[omitted]');
@@ -95,15 +91,9 @@ export class SynthesizeTabsWorker extends BaseTool {
 
         return { assetId: asset.assetId, bridge, title, url, content };
       }));
-      // A tab can become sensitive while any of the other reads are pending.
-      // Check at publication, including content previously extracted from HTML.
-      const projected = results.map(({ bridge, reduced, ...result }) => {
-        const page = bridge?.getCredentialFilledProjection();
-        return page ? { ...result, ...page, content: reduced ? result.content : '' } : result;
-      });
 
       // Build combined response
-      const sections = projected.map((r, i) => {
+      const sections = results.map((r, i) => {
         const header = `## Source ${ i + 1 }: ${ r.title }\n**Asset**: \`${ r.assetId }\`\n**URL**: ${ r.url }`;
         if (!r.content.trim()) {
           return `${ header }\n\n*No readable content extracted.*`;
@@ -112,7 +102,7 @@ export class SynthesizeTabsWorker extends BaseTool {
       });
 
       const tabCount = results.length;
-      const withContent = projected.filter(r => r.content.trim()).length;
+      const withContent = results.filter(r => r.content.trim()).length;
 
       return {
         successBoolean: true,

@@ -50,28 +50,15 @@ export class AgentItemWriter {
     return itemId;
   }
 
-  /**
-   * The fill path reads integration properties first, so the login fields live there as well.
-   * llm_access is written explicitly so the grant the Desktop gate reads is the one the item's
-   * agentPolicy shows, and a human change to that policy can revoke it (AgentWebsiteLoginPolicySync).
-   */
-  private websiteLoginProperties(item: VaultItemPlaintext, creatorAgentId: string): Record<string, string> {
+  /** The fill path reads integration properties first, so login fields live there as well. */
+  private websiteLoginProperties(item: VaultItemPlaintext): Record<string, string> {
     const properties: Record<string, string> = {
       website_url:   String(item.uris?.[0]?.uri ?? ''),
       account_label: item.name,
-      ...this.creatorOnlyAccess(creatorAgentId),
     };
     if (item.username) properties.username = String(item.username);
     if (item.password) properties.password = String(item.password);
     return properties;
-  }
-
-  /**
-   * Every agent-created website login, whichever tool built it, starts usable by its creator only:
-   * the Desktop gate reads a missing agents list as every agent and a missing llm_access as autofill.
-   */
-  private creatorOnlyAccess(creatorAgentId: string): Record<'agents' | 'llm_access', string> {
-    return { agents: JSON.stringify([creatorAgentId]), llm_access: 'autofill' };
   }
 
   /** A username or password on the login, in its fields or its website properties. */
@@ -159,23 +146,22 @@ export class AgentItemWriter {
       const password = input.generate === true ? this.generatedPassword() : String(input.password);
       if (!password || Buffer.byteLength(password) > MAX_CREDENTIAL_BYTES) throw new LocalVaultError('invalid_operation', 400, 'Password is invalid');
       const id = randomUUID();
-      const sites = input.url ? [new URL(input.url).hostname] : [];
+      const sites: string[] = [];
       const item: VaultItemPlaintext = {
         type: 'login', name: title, username: input.username, password,
         uris: input.url ? [{ uri: input.url }] : undefined, notes: input.notes, folder: input.folder,
         tags: Array.isArray(input.tags) ? input.tags.map(String).filter(Boolean).slice(0, 50) : undefined,
         agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites, expiresAt: null, askFirst: false, allowServerAgents: false },
       };
-      // A web URL makes this a website login, the same shape vault/set_credential website writes, so
-      // vault/list and vault/autofill can use it. Only the creating agent is on its allow-list, and
-      // the policy says so: autofill for the creator on this host.
+      // A web URL makes this a website login. The item AI-access level is the only
+      // policy gate; the saved URL still binds autofill to the login's own site.
       const websiteAccountId = this.websiteAccountIdFor(input.url, id);
       if (websiteAccountId) {
-        item.agentPolicy = { ...item.agentPolicy!, level: 'autofill' };
+        item.agentPolicy = { ...item.agentPolicy!, level: 'autofill', agents: [], sites: [] };
         item.integration = {
           integrationId: 'website',
           accountId:     websiteAccountId,
-          properties:    this.websiteLoginProperties(item, input.claims.agent_id),
+          properties:    this.websiteLoginProperties(item),
         };
       }
       const encrypted = await this.host.sealItem(JSON.stringify(item), keys.userKey, { itemId: id, ownerId: keys.userId });

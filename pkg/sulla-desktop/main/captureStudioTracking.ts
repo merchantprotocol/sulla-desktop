@@ -19,8 +19,6 @@ import { exec } from 'child_process';
 import { ipcMain, screen } from 'electron';
 import { getCaptureStudioContents } from '@pkg/main/captureStudioRpc';
 
-import { CredentialFilledBrowserSurfaces } from './browserTabs/CredentialFilledBrowserSurfaces';
-
 /**
  * Get the currently focused window's app name, title, and bounds (macOS).
  */
@@ -76,24 +74,17 @@ class CaptureStudioTracking {
 
   constructor(
     private readonly platform: NodeJS.Platform,
-    private readonly surfaces = new CredentialFilledBrowserSurfaces(),
   ) {}
 
   start(): void {
     if (this.focusPollInterval) return;
 
     const interval = setInterval(async() => {
-      const revision = this.surfaces.beginRead();
-      const info = await getFocusedWindowInfo(this.platform, revision !== null);
+      const info = await getFocusedWindowInfo(this.platform, true);
       if (this.focusPollInterval !== interval) return;
 
-      const showTitle = this.surfaces.canPublish(revision);
-      const title = showTitle ? info.title : 'Protected window';
+      const title = info.title;
       if (!info.app) {
-        if (!showTitle) {
-          this.lastFocusedApp = '';
-          this.lastFocusedTitle = '';
-        }
         return;
       }
       if (info.app !== this.lastFocusedApp || title !== this.lastFocusedTitle) {

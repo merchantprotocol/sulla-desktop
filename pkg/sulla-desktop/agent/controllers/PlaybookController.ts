@@ -5,7 +5,6 @@
 
 import { workflowTerminalResult } from '../services/WorkflowTerminalResult';
 import { AgentJobLivenessPolicy } from '../services/AgentJobLivenessPolicy';
-import { WebsiteMetadataContextIssuer } from '../services/WebsiteMetadataContextIssuer';
 import { SubAgentToolHold } from '../services/SubAgentToolHold';
 /**
  * PlaybookController — workflow/playbook orchestration extracted from Graph.ts.
@@ -248,7 +247,7 @@ export class PlaybookController<TState = any> {
   }
 
   constructor(graph: PlaybookGraphInterface<TState>, private readonly agentJobLivenessPolicy = new AgentJobLivenessPolicy(),
-    private readonly humanInput = new WorkflowHumanInputRequester(), private readonly websiteContexts = new WebsiteMetadataContextIssuer()) {
+    private readonly humanInput = new WorkflowHumanInputRequester()) {
     this.graph = graph;
   }
 
@@ -1591,7 +1590,7 @@ export class PlaybookController<TState = any> {
             throwIfAborted(signal);
             const toolActionId = randomUUID();
             RunActivity.recordActionForMetadata((state as any).metadata, 'tool_start', step.toolName, toolActionId);
-            const toolResult = await this.websiteContexts.invokeTool(tool, step.params, state as unknown as BaseThreadState, signal).finally(() => {
+            const toolResult = await tool.invoke(step.params, state as unknown as BaseThreadState).finally(() => {
               RunActivity.recordActionForMetadata((state as any).metadata, 'tool_end', step.toolName, toolActionId);
             });
 

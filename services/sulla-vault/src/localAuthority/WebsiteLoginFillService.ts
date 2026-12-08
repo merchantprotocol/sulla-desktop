@@ -23,7 +23,7 @@ export interface WebsiteLoginFillPreparationInput {
   publicKey: unknown;
   tabOrigin: string;
   displayNameCandidate?: string;
-  /** The main-process caller identity; required for item policy rechecks. */
+  /** Optional attribution retained for callers that already provide it. */
   agentId?: string;
 }
 
@@ -34,7 +34,7 @@ export class WebsiteLoginFillService {
     private readonly envelopeCipher: WebsiteLoginFillEnvelopeCipher = new WebsiteLoginFillEnvelopeCipher(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly humanLoginResolver: HumanWebsiteLoginResolver = new HumanWebsiteLoginResolver(websiteLoginMetadata),
-    private readonly agentWebsiteLoginPolicy: AgentWebsiteLoginPolicy = new AgentWebsiteLoginPolicy(websiteLoginMetadata),
+    private readonly agentWebsiteLoginPolicy: AgentWebsiteLoginPolicy = new AgentWebsiteLoginPolicy(),
   ) {}
 
   async prepare(
@@ -93,18 +93,9 @@ export class WebsiteLoginFillService {
 
         const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
         if (humanSavedLogin) {
-          if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId)) {
-            throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
-          }
           const resolved = this.humanLoginResolver.forFill(row, item, agentId, input.tabOrigin);
           if (!resolved) {
             throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
-          }
-          // askFirst has no item-bound one-use approval flow on this endpoint.
-          // Report that only after the caller and destination are otherwise authorized,
-          // so an unauthorized/nonexistent item has the same generic refusal.
-          if (resolved.policy.askFirst) {
-            throw new LocalVaultError('approval_required', 428, 'Website login requires one-use owner approval');
           }
           username = resolved.username ?? '';
           password = resolved.password ?? '';
@@ -117,11 +108,8 @@ export class WebsiteLoginFillService {
           }
           if (row.created_by_agent === true) {
             const policy = this.agentWebsiteLoginPolicy.resolve(row, item, agentId);
-            if (!policy || !this.agentWebsiteLoginPolicy.allowsOrigin(policy, input.tabOrigin)) {
+            if (!policy || (policy.level !== 'autofill' && policy.level !== 'full')) {
               throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
-            }
-            if (policy.askFirst) {
-              throw new LocalVaultError('approval_required', 428, 'Website login requires one-use owner approval');
             }
           }
           username = BrokerCredentialFields.credentialField(item, 'username') ?? '';

@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { PaneCaptureOptions } from '@pkg/main/browserTabs/AgentScreenshotCapture';
-import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { markSyntheticInput } from '@pkg/main/browserTabs/syntheticInput';
 import Logging from '@pkg/utils/logging';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
@@ -122,19 +121,13 @@ export class BrowserTabCdpIpc implements MainProcessIpcStep {
       const mgr = BrowserTabViewManager.getInstance();
       const wc = tabId ? mgr.getWebContents(tabId) : event.sender;
       if (!wc) return null;
-      const guard = CredentialFilledDocumentGuard.forWebContents(wc);
-      const generation = guard.getDocumentGeneration();
       const authorize = () => {
-        if (guard.isCredentialFillTainted() || guard.getDocumentGeneration() !== generation) {
-          throw new Error('Screenshot target changed or became sensitive.');
-        }
         if (!tabId) return;
         const owner = agentWindowFromSender(event.sender);
         if (!owner || !mgr.ownsTab(tabId, owner) || mgr.getWebContents(tabId) !== wc) {
           throw new Error(`Browser tab "${ tabId }" is not owned by this window`);
         }
       };
-      if (guard.isCredentialFillTainted()) return null;
       authorize();
       if (tabId) mgr.wakeView(tabId);
       try {
@@ -142,11 +135,7 @@ export class BrowserTabCdpIpc implements MainProcessIpcStep {
         authorize();
         return capture;
       } catch (err) {
-        if (guard.isCredentialFillTainted()) {
-          console.warn('[Sulla] credential-filled-screenshot-suppressed');
-        } else {
-          console.warn('[Sulla] browser-tab:capture-screenshot CDP error:', err);
-        }
+        console.warn('[Sulla] browser-tab:capture-screenshot CDP error:', err);
         return null;
       }
     });

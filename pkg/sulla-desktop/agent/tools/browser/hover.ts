@@ -7,7 +7,6 @@ import { BaseTool, ToolResponse } from '../base';
 import { LIVE_VIEW_NOTE, saveScreenshot } from './screenshot_store';
 import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
-import { CREDENTIAL_SCREENSHOT_REFUSAL } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 /**
@@ -25,9 +24,6 @@ export class MoveMouseWorker extends BaseTool {
     const { x, y } = input;
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
     if (!isBridgeResolved(result)) return result;
-    const isTainted = () => result.bridge.isCredentialFillTainted();
-    const refusal = (): ToolResponse => ({ successBoolean: false, responseString: CREDENTIAL_SCREENSHOT_REFUSAL });
-    if (isTainted()) return refusal();
 
 
     try {
@@ -60,16 +56,13 @@ export class MoveMouseWorker extends BaseTool {
         responseString: `[${ result.assetId }] Hovered at (${ x }, ${ y }) on ${ title } (${ url })`,
       };
       if (screenshot) {
-        if (isTainted()) return refusal();
-        const ref = await saveScreenshot(screenshot, isTainted);
-        if (isTainted()) return refusal();
+        const ref = await saveScreenshot(screenshot);
         responseObj.screenshot = ref;
         responseObj.responseString += ` — screenshot at ${ ref.path } (${ ref.width }×${ ref.height }, ${ ref.bytes } bytes). Use Read on that path to inspect visually.`;
         if (ref.liveHumanView) responseObj.responseString += ` ${ LIVE_VIEW_NOTE }`;
       }
-      return isTainted() ? refusal() : responseObj;
+      return responseObj;
     } catch (err) {
-      if (isTainted()) return refusal();
       return {
         successBoolean: false,
         responseString: `[${ result.assetId }] Move mouse failed: ${ String(err) }`,

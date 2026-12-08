@@ -25,7 +25,6 @@
 
 import { sessionAllowsTool } from './toolSessionPolicy';
 import type { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
-import { WebsiteMetadataContextIssuer } from '@pkg/agent/services/WebsiteMetadataContextIssuer';
 
 import type { ClerkCaller } from '@pkg/agent/integrations/clerk/ClerkClient';
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -87,7 +86,6 @@ export function buildGraphToolHandler(
   getTool: ToolResolver,
   execution: GraphToolExecutionOptions,
   awarenessPolicy: AgentAwarenessPolicy,
-  websiteContexts = new WebsiteMetadataContextIssuer(),
 ) {
   const chatTransport = new ToolSessionChatTransport();
   return async({ tool, args }: { tool: string; args?: Record<string, unknown> }, extra: { signal: AbortSignal }): Promise<GraphToolCallResult> => {
@@ -113,8 +111,7 @@ export function buildGraphToolHandler(
           if (!worker.bindClerkCaller || worker.name !== tool) throw new Error('Clerk worker cannot verify its caller.');
           worker.bindClerkCaller(await execution.resolveClerkCaller(tool, signal));
         } else {
-          worker.executionContext = execution.executionContext ??
-            await websiteContexts.issueForTool(worker.name ?? tool, args, execution.state.metadata, signal);
+          worker.executionContext = execution.executionContext;
         }
         chatTransport.attach(worker, execution.state);
         const runtime = execution.executionContext
