@@ -72,7 +72,7 @@ export interface BrokerExecuteRequest {
   bodyEncoding?: 'base64';
   injections:    BrokerInjection[];
   approvalId?:   string;
-  /** Dedicated Clerk guard metadata, never forwarded to Clerk. */
+  /** Optional Clerk environment/request budget plus legacy owner-tap metadata; never forwarded upstream. */
   clerk?:        {
     environment?: unknown;
     confirm?: unknown;

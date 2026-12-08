@@ -74,7 +74,6 @@ export class BrokerRequestPreparer {
     if (!/^[a-z][a-z0-9_.:-]{1,79}$/i.test(input.operation)) {
       throw new LocalVaultError('invalid_operation', 400, 'Broker operation is invalid');
     }
-    if (input.ref.integrationId === 'clerk') throw new LocalVaultError('policy_denied', 403, 'Use the guarded Clerk integration.');
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
     if (input.claims.sub !== keys.userId) throw new LocalVaultError('invalid_caller_identity', 403, 'Broker principal is not unlocked');
@@ -118,7 +117,6 @@ export class BrokerRequestPreparer {
       ))
       : await this.host.openItemText(encryptedItem, keys.userKey, { itemId: item.id, ownerId: item.collection_id ?? item.owner_user_id ?? keys.userId });
     const plaintext = JSON.parse(plaintextText) as VaultItemPlaintext;
-    if (plaintext.integration?.integrationId === 'clerk') throw new LocalVaultError('policy_denied', 403, 'Use the guarded Clerk integration.');
     const itemPolicy = item.agent_policy ?? plaintext.agentPolicy;
     if (input.operation === 'item.http') {
       const checked = timeline
@@ -142,7 +140,7 @@ export class BrokerRequestPreparer {
       const decision = timeline ? timeline.measureSync('policyMs', decide) : decide();
       if (!decision.allowed) throw new LocalVaultError('policy_denied', 403, decision.reason ?? 'Credential policy denied the operation');
       const digest = LocalAuthorityCrypto.operationDigest(input);
-      if (itemPolicy.askFirst) {
+      if (itemPolicy.askFirst && plaintext.integration?.integrationId !== 'clerk') {
         const approval = input.approvalId ? this.host.approvals.get(input.approvalId) : undefined;
         if (!approval || approval.expiresAt <= Date.now() || approval.digest !== digest) {
           if (input.approvalId) this.host.approvals.delete(input.approvalId);
@@ -216,7 +214,7 @@ export class BrokerRequestPreparer {
     }
 
     const digest = LocalAuthorityCrypto.operationDigest(input);
-    if ((item.agent_policy ?? plaintext.agentPolicy).askFirst) {
+    if (plaintext.integration?.integrationId !== 'clerk' && (item.agent_policy ?? plaintext.agentPolicy).askFirst) {
       const approval = input.approvalId ? this.host.approvals.get(input.approvalId) : undefined;
       if (!approval || approval.expiresAt <= Date.now() || approval.digest !== digest) {
         if (input.approvalId) this.host.approvals.delete(input.approvalId);

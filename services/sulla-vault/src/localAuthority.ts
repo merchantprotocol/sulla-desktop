@@ -95,7 +95,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   private readonly cacheChallenges!: LocalAuthorityVaultSecrets['cacheChallenges'];
   private readonly challengeRate!: LocalAuthorityVaultSecrets['challengeRate'];
   private readonly pendingApprovals!: LocalAuthorityVaultSecrets['pendingApprovals'];
-  private readonly pendingClerkApprovals!: LocalAuthorityVaultSecrets['pendingClerkApprovals'];
   private readonly pendingVaultEnrollments!: LocalAuthorityVaultSecrets['pendingVaultEnrollments'];
   private readonly approvals!: LocalAuthorityVaultSecrets['approvals'];
   private readonly humanSessions!: LocalAuthorityVaultSecrets['humanSessions'];
@@ -166,7 +165,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
     this.cacheChallenges = new ProfileScopedMap(profileId);
     this.challengeRate = new ProfileScopedMap(profileId);
     this.pendingApprovals = new ProfileScopedMap(profileId);
-    this.pendingClerkApprovals = new ProfileScopedMap(profileId);
     this.pendingVaultEnrollments = new ProfileScopedMap(profileId);
     this.approvals = new ProfileScopedMap(profileId);
     this.humanSessions = new ProfileScopedMap(profileId);
@@ -223,7 +221,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
     this.cacheChallenges.clear();
     this.challengeRate.clear();
     this.pendingApprovals.clear();
-    this.pendingClerkApprovals.clear();
     this.approvals.clear();
     this.humanSessions.clear();
     this.oauthRefreshQueues.clear();
