@@ -5,12 +5,13 @@
 
 import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
+import type { DecisionAnswerOrigin, DecisionAnswerOriginOptions } from '../repositories/DecisionAnswerOriginPolicy';
 import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
 import { DecisionAnswererLabel } from './DecisionAnswererLabel';
 import { DecisionAnswerDelivery } from './DecisionAnswerDelivery';
 
 export interface LateAnswerConversationRepository {
-  find(conversationId: string): Promise<{ id: string } | null>;
+  find(recordOrConversationId: DecisionRecord | string, options?: DecisionAnswerOriginOptions): Promise<DecisionAnswerOrigin | null>;
 }
 
 export interface LateAnswerMessageSender {
@@ -22,9 +23,10 @@ export interface LateAnswerJobMessageSender {
 }
 
 interface LateAnswerDecisionRepository {
-  queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string, options?: { retainOnly?: boolean }): Promise<DecisionRecord | undefined>;
+  queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
+    options?: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null }): Promise<DecisionRecord | undefined>;
   findById(id: string): Promise<DecisionRecord | undefined>;
-  taskForThread?(threadId: string): Promise<AgentJobTaskTarget | null>;
+  taskForThread?(threadId: string, expected?: { jobId: string; taskIndex: number }): Promise<AgentJobTaskTarget | null>;
   markQuestionAnswerUnavailable?(id: string, attempt?: string, conversationId?: string): Promise<boolean | void>;
   markQuestionAnswerDelivered?(id: string): Promise<boolean>;
   recordJobAnswer?(record: DecisionRecord, answers: { question: string; selected: string[] }[]): Promise<DecisionRecord | undefined>;
@@ -59,24 +61,28 @@ export class LateDecisionAnswerHandler {
     const actor = record.answeredBy ?? { kind: 'human' as const };
     const answerText = answers.map(answer => `${ answer.question }: ${ answer.selected.join(', ') }`).join('; ');
     const envelope = `[Decision answered by ${ this.answererLabels.label(actor) ?? 'agent' }]\n${ record.title }\n${ answerText }`;
-    const asker = await this.decisions.taskForThread?.(record.conversationId);
+    const askerJobId = record.payload?.askerJobId;
+    const askerTaskIndex = Number(record.payload?.askerTaskIndex);
+    const expectedAsker = typeof askerJobId === 'string' && askerJobId.trim() && Number.isSafeInteger(askerTaskIndex) && askerTaskIndex >= 0
+      ? { jobId: askerJobId, taskIndex: askerTaskIndex } : undefined;
+    const asker = await this.decisions.taskForThread?.(record.conversationId, expectedAsker);
     const jobId = record.payload?.askerJobId ?? asker?.jobId;
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
-    const conversation = await this.conversations.find(record.conversationId);
-    if (!conversation) {
-      return { settled: true, conversationId: record.conversationId, late: true, closed: true, reason: 'The original chat is no longer available. Your request is still here; dismiss it when you no longer need it.' };
+    const taskCannotReceive = !asker || asker.jobId !== jobId
+      || (Number.isInteger(taskIndex) && asker.taskIndex !== taskIndex)
+      || !this.taskStatusPolicy.admitsOrdinaryHumanInput(asker.jobStatus, asker.taskStatus);
+    const retainOnly = actor.kind === 'human' && Boolean(jobId) && taskCannotReceive;
+    const origin = await this.conversations.find(record, {
+      actorKind: actor.kind,
+      allowHiddenPlaceholder: this.mayRetainHiddenPlaceholder(record, actor, retainOnly),
+    });
+    if (!origin) {
+      return { settled: false, conversationId: record.conversationId, late: true, reason: 'The original chat is no longer available. The question was not closed.' };
     }
-    if (actor.kind === 'human') {
-      const askerJobId = jobId || asker?.jobId;
-      const expectedTaskIndex = Number.isInteger(taskIndex) ? taskIndex : asker?.taskIndex;
-      const retainOnly = Boolean(askerJobId) && (!asker || asker.jobId !== askerJobId
-        || (Number.isInteger(expectedTaskIndex) && asker.taskIndex !== expectedTaskIndex)
-        || !this.taskStatusPolicy.admitsOrdinaryHumanInput(asker.jobStatus, asker.taskStatus));
-      return this.handleHumanChatAnswer(record, answers, retainOnly);
-    }
+    if (actor.kind === 'human') return this.handleHumanChatAnswer(record, answers, retainOnly, origin);
     if (jobId && Number.isInteger(taskIndex) && taskIndex >= 0) return this.handleJobAnswer(record, answers, envelope, jobId, taskIndex, asker);
     const body = envelope;
-    const queued = await this.decisions.queueLateAnswer(record, answers, body);
+    const queued = await this.decisions.queueLateAnswer(record, answers, body, { originHeaderId: origin.id, originAgentId: origin.agentId });
     if (!queued) {
       const existing = await this.decisions.findById(record.id);
       if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, actor, answers)) return { settled: true, conversationId: record.conversationId, late: true, reason: existing.answerDelivery === 'unavailable' ? 'The answer is recorded, but its original asker is no longer available.' : 'Answer queued in the original chat.' };
@@ -87,9 +93,12 @@ export class LateDecisionAnswerHandler {
     return { settled: true, conversationId: record.conversationId, late: true, reason: 'Answer queued in the original chat.' };
   }
 
-  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>, retainOnly: boolean): Promise<LateAnswerReceipt> {
+  private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>, retainOnly: boolean,
+    origin: DecisionAnswerOrigin): Promise<LateAnswerReceipt> {
     const message = this.humanMessage(record, answers);
-    const saved = await this.decisions.queueLateAnswer(record, answers, message, { retainOnly });
+    const saved = await this.decisions.queueLateAnswer(record, answers, message, {
+      retainOnly, originHeaderId: origin.id, originAgentId: origin.agentId,
+    });
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
@@ -114,6 +123,20 @@ export class LateDecisionAnswerHandler {
     return this.sender.send(record.channel, {
       type: 'decision_answer_queued', id: DecisionAnswerDelivery.messageId(record.id), data: { decisionId: record.id },
     }).catch(() => false);
+  }
+
+  private mayRetainHiddenPlaceholder(record: DecisionRecord, actor: NonNullable<DecisionRecord['answeredBy']>, retainOnly: boolean): boolean {
+    if (!retainOnly || actor.kind !== 'human') return false;
+    const askerJobId = record.payload?.askerJobId;
+    const taskIndex = record.payload?.askerTaskIndex;
+    if (typeof askerJobId !== 'string' || !askerJobId.trim()) return false;
+    if (typeof taskIndex !== 'string' && typeof taskIndex !== 'number') return false;
+    const askerTaskIndex = Number(taskIndex);
+    if (!Number.isSafeInteger(askerTaskIndex) || askerTaskIndex < 0) return false;
+    const requestedBy = record.requestedBy;
+    if (requestedBy?.jobId && requestedBy.jobId !== askerJobId) return false;
+    if (requestedBy?.taskIndex !== undefined && requestedBy.taskIndex !== askerTaskIndex) return false;
+    return true;
   }
 
   private humanMessage(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>): string {

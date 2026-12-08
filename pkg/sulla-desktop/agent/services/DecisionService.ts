@@ -96,7 +96,7 @@ export class DecisionService {
     this.cardBackfill = new DecisionCardBackfill(repositories.cardBackfillStore ?? outbox, this.cardComposer, this.cardTargets);
     this.lateAnswerHandler = lateAnswerHandler ?? new LateDecisionAnswerHandler(
       this.pendingDecisions,
-      { find: conversationId => this.pendingDecisions.findConversation(conversationId) },
+      { find: (record, options) => this.pendingDecisions.findConversation(record, options) },
       new LazyLateAnswerMessageSender(() => getWebSocketClientService()),
     );
     this.escalation = repositories.escalation ?? new DecisionEscalationService({
