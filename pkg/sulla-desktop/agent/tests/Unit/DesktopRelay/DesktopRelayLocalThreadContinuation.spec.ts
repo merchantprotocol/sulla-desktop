@@ -102,17 +102,21 @@ class RelayContinuationFixture {
     await this.db.query('INSERT INTO conversation_history (id, thread_id, channel_id) VALUES ($1, $1, $2)', [threadId, channelId]);
   }
 
-  async sendFromMobile(threadId: string, messageId: string, reply: unknown[], response: unknown[]): Promise<void> {
-    await this.handlers.handleRemoteCommand({
+  async sendFromMobile(threadId: string, messageId: string): Promise<void> {
+    await this.handlers.handleChat({
       type: 'chat', conversationId: threadId, userMessageId: messageId,
       messages: [{ role: 'user', content: 'Continue this desktop thread from Mobile.' }],
-    }, frame => reply.push(frame), frame => response.push(frame));
+    });
   }
 
-  async replyFromAgent(threadId: string): Promise<void> {
+  sentFrames(): unknown[] {
+    return this.transport.send.mock.calls.map(([frame]) => frame);
+  }
+
+  async replyFromAgent(threadId: string, runId = 'mobile-message-1', outcome = 'accepted'): Promise<void> {
     await this.agentMessage?.({ type: 'assistant_message', data: { kind: 'streaming', thread_id: threadId, content: 'The agent resumed this thread.' } });
     await this.agentMessage?.({ type: 'transfer_data', data: { content: 'graph_execution_complete', thread_id: threadId } });
-    await this.agentMessage?.({ type: 'relay_dispatch_complete', data: { thread_id: threadId, outcome: 'accepted' } });
+    await this.agentMessage?.({ type: 'relay_dispatch_complete', data: { thread_id: threadId, relayRunId: runId, outcome } });
   }
 
   async close(): Promise<void> {
@@ -137,11 +141,8 @@ describe('Desktop relay continuation of existing local chat threads', () => {
     const threadId = 'thread_desktop_mobile';
     const messageId = 'mobile-message-1';
     await fixture.seedDesktopThread(threadId, 'sulla-desktop');
-    const replies: unknown[] = [];
-    const responses: unknown[] = [];
-
-    await fixture.sendFromMobile(threadId, messageId, replies, responses);
-    expect(responses).toContainEqual({
+    await fixture.sendFromMobile(threadId, messageId);
+    expect(fixture.sentFrames()).toContainEqual({
       type: 'ack', userMessageId: messageId, clientRunId: messageId,
       conversationId: threadId, deviceId: 'desktop-device-a',
     });
@@ -155,7 +156,7 @@ describe('Desktop relay continuation of existing local chat threads', () => {
     }));
 
     await fixture.replyFromAgent(threadId);
-    expect(replies).toEqual(expect.arrayContaining([
+    expect(fixture.sentFrames()).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: 'chunk', delta: 'The agent resumed this thread.' }),
       expect.objectContaining({ type: 'message', content: 'The agent resumed this thread.' }),
       expect.objectContaining({ type: 'done', content: 'The agent resumed this thread.', outcome: 'completed' }),
@@ -164,9 +165,8 @@ describe('Desktop relay continuation of existing local chat threads', () => {
     const stored = await fixture.db.query('SELECT id, content FROM claude_messages WHERE id = $1', [messageId]);
     expect(stored.rows).toEqual([{ id: messageId, content: 'Continue this desktop thread from Mobile.' }]);
 
-    const duplicateResponses: unknown[] = [];
-    await fixture.sendFromMobile(threadId, messageId, [], duplicateResponses);
-    expect(duplicateResponses).toContainEqual(expect.objectContaining({ type: 'ack', duplicate: true, userMessageId: messageId }));
+    await fixture.sendFromMobile(threadId, messageId);
+    expect(fixture.sentFrames()).toContainEqual(expect.objectContaining({ type: 'ack', duplicate: true, userMessageId: messageId }));
     expect(fixture.agentChannel.send).toHaveBeenCalledTimes(1);
   });
 
@@ -176,13 +176,59 @@ describe('Desktop relay continuation of existing local chat threads', () => {
   ])('accepts %s from Mobile', async(_description, threadId, channelId) => {
     // risk: irreversible side effects — legitimate agent threads must remain addressable from the paired Mobile sender.
     await fixture.seedDesktopThread(threadId, channelId);
-    const responses: unknown[] = [];
+    await fixture.sendFromMobile(threadId, 'mobile-message-2');
 
-    await fixture.sendFromMobile(threadId, 'mobile-message-2', [], responses);
-
-    expect(responses).toContainEqual(expect.objectContaining({ type: 'ack', conversationId: threadId }));
+    expect(fixture.sentFrames()).toContainEqual(expect.objectContaining({ type: 'ack', conversationId: threadId }));
     expect(fixture.agentChannel.send).toHaveBeenCalledWith('mobile-relay', expect.objectContaining({
       type: 'user_message', data: expect.objectContaining({ threadId }),
+    }));
+  });
+
+  it('queues a mobile continuation until the current run settles instead of returning thread_busy', async() => {
+    // risk: data loss — a cancel/replacement race must keep the new mobile turn until the running graph finishes.
+    const threadId = 'thread_midrun_mobile';
+    const priorRunId = 'mobile-message-running';
+    const nextMessageId = 'mobile-message-queued';
+    fixture.bridge.ensureBridged();
+    fixture.outbox.registerRun(threadId, priorRunId);
+    fixture.outbox.beginRun(threadId);
+    fixture.handlers.handleCancel({ type: 'cancel', conversationId: threadId, clientRunId: priorRunId });
+    expect(fixture.agentChannel.send).toHaveBeenCalledWith('mobile-relay', expect.objectContaining({
+      type: 'stop_run', data: expect.objectContaining({ threadId, relayRunId: priorRunId }),
+    }));
+
+    let markWaiting!: () => void;
+    const waitingForIdle = new Promise<void>(resolve => { markWaiting = resolve });
+    const waitForIdle = fixture.outbox.waitForIdle.bind(fixture.outbox);
+    vi.spyOn(fixture.outbox, 'waitForIdle').mockImplementation(thread => {
+      markWaiting();
+      return waitForIdle(thread);
+    });
+
+    const pending = fixture.sendFromMobile(threadId, nextMessageId);
+    await waitingForIdle;
+
+    expect(fixture.sentFrames()).toEqual([]);
+    expect(fixture.agentChannel.send).not.toHaveBeenCalledWith('mobile-relay', expect.objectContaining({
+      type: 'user_message', data: expect.objectContaining({ threadId, relayRunId: nextMessageId }),
+    }));
+
+    await fixture.replyFromAgent(threadId, priorRunId, 'stopped');
+    await pending;
+
+    expect(fixture.sentFrames()).toContainEqual(expect.objectContaining({
+      type: 'ack', userMessageId: nextMessageId, clientRunId: nextMessageId, conversationId: threadId,
+    }));
+    expect(fixture.agentChannel.send).toHaveBeenCalledWith('mobile-relay', expect.objectContaining({
+      type: 'user_message',
+      data: expect.objectContaining({ threadId, relayRunId: nextMessageId }),
+    }));
+    expect(fixture.sentFrames()).not.toContainEqual(expect.objectContaining({ type: 'error', reason: 'thread_busy' }));
+
+    await fixture.replyFromAgent(threadId, nextMessageId);
+    expect(fixture.sentFrames()).toContainEqual(expect.objectContaining({
+      type: 'done', userMessageId: nextMessageId, clientRunId: nextMessageId,
+      content: 'The agent resumed this thread.', outcome: 'completed',
     }));
   });
 });
