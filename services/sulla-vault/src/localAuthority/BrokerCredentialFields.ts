@@ -165,12 +165,6 @@ export class BrokerCredentialFields {
 
   }
 
-  /** Clerk keys may be embedded in otherwise ordinary labels or returned text. */
-  static redactClerkKeys(value: string, secrets: string[]): string {
-    const masked = value.replace(/(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9+/_=-]+/gi, '[REDACTED]');
-    return BrokerCredentialFields.redactText(masked, secrets);
-  }
-
   static redactText(value: string, secrets: string[]): string {
     return BrokerCredentialFields.redactWithVariants(value, BrokerCredentialFields.credentialVariants(secrets));
   }

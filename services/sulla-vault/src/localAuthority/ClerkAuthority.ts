@@ -6,10 +6,8 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { AgentPolicyGate } from './AgentPolicyGate.js';
-import { ClerkEndpointBlocklist } from './ClerkEndpointBlocklist.js';
 import { ClerkKeyFormat } from './ClerkKeyFormat.js';
 import { ClerkRetryPolicy } from './ClerkRetryPolicy.js';
-import { ClerkOperationApproval } from './ClerkOperationApproval.js';
 import { ClerkSettingsVerifier } from './ClerkSettingsVerifier.js';
 import { LocalVaultError } from './LocalVaultError.js';
 
@@ -20,8 +18,7 @@ import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
 const ORIGIN = 'https://api.clerk.com';
 const ACCOUNT = 'default';
-const ENVIRONMENTS = ['staging', 'production'] as const;
-type Environment = typeof ENVIRONMENTS[number];
+type Environment = 'staging' | 'production';
 const SECRET = /^sk_(test|live)_[A-Za-z0-9_-]+$/;
 // Allow canonical Clerk Backend API segments only. Encoded slashes, dot segments,
 // duplicate separators, fragments, and matrix parameters cannot reach upstream.
@@ -45,21 +42,16 @@ function object(data: unknown): Record<string, unknown> {
 
 /** The only vault egress for saved Clerk credentials, shared by named tools and both proxy paths. */
 export class ClerkAuthority {
-  private readonly approval: ClerkOperationApproval;
   private readonly retryPolicy: ClerkRetryPolicy;
   private readonly keyFormat = new ClerkKeyFormat();
-  private readonly endpointBlocklist: ClerkEndpointBlocklist;
   private readonly settings: ClerkSettingsVerifier;
 
   constructor(
     private readonly host: LocalAuthorityHost,
     private readonly wait: (ms: number, signal?: AbortSignal) => Promise<unknown> = (ms, signal) => sleep(ms, undefined, { signal }),
     private readonly now: () => number = Date.now,
-    endpointBlocklist = new ClerkEndpointBlocklist(),
   ) {
-    this.approval = new ClerkOperationApproval(host, now);
     this.retryPolicy = new ClerkRetryPolicy(this.now);
-    this.endpointBlocklist = endpointBlocklist;
     this.settings = new ClerkSettingsVerifier(
       { sendWithRetry: (...args) => this.sendWithRetry(...args) }, this.retryPolicy, this.keyFormat, this.now,
     );
@@ -71,29 +63,14 @@ export class ClerkAuthority {
   async execute(input: BrokerExecuteRequest, signal?: AbortSignal): Promise<BrokerExecuteResponse> {
     if (!input || typeof input !== 'object' || Array.isArray(input) ||
         Object.keys(input).some(key => !REQUEST_FIELDS.includes(key)) ||
-        !input.clerk || typeof input.clerk !== 'object' || Array.isArray(input.clerk) ||
-        Object.keys(input.clerk).some(key => !CLERK_FIELDS.includes(key))) {
+        (input.clerk !== undefined && (typeof input.clerk !== 'object' || input.clerk === null || Array.isArray(input.clerk) ||
+          Object.keys(input.clerk).some(key => !CLERK_FIELDS.includes(key))))) {
       invalid('The Clerk request envelope contains unsupported or conflicting fields.');
     }
-    if (input.clerk.confirm !== undefined && typeof input.clerk.confirm !== 'boolean') invalid('Clerk confirm must be a JSON boolean.');
-    if (input.clerk.operationId !== undefined &&
-        (typeof input.clerk.operationId !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.clerk.operationId))) {
-      invalid('Clerk operationId must be the opaque ID returned with approval_pending.');
-    }
-    if (input.clerk.action !== undefined &&
-        (typeof input.clerk.action !== 'string' || !/^clerk_[A-Za-z0-9_]{1,80}$/.test(input.clerk.action))) {
-      invalid('Clerk action must name a registered Clerk tool.');
-    }
-    if (input.clerk.binding !== undefined &&
-        (!input.clerk.binding || typeof input.clerk.binding !== 'object' || Array.isArray(input.clerk.binding) ||
-          Object.keys(input.clerk.binding).some(key => !['taskIndex', 'generation'].includes(key)) ||
-          !Number.isSafeInteger(input.clerk.binding.taskIndex) || input.clerk.binding.taskIndex < 0 ||
-          typeof input.clerk.binding.generation !== 'string' || !/^[A-Za-z0-9_.:-]{1,256}$/.test(input.clerk.binding.generation))) {
-      invalid('Clerk session binding is invalid.');
-    }
-    const scope = input.claims.credential_scope;
-    if (input.ref.integrationId !== 'clerk' || input.ref.accountId !== ACCOUNT || scope?.integration_id !== 'clerk' ||
-        scope.account_id !== ACCOUNT || input.injections.length || Object.keys(input.headers ?? {}).length ||
+    // The old owner-tap metadata is tolerated for callers upgrading alongside Desktop, but it
+    // no longer participates in authorization or request handling.
+    if (input.ref.integrationId !== 'clerk' || input.ref.accountId !== ACCOUNT ||
+        input.injections.length || Object.keys(input.headers ?? {}).length ||
         input.bodyEncoding || (input.responseType !== undefined && input.responseType !== 'json')) {
       invalid('The Clerk request must use its saved integration account and standard JSON transport.');
     }
@@ -105,12 +82,9 @@ export class ClerkAuthority {
     const url = this.target(input.url);
     if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) invalid('Unsupported Clerk HTTP method.');
     if ([...url.searchParams.keys(), ...Object.keys(object(input.body))].some(key => OVERRIDE.test(key))) invalid('HTTP method override is not supported.');
-    if (method === 'POST' && this.isInvitationCreate(url.pathname) &&
-        ([...url.searchParams.keys()].some(key => key.toLowerCase() === 'ignore_existing') ||
-          Object.keys(object(input.body)).some(key => key.toLowerCase() === 'ignore_existing'))) {
-      invalid('Clerk invitation creation does not allow ignore_existing; duplicate invitations must be rejected.');
-    }
-    const { destructive, wireBody } = this.approval.validateWrite(input, url);
+    const wireBody = method === 'POST' && input.body === undefined &&
+      (/^\/v1\/organizations\/[^/]+\/invitations\/[^/]+\/revoke$/.test(url.pathname) ||
+        /^\/v1\/sessions\/[^/]+\/revoke$/.test(url.pathname)) ? {} : input.body;
     const vault = this.host.requireKeys();
     const generation = this.host.generation;
     if (vault.userId !== input.claims.sub) throw new LocalVaultError('invalid_caller_identity', 403, 'Broker principal is not unlocked');
@@ -118,19 +92,6 @@ export class ClerkAuthority {
     if (requestSignal.aborted) throw this.interruption(signal);
     const production = environment === 'production' || credential.secret.startsWith('sk_live_');
     const productionWrite = production && method !== 'GET';
-    if (productionWrite || credential.askFirst || input.approvalId || input.clerk.operationId) {
-      this.approval.requireApproval(input, credential.item, {
-        selectedEnvironment: environment,
-        effectiveEnvironment: production ? 'production' : 'staging',
-        instanceId: credential.instanceId,
-        method,
-        path: url.pathname,
-        requesterAgentId: input.claims.agent_id,
-        jobId: input.claims.job_id ?? null,
-        threadId: input.claims.thread_id ?? null,
-        action: input.clerk.action ?? 'clerk_raw_request',
-      }, credential.askFirst, credential.secrets);
-    }
     if (requestSignal.aborted) throw this.interruption(signal);
     let result: BrokerExecuteResponse;
     for (let attempt = 0; ; attempt++) {
@@ -184,16 +145,10 @@ export class ClerkAuthority {
     try { url = new URL(input) } catch { invalid('Clerk requests must target the Backend API.') }
     if (url.origin !== ORIGIN || url.username || url.password || input.includes('#')) invalid('Clerk requests must target the Backend API.');
     const path = input.slice(ORIGIN.length).split(/[?#]/, 1)[0];
-    const refusal = this.endpointBlocklist.refusal(path) ?? this.endpointBlocklist.refusal(url.pathname);
-    if (refusal) invalid(refusal);
     if (!PATH.test(path) || path.split('/').some(part => part === '.' || part === '..') || input.includes('#')) invalid('Clerk path is not canonical.');
     if (/sk_(?:live|test)_/i.test(path)) invalid('Do not put credentials in a Clerk path.');
     if (!path.startsWith('/v1/')) invalid('Clerk requests must target the Backend API.');
     return url;
-  }
-
-  private isInvitationCreate(path: string): boolean {
-    return path === '/v1/invitations' || /^\/v1\/organizations\/[^/]+\/invitations$/.test(path);
   }
 
   private async credential(input: BrokerExecuteRequest, environment: Environment, generation: number) {
@@ -213,21 +168,13 @@ export class ClerkAuthority {
         !/^ins_[A-Za-z0-9]+$/.test(instanceId) ||
         typeof secret !== 'string' || !SECRET.test(secret)) throw disconnected();
     const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
-    if (Array.isArray(agentPolicy?.agents) && agentPolicy.agents.length > 0 && !agentPolicy.agents.includes(input.claims.agent_id)) {
-      const agentId = /^[A-Za-z0-9_.:-]{1,80}$/.test(input.claims.agent_id) ? input.claims.agent_id : 'unknown agent';
-      throw new LocalVaultError(
-        'clerk_agent_not_allowed', 403,
-        `agent ${ agentId } is not allowed to use Clerk; SmokeJockey can allow it in Settings → Clerk`,
-      );
-    }
     const policy = AgentPolicyGate.shared().allows(agentPolicy, {
       agentId: input.claims.agent_id, level: 'autofill', host: 'api.clerk.com', onServer: false,
     });
     if (!policy.allowed) throw new LocalVaultError('policy_denied', 403, 'Vault policy does not allow this Clerk connection.');
     this.host.requireGeneration(generation);
     return {
-      item, secret, instanceId, agentPolicy, askFirst: agentPolicy?.askFirst === true,
-      secrets: ENVIRONMENTS.map(env => properties[`${ env }_secret_key`]).filter(Boolean),
+      item, secret, instanceId,
     };
   }
 
@@ -241,8 +188,7 @@ export class ClerkAuthority {
     if (signal?.aborted) throw new LocalVaultError('invalid_operation', 400, 'Clerk request cancelled. Nothing further was sent.');
     const current = await this.credential(input, environment, generation);
     if (current.item.id !== expected.item.id || current.item.revision !== expected.item.revision ||
-        current.secret !== expected.secret || current.instanceId !== expected.instanceId ||
-        current.askFirst !== expected.askFirst) {
+        current.secret !== expected.secret || current.instanceId !== expected.instanceId) {
       throw new LocalVaultError('invalid_operation', 409, 'Clerk settings changed. Start a new request.');
     }
     if (signal?.aborted) throw new LocalVaultError('invalid_operation', 400, 'Clerk request cancelled. Nothing further was sent.');
@@ -305,10 +251,9 @@ export class ClerkAuthority {
   private requestDeadlineAt(input: BrokerExecuteRequest): number {
     const now = this.now();
     const requested = input.clerk?.deadlineAt;
-    if (typeof requested !== 'number' || !Number.isFinite(requested)) {
-      invalid('Clerk requires a finite absolute request deadline.');
-    }
-    const deadlineAt = Math.min(requested, now + REQUEST_RETRY_BUDGET_MS);
+    const deadlineAt = typeof requested === 'number' && Number.isFinite(requested)
+      ? Math.min(requested, now + REQUEST_RETRY_BUDGET_MS)
+      : now + REQUEST_RETRY_BUDGET_MS;
     if (deadlineAt <= now) throw new LocalVaultError('upstream_timeout', 504, 'Clerk request deadline expired. Nothing further was sent.');
     return deadlineAt;
   }
@@ -316,7 +261,7 @@ export class ClerkAuthority {
   private unknownWriteOutcome(): LocalVaultError {
     return new LocalVaultError(
       'clerk_write_outcome_unknown', 502,
-      'Clerk write outcome is unknown; check the target before retrying; a retry needs a new approval.',
+      'Clerk write outcome is unknown; check the target before retrying.',
     );
   }
 

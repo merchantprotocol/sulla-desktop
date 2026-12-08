@@ -33,16 +33,6 @@ export class BrokerExecutionService {
     if (callerId !== this.host.config.approvalServiceId || !LocalAuthorityCrypto.constantEqual(token, this.host.config.approvalServiceToken)) {
       throw new LocalVaultError('invalid_service_identity', 401, 'Approval service identity is invalid');
     }
-    const clerkPending = this.host.pendingClerkApprovals.get(operationId);
-    if (clerkPending) {
-      this.host.pendingClerkApprovals.delete(operationId);
-      if (clerkPending.expiresAt <= this.now()) throw new LocalVaultError('approval_not_pending', 404, 'Approval request is not pending');
-      const approvalId = randomBytes(32).toString('base64url');
-      // The grant inherits the pending attempt's expiry: approving never extends the original window.
-      const expiresAt = clerkPending.expiresAt;
-      this.host.approvals.set(approvalId, { digest: clerkPending.digest, clerkOperationId: operationId, expiresAt });
-      return { approvalId, expiresAt };
-    }
     const pendingExpiry = this.host.pendingApprovals.get(operationId);
     this.host.pendingApprovals.delete(operationId);
     if (!pendingExpiry || pendingExpiry <= this.now()) throw new LocalVaultError('approval_not_pending', 404, 'Approval request is not pending');
