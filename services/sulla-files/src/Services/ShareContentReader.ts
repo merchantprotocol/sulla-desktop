@@ -6,8 +6,7 @@
 import { basename, posix } from 'node:path';
 
 import { decryptChunk } from '../crypto.js';
-import { parseByteRange, streamFileContent } from '../fileStream.js';
-import { assertUnprotectedFile, isProtectedPath } from '../protectedFiles.js';
+import { FileContentStreamer, parseByteRange } from '../fileStream.js';
 
 import type { Config } from '../config.js';
 import type { ShareLinkRepository, ShareQueryable } from '../Repositories/ShareLinkRepository.js';
@@ -28,12 +27,19 @@ export interface ShareContent { bytes:Buffer; mime:string; name:string }
 
 /** Resolves a public share to the bytes it exposes: a folder's JSON listing or one file's content. */
 export class ShareContentReader {
+  private readonly streamer:FileContentStreamer;
+
+  /** The active share already authorizes its target; do not reapply the path-based share refusal. */
+  private readonly allowLinkedFile = async(_db:Pick<pg.Pool, 'query'>, _file:{ id:string; path:string }):Promise<void> => {};
+
   constructor(
     private readonly db:pg.Pool,
     private readonly config:Config,
     private readonly store:Store,
     private readonly links:ShareLinkRepository,
-  ) {}
+  ) {
+    this.streamer = new FileContentStreamer(db, config, store, undefined, undefined, this.allowLinkedFile);
+  }
 
   async stream(id:string, requestedPath:string, rangeHeader:string | undefined, signal:AbortSignal):Promise<ShareStreamContent> {
     const share = await this.links.findActive(id);
@@ -55,8 +61,7 @@ export class ShareContentReader {
     }
     if (!file) throw Object.assign(new Error('shared file not found'), { status: 404 });
     if (!file.current_version_id) throw Object.assign(new Error('shared file has no version'), { status: 404 });
-    await assertUnprotectedFile(this.db, file);
-    const stream = await streamFileContent(this.db, this.config, this.store, file.id, file.current_version_id, rangeHeader, signal);
+    const stream = await this.streamer.stream(file.id, file.current_version_id, rangeHeader, signal);
     if (!stream) throw Object.assign(new Error('shared file has no readable version'), { status: 404 });
     return { body: stream.body, mime: stream.mime, name: basename(stream.path), status: stream.range ? 206 : 200,
       contentLength: stream.contentLength, contentRange: stream.range ? `bytes ${ stream.range.start }-${ stream.range.end }/${ stream.size }` : undefined };
@@ -68,7 +73,7 @@ export class ShareContentReader {
     if (share.target_type === 'folder' && !requestedPath) {
       const prefix = `${ share.folder_path }/`;
       const files = (await this.links.folderFiles(queryable, share.collection_id, LikePattern.prefix(prefix)))
-        .filter(row => !isProtectedPath(row.path)).map(row => ({ ...row, path: row.path.slice(prefix.length) }));
+        .map(row => ({ ...row, path: row.path.slice(prefix.length) }));
       return { bytes: Buffer.from(JSON.stringify({ name: share.display_name, files })), mime: 'application/json', name: `${ share.display_name }.json` };
     }
     let file;
@@ -81,7 +86,6 @@ export class ShareContentReader {
     }
     if (!file) throw Object.assign(new Error('shared file not found'), { status: 404 });
     if (!file.current_version_id) throw Object.assign(new Error('shared file has no version'), { status: 404 });
-    await assertUnprotectedFile(queryable, file);
     const version = await this.links.readableVersion(queryable, file.current_version_id);
     if (!version) throw Object.assign(new Error('shared file has no readable version'), { status: 404 });
     const key = (await this.config.keyring!.keys(version.chunk_collection_id, queryable)).data;
