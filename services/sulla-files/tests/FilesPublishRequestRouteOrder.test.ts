@@ -4,7 +4,7 @@
 // Both blocks drive the real FilesApplication route registration over HTTP with real capability
 // tokens. The first fakes only the pg pool (it records which handler's SQL ran); the second uses the
 // shared real-Postgres fixture and skips unless SULLA_FILES_TEST_DATABASE_URL is set.
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -102,6 +102,41 @@ describe.skipIf(!databaseUrl)('publish request listing route precedence (real ap
     expect((await fixture.request(`/v1/files/publish-requests/${ requested.body.id }/approve`, 'POST', { body: {} })).status).toBe(200);
   }, 60_000);
   afterAll(() => fixture.stop());
+
+  it('lets an agent approve and publish the latest edited Use Case draft', async() => {
+    // risk: irreversible side effects — approval must publish the exact current draft through Files, not a prior edit.
+    const agent = { agent_id: 'qa-agent', job_id: 'agent-job-2' };
+    const path = 'Use Cases/agents/qa-agent-approval/agent.yaml';
+    const initialContent = Buffer.from('initial agent manifest');
+    const created = await fixture.request('/v1/fuse/files?collectionId=' + fixture.collectionId + '&path=' + encodeURIComponent(path),
+      'POST', { token: fixture.token(agent), body: initialContent, headers: { 'content-type': 'application/octet-stream' } });
+    expect(created.status).toBe(201);
+    const original = await fixture.request('/v1/files/' + created.body.id);
+    const editedContent = Buffer.from('edited agent manifest');
+    await fixture.request('/v1/fuse/files/' + created.body.id + '/content/stream', 'PUT', {
+      token: fixture.token(agent),
+      body: editedContent,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'if-match': '"' + original.body.current_version_id + '"',
+        'x-sulla-source-hash': createHash('sha256').update(initialContent).digest('hex'),
+      },
+    });
+    const edited = await fixture.request('/v1/files/' + created.body.id);
+    const versionId = edited.body.current_version_id;
+    expect(versionId).not.toBe(original.body.current_version_id);
+    expect(edited.body.draft_version_id).toBe(versionId);
+    const requested = await fixture.request('/v1/files/' + created.body.id + '/versions/' + versionId + '/publish-request', 'POST', {
+      token: fixture.token(agent), body: { reason: 'Synthetic agent approval test.' },
+    });
+    expect(requested.status).toBe(202);
+    const approved = await fixture.request('/v1/files/publish-requests/' + requested.body.id + '/approve', 'POST', {
+      token: fixture.token(agent), body: {},
+    });
+    expect(approved.status).toBe(200);
+    const published = await fixture.request('/v1/files/' + created.body.id);
+    expect(published.body).toMatchObject({ draft_version_id: null, published_version_id: versionId });
+  });
 
   it('lists the approved exact file version and path for a human', async() => {
     const reply = await fixture.request(`/v1/files/publish-requests?status=approved&fileId=${ fileId }`);

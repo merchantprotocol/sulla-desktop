@@ -78,7 +78,7 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
     expect((await pool.query("SELECT count(*)::int n FROM journal WHERE file_id=$1 AND op='put'", [fileId])).rows[0].n).toBe(1);
   });
 
-  // risk: permissions — agents can never publish; a stale or retained file can never be published.
+  // risk: permissions — direct publication stays human-only; stale or retained files cannot be published.
   it('refuses agent, stale-draft and retention-locked publication without changing the draft', async() => {
     const { fileId, v2 } = await document();
     await expect(publication.publish(fileId, agent, {})).rejects.toMatchObject({ status: 403 });
@@ -89,8 +89,8 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
     expect((await file(fileId)).draft_version_id).toBe(v2);
   });
 
-  // risk: permissions + business rule — agent requests are idempotent while pending and only a human decides them once.
-  it('records one pending publish request per draft and lets a human approve it once', async() => {
+  // risk: irreversible side effects — an agent can approve its own pending request exactly once.
+  it('records one pending publish request per draft and lets an agent approve it once', async() => {
     const { fileId, v2 } = await document();
     await expect(publication.requestPublication(fileId, v2, human, null)).rejects.toMatchObject({ status: 403 });
     const first = await publication.requestPublication(fileId, v2, agent, 'please review');
@@ -99,12 +99,12 @@ describe.skipIf(!databaseUrl)('document lifecycle (real Postgres)', () => {
     expect((await publication.listRequests('pending', fileId)).map(row => row.id)).toEqual([first.id]);
     await expect(publication.listRequests('bogus', null)).rejects.toMatchObject({ status: 400 });
     let resolvedFile = '';
-    const decided = await publication.decide(first.id, 'approve', human, null, id => { resolvedFile = id });
+    const decided = await publication.decide(first.id, 'approve', agent, null, id => { resolvedFile = id });
     expect(resolvedFile).toBe(fileId);
     expect(decided.request).toMatchObject({ status: 'approved', decided_by: 'human-1' });
     expect(decided.file.published_version_id).toBe(v2);
     expect((await version(v2)).publication_status).toBe('published');
-    await expect(publication.decide(first.id, 'reject', human, null)).rejects.toMatchObject({ status: 409 });
+    await expect(publication.decide(first.id, 'reject', agent, null)).rejects.toMatchObject({ status: 409 });
   });
 
   // risk: data accuracy — a rejected request leaves the draft unpublished.

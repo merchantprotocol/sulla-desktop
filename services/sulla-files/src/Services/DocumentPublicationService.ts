@@ -27,7 +27,7 @@ export interface CheckinInput { versionId?:unknown; kind?:unknown; comment?:stri
 
 /**
  * Draft → published transitions: publishing a version (superseding the prior published one,
- * numbering it as the next major), agent publish requests and their human approval, and check-in.
+ * numbering it as the next major), agent publish requests and their approval, and check-in.
  */
 export class DocumentPublicationService {
   constructor(
@@ -43,7 +43,6 @@ export class DocumentPublicationService {
 
   /** Publishes `versionId` of the locked file. Caller holds the transaction. */
   async publishLocked(client:pg.PoolClient, fileId:string, actor:FilesIdentity, versionId:string, comment:string | null, releaseCheckout = false):Promise<any> {
-    LifecycleHttpError.requireHuman(actor);
     const file = await this.lockedFile(client, fileId);
     const active = await this.lifecycle.retentionActive(client, file.id);
     if (active) throw LifecycleHttpError.of(423, 'file is locked by record retention');
@@ -59,8 +58,9 @@ export class DocumentPublicationService {
     return result;
   }
 
-  /** Publishes in its own transaction (the caller already checked `manage` on the file). */
+  /** Direct publication stays human-triggered; request approvals settle through decide(). */
   publish(fileId:string, actor:FilesIdentity, options:PublishOptions):Promise<any> {
+    LifecycleHttpError.requireHuman(actor);
     return this.transactions.run('document-publish', async client => {
       const file = await this.lockedFile(client, fileId);
       const versionId = options.explicitVersionId ?? String(options.bodyVersionId ?? file.draft_version_id ?? '');
@@ -69,7 +69,7 @@ export class DocumentPublicationService {
     });
   }
 
-  /** An agent asks a human to publish one of its draft versions (idempotent while pending). */
+  /** An agent asks for approval to publish one draft version (idempotent while pending). */
   async requestPublication(fileId:string, versionId:string, actor:FilesIdentity, reason:string | null):Promise<any> {
     if (!LifecycleHttpError.isAgent(actor)) throw LifecycleHttpError.of(403, 'agent identity required');
     return this.transactions.run('document-publish-request', async client => {

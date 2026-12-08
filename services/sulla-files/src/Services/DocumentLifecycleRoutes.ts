@@ -56,7 +56,7 @@ export class DocumentLifecycleRoutes {
 
   private human(request:RequestWithIdentity):FilesIdentity { return LifecycleHttpError.requireHuman(this.deps.identity(request)) }
 
-  /** Publish after a `manage` check; the human check runs inside the transaction, as before. */
+  /** Route wrapper performs the manage check; direct publication stays human-triggered. */
   private async publish(request:RequestWithIdentity, requireExpected:boolean, releaseCheckout = false, explicitVersionId?:string):Promise<any> {
     await this.deps.requireFile(request, request.params.id, 'manage');
     return this.publication.publish(request.params.id, this.deps.identity(request), {
@@ -113,7 +113,7 @@ export class DocumentLifecycleRoutes {
       response.json({requests:rows});
     }));
     for (const decision of ['approve','reject'] as const) app.post(`/v1/files/publish-requests/:requestId/${decision}`, this.route(async(request, response) => {
-      const actor = this.human(request);
+      const actor = deps.identity(request);
       const expected = request.body?.expectedReview;
       if (expected !== undefined) {
         if (decision !== 'approve' || !expected || typeof expected.fileId !== 'string' || typeof expected.versionId !== 'string'

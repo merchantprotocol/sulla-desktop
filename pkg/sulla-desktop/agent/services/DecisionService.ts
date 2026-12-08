@@ -579,8 +579,8 @@ export class DecisionService {
       : entry.record;
     if (!record || record.conversationId !== response.conversationId) return { settled: false, reason: 'Request is no longer waiting.' };
     if (entry) entry.record = record;
-    if (this.publishApprovals.isPublishApproval(record) && actor.kind !== 'human') {
-      return { settled: false, reason: 'Only a human can settle a Files publish approval.' };
+    if (this.publishApprovals.isPublishApproval(record)) {
+      return this.publishApprovals.resolve(record, response, actor);
     }
     const agentHolder = record.kind === 'question' && record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
     const agentAction: DecisionAgentAction | undefined = response.action === 'answered' ? 'answer' : response.action === 'passed' ? 'pass' : undefined;
@@ -603,7 +603,6 @@ export class DecisionService {
         return { settled: true, conversationId: record.conversationId };
       } finally { if (entry) entry.busy = false }
     }
-    if (this.publishApprovals.isPublishApproval(record)) return this.publishApprovals.resolve(record, response, actor);
     if (actor.kind === 'human' && record.kind === 'question' && response.action === 'answered') {
       return this.resolveHumanQuestionAnswer(entry?.record ?? record, response, entry);
     }

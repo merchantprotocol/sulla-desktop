@@ -219,6 +219,41 @@ describe('Files publish decision flow', () => {
     } finally { flow.dispose() }
   });
 
+  it('lets an agent approve and publish the latest edited Use Case draft', async() => {
+    // risk: irreversible side effects — an agent-approved decision must publish only the exact draft the agent reviewed.
+    const flow = new InlineApprovalFlowHarness();
+    const actor = { kind: 'agent', agentId: 'codex-worker' } as const;
+    const requestId = 'request/agent-edited';
+    const fileId = 'file-agent-edited';
+    const versionId = 'version-after-edit';
+    flow.files.details.set(fileId, {
+      id: fileId, path: 'Use Cases/functions/edited/function.yaml',
+      deleted_at: null, published_version_id: 'previously-published-version',
+    });
+    try {
+      const { record, result } = await flow.ask(requestId, fileId, versionId, {
+        path: 'Use Cases/functions/edited/function.yaml',
+        draftVersionLabel: 'v2',
+        publishedVersionId: 'previously-published-version',
+      });
+      const settled = await flow.decisions.resolveAs(actor, {
+        id: record.id, conversationId: record.conversationId, action: 'approved',
+      });
+
+      expect(settled).toMatchObject({ settled: true, conversationId: record.conversationId });
+      await expect(result).resolves.toMatchObject({ status: 'approved', answeredBy: actor });
+      await vi.waitFor(() => expect(flow.records.get(record.id)?.payload?.publishApprovalStatus).toBe('published'));
+      expect(flow.records.get(record.id)).toMatchObject({
+        answeredBy: actor,
+        settledBy: actor.agentId,
+        payload: { versionId, publishApprovalStatus: 'published', publishOutcome: { state: 'published' } },
+        error: null,
+      });
+      expect(flow.files.posts()).toEqual(['/v1/files/publish-requests/' + encodeURIComponent(requestId) + '/approve']);
+      expect(flow.errors).toEqual([]);
+    } finally { flow.dispose() }
+  });
+
   it.each([
     { label: 'first publish with no published version', requestId: 'request/base-null-current-null', baseline: null, current: null, status: 'published' },
     { label: 'first publish after another version appeared', requestId: 'request/base-null-current-version', baseline: null, current: 'version-other', status: 'superseded' },
@@ -491,8 +526,8 @@ describe('Files publish decision flow', () => {
     } finally { publisher.dispose() }
   });
 
-  it('refuses non-human and actorless approvals while applying human approvals and denials', async() => {
-    // risk: irreversible side effects — missing attribution is not proof of human approval and must never trigger Files publication.
+  it('applies agent and actorless Files approvals while preserving agent denial behavior', async() => {
+    // risk: permissions — an approved Files decision must not be refused because a human did not click it.
     const feed = new AnnouncedDecisions();
     const request = vi.fn(async(_path: string, options: { method: string }): Promise<FilesResponse> => options.method === 'GET'
       ? { ok: true, status: 200, json: async() => ({ deleted_at: null, published_version_id: null }) }
@@ -501,24 +536,23 @@ describe('Files publish decision flow', () => {
     const decision = (id: string, answeredBy?: DecisionRecord['answeredBy']): DecisionRecord => ({
       id, conversationId: 'chat-thread', channel: 'chat-channel', kind: 'approval', status: 'approved',
       title: 'Publish?', toolName: 'files_request_publish', createdAt: 100, expiresAt: 200,
-      payload: { filesPublishRequestId: id, fileId: `file-${ id }`, versionId: `version-${ id }`, publishedVersionId: null, publishApprovalStatus: 'pending' },
+      payload: { filesPublishRequestId: id, fileId: 'file-' + id, versionId: 'version-' + id, publishedVersionId: null, publishApprovalStatus: 'pending' },
       ...(answeredBy ? { answeredBy } : {}),
     });
     publisher.start();
     try {
       feed.announce({ ...decision('agent-approval'), answeredBy: { kind: 'agent', agentId: 'codex-worker' } });
-      await Promise.resolve();
-      expect(request).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(request).toHaveBeenCalledWith('/v1/files/publish-requests/agent-approval/approve', expect.any(Object)));
+      feed.announce(decision('actorless-approval'));
+      await vi.waitFor(() => expect(request).toHaveBeenCalledWith('/v1/files/publish-requests/actorless-approval/approve', expect.any(Object)));
       feed.announce({ ...decision('agent-denial'), status: 'denied', answeredBy: { kind: 'agent', agentId: 'codex-worker' } });
       await vi.waitFor(() => expect(request).toHaveBeenCalledWith('/v1/files/publish-requests/agent-denial/reject', expect.any(Object)));
-      expect(request).not.toHaveBeenCalledWith(expect.stringMatching(/\/approve$/), expect.anything());
-      feed.announce(decision('actorless-approval'));
-      await Promise.resolve();
-      expect(request).not.toHaveBeenCalledWith(expect.stringMatching(/\/approve$/), expect.anything());
-      feed.announce(decision('human-approval', { kind: 'human' }));
-      await vi.waitFor(() => expect(request).toHaveBeenCalledWith('/v1/files/publish-requests/human-approval/approve', expect.any(Object)));
       expect(request.mock.calls.filter(([, options]) => options.method === 'POST').map(([path]) => path))
-        .toEqual(['/v1/files/publish-requests/agent-denial/reject', '/v1/files/publish-requests/human-approval/approve']);
+        .toEqual([
+          '/v1/files/publish-requests/agent-approval/approve',
+          '/v1/files/publish-requests/actorless-approval/approve',
+          '/v1/files/publish-requests/agent-denial/reject',
+        ]);
     } finally { publisher.dispose() }
   });
 

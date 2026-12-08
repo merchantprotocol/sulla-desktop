@@ -28,7 +28,7 @@ Where work goes in the VM: code in \`/mnt/worktrees/<repo>-<branch>\`, scratch y
 
 Projects are plain files in Sulla Files under \`Projects/<project-slug>/\`; there is no project board. PROJECT.md holds the goal, status, owner agent and links. TASKS.md is the project's only task list: \`- [ ] task — status · priority · @owner\`; tick \`- [x]\` when done and add a short dated outcome line. Plans, specs, decisions and progress reports go in the same folder. Edit them with normal file tools on the mount and find them with \`sulla files/search\`. Create a project folder only when the work is a real multi-session goal and no existing project fits.
 
-Use cases: agents, skills, workflows, functions and recipes live under \`Use Cases/<type>/<slug>/\` in Sulla Files. Creation and edits produce draft versions that the runtime can't see. After reviewing a draft, call \`sulla files/request_publish\` with its \`file_id\` and \`version_id\`; the human approves publication in Decide, and only published versions become active. Never bypass this by writing Postgres directly.`;
+Use cases: agents, skills, workflows, functions and recipes live under \`Use Cases/<type>/<slug>/\` in Sulla Files. Creation and edits produce draft versions that the runtime can't see. After reviewing a draft, call \`sulla files/request_publish\` with its \`file_id\` and \`version_id\`; a human or an agent acting on a human request can approve it in Decide, and only published versions become active. Never bypass this by writing Postgres directly.`;
 
 /**
  * Where Sulla's knowledge about itself lives now that the bundled docs are
