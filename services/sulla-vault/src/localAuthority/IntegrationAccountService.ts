@@ -109,14 +109,6 @@ export class IntegrationAccountService {
       : fallbackIds[0];
     const accounts = await Promise.all(decrypted.map(async({ item, plaintext }) => {
       const accountId = item.integration_ref.slice(integrationId.length + 1);
-      const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
-      if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&
-          agentPolicy.agents.length > 0 && !agentPolicy.agents.includes(requestingAgentId)) {
-        throw new LocalVaultError(
-          'clerk_agent_not_allowed', 403,
-          `agent ${ requestingAgentId } is not allowed to use Clerk; SmokeJockey can allow it in Settings → Clerk`,
-        );
-      }
       const sourceProperties = plaintext.integration?.properties ?? {};
       const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
       const explicitStatus = properties.connection_status?.toLowerCase();
