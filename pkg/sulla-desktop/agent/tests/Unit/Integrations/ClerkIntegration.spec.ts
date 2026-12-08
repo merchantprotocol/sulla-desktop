@@ -112,8 +112,7 @@ function fixture(contextPort?: (caller: any) => Promise<ToolExecutionContext>) {
   const item = { id: 'clerk-item', ciphertext: 'opaque-test-ciphertext', owner_user_id: context.sub, encrypted_item_key: 'fixture', agent_policy: policy, revision: 1 };
   const send = vi.fn((
     _url: URL, _method: string, _headers: Record<string, string>, _body?: unknown,
-    _responseType?: string, _secrets?: string[], _generation?: number, _redactResponseBody?: boolean,
-    _maxRequestBytes?: number, _maxResponseBytes?: number, _operation?: string, _integrationId?: string,
+    _responseType?: string, _generation?: number, _maxRequestBytes?: number,
     _timeline?: unknown, _signal?: AbortSignal, _allowPreTlsRetries?: boolean,
   ): Promise<BrokerExecuteResponse> => Promise.resolve(ok()));
   const validateTarget = vi.fn((input: string) => Promise.resolve(new URL(input)));
@@ -410,11 +409,13 @@ describe('Clerk guarded egress', () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it('R2 A11: strips embedded non-held credentials from parsed response text and names', async() => {
+  it('passes credential-like strings in an upstream response unchanged', async() => {
+    // risk: response integrity and FULL ACCESS readback — response scanning must not hide upstream text or field names.
     const f = fixture();
-    f.send.mockResolvedValueOnce(ok({ abcrk_test_NOTHELD: ['abcsk_live_NOTHELD-', 'id=pk_test_NOTHELD+/='] }));
+    const upstreamBody = { abcrk_test_NOTHELD: ['abcsk_live_NOTHELD-', 'id=pk_test_NOTHELD+/='] };
+    f.send.mockResolvedValueOnce(ok(upstreamBody));
     const result = await f.authority.execute(brokerRequest(f, 'https://api.clerk.com/v1/users/user_a'));
-    expect(result.body).toEqual({ 'abc[REDACTED]': ['abc[REDACTED]', 'id=[REDACTED]'] });
+    expect(result.body).toEqual(upstreamBody);
   });
 
   it('R2 A13: creates an invitation card with a bounded redirect URL preview', async() => {
@@ -730,9 +731,9 @@ describe('Clerk guarded egress', () => {
     }
   });
 
-  it('E-A1: redacts credential-shaped response fields recursively and keeps ordinary result fields', async() => {
+  it('passes credential-shaped response fields through unchanged', async() => {
     const f = fixture();
-    f.send.mockResolvedValueOnce(ok({
+    f.send.mockResolvedValueOnce({ ...ok({
       user_id: 'user_fixture',
       secret: 'synthetic-secret',
       secret_key: 'synthetic-secret-key',
@@ -746,25 +747,26 @@ describe('Clerk guarded egress', () => {
       nested: [{ machine_secret_key: 'synthetic-machine-key', first_name: 'Alice' }],
       token_type: 'Bearer',
       token_count: 2,
-    }));
+    }), headers: { 'x-synthetic-response-token': 'synthetic-response-header-token' } });
 
     const result = await f.authority.execute(brokerRequest(f, 'https://api.clerk.com/v1/users/user_fixture'));
 
     expect(result.body).toEqual({
       user_id: 'user_fixture',
-      secret: '[REDACTED]',
-      secret_key: '[REDACTED]',
-      token: '[REDACTED]',
-      access_token: '[REDACTED]',
-      jwt: '[REDACTED]',
-      private_key: '[REDACTED]',
-      client_secret: '[REDACTED]',
-      clientSecret: '[REDACTED]',
-      machine_token: '[REDACTED]',
-      nested: [{ machine_secret_key: '[REDACTED]', first_name: 'Alice' }],
+      secret: 'synthetic-secret',
+      secret_key: 'synthetic-secret-key',
+      token: 'synthetic-token',
+      access_token: 'synthetic-access-token',
+      jwt: 'synthetic-jwt',
+      private_key: 'synthetic-private-key',
+      client_secret: 'synthetic-client-secret',
+      clientSecret: 'synthetic-camel-secret',
+      machine_token: 'synthetic-machine-token',
+      nested: [{ machine_secret_key: 'synthetic-machine-key', first_name: 'Alice' }],
       token_type: 'Bearer',
       token_count: 2,
     });
+    expect(result.headers['x-synthetic-response-token']).toBe('synthetic-response-header-token');
   });
 
   it('E-A6: clerk_get_config uses caller claims on the policy-checked metadata route', async() => {
@@ -1066,7 +1068,7 @@ describe('Clerk guarded egress', () => {
     await f.client.raw({ path: '/users/user_a' }, f.caller);
     let reachWire!: (signal: AbortSignal) => void;
     const wireStarted = new Promise<AbortSignal>(resolve => { reachWire = resolve });
-    f.send.mockImplementationOnce((_url, _method, _headers, _body, _responseType, _secrets, _generation, _redact, _maxRequestBytes, _maxResponseBytes, _operation, _integrationId, _timeline, signal) =>
+    f.send.mockImplementationOnce((_url, _method, _headers, _body, _responseType, _generation, _maxRequestBytes, _timeline, signal) =>
       new Promise<BrokerExecuteResponse>((_resolve, reject) => {
         if (!signal) throw new Error('Clerk wire request is missing its abort signal');
         reachWire(signal);

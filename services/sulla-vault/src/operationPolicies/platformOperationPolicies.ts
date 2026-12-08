@@ -28,9 +28,7 @@ export const PLATFORM_OPERATION_POLICIES: Readonly<Record<string, BrokerOperatio
     hosts: ['github.com'],
     methods: ['GET', 'POST'],
     injections: [{ field: 'token', target: 'header', name: 'authorization', scheme: 'GitHubBasic' }],
-    allowStreaming: true,
     binaryRequest: true,
-    binaryResponse: true,
     pathPattern: /^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?\/(?:info\/refs|git-upload-pack|git-receive-pack)$/,
   },
   'slack.web-api': {
@@ -59,7 +57,6 @@ export const PLATFORM_OPERATION_POLICIES: Readonly<Record<string, BrokerOperatio
     integrations: ['mcp'],
     requireItemSites: true,
     methods: ['GET', 'POST'],
-    allowStreaming: true,
     injections: [
       ...authHeaders(['auth_token', 'bearer_token']),
       { field: 'api_key', target: 'header', name: 'x-api-key', scheme: 'raw' },

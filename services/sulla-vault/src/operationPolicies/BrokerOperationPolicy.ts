@@ -11,9 +11,7 @@ export interface BrokerOperationPolicy {
   requireItemSites?: boolean;
   methods:         string[];
   injections:      BrokerInjection[];
-  allowStreaming?: boolean;
   binaryRequest?:  boolean;
-  binaryResponse?: boolean;
   credentialOptional?: boolean;
   pathPattern?:    RegExp;
   /** Provider-specific authority that must remain coupled as one trust decision. */

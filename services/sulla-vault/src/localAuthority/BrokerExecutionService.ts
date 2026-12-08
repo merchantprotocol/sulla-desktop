@@ -8,7 +8,6 @@ import type { IncomingMessage } from 'node:http';
 
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import { brokerTransferLimits, FILES_SYNC_OPERATION } from '../operationPolicy.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { ClerkAuthority } from './ClerkAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
@@ -63,9 +62,6 @@ export class BrokerExecutionService {
       if (input.responseType === 'stream' || input.responseType === 'binary-stream') {
         throw new LocalVaultError('invalid_operation', 400, 'Use execute-stream for streaming operations');
       }
-      if (input.responseType === 'base64' && input.operation !== FILES_SYNC_OPERATION && input.operation !== 'provider.audio') {
-        throw new LocalVaultError('invalid_operation', 400, 'Binary responses are limited to Files sync');
-      }
       if (['oauth.exchange', 'oauth.adopt', 'oauth.refresh', 'oauth.revoke', 'oauth.register'].includes(input.operation)) {
         return await this.executeOAuthMutation(input, serviceId, token, timeline);
       }
@@ -74,8 +70,7 @@ export class BrokerExecutionService {
       signal?.throwIfAborted();
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
-        input.responseType ?? 'json', prepared.secrets, prepared.generation, true, prepared.maxRequestBytes,
-        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline, signal,
+        input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal,
       );
       signal?.throwIfAborted();
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
@@ -166,8 +161,7 @@ export class BrokerExecutionService {
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
-        input.responseType === 'text' ? 'text' : 'json', prepared.secrets, prepared.generation, false,
-        prepared.maxRequestBytes, brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline,
+        input.responseType === 'text' ? 'text' : 'json', prepared.generation, prepared.maxRequestBytes, timeline,
       );
       if (result.status < 200 || result.status >= 300) {
         // Status and the standard OAuth error code (e.g. invalid_grant) only, so the audit says why without copying response text.

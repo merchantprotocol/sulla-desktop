@@ -19,12 +19,11 @@ import {
   upstreamFailurePhase, upstreamFailureReason,
 } from '../upstreamEgress.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { MAX_RESPONSE_BYTES } from './LocalAuthorityLimits.js';
+import { MAX_REQUEST_BYTES } from './LocalAuthorityLimits.js';
 import { LocalVaultError } from './LocalVaultError.js';
-import { BrokerCredentialFields } from './BrokerCredentialFields.js';
 import { BrokerHttpBody } from './BrokerHttpBody.js';
 import { BufferedBrokerResponseReader } from './BufferedBrokerResponseReader.js';
-import { CredentialBufferedResponseHandler } from './CredentialBufferedResponseHandler.js';
+import { BufferedBrokerResponseDecoder } from './BufferedBrokerResponseDecoder.js';
 import { UpstreamConnectDeadline } from './UpstreamConnectDeadline.js';
 import { ValidatedUpstreamResolver } from './ValidatedUpstreamResolver.js';
 import { UpstreamPinnedAddressResolver } from './UpstreamPinnedAddressResolver.js';
@@ -36,7 +35,7 @@ export type { UpstreamHttpRequestFactory } from './UpstreamHttpRequestFactory.js
 
 /**
  * Pinned, SSRF-checked HTTPS to broker upstreams: cached initial DNS validation, fresh DNS on
- * connect-phase retries over a fresh socket, and the buffered request/response path with redaction and size limits.
+ * connect-phase retries over a fresh socket, and the buffered request/response path.
  * Moved verbatim from LocalVaultAuthority (E9); in-flight requests and generation live on the host.
  */
 export class UpstreamHttpClient {
@@ -49,7 +48,7 @@ export class UpstreamHttpClient {
     /** Only explicit code compositions may add a private CA; production defaults to system trust. */
     private readonly trustAnchor?: string | Buffer,
     private readonly requestFactory: UpstreamHttpRequestFactory = new NodeHttpsUpstreamRequestFactory(),
-    private readonly bufferedResponseHandler = new CredentialBufferedResponseHandler(),
+    private readonly bufferedResponseDecoder = new BufferedBrokerResponseDecoder(),
     private readonly bufferedResponseReader = new BufferedBrokerResponseReader(),
     private readonly connectDeadline = new UpstreamConnectDeadline(),
   ) {
@@ -87,14 +86,12 @@ export class UpstreamHttpClient {
       operation:  string;
       method:     string;
       headers:    Record<string, string>;
-      timeoutMs:  number;
       payload?:   Buffer;
       payloadStream?: Readable;
       maxPayloadBytes?: number;
       onPayloadBytes?: (bytes: number) => void;
       generation: number;
       failureMessage: string;
-      timeoutError: () => LocalVaultError;
       timeline?: CallTimeline;
       signal?: AbortSignal;
     },
@@ -141,7 +138,6 @@ export class UpstreamHttpClient {
         path: `${ target.pathname }${ target.search }`,
         method: options.method,
         headers: options.headers,
-        timeout: options.timeoutMs,
         autoSelectFamily: true,
         autoSelectFamilyAttemptTimeout: attempt === 1 ? UPSTREAM_FIRST_ATTEMPT_FAMILY_TIMEOUT_MS : UPSTREAM_RETRY_ATTEMPT_FAMILY_TIMEOUT_MS,
         lookup: addresses.length ? pinnedAddressesLookup(addresses) : pinnedLookup(target.pinnedAddress, target.pinnedFamily),
@@ -186,7 +182,6 @@ export class UpstreamHttpClient {
         socket.once('secureConnect', () => { connected = true; recordConnectTime(); clearConnectTimer() });
         socket.once('close', clearConnectTimer);
       });
-      request.on('timeout', () => request.destroy(options.timeoutError()));
       request.on('error', error => {
         recordSocketAssignment('failed_before_assignment');
         recordConnectTime();
@@ -244,7 +239,7 @@ export class UpstreamHttpClient {
       }
       if (options.payloadStream) {
         let forwarded = 0;
-        const maxPayloadBytes = options.maxPayloadBytes ?? MAX_RESPONSE_BYTES;
+        const maxPayloadBytes = options.maxPayloadBytes ?? MAX_REQUEST_BYTES;
         const bounded = new Transform({
           writableHighWaterMark: 16 * 1024,
           readableHighWaterMark: 16 * 1024,
@@ -278,31 +273,18 @@ export class UpstreamHttpClient {
     headersInput: Record<string, string>,
     bodyInput: unknown,
     responseType: 'json' | 'text' | 'base64',
-    secrets: string[],
     generation: number,
-    redactResponseBody = true,
-    maxRequestBytes = MAX_RESPONSE_BYTES,
-    maxResponseBytes = MAX_RESPONSE_BYTES,
-    operation = 'broker.request',
-    integrationId?: string,
+    maxRequestBytes = MAX_REQUEST_BYTES,
     timeline?: CallTimeline,
     signal?: AbortSignal,
     allowPreTlsRetries = true,
   ): Promise<BrokerExecuteResponse> {
-    if (redactResponseBody && secrets.length) {
-      try { BrokerCredentialFields.responseCredentialVariants(secrets); }
-      catch { throw new LocalVaultError('invalid_upstream_response', 502, 'Credential response inspection exceeds its safe bound'); }
-      if (responseType === 'base64') {
-        throw new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing binary response cannot be inspected safely');
-      }
-    }
     const method = methodInput.toUpperCase();
     if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
       throw new LocalVaultError('method_denied', 403, 'HTTP method is not allowed');
     }
     const blockedRequestHeaders = new Set(['host', 'content-length', 'connection', 'transfer-encoding', 'cookie']);
     const headers = Object.fromEntries(Object.entries(headersInput).filter(([name]) => !blockedRequestHeaders.has(name.toLowerCase())));
-    headers['accept-encoding'] = 'identity';
     let payload: Buffer | undefined;
     if (bodyInput !== undefined && method !== 'GET' && method !== 'HEAD') {
       payload = BrokerHttpBody.serializeBrokerBody(bodyInput);
@@ -321,11 +303,9 @@ export class UpstreamHttpClient {
         operation: 'broker.request',
         method,
         headers,
-        timeoutMs: 30_000,
         payload,
         generation,
         failureMessage: 'Broker upstream request failed',
-        timeoutError: () => new LocalVaultError('upstream_timeout', 504, 'Broker request timed out'),
         timeline,
         signal,
       }, {
@@ -336,52 +316,17 @@ export class UpstreamHttpClient {
             response.destroy(new LocalVaultError('vault_locked', 423, 'Vault locked during request'));
             return;
           }
-          if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400) {
-            const location = response.headers.location;
-            if (typeof location === 'string' && this.host.brokerRedirectPolicy.allowsGitHubLogRedirect({
-              operation, integrationId, requestUrl: url,
-              status: response.statusCode, location,
-            })) {
-              response.resume();
-              if (redactResponseBody && secrets.length > 0 &&
-                  (BrokerCredentialFields.redact(location, secrets) !== location || BrokerCredentialFields.hasUnsupportedTextEncoding(location))) {
-                this.host.inFlight.delete(request);
-                reject(new LocalVaultError('invalid_upstream_response', 502, 'Credential-bearing redirect cannot be inspected safely'));
-                return;
-              }
+          this.bufferedResponseReader.read(response, {
+            onError: error => {
               this.host.inFlight.delete(request);
-              resolve({ status: 302, headers: { location }, body: '' });
-              return;
-            }
-            response.resume();
-            reject(new LocalVaultError('redirect_denied', 403, 'Broker redirects are disabled'));
-            return;
-          }
-          const contentEncoding = String(response.headers['content-encoding'] ?? 'identity').toLowerCase();
-          if (contentEncoding && contentEncoding !== 'identity') {
-            response.resume();
-            request.destroy(new LocalVaultError('invalid_upstream_response', 502, 'Compressed broker responses are not accepted'));
-            return;
-          }
-          const githubJsonLimit = redactResponseBody && secrets.length > 0
-            ? this.bufferedResponseHandler.githubJsonLimit(operation, responseType, response)
-            : undefined;
-          this.bufferedResponseReader.read(response, method, githubJsonLimit ?? maxResponseBytes, githubJsonLimit !== undefined, {
-            onError: (error, incomplete) => {
-              if (incomplete) {
-                this.host.inFlight.delete(request);
-                reject(signal?.aborted ? signal.reason : error);
-              }
+              reject(signal?.aborted ? signal.reason : error);
               request.destroy(error);
             },
             onBody: bytes => {
               try {
                 signal?.throwIfAborted();
                 this.host.requireGeneration(generation);
-                const result = this.bufferedResponseHandler.process(
-                  bytes, response, responseType, secrets, redactResponseBody,
-                  githubJsonLimit ?? maxResponseBytes, githubJsonLimit !== undefined,
-                );
+                const result = this.bufferedResponseDecoder.process(bytes, response, responseType);
                 this.host.inFlight.delete(request);
                 resolve({ status: response.statusCode ?? 502, ...result });
               } catch (error) {
