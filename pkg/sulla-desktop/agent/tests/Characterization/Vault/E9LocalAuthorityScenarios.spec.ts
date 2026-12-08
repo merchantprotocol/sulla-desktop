@@ -82,6 +82,44 @@ class E9Scripts {
           expectedContentLength: String(Buffer.byteLength(body)),
         };
       }),
+      s('malformed credential-like JSON reaches caller unchanged', async c => {
+        const body = `{"token":"${ E9Scripts.GITHUB_FIXTURE_TOKEN }"`;
+        c.upstream.reply(target, {
+          status: 200,
+          headers: { 'content-type': 'application/vnd.github+json' },
+          body,
+        });
+        const result = await c.authority.execute(E9Scripts.github({ url: path, responseType: 'json' }) as never, 'broker', E9_TOKENS.broker);
+        return { status: result.status, body: result.body, expectedBody: body };
+      }),
+    ];
+  }
+
+  static credentialLikeGitHubBinaryResponse(): E9Step[] {
+    const s = E9Scripts.step;
+    const path = 'https://api.github.com/repos/fixture/repo/releases/assets/7';
+    const target = 'GET api.github.com/repos/fixture/repo/releases/assets/7';
+    const body = Buffer.concat([Buffer.from([0]), Buffer.from(E9Scripts.GITHUB_FIXTURE_TOKEN), Buffer.from([255])]);
+    return [
+      s('unlock', c => c.bootstrap.unlock(c.authority, E9Scripts.MASTER, E9Scripts.NONCE)),
+      s('configure GitHub', c => c.authority.importDesktopIntegrationAccount('approval', E9_TOKENS.approval, 'github', {
+        accountId: 'personal', values: { token: E9Scripts.GITHUB_FIXTURE_TOKEN },
+      } as never)),
+      s('binary response with a credential-like payload passes unchanged', async c => {
+        c.upstream.reply(target, {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream', 'content-length': String(body.byteLength) },
+          body,
+        });
+        const result = await c.authority.execute(E9Scripts.github({ url: path, responseType: 'base64' }) as never, 'broker', E9_TOKENS.broker);
+        return {
+          status: result.status,
+          body: result.body,
+          expectedBody: body.toString('base64'),
+          contentLength: result.headers['content-length'],
+          expectedContentLength: String(body.byteLength),
+        };
+      }),
     ];
   }
 
@@ -419,6 +457,39 @@ describe.sequential('E9 LocalVaultAuthority scenarios (legacy == current)', () =
         expectedContentLength: expect.any(String),
       },
     });
+    expect(result?.value?.contentLength).toBe(result?.value?.expectedContentLength);
+    const malformed = (transcript.steps as Array<{
+      step: string;
+      ok?: boolean;
+      value?: { status: number; body: string; expectedBody: string };
+    }>).find(entry => entry.step === 'malformed credential-like JSON reaches caller unchanged');
+    expect(malformed).toMatchObject({
+      ok: true,
+      value: { status: 200, body: expect.any(String), expectedBody: expect.any(String) },
+    });
+    expect(malformed?.value?.body).toBe(malformed?.value?.expectedBody);
+  }, SLOW);
+
+  it('returns credential-like binary GitHub responses unchanged from an operation without a binary flag', async() => {
+    // risk: response integrity — binary payload bytes and upstream framing must survive without credential inspection.
+    const runner = new E9ScenarioRunner();
+    const transcript = await runner.run(LocalVaultAuthority as unknown as E9AuthorityConstructor, E9Scripts.credentialLikeGitHubBinaryResponse());
+    const result = (transcript.steps as Array<{
+      step: string;
+      ok?: boolean;
+      value?: { status: number; body: string; expectedBody: string; contentLength: string; expectedContentLength: string };
+    }>).find(entry => entry.step === 'binary response with a credential-like payload passes unchanged');
+    expect(result).toMatchObject({
+      ok: true,
+      value: {
+        status: 200,
+        body: expect.any(String),
+        expectedBody: expect.any(String),
+        contentLength: expect.any(String),
+        expectedContentLength: expect.any(String),
+      },
+    });
+    expect(result?.value?.body).toBe(result?.value?.expectedBody);
     expect(result?.value?.contentLength).toBe(result?.value?.expectedContentLength);
   }, SLOW);
 

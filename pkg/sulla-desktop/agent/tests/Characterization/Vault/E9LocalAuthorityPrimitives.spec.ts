@@ -259,7 +259,7 @@ describe('E9 localAuthority gates that need no database (legacy == current)', ()
       ['bad org', { ...request, claims: { ...claims, org_id: 'x' } }], ['bad thread', { ...request, claims: { ...claims, thread_id: '#' } }], ['item ref outside item.http', { ...request, ref: { itemId: '11111111-2222-4333-8444-555555555555' } }],
       ['scope with item id', { ...request, claims: { ...claims, credential_scope: { integration_id: 'github', account_id: 'main', item_id: '11111111-2222-4333-8444-555555555555' } } }],
       ['bad repository scope', { ...request, operation: 'item.http', claims: { ...claims, credential_scope: { repository: '#' } } }], ['missing ref', { ...request, ref: undefined }],
-      ['missing injections', { ...request, injections: undefined }], ['stream on execute', { ...request, responseType: 'stream' }], ['base64 outside files', { ...request, responseType: 'base64' }],
+      ['missing injections', { ...request, injections: undefined }], ['stream on execute', { ...request, responseType: 'stream' }],
       ['locked vault', request], ['null input', null],
     ];
     await E9DualRun.same(E9DualRun.script([

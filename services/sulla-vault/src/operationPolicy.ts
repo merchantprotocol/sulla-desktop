@@ -86,10 +86,6 @@ export class OperationPolicy {
         !itemPolicy.sites.some(allowed => this.hostMatches(hostname.toLowerCase(), allowed))) {
       throw new Error('destination_denied');
     }
-    const streaming = input.responseType === 'stream' || input.responseType === 'binary-stream';
-    if (streaming && !policy.allowStreaming) throw new Error('streaming_denied');
-    if (input.responseType === 'binary-stream' && !policy.binaryResponse) throw new Error('binary_denied');
-    if (input.responseType === 'base64' && input.operation !== FILES_SYNC_OPERATION && !policy.binaryResponse) throw new Error('binary_denied');
     if (input.bodyEncoding !== undefined && (!policy.binaryRequest || input.bodyEncoding !== 'base64' || typeof input.body !== 'string')) {
       throw new Error('binary_denied');
     }
@@ -121,7 +117,7 @@ export class OperationPolicy {
   validateItemHttp(input: BrokerExecuteRequest): void {
     const policy = this.policies['item.http'];
     if (!policy.methods.includes(input.method.toUpperCase())) throw new Error('method_denied');
-    if (input.responseType === 'stream' || input.responseType === 'binary-stream' || input.responseType === 'base64' || input.bodyEncoding !== undefined) {
+    if (input.bodyEncoding !== undefined) {
       throw new Error('streaming_denied');
     }
     if (input.injections.length) throw new Error('injection_denied');

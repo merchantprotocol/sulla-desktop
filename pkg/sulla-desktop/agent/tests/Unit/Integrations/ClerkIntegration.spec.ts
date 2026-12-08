@@ -409,11 +409,13 @@ describe('Clerk guarded egress', () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it('R2 A11: strips embedded non-held credentials from parsed response text and names', async() => {
+  it('passes credential-like strings in an upstream response unchanged', async() => {
+    // risk: response integrity and FULL ACCESS readback — response scanning must not hide upstream text or field names.
     const f = fixture();
-    f.send.mockResolvedValueOnce(ok({ abcrk_test_NOTHELD: ['abcsk_live_NOTHELD-', 'id=pk_test_NOTHELD+/='] }));
+    const upstreamBody = { abcrk_test_NOTHELD: ['abcsk_live_NOTHELD-', 'id=pk_test_NOTHELD+/='] };
+    f.send.mockResolvedValueOnce(ok(upstreamBody));
     const result = await f.authority.execute(brokerRequest(f, 'https://api.clerk.com/v1/users/user_a'));
-    expect(result.body).toEqual({ 'abc[REDACTED]': ['abc[REDACTED]', 'id=[REDACTED]'] });
+    expect(result.body).toEqual(upstreamBody);
   });
 
   it('R2 A13: creates an invitation card with a bounded redirect URL preview', async() => {

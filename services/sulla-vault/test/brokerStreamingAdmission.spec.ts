@@ -87,12 +87,21 @@ const brokerHeaders = { 'x-sulla-service-id': 'synthetic-broker', authorization:
 
 class SyntheticUpstreamResponse extends Readable {
   statusCode = 200;
-  headers = { 'content-type': 'text/plain' };
+  headers: Record<string, string>;
   private sent = false;
+
+  constructor(
+    private readonly body = Buffer.from('synthetic upstream response'),
+    headers: Record<string, string> = { 'content-type': 'text/plain' },
+  ) {
+    super();
+    this.headers = headers;
+  }
+
   _read(): void {
     if (this.sent) return;
     this.sent = true;
-    this.push(Buffer.from('synthetic upstream response'));
+    this.push(this.body);
     this.push(null);
   }
 }
@@ -326,6 +335,63 @@ describe('broker streaming and memory admission', () => {
     expect(upstreamResponse.readableEnded).toBe(false);
     upstreamResponse.finish();
     expect((await completed).toString()).toBe('firstsecond');
+  });
+
+  it('streams an SSE response past the former 25 MiB response limit without rewriting token-like text', async() => {
+    // risk: response integrity — long SSE bodies and token-like payloads must pass without a response-size guard.
+    const marker = Buffer.from('data: synthetic-token-like-value\n\n');
+    const body = Buffer.alloc(25 * 1024 * 1024 + marker.byteLength, 0x78);
+    marker.copy(body);
+    const upstreamResponse = new SyntheticUpstreamResponse(body, {
+      'content-type': 'text/event-stream',
+      'content-length': String(body.byteLength),
+    });
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => upstreamResponse);
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target,
+      headers: { accept: 'text/event-stream' },
+      body: undefined,
+      generation: 4,
+      maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    const received: Buffer[] = [];
+    let status = 0;
+    let responseHeaders: Record<string, string | string[]> = {};
+    let ended = false;
+    let failure: Error | undefined;
+    const sink: BrokerStreamSink = {
+      start: (nextStatus, headers) => { status = nextStatus; responseHeaders = headers; },
+      write: chunk => { received.push(Buffer.from(chunk)); return true; },
+      onceDrain: () => () => undefined,
+      end: () => { ended = true; },
+      destroy: error => { failure = error; },
+      onAbort: () => undefined,
+    };
+
+    await sender.sendStream(prepared, streamMetadata(), sink);
+
+    expect(status).toBe(200);
+    expect(responseHeaders['content-type']).toBe('text/event-stream');
+    expect(responseHeaders['content-length']).toBe(String(body.byteLength));
+    expect(ended).toBe(true);
+    expect(failure).toBeUndefined();
+    let offset = 0;
+    for (const chunk of received) {
+      expect(chunk.equals(body.subarray(offset, offset + chunk.byteLength))).toBe(true);
+      offset += chunk.byteLength;
+    }
+    expect(offset).toBe(body.byteLength);
   });
 
   it('aborts upstream request and response streams when the client disconnects', async() => {

@@ -21,7 +21,6 @@ export const PROVIDER_OPERATION_POLICIES: Readonly<Record<string, BrokerOperatio
     integrations: ['openai', 'anthropic', 'google', 'grok', 'kimi', 'nvidia', 'alibaba', 'groq', 'mistral', 'cerebras', 'together', 'cohere', 'deepseek', 'arcee', 'custom', 'vertex-ai', ...OPENAI_COMPATIBLE_PROVIDER_BINDINGS.map(provider => provider.integration)],
     requireItemSites: true,
     methods: ['POST'],
-    allowStreaming: true,
     injections: [
       ...authHeaders(['api_key', 'api_token', 'bearer_token', 'access_token']),
       { field: 'api_key', target: 'header', name: 'x-api-key', scheme: 'raw' },
@@ -75,7 +74,6 @@ export const PROVIDER_OPERATION_POLICIES: Readonly<Record<string, BrokerOperatio
   'provider.cli': {
     integrations: ['openai', 'codex', 'anthropic', 'claude-code'],
     methods: ['POST'],
-    allowStreaming: true,
     injections: [],
     bindings: [
       {
@@ -228,8 +226,6 @@ export const PROVIDER_OPERATION_POLICIES: Readonly<Record<string, BrokerOperatio
   'provider.audio': {
     integrations: ['elevenlabs', 'grok'],
     methods: ['POST'],
-    allowStreaming: true,
-    binaryResponse: true,
     injections: [],
     bindings: [
       {

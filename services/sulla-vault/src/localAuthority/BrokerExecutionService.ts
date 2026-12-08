@@ -8,7 +8,6 @@ import type { IncomingMessage } from 'node:http';
 
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import { FILES_SYNC_OPERATION } from '../operationPolicy.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { ClerkAuthority } from './ClerkAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
@@ -62,9 +61,6 @@ export class BrokerExecutionService {
       if (input.operation === 'clerk.backend') return await new ClerkAuthority(this.host).execute(input, signal);
       if (input.responseType === 'stream' || input.responseType === 'binary-stream') {
         throw new LocalVaultError('invalid_operation', 400, 'Use execute-stream for streaming operations');
-      }
-      if (input.responseType === 'base64' && input.operation !== FILES_SYNC_OPERATION && input.operation !== 'provider.audio') {
-        throw new LocalVaultError('invalid_operation', 400, 'Binary responses are limited to Files sync');
       }
       if (['oauth.exchange', 'oauth.adopt', 'oauth.refresh', 'oauth.revoke', 'oauth.register'].includes(input.operation)) {
         return await this.executeOAuthMutation(input, serviceId, token, timeline);

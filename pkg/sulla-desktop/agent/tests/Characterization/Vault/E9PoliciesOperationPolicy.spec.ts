@@ -2,10 +2,11 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// E9 policies: decision-table equivalence between the verbatim pre-refactor
-// operationPolicy.ts (Support/E9Legacy) and the live module path that callers import.
-// risk: authorization — a broker operation, host, method, path or credential injection
-// that was denied before the OOP move must still be denied, with the same error code.
+// E9 policies: decision-table equivalence for retained request policy between the
+// verbatim pre-refactor operationPolicy.ts and the live module path. Response formats
+// are intentionally no longer gated by per-operation allowlists.
+// risk: authorization — broker operation, host, method, path and credential injection
+// restrictions remain unchanged while upstream response formats pass through.
 
 import { describe, expect, it } from 'vitest';
 
@@ -181,7 +182,6 @@ class DecisionTable {
         }
       }
       [['example.test'], ['*.example.test'], ['other.example'], ['*.openai.com'], ['API.OPENAI.COM'], [seed.host], []].forEach(sites => at({ sites }));
-      u.responseTypes.forEach(responseType => at({}, { responseType }));
       at({}, { bodyEncoding: 'base64', body: 'AAAA' });
       at({}, { bodyEncoding: 'base64', body: { not: 'string' } });
       at({}, { bodyEncoding: 'hex' as 'base64', body: 'AAAA' });
@@ -206,15 +206,22 @@ function liveLegacyComparablePolicies(): typeof live.BROKER_OPERATION_POLICIES {
   };
 }
 
+function legacyPoliciesWithoutResponseShapeGates() {
+  return Object.fromEntries(Object.entries(legacy.BROKER_OPERATION_POLICIES).map(([operation, policy]) => {
+    const { allowStreaming: _allowStreaming, binaryResponse: _binaryResponse, ...requestPolicy } = policy;
+    return [operation, requestPolicy];
+  }));
+}
+
 function liveLegacyComparableTrustedOrigins(): typeof live.TRUSTED_INTEGRATION_ORIGINS {
   return Object.fromEntries(Object.entries(live.TRUSTED_INTEGRATION_ORIGINS)
     .filter(([integration]) => integration !== 'clerk'));
 }
 
 describe('E9 policies: operationPolicy decision tables (legacy == live)', () => {
-  it('keeps the broker operation policy table identical, in the same key order', () => {
+  it('keeps request policy identical after removing response-shape flags', () => {
     expect(Object.keys(live.BROKER_OPERATION_POLICIES)).toEqual(Object.keys(legacy.BROKER_OPERATION_POLICIES));
-    expect(liveLegacyComparablePolicies()).toEqual(legacy.BROKER_OPERATION_POLICIES);
+    expect(liveLegacyComparablePolicies()).toEqual(legacyPoliciesWithoutResponseShapeGates());
     const trustedOrigins = liveLegacyComparableTrustedOrigins();
     expect(trustedOrigins).toEqual(legacy.TRUSTED_INTEGRATION_ORIGINS);
     expect(Object.keys(trustedOrigins)).toEqual(Object.keys(legacy.TRUSTED_INTEGRATION_ORIGINS));
@@ -250,7 +257,7 @@ describe('E9 policies: operationPolicy decision tables (legacy == live)', () => 
   });
 
   for (const operation of [...Object.keys(legacy.BROKER_OPERATION_POLICIES), ...universe.specialOperations]) {
-    it(`validateOperation decides ${ JSON.stringify(operation) } identically across every host/method/path/injection/site/response variant`, () => {
+    it(`validateOperation decides ${ JSON.stringify(operation) } identically across host/method/path/injection/site variants`, () => {
       const table = new DecisionTable(universe);
       table.run(operation);
       expect(table.mismatches.slice(0, 20)).toEqual([]);
@@ -264,7 +271,7 @@ describe('E9 policies: operationPolicy decision tables (legacy == live)', () => 
     expect(table.mismatches.slice(0, 20)).toEqual([]);
     const outcomes = [...table.seen.keys()];
     for (const expected of ['ok:table-entry', 'throw:Error:unknown_operation', 'throw:Error:integration_denied', 'throw:Error:method_denied',
-      'throw:Error:destination_denied', 'throw:Error:streaming_denied', 'throw:Error:binary_denied', 'throw:Error:path_denied',
+      'throw:Error:destination_denied', 'throw:Error:binary_denied', 'throw:Error:path_denied',
       'throw:Error:injection_denied', 'throw:Error:credential_injection_required', 'throw:TypeError']) {
       expect(outcomes).toContain(expected);
     }
@@ -282,6 +289,16 @@ describe('E9 policies: operationPolicy decision tables (legacy == live)', () => 
     expect(() => live.validateOperation({ ...ok, injections: [] }, 'api.openai.com', sites)).toThrow('credential_injection_required');
     expect(() => live.validateOperation({ ...ok, ref: { integrationId: 'github' } }, 'api.openai.com', sites)).toThrow('integration_denied');
     expect(() => live.validateOperation(ok, 'api.openai.com', RequestFactory.itemPolicy(['other.example']))).toThrow('destination_denied');
+  });
+
+  it('allows every response representation for an otherwise valid broker operation', () => {
+    // risk: response integrity — response shape must not be an operation-level refusal.
+    const sites = RequestFactory.itemPolicy([]);
+    const authorization = { field: 'token', target: 'header' as const, name: 'authorization', scheme: 'Bearer' as const };
+    const request = RequestFactory.build('github.api', 'github', 'api.github.com', '/repos/owner/repo', 'GET', [authorization]);
+    for (const responseType of universe.responseTypes) {
+      expect(() => live.validateOperation({ ...request, responseType }, 'api.github.com', sites), String(responseType)).not.toThrow();
+    }
   });
 
   it('Slack Web API injects only the bot token (SLACK-1)', () => {
@@ -326,21 +343,27 @@ describe('E9 policies: operationPolicy helpers (legacy == live)', () => {
     }
   });
 
-  it('validateItemHttpOperation decides identically for every method/response/encoding/injection combination', () => {
+  it('validateItemHttpOperation preserves request restrictions across methods/encodings/injections', () => {
     const mismatches: string[] = [];
     for (const method of universe.methods) {
-      for (const responseType of universe.responseTypes) {
-        for (const bodyEncoding of [undefined, 'base64'] as const) {
-          for (const injections of [[], [{ field: 'api_key', target: 'header', name: 'x', scheme: 'raw' }]] as BrokerInjection[][]) {
-            const input = RequestFactory.build('item.http', 'x', 'x.example', '/', method, injections, { responseType, bodyEncoding });
-            const before = Outcomes.of(() => legacy.validateItemHttpOperation(input), {}, '');
-            const after = Outcomes.of(() => live.validateItemHttpOperation(input), {}, '');
-            if (before !== after) mismatches.push(`${ JSON.stringify([method, responseType, bodyEncoding, injections.length]) }: ${ before } vs ${ after }`);
-          }
+      for (const bodyEncoding of [undefined, 'base64'] as const) {
+        for (const injections of [[], [{ field: 'api_key', target: 'header', name: 'x', scheme: 'raw' }]] as BrokerInjection[][]) {
+          const input = RequestFactory.build('item.http', 'x', 'x.example', '/', method, injections, { bodyEncoding });
+          const before = Outcomes.of(() => legacy.validateItemHttpOperation(input), {}, '');
+          const after = Outcomes.of(() => live.validateItemHttpOperation(input), {}, '');
+          if (before !== after) mismatches.push(`${ JSON.stringify([method, bodyEncoding, injections.length]) }: ${ before } vs ${ after }`);
         }
       }
     }
     expect(mismatches).toEqual([]);
+  });
+
+  it('allows streaming and binary representations for item.http responses', () => {
+    // risk: response integrity — owner-declared upstream responses must not be refused by a format gate.
+    const request = RequestFactory.build('item.http', 'x', 'x.example', '/', 'GET', []);
+    for (const responseType of universe.responseTypes) {
+      expect(() => live.validateItemHttpOperation({ ...request, responseType }), String(responseType)).not.toThrow();
+    }
   });
 
   it('trustedOriginsForIntegration returns equal fresh copies (and fails the same way on prototype keys)', () => {

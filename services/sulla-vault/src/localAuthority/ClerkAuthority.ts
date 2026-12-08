@@ -253,7 +253,6 @@ export class ClerkAuthority {
     method: string,
     body: unknown,
     secret: string,
-    _secrets: string[],
     generation: number,
     deadlineAt: number,
     signal?: AbortSignal,
