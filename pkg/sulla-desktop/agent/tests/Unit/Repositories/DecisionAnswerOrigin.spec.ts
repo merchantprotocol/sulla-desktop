@@ -72,9 +72,9 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
     }
   }
 
-  async function seedGraphHeader(threadId: string, agentId = 'asking-agent', lastActive?: string): Promise<void> {
-    await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type,last_active_at)
-      VALUES ($1,$1,$2,'graph',COALESCE($3::timestamptz,NOW()))`, [threadId, agentId, lastActive ?? null]);
+  async function seedGraphHeader(threadId: string, agentId = 'asking-agent', hidden = false): Promise<void> {
+    await database.query(`INSERT INTO conversation_history (id,thread_id,agent_id,type,hidden)
+      VALUES ($1,$1,$2,'graph',$3)`, [threadId, agentId, hidden]);
   }
 
   async function seedDecision(record: DecisionRecord): Promise<void> {
@@ -172,6 +172,77 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
         await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
         await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'unavailable' });
         expect(sender.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
+    it('answers a hidden graph header when delegated task custody is verified', async() => {
+      // risk: user communication — hidden is a display flag, not an authorization boundary for a delegated asker.
+      const id = `graph-hidden-custody-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const { handler, sender } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, taskStatus: 'parked' });
+        await seedGraphHeader(threadId, 'asking-agent', true);
+        await seedDecision(record);
+
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', answerDelivery: 'queued' });
+        const transcript = await database.query<{ conversation_id: string }>(
+          'SELECT conversation_id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(transcript).toEqual([{ conversation_id: threadId }]);
+        expect(sender.send).toHaveBeenCalledOnce();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
+    it('refuses a hidden graph header without delegated custody and writes nothing', async() => {
+      // risk: authorization — hidden graph history alone must not authorize answering a card.
+      const id = `graph-hidden-unproven-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const record = makeRecord(id, threadId);
+      const { handler, sender } = makeHandler();
+
+      try {
+        await seedGraphHeader(threadId, 'graph-channel', true);
+        await seedDecision(record);
+
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({
+          settled: false, conversationId: threadId,
+        });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'pending' });
+        const inbox = await database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        const transcript = await database.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        expect(inbox).toHaveLength(0);
+        expect(transcript).toHaveLength(0);
+        expect(sender.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId]);
+      }
+    });
+
+    it('uses the verified graph header agent id when it differs from task agent id', async() => {
+      // risk: routing — graph channel identity and delegated task identity are distinct; receiver follows the pinned header.
+      const id = `graph-channel-agent-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRecord(id, threadId, jobId);
+      const { handler } = makeHandler();
+
+      try {
+        await seedJob({ jobId, threadId, agentId: 'spawned-task-agent', taskStatus: 'parked' });
+        await seedGraphHeader(threadId, 'graph-channel-agent');
+        await seedDecision(record);
+
+        await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record))).resolves.toMatchObject({ settled: true });
+        const inbox = await database.query<{ receiver_agent_id: string }>(
+          'SELECT receiver_agent_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        expect(inbox).toEqual([{ receiver_agent_id: 'graph-channel-agent' }]);
       } finally {
         await cleanup(record, [threadId], [jobId]);
       }

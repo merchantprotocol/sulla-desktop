@@ -56,6 +56,8 @@ export class DecisionAnswerOriginPolicy {
       AND (${ requestedJob } IS NULL OR ${ requestedJob }=${ askerJob })
       AND (${ requestedTaskIndex } IS NULL OR ${ requestedTaskIndex }=${ askerTaskIndex })`;
 
+    // Delegated graph headers can be hidden at creation; verified task custody is the authority, not visibility.
+    // Graph.ts passes meta.wsChannel as header agent_id, so task.agent_id equality is invalid; retain header id for routing.
     return `(
       (${ originAlias }.type='chat'
         AND ${ originAlias }.deleted_at IS NULL
@@ -68,7 +70,6 @@ export class DecisionAnswerOriginPolicy {
         )))
       OR (${ originAlias }.type='graph'
         AND ${ originAlias }.deleted_at IS NULL
-        AND NOT COALESCE(${ originAlias }.hidden,FALSE)
         AND ${ originAlias }.id=${ parameters.conversationId }
         AND ${ originAlias }.thread_id=${ parameters.conversationId }
         AND ${ requestingTaskAgrees }
@@ -77,8 +78,6 @@ export class DecisionAnswerOriginPolicy {
           WHERE asker_task.job_id=${ askerJob }
             AND asker_task.task_index::text=${ askerTaskIndex }
             AND asker_task.thread_id=${ decisionAlias }.record->>'conversationId'
-            AND NULLIF(asker_task.agent_id,'') IS NOT NULL
-            AND asker_task.agent_id=${ originAlias }.agent_id
         )
       )
     )`;
