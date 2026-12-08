@@ -11,7 +11,7 @@ import { ModelRecoveryPolicy } from '../../../languagemodels/ModelRecoveryPolicy
 import { CliFaultError, CliRecoveryExhaustedError, UnsafeCliRecoveryError, runWithCliFaultRecovery } from '../../../languagemodels/cliFaultRecovery';
 import { vaultBrokerFailure, VaultLocked, VaultUnreachable } from '../../../languagemodels/failures';
 import { classifyLLMFailure } from '../../../languagemodels/providerRecovery';
-import { VaultAvailabilityGate } from '../../../languagemodels/vaultGate';
+import { VaultAvailabilityGate, VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN } from '../../../languagemodels/vaultGate';
 
 import type { VaultGate } from '../../../languagemodels/vaultGate';
 
@@ -304,7 +304,7 @@ describe('CLI recovery with a vault outage', () => {
     expect(unreachable).toBeInstanceOf(VaultUnreachable);
   });
 
-  it('allows three bounded vault waits per run, then stops retrying', async() => {
+  it('allows the bounded vault waits per run, then stops retrying', async() => {
     const vault = gate('unreachable', true);
     const operation = vi.fn(async() => { throw exitFault() });
 
@@ -312,8 +312,8 @@ describe('CLI recovery with a vault outage', () => {
       canRetry: () => true, maxAttempts: 1, backoffMs: 0, vaultGate: vault,
     }).catch(error => error);
     expect(error).toMatchObject({ name: 'VaultUnavailableError' });
-    expect(vault.waits).toBe(3);
-    expect(operation).toHaveBeenCalledTimes(4);
+    expect(vault.waits).toBe(VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN);
+    expect(operation).toHaveBeenCalledTimes(VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN + 1);
   });
 
   it('surfaces a sanitized infrastructure error if a tool starts during a successful vault wait', async() => {
@@ -338,7 +338,7 @@ describe('CLI recovery with a vault outage', () => {
     expect(new ModelRecoveryPolicy().canAdvance(classifyLLMFailure(error))).toBe(false);
   });
 
-  it('keeps fresh pod-scoped vault evidence terminal after four real record-and-clear cycles', async() => {
+  it('keeps fresh pod-scoped vault evidence terminal once the wait budget is spent (real record-and-clear cycles)', async() => {
     const podId = 'pod-budget-exhaustion';
     const health = new VaultHealthMonitor();
     const probe = vi.fn(async() => 'unlocked' as const);
@@ -356,8 +356,8 @@ describe('CLI recovery with a vault outage', () => {
     if (new ModelRecoveryPolicy().canAdvance(recovery)) fallback();
 
     expect(error).toMatchObject({ name: 'VaultUnavailableError' });
-    expect(operation).toHaveBeenCalledTimes(4);
-    expect(probe).toHaveBeenCalledTimes(3);
+    expect(operation).toHaveBeenCalledTimes(VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN + 1);
+    expect(probe).toHaveBeenCalledTimes(VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN);
     expect(health.failureSince(0, podId)).toBe('unreachable');
     expect(fallback).not.toHaveBeenCalled();
   });

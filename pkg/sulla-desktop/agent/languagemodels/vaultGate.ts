@@ -21,7 +21,12 @@ export interface VaultGate {
 export const VAULT_UNAVAILABLE_RETRY_TIMEOUT_MS = 60_000;
 export const VAULT_RETRY_INITIAL_BACKOFF_MS = 500;
 export const VAULT_RETRY_MAX_BACKOFF_MS = 8_000;
-export const VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN = 3;
+/**
+ * One bounded wait per CLI run: the same replay count as before this fix, so a
+ * longer outage window never multiplies replays of a turn whose tool safety
+ * can't be fully proven (see PR #3526 final review FINAL-1..3).
+ */
+export const VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN = 1;
 
 export type VaultAvailability = 'unlocked' | 'locked' | 'unreachable';
 export type VaultAvailabilityProbe = (signal: AbortSignal) => Promise<VaultAvailability>;
