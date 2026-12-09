@@ -19,12 +19,12 @@ import { agentOccurrence, consumeAgentOccurrence } from './agentInvocation.js';
 import { closeDb, pool } from './db.js';
 import { closeEvents, emitEvent } from './events.js';
 import { OnDemandRuntimeLauncher } from './runtime.js';
-import { DesktopAgentLauncher, ScopedToolClient } from './toolClient.js';
+import { DesktopAgentLauncher, WorkflowToolClient } from './toolClient.js';
 
 const executionId = process.env.SULLA_EXECUTION_ID ?? '';
 const runToken = process.env.SULLA_RUN_TOKEN ?? '';
 const ownerId = `runner-${ process.pid }-${ crypto.randomBytes(4).toString('hex') }`;
-const tools = new ScopedToolClient(runToken);
+const tools = new WorkflowToolClient(runToken);
 const agents = new DesktopAgentLauncher(tools);
 const runtimes = new OnDemandRuntimeLauncher();
 

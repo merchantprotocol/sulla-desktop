@@ -23,7 +23,7 @@ function unwrap(value: any): any {
   return current;
 }
 
-export class ScopedToolClient {
+export class WorkflowToolClient {
   constructor(private readonly token: string) {}
 
   async call(tool: string, input: Record<string, unknown>, category?: string): Promise<any> {
@@ -49,6 +49,10 @@ export class ScopedToolClient {
   }
 }
 
+export interface WorkflowToolInvoker {
+  call(tool: string, input: Record<string, unknown>, category?: string): Promise<any>;
+}
+
 function findJob(value: any, jobId: string): any | null {
   if (!value || typeof value !== 'object') return null;
   if (value.jobId === jobId || value.id === jobId) return value;
@@ -60,7 +64,10 @@ function findJob(value: any, jobId: string): any | null {
 }
 
 export class DesktopAgentLauncher {
-  constructor(private readonly tools: ScopedToolClient) {}
+  constructor(
+    private readonly tools: WorkflowToolInvoker,
+    private readonly wait: (milliseconds: number) => Promise<void> = delay,
+  ) {}
 
   async run(agentId: string, prompt: string, label: string, nodeId?: string, occurrence = 0): Promise<{ output: unknown; threadId?: string }> {
     // `sulla-desktop` is the default Desktop persona, not an agent-definition
@@ -70,8 +77,7 @@ export class DesktopAgentLauncher {
     const jobId = launched?.jobId ?? launched?.id;
     if (!jobId) throw new Error(`meta/spawn_agent did not return a job id: ${ JSON.stringify(launched) }`);
 
-    const deadline = Date.now() + 30 * 60_000;
-    while (Date.now() < deadline) {
+    while (true) {
       const snapshot = await this.tools.call('check_agent_jobs', { jobId }, 'agents');
       const job = findJob(snapshot, jobId) ?? snapshot;
       const status = String(job?.status ?? '').toLowerCase();
@@ -84,8 +90,7 @@ export class DesktopAgentLauncher {
       if (['failed', 'blocked', 'stopped', 'cancelled'].includes(status)) {
         throw new Error(`Agent ${ label } ended ${ status }: ${ job.error ?? job.summary ?? 'no detail' }`);
       }
-      await delay(2_000);
+      await this.wait(2_000);
     }
-    throw new Error(`Agent ${ label } exceeded the 30 minute workflow node limit`);
   }
 }
