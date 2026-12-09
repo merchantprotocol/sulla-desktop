@@ -107,7 +107,8 @@ export class UseCaseFilesMigrationRepository {
   async disableMissing(active: ReadonlySet<string>, retiredAgentSlugs: readonly string[]): Promise<void> {
     const activeSlugs = (prefix: string) => [...active].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
     await this.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='archive',updated_at=NOW()
-      WHERE slug=ANY($1::text[]) OR (use_case_file_id IS NOT NULL AND NOT (slug=ANY($2::text[])))`,
+      WHERE use_case_file_id IS NOT NULL
+        AND (slug=ANY($1::text[]) OR NOT (slug=ANY($2::text[])))`,
     [retiredAgentSlugs, activeSlugs('agents/')]);
     await this.db.query(`UPDATE skill_definitions SET enabled=FALSE,deleted_at=COALESCE(deleted_at,NOW()),updated_at=NOW()
       WHERE use_case_file_id IS NOT NULL AND NOT (slug=ANY($1::text[]))`, [activeSlugs('skills/')]);

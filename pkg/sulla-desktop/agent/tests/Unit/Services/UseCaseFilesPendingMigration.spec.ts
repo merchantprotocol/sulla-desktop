@@ -106,6 +106,7 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
   }),
 } }));
 
+import { RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
 
 const SCHEMA = `
@@ -321,6 +322,19 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       .toEqual({ status: 'archive', enabled: false, use_case_file_id: OTHER, use_case_version_id: OTHER_V });
     expect(schedule.archiveWorkflow).toHaveBeenCalledWith('missing-linked-flow');
     expect(schedule.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  // risk: data-integrity — completed-mode revocation never changes a DB-only agent.
+  it('preserves a DB-only retired agent row with no Files ownership pointer', async() => {
+    const slug = RETIRED_CODING_MANAGER_SLUGS[0];
+    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind)
+      VALUES ($1,$2,'DB-only retired agent','production',TRUE,'local')`, [`db-only-${ slug }`, slug]);
+    await f.db.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW() WHERE singleton=TRUE');
+
+    await new SullaUseCaseFiles(files).scan();
+
+    expect((await f.db.query('SELECT status,enabled,use_case_file_id FROM agent_definitions WHERE slug=$1', [slug])).rows[0])
+      .toEqual({ status: 'production', enabled: true, use_case_file_id: null });
   });
 
   // risk: data-integrity — only the active published version may reach the runtime.
