@@ -8,6 +8,8 @@ import { PostgresConnection } from '@sulla/foundation/postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
+import { DecisionRouteResolver } from '../../../services/DecisionRouteResolver';
+import { DecisionService } from '../../../services/DecisionService';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import { TestDatabase } from '../../Support/TestDatabase';
 
@@ -39,6 +41,18 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
     questions: [{ question: 'Color?', options: [{ label: 'Blue' }, { label: 'Red' }] }],
   });
 
+  const makeRoutedRecord = (id: string, conversationId: string, jobId: string): DecisionRecord => ({
+    ...makeRecord(id, conversationId, jobId),
+    route: {
+      authority: 'any',
+      chain: [
+        { threadId: `${ conversationId }-parent`, channel: 'sulla-desktop', agentId: 'manager', jobId: `${ jobId }-parent`, taskIndex: 0, kind: 'agent' },
+        { threadId: `${ conversationId }-human`, channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+      ],
+      holderIndex: 0, holderSince: Date.now(), history: [],
+    },
+  });
+
   const makeHandler = () => {
     const sender = { send: vi.fn(async() => true) };
     const jobMessages = { send: vi.fn(async() => true) };
@@ -46,6 +60,11 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
       { find: (record, options) => repository.findConversation(record, options) }, sender, jobMessages);
     return { handler, sender, jobMessages };
   };
+
+  const makeService = (handler: LateDecisionAnswerHandler) => new DecisionService(handler, {
+    pendingDecisions: repository,
+    routeResolver: new DecisionRouteResolver(repository),
+  });
 
   const answer = (record: DecisionRecord): DecisionResponse => ({
     id: record.id, conversationId: record.conversationId, action: 'answered',
@@ -127,6 +146,41 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
         expect(inbox[0]).toMatchObject({ kind: 'human', receiver_thread_id: threadId, receiver_agent_id: 'asking-agent', delivered_at: null });
         expect(sender.send).toHaveBeenCalledOnce();
         expect(jobMessages.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
+    it('keeps an agent-held card pending when its answer origin is unavailable, then retries with one durable delivery', async() => {
+      // risk: answer loss — an unavailable transcript origin must not consume the human card before the durable answer write.
+      const id = `graph-origin-retry-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRoutedRecord(id, threadId, jobId);
+      const response = answer(record);
+      const { handler, sender } = makeHandler();
+      const service = makeService(handler);
+
+      try {
+        await seedJob({ jobId, threadId, taskStatus: 'parked' });
+        await seedDecision(record);
+
+        await expect(service.resolve(response, { kind: 'human' })).resolves.toMatchObject({ settled: false });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'pending', attention: 'active', route: { holderIndex: 0 } });
+        await expect(database.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`])).resolves.toHaveLength(0);
+        await expect(database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`])).resolves.toHaveLength(0);
+        expect(sender.send).not.toHaveBeenCalled();
+
+        await seedGraphHeader(threadId);
+        await expect(service.resolve(response, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued',
+          answeredBy: { kind: 'human' }, answers: response.answers });
+        const transcript = await database.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        const inbox = await database.query<{ message_id: string; receiver_agent_id: string; receiver_thread_id: string }>(
+          'SELECT message_id,receiver_agent_id,receiver_thread_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        expect(transcript).toHaveLength(1);
+        expect(inbox).toEqual([{ message_id: `decision-answer:${ id }`, receiver_agent_id: 'asking-agent', receiver_thread_id: threadId }]);
+        expect(sender.send).toHaveBeenCalledOnce();
       } finally {
         await cleanup(record, [threadId], [jobId]);
       }
