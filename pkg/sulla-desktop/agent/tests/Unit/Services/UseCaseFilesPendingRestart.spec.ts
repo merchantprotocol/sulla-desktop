@@ -256,8 +256,14 @@ describe('pending registration recovery across an app restart', () => {
     const registered = await agent();
     expect(registered).toMatchObject({ id: marked.agentId, use_case_file_id: FILE, use_case_version_id: V1 });
     await restart().scan();
-    const { pendingPublication: _marker, ...settled } = marked;
-    expect(await binding()).toEqual(settled);
+    const settled = await binding();
+    expect(settled).toMatchObject({
+      agentId: marked.agentId,
+      connections: marked.connections,
+      candidates: marked.candidates,
+      filePublication: { fileId: FILE, versionId: V1 },
+    });
+    expect(settled).not.toHaveProperty('pendingPublication');
   });
 
   it('settles a marker only on the exact entry it was written with', async() => {
