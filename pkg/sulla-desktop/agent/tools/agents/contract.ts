@@ -163,13 +163,20 @@ export function contractReturnStatus(contract: AgentContractSpec, result: unknow
 /** Human/orchestrator-readable rendering of a returned contract. */
 export function formatContractResult(contract: AgentContractSpec, result: any, summary?: string): string {
   const lines: string[] = [];
-  if (summary?.trim()) lines.push(summary.trim());
   if (!contract.schema && result && typeof result === 'object') {
-    if (!summary?.trim() && typeof result.summary === 'string') lines.push(result.summary.trim());
-    if (result.output !== undefined) {
+    // The default contract has one content-bearing field: output. Its summary
+    // is metadata/fallback, not another body to concatenate. Prefer output by
+    // field identity rather than comparing text, so equal summary/output
+    // values are rendered once while identical text from separate jobs stays
+    // independent.
+    if (result.output !== undefined && result.output !== null && result.output !== '') {
       lines.push(typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2));
+    } else {
+      const fallbackSummary = summary?.trim() || (typeof result.summary === 'string' ? result.summary.trim() : '');
+      if (fallbackSummary) lines.push(fallbackSummary);
     }
   } else if (contract.name === 'ui-test-issues' && result && typeof result === 'object') {
+    if (summary?.trim()) lines.push(summary.trim());
     const counts = result.summary ?? {};
     lines.push(`PASS ${ counts.pass ?? 0 }  ·  FAIL ${ counts.fail ?? 0 }  ·  BLOCKED ${ counts.blocked ?? 0 }  ·  NOT RUN ${ counts.notRun ?? 0 }`);
     const issues = Array.isArray(result.issues) ? result.issues : [];
@@ -181,6 +188,7 @@ export function formatContractResult(contract: AgentContractSpec, result: any, s
       if (issue.expected) lines.push(`Expected: ${ issue.expected }`);
     }
   } else {
+    if (summary?.trim()) lines.push(summary.trim());
     lines.push(JSON.stringify(result, null, 2));
   }
   return lines.filter(Boolean).join('\n');
