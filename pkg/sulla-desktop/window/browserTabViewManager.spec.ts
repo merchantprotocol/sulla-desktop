@@ -365,7 +365,7 @@ describe('BrowserTabViewManager window ownership', () => {
     };
     const firstPopup = popupFor();
     const secretUrl = 'https://id.example.test/oauth?token=synthetic-secret-marker';
-    const log = vi.spyOn(console, 'log');
+    const log = vi.spyOn(Logging.sulla, 'log');
     try {
       parentContents.emit('did-create-window', firstPopup, { url: secretUrl });
       firstPopup.webContents.emit('console-message', { lineNumber: 9, level: 'error', message: 'synthetic-secret-marker' });

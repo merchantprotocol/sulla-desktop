@@ -40,9 +40,24 @@ const TAB_ID = 'credential-egress-test';
 const bridgeSlot = vi.hoisted(() => ({ bridge: null as GuestBridge | null }));
 const tabViewSlot = vi.hoisted(() => ({ webContents: null as any, views: new Map<string, any>() }));
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
+const inlineSessions = vi.hoisted(() => ({
+  openOrNavigate: vi.fn(async({ assetId, url }: { assetId: string; url: string }) => ({
+    assetId, snapshot: { sessionId: 'inline-synthetic-session', status: 'loading', lastAction: `Opened ${ url }` },
+  })),
+  closeForAgent: vi.fn(async() => ({ closed: true, response: 'Closed browser session.' })),
+  bridgeForAgent: vi.fn(async() => ({ error: 'No inline browser session is available.' })),
+  needsHuman: vi.fn(async() => ({ success: true, message: 'Human task saved.' })),
+  listForAgents: vi.fn(async() => []),
+  getWebContents: vi.fn(() => null),
+  runAction: vi.fn(async(_sessionId: string, _description: string, operation: () => Promise<unknown>) => operation()),
+}));
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  HUMAN_CLOSED_BROWSER_MESSAGE: 'The human closed the browser card.',
+  inlineBrowserSessionService: inlineSessions,
+}));
 vi.mock('../../../tools/browser/resolve_bridge', () => ({
-  resolveBridge: async(_assetId: string, _caller: unknown) => ({ bridge: bridgeSlot.bridge, assetId: TAB_ID }),
+  resolveBridge: async(_assetId: string, _caller: unknown) => ({ bridge: bridgeSlot.bridge, assetId: TAB_ID, sessionId: 'inline-synthetic-session' }),
   isBridgeResolved: (result: unknown) => !!result && typeof result === 'object' && 'bridge' in result,
 }));
 vi.mock('../../../tools/browser/screenshot_store', () => ({

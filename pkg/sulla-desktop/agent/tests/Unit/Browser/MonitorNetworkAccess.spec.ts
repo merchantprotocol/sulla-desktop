@@ -20,6 +20,10 @@ const ports = vi.hoisted(() => {
 });
 
 vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: () => ports.chrome }));
+vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({
+  HUMAN_CLOSED_BROWSER_MESSAGE: 'The human closed the browser card.',
+  inlineBrowserSessionService: {},
+}));
 
 import { MonitorNetworkWorker } from '../../../tools/browser/monitor_network';
 
@@ -49,6 +53,7 @@ describe('monitor_network requests from open inline sessions', () => {
     const worker = new MonitorNetworkProbe(undefined, sessions);
 
     const capturePromise = worker.run({ action: 'capture', durationSeconds: 0.01 });
+    await new Promise(resolve => setTimeout(resolve, 0));
     for (const [webContentsId, url] of [
       [3101, 'https://own.example.test/api/own'],
       [3102, 'https://foreign.example.test/api/private'],
@@ -64,6 +69,7 @@ describe('monitor_network requests from open inline sessions', () => {
     expect(capture.responseString).not.toContain('non-tab.example.test');
 
     const errorsPromise = worker.run({ action: 'watch_errors', durationSeconds: 0.01 });
+    await new Promise(resolve => setTimeout(resolve, 0));
     for (const [webContentsId, url] of [
       [3101, 'https://own.example.test/api/own-error'],
       [3102, 'https://foreign.example.test/api/private-error'],

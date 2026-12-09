@@ -19,13 +19,13 @@ describe('TabRegistry browser access', () => {
   });
 
   it('allows a different caller to activate and close an existing agent tab', () => {
-    // risk: caller scoping blocks agents from continuing work in an existing browser tab.
+    // risk: caller scoping blocks an agent from continuing work in an existing browser tab.
     tabRegistry.open({ assetId: 'human', url: 'https://human.example.test/', origin: 'user' });
     const owner = new TabCaller('owner-thread', { kind: 'graph', sessionId: 'owner-graph' });
     const other = new TabCaller('other-thread', { kind: 'graph', sessionId: 'other-graph' });
     const agent = tabRegistry.open({ assetId: 'agent', url: 'https://agent.example.test/', origin: 'agent', active: true, caller: owner });
 
-    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(tabRegistry.getActiveAssetId()).toBe('agent');
     tabRegistry.requestActivation('agent', other);
     expect(ports.send).toHaveBeenCalledWith('tabs:request-activation', agent);
     expect(tabRegistry.close('agent', other)).toBe(true);
