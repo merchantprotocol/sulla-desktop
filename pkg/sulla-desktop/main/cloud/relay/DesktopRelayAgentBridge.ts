@@ -124,7 +124,6 @@ export class DesktopRelayAgentBridge {
     this.finalTextByThread.set(threadId, text);
     this.streamedByThread.delete(threadId);
     this.lastCommittedIdByThread.set(threadId, id);
-    this.producerIdentityByThread.delete(threadId);
     this.outbox.sendChatFrame(threadId, { type: 'message', content: text, id, ...(spoken ? { spoken: true } : {}) });
   }
 
@@ -160,7 +159,9 @@ export class DesktopRelayAgentBridge {
     const kind = typeof data.kind === 'string' ? data.kind : '';
     const threadId = typeof data.thread_id === 'string' ? data.thread_id : '';
     const producerIdentity = this.scribe.readProducerIdentity(data);
-    if (threadId && producerIdentity && (kind === 'streaming' || kind === 'streaming_complete')) this.producerIdentityByThread.set(threadId, producerIdentity);
+    if (threadId && producerIdentity && ['streaming', 'streaming_complete', 'progress', ''].includes(kind)) {
+      this.producerIdentityByThread.set(threadId, producerIdentity);
+    }
     if (threadId && RICH_CARD_KINDS.includes(kind)) {
       if (threadId.startsWith('remote_')) return;
       await this.cards.registerMobileCard(threadId, kind, data);
@@ -210,7 +211,7 @@ export class DesktopRelayAgentBridge {
     }
     if (kind === 'progress' || kind === '') {
       // Identity, never text, determines whether two outputs are the same reply.
-      await this.commitAssistantText(threadId, stripped, false, producerIdentity);
+      await this.commitAssistantText(threadId, stripped, false, producerIdentity ?? this.producerIdentityByThread.get(threadId));
     }
     // Any other kind (e.g. thinking_complete) — intentionally ignored.
   }

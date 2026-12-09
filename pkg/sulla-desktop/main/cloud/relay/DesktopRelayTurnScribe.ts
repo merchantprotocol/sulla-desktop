@@ -37,8 +37,8 @@ export class DesktopRelayTurnScribe {
   readProducerIdentity(value: unknown): ProducerIdentity | undefined {
     if (!value || typeof value !== 'object') return undefined;
     const event = value as Record<string, unknown>;
-    const candidate = event.producerIdentity && typeof event.producerIdentity === 'object'
-      ? event.producerIdentity as Record<string, unknown>
+    const candidate = event.producer && typeof event.producer === 'object'
+      ? event.producer as Record<string, unknown>
       : event;
     if (candidate.producerKind !== 'assistant_reply'
       || typeof candidate.runId !== 'string' || !candidate.runId
