@@ -247,7 +247,7 @@ describe('Codex quiet stream watchdog', () => {
   // Jonathon (2026-11-24): an agent is stalled only when its WHOLE loop is idle.
   const emit = (run: Awaited<ReturnType<typeof launch>>, event: unknown) => run.proc.stdout.write(JSON.stringify(event) + '\n');
 
-  it('records a Codex --json fixture turn, complete reasoning and final message in order', async() => {
+  it('builds the recorder without throwing, records the prompt, and preserves the Codex --json fixture turn', async() => {
     // risk: worker audit logs lose Codex prompts, reasoning, tool arguments/results, or terminal completion.
     const logger = new FixtureTranscriptLogger();
     const run = await launch('container', new RecordingEvidenceWriter(), logger);
@@ -259,6 +259,7 @@ describe('Codex quiet stream watchdog', () => {
     run.proc.emit('close', 0, null);
     await run.finished;
     await vi.advanceTimersByTimeAsync(0);
+    expect(run.outcome()).not.toBeInstanceOf(Error);
 
     const transcript = logger.records.map(record => record.event).filter(event => event.type === 'cli_event') as any[];
     const tool = transcript.find(event => event.direction === 'stdout' && event.event.type === 'item.completed' && event.event.item?.type === 'mcp_tool_call');
@@ -267,6 +268,7 @@ describe('Codex quiet stream watchdog', () => {
     const prompt = transcript.find(event => event.direction === 'prompt');
 
     expect(run.outcome()).toMatchObject({ text: 'The fixture is complete.' });
+    expect(prompt).toBeDefined();
     expect(transcript.map(event => event.direction)).toEqual([
       'prompt', 'stdout', 'stdout', 'stdout', 'stdout', 'stdout', 'stdout', 'stdout', 'stderr', 'exit',
     ]);

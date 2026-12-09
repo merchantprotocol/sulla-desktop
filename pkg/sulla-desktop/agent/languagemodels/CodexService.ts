@@ -747,6 +747,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const diagnosticRunId = options.diagnosticRunId ?? crypto.randomUUID();
     const taskMetadata = options.state?.metadata;
     const task = (taskMetadata && 'modelDecisionTask' in taskMetadata ? taskMetadata.modelDecisionTask : undefined) as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
+    const stallEvidence = new CliStallEvidenceRecorder(this.stallEvidenceWriter, {
+      provider: 'codex', jobId: task?.jobId, taskIndex: task?.taskIndex, threadId: task?.threadId ?? convId,
+    });
+    // Signal immediately, before credential/config/file setup starts.
+    try { callbacks.onActivity?.('Preparing your turn…', 'status') } catch { /* renderer unavailable */ }
+    const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     const transcriptRecorder = new CliTranscriptRecorder(this.transcriptLogger,
       options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId, {
         provider: 'codex',
@@ -756,12 +762,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         taskIndex: task?.taskIndex,
         agentId: resolveAgentIdentity(options.state?.metadata ?? {} as any),
       });
-    const stallEvidence = new CliStallEvidenceRecorder(this.stallEvidenceWriter, {
-      provider: 'codex', jobId: task?.jobId, taskIndex: task?.taskIndex, threadId: task?.threadId ?? convId,
-    });
-    // Signal immediately, before credential/config/file setup starts.
-    try { callbacks.onActivity?.('Preparing your turn…', 'status') } catch { /* renderer unavailable */ }
-    const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
     mark('session');
     const transport = getProviderExecutionTransport();
     const initialTransportContext = await transport.context({
