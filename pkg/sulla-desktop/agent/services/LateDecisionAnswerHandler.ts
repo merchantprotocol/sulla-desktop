@@ -105,9 +105,11 @@ export class LateDecisionAnswerHandler {
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
-      if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, { kind: 'human' }, answers)) {
+      if (existing && ['queued', 'processing', 'delivered', 'unavailable', 'interrupted'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, { kind: 'human' }, answers)) {
         if (retainOnly && existing.answerDelivery === 'queued') {
           await this.decisions.markQuestionAnswerUnavailable?.(record.id, existing.answerAttempt, record.conversationId);
+        } else if (!retainOnly && origin.type !== 'graph' && ['queued', 'interrupted'].includes(existing.answerDelivery ?? '')) {
+          await this.wakeAnswer(record);
         }
         return retainOnly
           ? { ...receipt, reason: 'The answer is retained in the original chat; its delegated asker cannot be restarted.' }

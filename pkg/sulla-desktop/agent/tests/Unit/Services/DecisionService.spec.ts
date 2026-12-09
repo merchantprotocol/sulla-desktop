@@ -77,7 +77,7 @@ describe('DecisionService', () => {
     await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
     await Promise.resolve();
 
-    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.anything(), h.response.answers, expect.any(String), { retainOnly: true });
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.anything(), h.response.answers, expect.any(String), { retainOnly: true, originHeaderId: 'origin-chat', originAgentId: undefined });
     expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: h.response.answers });
     expect(h.wake).not.toHaveBeenCalled();
     expect(h.decisions.settle).not.toHaveBeenCalled();

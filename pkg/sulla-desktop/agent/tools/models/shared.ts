@@ -5,6 +5,8 @@
 
 import { integrations } from '../../integrations/catalog';
 import { modelDiscoveryService } from '../../languagemodels/ModelDiscoveryService';
+import { SingleFlightTtlCache } from '../../languagemodels/SingleFlightTtlCache';
+import { antigravityGuestCommand } from '../../languagemodels/antigravityCliConfig';
 import { getIntegrationService } from '../../services/IntegrationService';
 import { runCommand } from '../util/CommandRunner';
 
@@ -15,11 +17,12 @@ export const CLI_PROVIDERS: Record<string, { command: string; versionCommand: st
   codex:         { command: 'codex', versionCommand: 'codex --version' },
   opencode:      { command: 'opencode', versionCommand: 'opencode --version' },
   cursor:        { command: 'cursor-agent', versionCommand: 'cursor-agent --version' },
+  antigravity:   { command: 'agy', versionCommand: 'agy --version' },
 };
 
 const CLI_PATH = 'export PATH="$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH";';
 
-const EXTRA_SUPPORTED_PROVIDER_IDS = new Set(['claude-code', 'codex', 'opencode', 'cursor', 'custom']);
+const EXTRA_SUPPORTED_PROVIDER_IDS = new Set([...Object.keys(CLI_PROVIDERS), 'custom']);
 
 export interface ProviderRuntimeStatus {
   providerId:       string;
@@ -36,14 +39,45 @@ export interface ProviderRuntimeStatus {
     connectedAt?: string;
   }[];
   commandLine: {
-    required:  boolean;
-    command?:  string;
-    installed: boolean;
-    version?:  string;
-    error?:    string;
+    required:       boolean;
+    command?:       string;
+    installed:      boolean;
+    authenticated?: boolean;
+    version?:       string;
+    error?:         string;
   };
   sullaCompatible: boolean;
   ready:           boolean;
+}
+
+const antigravityStatus = new SingleFlightTtlCache<ProviderRuntimeStatus['commandLine']>(30_000);
+
+export function clearAntigravityStatus(): void { antigravityStatus.clear() }
+
+async function getAntigravityStatus(): Promise<ProviderRuntimeStatus['commandLine']> {
+  return antigravityStatus.fresh() ?? antigravityStatus.join(async() => {
+    const base = { required: true, command: 'agy' };
+    const options = { runInGuest: true, timeoutMs: 10_000, maxOutputChars: 8_000 };
+    const version = await runCommand(antigravityGuestCommand('--version'), [], options);
+    if (version.exitCode !== 0) {
+      return { ...base, installed: false, error: 'Choose Connect Google Antigravity to install the CLI.' };
+    }
+    const installed = { ...base, installed: true, version: (version.stdout || version.stderr).trim() };
+    const help = await runCommand(antigravityGuestCommand('--help'), [], options);
+    const flags = `${ help.stdout }\n${ help.stderr }`;
+    if (!flags.includes('--input-format') || !flags.includes('--output-format')) {
+      return { ...installed, authenticated: false, error: 'Choose Connect Google Antigravity to update the CLI.' };
+    }
+    const models = await runCommand(antigravityGuestCommand('models'), [], options);
+    const authenticated = models.exitCode === 0 && !!models.stdout.trim();
+    const status = authenticated
+      ? { ...installed, authenticated }
+      : {
+        ...installed, authenticated, error: 'Choose Connect Google Antigravity to sign in with Google.',
+      };
+    if (authenticated) antigravityStatus.store(status);
+    return status;
+  });
 }
 
 export function getAiProviderIntegrations() {
@@ -59,6 +93,7 @@ export function isSullaCompatibleProvider(providerId: string): boolean {
 }
 
 export async function getCliStatus(providerId: string): Promise<ProviderRuntimeStatus['commandLine']> {
+  if (providerId === 'antigravity') return getAntigravityStatus();
   const cli = CLI_PROVIDERS[providerId];
   if (!cli) return { required: false, installed: true };
 
@@ -101,7 +136,9 @@ export async function getProviderRuntimeStatus(providerId: string): Promise<Prov
     getCliStatus(providerId),
   ]);
 
-  const connected = vaultConnected || ((providerId === 'opencode' || providerId === 'cursor') && commandLine.installed);
+  const connected = providerId === 'antigravity'
+    ? commandLine.authenticated === true
+    : vaultConnected || ((providerId === 'opencode' || providerId === 'cursor') && commandLine.installed);
 
   const sullaCompatible = isSullaCompatibleProvider(providerId);
   const ready = connected && sullaCompatible && (!commandLine.required || commandLine.installed);

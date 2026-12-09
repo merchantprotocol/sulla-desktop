@@ -615,6 +615,9 @@ export interface IpcMainInvokeEvents {
   // #region Model Provider Service (source of truth)
   'model-provider:get-state':              () => { primaryProvider: string; secondaryProvider: string; heartbeatProvider: string; subconsciousProvider: string; activeModelId: string; modelMode: 'local' | 'remote'; secondaryModelId: string; heartbeatModelId: string; subconsciousModelId: string };
   'model-provider:get-providers':          () => { id: string; name: string; connected: boolean; connectionStatus?: 'unknown'; accessMethod?: import('@pkg/shared/providerAccess').ProviderAccessMethod; accessLabel?: string; selectable?: boolean }[];
+  'antigravity-login:start':              () => { connected: boolean };
+  'antigravity-login:finish':             (code: string) => void;
+  'antigravity-login:cancel':             () => void;
   'model-provider:get-accounts':           (providerId: string) => { accountId: string; label: string; active: boolean; connected: boolean }[];
   'model-provider:set-active-account':     (providerId: string, accountId: string) => void;
   'model-provider:get-models':             (providerId: string) => { id: string; name: string; description?: string; selectionMode?: import('@pkg/shared/providerAccess').ModelSelectionMode }[];

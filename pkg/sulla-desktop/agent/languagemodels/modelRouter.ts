@@ -85,6 +85,7 @@ function emptyClasses(): Record<ModelClass, ClassModel[]> {
 }
 
 export function recommendedState(connected = providerOrder): EditableState {
+  connected = connected.filter(provider => provider !== 'antigravity');
   const classes = emptyClasses();
   for (const provider of providerOrder) for (const cls of MODEL_CLASSES) {
     for (const model of DEFAULT_MODELS[provider]?.[cls] || []) classes[cls].push({ provider, model });
@@ -545,6 +546,7 @@ export class ModelRouter {
     // A human's explicit selector choice is a hard route boundary. Recovery may retry this
     // exact route, but it must never substitute a configured alternate provider or model.
     if (pinned) {
+      if (target === 'subconscious' && pinned.provider === 'antigravity') return [];
       const provider = live.get(pinned.provider);
       if (!provider?.connected && !provider?.connectionUnknown) throw new Error(`Provider ${ pinned.provider } is not connected for the selected account`);
       const advertised = provider?.models.find(model => model.id === pinned.model);
@@ -572,6 +574,7 @@ export class ModelRouter {
     if (!previewState) await this.loadHealth();
     const now = Date.now(); const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = []; const skipped: string[] = [];
     for (let item of source) {
+      if (item.provider === 'antigravity') continue;
       const provider = live.get(item.provider);
       // Discovery is advisory; unknown status still enters authenticated execution.
       if (!provider?.connected && !provider?.connectionUnknown) continue;
@@ -609,6 +612,8 @@ export class ModelRouter {
    * and record what changed since the previous check.
    */
   async refreshCatalog(): Promise<ModelCatalogReport> {
+    const { clearAntigravityStatus } = await import('../tools/models/shared');
+    clearAntigravityStatus();
     const { sharedModelCatalog } = await import('./sharedModelCatalog');
     await sharedModelCatalog.refreshNow();
     this.invalidateLiveProviders();
@@ -617,6 +622,7 @@ export class ModelRouter {
     const checks: NonNullable<ModelCatalogReport['checks']> = [];
     for (const [id, p] of live) {
       if (!p.connected) continue;
+      if (id === 'antigravity') continue; // This integration uses the CLI's configured default.
       const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode'].includes(model.id));
       // Codex's Auto sentinel is a valid selectable CLI route; it is intentionally
       // excluded from concrete catalog diffs, but must not turn a successful refresh

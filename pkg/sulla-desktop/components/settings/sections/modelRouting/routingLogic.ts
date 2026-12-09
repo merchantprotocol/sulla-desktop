@@ -39,6 +39,7 @@ const PROVIDER_META: Record<string, ProviderMeta> = {
   anthropic:          { name: 'Anthropic', letter: 'A' },
   openai:             { name: 'OpenAI', letter: 'O' },
   google:             { name: 'Google Gemini', letter: 'G' },
+  antigravity:        { name: 'Google Antigravity', letter: 'G' },
   grok:               { name: 'Grok', letter: 'K' },
   deepseek:           { name: 'DeepSeek', letter: 'D' },
   kimi:               { name: 'Kimi', letter: 'K' },

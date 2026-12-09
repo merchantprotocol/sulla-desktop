@@ -51,7 +51,7 @@ export function usedBy(state: Pick<ModelRoutingState, 'agentsList' | 'subconscio
 
 /** Connected providers not yet in a role, in the page's provider order. */
 export function addableProviders(state: ModelRoutingState, cls: ModelClass, lane: readonly ClassModel[]): string[] {
-  return state.providers.filter(p => p.connected && (cls !== 'local' || p.local) && !lane.some(m => m.provider === p.id)).map(p => p.id);
+  return state.providers.filter(p => p.id !== 'antigravity' && p.connected && (cls !== 'local' || p.local) && !lane.some(m => m.provider === p.id)).map(p => p.id);
 }
 
 /** The model a new chip starts on: the provider's first real model, never on the never-use list. */

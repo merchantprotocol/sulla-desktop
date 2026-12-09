@@ -58,10 +58,10 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
     agentId?: string;
     jobStatus?: string;
     taskStatus?: string;
+    createdAt?: number;
   }): Promise<void> {
-    const now = Date.now();
     await jobs.insertJob({
-      jobId: input.jobId, status: 'running', createdAt: now, finishedAt: null, taskCount: 1, results: [],
+      jobId: input.jobId, status: 'running', createdAt: input.createdAt ?? Date.now(), finishedAt: null, taskCount: 1, results: [],
       visibility: 'hidden', parentChannel: 'sulla-desktop', parentThreadId: `${ input.threadId }-parent`,
       tasks: [{ agentId: input.agentId ?? 'asking-agent', label: 'asking task', prompt: 'test',
         status: input.taskStatus ?? 'parked', threadId: input.threadId, spawnMode: 'async' }],
@@ -361,6 +361,83 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
         expect(inbox).toEqual([{ receiver_agent_id: 'graph-channel-agent' }]);
       } finally {
         await cleanup(record, [threadId, chatHeaderId], [jobId]);
+      }
+    });
+
+    it('rejects an old task after thread reuse and accepts the current owner without stale writes', async() => {
+      // risk: authorization and data loss — a historical task/thread link must not let an old card write into a reassigned thread.
+      const id = `graph-reassigned-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const oldJobId = `${ id }-old-job`;
+      const currentJobId = `${ id }-current-job`;
+      const oldRecord = makeRecord(`${ id }-old`, threadId, oldJobId);
+      const currentRecord = makeRecord(`${ id }-current`, threadId, currentJobId);
+      const { handler, sender } = makeHandler();
+      const oldCreatedAt = Date.now() - 2_000;
+
+      try {
+        await seedJob({ jobId: oldJobId, threadId, agentId: 'old-agent', taskStatus: 'parked', createdAt: oldCreatedAt });
+        await seedJob({ jobId: currentJobId, threadId, agentId: 'current-agent', taskStatus: 'parked', createdAt: oldCreatedAt + 1_000 });
+        await seedGraphHeader(threadId, 'current-agent');
+        await seedDecision(oldRecord);
+        await seedDecision(currentRecord);
+
+        const oldResult = await handler.handle({ ...oldRecord, answeredBy: { kind: 'human' } }, answer(oldRecord));
+        const oldPersisted = await repository.findById(oldRecord.id);
+        const oldTranscript = await database.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ oldRecord.id }`]);
+        const oldInbox = await database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ oldRecord.id }`]);
+        const oldWakeCount = sender.send.mock.calls.length;
+
+        const currentResult = await handler.handle({ ...currentRecord, answeredBy: { kind: 'human' } }, answer(currentRecord));
+        const currentPersisted = await repository.findById(currentRecord.id);
+        const currentTranscript = await database.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ currentRecord.id }`]);
+        const currentInbox = await database.query<{ receiver_agent_id: string; receiver_thread_id: string; delivered_at: Date | null }>(
+          'SELECT receiver_agent_id,receiver_thread_id,delivered_at FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ currentRecord.id }`]);
+
+      expect(oldResult).toMatchObject({ settled: false, conversationId: threadId, reason: expect.stringContaining('question was not closed') });
+        expect(oldPersisted).toMatchObject({ status: 'pending' });
+        expect(oldTranscript).toHaveLength(0);
+        expect(oldInbox).toHaveLength(0);
+        expect(oldWakeCount).toBe(0);
+        expect(currentResult).toMatchObject({ settled: true, conversationId: threadId });
+        expect(currentPersisted).toMatchObject({ status: 'answered', answerDelivery: 'queued' });
+        expect(currentTranscript).toHaveLength(1);
+        expect(currentInbox).toEqual([{ receiver_agent_id: 'current-agent', receiver_thread_id: threadId, delivered_at: null }]);
+        expect(sender.send).toHaveBeenCalledOnce();
+      } finally {
+        await cleanup(oldRecord, [threadId]);
+        await cleanup(currentRecord, [threadId], [oldJobId, currentJobId]);
+      }
+    });
+
+    it('refuses a graph answer when newest task ownership is ambiguous', async() => {
+      // risk: authorization — a tie between current thread owners must fail closed instead of selecting one by accident.
+      const id = `graph-owner-ambiguous-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const oldJobId = `${ id }-job-a`;
+      const tiedJobId = `${ id }-job-b`;
+      const record = makeRecord(id, threadId, oldJobId);
+      const { handler, sender } = makeHandler();
+      const createdAt = Date.now() - 1_000;
+
+      try {
+        await seedJob({ jobId: oldJobId, threadId, createdAt });
+        await seedJob({ jobId: tiedJobId, threadId, createdAt });
+        await seedGraphHeader(threadId);
+        await seedDecision(record);
+
+        const result = await handler.handle({ ...record, answeredBy: { kind: 'human' } }, answer(record));
+        const persisted = await repository.findById(id);
+        const transcript = await database.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        const inbox = await database.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+
+        expect(result).toMatchObject({ settled: false, conversationId: threadId, reason: expect.stringContaining('question was not closed') });
+        expect(persisted).toMatchObject({ status: 'pending' });
+        expect(transcript).toHaveLength(0);
+        expect(inbox).toHaveLength(0);
+        expect(sender.send).not.toHaveBeenCalled();
+      } finally {
+        await cleanup(record, [threadId], [oldJobId, tiedJobId]);
       }
     });
 

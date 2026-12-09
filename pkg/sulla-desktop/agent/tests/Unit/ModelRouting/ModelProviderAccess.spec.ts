@@ -10,6 +10,7 @@ const f = vi.hoisted(() => ({
   active:   {} as Record<string, string>,
   fault:    {} as Record<string, boolean>,
   cli:      {} as Record<string, boolean>,
+  antigravityAuthenticated: false,
   get:      vi.fn(),
   set:      vi.fn(),
 }));
@@ -31,9 +32,13 @@ vi.mock('../../../integrations/catalog', () => ({ integrations: {
   grok:        { id: 'grok', name: 'Grok', category: 'AI Infrastructure', oauth: true, properties: [{ key: 'api_key' }] },
   openai:      { id: 'openai', name: 'OpenAI', category: 'AI Infrastructure', properties: [{ key: 'api_key' }] },
   cursor:      { id: 'cursor', name: 'Cursor CLI', category: 'AI Infrastructure', properties: [] },
+  antigravity: { id: 'antigravity', name: 'Google Antigravity', category: 'AI Infrastructure', properties: [] },
 } }));
 vi.mock('../../../integrations/select_box', () => ({ getSelectBoxProvider: vi.fn() }));
-vi.mock('../../../tools/models/shared', () => ({ getCliStatus: async(providerId: string) => ({ installed: f.cli[providerId] === true }) }));
+vi.mock('../../../tools/models/shared', () => ({ getCliStatus: async(providerId: string) => ({
+  installed: f.cli[providerId] === true,
+  ...(providerId === 'antigravity' ? { authenticated: f.antigravityAuthenticated } : {}),
+}) }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
 vi.mock('@pkg/main/firstRun/pendingCredentials', () => ({ hasPendingCredential: () => false }));
 vi.mock('../../../languagemodels/sharedModelCatalog', () => ({ sharedModelCatalog: {
@@ -65,7 +70,20 @@ describe('ModelProviderService access metadata', () => {
     f.active = { 'claude-code': 'oauth', codex: 'oauth', grok: 'api-key' };
     f.fault = {};
     f.cli = { cursor: true };
+    f.antigravityAuthenticated = false;
     f.get.mockReset(); f.set.mockReset();
+  });
+
+  it('only offers Antigravity after its CLI verifies the Google sign-in', async() => {
+    f.cli.antigravity = true;
+    f.fault.antigravity = true;
+    expect(await providerFor('antigravity')).toMatchObject({ connected: false, selectable: false });
+
+    f.antigravityAuthenticated = true;
+    expect(await providerFor('antigravity')).toMatchObject({ connected: true, selectable: true, accessMethod: 'cli-account' });
+    expect(await getModelProviderService().getModelsForProvider('antigravity')).toMatchObject([
+      { id: 'antigravity', selectionMode: 'automatic' },
+    ]);
   });
 
   it('labels each selected account lane and only enables a runnable account or CLI', async() => {

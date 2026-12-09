@@ -84,7 +84,7 @@ export function resolveProviderAccess(providerId: string, context: ProviderAcces
   if (account && !account.connected) return unknownAccess();
 
   if (!account && context.cliInstalled) {
-    if (providerId === 'opencode' || providerId === 'cursor') {
+    if (providerId === 'opencode' || providerId === 'cursor' || providerId === 'antigravity') {
       return { method: 'cli-account', label: LABELS['cli-account'], selectable: true };
     }
     return unknownAccess();
