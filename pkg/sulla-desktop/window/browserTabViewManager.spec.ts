@@ -902,7 +902,7 @@ describe('foreground authority for visible browser tabs', () => {
       };
       const sendPageAction = async(action: string, data: Record<string, unknown> = {}) => {
         webContents.ipc.emit('browser-tab-view:bridge-event', {}, { type: 'context-menu-action', data: { action, ...data } });
-        await new Promise<void>(resolve => queueMicrotask(resolve));
+        await new Promise<void>(resolve => setImmediate(resolve));
       };
 
       // This is a real, user-selected tab and native right-click, so the menu is genuinely armed.
