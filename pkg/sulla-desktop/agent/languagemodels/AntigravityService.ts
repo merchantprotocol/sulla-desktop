@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { resolveAntigravityModelAndEffort } from './AntigravityModelCatalog';
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext } from './CliAgentService';
 import { getProviderExecutionTransport } from './ProviderExecutionTransport';
 import {
@@ -20,7 +21,7 @@ import { agentContainerRuntimeRegistry } from '../services/AgentContainerRuntime
 
 import type { ChatMessage, StreamCallbacks } from './BaseLanguageModel';
 
-function antigravityArgs({ existingSession, model, mcpSession, containerRuntime }: CliAgentRunContext): string[] {
+function antigravityArgs({ existingSession, model, effort, mcpSession, containerRuntime }: CliAgentRunContext): string[] {
   if (containerRuntime) {
     return [
       'acp',
@@ -32,7 +33,9 @@ function antigravityArgs({ existingSession, model, mcpSession, containerRuntime 
   if (mcpSession) return [...ANTIGRAVITY_COMMAND, 'acp', '--sandbox'];
   const args = [...ANTIGRAVITY_COMMAND, '--input-format', 'stream-json', '--output-format', 'stream-json', '--sandbox'];
   if (existingSession) args.push('--conversation', existingSession);
-  if (model) args.push('--model', model);
+  const resolved = resolveAntigravityModelAndEffort(model, effort);
+  if (resolved.modelId) args.push('--model', resolved.modelId);
+  if (resolved.thoughtLevel) args.push('--effort', resolved.thoughtLevel);
   return args;
 }
 
@@ -71,7 +74,7 @@ function parseAntigravityEvent(event: any): CliAgentEventResult {
 }
 
 export class AntigravityService extends CliAgentService {
-  constructor(model?: string) {
+  constructor(model?: string, effort?: string) {
     super({
       id:                        ANTIGRAVITY_MODEL.id,
       name:                      'Google Antigravity',
@@ -90,7 +93,10 @@ export class AntigravityService extends CliAgentService {
       parseEvent:                parseAntigravityEvent,
       isResumeFailure:           message => /(?:no|unknown) conversation|conversation.*(?:not found|does not exist)|could not open the conversation|failed to load session|session.*not found/i.test(message),
     });
-    if (model) this.setModel(model);
+    const resolved = resolveAntigravityModelAndEffort(model, effort);
+    if (resolved.modelId) this.setModel(resolved.modelId);
+    else if (model) this.setModel(model);
+    if (resolved.thoughtLevel) this.setEffort(resolved.thoughtLevel);
   }
 
   override getAccountId(): Promise<undefined> { return Promise.resolve(undefined) }
@@ -101,18 +107,27 @@ export class AntigravityService extends CliAgentService {
 
   override async chatStream(messages: ChatMessage[], callbacks: StreamCallbacks, options: Parameters<CliAgentService['chatStream']>[2] = {}) {
     const metadata = options.state?.metadata;
-    if (!metadata?.threadId || !isDesktopAntigravityThread(metadata) ||
-        !agentContainerRuntimeRegistry.ownsCurrentDesktopChat(metadata.threadId)) {
-      throw new InfrastructureFailure('Google Antigravity is available in Sulla Desktop chat.');
+    const isContainer = getProviderExecutionTransport().runtime === 'container';
+    const authorized = Boolean(metadata?.threadId) && (
+      isContainer
+        ? agentContainerRuntimeRegistry.ownsCurrentContainer(metadata.threadId)
+        : isDesktopAntigravityThread(metadata) && agentContainerRuntimeRegistry.ownsCurrentDesktopChat(metadata.threadId)
+    );
+    if (!authorized) {
+      throw new InfrastructureFailure('Google Antigravity requires an active Sulla Desktop chat or agent container.');
     }
     // Container runs execute `agy acp` inside the isolated agent container using
     // an opaque bridge capability; the real Google OAuth token stays on the host/VM.
     return withAntigravityProfile(async() => {
       const baseKey = await antigravityConversationKey(metadata.threadId);
-      const conversationId = getProviderExecutionTransport().runtime === 'container'
+      const conversationId = isContainer
         ? `container:${ baseKey }`
         : baseKey;
       return super.chatStream(messages, callbacks, { ...options, conversationId });
     });
   }
+}
+
+export function createAntigravityService(model?: string, effort?: string): AntigravityService {
+  return new AntigravityService(model, effort);
 }

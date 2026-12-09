@@ -117,7 +117,7 @@ export class LLMRegistryImpl {
       if (metadata.selectionMode === 'automatic') modelOverride = undefined;
     }
     // Effort only applies to the CLI providers that take it, and only with an explicit model.
-    const runEffort = modelOverride && (providerId === 'claude-code' || providerId === 'codex') ? effort || '' : '';
+    const runEffort = modelOverride && (providerId === 'claude-code' || providerId === 'codex' || providerId === 'antigravity') ? effort || '' : '';
     const key = modelOverride ? `provider:${ providerId }:${ modelOverride }${ runEffort ? `@${ runEffort }` : '' }` : `provider:${ providerId }`;
     let svc = this.services.get(key);
     if (!svc) {
@@ -131,8 +131,8 @@ export class LLMRegistryImpl {
         const { createCodexService } = await import('./CodexService');
         svc = createCodexService(modelOverride, runEffort);
       } else if (providerId === 'antigravity') {
-        const { AntigravityService } = await import('./AntigravityService');
-        svc = new AntigravityService(modelOverride);
+        const { createAntigravityService } = await import('./AntigravityService');
+        svc = createAntigravityService(modelOverride, runEffort);
       } else if (modelOverride && providerId === 'grok') {
         // Keep explicit models separate from each other and the default singleton.
         const { GrokService } = await import('./GrokService');

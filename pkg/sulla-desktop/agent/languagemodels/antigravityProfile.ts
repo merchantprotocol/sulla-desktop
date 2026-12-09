@@ -15,15 +15,20 @@ export class AntigravityProfileStore {
     return path.join(paths.appHome, 'antigravity-profile-generation');
   }
 
-  async conversationKey(threadId: string): Promise<string> {
+  async accountId(): Promise<string> {
     try {
       const generation = (await readFile(this.generationFile(), 'utf8')).trim();
       if (!/^[0-9a-f-]{36}$/.test(generation)) throw new Error('Invalid Antigravity connection state.');
-      return `${ generation }:${ threadId }`;
+      return generation;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return threadId;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'default';
       throw error;
     }
+  }
+
+  async conversationKey(threadId: string): Promise<string> {
+    const accountId = await this.accountId();
+    return accountId === 'default' ? threadId : `${ accountId }:${ threadId }`;
   }
 
   /** Start a fresh provider-session namespace without deleting Sulla conversations. */
@@ -37,6 +42,10 @@ export class AntigravityProfileStore {
 }
 
 const antigravityProfileStore = new AntigravityProfileStore();
+
+export async function antigravityProfileAccountId(): Promise<string> {
+  return antigravityProfileStore.accountId();
+}
 
 export async function antigravityConversationKey(threadId: string): Promise<string> {
   return antigravityProfileStore.conversationKey(threadId);

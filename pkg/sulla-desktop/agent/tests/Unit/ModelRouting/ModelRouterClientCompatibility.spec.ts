@@ -65,7 +65,7 @@ describe('model routing over per-candidate client compatibility', () => {
       .resolves.toEqual([{ provider: 'claude-code', model: 'claude-opus-5-5' }]);
   });
 
-  it('routes Antigravity role and list choices only for Desktop chat', async() => {
+  it('routes Antigravity role and list choices across desktop, agents, and subconscious', async() => {
     const antigravity = { provider: 'antigravity', model: 'antigravity' };
     const codex = { provider: 'codex', model: 'gpt-6.2-sol' };
     f.saved.classes = { frontier: [antigravity], standard: [codex], fast: [antigravity], coding: [antigravity], local: [] };
@@ -75,8 +75,8 @@ describe('model routing over per-candidate client compatibility', () => {
 
     await expect(subject.resolve('desktop', { mode: 'class', class: 'fast' })).resolves.toEqual([antigravity]);
     await expect(subject.resolve('desktop')).resolves.toEqual([antigravity]);
-    await expect(subject.resolve('agents', { mode: 'class', class: 'fast' })).resolves.toEqual([codex]);
-    await expect(subject.resolve('subconscious')).resolves.toEqual([]);
+    await expect(subject.resolve('agents', { mode: 'class', class: 'fast' })).resolves.toEqual([antigravity]);
+    await expect(subject.resolve('subconscious')).resolves.toEqual([antigravity]);
   });
 
   it('uses each saved role’s order and waterfalls to the next available choice', async() => {
@@ -96,7 +96,7 @@ describe('model routing over per-candidate client compatibility', () => {
     }
 
     const background = router(['antigravity', 'claude-code', 'codex']);
-    await expect(background.resolve('agents', { mode: 'class', class: 'frontier' })).resolves.toEqual([claude, codex]);
+    await expect(background.resolve('agents', { mode: 'class', class: 'frontier' })).resolves.toEqual([antigravity, claude, codex]);
     const disconnected = router(['claude-code', 'codex']);
     await expect(disconnected.resolve('desktop', { mode: 'class', class: 'coding' })).resolves.toEqual([codex, claude]);
   });

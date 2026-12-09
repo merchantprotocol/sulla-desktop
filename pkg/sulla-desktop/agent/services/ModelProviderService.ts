@@ -400,8 +400,13 @@ class ModelProviderService {
   private async getCliProviderModels(_providerId: string, _options: { forceRefresh?: boolean } = {}): Promise<ProviderModelInfo[]> {
     // Uncatalogued private providers require an explicit endpoint implementation.
     if (_providerId === 'antigravity') {
-      const { ANTIGRAVITY_MODEL } = await import('../languagemodels/antigravityCliConfig');
-      return [this.modelInfo(_providerId, ANTIGRAVITY_MODEL)];
+      const [{ antigravityModelCatalog }, { ANTIGRAVITY_MODEL }] = await Promise.all([
+        import('../languagemodels/AntigravityModelCatalog'),
+        import('../languagemodels/antigravityCliConfig'),
+      ]);
+      const discovered = await antigravityModelCatalog.list({ forceRefresh: _options.forceRefresh });
+      const models = discovered.map(model => this.modelInfo(_providerId, model));
+      return [...models, this.modelInfo(_providerId, ANTIGRAVITY_MODEL)];
     }
 
     return [];

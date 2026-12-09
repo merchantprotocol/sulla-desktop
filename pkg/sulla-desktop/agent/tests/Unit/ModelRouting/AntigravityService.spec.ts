@@ -27,7 +27,7 @@ vi.mock('../../../languagemodels/providerSessionStore', () => ({
 vi.mock('../../../tools/agents/workerMessaging', () => ({
   prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve({ prompt, acknowledge: () => Promise.resolve() }),
 }));
-vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: () => Promise.resolve() }));
+vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: () => Promise.resolve(), recordAgentThreadTokenUsage: () => Promise.resolve() }));
 vi.mock('../../../database/models/MeterableUsageModel', () => ({ MeterableUsageModel: { accrue: () => Promise.resolve() } }));
 
 const state = { metadata: { threadId: 'chat-1', wsChannel: 'sulla-desktop', desktopChatVisible: true } } as unknown as BaseThreadState;
@@ -215,11 +215,11 @@ describe('Antigravity CLI turns', () => {
   it('rejects a stream outside a desktop agent conversation without launching the CLI', async() => {
     const service = new AntigravityService();
 
-    await expect(service.chatStream([{ role: 'user', content: 'Hello' }], { onToken: vi.fn() })).rejects.toThrow('available in Sulla Desktop chat');
+    await expect(service.chatStream([{ role: 'user', content: 'Hello' }], { onToken: vi.fn() })).rejects.toThrow('requires an active Sulla Desktop chat or agent container');
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
-  it('denies delegated, mismatched, and revoked runtimes before spawning', async() => {
+  it('denies delegated, mismatched, and revoked runtimes before spawning outside a container', async() => {
     const service = new AntigravityService();
     const run = () => service.chatStream([{ role: 'user', content: 'Hello' }], { onToken: vi.fn() }, { state });
     for (const binding of [
@@ -230,7 +230,7 @@ describe('Antigravity CLI turns', () => {
       const unregister = agentContainerRuntimeRegistry.register(binding);
       try {
         if (binding === chatBinding) unregister();
-        await expect(agentContainerRuntimeRegistry.withRuntime(binding, run)).rejects.toThrow('available in Sulla Desktop chat');
+        await expect(agentContainerRuntimeRegistry.withRuntime(binding, run)).rejects.toThrow('requires an active Sulla Desktop chat or agent container');
       } finally {
         unregister();
       }
@@ -238,12 +238,12 @@ describe('Antigravity CLI turns', () => {
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
-  it('rejects relayed or delegated turns even when the current binding owns the chat', async() => {
+  it('rejects relayed or delegated turns when running uncontainerized even if the current binding owns the chat', async() => {
     const service = new AntigravityService();
     for (const metadata of [{ relayed: true }, { isSubAgent: true }, { delegatedJobId: 'worker-job' }]) {
       await expect(desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Hello' }], { onToken: vi.fn() }, {
         state: { ...state, metadata: { ...state.metadata, ...metadata } },
-      }))).rejects.toThrow('available in Sulla Desktop chat');
+      }))).rejects.toThrow('requires an active Sulla Desktop chat or agent container');
     }
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
@@ -472,5 +472,94 @@ describe('Antigravity CLI turns', () => {
       .rejects.toThrow('container lifecycle unavailable');
 
     expect(mocks.revoke).toHaveBeenCalledOnce();
+  });
+
+  it('applies explicit model and effort via ACP session/set_config_option and runs delegated worker containers', async() => {
+    mocks.mcpRunning = true;
+    mocks.getSession.mockResolvedValue(undefined);
+    mocks.registerSession.mockReturnValue({
+      id:     'worker-lease',
+      url:    'http://sulla.test/mcp',
+      header: 'Bearer worker-lease',
+      revoke: mocks.revoke,
+    });
+
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    const requests: any[] = [];
+    const emit = (message: object) => child.stdout.write(`${ JSON.stringify(message) }\n`);
+    let buffer = '';
+    child.stdin.on('data', chunk => {
+      buffer += chunk.toString();
+      const lines = buffer.split('\n');
+      buffer = lines.pop() ?? '';
+      lines.filter(Boolean).forEach(line => {
+        const message = JSON.parse(line);
+        requests.push(message);
+        if (message.method === 'initialize') emit({ id: message.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+        if (message.method === 'session/new') emit({ id: message.id, result: { sessionId: 'worker-session-1' } });
+        if (message.method === 'session/set_config_option') emit({ id: message.id, result: { configOptions: [] } });
+        if (message.method === 'session/prompt') {
+          emit({ method: 'session/update', params: { sessionId: 'worker-session-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Worker completed with xhigh effort.' } } } });
+          emit({ id: message.id, result: { stopReason: 'end_turn', usage: { inputTokens: 80, outputTokens: 15 } } });
+        }
+      });
+    });
+    child.stdin.on('end', () => child.emit('close', 0));
+
+    const delegatedBinding = {
+      podId:         'sulla-agent-job-42-0',
+      subject:       'desktop-user',
+      jobId:         'job-42',
+      taskIndex:     0,
+      threadId:      'delegated-thread-1',
+      deviceId:      'desktop-device',
+      workspacePath: '/workspace/sulla-agents/job-42',
+    };
+    const delegatedState = {
+      metadata: {
+        threadId:       'delegated-thread-1',
+        wsChannel:      'coding-manager',
+        isSubAgent:     true,
+        delegatedJobId: 'job-42',
+      },
+    } as unknown as BaseThreadState;
+    const transport: ProviderExecutionTransport = {
+      runtime: 'container',
+      context: vi.fn(async() => ({
+        runtime:        'container' as const,
+        provider:       'antigravity' as const,
+        conversationId: 'container:delegated-thread-1',
+        workspaceRoot:  '/workspace/sulla-agents/job-42',
+        auth:           { kind: 'broker' as const, opaqueConfigRef: 'ref-w1' },
+        session:        {
+          opaqueProviderConfigRef: 'ref-w1',
+          providerConfig:          { opaqueConfigRef: 'ref-w1', baseUrl: 'http://sulla-host-relay:30124/_sulla/45001/scoped', environment: {} },
+          opaqueToolConfigRef:     'tool-w1',
+          toolConfig:              { opaqueConfigRef: 'tool-w1', mcpUrl: 'http://sulla-host-relay:30124/_sulla/54005/mcp', environment: { SULLA_MCP_SESSION_TOKEN: 'worker-lease', SULLA_TOOL_SESSION: 'worker-lease' } },
+        },
+      })),
+      spawn:     vi.fn(() => child),
+      terminate: vi.fn(),
+      files:     { write: vi.fn() },
+    };
+
+    const unregister = agentContainerRuntimeRegistry.register(delegatedBinding);
+    try {
+      const result = await withProviderExecutionTransport(transport, () =>
+        agentContainerRuntimeRegistry.withRuntime(delegatedBinding, () =>
+          new AntigravityService('gemini-4-neon', 'xhigh').chatStream(
+            [{ role: 'user', content: 'Review this diff carefully' }],
+            { onToken: vi.fn() },
+            { state: delegatedState },
+          )));
+      expect(result?.content).toBe('Worker completed with xhigh effort.');
+    } finally {
+      unregister();
+    }
+
+    const methods = requests.map(r => r.method);
+    expect(methods).toEqual(['initialize', 'session/new', 'session/set_config_option', 'session/set_config_option', 'session/prompt']);
+    expect(requests[2].params).toEqual({ sessionId: 'worker-session-1', configId: 'model', value: 'gemini-4-neon' });
+    expect(requests[3].params).toEqual({ sessionId: 'worker-session-1', configId: 'thought_level', value: 'xhigh' });
   });
 });

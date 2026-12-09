@@ -53,7 +53,7 @@ const HEALTH_SETTING = 'modelRoutingProviderHealth';
 const CATALOG_SETTING = 'modelCatalogCheck';
 const fallback: Partial<Record<ModelClass, ModelClass>> = { frontier: 'standard', coding: 'standard', fast: 'standard', standard: 'frontier' };
 const localProviders = new Set(['ollama']);
-const subscriptionProviders = new Set(['claude-code', 'codex']);
+const subscriptionProviders = new Set(['claude-code', 'codex', 'antigravity']);
 const providerOrder = Object.keys(PROVIDER_FACTORIES);
 
 /** True for a provider id in the AI Infrastructure catalog (connected or not). */
@@ -86,7 +86,6 @@ function emptyClasses(): Record<ModelClass, ClassModel[]> {
 }
 
 export function recommendedState(connected = providerOrder): EditableState {
-  connected = connected.filter(provider => provider !== 'antigravity');
   const classes = emptyClasses();
   for (const provider of providerOrder) for (const cls of MODEL_CLASSES) {
     for (const model of DEFAULT_MODELS[provider]?.[cls] || []) classes[cls].push({ provider, model });
@@ -554,7 +553,6 @@ export class ModelRouter {
     // A human's explicit selector choice is a hard route boundary. Recovery may retry this
     // exact route, but it must never substitute a configured alternate provider or model.
     if (pinned) {
-      if (target === 'subconscious' && pinned.provider === 'antigravity') return [];
       const provider = live.get(pinned.provider);
       if (!provider?.connected && !provider?.connectionUnknown) throw new Error(`Provider ${ pinned.provider } is not connected for the selected account`);
       const advertised = provider?.models.find(model => model.id === pinned.model);
@@ -571,9 +569,6 @@ export class ModelRouter {
     // Rules pick from the live lists; never-use models are skipped everywhere except an explicit pin above.
     const liveModels = new Map([...live].map(([id, p]) => [id, p.models] as const));
     const classes = applyRules(state.classes, liveModels, state.neverUse).classes;
-    if (target !== 'desktop') {
-      for (const role of MODEL_CLASSES) classes[role] = classes[role].filter(item => item.provider !== 'antigravity');
-    }
     // A list row uses its provider's first model in the row's own class. If that class has no model for the
     // provider the row is skipped: it never silently changes class. Only an agent that asks for a class
     // directly walks the class fallback chain (approved mockup, Projects/sulla-desktop/mockups/model-routing).
@@ -632,12 +627,11 @@ export class ModelRouter {
     const checks: NonNullable<ModelCatalogReport['checks']> = [];
     for (const [id, p] of live) {
       if (!p.connected) continue;
-      if (id === 'antigravity') continue; // This integration uses the CLI's configured default.
-      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode'].includes(model.id));
-      // Codex's Auto sentinel is a valid selectable CLI route; it is intentionally
+      const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode', 'antigravity'].includes(model.id));
+      // Codex and Antigravity Auto sentinels are valid selectable CLI routes; they are intentionally
       // excluded from concrete catalog diffs, but must not turn a successful refresh
       // into an unavailable-provider error. Auto-only after a failed live lookup is still a failure.
-      const autoAvailable = id === 'codex' && !p.discoveryReason && p.models.some(model => model.id === 'codex');
+      const autoAvailable = (id === 'codex' || id === 'antigravity') && !p.discoveryReason && p.models.some(model => model.id === id);
       const reason = p.discoveryReason || (reported.length || autoAvailable ? undefined : 'provider returned no selectable models');
       checks.push({ provider: id, status: reported.length || autoAvailable ? 'refreshed' : 'unavailable', ...(reason ? { reason } : {}) });
       if (reported.length) lists[id] = p.models.map(m => m.id);

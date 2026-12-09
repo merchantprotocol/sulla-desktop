@@ -1771,13 +1771,17 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const createBridge = (provider: ProviderName, _pinnedModel: string | undefined): Promise<ProviderCliBridgeLease> => {
       return (async() => {
         if (provider === 'antigravity') {
-          const bridge = await new AntigravityProviderBridge().create({
-            advertisedHost:   mcpUrl.hostname,
-            advertisedOrigin: port => `http://${ HOST_RELAY_NAME }:${ HOST_RELAY_PORT }/_sulla/${ port }`,
-            signal:           lifecycleAbort.signal,
-            logTiming:        message => perf.info(message),
-          });
-          providerBridgeAuth.set(bridge.config.opaqueConfigRef, { integration: 'antigravity', account: 'antigravity', mode: 'oauth' });
+          const [{ antigravityProfileAccountId }, bridge] = await Promise.all([
+            import('../languagemodels/antigravityProfile'),
+            new AntigravityProviderBridge().create({
+              advertisedHost:   mcpUrl.hostname,
+              advertisedOrigin: port => `http://${ HOST_RELAY_NAME }:${ HOST_RELAY_PORT }/_sulla/${ port }`,
+              signal:           lifecycleAbort.signal,
+              logTiming:        message => perf.info(message),
+            }),
+          ]);
+          const account = await antigravityProfileAccountId();
+          providerBridgeAuth.set(bridge.config.opaqueConfigRef, { integration: 'antigravity', account, mode: 'oauth' });
           providerBridgeRefs.add(bridge.config.opaqueConfigRef);
           return bridge;
         }

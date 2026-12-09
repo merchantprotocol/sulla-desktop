@@ -80,10 +80,10 @@ describe('ModelProviderService access metadata', () => {
     expect(await providerFor('antigravity')).toMatchObject({ connected: false, selectable: false });
 
     f.antigravityAuthenticated = true;
-    expect(await providerFor('antigravity')).toMatchObject({ connected: true, selectable: true, accessMethod: 'cli-account' });
-    expect(await getModelProviderService().getModelsForProvider('antigravity')).toMatchObject([
-      { id: 'antigravity', selectionMode: 'automatic' },
-    ]);
+    expect(await providerFor('antigravity')).toMatchObject({ connected: true, selectable: true, accessMethod: 'subscription-cli' });
+    expect(await getModelProviderService().getModelsForProvider('antigravity')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'antigravity', selectionMode: 'automatic' }),
+    ]));
   });
 
   it('labels each selected account lane and only enables a runnable account or CLI', async() => {

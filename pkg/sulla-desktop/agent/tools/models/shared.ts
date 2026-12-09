@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { integrations } from '../../integrations/catalog';
+import { antigravityModelCatalog } from '../../languagemodels/AntigravityModelCatalog';
 import { modelDiscoveryService } from '../../languagemodels/ModelDiscoveryService';
 import { SingleFlightTtlCache } from '../../languagemodels/SingleFlightTtlCache';
 import { antigravityGuestCommand } from '../../languagemodels/antigravityCliConfig';
@@ -90,6 +91,7 @@ const antigravityStatusCache = new AntigravityStatusCache();
 
 export function clearAntigravityStatus(): void {
   antigravityStatusCache.clear();
+  antigravityModelCatalog.clear();
 }
 
 async function getAntigravityStatus(): Promise<ProviderRuntimeStatus['commandLine']> {

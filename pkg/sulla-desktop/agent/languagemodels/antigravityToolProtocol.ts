@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { resolveAntigravityModelAndEffort } from './AntigravityModelCatalog';
+
 import type { CliAgentEventResult, CliAgentRunContext, CliTurnProtocol } from './CliAgentService';
 
 const SERVER = 'sulla-native';
@@ -34,12 +36,17 @@ function normalizeUsage(usage: any): Record<string, number> | undefined {
 
 /** One ACP process and one Sulla MCP lease per turn. Loading a session never sends a prompt. */
 export function antigravityToolProtocol(
-  { existingSession, mcpSession, containerRuntime }: CliAgentRunContext,
+  { existingSession, mcpSession, model, effort, containerRuntime }: CliAgentRunContext,
   prompt: string,
   send: (message: object) => void,
   end: () => void,
 ): CliTurnProtocol {
   const containerIsolated = Boolean(containerRuntime);
+  const { modelId: requestedModel, thoughtLevel: requestedEffort } = resolveAntigravityModelAndEffort(model, effort);
+  const pendingConfig: Array<{ id: number; configId: 'model' | 'thought_level'; value: string }> = [];
+  if (requestedModel) pendingConfig.push({ id: 10, configId: 'model', value: requestedModel });
+  if (requestedEffort) pendingConfig.push({ id: 11, configId: 'thought_level', value: requestedEffort });
+  let activeConfig: { id: number; configId: 'model' | 'thought_level'; value: string } | null = null;
   let sessionId: string | undefined;
   let prompting = false;
   let cancelledSinceProgress = false;
@@ -48,6 +55,18 @@ export function antigravityToolProtocol(
   const fail = (error: string) => {
     queueMicrotask(end);
     return { error };
+  };
+  const dispatchNextConfigOrPrompt = (): CliAgentEventResult => {
+    const next = pendingConfig.shift();
+    if (next && sessionId) {
+      activeConfig = next;
+      request(next.id, 'session/set_config_option', { sessionId, configId: next.configId, value: next.value });
+      return {};
+    }
+    activeConfig = null;
+    prompting = true;
+    request(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
+    return { sessionId, activity: 'Antigravity is working…' };
   };
 
   return {
@@ -114,9 +133,16 @@ export function antigravityToolProtocol(
             : 'Antigravity could not open the conversation with scoped tools.';
           return fail(detail);
         }
-        prompting = true;
-        request(3, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
-        return { sessionId, activity: 'Antigravity is working…' };
+        return dispatchNextConfigOrPrompt();
+      }
+      if (activeConfig !== null && message.id === activeConfig.id) {
+        if (message.error) {
+          const detail = typeof message.error?.message === 'string' && message.error.message.trim()
+            ? message.error.message.trim()
+            : 'Invalid configuration option.';
+          return fail(`Unsupported ${ activeConfig.configId } "${ activeConfig.value }": ${ detail }`);
+        }
+        return dispatchNextConfigOrPrompt();
       }
       if (message.id === 3) {
         if (message.error || message.result?.stopReason !== 'end_turn') {

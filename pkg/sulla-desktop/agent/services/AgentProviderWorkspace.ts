@@ -119,6 +119,15 @@ export class ProviderWorkspaceSessionDetector {
   constructor(private readonly sessionStore: ProviderSessionIdReader) {}
 
   async hasExistingSession(provider: string, conversationId: string, model?: string): Promise<boolean> {
+    if (provider === 'antigravity') {
+      try {
+        const { antigravityConversationKey } = await import('../languagemodels/antigravityProfile');
+        const baseKey = await antigravityConversationKey(conversationId);
+        return Boolean(await this.sessionStore.get(`antigravity_session:container:${ baseKey }`));
+      } catch {
+        return false;
+      }
+    }
     const key = provider === 'claude-code'
       ? `claude_code_session:${ conversationId }`
       : provider === 'codex'
@@ -287,6 +296,7 @@ export class AgentProviderWorkspaceLayoutPolicy {
   static sessionKey(provider: string, model?: string): string {
     if (provider === 'codex') return `codex:${ new CodexModelResolver().resolve(model) }`;
     if (provider === 'claude-code') return 'claude-code';
+    if (provider === 'antigravity') return 'antigravity';
     return `provider:${ provider }`;
   }
 

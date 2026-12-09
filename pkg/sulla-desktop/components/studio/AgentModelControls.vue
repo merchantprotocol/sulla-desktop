@@ -32,7 +32,6 @@ function providerOptionLabel(id: string): string {
   const name = providerName(props.state, id);
   if (providerCanPin(id)) return name;
   if (!props.state?.providers.find(provider => provider.id === id)?.connected) return `${ name } · Disconnected`;
-  if (id === 'antigravity') return `${ name } · Desktop chat only`;
   return `${ name } · Unavailable for worker pins`;
 }
 const current = computed(() => props.state ? resolveChoice(props.state, props.modelValue) : null);

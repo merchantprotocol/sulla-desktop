@@ -68,7 +68,7 @@ export function providerAccessLabel(method: ProviderAccessMethod): string {
 
 /** Worker pins need a provider with a supported subscription credential authority. */
 export function supportsWorkerSubscription(provider: string, method?: ProviderAccessMethod): boolean {
-  return ['claude-code', 'codex', 'grok'].includes(provider) && (method === undefined || isSubscriptionAccess(method));
+  return ['claude-code', 'codex', 'grok', 'antigravity'].includes(provider) && (method === undefined || isSubscriptionAccess(method));
 }
 
 export function isSubscriptionAccess(method: ProviderAccessMethod): boolean {
@@ -89,7 +89,10 @@ export function resolveProviderAccess(providerId: string, context: ProviderAcces
   if (account && !account.connected) return unknownAccess();
 
   if (!account && context.cliInstalled) {
-    if (providerId === 'opencode' || providerId === 'cursor' || providerId === 'antigravity') {
+    if (providerId === 'antigravity') {
+      return { method: 'subscription-cli', label: LABELS['subscription-cli'], selectable: true };
+    }
+    if (providerId === 'opencode' || providerId === 'cursor') {
       return { method: 'cli-account', label: LABELS['cli-account'], selectable: true };
     }
     return unknownAccess();

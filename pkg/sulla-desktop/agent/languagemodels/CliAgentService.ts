@@ -22,7 +22,7 @@ import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
-import { recordCliUsage } from '../usage/providerUsage';
+import * as providerUsage from '../usage/providerUsage';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
@@ -66,6 +66,7 @@ export interface CliAgentRunContext {
   mcpConfigPath?:    string;
   systemPrompt:      string;
   model?:            string;
+  effort?:           string;
   containerRuntime?: {
     workspaceRoot: string;
     bridgeBaseUrl: string;
@@ -184,7 +185,7 @@ function numeric(source: any, ...keys: string[]): number | undefined {
 
 async function recordEngineUsage(providerId: string, usage: any, model: string, durationMs: number): Promise<void> {
   if (!usage || typeof usage !== 'object') return;
-  await recordCliUsage(providerId, {
+  await providerUsage.recordCliUsage(providerId, {
     duration_ms:                 numeric(usage, 'duration_ms') ?? durationMs,
     input_tokens:                numeric(usage, 'input_tokens', 'input'),
     output_tokens:               numeric(usage, 'output_tokens', 'output'),
@@ -202,12 +203,21 @@ async function recordEngineUsage(providerId: string, usage: any, model: string, 
  */
 export class CliAgentService extends BaseLanguageModel {
   private readonly sessions = new Map<string, string>();
+  protected effort = '';
 
   constructor(
     protected readonly spec: CliAgentSpec,
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
   ) {
     super({ id: spec.id, model: spec.autoModel, baseUrl: 'local-vm' });
+  }
+
+  setEffort(effort?: string): void {
+    this.effort = typeof effort === 'string' ? effort.trim() : '';
+  }
+
+  getEffort(): string | undefined {
+    return this.effort || undefined;
   }
 
   override managesOwnLoop(): boolean {
@@ -376,7 +386,8 @@ export class CliAgentService extends BaseLanguageModel {
       existingSession,
       mcpSession,
       systemPrompt,
-      model: this.model && this.model !== this.spec.autoModel ? this.model : undefined,
+      model:  this.model && this.model !== this.spec.autoModel ? this.model : undefined,
+      effort: this.effort || undefined,
     };
     let mcpConfigPath: string | null = null;
     let transportContext: Awaited<ReturnType<NonNullable<typeof transport>['context']>> | null = null;
@@ -693,7 +704,7 @@ export class CliAgentService extends BaseLanguageModel {
         }
         if (errorMessage || code !== 0) {
           const message = `${ this.spec.name }: ${ combinedError || `exited with code ${ code }` }`;
-          if (/unauthorized|invalid api key|credential|quota|usage balance|weekly limit|session limit|rate limit|too many requests/i.test(combinedError)) {
+          if (/unauthorized|invalid api key|credential|quota|usage balance|weekly limit|session limit|rate limit|too many requests|unsupported (?:model|thought_level)/i.test(combinedError)) {
             reject(new Error(message));
           } else {
             const retrySafe = safeToReplay() && !isPermanentCliFailure(combinedError);
@@ -714,6 +725,25 @@ export class CliAgentService extends BaseLanguageModel {
           return;
         }
         recordEngineUsage(this.spec.id, usage, this.getModel(), Date.now() - started).catch(() => {});
+        const usageThreadId = options.state?.metadata?.threadId;
+        if (this.spec.id === 'antigravity' && usage && usageThreadId) {
+          try {
+            const recordThreadUsage = providerUsage.recordAgentThreadTokenUsage;
+            if (typeof recordThreadUsage === 'function') {
+              recordThreadUsage({
+                provider:              'antigravity',
+                threadId:              String(usageThreadId),
+                model:                 this.getModel(),
+                sessionMode:           existingSession && !retryWithoutSession ? 'resume' : retryWithoutSession ? 'reseed' : 'new',
+                inputTokens:           numeric(usage, 'input_tokens', 'input') ?? null,
+                cachedInputTokens:     numeric(usage, 'cached_input_tokens', 'cached') ?? null,
+                cacheWriteInputTokens: numeric(usage, 'cache_creation_input_tokens') ?? null,
+                outputTokens:          numeric(usage, 'output_tokens', 'output') ?? null,
+                reasoningTokens:       null,
+              }).catch(() => {});
+            }
+          } catch { /* partial test mocks omit thread usage */ }
+        }
         settled = true;
         resolve({ text, usage });
       });
