@@ -526,10 +526,11 @@ export class BackendGraphWebSocketService {
 
   /** Scheduler probe: inspect ownership without starting the WebSocket service. */
   static isThreadExecutionOwned(threadId: string): boolean {
-    if (backendGraphWebSocketServiceInstance?.hasActiveRunForThread(threadId)) return true;
     // A delegated runner stays alive while parked in waitForWake(), but it is
-    // not executing a turn. A heartbeat must be allowed to wake that idle parent.
+    // not executing a turn, even while its dispatch wrapper is unwinding. A
+    // heartbeat must be allowed to wake that idle parent.
     if (agentJobLifecycle.hasLiveWaiter(threadId)) return false;
+    if (backendGraphWebSocketServiceInstance?.hasActiveRunForThread(threadId)) return true;
     const metadata = GraphRegistry.get(threadId)?.state.metadata as
       (AgentGraphState['metadata'] & { runtimeRunnerActive?: boolean; delegatedRunActive?: boolean }) | undefined;
     return Boolean(metadata?.runtimeRunnerActive || metadata?.delegatedRunActive);
