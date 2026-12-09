@@ -390,9 +390,7 @@ class SullaLogger extends EventEmitter {
   private readonly chatStallTraceRecorder: ChatStallTraceRecorder;
   private readonly diagnosticAppendQueue: OrderedDiagnosticAppendQueue;
   private readonly agentTranscriptRuntime: AgentTranscriptRuntimePort | null;
-  private readonly toolCallLogWriter = new ToolCallLogWriter(
-    (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
-    (name, args) => redactToolArgs(name.replace(/^mcp__.*?__|^[^/]+\//, ''), args));
+  private readonly toolCallLogWriter: ToolCallLogWriter;
   private readonly dir:            string;
   private readonly indexPath:      string;
   private readonly indexJsonlPath: string;
@@ -417,6 +415,10 @@ class SullaLogger extends EventEmitter {
     this.setMaxListeners(20);
     this.dir = resolveSullaLogsDir();
     this.agentTranscriptRuntime = transcriptRuntime;
+    this.toolCallLogWriter = new ToolCallLogWriter(
+      (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
+      (name, args) => redactToolArgs(name.replace(/^mcp__.*?__|^[^/]+\//, ''), args),
+      id => ConversationHistoryModel.getFileAssociations(id));
     this.indexPath = path.join(this.dir, 'index.log');
     this.indexJsonlPath = path.join(this.dir, 'index.jsonl');
     this.diagnosticAppendQueue = new OrderedDiagnosticAppendQueue(
@@ -633,7 +635,6 @@ class SullaLogger extends EventEmitter {
     this.lastActivityUpdate.delete(conversationId);
     this.filePaths.delete(conversationId);
     this.jsonlPaths.delete(conversationId);
-    this.toolCallLogWriter.disassociate(conversationId);
   }
 
   logNodeEvent(conversationId: string, type: string, nodeId: string, nodeLabel: string, data?: Record<string, unknown>): void {
@@ -685,7 +686,6 @@ class SullaLogger extends EventEmitter {
     this.lastActivityUpdate.delete(conversationId);
     this.filePaths.delete(conversationId);
     this.jsonlPaths.delete(conversationId);
-    this.toolCallLogWriter.disassociate(conversationId);
   }
 
   logMessage(conversationId: string, role: 'user' | 'assistant' | 'system', content: string): void {
@@ -720,6 +720,7 @@ class SullaLogger extends EventEmitter {
 
   forgetTranscriptAssociation(conversationId: string): void {
     this.toolCallLogWriter.disassociate(conversationId);
+    this.agentTranscriptRuntime?.cancel(conversationId);
   }
 
   /** Persist only allowlisted, payload-free chat diagnostics in the existing thread log. */
@@ -745,7 +746,6 @@ export function getSullaLogger(): SullaLogger {
   if (!instance) {
     const runtime = new AgentTranscriptRuntime(resolveSullaLogsDir());
     instance = new SullaLogger(new FileConversationEventAppender(), runtime);
-    runtime.startRecoveryScan();
   }
   return instance;
 }

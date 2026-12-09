@@ -57,16 +57,23 @@ export class AgentTranscriptIngestor {
       maxBytes: this.batchBytes,
     });
     const forceReset = Boolean(cursor && (
-      cursor.log_file !== logFile ||
       cursor.file_identity !== firstRead.fileIdentity ||
       firstRead.fileSize < cursorOffset
     ));
     const read = forceReset
       ? await this.fileReader.readBatch(logFile, 0, { maxLines: this.batchLines, maxBytes: this.batchBytes })
       : firstRead;
+    // Wallet call ids are thread-scoped rather than file-generation-scoped:
+    // a result can arrive after a file replacement or a cursor reset.
+    this.walletFilter.restoreThreadCallIds(threadId, cursor?.wallet_call_ids ?? []);
 
     if (forceReset) {
       this.logger.warn(`[AgentTranscriptIngestor] Transcript file changed or shrank; restarting from byte 0 (${ threadId })`);
+    }
+
+    if (read.lines.length === 0 && !forceReset) {
+      if (!cursor && read.fileSize === 0) await this.repository.initializeCursor(threadId, logFile, read.fileIdentity);
+      return { lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: read.hasMore };
     }
 
     const jobTask = await this.jobTaskLookup.findByThreadId(threadId);
@@ -77,27 +84,36 @@ export class AgentTranscriptIngestor {
     for (const line of read.lines) {
       const parsed = this.parseLine(line.line);
       if (parsed.malformed) {
-        if (this.walletFilter.shouldSkipMalformedLine(line.line)) {
+        if (this.walletFilter.shouldSkipMalformedLine(threadId, line.line)) {
           skippedWallet += 1;
           continue;
         }
         malformed += 1;
         this.logger.warn(`[AgentTranscriptIngestor] Stored malformed transcript line at byte ${ line.sourceOffset } (${ threadId })`);
-        messages.push(this.toMessage(threadId, line.sourceOffset, line.line, {
+        messages.push(this.toMessage(threadId, read.fileIdentity, line.sourceOffset, line.rawLineBase64, {
           raw_line: line.line,
         }, 'malformed', jobTask, agentId));
         continue;
       }
 
-      if (this.walletFilter.shouldSkip(parsed.event)) {
-        skippedWallet += 1;
+      const filtered = this.walletFilter.filter(threadId, parsed.event);
+      if (filtered.skip) {
+        skippedWallet += Math.max(1, filtered.excluded);
         continue;
       }
-      const event = parsed.event && typeof parsed.event === 'object' && !Array.isArray(parsed.event)
-        ? parsed.event as Record<string, unknown>
+      const event = filtered.event && typeof filtered.event === 'object' && !Array.isArray(filtered.event)
+        ? filtered.event as Record<string, unknown>
         : null;
       if (event?.type === 'graph_started' && typeof event.agentId === 'string') agentId = event.agentId;
-      messages.push(this.toMessage(threadId, line.sourceOffset, line.line, parsed.event, null, jobTask, agentId));
+      skippedWallet += filtered.excluded;
+      const safeRawLineBase64 = filtered.excluded > 0
+        ? Buffer.from(JSON.stringify(filtered.event), 'utf8').toString('base64')
+        : line.rawLineBase64;
+      messages.push(this.toMessage(
+        threadId, read.fileIdentity, line.sourceOffset, safeRawLineBase64,
+        filtered.event, null, jobTask, agentId,
+        filtered.excluded > 0 ? 'wallet_entries_excluded' : null,
+      ));
     }
 
     let inserted: number;
@@ -109,6 +125,8 @@ export class AgentTranscriptIngestor {
         nextOffset: read.nextOffset,
         forceReset,
         skippedWallet,
+        walletCallIds: this.walletFilter.getThreadCallIds(threadId),
+        jobTask,
         messages,
       });
     } catch (error) {
@@ -133,13 +151,43 @@ export class AgentTranscriptIngestor {
   }
 
   async drainThread(threadId: string, logFile: string): Promise<TranscriptDrainSummary> {
+    return this.withThreadDrain(threadId, () => this.drainInBatches(threadId, logFile));
+  }
+
+  async drainThreadUntil(threadId: string, logFile: string, deadlineMs: number): Promise<TranscriptDrainSummary> {
+    return this.withThreadDrain(threadId, async() => {
+      const total: TranscriptDrainSummary = {
+        lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: false,
+      };
+      let batchIndex = 0;
+      while (this.clock.now().getTime() < deadlineMs && batchIndex < this.maxBatchesPerDrain) {
+        const result = await this.ingestNextBatch(threadId, logFile);
+        total.lines += result.lines;
+        total.inserted += result.inserted;
+        total.skipped += result.skipped;
+        total.malformed += result.malformed;
+        total.skippedWallet += result.skippedWallet;
+        total.hasMore = result.hasMore;
+        batchIndex += 1;
+        if (!result.hasMore) return total;
+      }
+      total.hasMore = true;
+      this.logger.warn(`[AgentTranscriptIngestor] Deletion drain yielded to pending recovery (${ threadId }, ${ this.clock.now().toISOString() })`);
+      return total;
+    });
+  }
+
+  private async withThreadDrain(
+    threadId: string,
+    createDrain: () => Promise<TranscriptDrainSummary>,
+  ): Promise<TranscriptDrainSummary> {
     const active = this.activeDrains.get(threadId);
     if (active) {
       await active;
-      return this.drainThread(threadId, logFile);
+      return this.withThreadDrain(threadId, createDrain);
     }
 
-    const drain = this.drainInBatches(threadId, logFile);
+    const drain = createDrain();
     this.activeDrains.set(threadId, drain);
     try {
       return await drain;
@@ -178,12 +226,14 @@ export class AgentTranscriptIngestor {
 
   private toMessage(
     threadId: string,
+    fileIdentity: string,
     sourceOffset: number,
-    line: string,
+    rawLineBase64: string,
     rawEvent: unknown,
     malformedType: string | null,
     jobTask: AgentTranscriptJobTask | null,
     currentAgentId: string | null,
+    rawEventError: string | null = null,
   ): AgentTranscriptMessageInput {
     const event = rawEvent && typeof rawEvent === 'object' && !Array.isArray(rawEvent)
       ? rawEvent as Record<string, unknown>
@@ -196,8 +246,10 @@ export class AgentTranscriptIngestor {
 
     return {
       thread_id: threadId,
+      file_identity: fileIdentity,
       source_offset: sourceOffset,
-      line_sha256: createHash('sha256').update(line, 'utf8').digest('hex'),
+      line_sha256: createHash('sha256').update(Buffer.from(rawLineBase64, 'base64')).digest('hex'),
+      raw_line: rawLineBase64,
       event_at: eventTimestamp,
       event_type: eventType,
       role: typeof event?.role === 'string' ? event.role : null,
@@ -208,6 +260,7 @@ export class AgentTranscriptIngestor {
       model: enrichModel && typeof event?.model === 'string' ? event.model : null,
       provider: enrichModel && typeof event?.provider === 'string' ? event.provider : null,
       raw_event: rawEvent,
+      raw_event_error: rawEventError,
     };
   }
 }

@@ -7,8 +7,6 @@
 // Registers ipcMain handlers so the renderer can record, query, and clear
 // conversation history entries stored in PostgreSQL via ConversationHistoryModel.
 
-import fs from 'node:fs';
-
 import { ipcMain } from 'electron';
 
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
@@ -29,20 +27,17 @@ const console = Logging.background;
  * Deletes each record's log_file (~/sulla/logs/).
  */
 async function cleanupFiles(records: ConversationHistoryRecord[]): Promise<void> {
-  const transcriptDrainDeadline = Date.now() + 2000;
   for (const record of records) {
-    // Always clean up log files
     if (record.log_file) {
       try {
-        const remainingDrainMs = Math.max(0, transcriptDrainDeadline - Date.now());
         const logger = getSullaLogger();
-        if (remainingDrainMs > 0) {
-          await logger.drainTranscriptBeforeDelete(record.thread_id ?? record.id, record.log_file, remainingDrainMs);
-        }
+        // The live writer and transcript cursor are keyed by the conversation
+        // id. Each record gets its own budget; the runtime either deletes the
+        // file after confirming EOF or moves its un-ingested tail to recovery.
         logger.forgetTranscriptAssociation(record.id);
-        await fs.promises.unlink(record.log_file);
+        await logger.drainTranscriptBeforeDelete(record.id, record.log_file, 2000);
       } catch {
-        // File may already be removed — ignore
+        // Keep the source file on any unexpected cleanup failure.
       }
     }
   }

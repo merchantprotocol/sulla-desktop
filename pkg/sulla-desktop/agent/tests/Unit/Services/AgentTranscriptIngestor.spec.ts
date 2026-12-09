@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { appendFile, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -24,9 +24,27 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
   cursor: AgentTranscriptCursor | null = null;
   jobTask: AgentTranscriptJobTask | null = null;
   failNextAppend = false;
+  appendCalls = 0;
+  conversationLogFiles: Array<{ thread_id: string; log_file: string }> = [];
 
   async getCursor(): Promise<AgentTranscriptCursor | null> {
-    return this.cursor ? { ...this.cursor } : null;
+    return this.cursor ? { ...this.cursor, wallet_call_ids: [...this.cursor.wallet_call_ids] } : null;
+  }
+
+  async initializeCursor(threadId: string, logFile: string, fileIdentity: string): Promise<void> {
+    if (this.cursor) return;
+    this.cursor = {
+      thread_id: threadId, log_file: logFile, file_identity: fileIdentity,
+      byte_offset: 0, skipped_wallet: 0, wallet_call_ids: [], last_error: null,
+    };
+  }
+
+  async listCursors(): Promise<AgentTranscriptCursor[]> {
+    return this.cursor ? [{ ...this.cursor, wallet_call_ids: [...this.cursor.wallet_call_ids] }] : [];
+  }
+
+  async listConversationLogFiles(): Promise<Array<{ thread_id: string; log_file: string }>> {
+    return this.conversationLogFiles;
   }
 
   async getJobTask(): Promise<AgentTranscriptJobTask | null> {
@@ -38,12 +56,22 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
   }
 
   async appendBatch(input: Parameters<AgentTranscriptRepositoryPort['appendBatch']>[0]): Promise<number> {
+    this.appendCalls += 1;
     if (this.failNextAppend) {
       this.failNextAppend = false;
       throw new Error('synthetic database outage');
     }
-    const knownOffsets = new Set(this.rows.map(row => row.source_offset));
-    const accepted = input.messages.filter(row => !knownOffsets.has(row.source_offset));
+    if (input.jobTask) {
+      for (const row of this.rows) {
+        if (row.thread_id === input.threadId && row.job_id === null) {
+          row.job_id = input.jobTask.job_id;
+          row.task_index = input.jobTask.task_index;
+          row.agent_id ??= input.jobTask.agent_id;
+        }
+      }
+    }
+    const knownOffsets = new Set(this.rows.map(row => `${ row.file_identity }:${ row.source_offset }`));
+    const accepted = input.messages.filter(row => !knownOffsets.has(`${ row.file_identity }:${ row.source_offset }`));
     this.rows.push(...accepted);
     this.cursor = {
       thread_id: input.threadId,
@@ -51,12 +79,17 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
       file_identity: input.fileIdentity,
       byte_offset: input.forceReset ? input.nextOffset : Math.max(this.cursor?.byte_offset ?? 0, input.nextOffset),
       skipped_wallet: (this.cursor?.skipped_wallet ?? 0) + input.skippedWallet,
+      wallet_call_ids: [...input.walletCallIds],
       last_error: null,
     };
     return accepted.length;
   }
 
   async recordError(): Promise<void> {}
+  async updateCursorLogFile(_threadId: string, logFile: string): Promise<void> {
+    if (this.cursor) this.cursor.log_file = logFile;
+  }
+  async deleteCursor(): Promise<void> { this.cursor = null }
   async listByThreadId(): Promise<Record<string, unknown>[]> {
     return [...this.rows].sort((a, b) => a.source_offset - b.source_offset) as unknown as Record<string, unknown>[];
   }
@@ -100,6 +133,17 @@ it('re-ingests idempotently and stores rows in byte-offset order', async() => {
   expect(secondPass.inserted).toBe(0);
   expect(repo.rows.map(row => row.source_offset)).toEqual([0, Buffer.byteLength(`${ first }\n`, 'utf8')]);
   expect(repo.cursor?.byte_offset).toBe(Buffer.byteLength(`${ first }\n${ second }\n`, 'utf8'));
+});
+
+// risk: agent availability — unchanged empty files must not create repeated cursor-write transactions.
+it('registers an empty file once without issuing empty append batches', async() => {
+  const { logFile, repo, ingestor } = await fixture();
+  await writeFile(logFile, '', 'utf8');
+  await ingestor.drainThread('thread-1', logFile);
+  await ingestor.drainThread('thread-1', logFile);
+
+  expect(repo.appendCalls).toBe(0);
+  expect(repo.cursor?.byte_offset).toBe(0);
 });
 
 // risk: audit completeness — a JSONL line spanning multiple file reads must retain its exact event payload.
@@ -185,14 +229,19 @@ it('enriches transcript rows with job/task, graph agent, model and provider', as
 it('skips only tool calls targeting the local wallet origin and counts them without content', async() => {
   const { logFile, repo, ingestor } = await fixture();
   const walletCall = { type: 'tool_call', toolName: 'fetch', args: { url: 'http://localhost:4777/api' }, result: 'wallet-result' };
+  const nestedWalletCall = {
+    type: 'tool_call', toolName: 'fetch', args: {},
+    arguments: { params: { body: { url: 'http://127.0.0.1:4777/api' } } }, result: 'nested-wallet-result', toolCallId: 'nested-wallet-1',
+  };
   const normalCall = { type: 'tool_call', toolName: 'fetch', args: { url: 'https://example.test/' }, result: 'normal-result' };
-  await writeFile(logFile, `${ JSON.stringify(walletCall) }\n${ JSON.stringify(normalCall) }\n`, 'utf8');
+  await writeFile(logFile, `${ JSON.stringify(walletCall) }\n${ JSON.stringify(nestedWalletCall) }\n${ JSON.stringify(normalCall) }\n`, 'utf8');
 
   const result = await ingestor.drainThread('thread-1', logFile);
-  expect(result.skippedWallet).toBe(1);
-  expect(repo.cursor?.skipped_wallet).toBe(1);
+  expect(result.skippedWallet).toBe(2);
+  expect(repo.cursor?.skipped_wallet).toBe(2);
   expect(repo.rows).toHaveLength(1);
   expect(JSON.stringify(repo.rows)).not.toContain('wallet-result');
+  expect(JSON.stringify(repo.rows)).not.toContain('nested-wallet-result');
 });
 
 // risk: audit completeness — the 30-day CLI backfill must include recent files, exclude stale files, and stay idempotent.
@@ -206,6 +255,7 @@ it('backfills recent JSONL files through the same idempotent ingestor', async() 
   const backfill = new AgentTranscriptBackfillService(
     directory,
     ingestor,
+    repo,
     { warn: vi.fn(), error: vi.fn() },
     { now: () => new Date('2026-12-08T12:00:00.000Z') },
   );
@@ -213,8 +263,249 @@ it('backfills recent JSONL files through the same idempotent ingestor', async() 
   const firstPass = await backfill.backfill();
   const secondPass = await backfill.backfill();
   expect(firstPass).toMatchObject({ files: 1, lines: 1, inserted: 1, errors: 0 });
-  expect(secondPass).toMatchObject({ files: 1, lines: 0, inserted: 0, errors: 0 });
+  expect(secondPass).toMatchObject({ files: 0, lines: 0, inserted: 0, errors: 0 });
   expect(repo.rows).toHaveLength(1);
+});
+
+// risk: audit attribution — a sanitized filename must resolve to its canonical conversation id from history.
+it('resolves historical thread ids through conversation_history.log_file before filename fallback', async() => {
+  const { directory, logFile, repo, ingestor } = await fixture();
+  await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'legacy' }) }\n`, 'utf8');
+  repo.conversationLogFiles = [{ thread_id: 'thread#old+id', log_file: logFile }];
+  const backfill = new AgentTranscriptBackfillService(
+    directory,
+    ingestor,
+    repo,
+    { warn: vi.fn(), error: vi.fn() },
+    { now: () => new Date('2026-12-08T12:00:00.000Z') },
+  );
+
+  await backfill.backfill();
+  expect(repo.rows[0].thread_id).toBe('thread#old+id');
+});
+
+// risk: data loss — pending deletion recovery keeps incomplete lines and only unlinks a fully ingested file.
+it('drains complete pending files but retains incomplete pending tails', async() => {
+  const { directory, repo, ingestor } = await fixture();
+  const pendingDir = path.join(directory, 'transcript-pending');
+  await mkdir(pendingDir, { recursive: true });
+  const encodedThread = Buffer.from('thread-1', 'utf8').toString('hex');
+  const completePending = path.join(pendingDir, `conv_pending-${ encodedThread }-1-1-1.jsonl`);
+  await writeFile(completePending, `${ JSON.stringify({ type: 'message', content: 'pending one' }) }\n${ JSON.stringify({ type: 'message', content: 'pending two' }) }\n`, 'utf8');
+  const backfill = new AgentTranscriptBackfillService(
+    directory,
+    ingestor,
+    repo,
+    { warn: vi.fn(), error: vi.fn() },
+    { now: () => new Date('2026-12-08T12:00:00.000Z') },
+  );
+
+  const complete = await backfill.backfill();
+  expect(complete).toMatchObject({ files: 1, lines: 2, inserted: 2, errors: 0 });
+  await expect(stat(completePending)).rejects.toMatchObject({ code: 'ENOENT' });
+
+  const incompletePending = path.join(pendingDir, `conv_pending-${ encodedThread }-1-2-2.jsonl`);
+  await writeFile(incompletePending, '{"type":"message","content":"partial"', 'utf8');
+  const partial = await backfill.backfill();
+  expect(partial.errors).toBe(1);
+  expect(await readFile(incompletePending, 'utf8')).toBe('{"type":"message","content":"partial"');
+});
+
+// risk: audit data loss — a cursor beyond a shrunken pending file must trigger a reset, not mistaken EOF cleanup.
+it('re-ingests a shrunken pending generation before deleting it', async() => {
+  const { directory, repo, ingestor } = await fixture();
+  const pendingDir = path.join(directory, 'transcript-pending');
+  await mkdir(pendingDir, { recursive: true });
+  const encodedThread = Buffer.from('thread-1', 'utf8').toString('hex');
+  const pendingFile = path.join(pendingDir, `conv_pending-${ encodedThread }-1-2-3.jsonl`);
+  const eventLine = JSON.stringify({ type: 'message', content: 'new content after truncate' });
+  await writeFile(pendingFile, `${ eventLine }\n`, 'utf8');
+  const fileIdentity = (await new AgentTranscriptFileReader().inspect(pendingFile)).fileIdentity;
+  repo.cursor = {
+    thread_id: 'thread-1', log_file: pendingFile, file_identity: fileIdentity,
+    byte_offset: 10_000, skipped_wallet: 0, wallet_call_ids: [], last_error: null,
+  };
+  const backfill = new AgentTranscriptBackfillService(
+    directory,
+    ingestor,
+    repo,
+    { warn: vi.fn(), error: vi.fn() },
+    { now: () => new Date('2026-12-08T12:00:00.000Z') },
+  );
+
+  const result = await backfill.scanRecovery();
+
+  expect(result).toMatchObject({ lines: 1, inserted: 1, errors: 0 });
+  expect(repo.rows).toHaveLength(1);
+  await expect(stat(pendingFile)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+// risk: data loss — a replacement JSONL generation at byte zero must not conflict with the old file.
+it('stores recreated transcript generations independently at matching byte offsets', async() => {
+  const { directory, logFile, repo, ingestor } = await fixture();
+  const replacementFile = path.join(directory, 'conv_thread-1-recreated.jsonl');
+  await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'old generation' }) }\n`, 'utf8');
+  await ingestor.drainThread('thread-1', logFile);
+  await writeFile(replacementFile, `${ JSON.stringify({ type: 'message', content: 'new generation' }) }\n`, 'utf8');
+
+  const result = await ingestor.drainThread('thread-1', replacementFile);
+  expect(result.inserted).toBe(1);
+  expect(repo.rows).toHaveLength(2);
+  expect(new Set(repo.rows.map(row => row.file_identity)).size).toBe(2);
+  expect(repo.rows.map(row => (row.raw_event as { content: string }).content)).toEqual(['old generation', 'new generation']);
+});
+
+// risk: parent custody — a late job/task mapping must backfill the prompt and first transcript rows.
+it('enriches earlier null-attributed rows when the worker job mapping appears later', async() => {
+  const { logFile, repo, ingestor } = await fixture();
+  await writeFile(logFile, `${ JSON.stringify({ type: 'message', role: 'user', content: 'first prompt' }) }\n`, 'utf8');
+  await ingestor.drainThread('thread-1', logFile);
+  expect(repo.rows[0].job_id).toBeNull();
+
+  repo.jobTask = { job_id: 'job-late', task_index: 2, agent_id: 'codex-sol-worker' };
+  await appendFile(logFile, `${ JSON.stringify({ type: 'message', role: 'assistant', content: 'first answer' }) }\n`, 'utf8');
+  await ingestor.drainThread('thread-1', logFile);
+  expect(repo.rows.map(row => [row.job_id, row.task_index, row.agent_id])).toEqual([
+    ['job-late', 2, 'codex-sol-worker'], ['job-late', 2, 'codex-sol-worker'],
+  ]);
+});
+
+// risk: crypto-wallet confidentiality — tool inputs/results in native CLI and LLM envelopes must be excluded by call id.
+it('excludes Claude/Codex fixture wallet turns and only removes wallet entries from mixed LLM/CLI records', async() => {
+  const { logFile, repo, ingestor } = await fixture();
+  const claudeLines = (await readFile(new URL('./fixtures/ClaudeCliTranscript-tool-turn.ndjson', import.meta.url), 'utf8')).trim().split('\n');
+  const codexLines = (await readFile(new URL('./fixtures/CodexTranscript-tool-turn.jsonl', import.meta.url), 'utf8')).trim().split('\n');
+  const claudeCall = JSON.parse(claudeLines[3]);
+  claudeCall.message.content = [{ type: 'tool_use', id: 'wallet-claude-1', name: 'Bash', input: { command: 'curl http://localhost:4777/api' } }];
+  const claudeResult = JSON.parse(claudeLines[4]);
+  claudeResult.message.content[0] = { type: 'tool_result', tool_use_id: 'wallet-claude-1', content: 'wallet response' };
+  const codexStart = JSON.parse(codexLines[2]);
+  codexStart.item.arguments = { body: { target: 'http://127.0.0.1:4777/api' } };
+  const codexComplete = JSON.parse(codexLines[3]);
+  codexComplete.item.arguments = { body: { target: 'http://127.0.0.1:4777/api' } };
+  codexComplete.item.result = { aggregated_output: 'wallet response' };
+  const codexCommandStart = JSON.parse(codexLines[2]);
+  codexCommandStart.item = {
+    id: 'wallet-command-1', type: 'command_execution', command: 'curl http://127.0.0.1:4777/api', status: 'in_progress',
+  };
+  const codexCommandComplete = JSON.parse(codexLines[3]);
+  codexCommandComplete.item = {
+    id: 'wallet-command-1', type: 'command_execution', command: 'curl http://127.0.0.1:4777/api',
+    aggregated_output: 'wallet response', status: 'completed',
+  };
+  const codexFunctionStart = JSON.parse(codexLines[2]);
+  codexFunctionStart.item = {
+    id: 'wallet-function-1', type: 'function_call', name: 'fetch',
+    arguments: { params: { body: { url: 'http://localhost:4777/api' } } }, status: 'in_progress',
+  };
+  const codexFunctionComplete = JSON.parse(codexLines[3]);
+  codexFunctionComplete.item = {
+    id: 'wallet-function-1', type: 'function_call', name: 'fetch',
+    arguments: { params: { body: { url: 'http://localhost:4777/api' } } }, result: 'wallet response', status: 'completed',
+  };
+  const mixedClaude = JSON.parse(claudeLines[3]);
+  mixedClaude.message.content = [
+    { type: 'text', text: 'Keep this assistant text.' },
+    { type: 'tool_use', id: 'wallet-claude-mixed', name: 'Bash', input: { command: 'curl http://localhost:4777/api' } },
+  ];
+  const llmRequest = {
+    type: 'llm_call', direction: 'request', messages: [
+      { role: 'assistant', tool_calls: [
+        { id: 'wallet-llm-1', type: 'function', function: { name: 'fetch', arguments: '{"body":{"deep":"http://localhost:4777/api"}}' } },
+        { id: 'normal-llm-1', type: 'function', function: { name: 'fetch', arguments: '{"url":"https://example.test/"}' } },
+      ] },
+      { role: 'tool', tool_call_id: 'wallet-llm-1', content: 'wallet response' },
+      { role: 'tool', tool_call_id: 'normal-llm-1', content: 'safe result' },
+    ],
+  };
+  const events = [
+    { type: 'cli_event', direction: 'stdout', event: claudeCall },
+    { type: 'cli_event', direction: 'stdout', event: claudeResult },
+    { type: 'cli_event', direction: 'stdout', event: codexStart },
+    { type: 'cli_event', direction: 'stdout', event: codexComplete },
+    { type: 'cli_event', direction: 'stdout', event: codexCommandStart },
+    { type: 'cli_event', direction: 'stdout', event: codexCommandComplete },
+    { type: 'cli_event', direction: 'stdout', event: codexFunctionStart },
+    { type: 'cli_event', direction: 'stdout', event: codexFunctionComplete },
+    { type: 'cli_event', direction: 'stdout', event: mixedClaude },
+    llmRequest,
+    { type: 'cli_event', direction: 'stdout', event: JSON.parse(claudeLines[5]) },
+  ];
+  await writeFile(logFile, `${ events.map(event => JSON.stringify(event)).join('\n') }\n`, 'utf8');
+
+  const result = await ingestor.drainThread('thread-1', logFile);
+  expect(result.skippedWallet).toBe(11);
+  expect(repo.cursor?.skipped_wallet).toBe(11);
+  expect(repo.rows).toHaveLength(3);
+  expect(repo.rows.some(row => (row.raw_event as any).wallet_excluded === 1)).toBe(true);
+  expect(repo.rows.some(row => (row.raw_event as any).wallet_excluded === 2)).toBe(true);
+  const storedLines = repo.rows.map(row => Buffer.from(row.raw_line, 'base64').toString('utf8')).join('\n');
+  expect(storedLines).not.toContain('localhost:4777');
+  expect(storedLines).not.toContain('wallet response');
+  expect(repo.rows.filter(row => row.raw_event_error === 'wallet_entries_excluded')).toHaveLength(2);
+  expect(JSON.stringify(repo.rows)).toContain('Keep this assistant text.');
+  expect(JSON.stringify(repo.rows)).toContain('safe result');
+  expect(JSON.stringify(repo.rows)).not.toContain('wallet response');
+  expect(JSON.stringify(repo.rows)).not.toContain('localhost:4777');
+});
+
+// risk: crypto-wallet confidentiality — a wallet result arriving after restart remains excluded by its persisted tool-call id.
+it('restores bounded wallet call ids from the cursor after an ingestor restart', async() => {
+  const { logFile, repo, ingestor } = await fixture();
+  const call = {
+    type: 'cli_event', direction: 'stdout', event: {
+      type: 'assistant', message: { content: [{ type: 'tool_use', id: 'wallet-restart-1', input: { url: 'http://localhost:4777/api' } }] },
+    },
+  };
+  await writeFile(logFile, `${ JSON.stringify(call) }\n`, 'utf8');
+  await ingestor.drainThread('thread-1', logFile);
+  expect(repo.cursor?.wallet_call_ids).toContain('wallet-restart-1');
+
+  const restartedIngestor = new AgentTranscriptIngestor(
+    repo,
+    new AgentTranscriptFileReader(),
+    new RepositoryTranscriptJobTaskLookup(repo),
+    new WalletProvenanceFilter(),
+    { warn: vi.fn(), error: vi.fn() },
+    { now: () => new Date('2026-12-08T12:00:00.000Z') },
+  );
+  const result = {
+    type: 'cli_event', direction: 'stdout', event: {
+      type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'wallet-restart-1', content: 'wallet result body' }] },
+    },
+  };
+  await appendFile(logFile, `${ JSON.stringify(result) }\n`, 'utf8');
+
+  const drain = await restartedIngestor.drainThread('thread-1', logFile);
+  expect(drain.skippedWallet).toBe(1);
+  expect(repo.rows).toHaveLength(0);
+  expect(JSON.stringify(repo.cursor)).not.toContain('wallet result body');
+});
+
+// risk: crypto-wallet confidentiality — replacing a file generation must not forget a wallet call id before its result arrives.
+it('keeps wallet call ids across file-generation resets', async() => {
+  const { directory, logFile, repo, ingestor } = await fixture();
+  const call = {
+    type: 'cli_event', direction: 'stdout', event: {
+      type: 'assistant', message: { content: [{ type: 'tool_use', id: 'wallet-generation-1', input: { url: 'http://localhost:4777/api' } }] },
+    },
+  };
+  await writeFile(logFile, `${ JSON.stringify(call) }\n`, 'utf8');
+  await ingestor.drainThread('thread-1', logFile);
+  expect(repo.cursor?.wallet_call_ids).toContain('wallet-generation-1');
+
+  const replacementFile = path.join(directory, 'conv_thread-1-replacement.jsonl');
+  const result = {
+    type: 'cli_event', direction: 'stdout', event: {
+      type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'wallet-generation-1', content: 'wallet result body' }] },
+    },
+  };
+  await writeFile(replacementFile, `${ JSON.stringify(result) }\n`, 'utf8');
+
+  const drain = await ingestor.drainThread('thread-1', replacementFile);
+  expect(drain.skippedWallet).toBe(1);
+  expect(repo.rows).toHaveLength(0);
+  expect(JSON.stringify(repo.cursor)).not.toContain('wallet result body');
 });
 
 // risk: agent availability — enqueue and the agent turn remain non-blocking when Postgres rejects the first batch.
@@ -239,6 +530,23 @@ it('never throws from notify when the downstream database writer is down', async
   try {
     expect(() => queue.notify('thread-1', logFile)).not.toThrow();
     await vi.waitFor(() => expect(logger.error).toHaveBeenCalled());
+  } finally {
+    queue.dispose();
+  }
+});
+
+// risk: resource leak — deleting a source transcript should cancel its queued work without retries.
+it('drops ENOENT wakeups instead of reserving retry slots forever', async() => {
+  const missingFileIngestor = {
+    drainThread: vi.fn(async() => { throw Object.assign(new Error('missing transcript'), { code: 'ENOENT' }) }),
+  } as unknown as AgentTranscriptIngestor;
+  const logger = { warn: vi.fn(), error: vi.fn() };
+  const queue = new AgentTranscriptWakeupQueue(missingFileIngestor, logger, { debounceMs: 0 });
+  try {
+    queue.notify('deleted-thread', '/logs/conv-deleted-thread.jsonl');
+    await vi.waitFor(() => expect(missingFileIngestor.drainThread).toHaveBeenCalledTimes(1));
+    expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('retry scheduled'), expect.anything());
+    queue.cancel('deleted-thread');
   } finally {
     queue.dispose();
   }

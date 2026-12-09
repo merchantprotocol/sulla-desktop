@@ -119,8 +119,8 @@ it('notifies the transcript writer after start and event JSONL appends', async()
   const recordConversation = vi.spyOn(ConversationHistoryModel, 'recordConversation').mockResolvedValue(undefined as never);
   const updateActivity = vi.spyOn(ConversationHistoryModel, 'updateActivity').mockResolvedValue(undefined);
   const runtime: AgentTranscriptRuntimePort = {
-    startRecoveryScan: vi.fn(),
     notify: vi.fn(),
+    cancel: vi.fn(),
     backfill: vi.fn().mockResolvedValue({ files: 0, lines: 0, inserted: 0, skipped: 0, malformed: 0, errors: 0 }),
     drainBeforeDelete: vi.fn().mockResolvedValue(undefined),
   };

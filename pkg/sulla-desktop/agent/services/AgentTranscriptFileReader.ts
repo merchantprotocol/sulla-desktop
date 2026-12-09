@@ -7,6 +7,8 @@ import { open } from 'node:fs/promises';
 export interface TranscriptLine {
   sourceOffset: number;
   line: string;
+  /** Exact source bytes, excluding the trailing LF, encoded so every byte is DB-safe. */
+  rawLineBase64: string;
 }
 
 export interface TranscriptReadBatch {
@@ -22,8 +24,26 @@ export interface TranscriptReadLimits {
   maxBytes: number;
 }
 
+export interface TranscriptFileInfo {
+  fileIdentity: string;
+  fileSize: number;
+}
+
 export class AgentTranscriptFileReader {
   private readonly chunkBytes = 64 * 1024;
+
+  async inspect(filePath: string): Promise<TranscriptFileInfo> {
+    const file = await open(filePath, 'r');
+    try {
+      const stat = await file.stat();
+      return {
+        fileIdentity: `${ stat.dev }:${ stat.ino }:${ stat.birthtimeMs }`,
+        fileSize: stat.size,
+      };
+    } finally {
+      await file.close();
+    }
+  }
 
   async readBatch(filePath: string, byteOffset: number, limits: TranscriptReadLimits): Promise<TranscriptReadBatch> {
     const file = await open(filePath, 'r');
@@ -51,7 +71,7 @@ export class AgentTranscriptFileReader {
           pending.push(Buffer.from(segment));
           pendingBytes += segment.length;
           const lineBytes = Buffer.concat(pending, pendingBytes);
-          lines.push({ sourceOffset: lineOffset, line: lineBytes.toString('utf8') });
+          lines.push({ sourceOffset: lineOffset, line: lineBytes.toString('utf8'), rawLineBase64: lineBytes.toString('base64') });
 
           const currentChunkLineBytes = segment.length + 1;
           position += currentChunkLineBytes;

@@ -1242,9 +1242,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         } catch {
           return;
         }
-        if (typeof parsed.thread_id === 'string') capturedSessionId = parsed.thread_id;
-        if (typeof parsed.msg?.session_id === 'string') capturedSessionId = parsed.msg.session_id;
-        transcriptRecorder.setSessionId(capturedSessionId);
+        const transcriptSessionId = typeof parsed.thread_id === 'string'
+          ? parsed.thread_id
+          : typeof parsed.msg?.session_id === 'string' ? parsed.msg.session_id : undefined;
+        transcriptRecorder.setSessionId(transcriptSessionId);
         transcriptRecorder.recordStdout(parsed);
         stallEvidence.event(typeof parsed.type === 'string' ? parsed.type : typeof parsed.msg?.type === 'string' ? parsed.msg.type : 'json_event');
         const limitSnapshot = normalizeCodexLimitSnapshot(parsed);

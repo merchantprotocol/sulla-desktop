@@ -13,6 +13,7 @@ const databases: PGlite[] = [];
 async function fixture(): Promise<{ db: PGlite; repository: AgentTranscriptRepository }> {
   const db = new PGlite();
   databases.push(db);
+  await db.exec('CREATE TABLE conversation_history (id text primary key, log_file text)');
   await db.exec(`
     CREATE TABLE agent_job_tasks (
       job_id text NOT NULL, task_index integer NOT NULL, thread_id text, agent_id text
@@ -41,8 +42,10 @@ afterEach(async() => {
 });
 
 function message(sourceOffset: number, rawEvent: unknown, eventAt: string | null = null): AgentTranscriptMessageInput {
+  const line = JSON.stringify(rawEvent);
   return {
-    thread_id: 'thread-1', source_offset: sourceOffset, line_sha256: `hash-${ sourceOffset }`,
+    thread_id: 'thread-1', file_identity: '1:1', source_offset: sourceOffset,
+    line_sha256: `hash-${ sourceOffset }`, raw_line: Buffer.from(line, 'utf8').toString('base64'),
     event_at: eventAt, event_type: 'message', role: 'user', job_id: 'job-1', task_index: 2,
     agent_id: 'agent-1', model: null, provider: null, raw_event: rawEvent,
   };
@@ -53,7 +56,7 @@ it('commits cursor advancement atomically with all transcript inserts', async() 
   const { db, repository } = await fixture();
   await expect(repository.appendBatch({
     threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
-    nextOffset: 90, forceReset: false, skippedWallet: 0,
+    nextOffset: 90, forceReset: false, skippedWallet: 0, walletCallIds: [],
     messages: [message(0, { type: 'message' }), message(45, { type: 'message' }, 'not-a-timestamp')],
   })).rejects.toThrow();
 
@@ -66,7 +69,7 @@ it('deduplicates replayed offsets while preserving the cursor', async() => {
   const { db, repository } = await fixture();
   const batch = {
     threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
-    nextOffset: 45, forceReset: false, skippedWallet: 0,
+    nextOffset: 45, forceReset: false, skippedWallet: 0, walletCallIds: ['wallet-call-1'],
     messages: [message(0, { type: 'message', content: 'one' })],
   };
 
@@ -74,6 +77,7 @@ it('deduplicates replayed offsets while preserving the cursor', async() => {
   expect(await repository.appendBatch(batch)).toBe(0);
   expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
   expect((await repository.getCursor('thread-1'))?.byte_offset).toBe(45);
+  expect((await repository.getCursor('thread-1'))?.wallet_call_ids).toEqual(['wallet-call-1']);
 });
 
 // risk: parent custody — both lookup paths must return complete worker transcript rows in source order.
@@ -81,14 +85,83 @@ it('reads transcripts by thread and by job/task in byte-offset order', async() =
   const { repository } = await fixture();
   await repository.appendBatch({
     threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
-    nextOffset: 90, forceReset: false, skippedWallet: 0,
-    messages: [message(45, { content: 'second' }), message(0, { content: 'first' })],
+    nextOffset: 90, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { content: 'first' }), message(45, { content: 'second' })],
   });
 
   const byThread = await repository.listByThreadId('thread-1');
   const byTask = await repository.listByJobTask('job-1', 2);
   expect(byThread.map(row => Number(row.source_offset))).toEqual([0, 45]);
   expect(byTask.map(row => Number(row.source_offset))).toEqual([0, 45]);
+});
+
+// risk: data loss — force-reset generations at the same byte offset must both be retained and read in ingestion order.
+it('uses file identity in the deduplication key and id order across generations', async() => {
+  const { db, repository } = await fixture();
+  const oldMessage = message(0, { type: 'message', content: 'old generation' });
+  const newMessage = { ...message(0, { type: 'message', content: 'new generation' }), file_identity: '2:2' };
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/old.jsonl', fileIdentity: '1:1',
+    nextOffset: 30, forceReset: false, skippedWallet: 0, walletCallIds: [], messages: [oldMessage],
+  });
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/new.jsonl', fileIdentity: '2:2',
+    nextOffset: 31, forceReset: true, skippedWallet: 0, walletCallIds: [], messages: [newMessage],
+  });
+
+  const rows = await repository.listByThreadId('thread-1');
+  expect(rows).toHaveLength(2);
+  expect(rows.map(row => row.raw_event)).toEqual([
+    { type: 'message', content: 'old generation' }, { type: 'message', content: 'new generation' },
+  ]);
+  expect((await db.query('SELECT file_identity FROM agent_transcript_messages ORDER BY id')).rows.map(row => row.file_identity)).toEqual(['1:1', '2:2']);
+});
+
+// risk: data loss — one NUL or lone-surrogate value must not poison a transactional transcript batch.
+it('stores exact raw lines while escaping JSONB-incompatible NUL and lone-surrogate values', async() => {
+  const { db, repository } = await fixture();
+  const nulRawEvent = { type: 'message', content: 'nul\u0000value' };
+  const surrogateRawEvent = { type: 'message', content: 'lone\ud800value' };
+  const nulLine = JSON.stringify(nulRawEvent);
+  const surrogateLine = JSON.stringify(surrogateRawEvent);
+  const makeMessage = (sourceOffset: number, rawEvent: unknown, line: string): AgentTranscriptMessageInput => ({
+    ...message(sourceOffset, rawEvent),
+    raw_line: Buffer.from(line, 'utf8').toString('base64'),
+  });
+
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 100, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [makeMessage(0, nulRawEvent, nulLine), makeMessage(50, surrogateRawEvent, surrogateLine)],
+  });
+
+  const rows = (await db.query('SELECT raw_event, raw_line, raw_event_error FROM agent_transcript_messages ORDER BY id')).rows;
+  expect(rows.map(row => Buffer.from(row.raw_line, 'base64').toString('utf8'))).toEqual([nulLine, surrogateLine]);
+  expect(rows.map(row => row.raw_event_error)).toEqual(['unsafe_unicode_escaped', 'unsafe_unicode_escaped']);
+  expect(rows[0].raw_event.content).toBe('nul\\u0000value');
+  expect(rows[1].raw_event.content).toBe('lone\\ud800value');
+});
+
+// risk: parent custody — a late job/task row must annotate already-persisted prompt turns in the same transaction.
+it('backfills job/task attribution onto earlier rows when a mapping arrives late', async() => {
+  const { db, repository } = await fixture();
+  await repository.appendBatch({
+    threadId: 'worker-thread', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 10, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [{ ...message(0, { role: 'user', content: 'first prompt' }), thread_id: 'worker-thread', job_id: null, task_index: null, agent_id: null }],
+  });
+  await repository.appendBatch({
+    threadId: 'worker-thread', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    jobTask: { job_id: 'job-late', task_index: 4, agent_id: 'codex' },
+    messages: [{ ...message(10, { role: 'assistant', content: 'first answer' }), thread_id: 'worker-thread', job_id: 'job-late', task_index: 4, agent_id: 'codex' }],
+  });
+
+  const rows = (await db.query('SELECT job_id, task_index, agent_id FROM agent_transcript_messages ORDER BY id')).rows;
+  expect(rows).toEqual([
+    { job_id: 'job-late', task_index: 4, agent_id: 'codex' },
+    { job_id: 'job-late', task_index: 4, agent_id: 'codex' },
+  ]);
 });
 
 // risk: worker attribution — thread id must resolve to the existing canonical job/task mapping.
