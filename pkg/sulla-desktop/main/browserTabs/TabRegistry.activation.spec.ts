@@ -56,18 +56,25 @@ describe('TabRegistry browser access', () => {
     expect(ports.loadURL).toHaveBeenCalledWith('https://second.example.test/');
   });
 
-  it('keeps all agent tabs open beyond ten instead of evicting an earlier tab', () => {
-    // risk: an artificial tab cap removes a page the agent still needs.
-    const callers = Array.from({ length: 12 }, (_, index) => new TabCaller(`worker-${ index }`));
-    for (let index = 0; index < callers.length; index++) {
+  it('evicts the oldest agent tab when opening beyond the ten-tab resource cap', () => {
+    // risk: runaway agent tab accumulation exhausts process memory.
+    const callers = Array.from({ length: 11 }, (_, index) => new TabCaller(`worker-${ index }`));
+    tabRegistry.open({ assetId: 'human-cap', url: 'https://human.example.test/', origin: 'user' });
+    for (let index = 0; index < 10; index++) {
       tabRegistry.open({ assetId: `agent-${ index }`, url: `https://agent.example.test/${ index }`, origin: 'agent', caller: callers[index] });
     }
+    tabRegistry.get('agent-0')!.lastAccessedAt = 1;
+    tabRegistry.get('agent-1')!.lastAccessedAt = 2;
 
-    expect(tabRegistry.list()).toHaveLength(12);
-    expect(tabRegistry.get('agent-0')).not.toBeNull();
+    tabRegistry.open({ assetId: 'agent-10', url: 'https://agent.example.test/10', origin: 'agent', caller: callers[10] });
+
+    expect(tabRegistry.list()).toHaveLength(11);
+    expect(tabRegistry.get('human-cap')).not.toBeNull();
+    expect(tabRegistry.get('agent-0')).toBeNull();
+    expect(tabRegistry.get('agent-1')).not.toBeNull();
     expect(tabRegistry.get('agent-10')).not.toBeNull();
-    expect(tabRegistry.get('agent-11')).not.toBeNull();
-    expect(ports.destroyView).not.toHaveBeenCalled();
+    expect(ports.destroyView).toHaveBeenCalledTimes(1);
+    expect(ports.destroyView).toHaveBeenCalledWith('agent-0');
   });
 
   it('keeps normal user-tab activation and close behavior unchanged', () => {

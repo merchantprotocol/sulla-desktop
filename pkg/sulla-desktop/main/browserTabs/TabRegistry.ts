@@ -33,12 +33,20 @@ export interface TabRecord {
   url:            string;
   isLoading:      boolean;
   origin:         'user' | 'agent';
-  /** ms since epoch — used only for sorting display. No eviction, no idle sweep. */
+  /** ms since epoch — used for tab ordering, including agent-cap eviction; no idle sweep. */
   createdAt:      number;
   lastAccessedAt: number;
 }
 
 type TabsListener = (tabs: TabRecord[]) => void;
+
+/**
+ * Hard cap on concurrent agent-origin tabs. A runaway agent won't saturate
+ * RAM by opening hundreds of pages; the oldest agent tab gets evicted when a
+ * new one would push count over this limit. User-opened tabs are never
+ * evicted by this.
+ */
+const MAX_AGENT_TABS = 10;
 
 export class TabRegistry {
   private readonly records = new Map<string, TabRecord>();
@@ -59,6 +67,22 @@ export class TabRegistry {
       if (record.origin === 'user' && (!best || record.lastAccessedAt >= best.lastAccessedAt)) best = record;
     }
     return best?.assetId ?? null;
+  }
+
+  /** Plan oldest agent-tab evictions before creating a tab that exceeds the resource cap. */
+  private planAgentTabEvictions(): TabRecord[] {
+    const agentTabs = [...this.records.values()]
+      .filter(tab => tab.origin === 'agent')
+      .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt || a.createdAt - b.createdAt);
+    const overflow = agentTabs.length + 1 - MAX_AGENT_TABS;
+    return overflow > 0 ? agentTabs.slice(0, overflow) : [];
+  }
+
+  private enforceCap(evictions: TabRecord[]): void {
+    for (const tab of evictions) {
+      console.log(`[TabRegistry] evicting agent tab ${ tab.assetId } (oldest, over cap ${ MAX_AGENT_TABS })`);
+      this.close(tab.assetId);
+    }
   }
 
   /**
@@ -90,6 +114,8 @@ export class TabRegistry {
       return existing;
     }
 
+    const evictions = (input.origin ?? 'agent') === 'agent' ? this.planAgentTabEvictions() : [];
+
     // Create a new WebContentsView keyed by the SAME assetId as the map.
     // Human renderer callers can supply their current pane bounds; agent opens
     // still omit them and remain parked at their own viewport until activation.
@@ -114,6 +140,7 @@ export class TabRegistry {
     this.records.set(input.assetId, record);
     if (activate) this.activeAssetId = input.assetId;
     this.rememberCallerTab(input.caller, input.assetId);
+    if (record.origin === 'agent') this.enforceCap(evictions);
     this.notify();
     return record;
   }
