@@ -85,7 +85,10 @@ describe('scoped heartbeat tools', () => {
     const setter = new Setter();
     const getter = new Setter();
     for (const tool of [setter, getter]) tool.setState({ metadata: { threadId: 'chat', wsChannel: 'sulla-desktop' } } as any);
-    expect((await setter.set(10)).responseString).toContain('every 10 minute(s)');
+    const setResult = await setter.set(10);
+    expect(setResult.responseString).toContain('every 10 minute(s)');
+    expect(setResult.responseString).toContain('Heartbeat notice:');
+    expect(setResult.responseString).toContain('switches itself off at');
     expect(JSON.parse((await getter.get()).responseString)).toMatchObject({ actor: 'agent', intervalMinutes: 10 });
     await authority.configure('chat', { intervalMinutes: null, setBy: 'human' }, async() => ({ channel: 'sulla-desktop' }));
     await vi.advanceTimersByTimeAsync(11 * 60_000);

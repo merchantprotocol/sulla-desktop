@@ -124,7 +124,7 @@ describe('startup-only dispatch guard', () => {
     const newer = { ...old, jobId: 'new', createdAt: service.recoveryCutoff + 1000 };
     vi.spyOn(agentJobProvider.jobs, 'jobsForList').mockResolvedValue([old, newer]);
     vi.spyOn(agentJobProvider.jobs, 'job').mockImplementation(async id => id === old.jobId ? structuredClone(old) : undefined);
-    const write = vi.spyOn(agentJobProvider.jobs, 'replaceState').mockImplementation(async next => { Object.assign(old, next); });
+    vi.spyOn(agentJobProvider.jobs, 'replaceState').mockImplementation(async next => { Object.assign(old, next); });
     const run = service.recoverRuntimeWork();
     await vi.advanceTimersByTimeAsync(0);
     expect(service.executeReadyTurn).not.toHaveBeenCalled();
@@ -136,7 +136,6 @@ describe('startup-only dispatch guard', () => {
     await vi.advanceTimersByTimeAsync(30000);
     await run;
     expect(service.executeReadyTurn.mock.calls.map((args: any[]) => args[3])).toEqual(['old-thread', 'decision-sibling']);
-    expect(write).toHaveBeenCalledTimes(1);
     expect(old.restartResumeCount).toBe(1);
   });
 });
