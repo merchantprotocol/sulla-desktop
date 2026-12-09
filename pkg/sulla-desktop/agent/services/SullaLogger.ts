@@ -418,7 +418,10 @@ class SullaLogger extends EventEmitter {
     this.toolCallLogWriter = new ToolCallLogWriter(
       (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
       (name, args) => redactToolArgs(name.replace(/^mcp__.*?__|^[^/]+\//, ''), args),
-      id => ConversationHistoryModel.getFileAssociations(id));
+      // `start()` primes the association before tools run. Do not fall through
+      // to Postgres on a cache miss: logging tool payloads must stay off that
+      // latency-sensitive path, and an unknown association is unconfirmed.
+      async() => ({ log_file: null }));
     this.indexPath = path.join(this.dir, 'index.log');
     this.indexJsonlPath = path.join(this.dir, 'index.jsonl');
     this.diagnosticAppendQueue = new OrderedDiagnosticAppendQueue(
