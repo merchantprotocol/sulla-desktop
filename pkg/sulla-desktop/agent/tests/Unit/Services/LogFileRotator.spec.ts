@@ -9,87 +9,100 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { LogFileRotator } from '../../../../utils/LogFileRotator';
+import {
+  APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES,
+  DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY,
+} from '../../../../utils/DiagnosticLogFileWriter';
 
 describe('LogFileRotator', () => {
   const directories: string[] = [];
-  afterEach(() => { for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true }) });
+  const now = Date.parse('2026-12-04T08:30:00.000Z');
+  let nextId = 0;
 
-  it('keeps five capped prior runs and discards the oldest file', () => {
-    // risk: startup destroys the previous run's only useful diagnostics or leaves unbounded log history
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-log-rotation-'));
-    directories.push(directory);
-    const current = path.join(directory, 'background.log');
-    fs.writeFileSync(current, 'old-current\nkeep-current\n');
-    for (let index = 1; index <= 5; index++) fs.writeFileSync(path.join(directory, `background.${ index }.log`), `backup-${ index }\n`);
-    fs.writeFileSync(path.join(directory, 'notes.txt'), 'not a log');
-
-    new LogFileRotator(fs, 5, 16).rotateDirectory(directory);
-
-    expect(fs.readFileSync(path.join(directory, 'background.1.log'), 'utf8')).toContain('keep-current');
-    expect(fs.statSync(path.join(directory, 'background.1.log')).size).toBeLessThanOrEqual(16);
-    expect(fs.readFileSync(path.join(directory, 'background.2.log'), 'utf8')).toBe('backup-1\n');
-    expect(fs.readFileSync(path.join(directory, 'background.5.log'), 'utf8')).toBe('backup-4\n');
-    expect(fs.existsSync(path.join(directory, 'background.6.log'))).toBe(false);
-    expect(fs.existsSync(current)).toBe(false);
-    expect(fs.readFileSync(path.join(directory, 'notes.txt'), 'utf8')).toBe('not a log');
+  afterEach(() => {
+    nextId = 0;
+    for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
   });
 
-  it('does not age a topic history when that topic has no active log in the directory', () => {
-    // risk: an unused log topic loses a useful previous run just because this startup did not instantiate its logger
+  function tempDirectory(): string {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-log-rotation-'));
     directories.push(directory);
-    fs.writeFileSync(path.join(directory, 'sulla.1.log'), 'previous run');
+    return directory;
+  }
 
-    new LogFileRotator(fs, 5, 16).rotateDirectory(directory);
+  function rotator(id = () => `segment-${ String(++nextId).padStart(8, '0') }`): LogFileRotator {
+    return new LogFileRotator(fs, () => now, id);
+  }
 
-    expect(fs.readFileSync(path.join(directory, 'sulla.1.log'), 'utf8')).toBe('previous run');
-    expect(fs.existsSync(path.join(directory, 'sulla.log'))).toBe(false);
+  it('rotates only allowlisted app diagnostics and preserves closed bytes for readers', () => {
+    // risk: startup moves or deletes conversation history or an unrelated user-created .log file
+    const directory = tempDirectory();
+    const active = path.join(directory, 'background.log');
+    const protectedConversation = path.join(directory, 'conv_thread123.log');
+    const unknown = path.join(directory, 'notes.log');
+    fs.writeFileSync(active, 'last useful line\n');
+    fs.writeFileSync(protectedConversation, 'durable transcript\n');
+    fs.writeFileSync(unknown, 'unknown file\n');
+
+    const rotated = rotator().rotateDirectory(directory);
+
+    expect(rotated).toHaveLength(1);
+    expect(fs.readFileSync(rotated[0], 'utf8')).toBe('last useful line\n');
+    expect(fs.existsSync(active)).toBe(false);
+    expect(fs.readFileSync(protectedConversation, 'utf8')).toBe('durable transcript\n');
+    expect(fs.readFileSync(unknown, 'utf8')).toBe('unknown file\n');
   });
 
-  it('leaves an empty active log and its history untouched', () => {
-    // risk: empty startup logs displace the last useful backup on every restart
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-log-rotation-'));
-    directories.push(directory);
-    const current = path.join(directory, 'background.log');
-    fs.writeFileSync(current, '');
-    fs.writeFileSync(path.join(directory, 'background.1.log'), 'last useful run\n');
+  it('caps an oversized prior application log when creating its closed segment', () => {
+    // risk: a pre-upgrade application log bypasses the historical 500 KiB backup ceiling after restart
+    const directory = tempDirectory();
+    const active = path.join(directory, 'background.log');
+    fs.writeFileSync(active, Buffer.alloc(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES + 128, 0x78));
 
-    new LogFileRotator(fs, 5, 16).rotateDirectory(directory);
+    const [segment] = new LogFileRotator(fs, () => now, () => 'segment-00000007', APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES)
+      .rotateDirectory(directory, ['background.log']);
 
-    expect(fs.existsSync(current)).toBe(true);
-    expect(fs.statSync(current).size).toBe(0);
-    expect(fs.readFileSync(path.join(directory, 'background.1.log'), 'utf8')).toBe('last useful run\n');
-    expect(fs.existsSync(path.join(directory, 'background.2.log'))).toBe(false);
+    expect(segment).toBeDefined();
+    expect(fs.statSync(segment!).size).toBeLessThanOrEqual(APPLICATION_DIAGNOSTIC_LOG_MAX_BYTES);
+    expect(fs.existsSync(active)).toBe(false);
   });
 
-  it('does not delete the oldest backup when its predecessor is missing', () => {
-    // risk: one gap in rotation destroys an unrelated oldest diagnostic file
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-log-rotation-'));
-    directories.push(directory);
-    fs.writeFileSync(path.join(directory, 'background.log'), 'new run\n');
-    fs.writeFileSync(path.join(directory, 'background.5.log'), 'oldest retained run\n');
+  it('does not rotate a symlink or follow it to its target', () => {
+    // risk: a path swap redirects rotation into a protected file or outside the owned log root
+    const directory = tempDirectory();
+    const target = path.join(directory, 'protected.txt');
+    const active = path.join(directory, 'background.log');
+    fs.writeFileSync(target, 'do not mutate\n');
+    fs.symlinkSync(target, active);
 
-    new LogFileRotator(fs, 5, 64).rotateDirectory(directory);
-
-    expect(fs.readFileSync(path.join(directory, 'background.5.log'), 'utf8')).toBe('oldest retained run\n');
-    expect(fs.readFileSync(path.join(directory, 'background.1.log'), 'utf8')).toBe('new run\n');
+    expect(rotator().rotateFile(active)).toBeUndefined();
+    expect(fs.lstatSync(active).isSymbolicLink()).toBe(true);
+    expect(fs.readFileSync(target, 'utf8')).toBe('do not mutate\n');
   });
 
-  it('removes an inactive topic history after five startup rotations', () => {
-    // risk: logs for removed topics remain forever and clutter the app logs directory
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'sulla-log-rotation-'));
-    directories.push(directory);
-    const oldLog = path.join(directory, 'retired-topic.1.log');
-    fs.writeFileSync(oldLog, 'last run for this topic\n');
-    const rotator = new LogFileRotator(fs, 5, 64);
+  it('never overwrites a pre-existing segment when a generated name collides', () => {
+    // risk: a concurrent writer or unknown file is lost during an atomic rotation
+    const directory = tempDirectory();
+    const active = path.join(directory, 'background.log');
+    const segment = path.join(directory, DIAGNOSTIC_LOG_SEGMENTS_DIRECTORY, 'background', '2026-12-04T08-30-00-000Z-segment-00000001', 'background.log');
+    fs.mkdirSync(path.dirname(segment), { recursive: true });
+    fs.writeFileSync(active, 'current\n');
+    fs.writeFileSync(segment, 'existing segment\n');
 
-    for (let start = 1; start < 5; start++) {
-      rotator.rotateDirectory(directory);
-      expect(fs.existsSync(oldLog)).toBe(true);
-    }
-    rotator.rotateDirectory(directory);
+    expect(rotator(() => 'segment-00000001').rotateFile(active)).toBeUndefined();
+    expect(fs.readFileSync(active, 'utf8')).toBe('current\n');
+    expect(fs.readFileSync(segment, 'utf8')).toBe('existing segment\n');
+  });
 
-    expect(fs.existsSync(oldLog)).toBe(false);
-    expect(fs.readdirSync(directory).some(name => /^retired-topic\.\d+\.log$/.test(name))).toBe(false);
+  it('refuses to scan a symlinked directory', () => {
+    // risk: an unknown or protected directory is treated as an owned app log root
+    const directory = tempDirectory();
+    const target = tempDirectory();
+    fs.writeFileSync(path.join(target, 'background.log'), 'protected\n');
+    const linked = path.join(directory, 'logs');
+    fs.symlinkSync(target, linked, 'dir');
+
+    expect(rotator().rotateDirectory(linked)).toEqual([]);
+    expect(fs.readFileSync(path.join(target, 'background.log'), 'utf8')).toBe('protected\n');
   });
 });

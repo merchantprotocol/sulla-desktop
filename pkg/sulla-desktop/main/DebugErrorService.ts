@@ -4,8 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { app, BrowserWindow } from 'electron';
-import { appendFile, mkdir } from 'fs/promises';
 import path from 'path';
+import { ApplicationDiagnosticLogFileWriter, DiagnosticLogFileWriter } from '@pkg/utils/DiagnosticLogFileWriter';
 
 export interface DebugError {
   timestamp: string;
@@ -17,7 +17,7 @@ export interface DebugError {
 
 export interface DebugErrorServiceDependencies {
   enabled: () => Promise<boolean>;
-  append: (file: string, content: string) => Promise<void>;
+  append?: (file: string, content: string) => Promise<void>;
   logsDir: () => string;
   relay: (error: DebugError) => void;
   warn: (source: string, error: unknown) => void;
@@ -27,8 +27,12 @@ export interface DebugErrorServiceDependencies {
 
 export class DebugErrorService {
   private readonly recentErrors: DebugError[] = [];
+  private readonly writers = new Map<string, DiagnosticLogFileWriter>();
 
-  constructor(private readonly dependencies: DebugErrorServiceDependencies) {}
+  constructor(
+    private readonly dependencies: DebugErrorServiceDependencies,
+    private readonly writerFactory: (file: string) => DiagnosticLogFileWriter = file => new ApplicationDiagnosticLogFileWriter(file),
+  ) {}
 
   recent(): DebugError[] { return [...this.recentErrors] }
 
@@ -60,7 +64,18 @@ export class DebugErrorService {
       this.dependencies.warn('debug:error-relay', relayError);
     }
     try {
-      await this.dependencies.append(file, `${ JSON.stringify(record) }\n`);
+      const content = `${ JSON.stringify(record) }\n`;
+      if (this.dependencies.append) {
+        await this.dependencies.append(file, content);
+      } else {
+        const key = path.resolve(file);
+        let writer = this.writers.get(key);
+        if (!writer) {
+          writer = this.writerFactory(key);
+          this.writers.set(key, writer);
+        }
+        writer.append(content);
+      }
     } catch (writeError) {
       this.dependencies.warn('debug:error-log-write', writeError);
     }
@@ -72,10 +87,6 @@ export const debugErrorService = new DebugErrorService({
     const { SullaSettingsModel } = await import('@pkg/agent/database/models/SullaSettingsModel');
     const enabled = await SullaSettingsModel.get('application.debug', false);
     return enabled === true || enabled === 'true';
-  },
-  append: async(file, content) => {
-    await mkdir(path.dirname(file), { recursive: true });
-    await appendFile(file, content, 'utf8');
   },
   logsDir: () => app.getPath('logs'),
   relay: error => {
