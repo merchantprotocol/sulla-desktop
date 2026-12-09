@@ -439,6 +439,7 @@ export class AgentPersonaService {
     try {
       delivered = await this.wsService.send(id, {
         type:      'continue_run',
+        data:      { threadId: this.getThreadId() },
         timestamp: Date.now(),
       });
     } catch {

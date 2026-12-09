@@ -511,8 +511,13 @@ export class BackendGraphWebSocketService {
 
   /** Scheduler probe: inspect ownership without starting the WebSocket service. */
   static isThreadExecutionOwned(threadId: string): boolean {
-    return (backendGraphWebSocketServiceInstance?.hasActiveRunForThread(threadId) ?? false)
-      || BackendGraphWebSocketService.hasRuntimeOwner(threadId);
+    if (backendGraphWebSocketServiceInstance?.hasActiveRunForThread(threadId)) return true;
+    // A delegated runner stays alive while parked in waitForWake(), but it is
+    // not executing a turn. A heartbeat must be allowed to wake that idle parent.
+    if (agentJobLifecycle.hasLiveWaiter(threadId)) return false;
+    const metadata = GraphRegistry.get(threadId)?.state.metadata as
+      (AgentGraphState['metadata'] & { runtimeRunnerActive?: boolean; delegatedRunActive?: boolean }) | undefined;
+    return Boolean(metadata?.runtimeRunnerActive || metadata?.delegatedRunActive);
   }
 
   private static hasRuntimeOwner(threadId: string, state = GraphRegistry.get(threadId)?.state): boolean {
@@ -1650,7 +1655,10 @@ export class BackendGraphWebSocketService {
       const key = keyOf(task, taskIndex);
       if (remaining && !remaining.has(key)) return false;
       const runtime = probeAgentContainerRuntime(undefined, task.threadId, 'desktop');
-      if (runtime === true || this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', task.threadId)) {
+      // A recovered container binding proves the workspace is available, not
+      // that the graph survived the Desktop process. Only a live graph owner
+      // may suppress restart recovery.
+      if (this.decisionThreadOwned(job.parentChannel ?? 'sulla-desktop', task.threadId)) {
         remaining?.delete(key); // A live owner has taken responsibility for this task.
         return false;
       }
@@ -1882,7 +1890,20 @@ export class BackendGraphWebSocketService {
   ): Promise<void> {
     const candidateThread = (msg.data as { threadId?: unknown } | null)?.threadId;
     if (channelId !== MOBILE_RELAY_CHANNEL_ID && typeof candidateThread === 'string' && candidateThread.startsWith('remote_')
-        && ['user_message', 'inject_message', 'stop_run'].includes(msg.type)) return;
+        && ['user_message', 'inject_message', 'stop_run', 'continue_run'].includes(msg.type)) return;
+    if (msg.type === 'continue_run') {
+      const data = typeof msg.data === 'string' ? {} : (msg.data as any);
+      const threadId = typeof data?.threadId === 'string' ? data.threadId.trim() : '';
+      if (!threadId || this.hasActiveRun(channelId, threadId) || this.hasActiveRunOnAnotherChannel(channelId, threadId)) return;
+      const state = GraphRegistry.get(threadId)?.state ?? await loadThreadState(threadId);
+      // Only an interrupted foreground chat can be resumed from this affordance.
+      // Hidden task recovery is claimed separately from durable job state.
+      if (!state || state.metadata.threadId !== threadId || state.metadata.graphAbort !== 'interrupted' || state.metadata.isSubAgent) return;
+      const triggerType = channelId === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop';
+      const agentId = String(state.metadata.agentId || '').trim() || undefined;
+      await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, agentId, 'system', { source: 'interrupted_retry' });
+      return;
+    }
     if ((msg.type === 'user_message' || msg.type === 'inject_message') && msg.data && typeof msg.data === 'object') {
       const data = msg.data as any;
       msg = { ...msg, data: { ...data, metadata: DecisionAnswerDelivery.publicMetadata(data.metadata) } };

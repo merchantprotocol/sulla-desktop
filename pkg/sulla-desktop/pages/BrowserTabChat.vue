@@ -237,7 +237,7 @@
                 class="rounded-lg bg-content px-4 py-2 text-sm font-medium text-page shadow-sm hover:bg-surface-hover transition-colors"
                 @click="continueRun"
               >
-                Continue
+                {{ stopReason === 'interrupted' ? 'Retry interrupted reply' : 'Continue' }}
               </button>
             </div>
           </div>
@@ -462,7 +462,7 @@ function onContextMenu(event: MouseEvent) {
 function openNewChat() {
   emit('set-mode', 'chat');
 }
-const { query, messages, hasMessages, graphRunning } = chatController;
+const { query, messages, hasMessages, graphRunning, stopReason } = chatController;
 const loading = chatController.loading;
 const currentActivity = chatController.currentActivity;
 const showContinueButton = chatController.showContinueButton;

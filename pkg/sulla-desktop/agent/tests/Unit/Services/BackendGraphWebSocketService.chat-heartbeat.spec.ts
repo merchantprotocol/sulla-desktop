@@ -109,6 +109,23 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(BackendGraphWebSocketService.isThreadExecutionOwned(threadId)).toBe(false);
   });
 
+  it('routes an explicit interrupted-reply retry to the requested thread', async() => {
+    // risk: the visible retry affordance could silently no-op on the main-process graph path.
+    const f = await fixture();
+    const state = { metadata: { threadId, graphAbort: 'interrupted' } } as any;
+    vi.spyOn(f.GraphRegistry, 'get').mockReturnValue({ state } as any);
+    const dispatch = vi.fn(async() => 'accepted');
+    (f.service as any).dispatchToAgent = dispatch;
+
+    await (f.service as any).handleChannelMessage('sulla-desktop', 'sulla-desktop', {
+      type: 'continue_run', data: { threadId },
+    });
+
+    expect(dispatch).toHaveBeenCalledWith(
+      'sulla-desktop', 'sulla-desktop', '', threadId, undefined, undefined, 'system', { source: 'interrupted_retry' },
+    );
+  });
+
   it.each(['empty', 'mismatched'] as const)('runs the first due wake once after restart with %s graph state', async cache => {
     // risk: allocation leaves cycleComplete=false before ownership, self-fencing every beat.
     const saved = cache === 'mismatched' ? {

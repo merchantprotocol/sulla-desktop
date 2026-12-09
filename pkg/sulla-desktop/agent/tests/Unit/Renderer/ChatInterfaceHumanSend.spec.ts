@@ -46,6 +46,25 @@ function receipt(sendId: string, status: HumanSendReceipt['status']): HumanSendR
 afterEach(() => vi.unstubAllGlobals());
 
 describe('legacy ChatInterface human send receipts', () => {
+  it('restores an interrupted reply affordance when a turn was persisted mid-thinking', () => {
+    // risk: a restart leaves an unfinished assistant turn visible but gives the user no safe retry path.
+    const storage = new Map<string, string>([['chat_messages_interrupted', JSON.stringify([
+      { id: 'thinking-1', role: 'assistant', kind: 'thinking', content: 'Working…' },
+    ])]]);
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    const chat = Object.create(ChatInterface.prototype) as any;
+    chat.messagesStorageKey = 'chat_messages_interrupted';
+    chat.persona = { messages: [], stopReason: ref(null) };
+
+    chat.restoreMessages();
+
+    expect(chat.persona.stopReason.value).toBe('interrupted');
+  });
+
   it('queues a plain human send while the graph is running without steering it', async() => {
     // risk: human input must not change the active turn or disappear before becoming a visible next turn
     const { chat } = createLegacyHarness();

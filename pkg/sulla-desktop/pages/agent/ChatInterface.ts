@@ -41,6 +41,8 @@ export class ChatInterface {
   private readonly storageScope:       string;
   private readonly messagesStorageKey: string;
   private readonly queueStorageKey: string;
+  private readonly stopReasonStorageKey: string;
+  private readonly inFlightStorageKey: string;
   private readonly messageQueue:       ChatMessageQueue;
   private readonly onTabClosed:        (event: Event) => void;
   private readonly stopHumanSendReceipt: () => void;
@@ -69,11 +71,19 @@ export class ChatInterface {
     touchChatStorageScope(this.storageScope);
     this.messagesStorageKey = `chat_messages_${ this.storageScope }`;
     this.queueStorageKey = `chat_pending_messages_${ this.storageScope }`;
+    this.stopReasonStorageKey = `chat_stop_reason_${ this.storageScope }`;
+    this.inFlightStorageKey = `chat_turn_in_flight_${ this.storageScope }`;
     this.currentAgentId = computed(() => this.channelId);
     this.hasSentMessageKey = `chat_has_sent_message_${ this.storageScope }`;
     this.hasSentMessage = ref(localStorage.getItem(this.hasSentMessageKey) === 'true');
     this.registry = getAgentPersonaRegistry();
     this.persona = this.registry.getOrCreatePersonaService(channelId, tabId);
+    const persistedStopReason = localStorage.getItem(this.stopReasonStorageKey);
+    if (persistedStopReason === 'interrupted' || persistedStopReason === 'max_loops') this.persona.stopReason.value = persistedStopReason;
+    if (localStorage.getItem(this.inFlightStorageKey) === 'true') {
+      this.persona.stopReason.value = 'interrupted';
+      localStorage.removeItem(this.inFlightStorageKey);
+    }
     this.onTabClosed = (event: Event) => {
       if ((event as CustomEvent<{ tabId?: string }>).detail?.tabId === this.tabId && this.tabId) {
         this.registry.release(this.channelId, this.tabId);
@@ -111,11 +121,18 @@ export class ChatInterface {
 
     // Watch graphRunning to process next queued message when current one completes
     watch(() => this.persona.graphRunning.value, (isRunning) => {
+      try {
+        if (isRunning) localStorage.setItem(this.inFlightStorageKey, 'true');
+        else localStorage.removeItem(this.inFlightStorageKey);
+      } catch { /* local storage is best-effort; the transcript is still available */ }
       if (!this.queueDrainSuspended && !isRunning && this.messageQueue.hasPendingMessages.value) {
         console.log('[ChatInterface] Graph finished, processing next queued message');
         this.processNextQueuedMessage();
       }
     });
+
+    watch(() => this.persona.stopReason.value, reason => this.persistStopReason(reason));
+    this.persistStopReason(this.persona.stopReason.value);
 
     // Also watch loading state - when model finishes initializing, process queue
     watch(() => this.loading.value, (isLoading) => {
@@ -200,6 +217,9 @@ export class ChatInterface {
         // has the backend run alive; PersonaAdapter settles only after an
         // authoritative idle answer or a real run-end transition.
         this.persona.messages.push(...parsed);
+        if (parsed.some(message => message.kind === 'thinking' && !(message as any)._completed)) {
+          this.persona.stopReason.value = 'interrupted';
+        }
         console.log(`[ChatInterface] Restored ${ parsed.length } messages from localStorage`);
       }
     } catch { /* corrupt data — start fresh */ }
@@ -222,8 +242,15 @@ export class ChatInterface {
   });
 
   readonly showContinueButton = computed(() => {
-    return this.persona.stopReason.value === 'max_loops' && !this.persona.graphRunning.value;
+    return ['max_loops', 'interrupted'].includes(this.persona.stopReason.value ?? '') && !this.persona.graphRunning.value;
   });
+
+  private persistStopReason(reason: string | null): void {
+    try {
+      if (reason === 'interrupted' || reason === 'max_loops') localStorage.setItem(this.stopReasonStorageKey, reason);
+      else localStorage.removeItem(this.stopReasonStorageKey);
+    } catch { /* local storage is best-effort; the retry remains available this session */ }
+  }
 
   /** Retained for back-compat; always empty — tabs moved to main-process TabRegistry. */
   readonly activeAssets = computed<PersonaSidebarAsset[]>(() => []);
