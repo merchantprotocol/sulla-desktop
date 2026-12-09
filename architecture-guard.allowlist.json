@@ -2095,7 +2095,7 @@
     },
     "pkg/sulla-desktop/main/trayPanel/panel.js": {
       "rules": {
-        "mutable-state": 10
+        "mutable-state": 9
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
