@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, writeFileSync, writeSync } from 'node:fs';
 import { relative } from 'node:path';
 import { BaseSequencer } from 'vitest/node';
 import { AgentRelatedPlan } from './agent-related-plan.mjs';
@@ -37,6 +37,44 @@ function decodeWorkflowData(value) {
 
 function escapeWorkflowData(value) {
   return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
+}
+
+const DETAILED_USE_CASE_SPECS = new Set([
+  'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesHomeArea.spec.ts',
+  'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesPendingRestart.spec.ts',
+]);
+
+function detailedUseCaseDiagnostic(annotation) {
+  const match = /^::error(?:\s+([^:]*))?::([\s\S]*)$/.exec(annotation.trim());
+  if (!match) return undefined;
+  const fields = Object.fromEntries((match[1] ?? '').split(',').flatMap(field => {
+    const separator = field.indexOf('=');
+    return separator < 0 ? [] : [[field.slice(0, separator), field.slice(separator + 1)]];
+  }));
+  const body = decodeWorkflowData(match[2]).replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '').trim();
+  const testFile = /(?:this )?error originated in\s+["'`]([^"'`]+\.spec\.(?:ts|mts|js|mjs))["'`]\s+test file/i.exec(body)?.[1];
+  const file = testFile ?? (fields.file ? decodeWorkflowData(fields.file) : undefined);
+  if (!DETAILED_USE_CASE_SPECS.has(file)) return undefined;
+
+  const lines = body.split(/\r?\n/);
+  const appFrame = lines.find(line => {
+    const normalized = line.replace(/\\/g, '/');
+    const stackLine = /^\s*❯\s+/.test(line) || /\bat\s+/.test(line);
+    const appPath = normalized.includes('pkg/sulla-desktop/main/') ||
+      (normalized.includes('pkg/sulla-desktop/agent/') && !normalized.includes('pkg/sulla-desktop/agent/tests/'));
+    return stackLine && appPath;
+  }) ?? '(no non-test application frame was included in the Vitest failure payload)';
+  const causeMarker = lines.findIndex(line => /^\s*(?:caused by|cause)\s*:/i.test(line));
+  const cause = causeMarker >= 0
+    ? lines.slice(causeMarker).join('\n')
+    : '(no nested cause was included in the Vitest failure payload)';
+  const testName = [...body.matchAll(/latest test that might(?:'|’)ve caused it is\s+["'`]([^"'`]+)["'`]/gi)]
+    .map(result => result[1].trim()).filter(Boolean).join(', ');
+  return { file, testName, appFrame, cause, body };
+}
+
+function escapeHtml(value) {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function compactAnnotation(annotation) {
@@ -77,6 +115,15 @@ export class AgentTestFailureSummary {
       // Keep the all-failures annotation inside GitHub's per-step cap, while
       // preserving individual file/line annotations for the first nine cases.
       for (const annotation of annotations.slice(0, 9)) write(`${annotation}\n`);
+
+      const details = annotations.map(detailedUseCaseDiagnostic).filter(Boolean);
+      if (details.length && process.env.GITHUB_STEP_SUMMARY) {
+        const sections = details.map(({ file, testName, appFrame, cause, body }) => {
+          const title = testName ? ` — ${escapeHtml(testName)}` : '';
+          return `### ${escapeHtml(file)}${title}\n\nFirst app stack frame: ${escapeHtml(appFrame)}\n\nError cause: ${escapeHtml(cause)}\n\n<pre>${escapeHtml(body)}</pre>`;
+        });
+        appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Full Vitest details for Use Case specs\n\n${sections.join('\n\n')}\n`);
+      }
     }
     return failures;
   }

@@ -148,3 +148,36 @@ test('failure summary keeps distinct test names from multiline unhandled-error a
   assert.ok(emitted[0].includes('shows a publish card in Detailed'));
   assert.ok(emitted[0].includes('shows a publish card in Standard'));
 });
+
+// Story: A developer can read full assertion diffs and app failure context for the affected Use Case specs in CI.
+// Asked: 2026-12-08 · Source: PR #3569 full-diagnostics task
+// Catches: the job summary reducing a failing Use Case assertion to its truncated first line.
+test('failure summary preserves full Use Case diffs and app context in the step summary', () => {
+  const priorSummaryPath = process.env.GITHUB_STEP_SUMMARY;
+  const directory = mkdtempSync(join(tmpdir(), 'sulla-use-case-failure-summary-'));
+  const summaryPath = join(directory, 'summary.md');
+  const reporter = new AgentTestFailureSummary();
+  const emitted = [];
+  writeFileSync(summaryPath, '');
+  process.env.GITHUB_STEP_SUMMARY = summaryPath;
+
+  try {
+    reporter.capture('::error file=pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesPendingRestart.spec.ts,line=334,title=Vitest failure::AssertionError: expected promise to reject%0A- Expected%3A rejection%0A+ Received%3A undefined%0A    at SullaUseCaseFiles.scan (/home/runner/pkg/sulla-desktop/main/sullaUseCaseFiles.ts:702:9)%0ACaused by: Error: conflicting publication');
+    reporter.capture('::error file=pkg/sulla-desktop/agent/tests/Unit/Chat/RequestCardMatrix.spec.ts,line=61,title=Unrelated::unrelated failure');
+    reporter.flush(line => emitted.push(line));
+
+    const summary = readFileSync(summaryPath, 'utf8');
+    assert.match(summary, /Full Vitest details for Use Case specs/);
+    assert.match(summary, /UseCaseFilesPendingRestart\.spec\.ts/);
+    assert.match(summary, /- Expected: rejection/);
+    assert.match(summary, /\+ Received: undefined/);
+    assert.match(summary, /First app stack frame:.*sullaUseCaseFiles\.ts:702:9/);
+    assert.match(summary, /Error cause: Caused by: Error: conflicting publication/);
+    assert.doesNotMatch(summary, /RequestCardMatrix\.spec\.ts/);
+    assert.ok(emitted.some(line => line.includes('- Expected%3A rejection')));
+  } finally {
+    if (priorSummaryPath === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+    else process.env.GITHUB_STEP_SUMMARY = priorSummaryPath;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

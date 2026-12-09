@@ -247,8 +247,8 @@ describe('pending registration recovery across an app restart', () => {
     it('is never adopted for the new version, across restarts, and nothing is registered until the owner resolves it', async() => {
       const stale = await interruptedV1();
       publishV2();
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
 
@@ -283,8 +283,8 @@ describe('pending registration recovery across an app restart', () => {
       await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, v1Mapping as any));
       const row = await agent();
 
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await binding()).toEqual(v1Mapping);
       expect(await agent()).toEqual(row);
 
@@ -312,7 +312,7 @@ describe('pending registration recovery across an app restart', () => {
     it('blocks a published V2 without a model pin from registering over the interrupted V1 mapping', async() => {
       const stale = await interruptedV1();
       version = V2; MANIFEST = manifestFor();
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
       await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
@@ -331,12 +331,12 @@ describe('pending registration recovery across an app restart', () => {
         f.beforeTransaction = undefined;
         await seedLegacyMarker({ ...legacyMarker(), editToken: 'v1-token' });
       };
-      await expect(restart().scan()).rejects.toThrow('Use Case activation will retry');
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await agent()).toBeUndefined();
       expect(await binding()).toMatchObject({ pendingPublication: { fileId: FILE, versionId: V1 } });
       await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
       // The next scan reports the publication mismatch instead of adopting the stale mapping.
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
     });
 
