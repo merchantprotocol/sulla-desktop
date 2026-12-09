@@ -130,6 +130,17 @@ describe('InlineBrowserSessionService', () => {
     expect(views.rehomeView).toHaveBeenCalledWith(opened.snapshot.sessionId, movedWindow);
   });
 
+  it('restores the prior owner when the view manager rejects a rehome', async() => {
+    // risk: a failed native move leaves the session claiming a window that does not own its view.
+    const opened = await service.openOrNavigate({ caller: caller(), assetId: 'failed-move', url: 'https://move.example.test/' });
+    const previousOwner = views.currentOwner;
+    views.currentOwner = { id: 88, isDestroyed: () => false } as unknown as BrowserWindow;
+    views.rehomeView.mockReturnValue(false);
+
+    expect(service.ownerWindowId(opened.snapshot.sessionId)).toBe(previousOwner.id);
+    expect(service.ownerWindow(opened.snapshot.sessionId)).toBe(previousOwner);
+  });
+
   it('re-homes through the real inline surface manager without re-entering owner resolution', async() => {
     // risk: hiding a live surface during a window move recursively re-enters owner lookup and crashes main.
     const oldOwner = Object.assign(new EventEmitter(), {
@@ -151,7 +162,8 @@ describe('InlineBrowserSessionService', () => {
       { fromId: id => owners.get(id) ?? null },
       () => false,
     );
-    surfaces.setBounds(opened.snapshot.sessionId, { x: 10, y: 10, width: 300, height: 200 }, true);
+    expect(surfaces.setBounds(opened.snapshot.sessionId, { x: 10, y: 10, width: 300, height: 200 }, true)).toBe(true);
+    expect(surfaces.ownsView(views.getView(opened.snapshot.sessionId)!)).toBe(true);
     views.rehomeView.mockImplementation((sessionId, owner) => {
       const detached = surfaces.setBounds(sessionId, { x: 0, y: 0, width: 0, height: 0 }, false);
       views.currentOwner = owner;
