@@ -280,10 +280,10 @@ describe('website login fill browser interoperability', () => {
   });
 
   // risk: permissions — an Autofill-level login must not create a second read/capture lock around its tab.
-  it('fills a synthetic login and keeps browser tools working on the same tab', async() => {
+  it('fills a synthetic human website login without a verified context and keeps browser tools working on the same tab', async() => {
     const broker = new SyntheticFillBroker();
     const fill = await createHandler(webContents, broker).handle({
-      accountId: 'synthetic-account-id', tabId: TAB_ID, agentId: 'qa-agent', origin: 'http://example.test',
+      accountId: 'synthetic-account-id', humanItem: true, tabId: TAB_ID, agentId: 'qa-agent', origin: 'http://example.test',
     });
     expect(fill).toMatchObject({ allowed: true, filled: true });
     expect(webContents.document.querySelector('#username').value).toBe(SYNTHETIC_USERNAME);

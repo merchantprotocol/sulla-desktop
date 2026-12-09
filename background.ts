@@ -47,7 +47,6 @@ import { registerMoreMenuIpc } from '@pkg/main/moreMenuWindow';
 import { registerTabContextMenuIpc } from '@pkg/main/tabContextMenuWindow';
 import { registerModeRailTooltipIpc } from '@pkg/main/modeRailTooltipWindow';
 import { registerTeleprompterIpc } from '@pkg/main/teleprompterWindow';
-import { CredentialFilledBrowserSurfaces } from '@pkg/main/browserTabs/CredentialFilledBrowserSurfaces';
 import { CaptureStudioDisplayMediaPolicy } from '@pkg/main/CaptureStudioDisplayMediaPolicy';
 import { registerCaptureStudioRpc } from '@pkg/main/captureStudioRpc';
 import { registerTeleprompterTrackingIpc } from '@pkg/main/teleprompterTracking';
@@ -558,7 +557,7 @@ Electron.app.whenReady().then(() => {
 
   // Allow getDisplayMedia() in renderer for system audio capture (multi-channel meetings).
   // Without this handler, getDisplayMedia() silently fails in Electron.
-  new CaptureStudioDisplayMediaPolicy(Electron.desktopCapturer, new CredentialFilledBrowserSurfaces()).register(session);
+  new CaptureStudioDisplayMediaPolicy(Electron.desktopCapturer).register(session);
 });
 
 /// /////////////////////////////////////////////////////////////////////////////
