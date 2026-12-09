@@ -169,7 +169,9 @@ describe('published legacy agent registration retry', () => {
     expect(f.insertSql[0]).toContain('COALESCE($24,TRUE)');
     expect(f.insertSql[0]).toContain('ON CONFLICT DO NOTHING');
 
-    // A fresh scanner observes the stored definition and takes the guarded update branch.
+    // A newly approved version observes the stored definition and takes the guarded update branch.
+    versions.set(V2, currentPackageText);
+    packageRows[0].published_version_id = V2;
     await new SullaUseCaseFiles(request).scan();
     expect(f.insertParams).toHaveLength(2);
     expect(f.insertParams[1][23]).toBeNull();
@@ -182,6 +184,8 @@ describe('published legacy agent registration retry', () => {
     await new SullaUseCaseFiles(request).scan();
     expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: true }]);
     f.disableBeforeWrite = true;
+    versions.set(V2, currentPackageText);
+    packageRows[0].published_version_id = V2;
     await new SullaUseCaseFiles(request).scan();
     expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: false }]);
   });
