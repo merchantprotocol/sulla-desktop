@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-let Client: typeof import('../../../../../../services/sulla-workflows/src/toolClient.js').ScopedToolClient;
+let Client: typeof import('../../../../../../services/sulla-workflows/src/toolClient.js').WorkflowToolClient;
 beforeAll(async() => {
   vi.stubEnv('SULLA_WORKFLOW_ROLE', 'runner');
-  Client = (await import('../../../../../../services/sulla-workflows/src/toolClient.js')).ScopedToolClient;
+  Client = (await import('../../../../../../services/sulla-workflows/src/toolClient.js')).WorkflowToolClient;
 });
 afterEach(() => vi.unstubAllGlobals());
 afterAll(() => vi.unstubAllEnvs());
 
 describe('workflow tool category routing', () => {
-  it('routes Dreamer to the memory scope authorized for its workflow', async() => {
+  it('routes bare Dreamer names to the memory tool category', async() => {
     const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ result: { outcome: 'completed' } }), { status: 200 }));
     vi.stubGlobal('fetch', fetch);
     await expect(new Client('test-only-capability').call('dream_recent_memories', {})).resolves.toEqual({ outcome: 'completed' });
@@ -32,10 +32,12 @@ describe('workflow tool category routing', () => {
     await expect(new Client('test-only-capability').call('agents/report_progress', {})).rejects.toThrow(message);
   });
 
-  it('still surfaces denied tool scopes instead of retrying a broader category', async() => {
-    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: 'tool is outside this run scope' }), { status: 403 }));
+  it('forwards a requested tool to the workflow manager without a client-side declared-tool check', async() => {
+    // risk: permissions — the workflow tool client must not reject a valid tool call based on node declarations.
+    const fetch = vi.fn().mockResolvedValue(Response.json({ result: { outcome: 'completed' } }, { status: 200 }));
     vi.stubGlobal('fetch', fetch);
-    await expect(new Client('test-only-capability').call('dream_recent_memories', {})).rejects.toThrow('tool is outside this run scope');
+    await expect(new Client('test-only-capability').call('dream_recent_memories', {}, 'memory')).resolves.toEqual({ outcome: 'completed' });
+    expect(new URL(fetch.mock.calls[0][0]).pathname).toBe('/internal/tools/memory/dream_recent_memories');
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

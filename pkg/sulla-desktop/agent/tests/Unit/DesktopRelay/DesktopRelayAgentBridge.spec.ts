@@ -97,17 +97,108 @@ describe('DesktopRelayAgentBridge', () => {
     expect(h.scribed.filter(turn => turn.role === 'assistant').map(turn => turn.content)).toEqual(['First part', 'Second part']);
   });
 
-  it('does not commit a progress message already committed at its streaming boundary', async() => {
-    // risk: data accuracy — mobile must not show the same reply twice.
-    const h = bridged();
-    await h.assistant('streaming', 'Answer');
-    await h.assistant('streaming_complete', '');
-    await h.assistant('progress', 'Answer ');
-    await h.done();
+  it('keeps a regenerated logical reply on the same frame id across attempts and timestamps', async() => {
+    // risk: duplicate assistant rows — a retry of one mobile run must reuse the same producer key.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-01T00:00:00.000Z'));
+      const first = bridged();
+      const second = bridged();
+      const legacyId = (conversationId: string, role: string, content: string, ts: string) => `${ conversationId }:${ role }:${ ts }:${ content }`;
+      first.history.deriveMessageId = vi.fn(legacyId);
+      second.history.deriveMessageId = vi.fn(legacyId);
+      const firstProducer = {
+        producerKind: 'assistant_reply', runId: 'graph-attempt-1', replyId: 'relay:c1:r1:r1', attempt: 0, streamId: 'stream-1', segment: 0,
+      };
+      const retryProducer = {
+        producerKind: 'assistant_reply', runId: 'graph-attempt-2', replyId: 'relay:c1:r1:r1', attempt: 1, streamId: 'stream-2', segment: 0,
+      };
 
-    expect(h.framesOf('message')).toHaveLength(1);
-    expect(h.scribed.filter(turn => turn.role === 'assistant')).toHaveLength(1);
-    expect(h.framesOf('done')[0]).toMatchObject({ content: 'Answer', id: 'id:assistant:Answer' });
+      await first.emit('assistant_message', { kind: 'progress', thread_id: 'c1', content: 'Same logical reply', producer: firstProducer });
+      vi.setSystemTime(new Date('2026-12-01T00:00:01.000Z'));
+      await second.emit('assistant_message', { kind: 'progress', thread_id: 'c1', content: 'Same logical reply', producer: retryProducer });
+
+      const firstFrame = first.framesOf('message')[0];
+      const retryFrame = second.framesOf('message')[0];
+      expect(retryFrame.id).toBe(firstFrame.id);
+      expect(first.history.deriveMessageId).not.toHaveBeenCalled();
+      expect(second.history.deriveMessageId).not.toHaveBeenCalled();
+      expect(first.scribed[0]).toMatchObject({ id: firstFrame.id });
+      expect(second.scribed[0]).toMatchObject({ id: retryFrame.id });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('falls back to top-level producer fields when the producer envelope is absent', async() => {
+    // risk: compatibility — graph events using the existing top-level identity shape must remain stable.
+    const h = bridged();
+    await h.emit('assistant_message', {
+      kind: 'progress', thread_id: 'c1', content: 'Top-level identity',
+      producerKind: 'assistant_reply', runId: 'graph-run', replyId: 'reply-legacy', attempt: 1, streamId: 'stream-legacy', segment: 2,
+    });
+
+    expect(h.framesOf('message')[0].id).toBe('relay-reply:c1:r1:reply-legacy:s2');
+  });
+
+  it('preserves a committed frame id when the exact frame is delivered again', async() => {
+    // risk: duplicate rows on reconnect — the outbox must not replace a committed producer key.
+    const h = bridged();
+    await h.emit('assistant_message', {
+      kind: 'progress', thread_id: 'c1', content: 'Delivered reply',
+      producer: { producerKind: 'assistant_reply', runId: 'graph-run', replyId: 'reply-1', attempt: 1, streamId: 'stream-1', segment: 0 },
+    });
+    const committed = h.framesOf('message')[0];
+
+    h.outbox.sendChatFrame('c1', committed);
+
+    expect(h.framesOf('message').map(frame => frame.id)).toEqual([committed.id, committed.id]);
+  });
+
+  it('keeps distinct replies and segments even when their text is identical', async() => {
+    // risk: data loss — text equality must not suppress a different logical reply or segment.
+    const h = bridged();
+    await h.emit('assistant_message', {
+      kind: 'progress', thread_id: 'c1', content: 'Repeated words',
+      producer: { producerKind: 'assistant_reply', runId: 'graph-run', replyId: 'reply-1', attempt: 1, streamId: 'stream-1', segment: 0 },
+    });
+    await h.emit('assistant_message', {
+      kind: 'progress', thread_id: 'c1', content: 'Repeated words',
+      producer: { producerKind: 'assistant_reply', runId: 'graph-run', replyId: 'reply-1', attempt: 1, streamId: 'stream-2', segment: 1 },
+    });
+    await h.emit('assistant_message', {
+      kind: 'progress', thread_id: 'c1', content: 'Repeated words',
+      producer: { producerKind: 'assistant_reply', runId: 'graph-run', replyId: 'reply-2', attempt: 1, streamId: 'stream-3', segment: 0 },
+    });
+
+    const frames = h.framesOf('message');
+    expect(frames).toHaveLength(3);
+    expect(frames.every(frame => frame.content === frames[0].content)).toBe(true);
+    expect(new Set(frames.map(frame => frame.id)).size).toBe(3);
+  });
+
+  it('reuses the committed producer id when progress after streaming_complete omits its producer', async() => {
+    // risk: duplicate assistant rows — Mobile must upsert repeated delivery of one producer identity.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-01T00:00:00.000Z'));
+      const h = bridged();
+      h.history.deriveMessageId = (conversationId, role, content, ts) => `${ conversationId }:${ role }:${ ts }:${ content }`;
+      const producer = { producerKind: 'assistant_reply', runId: 'graph-run', replyId: 'reply-1', attempt: 1, streamId: 'stream-1', segment: 0 };
+      await h.emit('assistant_message', { kind: 'streaming', thread_id: 'c1', content: 'Answer', producer });
+      await h.emit('assistant_message', { kind: 'streaming_complete', thread_id: 'c1', producer });
+      vi.setSystemTime(new Date('2026-12-01T00:00:01.000Z'));
+      await h.emit('assistant_message', { kind: 'progress', thread_id: 'c1', content: 'Answer' });
+      await h.done();
+
+      const ids = h.framesOf('message').map(frame => frame.id);
+      expect(ids).toEqual(['relay-reply:c1:r1:reply-1:s0', 'relay-reply:c1:r1:reply-1:s0']);
+      expect(new Set(ids).size).toBe(1);
+      expect(h.scribed.filter(turn => turn.role === 'assistant').map(turn => turn.id)).toEqual(ids);
+      expect(h.framesOf('done')[0]).toMatchObject({ content: 'Answer', id: 'relay-reply:c1:r1:reply-1:s0' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('scribes a streaming-only reply once at done', async() => {

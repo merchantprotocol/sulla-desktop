@@ -114,6 +114,9 @@ describe('nested child completion wakes its delegated manager', () => {
     await harness.flush();
 
     expect(harness.completionSteers().map(message => message.metadata.completionEntries[0].jobId)).toEqual(['first-child', 'second-child']);
+    expect(harness.completionSteers().map(message => message.metadata.inputProducerId)).toEqual([
+      'completion:first-child:0', 'completion:second-child:0',
+    ]);
     expect(harness.completionSteers().map(message => message.content)).toEqual(expect.arrayContaining([
       expect.stringContaining('first-child done'),
       expect.stringContaining('second-child done'),

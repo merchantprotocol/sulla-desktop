@@ -13,6 +13,7 @@ const f = vi.hoisted(() => ({
   settings: new Map<string, unknown>(),
   failSettingsWrites: 0,
   beforeTransaction: undefined as undefined | (() => Promise<void>),
+  scanLockHeld: false,
 }));
 
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
@@ -22,6 +23,25 @@ vi.mock('@pkg/agent/database/PostgresClient', () => {
   return { postgresClient: {
     query:    async(text: string, params?: any[]) => (await run(text, params)).rows,
     queryOne: async(text: string, params?: any[]) => (await run(text, params)).rows[0] ?? null,
+    getClient: async() => {
+      let ownsLock = false;
+      return {
+        query: async(text: string, params?: any[]) => {
+          if (text.includes('pg_try_advisory_lock')) {
+            ownsLock = !f.scanLockHeld;
+            if (ownsLock) f.scanLockHeld = true;
+            return { rows: [{ locked: ownsLock }] };
+          }
+          if (text.includes('pg_advisory_unlock')) {
+            if (ownsLock) f.scanLockHeld = false;
+            ownsLock = false;
+            return { rows: [{ unlocked: true }] };
+          }
+          return run(text, params);
+        },
+        release: () => { if (ownsLock) f.scanLockHeld = false },
+      };
+    },
     transaction: async(work: (client: any) => Promise<unknown>) => {
       await f.beforeTransaction?.();
       await f.db.query('BEGIN');
@@ -52,6 +72,10 @@ import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
 const SCHEMA = `
   CREATE TABLE use_case_files_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), initial_export_completed_at TIMESTAMPTZ, last_scan_at TIMESTAMPTZ, last_error TEXT);
   INSERT INTO use_case_files_state(singleton) VALUES (TRUE);
+  CREATE TABLE use_case_files_export_ledger (
+    package_key TEXT PRIMARY KEY, artifact_hash TEXT NOT NULL, anchor_file_id UUID, anchor_version_id UUID,
+    completed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
   CREATE TABLE agent_definitions (
     id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '',
     soul_content TEXT NOT NULL DEFAULT '', allowed_tools TEXT[] NOT NULL DEFAULT '{}', skill_refs TEXT[] NOT NULL DEFAULT '{}', routine_refs TEXT[] NOT NULL DEFAULT '{}',
@@ -62,6 +86,23 @@ const SCHEMA = `
     when_to_call TEXT NOT NULL DEFAULT '', when_not_to_call TEXT NOT NULL DEFAULT '', send TEXT NOT NULL DEFAULT '', returns TEXT NOT NULL DEFAULT '',
     cost_tier TEXT CHECK (cost_tier IS NULL OR cost_tier IN ('low','medium','high')), can_call TEXT[] NOT NULL DEFAULT '{}', front_door BOOLEAN,
     use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE TABLE skill_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, deleted_at TIMESTAMPTZ,
+    frontmatter JSONB NOT NULL DEFAULT '{}'::jsonb, use_case_file_id UUID, use_case_version_id UUID,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE TABLE workflows (
+    id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'draft', enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE TABLE function_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, use_case_file_id UUID, use_case_version_id UUID,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE TABLE recipe_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, use_case_file_id UUID, use_case_version_id UUID,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
 `;
 
@@ -98,7 +139,7 @@ afterAll(async() => { await f.db?.close() });
 beforeEach(async() => {
   await f.db.exec('DROP TABLE IF EXISTS use_case_files_state, agent_definitions;');
   await f.db.exec(SCHEMA);
-  f.settings.clear(); f.failSettingsWrites = 0; f.beforeTransaction = undefined; approved = true; version = V1; audits = []; MANIFEST = manifestFor('grok-4.7');
+  f.settings.clear(); f.failSettingsWrites = 0; f.beforeTransaction = undefined; f.scanLockHeld = false; approved = true; version = V1; audits = []; MANIFEST = manifestFor('grok-4.7');
   vi.spyOn(workerModelRouting, 'validateSubscriptionCandidates').mockResolvedValue({ grok: 'grok-oauth-account' });
   vi.spyOn(workerModelRouting, 'subscriptionConnections').mockResolvedValue({ grok: 'grok-oauth-account' });
   // Definition lookup for new routes reads the same SQL rows.

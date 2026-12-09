@@ -26,7 +26,7 @@ const viewportProperties = {
 export const browserToolManifests: ToolManifest[] = [
   {
     name:        'browser_controller',
-    description: 'Graph-bound delegation to Sulla Desktop\'s in-app Browser for capability-enabled scheduled graphs. Read the installed Browser skill safety rules and bundled tools/browser.md first, then pass one browser operation plus its documented arguments. Tabs are automatically scoped to the calling graph thread. Fails closed outside explicitly enabled graphs.',
+    description: 'Graph-bound delegation to Sulla Desktop\'s inline browser card for capability-enabled scheduled graphs. Read the installed Browser skill safety rules and bundled tools/browser.md first, then pass one browser operation plus its documented arguments. Sessions stay scoped to the calling graph execution and never activate a browser tab. Use tab action needs_human for sign-in, 2FA, or captcha.',
     category:    'browser',
     schemaDef:   {
       tool: {
@@ -44,18 +44,18 @@ export const browserToolManifests: ToolManifest[] = [
 
   {
     name:        'tab',
-    description: 'Open, navigate, or close a browser tab. When opening/navigating (action=upsert), the response already includes a dehydrated DOM snapshot of the loaded page — title, URL, interactive elements, and a summary — so you do NOT need to call `browser/snapshot` separately afterwards. Reuse the same assetId to navigate an existing tab to a new URL.',
+    description: 'Open or navigate the inline browser card for this chat, remove its session, or ask the human to take over. When opening (action=upsert), the response includes a dehydrated DOM snapshot. Reuse the same assetId to navigate that session; opening another site creates a separate session. For sign-in, 2FA, or captcha, call action=needs_human with a reason so the human gets a durable task in this chat. Agent calls never activate or control the human\'s browser tabs.',
     category:    'browser',
     schemaDef:   {
-      viewport:  { type: 'object', optional: true, properties: viewportProperties, description: 'Persist this tab’s agent layout in CSS pixels (default 1440x900). Open with active:false to keep this layout off-screen. Never resizes the human pane.' },
-      action:    { type: 'enum', enum: ['upsert', 'remove'], default: 'upsert', description: 'upsert creates or navigates a tab; remove closes by assetId.' },
+      action:    { type: 'enum', enum: ['upsert', 'remove', 'needs_human'], default: 'upsert', description: 'upsert opens or navigates an inline browser session; remove closes it by assetId; needs_human posts a durable human task and pauses the agent until hand-back.' },
       assetType: { type: 'enum', optional: true, enum: ['browser', 'iframe', 'document'], description: 'Type of tab to open. Defaults to browser.' },
       assetId:   { type: 'string', optional: true, description: 'Stable asset ID. Reuse the same ID to update an existing tab.' },
       skillSlug: { type: 'string', optional: true, description: 'Optional skill slug to associate with the asset.' },
       title:     { type: 'string', optional: true },
       url:       { type: 'string', optional: true, description: 'Required when action=upsert and assetType=browser.' },
+      reason:    { type: 'string', optional: true, description: 'Required for action=needs_human. Explain why human control is needed, e.g. sign-in, 2FA, or captcha.' },
       content:   { type: 'string', optional: true, description: 'Document HTML/markdown content (for assetType=document).' },
-      active:    { type: 'boolean', optional: true, default: true },
+      active:    { type: 'boolean', optional: true, default: false, description: 'Ignored by agent callers; agent browser sessions never activate a tab.' },
       collapsed: { type: 'boolean', optional: true, default: true },
       refKey:    { type: 'string', optional: true },
     },
@@ -64,7 +64,7 @@ export const browserToolManifests: ToolManifest[] = [
   },
   {
     name:           'list',
-    description:    'List all open browser tabs with their assetId, URL, title, and status (ready/loading).',
+    description:    'List the caller\'s inline browser sessions with their assetId, URL, title, and status.',
     category:       'browser',
     schemaDef:      {},
     operationTypes: ['read'],
@@ -78,7 +78,7 @@ export const browserToolManifests: ToolManifest[] = [
     description: 'Re-read page state for an already-open tab. Default "dehydrated" mode returns a compressed DOM tree (~5k tokens) with interactive-element handles — ideal for planning. "full" mode adds reader-mode text and scroll position. Prefer using `browser/tab` (upsert) which already returns a dehydrated snapshot; call this when you need a fresh read after interactions.',
     category:    'browser',
     schemaDef:   {
-      assetId: { type: 'string', optional: true, description: 'Target asset ID (omit for the currently active tab)' },
+      assetId: { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
       mode:    { type: 'enum', optional: true, enum: ['full', 'dehydrated'], description: 'dehydrated (default) returns compressed DOM tree. full returns complete content with handles and reader text.' },
     },
     operationTypes: ['read'],
@@ -89,7 +89,7 @@ export const browserToolManifests: ToolManifest[] = [
     description: 'Get the readable text content of a tab with title, URL, and scroll position. Uses reader-mode extraction (strips nav, ads, boilerplate) with fallback to raw text.',
     category:    'browser',
     schemaDef:   {
-      assetId: { type: 'string', optional: true, description: 'Target asset ID (omit for the currently active tab)' },
+      assetId: { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['read'],
     loader:         () => import('./text'),
@@ -99,18 +99,18 @@ export const browserToolManifests: ToolManifest[] = [
     description: 'Get a map of all visible form field values (inputs, textareas, selects) from a tab.',
     category:    'browser',
     schemaDef:   {
-      assetId: { type: 'string', optional: true, description: 'Target asset ID (omit for the currently active tab)' },
+      assetId: { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['read'],
     loader:         () => import('./form'),
   },
   {
     name:        'screenshot',
-    description: 'Capture a visual screenshot of a tab. Image is saved to disk and the response returns a compact `{ screenshot: { assetId, path, width, height, bytes } }` reference — never inline base64. Use Read on the returned path to inspect the image visually. Parked tabs include a coordinate grid by default; set annotate=true for numbered boxes. A selected tab returns liveHumanView:true and its unmodified pane. Use active:false for agent-sized captures.',
+    description: 'Capture a visual screenshot of the caller’s inline browser session. Image is saved to disk and the response returns a compact `{ screenshot: { assetId, path, width, height, bytes } }` reference — never inline base64. Use Read on the returned path to inspect the image visually. Captures use the stable agent viewport whether the inline card is visible or hidden. A selected human tab is never captured.',
     category:    'browser',
     schemaDef:   {
-      assetId:  { type: 'string', optional: true, description: 'Target tab (omit for the active tab)' },
-      viewport: { type: 'object', optional: true, properties: viewportProperties, description: 'One-shot CSS dimensions for a parked tab; otherwise defaults to its persisted agent viewport. For a selected tab, liveHumanView is true: capture its actual pane without grid, annotations or resizing.' },
+      assetId:  { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
+      viewport: { type: 'object', optional: true, properties: viewportProperties, description: 'One-shot CSS dimensions for the inline session capture; otherwise defaults to its persisted agent viewport.' },
       fullPage: { type: 'boolean', optional: true, description: 'Capture from the top through scroll height. The result reports capped when truncated.' },
       scale:    { type: 'number', optional: true, description: 'Image pixels per CSS pixel: 1 (default) or 2.' },
       grid:     { type: 'boolean', optional: true, description: 'Show coordinate grid overlay (default true)' },
@@ -128,7 +128,7 @@ export const browserToolManifests: ToolManifest[] = [
     category:    'browser',
     schemaDef:   {
       handle:  { type: 'string', description: 'Element handle (@btn-<slug>, @link-<slug>, data-test-id, or CSS selector)' },
-      assetId: { type: 'string', optional: true, description: 'Target asset ID (omit for the currently active tab)' },
+      assetId: { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./click'),
@@ -141,7 +141,7 @@ export const browserToolManifests: ToolManifest[] = [
       handle:  { type: 'string', description: 'Field handle (@field-<id|name>) or element id/name' },
       value:   { type: 'string', description: 'Value to set' },
       submit:  { type: 'boolean', optional: true, description: 'Press Enter after filling to submit the form (default false)' },
-      assetId: { type: 'string', optional: true, description: 'Target asset ID (omit for the currently active tab)' },
+      assetId: { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['update'],
     loader:         () => import('./fill'),
@@ -153,7 +153,7 @@ export const browserToolManifests: ToolManifest[] = [
     schemaDef:   {
       key:     { type: 'string', description: 'Key to press: Enter, Escape, Tab, ArrowDown, ArrowUp, ArrowLeft, ArrowRight, Backspace, Space' },
       handle:  { type: 'string', optional: true, description: 'Element handle or CSS selector. Omit to target the focused element.' },
-      assetId: { type: 'string', optional: true, description: 'Target asset ID (omit for the currently active tab)' },
+      assetId: { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./press_key'),
@@ -164,7 +164,7 @@ export const browserToolManifests: ToolManifest[] = [
     category:    'browser',
     schemaDef:   {
       selector: { type: 'string', description: 'CSS selector of the element to scroll into view' },
-      assetId:  { type: 'string', optional: true, description: 'Target asset ID (omit for the currently active tab)' },
+      assetId:  { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./scroll'),
@@ -176,7 +176,7 @@ export const browserToolManifests: ToolManifest[] = [
     schemaDef:   {
       selector: { type: 'string', description: 'CSS selector to wait for' },
       timeout:  { type: 'number', optional: true, default: 5000, description: 'Maximum wait in milliseconds (default 5000)' },
-      assetId:  { type: 'string', optional: true, description: 'Target asset ID (omit for the currently active tab)' },
+      assetId:  { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['read'],
     loader:         () => import('./wait'),
@@ -193,7 +193,7 @@ export const browserToolManifests: ToolManifest[] = [
       y:            { type: 'number', description: 'Y coordinate in pixels' },
       button:       { type: 'enum', optional: true, enum: ['left', 'right', 'middle'], description: 'Mouse button (default left)' },
       double_click: { type: 'boolean', optional: true, description: 'Double-click instead of single click' },
-      assetId:      { type: 'string', optional: true, description: 'Target tab (omit for the active tab)' },
+      assetId:      { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./click_at'),
@@ -207,7 +207,7 @@ export const browserToolManifests: ToolManifest[] = [
       y:       { type: 'number', description: 'Y coordinate to click for focus' },
       text:    { type: 'string', description: 'Text to type' },
       submit:  { type: 'boolean', optional: true, description: 'Press Enter after typing (default false)' },
-      assetId: { type: 'string', optional: true, description: 'Target tab (omit for the active tab)' },
+      assetId: { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./type_at'),
@@ -219,7 +219,7 @@ export const browserToolManifests: ToolManifest[] = [
     schemaDef:   {
       x:       { type: 'number', description: 'X coordinate in pixels' },
       y:       { type: 'number', description: 'Y coordinate in pixels' },
-      assetId: { type: 'string', optional: true, description: 'Target tab (omit for the active tab)' },
+      assetId: { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./hover'),
@@ -229,7 +229,7 @@ export const browserToolManifests: ToolManifest[] = [
 
   {
     name:        'eval_js',
-    description: 'Evaluate arbitrary JavaScript in the active browser tab with enhanced diagnostics. A single expression is auto-returned like a devtools console (`document.title` works as-is); multi-statement code must use an explicit `return` to send a value back. Top-level await is supported and returned promises are awaited. Syntax errors and runtime errors are reported with stacks; non-JSON-serializable results (DOM nodes, circular structures) are stringified with a note. Also returns console logs, timing, DOM mutation count, navigation detection, and page state. Captures window.__sulla.__log entries (cleared before execution). Use window.__sulla.waitFor(selector) and window.__sulla.waitForIdle() helpers for post-execution synchronization. Optionally capture a screenshot after. Use for anything the other browser tools cannot do.',
+    description: 'Evaluate JavaScript in the caller\'s inline browser session with enhanced diagnostics. A single expression is auto-returned like a devtools console (`document.title` works as-is); multi-statement code must use an explicit `return` to send a value back. Top-level await is supported and returned promises are awaited. Syntax errors and runtime errors are reported with stacks; non-JSON-serializable results (DOM nodes, circular structures) are stringified with a note. Also returns console logs, timing, DOM mutation count, navigation detection, and page state. Captures window.__sulla.__log entries (cleared before execution). Use window.__sulla.waitFor(selector) and window.__sulla.waitForIdle() helpers for post-execution synchronization. Optionally capture a screenshot after. Use for anything the other browser tools cannot do.',
     category:    'browser',
     schemaDef:   {
       code:        { type: 'string', description: 'JavaScript code to execute in the page. A single expression is auto-returned (devtools semantics); multi-statement code needs an explicit `return <value>`. Top-level await works; returned promises are awaited. Return plain data (objects/arrays/primitives) — DOM nodes and circular structures are stringified.' },
@@ -237,7 +237,7 @@ export const browserToolManifests: ToolManifest[] = [
       waitFor:     { type: 'string', optional: true, description: 'CSS selector to wait for after code execution (uses window.__sulla.waitFor if available).' },
       waitForIdle: { type: 'boolean', optional: true, description: 'Wait for the page to become idle after execution (uses window.__sulla.waitForIdle if available).' },
       timeout:     { type: 'number', optional: true, default: 30000, description: 'Maximum execution timeout in milliseconds (default 30000).' },
-      assetId:     { type: 'string', optional: true, description: 'Target tab (omit for the active tab)' },
+      assetId:     { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./exec'),

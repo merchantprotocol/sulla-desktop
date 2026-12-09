@@ -16,17 +16,19 @@ import type { WorkflowPlaybookState } from '../../../packages/workflow-engine/sr
 
 import { config } from './config.js';
 import { agentOccurrence, consumeAgentOccurrence } from './agentInvocation.js';
+import { ChildRunWaiter } from './childRunWaiter.js';
 import { closeDb, pool } from './db.js';
 import { closeEvents, emitEvent } from './events.js';
 import { OnDemandRuntimeLauncher } from './runtime.js';
-import { DesktopAgentLauncher, ScopedToolClient } from './toolClient.js';
+import { DesktopAgentLauncher, WorkflowToolClient } from './toolClient.js';
 
 const executionId = process.env.SULLA_EXECUTION_ID ?? '';
 const runToken = process.env.SULLA_RUN_TOKEN ?? '';
 const ownerId = `runner-${ process.pid }-${ crypto.randomBytes(4).toString('hex') }`;
-const tools = new ScopedToolClient(runToken);
+const tools = new WorkflowToolClient(runToken);
 const agents = new DesktopAgentLauncher(tools);
 const runtimes = new OnDemandRuntimeLauncher();
+const childRunWaiter = new ChildRunWaiter(fetch, config.managerUrl, runToken, delay);
 
 function node(playbook: WorkflowPlaybookState, nodeId: string): any {
   return playbook.definition.nodes.find(candidate => candidate.id === nodeId);
@@ -75,28 +77,6 @@ async function callAgent(playbook: WorkflowPlaybookState, nodeId: string, agentI
   await emitEvent(executionId, playbook.workflowId, 'node_started', { nodeLabel: label }, nodeId);
   const result = await agents.run(agentId || 'sulla-desktop', prompt, label, nodeId, agentOccurrence(playbook, nodeId));
   return completeNode(playbook, nodeId, result.output, result.threadId, true);
-}
-
-async function waitForChild(childExecutionId: string): Promise<unknown> {
-  const deadline = Date.now() + 24 * 60 * 60_000;
-  while (Date.now() < deadline) {
-    const response = await fetch(`${ config.managerUrl }/v1/runs/${ encodeURIComponent(childExecutionId) }`, {
-      headers: { Authorization: `Bearer ${ runToken }` },
-      redirect: 'error',
-      signal:   AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) throw new Error(`Child run ${ childExecutionId } lookup failed (${ response.status })`);
-    const run: any = await response.json();
-    if (run.status === 'completed') {
-      const state = run.playbook_state as WorkflowPlaybookState;
-      const finalNodeId = state.completedNodeIds[state.completedNodeIds.length - 1];
-      return state.nodeOutputs?.[finalNodeId]?.result ?? null;
-    }
-    if (run.status === 'failed') throw new Error(`Child run ${ childExecutionId } failed: ${ run.error ?? 'unknown error' }`);
-    if (run.status === 'suspended' && run.wait_kind === 'user-input') throw new Error(`Child run ${ childExecutionId } requires user input`);
-    await delay(1_000);
-  }
-  throw new Error(`Child run ${ childExecutionId } exceeded the 24 hour parent wait limit`);
 }
 
 async function startChild(workflowId: string, payload: unknown): Promise<{ executionId: string }> {
@@ -190,7 +170,7 @@ async function executeStep(playbook: WorkflowPlaybookState, step: PlaybookStepRe
   }
   case 'spawn_sub_workflow': {
     const child = await startChild(step.workflowId, step.payload);
-    return { playbook: await completeNode(playbook, step.nodeId, await waitForChild(child.executionId)) };
+    return { playbook: await completeNode(playbook, step.nodeId, await childRunWaiter.waitForChild(child.executionId)) };
   }
   case 'transfer_workflow': {
     const child = await startChild(step.targetWorkflowId, step.payload);

@@ -40,6 +40,7 @@
     <div v-if="open && row.subagent" class="dtr-agent-meta">
       <span v-if="agentMeta">{{ agentMeta }}</span>
       <button v-if="row.subagent.conversationId && openConversation" type="button" @click="openAgent">Open agent</button>
+      <button v-if="workerBrowserSession" type="button" @click="openWorkerBrowser">Browser</button>
     </div>
   </li>
 </template>
@@ -54,6 +55,8 @@ import { ToolStepClock, type ToolStepTraceRow } from './ToolStepClock';
 import type { TraceRow as TraceRowModel } from './traceTypes';
 import { TraceDisclosureController } from './traceDisclosure';
 import { TracePayloadSerializer } from './TracePayloadSerializer';
+import { INLINE_BROWSER_PANE_ACTION_KEY } from '../../services/InlineBrowserPaneAction';
+import { CHAT_ACTION_TOAST_KEY } from '../../services/browser/ChatActionToastController';
 
 const props = defineProps<{ row: ToolStepTraceRow }>();
 const disclosure = inject('chat:trace-disclosure', new TraceDisclosureController());
@@ -77,6 +80,8 @@ const icons = {
 const icon = computed(() => icons[props.row.icon]);
 const payloadId = computed(() => `dtr-raw-${props.row.id.replace(/[^\w-]/g, '_')}`);
 const openConversation = inject<OpenSubAgentConversation | undefined>('chat:open-subagent-conversation', undefined);
+const browserPaneAction = inject(INLINE_BROWSER_PANE_ACTION_KEY, undefined);
+const toast = inject(CHAT_ACTION_TOAST_KEY, undefined);
 const agentProjection = new SubAgentTraceProjection();
 const context = inject<{ backendThreadId: Ref<string | undefined>; toolStepClock?: ToolStepClock } | undefined>('chat:activity-context', undefined);
 const toolStepClock = context ? (context.toolStepClock ??= new ToolStepClock()) : new ToolStepClock();
@@ -153,6 +158,7 @@ const agentMeta = computed(() => {
   return [agent.model, agent.runLocation ?? history.value?.runLocation, agent.jobId ? `job ${agent.jobId}` : undefined,
     agent.taskIndex !== undefined ? `task ${agent.taskIndex}` : undefined].filter(Boolean).join(' · ');
 });
+const workerBrowserSession = computed(() => browserPaneAction?.sessionForWorker(props.row.subagent?.jobId, props.row.subagent?.taskIndex) ?? null);
 const rowNow = ref(toolStepClock.nowMs);
 const ticking = computed(() => {
   const agent = props.row.subagent;
@@ -186,6 +192,15 @@ const duration = computed(() => {
 function openAgent(): void {
   const agent = props.row.subagent;
   if (agent?.conversationId) openConversation?.({ conversationId: agent.conversationId, agentId: agent.agentId ?? '', label: props.row.target });
+}
+async function openWorkerBrowser(): Promise<void> {
+  const agent = props.row.subagent;
+  if (!agent?.jobId || !Number.isSafeInteger(agent.taskIndex) || (agent.taskIndex ?? -1) < 0 || !browserPaneAction) return;
+  try {
+    await browserPaneAction.openWorker(agent.jobId, agent.taskIndex);
+  } catch {
+    toast?.show('Could not open the worker browser in the side pane.');
+  }
 }
 function toggle(): void { disclosure.toggle(props.row.id); }
 </script>

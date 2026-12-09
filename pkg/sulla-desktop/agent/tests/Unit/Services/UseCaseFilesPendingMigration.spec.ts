@@ -78,7 +78,7 @@ vi.mock('@pkg/main/marketplace/databaseArtifacts', () => ({ readDatabaseArtifact
 }) }));
 // Owner mapping store with the real ownership rule: a different agent's mapping is preserved.
 vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
-  reconcilePublishedPackageBinding: vi.fn(async(slug: string, agentId: string, declared: { candidates: unknown[] } | undefined, publication: { fileId: string; versionId: string }, options: { pending?: boolean; project?: (client: any) => Promise<void> } = {}) => {
+  reconcilePublishedPackageBinding: vi.fn(async(slug: string, agentId: string, declared: { candidates: unknown[] } | undefined, publication: { fileId: string; versionId: string }, options: { pending?: boolean; settlePending?: { editToken: string; revision: number }; project?: (client: any) => Promise<void> } = {}) => {
     if (!declared) return { outcome: 'unchanged' };
     f.routes.push([slug, agentId, declared.candidates]);
     const owner = f.owned.get(slug);

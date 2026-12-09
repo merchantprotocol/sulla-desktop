@@ -6,6 +6,7 @@ import { AccountsIpc } from './AccountsIpc';
 import { ApplicationServiceRegistrations } from './ApplicationServiceRegistrations';
 import { BrowserTabCdpIpc } from './BrowserTabCdpIpc';
 import { BrowserTabViewIpc } from './BrowserTabViewIpc';
+import { InlineBrowserSessionIpc } from './InlineBrowserSessionIpc';
 import { InternalTabViewIpc } from './InternalTabViewIpc';
 import { CoreServiceRegistrations } from './CoreServiceRegistrations';
 import { DesktopServiceStartupHooks } from './DesktopServiceStartupHooks';
@@ -21,6 +22,7 @@ import { VaultKeyIpc } from './VaultKeyIpc';
 import { DesktopVaultStateDependencies, VaultStateCoordinator } from './VaultStateCoordinator';
 import { VaultTransferIpc } from './VaultTransferIpc';
 import { VaultViewIpc } from './VaultViewIpc';
+import { InlineBrowserViewIpc } from './InlineBrowserViewIpc';
 import { WindowContextInitializer } from './WindowContextInitializer';
 
 /**
@@ -46,6 +48,7 @@ export class SullaStartup {
     new MainProcessBootstrapIpc(),
     new BrowserTabCdpIpc(),
     new BrowserTabViewIpc(),
+    new InlineBrowserSessionIpc(),
     new InternalTabViewIpc(),
     new AccountsIpc(),
     new VaultViewIpc(),
@@ -53,5 +56,6 @@ export class SullaStartup {
     new SecurityIpc(),
     new RuntimeIpc(),
     new VaultTransferIpc(),
+    new InlineBrowserViewIpc(),
   ]);
 }

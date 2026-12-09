@@ -20,6 +20,8 @@ export interface AgentTerminalNotice {
 export interface PendingCompletion {
   jobId: string;
   taskIndex: number;
+  /** Stable parent-input identity shared by accepted-return, settlement and recovery delivery. */
+  inputProducerId?: string;
   results: AgentJobResult[];
   /** This result came from the durable return_result acceptance point, not runner settlement. */
   acceptedResult?: boolean;
@@ -91,7 +93,11 @@ export class AgentCompletionInboxService extends Service {
   private enqueueInternal(channel: string, threadId: string, completion: PendingCompletion, dispatch: boolean): boolean {
     const key = this.keyFor(channel, threadId);
     const inbox = this.inboxes.get(key) ?? { entries: [], stopped: false };
-    const queuedCompletion = completion.queuedAtMs === undefined ? { ...completion, queuedAtMs: this.clock() } : completion;
+    const queuedCompletion = {
+      ...completion,
+      inputProducerId: completion.inputProducerId ?? CompletionKey.inputProducerId(completion),
+      ...(completion.queuedAtMs === undefined ? { queuedAtMs: this.clock() } : {}),
+    };
     const entryKey = this.entryKey(completion);
     const duplicate = this.claimedKeys.has(entryKey) || this.acknowledgedKeys.has(entryKey) || this.backoff.isWaiting(entryKey) ||
       inbox.entries.some(entry => this.entryKey(entry) === entryKey);

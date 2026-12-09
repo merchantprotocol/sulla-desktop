@@ -41,6 +41,8 @@ const TYPES = ['agents', 'skills', 'workflows', 'functions', 'recipes'] as const
 type UseCaseType = typeof TYPES[number];
 type FilesRow = { id:string; path:string; current_version_id?:string; published_version_id?:string|null; publishedVersionId?:string|null; deleted_at?:string|null };
 type Request = (endpoint:string, init?:RequestInit) => Promise<Response>;
+type PendingPublicationBinding = { slug:string; agentId:string; editToken:string; revision:number; fileId:string; versionId:string };
+type PendingRegistrationSettlement = { unresolved:string[]; missingDefinition:PendingPublicationBinding[]; failedPackages:string[] };
 
 let activeUseCaseFiles: SullaUseCaseFiles | undefined;
 export function registerUseCaseFiles(service:SullaUseCaseFiles | undefined):void { activeUseCaseFiles = service; }
@@ -261,7 +263,7 @@ export class SullaUseCaseFiles {
     if (Notification.isSupported()) new Notification({ title:'Ability wasn\'t activated', body:message.slice(0, 240) }).show();
   }
 
-  private async activate(type:UseCaseType, packageSlug:string, packageRows:FilesRow[], pending?:{ anchor:FilesRow }, renamed?:PublishedAgentRow & { slug:string; checkedRootId: string }):Promise<boolean> {
+  private async activate(type:UseCaseType, packageSlug:string, packageRows:FilesRow[], pending?:{ anchor:FilesRow }, renamed?:PublishedAgentRow & { slug:string; checkedRootId: string }, pendingRegistration?:PendingPublicationBinding):Promise<boolean> {
     if (kindFor(type) === 'agent' && isRetiredCodingManagerSlug(packageSlug)) throw new Error(`agents/${ packageSlug } is retired and cannot be activated`);
     const published = packageRows.filter(row => activePublishedVersion(row));
     if (!published.length) {
@@ -295,6 +297,21 @@ export class SullaUseCaseFiles {
     if (kind === 'agent') {
       observedAgent = renamed ?? await postgresClient.queryOne<PublishedAgentRow>(
         `SELECT id,source_kind,config @> '{"removedFromEditor":true}'::jsonb AS removed_from_editor,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1`, [slug]) ?? null;
+      if (pendingRegistration) {
+        const expectedAgentId = observedAgent?.id ?? publishedAgentId(slug, anchor.id);
+        if (pendingRegistration.slug !== packageSlug || pendingRegistration.agentId !== expectedAgentId || pendingRegistration.fileId !== anchor.id || pendingRegistration.versionId !== versionId) {
+          throw new Error(`agents/${ packageSlug } has an unsettled model mapping from a different publication; the owner must resolve it in AI Models`);
+        }
+        if (observedAgent) {
+          if (observedAgent.use_case_file_id !== anchor.id || observedAgent.use_case_version_id !== versionId) {
+            throw new Error(`agents/${ packageSlug } has an unsettled model mapping from a different publication; the owner must resolve it in AI Models`);
+          }
+          const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
+          await workerModelRouting.clearPendingPublication(slug, observedAgent.id, { editToken:pendingRegistration.editToken, revision:pendingRegistration.revision });
+          this.logPackageOutcome(type, slug, 'skipped', anchor, 'this published version was already indexed while its pending mapping was being checked');
+          return false;
+        }
+      }
       if (observedAgent?.removed_from_editor) {
         this.logPackageOutcome(type, slug, 'skipped', anchor, 'the definition was removed from the agent editor');
         return false;
@@ -389,6 +406,7 @@ export class SullaUseCaseFiles {
           };
           const result = await workerModelRouting.reconcilePublishedPackageBinding(slug, agentId, declared, publication, {
             pending:!!pending, verifyVersion, ...(pending ? {} : { project }),
+            ...(pendingRegistration ? { settlePending:{ editToken:pendingRegistration.editToken, revision:pendingRegistration.revision } } : {}),
           });
           if (result.outcome === 'conflict') {
             await verifyVersion();
@@ -453,26 +471,36 @@ export class SullaUseCaseFiles {
    * Settle every durably marked pending-registration mapping against its definition row. The row
    * with the marked id, file and version committed: drop only the marker. Another definition holds
    * the slug: remove only that exact marked mapping. The same id with other provenance: keep both
-   * and report it until the owner edits the mapping (which drops the marker). No row yet: leave it
-   * for the registration to finish; absence never authorizes a deletion. Owner-edited mappings
+   * and report it until the owner edits the mapping (which drops the marker). No row yet: carry the
+   * exact marker into package projection; absence never authorizes a deletion. Owner-edited mappings
    * carry no marker and are never touched. A failed settlement fails the scan and is retried.
-   * Returns the slugs left unresolved.
+   * Returns unresolved slugs and markers awaiting their exact package projection.
    */
-  private async settlePendingRegistrations():Promise<string[]> {
-    const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
+  private async settlePendingRegistrations():Promise<PendingRegistrationSettlement> {
     const unresolved:string[] = [];
-    for (const entry of await workerModelRouting.pendingPublicationBindings()) {
-      const row = await postgresClient.queryOne<{id:string;use_case_file_id:string|null;use_case_version_id:string|null}>('SELECT id,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1', [entry.slug]);
-      if (!row) continue;
-      const created = { editToken:entry.editToken, revision:entry.revision };
-      if (row.id !== entry.agentId) await workerModelRouting.removeBindingForDefinition(entry.slug, entry.agentId, created);
-      else if (row.use_case_file_id === entry.fileId && row.use_case_version_id === entry.versionId) await workerModelRouting.clearPendingPublication(entry.slug, entry.agentId, created);
-      else unresolved.push(`agents/${ entry.slug }`);
+    const missingDefinition:PendingPublicationBinding[] = [];
+    const failedPackages:string[] = [];
+    try {
+      const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
+      for (const entry of await workerModelRouting.pendingPublicationBindings()) {
+        try {
+          const row = await AgentDefinitionModel.findExactBySlug(entry.slug);
+          if (!row) { missingDefinition.push(entry); continue; }
+          const created = { editToken:entry.editToken, revision:entry.revision };
+          if (row.id !== entry.agentId) await workerModelRouting.removeBindingForDefinition(entry.slug, entry.agentId, created);
+          else if (row.use_case_file_id === entry.fileId && row.use_case_version_id === entry.versionId) await workerModelRouting.clearPendingPublication(entry.slug, entry.agentId, created);
+          else unresolved.push(`agents/${ entry.slug }`);
+        } catch (error) {
+          failedPackages.push(`agents/${ entry.slug }: ${ this.errorMessage(error) }`);
+        }
+      }
+    } catch (error) {
+      failedPackages.push(`agents/pending-registration: ${ this.errorMessage(error) }`);
     }
-    return unresolved;
+    return { unresolved, missingDefinition, failedPackages };
   }
 
-  private async projectPublishedRuntimePackages(rows:FilesRow[], unresolvedMappings:string[] = []):Promise<{ active:Set<string>; activated:number; failedPackages:string[] }> {
+  private async projectPublishedRuntimePackages(rows:FilesRow[], priorUnresolvedMappings:string[] = [], pendingRegistrations:PendingRegistrationSettlement = { unresolved:[], missingDefinition:[], failedPackages:[] }):Promise<{ active:Set<string>; activated:number; failedPackages:string[] }> {
     const groups = new Map<string,{ type:'agents'|'skills'; slug:string; rows:FilesRow[] }>();
     for (const row of rows) {
       if (row.deleted_at) continue;
@@ -485,6 +513,11 @@ export class SullaUseCaseFiles {
     const active = new Set<string>();
     const failedPackages:string[] = [];
     const projectedThisScan = new Map<string,string>();
+    const unresolvedMappings = new Set([
+      ...priorUnresolvedMappings,
+      ...pendingRegistrations.unresolved,
+      ...pendingRegistrations.missingDefinition.map(entry => `agents/${ entry.slug }`),
+    ]);
     let activated = 0;
     let reconciled = false;
     for (const [key, group] of groups) {
@@ -530,11 +563,35 @@ export class SullaUseCaseFiles {
         this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'this version was exported from an unchanged database row');
         continue;
       }
+      const pendingRegistration = group.type === 'agents' && runtimeSlug === group.slug
+        ? pendingRegistrations.missingDefinition.find(entry => entry.slug === group.slug && entry.agentId === publishedAgentId(group.slug, anchor.id) && entry.fileId === anchor.id && entry.versionId === versionId)
+        : undefined;
+      if (group.type === 'agents' && unresolvedMappings.has(`agents/${ group.slug }`)) {
+        if (!pendingRegistration) continue;
+        unresolvedMappings.delete(`agents/${ group.slug }`);
+      }
       if (group.type === 'agents') {
         const existing = renamed ?? await AgentDefinitionModel.findExactBySlug(runtimeSlug);
         const removedFromEditor = existing && ('removed_from_editor' in existing
           ? existing.removed_from_editor
           : existing.config?.removedFromEditor === true);
+        if (pendingRegistration && existing) {
+          if (existing.id !== pendingRegistration.agentId || existing.use_case_file_id !== anchor.id || existing.use_case_version_id !== versionId) {
+            unresolvedMappings.add(`agents/${ group.slug }`);
+            continue;
+          }
+          try {
+            const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
+            await workerModelRouting.clearPendingPublication(runtimeSlug, existing.id, { editToken:pendingRegistration.editToken, revision:pendingRegistration.revision });
+            this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'this published version was already indexed while its pending mapping was being checked');
+          } catch (error) {
+            const message = this.errorMessage(error);
+            failedPackages.push(`${ key }: ${ message }`);
+            this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, `pending registration recovery failed: ${ message }`);
+            await this.auditError(anchor, versionId, `${ key }: ${ message }`);
+          }
+          continue;
+        }
         if (removedFromEditor) {
           this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, 'the definition was removed from the agent editor');
           continue;
@@ -558,7 +615,7 @@ export class SullaUseCaseFiles {
       }
       try {
         const didProject = await this.activate(group.type, group.slug, group.rows, undefined,
-          renamed ? { ...renamed, checkedRootId: anchor.id } : undefined);
+          renamed ? { ...renamed, checkedRootId: anchor.id } : undefined, pendingRegistration);
         if (didProject) activated++;
         reconciled = true;
         projectedThisScan.set(key, versionKey);
@@ -655,12 +712,20 @@ export class SullaUseCaseFiles {
 
     const state = await this.useCaseFilesState.readMarker();
     const rows = await this.list(area.id);
+    const pendingRegistrations = await this.settlePendingRegistrations();
     if (!state?.initial_export_completed_at) {
-      // The complete Files listing is preflight. No Files or runtime mutation occurs before it succeeds.
-      const pendingRegistrations = await this.settlePendingRegistrations();
-      const runtime = await this.projectPublishedRuntimePackages(rows, pendingRegistrations);
-      const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)));
-      const failures = [...runtime.failedPackages, ...definitions.failedPackages];
+      // The complete Files listing is preflight. Pending mode projects publications but never revokes missing rows.
+      const signature = `pending|${ rows.filter(row => !row.deleted_at && activePublishedVersion(row) && this.packageKey(row.path))
+        .map(row => `${ row.id }:${ activePublishedVersion(row) }:${ row.path }`).sort().join('|') }`;
+      const hasPendingWork = pendingRegistrations.unresolved.length > 0 || pendingRegistrations.missingDefinition.length > 0 || pendingRegistrations.failedPackages.length > 0;
+      const shouldProject = signature !== this.lastSignature || hasPendingWork;
+      const runtime = shouldProject
+        ? await this.projectPublishedRuntimePackages(rows, [], pendingRegistrations)
+        : { active:new Set<string>(), activated:0, failedPackages:[] };
+      const definitions = shouldProject
+        ? await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)))
+        : { active:new Set<string>(), activated:0, failedPackages:[], workflowsActivated:false };
+      const failures = [...pendingRegistrations.failedPackages, ...runtime.failedPackages, ...definitions.failedPackages];
       if (definitions.workflowsActivated) {
         try {
           await this.refreshWorkflowSchedules();
@@ -670,24 +735,30 @@ export class SullaUseCaseFiles {
       }
       if (failures.length) throw new Error(this.failureMessage(failures));
 
-      await this.migration.completePendingMigration(area.id, rows);
+      // Remember a clean projection so a failed marker completion can retry without repeating side effects.
+      this.lastSignature = signature;
+      try {
+        await this.migration.completePendingMigration(area.id, rows);
+      } catch (error) {
+        throw new Error(this.failureMessage([`migration: ${ this.errorMessage(error) }`]), { cause:error });
+      }
       await this.useCaseFilesState.recordScanSuccess();
       // A later scan starts completed-mode reconciliation against the just-exported listing.
       this.lastSignature = '';
       return;
     }
 
-    const runtime = await this.projectPublishedRuntimePackages(rows, await this.settlePendingRegistrations());
+    const runtime = await this.projectPublishedRuntimePackages(rows, [], pendingRegistrations);
     const useCaseRows = rows.filter(row => row.path.startsWith(`${ ROOT }/`) && !row.path.startsWith(`${ ROOT }/_legacy-import/`));
     const signature = `completed|${ useCaseRows.map(row => `${ row.id }:${ activePublishedVersion(row) ?? '-' }:${ row.path }:${ row.deleted_at ? 'deleted' : 'live' }`).sort().join('|') }`;
-    if (signature === this.lastSignature && runtime.failedPackages.length === 0) {
+    if (signature === this.lastSignature && runtime.failedPackages.length === 0 && pendingRegistrations.failedPackages.length === 0) {
       await this.useCaseFilesState.recordScanSuccess();
       return;
     }
 
     const activeRows = useCaseRows.filter(row => !row.deleted_at);
     const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(activeRows));
-    const failures = [...runtime.failedPackages, ...definitions.failedPackages];
+    const failures = [...pendingRegistrations.failedPackages, ...runtime.failedPackages, ...definitions.failedPackages];
     const active = new Set<string>([...runtime.active, ...definitions.active]);
     const revocation = await this.disableMissing(active);
     const activePackSlugs = new Set(await this.migrationRepository.listActiveMemoryPackSkills());
