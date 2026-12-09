@@ -3,6 +3,10 @@ import http from 'node:http';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('../../../../../../services/sulla-files/src/backup/s3.js', () => ({
+  AwsS3BackupClient: class AwsS3BackupClientStub {},
+}));
+
 import { createApp } from '../../../../../../services/sulla-files/src/app.js';
 import { loadConfig } from '../../../../../../services/sulla-files/src/config.js';
 
