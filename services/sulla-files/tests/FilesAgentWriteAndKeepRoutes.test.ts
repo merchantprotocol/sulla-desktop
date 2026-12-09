@@ -30,16 +30,56 @@ describe.skipIf(!databaseUrl)('Files agent write and keep routes (real app, real
     expect((await fixture.pool.query("SELECT count(*)::int AS n FROM audit_log WHERE file_id=$1 AND action='put'", [first.body.fileId])).rows[0].n).toBe(1);
   });
 
-  it('enforces the expected version, creator ownership and request validation', async() => {
-    // risk: permissions / lost updates — one run must not overwrite another creator's artifact or a moved-on version.
+  it('enforces the expected version and request validation', async() => {
+    // risk: lost updates — a stale expected version must not replace a newer version.
     const written = await put({ path: 'agent/owned.md', content: 'mine' });
     expect(await put({ path: 'agent/owned.md', content: 'x', expectedVersionId: randomUUID() })).toMatchObject({ status: 409, body: { error: `file version conflict; current version is ${ written.body.versionId }` } });
-    expect(await put({ path: 'agent/owned.md', content: 'x' }, job('job-thief'))).toMatchObject({ status: 409, body: { error: 'artifact path belongs to another creator' } });
     expect(await put({ path: 'agent/owned.md', content: 'x', fileId: 'nope' })).toMatchObject({ status: 400, body: { error: 'valid fileId required' } });
     expect(await put({ path: 'agent/owned.md', content: 'x', idempotencyKey: ' ' })).toMatchObject({ status: 400, body: { error: 'idempotencyKey must be 1 to 512 characters' } });
     const next = await put({ path: 'agent/owned.md', content: 'mine 2', expectedVersionId: written.body.versionId });
     expect(next).toMatchObject({ status: 201, body: { fileId: written.body.fileId } });
     expect((await fixture.pool.query('SELECT parent_version_id FROM file_versions WHERE id=$1', [next.body.versionId])).rows[0].parent_version_id).toBe(written.body.versionId);
+  });
+
+  it('lets an agent replace and append documents created by a user or another agent', async() => {
+    // risk: permissions and data accuracy — an authorized agent must update shared Files documents without losing content.
+    const humanFileId = await fixture.createFile('Notes/human.md');
+    const otherAgent = await put({ path: 'Notes/other-agent.md', content: 'original from another agent' }, job('job-original'));
+    const targets = [
+      { id: humanFileId, path: 'Notes/human.md' },
+      { id: otherAgent.body.fileId as string, path: 'Notes/other-agent.md' },
+    ];
+
+    for (const target of targets) {
+      const before = (await fixture.pool.query('SELECT current_version_id FROM files WHERE id=$1', [target.id])).rows[0].current_version_id as string;
+      const replaced = await put({ path: target.path, fileId: target.id, expectedVersionId: before, content: 'replaced by current agent' }, job('job-writer'));
+      expect(replaced).toMatchObject({ status: 201, body: { fileId: target.id } });
+
+      const appended = await fixture.request(`/v1/agent-files/${ target.id }/append`, 'POST', {
+        token: job('job-writer'), body: { text: '\nappended by current agent' },
+      });
+      expect(appended).toMatchObject({ status: 201, body: { fileId: target.id } });
+      expect((await fixture.request(`/v1/fuse/files/${ target.id }/content`)).body).toBe('replaced by current agent\nappended by current agent');
+    }
+  });
+
+  it('allows agent artifacts outside the historical system-folder allowlist', async() => {
+    // risk: permissions — the old Sulla-system path gate must not block an authorized write.
+    const systemCollectionId = randomUUID();
+    await fixture.pool.query(`INSERT INTO collections(id,owner_user_id,name,kind,home,encrypted_data_key,dedup_key_ciphertext,retention_policy,published,legacy_source,explorer_path,system_area)
+      VALUES($1,$2,'Sulla','knowledge','desktop-only','{}','{}','{}',TRUE,FALSE,$3,'sulla')`, [systemCollectionId, fixture.userId, `spec-${ systemCollectionId }`]);
+
+    const created = await fixture.request('/v1/agent-files', 'POST', { token: job('job-writer'), body: {
+      collectionId: systemCollectionId, path: 'Reports/agent-note.md', content: 'created outside the old allowlist', mime: 'text/markdown',
+    } });
+    expect(created).toMatchObject({ status: 201, body: { collectionId: systemCollectionId, path: 'Reports/agent-note.md' } });
+
+    const appended = await fixture.request(`/v1/agent-files/${ created.body.fileId }/append`, 'POST', {
+      token: job('job-writer'), body: { text: '\nappended outside the old allowlist' },
+    });
+    expect(appended).toMatchObject({ status: 201, body: { fileId: created.body.fileId } });
+    expect((await fixture.request(`/v1/fuse/files/${ created.body.fileId }/content`)).body)
+      .toBe('created outside the old allowlist\nappended outside the old allowlist');
   });
 
   it('records derived-from sources and replaces them on the next write', async() => {

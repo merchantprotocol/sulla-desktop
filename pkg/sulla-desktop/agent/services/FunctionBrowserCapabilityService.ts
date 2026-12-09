@@ -92,7 +92,7 @@ class BrowserTabCleanupRegistry {
   }
 }
 
-export type BrowserCapabilityOutcome = 'unknown-token' | 'expired' | 'foreign-tab' | 'origin-not-allowed' | 'invalid-url' | 'unsafe-network-target';
+export type BrowserCapabilityOutcome = 'unknown-token' | 'expired' | 'foreign-tab' | 'origin-not-allowed' | 'invalid-url';
 
 export class FunctionBrowserCapabilityError extends Error {
   constructor(public readonly outcome: BrowserCapabilityOutcome) {
