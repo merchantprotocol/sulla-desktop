@@ -160,7 +160,7 @@ const insertRacer = () => f.db.query(`INSERT INTO agent_definitions(id,slug,name
 beforeAll(async() => { f.db = new PGlite() }, 60_000);
 afterAll(async() => { await f.db?.close() });
 beforeEach(async() => {
-  await f.db.exec('DROP TABLE IF EXISTS use_case_files_state, agent_definitions;');
+  await f.db.exec('DROP TABLE IF EXISTS use_case_files_state, use_case_files_export_ledger, agent_definitions, skill_definitions, workflows, function_definitions, recipe_definitions;');
   await f.db.exec(SCHEMA);
   f.settings.clear(); f.failSettingsWrites = 0; f.beforeTransaction = undefined; f.scanLockHeld = false; approved = true; version = V1; audits = []; MANIFEST = manifestFor('grok-4.7');
   vi.spyOn(workerModelRouting, 'validateSubscriptionCandidates').mockResolvedValue({ grok: 'grok-oauth-account' });
