@@ -840,7 +840,11 @@ export class BrowserTabViewManager {
         const placement = `${ mainWindow.id }:${ parked.x },${ parked.y },${ parked.width },${ parked.height }`;
         // Already parked here — re-bounding and re-ordering it again is pure
         // native churn on every switch.
-        if (this.appliedPlacement.get(view) === placement) {
+        // Inline surfaces may detach this view without changing its parked
+        // bounds. The placement cache alone is not proof that Electron still
+        // has the child attached; detached WebContentsViews stop painting in
+        // Electron 40, so reattach before treating the compositor as warm.
+        if (this.appliedPlacement.get(view) === placement && mainWindow.contentView.children.includes(view)) {
           this.parkedEmulation.apply(view.webContents, parked, refreshEmulation);
           continue;
         }
