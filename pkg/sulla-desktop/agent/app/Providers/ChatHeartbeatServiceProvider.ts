@@ -92,7 +92,7 @@ export class ChatHeartbeatServiceProvider {
       console.warn('[ChatHeartbeat] could not confirm task membership; using the caller thread route');
       return { channel };
     }
-    if (!task || !this.isOpen(task.jobStatus) || !this.isOpen(task.taskStatus)) return { channel };
+    if (!task || !this.isOpen(task.jobStatus) || !this.isTaskOpenStatus(task.taskStatus)) return { channel };
     let job: AgentJob | undefined;
     try {
       job = await this.getJob(task.jobId);
@@ -100,8 +100,8 @@ export class ChatHeartbeatServiceProvider {
       console.warn('[ChatHeartbeat] could not confirm the task job; using the caller thread route');
       return { channel };
     }
-    if (!job || job.tasks[task.taskIndex]?.threadId !== threadId
-        || !this.isOpen(job.status) || !this.isOpen(job.tasks[task.taskIndex]?.status)) return { channel };
+    const jobTask = job?.tasks[task.taskIndex];
+    if (!job || jobTask?.threadId !== threadId || !this.isOpen(job.status) || !this.isNonterminalTask(jobTask)) return { channel };
     // Only a currently-open, exact thread membership gets the delegated wake
     // path. A historical or incomplete link never sends to that stale job.
     return { channel: job.parentChannel || channel, target: { jobId: task.jobId, taskIndex: task.taskIndex } };
@@ -127,8 +127,8 @@ export class ChatHeartbeatServiceProvider {
 
   private async settleTasks(before: AgentJob, after: AgentJob): Promise<void> {
     await Promise.all(before.tasks.map(async(task, index) => {
-      if (!task.threadId || !this.isOpen(task.status)) return;
-      if (this.isOpen(after.status) && this.isOpen(after.tasks[index]?.status)
+      if (!task.threadId || !this.isNonterminalTask(task)) return;
+      if (this.isOpen(after.status) && this.isNonterminalTask(after.tasks[index])
           && after.tasks[index]?.threadId === task.threadId) return;
       await this.authority.settle(task.threadId, { jobId: before.jobId, taskIndex: index });
     }));
@@ -151,7 +151,7 @@ export class ChatHeartbeatServiceProvider {
         return undefined;
       });
       if (!job || job.tasks[row.taskIndex]?.threadId !== row.threadId
-          || !this.isOpen(job.status) || !this.isOpen(job.tasks[row.taskIndex]?.status)) continue;
+          || !this.isOpen(job.status) || !this.isNonterminalTask(job.tasks[row.taskIndex])) continue;
       const config = normalizeChatHeartbeatConfig({ ...row.config, setBy: row.setBy });
       if (config.intervalMinutes === null) continue;
       const intervalMinutes = Math.max(config.intervalMinutes, CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES);
@@ -167,6 +167,16 @@ export class ChatHeartbeatServiceProvider {
 
   private isOpen(status?: string): boolean {
     return status === 'running' || status === 'parked';
+  }
+
+  private isTaskOpenStatus(status?: string): boolean {
+    return status === 'queued' || status === 'running' || status === 'parked' || status === 'blocked';
+  }
+
+  private isNonterminalTask(task?: AgentJob['tasks'][number]): boolean {
+    if (!task) return false;
+    return task.status === 'queued' || task.status === 'running' || task.status === 'parked'
+      || (task.status === 'blocked' && !task.returnedAt && !task.finishedAt);
   }
 }
 export const chatHeartbeatProvider = new ChatHeartbeatServiceProvider();

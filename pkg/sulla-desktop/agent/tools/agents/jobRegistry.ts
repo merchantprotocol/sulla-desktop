@@ -110,6 +110,10 @@ export interface AgentJobTask extends ResultTracking {
   modelOverride?: { provider: string; model: string; connections?: Record<string, string> };
   runLocation?: 'vm' | 'container';
   workspacePath?: string;
+  /** Git branch observed for workspacePath when the task was launched. */
+  branch?: string;
+  /** Bounded final-message checkpoint; this is not the worker transcript. */
+  lastState?: import('../../app/Services/AgentTaskOperationalSnapshot').AgentTaskLastState;
   /** Restart recovery attempts already consumed. */
   restartResumeCount?: number;
   /** Projects task this child was launched to work, when explicitly supplied. */

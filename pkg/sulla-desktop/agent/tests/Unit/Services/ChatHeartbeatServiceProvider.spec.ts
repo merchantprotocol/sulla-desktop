@@ -5,6 +5,7 @@
 
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import '../../Support/TestHomeEnv';
 import { ChatHeartbeatServiceProvider, chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatServiceProvider';
 import type { AgentJob } from '@pkg/agent/tools/agents/jobRegistry';
 import type { ChatHeartbeatJobRecord } from '@pkg/agent/app/Repositories/ChatHeartbeatJobRepository';
@@ -14,6 +15,7 @@ import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore
 import { MemoryHeartbeatStore } from '../../Support/MemoryHeartbeatStore';
 
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: vi.fn(), releaseChatActivity: vi.fn() }));
+vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 const mocks = vi.hoisted(() => ({ pending: vi.fn(async() => true), wake: vi.fn(async() => true), wakeChat: vi.fn(async() => true) }));
 vi.mock('@pkg/agent/services/AgentWaitServices', () => ({ agentWaitProvider: { repository: { pending: mocks.pending } } }));
 vi.mock('@pkg/agent/services/BackendGraphWebSocketService', () => ({
@@ -100,5 +102,51 @@ describe('Desktop heartbeat composition', () => {
     }
     expect(mocks.wake).not.toHaveBeenCalled();
     expect(getJob).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['queued', 'blocked'] as const)('binds a live delegated target in the %s task state', async taskStatus => {
+    // risk: an enabled heartbeat falls back to a chat wake when the job task is still nonterminal.
+    const job = {
+      jobId: 'open-job', status: 'running', parentChannel: 'manager-channel',
+      tasks: [{ threadId: 'open-thread', agentId: 'manager', status: taskStatus }],
+    } as any;
+    const provider = new ChatHeartbeatServiceProvider({
+      records: new MemoryChatHeartbeatStore(), jobHeartbeats: new MemoryHeartbeatStore(),
+      getJob: async() => job,
+      taskForThread: async() => ({ jobId: 'open-job', taskIndex: 0, jobStatus: 'running', taskStatus }),
+    });
+
+    await expect(provider.route('open-thread', 'caller-channel')).resolves.toEqual({
+      channel: 'manager-channel', target: { jobId: 'open-job', taskIndex: 0 },
+    });
+  });
+
+  it.each(['completed', 'failed', 'stopped'] as const)('turns a delegated heartbeat off when its job becomes %s', async terminalStatus => {
+    // risk: a terminal worker keeps an active timer and can be resurrected by later beats.
+    let changed: ((before: AgentJob, after: AgentJob) => void | Promise<void>) | undefined;
+    const before = { jobId: 'terminal-job', status: 'running', tasks: [{ threadId: 'terminal-thread', agentId: 'worker', status: 'running' }] } as any;
+    const after = { ...before, status: terminalStatus, tasks: [{ ...before.tasks[0], status: terminalStatus === 'completed' ? 'completed' : terminalStatus === 'stopped' ? 'stopped' : 'error' }] } as any;
+    const provider = new ChatHeartbeatServiceProvider({
+      jobChanges: { onJobChange: listener => { changed = listener; return () => undefined } },
+      records: new MemoryChatHeartbeatStore(), jobHeartbeats: new MemoryHeartbeatStore(),
+      getJob: async() => before,
+    });
+    await provider.ensureJobLifecycleSubscription();
+    await provider.scheduler().configure('terminal-thread', { intervalMinutes: 5, message: 'Check in.' }, async() => ({
+      channel: 'manager-channel', target: { jobId: 'terminal-job', taskIndex: 0 },
+    }));
+    expect(await provider.scheduler().read('terminal-thread')).toMatchObject({ enabled: true, intervalMinutes: 5 });
+
+    await changed?.(before, after);
+
+    expect(await provider.scheduler().read('terminal-thread')).toMatchObject({ enabled: false, intervalMinutes: null });
+  });
+
+  it('treats intervalMinutes zero as OFF', async() => {
+    // risk: a zero interval leaves a periodic worker timer active or fails to persist the OFF state.
+    const provider = new ChatHeartbeatServiceProvider({ records: new MemoryChatHeartbeatStore(), jobHeartbeats: new MemoryHeartbeatStore() });
+    await provider.scheduler().configure('zero-thread', { intervalMinutes: 5, message: 'Check in.' }, async() => ({ channel: 'sulla-desktop' }));
+    await provider.scheduler().configure('zero-thread', { intervalMinutes: 0, message: 'OFF' }, async() => ({ channel: 'sulla-desktop' }));
+    expect(await provider.scheduler().read('zero-thread')).toMatchObject({ enabled: false, intervalMinutes: null, paused: false });
   });
 });

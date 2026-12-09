@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentCliStallEvidence } from '../../tools/agents/jobRegistry';
+import type { AgentTaskLastState } from './AgentTaskOperationalSnapshot';
 
 /** Persisted compact check-in fields shared by fleet presenters. */
 export interface FleetCheckinView {
@@ -36,6 +37,8 @@ export interface FleetTaskView {
   completionDeliveredAt: string | null;
   lastActivityAt: string;
   threadId: string | null;
+  branch?: string | null;
+  lastState?: AgentTaskLastState | null;
   parentJobId: string | null;
   parentTaskIndex: number | null;
   rootThreadId: string | null;

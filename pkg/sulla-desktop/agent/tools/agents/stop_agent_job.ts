@@ -33,8 +33,23 @@ export async function stopAgentJob(jobId: string, principal: StopPrincipalValue 
     const who = stoppedBy === 'human' ? 'human' : 'agentId' in stoppedBy ? stoppedBy.agentId : stoppedBy.system;
     const message = `[Stop requested by ${ who }] Finish your current step and return your contract now with what you have`;
     const graceSeconds = Math.max(1, options.gracePeriodSeconds ?? 120);
-    await agentJobProvider.wrapUp.request(jobId, targets, principal, reason, graceSeconds, message);
-    return { successBoolean: true, responseString: `Wrap-up requested for job "${ jobId }"${ taskIndex === undefined ? '' : ` task ${ taskIndex }`}; it has ${ graceSeconds } seconds to return before hard stop.` };
+    const receipts = await agentJobProvider.wrapUp.request(jobId, targets, principal, reason, graceSeconds, message);
+    const queued = receipts.filter(receipt => receipt.delivery === 'queued').length;
+    const delivered = receipts.filter(receipt => receipt.delivery === 'delivered').length;
+    const notQueued = receipts.filter(receipt => receipt.delivery === 'not-queued').length;
+    return {
+      successBoolean: receipts.length > 0 && notQueued === 0,
+      responseString: JSON.stringify({
+        jobId,
+        taskReceipts: receipts,
+        gracePeriodSeconds: graceSeconds,
+        message: queued > 0
+          ? 'Message queued; the grace period starts only after the worker consumes it in a model call.'
+          : delivered > 0
+            ? 'Message consumed; the grace period has started.'
+            : notQueued > 0 ? 'Wrap-up message was not queued, so no grace timer was started.' : 'No tasks were targeted.',
+      }, null, 2),
+    };
   }
   const outcome = taskIndex === undefined
     ? await stopJobCascade(jobId, principal, reason)

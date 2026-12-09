@@ -10,6 +10,8 @@ export interface HeartbeatJobTask {
   threadId?: string;
   agentId:   string;
   status:    string;
+  returnedAt?: number;
+  finishedAt?: number;
 }
 
 export interface HeartbeatJob {
@@ -49,7 +51,7 @@ export class ChatHeartbeatDeliveryService {
 
     const job = await this.ports.getJob(target.jobId);
     const task = job?.tasks[target.taskIndex];
-    if (!job || !task || task.threadId !== threadId || !['running', 'parked'].includes(task.status)
+    if (!job || !task || task.threadId !== threadId || !this.isNonterminalTask(task)
         || !['running', 'parked'].includes(job.status)) {
       return { delivered: false, terminal: true };
     }
@@ -68,11 +70,6 @@ export class ChatHeartbeatDeliveryService {
     }
     const busy: ChatHeartbeatDeliveryResult = queued ? { delivered: true, queued: true } : { delivered: false, skipped: true };
 
-    // A live turn will consume no injected user turn, and child completions
-    // are already a durable wake for a parent parked on their results.
-    if (task.status === 'running') return busy;
-    if (await this.ports.hasRunningChildren?.(target.jobId, target.taskIndex)) return busy;
-
     if (options.canDispatch && !options.canDispatch()) return busy;
 
     const effectiveChannel = job.parentChannel || channel;
@@ -86,10 +83,8 @@ export class ChatHeartbeatDeliveryService {
         delegatedJobId: target.jobId, delegatedTaskIndex: target.taskIndex,
         ...(queued ? { jobId: target.jobId, taskIndex: target.taskIndex, jobMessageId: queued.id, jobMessageThreadId: threadId } : {}),
       };
-      const delivered = options.canDispatch
-        ? await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, metadata, options)
-        : await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, metadata);
-      return delivered ? { delivered: true } : busy;
+      const delivered = await this.ports.wakeParkedAgent(effectiveChannel, threadId, message, task.agentId, metadata, options);
+      return delivered ? { delivered: true, ...(queued ? { queued: true } : {}) } : busy;
     } catch {
       return busy;
     }
@@ -110,5 +105,10 @@ export class ChatHeartbeatDeliveryService {
       timestamp: this.ports.now(),
     });
     return sent !== false;
+  }
+
+  private isNonterminalTask(task: HeartbeatJobTask): boolean {
+    return task.status === 'queued' || task.status === 'running' || task.status === 'parked'
+      || (task.status === 'blocked' && !task.returnedAt && !task.finishedAt);
   }
 }

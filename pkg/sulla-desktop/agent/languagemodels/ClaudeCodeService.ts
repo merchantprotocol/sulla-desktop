@@ -934,7 +934,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const roles = messages.map(m => m.role).join(',');
       throw new Error(`Claude Code got no extractable prompt from ${ messages.length } messages (roles=${ roles })`);
     }
-    const basePrompt = await prepareWorkerTurnPrompt(options.state, extractedPrompt);
+    const preparedWorkerPrompt = await prepareWorkerTurnPrompt(options.state, extractedPrompt);
+    const basePrompt = preparedWorkerPrompt.prompt;
 
     // Prepend Sulla context to the outgoing user message. Recall context
     // travels every turn; the stable tier (platform rules + memories) is only
@@ -1498,12 +1499,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // while the final answer is being written — runs it as a follow-up turn
         // right after. The replay echo marks the moment Claude consumed it; a
         // `result` doesn't end this turn while any steer is still unconsumed.
-        // System inputs are only written while a tool runs (ClaudeSteerAdmission),
-        // so they never become a follow-up turn after the final answer.
+        // Parent/system inputs are admitted between tools too, and the replay
+        // echo is the acknowledgement that Claude actually consumed them.
         const steersInFlight: { content: string; message: ChatMessage }[] = [];
         let steeringOpen = true;
         let steerGraceTimer: NodeJS.Timeout | null = null;
-        const steerAdmission = new ClaudeSteerAdmission(() => toolEvents.pendingCount);
+        const steerAdmission = new ClaudeSteerAdmission();
         const unsubscribeSteer = onSteer(options.state, (message) => {
           if (!steeringOpen || settled || proc.stdin.writableEnded || proc.stdin.destroyed) return false;
           if (!steerAdmission.admits(message)) return false;
@@ -1565,6 +1566,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             const idx = steersInFlight.findIndex(s => s.content === echoed);
             if (!promptConsumed && idx < 0 && !echoed.trimStart().startsWith('<task-notification>')) {
               promptConsumed = true;
+              void preparedWorkerPrompt.acknowledge().catch(error =>
+                log.warn(`[ClaudeCodeService] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
               return;
             }
             if (idx >= 0) {
