@@ -120,6 +120,17 @@ class InMemoryDecisionDatabase {
       for (let job = this.jobs.get(threadId); job; job = this.jobs.get(job.parent)) chain.push(job.parent);
       return chain;
     },
+    openPublishApprovalsForFile: async(fileId: string) => [...this.rows.values()]
+      .filter(row => {
+        const payload = row.payload ?? {};
+        const publishRequestId = payload.filesPublishRequestId;
+        const stillOpen = ['pending', 'deferred'].includes(row.status) ||
+          (row.status === 'approved' && payload.publishApprovalStatus === 'failed');
+        return stillOpen && row.kind === 'approval' && typeof publishRequestId === 'string' && publishRequestId.length > 0 &&
+          payload.fileId === fileId;
+      })
+      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id))
+      .map(row => structuredClone(row)),
     cardHop: async(threadId: string) => {
       const job = this.jobs.get(threadId);
       return job ? { visible: job.visible, parentThreadId: job.parent, parentChannel: this.jobs.get(job.parent)?.channel ?? DESKTOP } : null;
