@@ -563,7 +563,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
       }),
     ]);
     await agentWaitProvider.parking.park(parent.jobId, 0,
-      AgentWaitRequest.create(AgentWaitRequest.MAX_SECONDS, `Waiting for decision ${ decisionId }`));
+      AgentWaitRequest.create(4 * 60 * 60, `Waiting for decision ${ decisionId }`));
     const child = await registry.createJob([
       { agentId: 'codex-sol-worker', label: 'child', prompt: 'build', status: 'running', threadId: `lifecycle-decision-child-${ Date.now() }`, depth: 2 },
     ], 'coding-manager', parentThread);
