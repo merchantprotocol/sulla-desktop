@@ -46,9 +46,10 @@ function compactAnnotation(annotation) {
     const separator = field.indexOf('=');
     return separator < 0 ? [] : [[field.slice(0, separator), field.slice(separator + 1)]];
   }));
-  const file = fields.file ? decodeWorkflowData(fields.file) : 'test';
-  const line = fields.line ? `:${decodeWorkflowData(fields.line)}` : '';
   const decoded = decodeWorkflowData(match[2]).replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '');
+  const testFile = /(?:this )?error originated in\s+["'`]([^"'`]+\.spec\.(?:ts|mts|js|mjs))["'`]\s+test file/i.exec(decoded)?.[1];
+  const file = testFile ?? (fields.file ? decodeWorkflowData(fields.file) : 'test');
+  const line = testFile ? '' : fields.line ? `:${decodeWorkflowData(fields.line)}` : '';
   const implicatedTests = [...decoded.matchAll(/latest test that might(?:'|’)ve caused it is\s+["'`]([^"'`]+)["'`]/gi)]
     .map(result => result[1].trim()).filter(Boolean);
   const firstLine = decoded.split(/\r?\n/, 1)[0].replace(/\s+/g, ' ').trim();

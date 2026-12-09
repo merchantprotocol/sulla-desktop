@@ -134,7 +134,7 @@ test('failure summary lists every unique test while keeping the annotation count
 test('failure summary keeps distinct test names from multiline unhandled-error annotations', () => {
   const summary = new AgentTestFailureSummary();
   const emitted = [];
-  const annotation = name => `::error file=pkg/sulla-desktop/agent/services/PublishApprovalSettlement.ts,line=79,title=Unhandled error::Unhandled error: TypeError: this.lookup.openPublishApprovalsForFile is not a function%0AThe latest test that might've caused it is "${name}".%0A`;
+  const annotation = name => `::error file=pkg/sulla-desktop/agent/services/PublishApprovalSettlement.ts,line=79,title=Unhandled error::Unhandled error: TypeError: this.lookup.openPublishApprovalsForFile is not a function%0AThis error originated in "pkg/sulla-desktop/agent/tests/Unit/Chat/RequestCardMatrix.spec.ts" test file.%0AThe latest test that might've caused it is "${name}".%0A`;
 
   summary.capture(annotation('shows a publish card in Detailed'));
   summary.capture(annotation('shows a publish card in Standard'));
@@ -142,6 +142,7 @@ test('failure summary keeps distinct test names from multiline unhandled-error a
   const failures = summary.flush(line => emitted.push(line));
 
   assert.equal(failures.length, 2);
+  assert.ok(failures.every(failure => failure.startsWith('pkg/sulla-desktop/agent/tests/Unit/Chat/RequestCardMatrix.spec.ts —')));
   assert.ok(failures.some(failure => failure.includes('shows a publish card in Detailed')));
   assert.ok(failures.some(failure => failure.includes('shows a publish card in Standard')));
   assert.ok(emitted[0].includes('shows a publish card in Detailed'));

@@ -334,10 +334,104 @@ jobs:
           SULLA_PR_SHARD_TELEMETRY: '1'
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
           SULLA_AGENT_TEST_LANE: direct
+          SULLA_VITEST_REPORT: ${{ runner.temp }}/use-case-diagnostics-${{ matrix.shard }}.json
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT"
+      - name: Full diagnostics for failing Use Case specs
+        if: always()
+        env:
+          SULLA_VITEST_REPORT: ${{ runner.temp }}/use-case-diagnostics-${{ matrix.shard }}.json
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+
+          const targets = [
+            'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesHomeArea.spec.ts',
+            'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesPendingRestart.spec.ts',
+          ];
+          const reportPath = process.env.SULLA_VITEST_REPORT;
+          const escapeCommand = value => value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
+          const escapeHtml = value => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+          const appFrame = message => message.split(/\r?\n/).find(line => {
+            const normalized = line.replace(/\\/g, '/');
+            const stackLine = /^\s*❯\s+/.test(line) || /\bat\s+/.test(line);
+            const appPath = normalized.includes('pkg/sulla-desktop/main/') ||
+              (normalized.includes('pkg/sulla-desktop/agent/') && !normalized.includes('pkg/sulla-desktop/agent/tests/'));
+            return stackLine && appPath;
+          }) ?? '(no non-test application frame was included in the Vitest failure payload)';
+          const formatCause = value => {
+            if (typeof value === 'string') return value;
+            if (!value || typeof value !== 'object') return String(value);
+            const label = [value.name, value.message].filter(Boolean).join(': ');
+            return [label, value.stack && value.stack !== label ? value.stack : ''].filter(Boolean).join('\n');
+          };
+          const causeText = (error, message) => {
+            let current = error;
+            const causes = [];
+            const seen = new Set();
+            while (current && typeof current === 'object' && !seen.has(current) && current.cause != null) {
+              seen.add(current);
+              current = current.cause;
+              causes.push(formatCause(current));
+            }
+            if (causes.length) return causes.join('\nCaused by: ');
+            const lines = message.split(/\r?\n/);
+            const marker = lines.findIndex(line => /^\s*(?:caused by|cause)\s*:/i.test(line));
+            return marker >= 0 ? lines.slice(marker).join('\n') : '(no nested cause was included in the Vitest failure payload)';
+          };
+          const failures = [];
+          if (reportPath && existsSync(reportPath)) {
+            let report;
+            try {
+              report = JSON.parse(readFileSync(reportPath, 'utf8'));
+            } catch (error) {
+              const detail = `Unable to read Vitest JSON diagnostics: ${error instanceof Error ? error.message : String(error)}`;
+              process.stdout.write(`::error title=Use Case diagnostics could not be parsed::${escapeCommand(detail)}\n`);
+              if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Use Case spec diagnostics unavailable\n\n${escapeHtml(detail)}\n`);
+              process.exitCode = 1;
+            }
+            if (report) {
+              for (const fileResult of report.testResults ?? []) {
+                const normalized = String(fileResult.name ?? '').replace(/\\/g, '/');
+                const file = targets.find(target => normalized.endsWith(target));
+                if (!file) continue;
+                const assertions = fileResult.assertionResults ?? [];
+                const failed = assertions.filter(assertion => assertion.status === 'failed');
+                for (const assertion of failed) {
+                  const name = assertion.fullName || [...(assertion.ancestorTitles ?? []), assertion.title].filter(Boolean).join(' > ') || '(unnamed test)';
+                  const messages = Array.isArray(assertion.failureMessages) ? assertion.failureMessages : [assertion.failureMessages].filter(Boolean);
+                  const message = messages.join('\n\n') || assertion.message || fileResult.message || '(Vitest reported a failure without a formatted message)';
+                  const nestedCause = causeText(assertion.error ?? assertion, message);
+                  const diagnostic = `${name}\nFirst app stack frame: ${appFrame(message)}\nError cause: ${nestedCause}\n\n${message}`;
+                  failures.push({ file, name, diagnostic });
+                }
+                if (fileResult.status === 'failed' && failed.length === 0 && fileResult.message) {
+                  const name = '(test-file failure)';
+                  const diagnostic = `${name}\nFirst app stack frame: ${appFrame(fileResult.message)}\nError cause: ${causeText(fileResult.error ?? fileResult, fileResult.message)}\n\n${fileResult.message}`;
+                  failures.push({ file, name, diagnostic });
+                }
+              }
+            }
+          } else {
+            process.stdout.write('::notice title=Use Case diagnostics::No Vitest JSON report was emitted for this shard.\n');
+          }
+
+          if (failures.length) {
+            const groupCount = Math.min(10, failures.length);
+            const groups = Array.from({ length: groupCount }, () => []);
+            failures.forEach((failure, index) => groups[Math.floor(index * groupCount / failures.length)].push(failure));
+            for (const group of groups) {
+              const body = group.map(({ file, name, diagnostic }) => `${file} — ${name}\n${diagnostic}`).join('\n\n-----\n\n');
+              process.stdout.write(`::error title=Use Case full failure details::${escapeCommand(body)}\n`);
+            }
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              const sections = failures.map(({ file, name, diagnostic }) => `### ${escapeHtml(file)} — ${escapeHtml(name)}\n\n<pre>${escapeHtml(diagnostic)}</pre>`);
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Full Use Case spec failure diagnostics\n\n${sections.join('\n\n')}\n`);
+            }
+          }
+          NODE
 
   # Keep the exact required status-check name despite the shard matrix above.
   agent-tests:
