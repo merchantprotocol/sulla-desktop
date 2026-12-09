@@ -334,10 +334,19 @@ jobs:
           SULLA_PR_SHARD_TELEMETRY: '1'
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
           SULLA_AGENT_TEST_LANE: direct
+        shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
+          set -o pipefail
+          set +e
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs 2>&1 | tee pr-shard.out
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            tail -80 pr-shard.out | grep -v '^\s*$' | while IFS= read -r l; do echo "::error title=pr-shard::${l//%/%25}"; done || true
+          fi
+          exit "$status"
 
   # Keep the exact required status-check name despite the shard matrix above.
   agent-tests:

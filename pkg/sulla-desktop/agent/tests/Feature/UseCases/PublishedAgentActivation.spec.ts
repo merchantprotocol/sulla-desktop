@@ -76,7 +76,8 @@ dbDescribe('published agent activation on real Postgres', () => {
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
-    process.env.SULLA_DATABASE_POOL_MAX = '1';
+    // One connection holds the scan advisory lock while projection needs a transaction connection.
+    process.env.SULLA_DATABASE_POOL_MAX = '2';
     ({ postgresClient } = await import('../../../database/PostgresClient'));
     await postgresClient.initialize();
     await postgresClient.query(`SET search_path TO "${ database.schema }", public`);
@@ -145,11 +146,12 @@ dbDescribe('published agent activation on real Postgres', () => {
     expect(await readBinding(slug)).toMatchObject({ agentId: routedId, candidates: [fallback], filePublication: { fileId, versionId: v3, revision: 3 } });
   });
 
-  it('activates a package over an existing local agent without changing its id', async() => {
+  it('preserves a disabled local agent while activating published content without changing its id', async() => {
     await database.query(`INSERT INTO agent_definitions(id,slug,name,source_kind,status,enabled) VALUES($1,$2,$3,'local','draft',FALSE)`, [`agent-existing-${ run }`, existingSlug, 'Existing reviewer']);
     publish(existingFileId, existingSlug, v1, manifest(existingSlug, 'grok-4.7', 'Review as before.'));
     await new SullaUseCaseFiles(files).scan();
-    expect(await agent(existingSlug)).toMatchObject({ id: `agent-existing-${ run }`, enabled: true, status: 'production', use_case_version_id: v1 });
+    // risk: permissions — publishing an update without an enabled field must not silently re-enable an agent the owner disabled.
+    expect(await agent(existingSlug)).toMatchObject({ id: `agent-existing-${ run }`, enabled: false, status: 'production', use_case_version_id: v1 });
     expect(await readBinding(existingSlug)).toMatchObject({ agentId: `agent-existing-${ run }`, candidates: [grok] });
   });
 
