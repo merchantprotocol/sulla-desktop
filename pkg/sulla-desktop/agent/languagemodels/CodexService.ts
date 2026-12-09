@@ -39,12 +39,15 @@ import { normalizeCodexLimitSnapshot, recordAgentThreadTokenUsage, recordCliLimi
 import { resolveCodexExecutionAuth, type CodexExecutionAuth } from './codexExecutionAuth';
 import { graphBrowserControllerContext } from '../utils/graphBrowserController';
 import { RecallDedupe } from '../utils/recallDedupe';
+import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { markSteerDelivered, markSteerPending, onSteer } from '../utils/steerChannel';
 import { UsageRecorder } from './UsageRecorder';
+import { CliTranscriptRecorder, type CliTranscriptLogger } from './CliTranscriptRecorder';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
 import Logging from '@pkg/utils/logging';
+import { getSullaLogger } from '../services/SullaLogger';
 import { TurnHopTiming } from '../utils/turnHopTiming';
 import paths from '@pkg/utils/paths';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
@@ -370,6 +373,7 @@ export class CodexService extends BaseLanguageModel {
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
     private readonly modelResolver: CodexModelResolver = new CodexModelResolver(CODEX_SAFE_DEFAULT_MODEL, line => log.info(line)),
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
+    private readonly transcriptLogger: CliTranscriptLogger = getSullaLogger(),
   ) {
     super({ id: 'codex', model: 'codex', baseUrl: 'local-vm' });
     this.agentAwarenessPolicy = agentAwarenessPolicy;
@@ -749,6 +753,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     // Signal immediately, before credential/config/file setup starts.
     try { callbacks.onActivity?.('Preparing your turn…', 'status') } catch { /* renderer unavailable */ }
     const existingSession = retryWithoutSession ? undefined : await this.getSession(convId);
+    const transcriptRecorder = new CliTranscriptRecorder(this.transcriptLogger,
+      options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId, {
+        provider: 'codex',
+        model: this.launchModel(),
+        cliSessionId: existingSession,
+        jobId: task?.jobId,
+        taskIndex: task?.taskIndex,
+        agentId: resolveAgentIdentity(options.state?.metadata ?? {} as any),
+      });
     mark('session');
     const transport = getProviderExecutionTransport();
     const initialTransportContext = await transport.context({
@@ -943,6 +956,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const resumeSteerMessages: ChatMessage[] = [];
       try {
         proc.stdin.write(prompt);
+        transcriptRecorder.recordPrompt(prompt, prompt, systemInstructions);
         proc.stdin.end();
         if (existingSession) {
           for (let index = messages.length - 1; index >= 0 && messages[index].role === 'user'; index--) {
@@ -1231,6 +1245,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         } catch {
           return;
         }
+        const transcriptSessionId = typeof parsed.thread_id === 'string'
+          ? parsed.thread_id
+          : typeof parsed.msg?.session_id === 'string' ? parsed.msg.session_id : undefined;
+        transcriptRecorder.setSessionId(transcriptSessionId);
+        transcriptRecorder.recordStdout(parsed);
         stallEvidence.event(typeof parsed.type === 'string' ? parsed.type : typeof parsed.msg?.type === 'string' ? parsed.msg.type : 'json_event');
         const limitSnapshot = normalizeCodexLimitSnapshot(parsed);
         if (limitSnapshot) recordCliLimitSnapshot('codex', limitSnapshot).catch(() => {});
@@ -1396,9 +1415,11 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       });
 
       proc.stderr.on('data', (chunk) => {
+        const rawText = chunk.toString('utf-8');
+        transcriptRecorder.recordStderr(rawText);
         if (settled) return;
         stallEvidence.event('stderr_chunk'); liveness.touch();
-        let text = chunk.toString('utf-8');
+        let text = rawText;
         if (!codexPid && text.includes(CODEX_PID_MARKER)) {
           const m = new RegExp(`${ CODEX_PID_MARKER }(\\d+)\\s*`).exec(text);
           if (m) {
@@ -1411,6 +1432,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       });
 
       proc.on('error', (err) => {
+        transcriptRecorder.recordExit({ error: err.message });
         if (settled) return;
         settled = true;
         stopStallWatchdog();
@@ -1424,6 +1446,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       });
 
       proc.on('close', async(code, signal) => {
+        transcriptRecorder.recordExit({ code, signal });
         options.diagnosticRun?.processExited(options.signal?.aborted ? 'cancelled'
           : stalled ? 'timeout'
             : code === 0 ? 'completed'
@@ -1622,8 +1645,8 @@ export function getCodexService(): CodexService {
 
 /** Create a fresh (non-singleton) CodexService with a specific model override. */
 export function createCodexService(model: string, effort?: string, stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
-  livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory()): CodexService {
-  const svc = new CodexService(undefined, stallEvidenceWriter, livenessClocks);
+  livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(), transcriptLogger?: CliTranscriptLogger): CodexService {
+  const svc = new CodexService(undefined, stallEvidenceWriter, livenessClocks, undefined, undefined, transcriptLogger);
   svc.setModel(model);
   svc.setEffort(effort);
   return svc;

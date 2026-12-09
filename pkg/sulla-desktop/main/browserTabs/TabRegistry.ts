@@ -167,7 +167,11 @@ export class TabRegistry {
    * caller's own, so its later tool calls without an assetId land here.
    */
   open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller }): TabRecord {
-    const activate = input.active !== false;
+    // Agent calls are never activation candidates, even if they label a view
+    // as user-origin or explicitly supply active:true. Trusted UI opens keep
+    // the old default behavior.
+    const origin = input.caller ? 'agent' : (input.origin ?? 'agent');
+    const activate = origin === 'user' && input.active !== false;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError();
@@ -202,7 +206,7 @@ export class TabRegistry {
       return existing;
     }
 
-    const evictions = (input.origin ?? 'agent') === 'agent' ? this.planAgentTabEvictions(input.caller) : [];
+    const evictions = origin === 'agent' ? this.planAgentTabEvictions(input.caller) : [];
 
     // Create a new WebContentsView keyed by the SAME assetId as the map.
     // Human renderer callers can supply their current pane bounds; agent opens
@@ -220,7 +224,7 @@ export class TabRegistry {
       title:          input.title ?? input.url,
       url:            input.url,
       isLoading:      true,
-      origin:         input.origin ?? 'agent',
+      origin,
       ...(input.owner ? { owner: { ...input.owner } } : {}),
       createdAt:      Date.now(),
       lastAccessedAt: Date.now(),
@@ -230,15 +234,16 @@ export class TabRegistry {
     this.records.set(input.assetId, record);
     if (activate) this.activeAssetId = input.assetId;
     this.rememberCallerTab(input.caller, input.assetId);
-    if (record.origin === 'agent') this.enforceCap(evictions, input.caller);
+    if (origin === 'agent') this.enforceCap(evictions, input.caller);
     this.notify();
     return record;
   }
 
-  /** Route explicit activation through the owning shell, never native focus gates. */
+  /** Route trusted UI activation through the owning shell, never agent calls. */
   requestActivation(assetId: string, caller: TabCaller): void {
     const record = this.records.get(assetId);
     if (!record) return;
+    if (record.origin === 'agent') return;
     this.accessPolicy.assertCanAccess(record, caller, this.tabOpeners.get(assetId) ?? new Set<string>());
     const window = BrowserTabViewManager.getInstance().getOwnerWindow(assetId);
     if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return;
@@ -258,7 +263,7 @@ export class TabRegistry {
     for (const [key, remembered] of this.callerTabs) {
       if (remembered === assetId) this.callerTabs.delete(key);
     }
-    if (this.activeAssetId === assetId) {
+    if (!caller && record.origin === 'user' && this.activeAssetId === assetId) {
       // Hand the human's screen back to their own most recent tab; a
       // background agent tab is never promoted to active.
       this.activeAssetId = this.mostRecentUserTab();

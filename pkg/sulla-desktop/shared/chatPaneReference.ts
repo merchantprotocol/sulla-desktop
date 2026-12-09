@@ -156,9 +156,12 @@ export class ChatPaneReferenceFactory {
     if (item.kind === 'file') return this.clip(item.name || item.path.slice(item.path.lastIndexOf('/') + 1) || 'File');
     if (item.kind === 'artifact') return this.clip(item.title || 'Artifact');
     if (item.title) return this.clip(item.title);
-    const url = new URL(item.url);
-    // Never the query string or fragment: they can carry tokens.
-    return this.clip(`${ url.host }${ url.pathname === '/' ? '' : url.pathname }`);
+    if (item.kind === 'url') {
+      const url = new URL(item.url);
+      // Never the query string or fragment: they can carry tokens.
+      return this.clip(`${ url.host }${ url.pathname === '/' ? '' : url.pathname }`);
+    }
+    return this.clip('Agent browser');
   }
 
   private clip(value: string): string {

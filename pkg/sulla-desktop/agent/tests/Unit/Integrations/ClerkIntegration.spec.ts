@@ -1081,7 +1081,7 @@ describe('Clerk guarded egress', () => {
     const execute = acceptBrokerRequests(f);
     const route = new ClerkApiRoute(() => f.client, async(_request, _name, signal) => ({ ...f.caller, signal }));
     const named = proxyResponse();
-    await route.handle(proxyRequest({ params: { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } }), named, 'clerk_update_user');
+    await route.handle(proxyRequest({ params: { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } } }), named, 'clerk_update_user');
     expect(named.json).toHaveBeenCalledWith({ success: true, result: {} });
 
     const raw = proxyResponse();

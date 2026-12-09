@@ -101,6 +101,7 @@ const CONTRACT_REMINDER = '[Return contract reminder]\nYou ended your turn witho
 type DelegatedWorkflowStep = import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
 
 interface SpawnTask {
+  inputProducerId?: string;
   workflowStep?: DelegatedWorkflowStep;
   followUpOf?:    ResultReference;
   implementationSource?: ResultReference;
@@ -152,6 +153,49 @@ function taskAgentSelector(task: SpawnTask): string | undefined {
 /** The agent graph a hidden task actually runs as; its worker mapping must belong to the same identity. */
 export function taskGraphAgentChannel(task: Pick<SpawnTask, 'agentId' | 'agentName' | 'model'>, parentChannel: string): string {
   return taskAgentSelector(task as SpawnTask) || (typeof task.model === 'string' && task.model.trim() ? 'sulla-desktop' : parentChannel);
+}
+
+type ParentTaskLookup = (threadId: string) => Promise<{ job: { parentThreadId?: string }; taskIndex: number } | undefined>;
+
+/** Carries browser identity through delegated state, resolving legacy parents through the saved job lineage. */
+export class SpawnAgentBrowserIdentity {
+  async apply(parent: Record<string, unknown>, child: Record<string, unknown>, input: {
+    parentThreadId?: string;
+    executionThreadId: string;
+    jobId?: string;
+    taskIndex: number;
+  }, findTask: ParentTaskLookup): Promise<void> {
+    const directRoot = this.firstText(parent.rootThreadId, parent.parentConversationId);
+    const parentThreadId = input.parentThreadId ?? this.firstText(parent.threadId, parent.conversationId) ?? input.executionThreadId;
+    child.rootThreadId = directRoot ?? await this.rootFromLineage(parentThreadId, this.firstText(parent.managerThreadId), findTask);
+    child.executionThreadId = input.executionThreadId;
+    if (input.jobId) child.delegatedJobId = input.jobId;
+    child.delegatedTaskIndex = input.taskIndex;
+  }
+
+  private async rootFromLineage(parentThreadId: string, managerThreadId: string | undefined, findTask: ParentTaskLookup): Promise<string> {
+    const initialThreadId = parentThreadId.trim();
+    let cursor = initialThreadId;
+    const visited = new Set<string>();
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      const parentTask = await findTask(cursor);
+      const parentThread = this.firstText(parentTask?.job.parentThreadId);
+      if (!parentThread || visited.has(parentThread)) {
+        // Legacy worker metadata can still carry its direct manager thread even
+        // after the durable job row was pruned. Prefer it only when the first
+        // lookup missed; a traversed chain's discovered root is authoritative.
+        return cursor === initialThreadId && managerThreadId ? managerThreadId : cursor;
+      }
+      cursor = parentThread;
+    }
+    return cursor || managerThreadId || parentThreadId;
+  }
+
+  private firstText(...values: unknown[]): string | undefined {
+    const value = values.find(candidate => typeof candidate === 'string' && candidate.trim());
+    return typeof value === 'string' ? value.trim() : undefined;
+  }
 }
 
 /** Per-task outcome of the visibility decision: what was asked and what actually runs. */
@@ -720,7 +764,11 @@ export class SpawnAgentWorker extends BaseTool {
       delegationIds[index] = delegationId;
 
       if (activityJobId) {
-        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now() });
+        const generation = input.generation ?? 1;
+        task.inputProducerId = input.task.inputProducerId && (input.task.generation ?? 1) === generation
+          ? input.task.inputProducerId
+          : `agent-task:${ activityJobId }:${ index }:${ generation }`;
+        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now(), inputProducerId: task.inputProducerId });
         await emitSubAgentExchange(parentChannel, parentThreadId, {
           direction: 'to_agent',
           agentId: selector || parentChannel,
@@ -802,6 +850,7 @@ export class SpawnAgentWorker extends BaseTool {
           content: activityJobId
             ? `${ task.prompt }\n\n${ contractFooter({ jobId: activityJobId, contract, visibility: 'hidden' }) }`
             : task.prompt,
+          ...(task.inputProducerId ? { metadata: { inputProducerId: task.inputProducerId } } : {}),
         });
 
         // Mark as sub-agent. Spawned agents do real delegated work — primary
@@ -822,6 +871,10 @@ export class SpawnAgentWorker extends BaseTool {
         subState.metadata.delegatedGeneration = input.generation ?? 1;
         subState.metadata.managerAgentId = parentAgentId || parentChannel;
         subState.metadata.managerThreadId = parentThreadId;
+        await new SpawnAgentBrowserIdentity().apply(
+          ((this.state as any)?.metadata ?? {}) as Record<string, unknown>, subState.metadata,
+          { parentThreadId, executionThreadId: threadId, jobId: activityJobId, taskIndex: index }, findTaskByThread,
+        );
         // While this runner drives the graph, a human typing into the thread
         // (after "Open in tab") steers it instead of starting a second run.
         subState.metadata.delegatedRunActive = true;

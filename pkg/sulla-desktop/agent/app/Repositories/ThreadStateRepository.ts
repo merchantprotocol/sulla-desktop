@@ -207,21 +207,58 @@ export class LogRecoveryThreadStateRepository extends Service implements ThreadS
     const lines = readline.createInterface({ input: fs.createReadStream(record.log_file, { encoding: 'utf-8' }), crlfDelay: Infinity });
     for await (const line of lines) {
       const event = this.parseEvent(line);
-      if (event) messages.push({
-        role: event.role, content: event.content,
-        metadata: { timestamp: event.ts ? new Date(event.ts).getTime() : this.now() },
-      });
+      if (event) messages.push(this.recoveredMessage(event));
     }
     if (messages.length === 0) return null;
     const summary = this.summaryMessage(record.last_summary ?? null);
     if (summary) messages.unshift(summary);
     return this.reconstructedState(threadId, record, messages);
   }
-  private parseEvent(line: string): { role: BaseThreadState['messages'][number]['role']; content: string; ts?: string } | null {
+  private parseEvent(line: string): Record<string, unknown> | null {
     try {
-      const event = JSON.parse(line.trim());
+      const event = JSON.parse(line.trim()) as Record<string, unknown>;
       return event.type === 'message' && event.role && event.content ? event : null;
     } catch { return null; }
+  }
+  private recoveredMessage(event: Record<string, unknown>): BaseThreadState['messages'][number] {
+    const eventMetadata = this.asRecord(event.metadata) ?? {};
+    const inputProducerId = typeof event.inputProducerId === 'string'
+      ? event.inputProducerId
+      : typeof eventMetadata.inputProducerId === 'string' ? eventMetadata.inputProducerId : undefined;
+    const producer = this.producer(event, eventMetadata);
+    const disposition = typeof event.disposition === 'string'
+      ? event.disposition
+      : typeof eventMetadata.disposition === 'string' ? eventMetadata.disposition : undefined;
+    const metadata = {
+      ...eventMetadata,
+      timestamp: event.ts ? new Date(event.ts as string | number).getTime() : this.now(),
+      ...(inputProducerId !== undefined ? { inputProducerId } : {}),
+    };
+    return {
+      ...(typeof event.id === 'string' ? { id: event.id } : {}),
+      role: event.role as BaseThreadState['messages'][number]['role'],
+      content: event.content as BaseThreadState['messages'][number]['content'],
+      ...(producer ? { producer } : {}),
+      ...(disposition !== undefined ? { disposition } : {}),
+      ...(typeof event.replyDisposition === 'string' ? { replyDisposition: event.replyDisposition } : {}),
+      metadata,
+    } as BaseThreadState['messages'][number];
+  }
+  private producer(event: Record<string, unknown>, metadata: Record<string, unknown>): Record<string, unknown> | undefined {
+    const explicit = this.asRecord(event.producer) ?? this.asRecord(metadata.producer);
+    if (explicit) return explicit;
+
+    const source = event.producerKind === 'assistant_reply' ? event
+      : metadata.producerKind === 'assistant_reply' ? metadata : undefined;
+    if (!source) return;
+    const identity: Record<string, unknown> = { producerKind: 'assistant_reply' };
+    for (const field of ['runId', 'replyId', 'attempt', 'streamId', 'segment']) {
+      if (source[field] !== undefined) identity[field] = source[field];
+    }
+    return identity;
+  }
+  private asRecord(value: unknown): Record<string, unknown> | undefined {
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
   }
   private summaryMessage(lastSummary: string | null): BaseThreadState['messages'][number] | null {
     if (!lastSummary) return null;
