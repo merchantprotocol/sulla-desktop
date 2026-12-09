@@ -1271,9 +1271,19 @@ export class BackendGraphWebSocketService {
       }
       const parked = await parkedAgentRehydrator.resolve(threadId);
       const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      return this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
+      const receipt = await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
         source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
       });
+      if (receipt !== 'accepted') {
+        // The inbox claim is only transient. A deferred/failed graph dispatch
+        // has not handed the result to its parent, so release the claim and
+        // retry; otherwise recovery sees the claimed key and cannot requeue it.
+        for (const entry of entries) {
+          if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
+          else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+        }
+      }
+      return receipt;
     }).catch(err => {
       // Requeue (enqueue would drop these claimed entries as duplicates) with
       // backoff, so a persistent failure is retried later, not hot-looped.

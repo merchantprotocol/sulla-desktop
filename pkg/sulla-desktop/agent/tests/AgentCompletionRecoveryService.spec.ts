@@ -154,7 +154,10 @@ describe('AgentCompletionRecoveryService', () => {
     const handoff = new DelegatedCompletionHandoff(firstInbox, { hasLiveWaiter: () => true, wake: () => true }, {
       firstDelivered: async entry => { firstDeliveries.push(entry.jobId) },
       acknowledge: entry => acknowledgements.acknowledge(entry),
-    }, (target, message) => { target.messages.push(message) }, () => 'wake');
+    }, async(target, message, options) => {
+      target.messages.push(message);
+      await options?.onConsumed?.();
+    }, () => 'wake');
     await handoff.deliver('parent', 'thread', state);
     expect(firstDeliveries).toEqual(['job-persisted']);
     expect(task.completionDeliveredAt).toBe(100);

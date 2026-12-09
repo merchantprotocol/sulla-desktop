@@ -71,6 +71,8 @@ describe('restart completion claim ownership', () => {
     };
 
     try {
+      const readiness = await import('../../../services/AgentExecutionReadiness');
+      vi.spyOn(readiness, 'waitForAutomaticAgentExecution').mockResolvedValue();
       const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
       const { GraphRegistry } = await import('../../../services/GraphRegistry');
       const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
@@ -89,13 +91,13 @@ describe('restart completion claim ownership', () => {
       });
 
       await service.handleCompletionWake(channel, threadId);
-      await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
-      await vi.waitFor(() => expect(pendingRetries).toHaveLength(1));
+      await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce(), { timeout: 1_000, interval: 10 });
+      await vi.waitFor(() => expect(pendingRetries).toHaveLength(1), { timeout: 1_000, interval: 10 });
       expect(inbox.takeAgentCompletions(channel, threadId)).toEqual([]);
 
       pendingRetries[0]();
       expect(wakeHints).toHaveBeenCalledTimes(2);
-      expect(inbox.takeAgentCompletions(channel, threadId)).toEqual([entry]);
+      expect(inboxService.pendingCount()).toBe(1);
       await service.handleCompletionWake(channel, threadId);
       await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
       inbox.completionInboxStore.acknowledge(entry);

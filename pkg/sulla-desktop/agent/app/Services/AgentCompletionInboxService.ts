@@ -33,6 +33,8 @@ export interface PendingCompletion {
 }
 
 interface CompletionInbox {
+  channel: string;
+  threadId: string;
   entries: PendingCompletion[];
   stopped: boolean;
 }
@@ -56,6 +58,12 @@ export class AgentCompletionInboxService extends Service {
 
   registerIdleDispatcher(dispatcher: CompletionDispatch): void {
     this.idleDispatcher.register(dispatcher);
+    // Recovery can enqueue durable results before BackendGraphWebSocketService
+    // has installed its wake callback. Re-registration is the next opportunity
+    // to notify those parents; the inbox remains the single dedupe owner.
+    for (const inbox of this.inboxes.values()) {
+      if (!inbox.stopped && inbox.entries.length) this.idleDispatcher.dispatch(inbox.channel, inbox.threadId);
+    }
   }
 
   registerStallValidator(validate: NonNullable<AgentCompletionInboxService['validateStall']>): void {
@@ -90,7 +98,7 @@ export class AgentCompletionInboxService extends Service {
 
   private enqueueInternal(channel: string, threadId: string, completion: PendingCompletion, dispatch: boolean): boolean {
     const key = this.keyFor(channel, threadId);
-    const inbox = this.inboxes.get(key) ?? { entries: [], stopped: false };
+    const inbox = this.inboxes.get(key) ?? { channel, threadId, entries: [], stopped: false };
     const queuedCompletion = completion.queuedAtMs === undefined ? { ...completion, queuedAtMs: this.clock() } : completion;
     const entryKey = this.entryKey(completion);
     const duplicate = this.claimedKeys.has(entryKey) || this.acknowledgedKeys.has(entryKey) || this.backoff.isWaiting(entryKey) ||
@@ -170,7 +178,7 @@ export class AgentCompletionInboxService extends Service {
     this.acknowledgedKeys.delete(key);
     if (this.backoff.isWaiting(key)) return;
     const inboxKey = this.keyFor(channel, threadId);
-    const inbox = this.inboxes.get(inboxKey) ?? { entries: [], stopped: false };
+    const inbox = this.inboxes.get(inboxKey) ?? { channel, threadId, entries: [], stopped: false };
     if (!inbox.entries.some(existing => this.entryKey(existing) === key)) {
       inbox.entries.push(entry);
       inbox.entries.sort((left, right) => (left.queuedAtMs ?? 0) - (right.queuedAtMs ?? 0));
