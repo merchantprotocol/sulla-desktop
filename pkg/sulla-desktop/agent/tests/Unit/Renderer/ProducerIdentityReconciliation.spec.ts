@@ -167,20 +167,27 @@ describe('renderer producer identity reconciliation', () => {
     expect(chat.activeReplies()).toHaveLength(1);
     expect(chat.activeReplies()[0]).toMatchObject({ kind: 'sulla', text: 'The retry answer.', producer: retry });
     const auditRows = chat.controller.thread.value.messages.filter(message => message.producer?.replyId === 'reply-1');
-    expect(auditRows).toHaveLength(2);
-    expect(auditRows.find(message => message.producer?.segment === 0))
+    expect(auditRows).toHaveLength(3);
+    expect(auditRows.find(message => message.producer?.attempt === 2 && message.producer.segment === 0))
       .toMatchObject({ producer: retry, superseded: false, supersededBy: undefined });
-    expect(auditRows.find(message => message.producer?.segment === 1))
+    expect(auditRows.find(message => message.producer?.attempt === 1 && message.producer.segment === 0))
+      .toMatchObject({ producer: failedSegment, superseded: true, supersededBy: retry });
+    expect(auditRows.find(message => message.producer?.attempt === 1 && message.producer.segment === 1))
       .toMatchObject({ producer: failedSecondSegment, superseded: true, supersededBy: retry });
+    expect(chat.controller.thread.value.messages.findIndex(message => message.producer?.attempt === 2))
+      .toBe(chat.controller.thread.value.messages.findIndex(message => message.producer?.attempt === 1 && message.producer.segment === 0) + 1);
 
     const restoredState = JSON.parse(JSON.stringify(chat.controller.serialize()));
     const restored = new ChatController({ hydrateFrom: restoredState });
     try {
-      expect(restored.thread.value.messages).toHaveLength(2);
+      expect(restored.thread.value.messages).toHaveLength(3);
       expect(restored.messages.value).toHaveLength(1);
       expect(restored.messages.value[0]).toMatchObject({ text: 'The retry answer.', producer: retry });
       expect(restored.thread.value.messages.filter(message => message.producer?.attempt === 1))
-        .toEqual([expect.objectContaining({ superseded: true, supersededBy: retry, producer: failedSecondSegment })]);
+        .toEqual(expect.arrayContaining([
+          expect.objectContaining({ superseded: true, supersededBy: retry, producer: failedSegment }),
+          expect.objectContaining({ superseded: true, supersededBy: retry, producer: failedSecondSegment }),
+        ]));
     } finally {
       restored.dispose();
     }
@@ -188,22 +195,30 @@ describe('renderer producer identity reconciliation', () => {
 
   it('keeps a standalone retry final as the only active row for its logical reply', () => {
     // risk: duplicate visible replies — a no-stream retry must not leave the failed attempt active beside its standalone final.
-    const chat = makeFixture();
+    const original = makeFixture();
     const failed = producer('reply-2', 1, 'stream-2a');
     const retry = producer('reply-2', 2, 'stream-2b', 0, 'run-fixture-2');
 
-    chat.dispatch('assistant_message', { kind: 'streaming', content: 'Partial attempt.', producer: failed });
-    chat.dispatch('assistant_message', {
-      type: 'reply_attempt_superseded', replyId: failed.replyId, producerId: failed, supersededBy: retry,
-    });
+    original.dispatch('assistant_message', { kind: 'streaming', content: 'Partial attempt.', producer: failed });
+    const restoredState = JSON.parse(JSON.stringify(original.controller.serialize()));
+    original.dispose();
+    fixture = undefined;
+
+    const chat = makeFixture(restoredState);
+    chat.dispatch('reply_attempt_superseded', { replyId: failed.replyId, producerId: failed, supersededBy: retry });
     chat.dispatch('assistant_message', {
       kind: 'text', standaloneReply: true, content: 'Recovered without streaming.', producer: retry,
     });
+    chat.dispatch('assistant_message', { kind: 'streaming', content: 'Late retired output.', producer: failed });
 
     expect(chat.activeReplies()).toHaveLength(1);
     expect(chat.activeReplies()[0]).toMatchObject({ kind: 'sulla', text: 'Recovered without streaming.', producer: retry });
-    expect(chat.controller.thread.value.messages).toHaveLength(1);
-    expect(chat.controller.thread.value.messages[0]).toMatchObject({ superseded: false, supersededBy: undefined, producer: retry });
+    expect(chat.controller.thread.value.messages).toHaveLength(2);
+    expect(chat.controller.thread.value.messages.find(message => message.producer?.attempt === 1))
+      .toMatchObject({ superseded: true, supersededBy: retry, producer: failed });
+    expect(chat.controller.thread.value.messages.find(message => message.producer?.attempt === 2))
+      .toMatchObject({ superseded: false, supersededBy: undefined, producer: retry, text: 'Recovered without streaming.' });
+    expect(chat.controller.thread.value.messages[1]?.producer).toEqual(retry);
   });
 
   it('retains the last partial as an active interim row when no attempt is superseded', () => {
@@ -244,6 +259,28 @@ describe('renderer producer identity reconciliation', () => {
     expect(chat.activeReplies()).toHaveLength(1);
     expect(chat.activeReplies()[0]).toMatchObject({ kind: 'sulla', text: 'Legacy response.' });
     expect(chat.activeReplies()[0]?.producer).toBeUndefined();
+    expect(chat.controller.thread.value.messages).toHaveLength(1);
+  });
+
+  it('reconciles a live final into a restored duplicate partial by logical reply identity', () => {
+    // risk: duplicate visible replies — a recovered partial and live final must remain one logical row.
+    const original = makeFixture();
+    const identity = producer('reply-restored', 1, 'stream-restored');
+    original.dispatch('assistant_message', { kind: 'streaming', content: 'Cached partial.', producer: identity });
+    const restoredState = JSON.parse(JSON.stringify(original.controller.serialize()));
+    const partial = restoredState.thread.messages[0];
+    partial.id = 'restored-partial-copy-a';
+    restoredState.thread.messages.push({ ...partial, id: 'restored-partial-copy-b', text: 'Another cached copy.' });
+    original.dispose();
+    fixture = undefined;
+
+    const chat = makeFixture(restoredState);
+    chat.dispatch('assistant_message', {
+      kind: 'text', standaloneReply: true, content: 'Live final after restore.', producer: identity,
+    });
+
+    expect(chat.activeReplies()).toHaveLength(1);
+    expect(chat.activeReplies()[0]).toMatchObject({ kind: 'sulla', text: 'Live final after restore.', producer: identity });
     expect(chat.controller.thread.value.messages).toHaveLength(1);
   });
 });

@@ -101,6 +101,8 @@ export interface ProducerAwareChatMessage extends ChatMessage {
   producer?: ProducerIdentity;
   superseded?: boolean;
   supersededBy?: ProducerIdentity;
+  /** Internal bridge when a renderer has restored a row absent from the live backend transcript. */
+  supersessionMarker?: boolean;
 }
 
 /**
@@ -185,6 +187,34 @@ class ProducerIdentityReconciler {
     return !!left && left.replyId === right.replyId && left.segment === right.segment;
   }
 
+  supersededAttempt(
+    messages: readonly ProducerAwareChatMessage[],
+    producer: ProducerIdentity,
+    agentId: string,
+    threadId: string,
+  ): ProducerAwareChatMessage | undefined {
+    return messages.find(message => message.channelId === agentId && message.threadId === threadId &&
+      message.superseded === true && this.sameAttempt(message.producer, producer));
+  }
+
+  messageId(agentId: string, threadId: string, producer: ProducerIdentity): string {
+    return `ws_streaming_${ encodeURIComponent(JSON.stringify([
+      agentId, threadId, producer.replyId, producer.runId, producer.attempt, producer.streamId, producer.segment,
+    ])) }`;
+  }
+
+  insertAtLogicalPosition(messages: ProducerAwareChatMessage[], message: ProducerAwareChatMessage): void {
+    const producer = message.producer;
+    if (!producer) {
+      messages.push(message);
+      return;
+    }
+    const lastRetiredIndex = messages.findLastIndex(candidate => candidate.channelId === message.channelId &&
+      candidate.threadId === message.threadId && candidate.superseded === true &&
+      this.sameReplySegment(candidate.producer, producer));
+    messages.splice(lastRetiredIndex < 0 ? messages.length : lastRetiredIndex + 1, 0, message);
+  }
+
   clearSupersededAttempt<T extends ProducerAwareChatMessage & { _completed?: boolean }>(
     message: T,
     replacement: ProducerIdentity,
@@ -210,13 +240,16 @@ class ProducerIdentityReconciler {
     agentId: string,
     threadId: string,
     event: ReplyAttemptSupersededEventPayload,
-  ): void {
+  ): number {
+    let updated = 0;
     for (const message of messages) {
       if (message.channelId !== agentId || message.threadId !== threadId || !this.sameAttempt(message.producer, event.producerId)) continue;
       message.superseded = true;
       message.supersededBy = event.supersededBy;
       (message as ProducerAwareChatMessage & { _completed?: boolean })._completed = true;
+      updated++;
     }
+    return updated;
   }
 
   private asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -417,14 +450,32 @@ function reconcileStreamSegments(segments: string[], final: string, oneStream: b
 
 function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage): void {
   const data = msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data) ? msg.data as Record<string, any> : null;
+  const creationTime = Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {};
   const producerIdentity = new ProducerIdentityReconciler();
   const supersededEvent = producerIdentity.readSupersededEvent(msg.type, data);
   if (supersededEvent) {
-    producerIdentity.applySupersession(ctx.messages, agentId, msgThreadId, supersededEvent);
+    const updated = producerIdentity.applySupersession(ctx.messages, agentId, msgThreadId, supersededEvent);
+    if (updated === 0) {
+      const identity = supersededEvent.producerId;
+      const marker: ProducerAwareChatMessage & { _completed?: boolean } = {
+        id: producerIdentity.messageId(agentId, msgThreadId, identity),
+        ...creationTime,
+        channelId: agentId,
+        threadId: msgThreadId,
+        role: 'assistant',
+        kind: 'streaming',
+        content: '',
+        producer: identity,
+        superseded: true,
+        supersededBy: supersededEvent.supersededBy,
+        supersessionMarker: true,
+        _completed: true,
+      };
+      producerIdentity.insertAtLogicalPosition(ctx.messages, marker);
+    }
     return;
   }
   if (data && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, data)) return;
-  const creationTime = Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {};
   const activity = msg.data as { kind?: string; role?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity']; metadata?: { source?: string } } | null;
   const inline = msg.data && typeof msg.data === 'object' ? (msg.data as any).inlineFileReference : undefined;
   if ((msg.data as any)?.kind === 'inline_file_reference') {
@@ -896,6 +947,34 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
 
   // ── Streaming: update in-place, but respect segment boundaries ──
   if (kind === 'streaming' && role === 'assistant') {
+    const retiredAttempt = producer
+      ? producerIdentity.supersededAttempt(ctx.messages, producer, agentId, msgThreadId) : undefined;
+    if (producer && retiredAttempt) {
+      const retiredIndex = ctx.messages.findLastIndex(message => message.channelId === agentId && message.threadId === msgThreadId &&
+        producerIdentity.sameIdentity(message.producer, producer));
+      const retiredMessage: ProducerAwareChatMessage & { _completed?: boolean } = {
+        ...(retiredIndex >= 0 ? ctx.messages[retiredIndex] : {} as ProducerAwareChatMessage),
+        id: retiredIndex >= 0 ? ctx.messages[retiredIndex].id : producerIdentity.messageId(agentId, msgThreadId, producer),
+        ...creationTime,
+        channelId: agentId,
+        threadId: msgThreadId,
+        role: 'assistant',
+        kind: 'streaming',
+        content: finalContent,
+        producer,
+        superseded: true,
+        supersededBy: retiredAttempt.supersededBy,
+        ...(replyStreamId ? { replyStreamId } : {}),
+        ...(replySegment !== undefined ? { replySegment } : {}),
+        ...(agentReporting ? { agentReporting } : {}),
+        ...(replyAttribution ? { replyAttribution } : {}),
+        ...referenceUpdate,
+        _completed: true,
+      };
+      if (retiredIndex >= 0) ctx.messages[retiredIndex] = retiredMessage;
+      else producerIdentity.insertAtLogicalPosition(ctx.messages, retiredMessage);
+      return;
+    }
     // Streaming chunks carry the FULL accumulated text-so-far, not deltas.
     // First preference: the producer's stable logical segment. A later attempt
     // with the same replyId + segment replaces that row in place; legacy events
@@ -906,7 +985,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     // split by boundaries, so it keeps the open-bubble rule below.)
     let existingIdx = producer
       ? ctx.messages.findLastIndex(m => m.role === 'assistant' && m.channelId === agentId &&
-        m.threadId === msgThreadId && producerIdentity.sameReplySegment(m.producer, producer))
+        m.threadId === msgThreadId && m.superseded !== true && producerIdentity.sameReplySegment(m.producer, producer))
       : replySegment === undefined ? -1 : ctx.messages.findLastIndex(m =>
         m.kind === 'streaming' && m.role === 'assistant' && m.channelId === agentId && m.threadId === msgThreadId &&
         m.replyStreamId === replyStreamId && m.replySegment === replySegment);
@@ -974,13 +1053,13 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       }
     }
     // A fresh view may first see a later chunk, so numbered segments derive
-    // their row ID from the producer's segment identity, not its first packet.
+    // their stable attempt/segment ID from producer identity, not the first packet.
     const id = producer
-      ? `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, producer.replyId, producer.segment])) }`
+      ? producerIdentity.messageId(agentId, msgThreadId, producer)
       : replySegment === undefined
         ? chatEventMessageId(ctx, agentId, msgThreadId, msg, 'streaming')
         : `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, replyStreamId, replySegment])) }`;
-    ctx.messages.push({
+    const message: ProducerAwareChatMessage = {
       id,
       ...creationTime,
       channelId: agentId,
@@ -995,7 +1074,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       ...(replySegment !== undefined ? { replySegment } : {}),
       ...(producer ? { producer } : {}),
       ...referenceUpdate,
-    });
+    };
+    producer ? producerIdentity.insertAtLogicalPosition(ctx.messages, message) : ctx.messages.push(message);
     return;
   }
 
@@ -1041,8 +1121,36 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   // Producer-bearing final events reconcile by stable logical segment identity. They never
   // use content similarity to attach one logical reply to another reply's stream.
   if (producerFinal && producer) {
+    const retiredAttempt = producerIdentity.supersededAttempt(ctx.messages, producer, agentId, msgThreadId);
+    if (retiredAttempt) {
+      const retiredIndex = ctx.messages.findLastIndex(message => message.channelId === agentId && message.threadId === msgThreadId &&
+        producerIdentity.sameIdentity(message.producer, producer));
+      const retiredMessage: ProducerAwareChatMessage & { _completed?: boolean } = {
+        ...(retiredIndex >= 0 ? ctx.messages[retiredIndex] : {} as ProducerAwareChatMessage),
+        id: retiredIndex >= 0 ? ctx.messages[retiredIndex].id : producerIdentity.messageId(agentId, msgThreadId, producer),
+        ...creationTime,
+        channelId: agentId,
+        threadId: msgThreadId,
+        role: 'assistant',
+        kind: kind ?? 'text',
+        content: finalContent,
+        producer,
+        superseded: true,
+        supersededBy: retiredAttempt.supersededBy,
+        ...(replyStreamId ? { replyStreamId } : {}),
+        ...(replySegment !== undefined ? { replySegment } : {}),
+        ...(agentReporting ? { agentReporting } : {}),
+        ...(decisionFollowUpId ? { decisionFollowUpId } : {}),
+        ...(replyAttribution ? { replyAttribution } : {}),
+        ...referenceUpdate,
+        _completed: true,
+      };
+      if (retiredIndex >= 0) ctx.messages[retiredIndex] = retiredMessage;
+      else producerIdentity.insertAtLogicalPosition(ctx.messages, retiredMessage);
+      return;
+    }
     const logicalIndex = ctx.messages.findLastIndex(message => message.role === 'assistant' && message.channelId === agentId &&
-      message.threadId === msgThreadId && producerIdentity.sameReplySegment(message.producer, producer));
+      message.threadId === msgThreadId && message.superseded !== true && producerIdentity.sameReplySegment(message.producer, producer));
     if (logicalIndex >= 0) {
       const existing = ctx.messages[logicalIndex] as ProducerAwareChatMessage & { _completed?: boolean };
       const prepared = producerIdentity.clearSupersededAttempt(existing, producer);
@@ -1141,9 +1249,15 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     }
   }
 
+  // A retired attempt can still send a late status/error event. It is audit-only
+  // and must never create a new visible row after its retry has started.
+  if (producer && producerIdentity.supersededAttempt(ctx.messages, producer, agentId, msgThreadId)) {
+    return;
+  }
+
   const message: ChatMessage = {
     id:        producer
-      ? `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, producer.replyId, producer.segment])) }`
+      ? producerIdentity.messageId(agentId, msgThreadId, producer)
       : chatEventMessageId(ctx, agentId, msgThreadId, msg),
     ...creationTime,
     channelId: agentId,
@@ -1183,7 +1297,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   console.log(`[MessageDispatcher] messages.push (structured ${ msg.type })`, {
     role: message.role, kind: message.kind, contentChars: message.content.length, content: message.content.slice(0, 120),
   });
-  ctx.messages.push(message);
+  producer ? producerIdentity.insertAtLogicalPosition(ctx.messages, message as ProducerAwareChatMessage) : ctx.messages.push(message);
 
   if (role === 'assistant') {
     ctx.registry.setLoading(agentId, false);

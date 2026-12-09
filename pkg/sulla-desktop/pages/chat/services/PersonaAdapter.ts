@@ -64,6 +64,7 @@ type ProducerAwareBackendMessage = BackendMessage & {
   producer?: ProducerIdentity;
   superseded?: boolean;
   supersededBy?: ProducerIdentity | undefined;
+  supersessionMarker?: boolean;
 };
 
 export class PersonaAdapter {
@@ -790,12 +791,12 @@ export class PersonaAdapter {
   private syncMessages(): void {
     this.reconcileOptimisticUserMessages();
     const backend = this.ci.messages.value;
-    const transcript = this.controller.thread.value.messages;
-    const indexById = new Map(transcript.map((message, index) => [message.id, index]));
+    let transcript = this.controller.thread.value.messages;
+    const indexById = new Map<string, number>();
     const indexByProducer = new Map<string, number>();
-    transcript.forEach((message, index) => {
-      if (message.producer) indexByProducer.set(this.producerKey(message.producer), index);
-    });
+    const indexByProducerAttempt = new Map<string, number>();
+    transcript.forEach((message, index) => indexById.set(message.id, index));
+    this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
     let supersessionSeen = false;
     const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
     for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
@@ -807,8 +808,11 @@ export class PersonaAdapter {
       if (!b?.id) continue;
       if (b.readinessCleared) {
         if (this.controller.messages.value.some(message => message.id === b.id)) {
+          const previousTranscript = transcript;
           this.controller.removeMessage(asMessageId(b.id));
           this.controller.persistThread();
+          transcript = this.controller.thread.value.messages;
+          this.remapTranscriptIndexes(previousTranscript, transcript, indexById, indexByProducer, indexByProducerAttempt);
         }
         this.seen.add(b.id);
         continue;
@@ -819,9 +823,23 @@ export class PersonaAdapter {
       this.lastRawSignature.set(b.id, rawSig);
 
       const producerMessage = b as ProducerAwareBackendMessage;
+      if (producerMessage.superseded !== true && producerMessage.producer &&
+        this.controller.isProducerAttemptSuperseded(producerMessage.producer)) {
+        // A late packet from an attempt retired before this renderer mounted is audit-only.
+        this.seen.add(b.id);
+        continue;
+      }
       if (producerMessage.superseded === true && producerMessage.producer && producerMessage.supersededBy) {
         this.controller.supersedeProducerAttempt(producerMessage.producer, producerMessage.supersededBy);
         supersessionSeen = true;
+        transcript = this.controller.thread.value.messages;
+        this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+        if (producerMessage.supersessionMarker === true) {
+          if (this.controller.isProducerAttemptSuperseded(producerMessage.producer)) {
+            this.seen.add(b.id);
+            continue;
+          }
+        }
       }
 
       const mapped = this.mapBackendMessage(b);
@@ -838,21 +856,36 @@ export class PersonaAdapter {
       // Producer rows use the stable logical key, even if a restored copy has
       // an older row id from before a provider retry changed its attempt id.
       const producerKey = mapped.producer ? this.producerKey(mapped.producer) : undefined;
-      const existingIndex = indexById.get(mapped.id) ?? (producerKey ? indexByProducer.get(producerKey) : undefined);
+      const producerAttemptKey = mapped.producer ? this.producerAttemptKey(mapped.producer) : undefined;
+      const byIdIndex = indexById.get(mapped.id);
+      const byIdMessage = byIdIndex === undefined ? undefined : transcript[byIdIndex];
+      const existingIndex = mapped.producer
+        ? (mapped.superseded === true
+          ? byIdIndex ?? (producerAttemptKey ? indexByProducerAttempt.get(producerAttemptKey) : undefined)
+          : (byIdMessage?.superseded === true ? undefined : byIdIndex) ?? (producerKey ? indexByProducer.get(producerKey) : undefined))
+        : byIdIndex;
       const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
       if (this.seen.has(b.id) || existing) {
         this.seen.add(b.id);
         const existingId = existing?.id ?? mapped.id;
         const update = this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped));
         this.controller.updateMessage(existingId, { ...update, id: existingId } as Partial<Message>, existingIndex);
-        if (existingIndex !== undefined) indexById.set(mapped.id, existingIndex);
-        if (producerKey && existingIndex !== undefined) indexByProducer.set(producerKey, existingIndex);
+        if (existingIndex !== undefined) {
+          transcript = this.controller.thread.value.messages;
+          this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+          indexById.set(mapped.id, existingIndex);
+        }
       } else {
         this.seen.add(b.id);
-        this.controller.appendMessage(mapped);
-        const index = this.controller.thread.value.messages.length - 1;
-        indexById.set(mapped.id, index);
-        if (producerKey) indexByProducer.set(producerKey, index);
+        const previousTranscript = transcript;
+        if (mapped.producer && mapped.superseded !== true) this.controller.appendMessageAtProducerPosition(mapped);
+        else this.controller.appendMessage(mapped);
+        transcript = this.controller.thread.value.messages;
+        this.remapTranscriptIndexes(previousTranscript, transcript, indexById, indexByProducer, indexByProducerAttempt);
+        const index = transcript.findIndex(message => message.id === mapped.id);
+        if (index >= 0) {
+          indexById.set(mapped.id, index);
+        }
       }
     }
     this.applyPendingA2aStatuses();
@@ -949,7 +982,7 @@ export class PersonaAdapter {
     const remoteA2aStopSignature = remoteA2aStop ? JSON.stringify([
       remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
     ]) : '';
-    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ JSON.stringify(producerMessage.producer ?? null) }|${ producerMessage.superseded === true }|${ JSON.stringify(producerMessage.supersededBy ?? null) }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
+    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ JSON.stringify(producerMessage.producer ?? null) }|${ producerMessage.superseded === true }|${ JSON.stringify(producerMessage.supersededBy ?? null) }|${ producerMessage.supersessionMarker === true }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
   }
 
   private producerFields(b: BackendMessage): { producer?: ProducerIdentity; superseded?: boolean; supersededBy?: ProducerIdentity | undefined } {
@@ -964,6 +997,41 @@ export class PersonaAdapter {
 
   private producerKey(producer: ProducerIdentity): string {
     return JSON.stringify([producer.replyId, producer.segment]);
+  }
+
+  private producerAttemptKey(producer: ProducerIdentity): string {
+    return JSON.stringify([producer.producerKind, producer.runId, producer.replyId, producer.attempt, producer.streamId, producer.segment]);
+  }
+
+  private indexProducerRows(
+    transcript: readonly Message[],
+    indexByProducer: Map<string, number>,
+    indexByProducerAttempt: Map<string, number>,
+  ): void {
+    indexByProducer.clear();
+    indexByProducerAttempt.clear();
+    transcript.forEach((message, index) => {
+      if (!message.producer) return;
+      indexByProducerAttempt.set(this.producerAttemptKey(message.producer), index);
+      if (message.superseded !== true) indexByProducer.set(this.producerKey(message.producer), index);
+    });
+  }
+
+  private remapTranscriptIndexes(
+    previousTranscript: readonly Message[],
+    transcript: readonly Message[],
+    indexById: Map<string, number>,
+    indexByProducer: Map<string, number>,
+    indexByProducerAttempt: Map<string, number>,
+  ): void {
+    const indexByMessageId = new Map(transcript.map((message, index) => [message.id, index]));
+    for (const [id, previousIndex] of indexById) {
+      const messageId = previousTranscript[previousIndex]?.id;
+      const index = messageId === undefined ? undefined : indexByMessageId.get(messageId);
+      if (index === undefined) indexById.delete(id);
+      else indexById.set(id, index);
+    }
+    this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
   }
 
   private syncRunState(running: boolean): void {

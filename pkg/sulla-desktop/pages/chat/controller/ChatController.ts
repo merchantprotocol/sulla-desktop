@@ -626,6 +626,29 @@ export class ChatController {
     this.bus.emit({ kind: 'messageAppended', threadId: this.thread.value.id, message: m });
   }
 
+  /** Insert a retry's active row beside its retired audit row, keeping the visible reply in place. */
+  appendMessageAtProducerPosition(message: Message): void {
+    const producer = message.producer;
+    if (!producer || producer.producerKind !== 'assistant_reply') {
+      this.appendMessage(message);
+      return;
+    }
+    const messages = this.thread.value.messages;
+    const retiredIndex = messages.findLastIndex(candidate => candidate.superseded === true &&
+      candidate.producer?.replyId === producer.replyId && candidate.producer.segment === producer.segment);
+    if (retiredIndex < 0) {
+      this.appendMessage(message);
+      return;
+    }
+
+    const stamped = this.stampAuthor(message);
+    const next = [...messages];
+    next.splice(retiredIndex + 1, 0, stamped);
+    const bounded = this.olderPagesLoaded ? next : new MessageWindow().trim(next);
+    this.thread.value = { ...this.thread.value, messages: bounded, updatedAt: Date.now() };
+    this.bus.emit({ kind: 'messageAppended', threadId: this.thread.value.id, message: stamped });
+  }
+
   /**
    * Record which agent and model produced a work block as it arrives, so the
    * label stays true after a later model switch. Only live arrivals are
@@ -695,9 +718,18 @@ export class ChatController {
     return updated;
   }
 
-  private sameProducerIdentity(left: ProducerIdentity | undefined, right: ProducerIdentity): boolean {
+  isProducerAttemptSuperseded(producerId: ProducerIdentity): boolean {
+    return this.thread.value.messages.some(message => message.superseded === true &&
+      this.sameProducerAttempt(message.producer, producerId));
+  }
+
+  private sameProducerAttempt(left: ProducerIdentity | undefined, right: ProducerIdentity): boolean {
     return !!left && left.producerKind === right.producerKind && left.runId === right.runId && left.replyId === right.replyId &&
-      left.attempt === right.attempt && left.streamId === right.streamId && left.segment === right.segment;
+      left.attempt === right.attempt && left.streamId === right.streamId;
+  }
+
+  private sameProducerIdentity(left: ProducerIdentity | undefined, right: ProducerIdentity): boolean {
+    return this.sameProducerAttempt(left, right) && left?.segment === right.segment;
   }
 
   /**
@@ -1376,7 +1408,11 @@ export class ChatController {
     const producer = message.producer;
     if (!producer || producer.producerKind !== 'assistant_reply' || typeof producer.replyId !== 'string' ||
       !producer.replyId || !Number.isInteger(producer.segment) || producer.segment < 0) return undefined;
-    return JSON.stringify([producer.replyId, producer.segment]);
+    if (message.superseded === true) {
+      if (!producer.runId || !Number.isInteger(producer.attempt) || !producer.streamId) return undefined;
+      return JSON.stringify(['superseded', producer.runId, producer.replyId, producer.attempt, producer.streamId, producer.segment]);
+    }
+    return JSON.stringify(['active', producer.replyId, producer.segment]);
   }
 
   private restoreArtifacts(state: ThreadState): { list: Artifact[]; activeId: ArtifactId | null } {
