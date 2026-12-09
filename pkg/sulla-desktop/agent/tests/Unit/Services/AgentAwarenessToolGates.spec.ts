@@ -76,11 +76,11 @@ describe('Sees other agents OFF is enforced where tools execute', () => {
     }
     expect(ran).toEqual([]);
 
-    for (const path of ['agents/report_progress', 'agents/return_result', 'agents/wait']) {
+    for (const path of ['agents/report_progress', 'agents/return_result', 'agents/wait', 'agents/check_agent_jobs', 'agents/send_job_message', 'agents/stop_agent_job']) {
       const allowed = await callCli(path, false);
       expect(allowed.status, path).toBe(200);
     }
-    expect(ran).toHaveLength(3);
+    expect(ran).toHaveLength(6);
 
     const aware = await callCli('agents/directory', true);
     expect(aware.status).toBe(200);
@@ -95,7 +95,7 @@ describe('Sees other agents OFF is enforced where tools execute', () => {
     expect(await executor.getToolPolicyBlockReason(workerState(false), 'spawn_agent')).toContain('not available to this agent');
     expect(await executor.getToolPolicyBlockReason(workerState(false), 'agents_directory')).toContain('not available to this agent');
     expect(await executor.getToolPolicyBlockReason(workerState(false), 'agents/answer_decision')).toContain('not available to this agent');
-    for (const name of ['report_progress', 'return_result', 'wait']) {
+    for (const name of ['report_progress', 'return_result', 'wait', 'check_agent_jobs', 'send_job_message', 'stop_agent_job']) {
       expect(await executor.getToolPolicyBlockReason(workerState(false), name)).toBeNull();
     }
     expect(await executor.getToolPolicyBlockReason(workerState(true), 'spawn_agent')).toBeNull();

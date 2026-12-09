@@ -4,14 +4,29 @@
 
 import { EventEmitter } from 'node:events';
 
-import { WebContentsView } from 'electron';
+import { clipboard, WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
+const loginStorage = vi.hoisted(() => ({
+  initialize: vi.fn(),
+  setFormValues: vi.fn(),
+  setAccountLabel: vi.fn(),
+  setConnectionStatus: vi.fn(),
+  getAccounts: vi.fn(),
+  getIntegrationValue: vi.fn(),
+}));
 const browserWindowCalls = vi.hoisted(() => ({ openUrlInApp: vi.fn() }));
+vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => loginStorage }));
 
+vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: (sender: { owner?: unknown }) => sender.owner ?? null }));
+vi.mock('@pkg/main/eventLoopLagMonitor', () => ({ eventLoopLagMonitor: { start: vi.fn() } }));
 vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }));
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
+vi.mock('@pkg/window', async(importOriginal) => ({
+  ...await importOriginal<typeof import('@pkg/window')>(),
+  openUrlInApp: browserWindowCalls.openUrlInApp,
+}));
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: () => '/tmp', quit: () => {}, isPackaged: false, dock: undefined };
@@ -20,10 +35,11 @@ vi.mock('electron', () => {
     app,
     BrowserWindow: { fromWebContents: () => null },
     WebContentsView: vi.fn(),
+    clipboard: { writeText: vi.fn() },
   };
 });
-vi.mock('@pkg/window', async(importOriginal) => ({ ...(await importOriginal<object>()), openUrlInApp: browserWindowCalls.openUrlInApp }));
 
+import { BrowserTabViewIpc } from '../main/startup/BrowserTabViewIpc';
 import { BrowserTabCdpIpc } from '../main/startup/BrowserTabCdpIpc';
 import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } from '../main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
@@ -34,11 +50,13 @@ import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
 import { WindowOverlayLayers } from './WindowOverlayLayers';
+import Logging from '@pkg/utils/logging';
 
 const ownerWindow = (id: number) => ({
   id,
   isDestroyed: () => false,
   once: vi.fn(),
+  setContentProtection: vi.fn(),
   contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
 });
 
@@ -162,6 +180,208 @@ describe('BrowserTabViewManager window ownership', () => {
     expect(manager.destroyView).toHaveBeenCalledWith('owned');
     expect(manager.destroyView).not.toHaveBeenCalledWith('handoff');
     expect(manager.focusedTabIds.has(owner.id)).toBe(false);
+  });
+
+  it('binds menu handoff to the checked source, frame and current tab', async() => {
+    const send = vi.fn();
+    const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send } };
+    const wc = Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      mainFrame: {},
+      setWindowOpenHandler: vi.fn(),
+      getURL: () => 'https://example.test/start',
+      executeJavaScript: vi.fn(async() => {}),
+      navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+    });
+    const view = { webContents: wc };
+    const manager = managerWith('source', view, owner);
+    manager.faviconUrls = new Map();
+    manager.failedUrls = new Map();
+    manager.attachListeners('source', view);
+    const arm = () => wc.emit('context-menu', {}, {
+      selectionText: 'native selection', linkURL: 'https://example.test/destination',
+    });
+    const invoke = async(data: object, senderFrame = wc.mainFrame) => {
+      wc.ipc.emit('browser-tab-view:bridge-event', { senderFrame }, { type: 'context-menu-action', data });
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    arm();
+    await invoke({ action: 'ai-explain-page', tabId: 'other-tab' });
+    expect(send).not.toHaveBeenCalled();
+
+    arm();
+    await invoke({ action: 'ai-explain-page' }, {});
+    expect(send).not.toHaveBeenCalled();
+    await invoke({ action: 'ai-ask', text: 'untrusted override', targetId: 'not-the-source' });
+    expect(send).toHaveBeenLastCalledWith('browser-context-menu:ai-action', {
+      action: 'ai-ask', tabId: 'source', text: 'native selection',
+    });
+    send.mockClear();
+
+    arm();
+    await invoke({ action: 'open-link-tab', url: 'https://example.test/destination' });
+    expect(send).toHaveBeenLastCalledWith('browser-context-menu:ai-action', {
+      action: 'open-link-tab', tabId: 'source', url: 'https://example.test/destination',
+    });
+    send.mockClear();
+
+    arm();
+    await invoke({ action: 'ai-screenshot' });
+    expect(send).toHaveBeenLastCalledWith('browser-context-menu:ai-action', {
+      action: 'ai-screenshot', tabId: 'source',
+    });
+  });
+
+  it('never logs the synthetic username, label or origin when saving or detecting a duplicate login', async() => {
+    const origin = 'https://synthetic-private-login.test';
+    const username = 'synthetic-private-username';
+    const label = 'synthetic-private-label';
+    const password = 'synthetic-password';
+    const manager = managerWith('login', {}, ownerWindow(47));
+    manager.pendingCredentials = new Map();
+    manager.loginVault = { available: () => true };
+    manager.pushSaveToastToPage = vi.fn();
+    loginStorage.getAccounts.mockResolvedValue([{ account_id: 'synthetic' }]);
+    const saved: Record<string, string> = { website_url: origin, username, password };
+    loginStorage.getIntegrationValue.mockImplementation(async(_type: string, property: string) => ({
+      value: saved[property],
+    }));
+    const log = vi.spyOn(Logging.sulla, 'log').mockImplementation(() => {});
+    try {
+      await manager.saveVaultCredential(origin, username, password, label);
+      await manager.setPendingCredentials('login', origin, username, password, label);
+
+      expect(loginStorage.setFormValues).toHaveBeenCalled();
+      expect(manager.pushSaveToastToPage).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(log.mock.calls)).not.toMatch(/synthetic-private/);
+    } finally {
+      manager.clearPendingCredentials('login');
+      log.mockRestore();
+    }
+  });
+
+  it('returns renderer text and screenshots for the active browser tab', async() => {
+    const owner = ownerWindow(48);
+    const wc = new EventEmitter();
+    const manager = managerWith('target', { webContents: wc }, owner);
+    const instance = vi.spyOn(BrowserTabViewManager, 'getInstance').mockReturnValue(manager);
+    manager.wakeView = vi.fn();
+    manager.executeJavaScript = vi.fn(async() => 'public text');
+    manager.agentScreenshots = { capturePane: vi.fn(async() => ({ base64: 'public-image' })) };
+    const handlers = new Map<string, (...args: any[]) => Promise<unknown>>();
+    const ctx = { ipc: { handle: (name: string, cb: (...args: any[]) => Promise<unknown>) => handlers.set(name, cb) } } as any;
+    try {
+      await new BrowserTabViewIpc().register(ctx);
+      await new BrowserTabCdpIpc().register(ctx);
+      const sender = { sender: { owner } };
+      const text = () => handlers.get('browser-tab-view:exec-js')!(sender, 'target', 'document.body.innerText');
+      const capture = () => handlers.get('browser-tab:capture-screenshot')!(sender, {}, 'target');
+      expect(await text()).toBe('public text');
+      expect(await capture()).toEqual({ base64: 'public-image' });
+
+      let finishText!: (text: string) => void;
+      let finishCapture!: (image: { base64: string }) => void;
+      manager.executeJavaScript.mockImplementationOnce(() => new Promise(resolve => { finishText = resolve; }));
+      manager.agentScreenshots.capturePane.mockImplementationOnce(() => new Promise(resolve => { finishCapture = resolve; }));
+      const pendingText = text();
+      const pendingCapture = capture();
+      await vi.waitFor(() => expect(finishCapture).toBeDefined());
+      finishText('synthetic-reflected-page-text');
+      finishCapture({ base64: 'synthetic-reflected-image' });
+
+      expect(await pendingText).toBe('synthetic-reflected-page-text');
+      expect(await pendingCapture).toEqual({ base64: 'synthetic-reflected-image' });
+      expect(manager.executeJavaScript).toHaveBeenCalledTimes(2);
+      expect(manager.agentScreenshots.capturePane).toHaveBeenCalledTimes(2);
+    } finally {
+      instance.mockRestore();
+    }
+  });
+
+  it('emits the complete page URL and title in renderer history', () => {
+    const send = vi.fn();
+    const owner = { ...ownerWindow(47), webContents: { isDestroyed: () => false, send } };
+    const webContents = Object.assign(new EventEmitter(), {
+      ipc: new EventEmitter(),
+      setWindowOpenHandler: vi.fn(),
+      getURL: vi.fn(() => 'https://example.test/login'),
+      getTitle: vi.fn(() => 'Sign in'),
+      isLoading: () => false,
+      navigationHistory: { canGoBack: () => true, canGoForward: () => false },
+    });
+    const view = { webContents };
+    const manager = managerWith('credential-history', view, owner);
+    manager.faviconUrls = new Map();
+    manager.failedUrls = new Map();
+    manager.attachListeners('credential-history', view);
+
+    webContents.emit('page-title-updated');
+    expect(send).toHaveBeenLastCalledWith('browser-tab-view:state-update', expect.objectContaining({
+      url: 'https://example.test/login', title: 'Sign in',
+    }));
+    send.mockClear();
+
+    const fullUrl = 'https://example.test/redirect?token=synthetic-history-marker#result';
+    const fullTitle = 'title: synthetic-history-marker';
+    webContents.getURL.mockReturnValue(fullUrl);
+    webContents.getTitle.mockReturnValue(fullTitle);
+    webContents.emit('did-navigate');
+    webContents.emit('page-title-updated');
+    webContents.emit('did-navigate-in-page');
+
+    expect(send).toHaveBeenCalledTimes(3);
+    for (const [channel, state] of send.mock.calls) {
+      expect(channel).toBe('browser-tab-view:state-update');
+      expect(state).toEqual({
+        tabId: 'credential-history', url: fullUrl, title: fullTitle,
+        canGoBack: true, canGoForward: false, isLoading: false,
+      });
+    }
+  });
+
+  it('keeps nested popup navigation and full page details available', () => {
+    const owner = ownerWindow(45);
+    const parentContents = new EventEmitter() as any;
+    parentContents.ipc = new EventEmitter();
+    parentContents.setWindowOpenHandler = vi.fn();
+    const parentView = { webContents: parentContents };
+    const manager = managerWith('credential-tab', parentView, owner);
+    (manager as any).attachListeners('credential-tab', parentView);
+
+    const popupFor = () => {
+      const webContents = new EventEmitter() as any;
+      webContents.setWindowOpenHandler = vi.fn();
+      const popup = {
+        webContents,
+        isDestroyed: () => false,
+        close: vi.fn(),
+        focus: vi.fn(),
+        show: vi.fn(),
+        setContentProtection: vi.fn(),
+        once: vi.fn(),
+      };
+      return popup as any;
+    };
+    const firstPopup = popupFor();
+    const secretUrl = 'https://id.example.test/oauth?token=synthetic-secret-marker';
+    const log = vi.spyOn(Logging.sulla, 'log');
+    try {
+      parentContents.emit('did-create-window', firstPopup, { url: secretUrl });
+      firstPopup.webContents.emit('console-message', { lineNumber: 9, level: 'error', message: 'synthetic-secret-marker' });
+
+      const nestedPopup = popupFor();
+      firstPopup.webContents.emit('did-create-window', nestedPopup, { url: secretUrl });
+      nestedPopup.webContents.emit('console-message', { lineNumber: 10, level: 'error', message: 'nested synthetic-secret-marker' });
+
+      expect(firstPopup.setContentProtection).not.toHaveBeenCalled();
+      expect(nestedPopup.setContentProtection).not.toHaveBeenCalled();
+      expect(JSON.stringify(log.mock.calls)).toContain(secretUrl);
+      expect(JSON.stringify(log.mock.calls)).toContain('synthetic-secret-marker');
+      expect(JSON.stringify(log.mock.calls)).toContain('nested synthetic-secret-marker');
+    } finally {
+      log.mockRestore();
+    }
   });
 });
 
@@ -363,7 +583,7 @@ class CaptureEdge extends EventEmitter {
     debugger: this, isDestroyed: () => this.destroyed, isCrashed: () => this.crashed,
     isLoadingMainFrame: () => false, getURL: () => this.live ? 'about:blank' : '', getOSProcessId: () => 42,
     executeJavaScript: this.executeJavaScript,
-    on: this.on.bind(this),
+    on: this.on.bind(this), once: this.once.bind(this), removeListener: this.removeListener.bind(this),
     getBackgroundThrottling: () => this.throttled,
     setBackgroundThrottling: vi.fn((enabled: boolean) => { this.throttled = enabled }),
     enableDeviceEmulation: vi.fn((params: { viewSize: typeof laptop }) => { this.requireWidget(); this.emulated = params.viewSize }),

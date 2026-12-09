@@ -22,12 +22,12 @@ const sessionPorts = vi.hoisted(() => {
       }
       return { snapshot: { sessionId: session.sessionId, status: 'loading' }, assetId };
     }),
-    bridgeForCaller: vi.fn(async(caller: any, assetId?: string) => {
-      const match = [...sessions.entries()].find(([key, session]) => key.startsWith(`${ caller.key }|`) && (!assetId || session.assetId === assetId));
-      return match ? { bridge, sessionId: match[1].sessionId, assetId: match[1].assetId } : { error: 'No inline browser session is available to this caller.' };
+    bridgeForAgent: vi.fn(async(assetId?: string) => {
+      const match = [...sessions.values()].find(session => !assetId || session.assetId === assetId || session.sessionId === assetId);
+      return match ? { bridge, sessionId: match.sessionId, assetId: match.assetId } : { error: 'No inline browser session is available.' };
     }),
     runAction: vi.fn(async(_sessionId: string, _action: string, operation: () => Promise<unknown>) => operation()),
-    closeForCaller: vi.fn(async() => ({ closed: true, response: 'Closed browser session.' })),
+    closeForAgent: vi.fn(async() => ({ closed: true, response: 'Closed browser session.' })),
     needsHuman: vi.fn(async() => ({ success: true, message: 'Human task saved.' })),
   };
 });
@@ -55,7 +55,7 @@ describe('agent browser tools use inline sessions without tab activation', () =>
   beforeEach(() => {
     sessionPorts.sessions.clear();
     sessionPorts.openOrNavigate.mockClear();
-    sessionPorts.bridgeForCaller.mockClear();
+    sessionPorts.bridgeForAgent.mockClear();
     sessionPorts.runAction.mockClear();
     sessionPorts.bridge.click.mockClear();
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);

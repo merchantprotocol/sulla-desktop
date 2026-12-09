@@ -30,6 +30,7 @@ export interface AgentJobFailureRecord {
   status: AgentJobTask['status'];
   jobStatus: AgentJob['status'];
   reason: AgentJobFailureReason;
+  errorClass?: string;
   stoppedBy: string | null;
   error: string;
   stack?: string;
@@ -84,7 +85,8 @@ export class AgentJobFailureLogger implements AgentJobFailureObserver {
   strandedRecordFor(job: AgentJob, task: AgentJobTask, taskIndex: number): AgentJobFailureRecord {
     const message = job.error || 'job failed while the task was still live';
     const reason = this.classify('error', message, null);
-    return this.build(job, task, taskIndex, message, reason === 'error' ? 'recovery_exhausted' : reason, null);
+    return this.build(job, task, taskIndex, message, reason === 'error' ? 'recovery_exhausted' : reason, null,
+      task.completion?.errorClass ?? job.results[taskIndex]?.errorClass);
   }
 
   /** Builds the log record, or undefined when this transition is not a failure. */
@@ -98,11 +100,12 @@ export class AgentJobFailureLogger implements AgentJobFailureObserver {
     const message = task.status === 'stopped'
       ? task.stopReason ?? job.stopReason ?? 'stopped without a recorded reason'
       : task.completion?.output || job.results[taskIndex]?.output || task.summary || job.error || 'task failed without a recorded error';
-    return this.build(job, task, taskIndex, message, this.classify(task.status, message, system), system);
+    return this.build(job, task, taskIndex, message, this.classify(task.status, message, system), system,
+      task.completion?.errorClass ?? job.results[taskIndex]?.errorClass);
   }
 
   private build(job: AgentJob, task: AgentJobTask, taskIndex: number, message: string, reason: AgentJobFailureReason,
-    system: string | null): AgentJobFailureRecord {
+    system: string | null, errorClass?: string): AgentJobFailureRecord {
     const { error, stack } = this.splitStack(this.redact(message));
     const finishedAt = task.finishedAt ?? job.finishedAt ?? null;
     const startedAt = task.startedAt ?? job.createdAt;
@@ -110,7 +113,7 @@ export class AgentJobFailureLogger implements AgentJobFailureObserver {
       jobId: job.jobId, taskIndex, agentId: task.agentId, label: task.label,
       parentJobId: job.parentJobId ?? null, threadId: task.threadId ?? null, parentThreadId: job.parentThreadId ?? null,
       runLocation: task.runLocation ?? null, provider: task.provider ?? null, model: task.model ?? null,
-      status: task.status, jobStatus: job.status, reason, stoppedBy: system,
+      status: task.status, jobStatus: job.status, reason, ...(errorClass ? { errorClass } : {}), stoppedBy: system,
       error, ...(stack ? { stack } : {}),
       elapsedMs: finishedAt !== null && Number.isFinite(startedAt) ? Math.max(0, finishedAt - startedAt) : null,
     };

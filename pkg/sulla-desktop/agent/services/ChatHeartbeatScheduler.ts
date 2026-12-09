@@ -51,12 +51,14 @@ export interface ChatHeartbeatRuntime extends ChatHeartbeatRegistration {
 
 export interface ChatHeartbeatJobTarget { jobId: string; taskIndex: number; }
 export interface ChatHeartbeatJobSnapshot extends ChatHeartbeatJobTarget {
-  threadId: string; channel: string; config: ChatHeartbeatConfig; startedAt: number; expiresAt: number;
+  threadId: string; channel: string; config: ChatHeartbeatConfig; startedAt: number; expiresAt: number | null;
 }
 export type ChatHeartbeatDeliveryResult = boolean | { delivered: boolean; terminal?: boolean; skipped?: boolean; queued?: boolean };
 /** `final` marks the auto-off beat, which must be queued rather than dropped when its job task is busy. */
 export interface ChatHeartbeatDeliveryOptions {
   final?: boolean;
+  /** Routing hint only; a busy thread does not make the due heartbeat ineligible. */
+  busy?: boolean;
   canDispatch?: () => boolean;
   readinessSignal?: AbortSignal;
   actor?: ChatHeartbeatStatus['actor'];
@@ -79,6 +81,7 @@ export interface ChatHeartbeatSchedulerDeps {
 }
 
 export class ChatHeartbeatScheduler {
+  private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
   private readonly runtimes = new Map<string, ChatHeartbeatRuntime>();
   private readonly expiry: ChatHeartbeatExpiryService;
   private readonly watchdog: ChatHeartbeatBusyWatchdog;
@@ -134,12 +137,11 @@ export class ChatHeartbeatScheduler {
     runtime.onStatus = input.onStatus ?? runtime.onStatus;
     runtime.onBeat = input.onBeat ?? runtime.onBeat;
     runtime.onConfig = input.onConfig ?? runtime.onConfig;
-    const requested = this.runtimeFactory.boundConfig(existing && existing.config.intervalMinutes !== null
-      ? existing.config
-      : normalizeChatHeartbeatConfig(input.config), this.expiry.targetFor(runtime));
-    // A restored registration keeps its original deadline; one that already passed comes up off.
+    const requested = existing && existing.config.intervalMinutes !== null
+      ? existing.config : normalizeChatHeartbeatConfig(input.config);
+    // A restored registration keeps its explicit deadline; one that already passed comes up off.
     const { startedAt, expiresAt } = this.expiry.resolveWindow(requested, existing);
-    runtime.config = { ...requested, intervalMinutes: expiresAt === null ? null : requested.intervalMinutes, startedAt, expiresAt };
+    runtime.config = { ...requested, intervalMinutes: startedAt === null ? null : requested.intervalMinutes, startedAt, expiresAt };
     runtime.startedAt = startedAt;
     runtime.expiresAt = expiresAt;
     runtime.paused = false;
@@ -213,10 +215,9 @@ export class ChatHeartbeatScheduler {
     if (runtime.expiryTimer) this.clearTimer(runtime.expiryTimer);
     runtime.expiryTimer = null;
     // Setting a heartbeat always opens a fresh window; only register() restores an old one.
-    const fresh = { ...this.runtimeFactory.boundConfig(normalizeChatHeartbeatConfig(config), this.expiry.targetFor(runtime)),
-      startedAt: null, expiresAt: null };
+    const fresh = { ...normalizeChatHeartbeatConfig(config), startedAt: null };
     const window = this.expiry.resolveWindow(fresh);
-    runtime.config = { ...fresh, ...window };
+    runtime.config = { ...fresh, intervalMinutes: window.startedAt === null ? null : fresh.intervalMinutes, ...window };
     runtime.startedAt = window.startedAt;
     runtime.expiresAt = window.expiresAt;
     this.deps.setActive?.(threadId, runtime.config.intervalMinutes !== null);
@@ -253,7 +254,7 @@ export class ChatHeartbeatScheduler {
 
   activationNotice(threadId: string): string | null {
     const runtime = this.runtimes.get(threadId);
-    if (!runtime?.config.intervalMinutes || runtime.startedAt === null || runtime.expiresAt === null) return null;
+    if (!runtime?.config.intervalMinutes || runtime.startedAt === null) return null;
     return this.expiry.activationNotice(runtime);
   }
 
@@ -261,7 +262,7 @@ export class ChatHeartbeatScheduler {
   jobHeartbeatRecord(threadId: string): ChatHeartbeatJobSnapshot | null {
     const runtime = this.runtimes.get(threadId);
     const target = this.jobTarget(threadId);
-    if (!runtime || !target || runtime.config.intervalMinutes === null || runtime.startedAt === null || runtime.expiresAt === null) return null;
+    if (!runtime || !target || runtime.config.intervalMinutes === null || runtime.startedAt === null) return null;
     return {
       ...target, threadId: runtime.threadId, channel: runtime.channel, config: { ...runtime.config },
       startedAt: runtime.startedAt, expiresAt: runtime.expiresAt,
@@ -301,14 +302,27 @@ export class ChatHeartbeatScheduler {
       return;
     }
     const delay = delayMs ?? runtime.config.intervalMinutes * 60_000;
-    runtime.nextAt = runtime.pending ? null : this.now() + delay;
-    runtime.timer = this.setTimer(() => {
+    const dueAt = this.now() + delay;
+    runtime.nextAt = runtime.pending ? null : dueAt;
+    this.arm(runtime, dueAt);
+  }
+
+  private arm(runtime: ChatHeartbeatRuntime, dueAt: number): void {
+    const remaining = Math.max(0, dueAt - this.now());
+    const delay = Math.min(remaining, ChatHeartbeatScheduler.MAX_TIMER_DELAY_MS);
+    const timer = this.setTimer(() => {
+      if (runtime.timer !== timer) return;
+      if (dueAt > this.now()) {
+        this.arm(runtime, dueAt);
+        return;
+      }
       runtime.timer = null;
       runtime.nextAt = null;
       if (!this.isCurrent(runtime)) return;
       this.attempt(runtime).catch(() => undefined);
     }, delay);
-    runtime.timer.unref?.();
+    runtime.timer = timer;
+    timer.unref?.();
   }
 
   private clearRuntimeTimers(runtime: ChatHeartbeatRuntime): void {

@@ -812,7 +812,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const roles = messages.map(m => m.role).join(',');
       throw new Error(`Codex got no extractable prompt from ${ messages.length } messages (roles=${ roles })`);
     }
-    const basePrompt = await prepareWorkerTurnPrompt(options.state, extractedPrompt);
+    const preparedWorkerPrompt = await prepareWorkerTurnPrompt(options.state, extractedPrompt);
+    const basePrompt = preparedWorkerPrompt.prompt;
 
     const { prefix: contextPrefix, stableHash } = await this.buildUserMessageContextPrefix(options.state, {
       convId,
@@ -952,6 +953,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // Feed the prompt through stdin instead of the command line. Guard
       // against EPIPE in case codex exits before we finish.
       proc.stdin.on('error', () => { /* EPIPE — codex already gone, non-fatal */ });
+      const resumeSteerMessages: ChatMessage[] = [];
       try {
         proc.stdin.write(prompt);
         transcriptRecorder.recordPrompt(prompt, prompt, systemInstructions);
@@ -959,8 +961,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         if (existingSession) {
           for (let index = messages.length - 1; index >= 0 && messages[index].role === 'user'; index--) {
             const message = messages[index] as any;
-            if (message.metadata?.steerPending === true && Array.isArray(message.metadata.parentInputWait)) {
-              markSteerDelivered(message, 'codex_resume');
+            if (message.metadata?.steerPending === true
+                && (Array.isArray(message.metadata.parentInputWait) || typeof message.metadata.jobMessageId === 'string')) {
+              resumeSteerMessages.push(message);
             }
           }
         }
@@ -1261,7 +1264,17 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             maybeInterruptForSteer();
             return;
           }
-          if (parsed.type === 'turn.started') callbacks.onModelRequestStart?.();
+          if (parsed.type === 'turn.started') {
+            callbacks.onModelRequestStart?.();
+            void preparedWorkerPrompt.acknowledge().catch(error =>
+              log.warn(`[CodexService] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
+            // A Codex resume prompt can contain a steer that arrived after the
+            // graph's original snapshot. Do not acknowledge it merely because
+            // stdin accepted bytes; wait until the resumed model call starts.
+            for (const message of resumeSteerMessages) {
+              if (message.metadata?.steerPending === true) markSteerDelivered(message, 'codex_resume');
+            }
+          }
           if (parsed.type === 'item.started' || parsed.type === 'item.completed') {
             const item = parsed.item ?? {};
             if (!firstContentAt && parsed.type === 'item.started') firstContentAt = Date.now();

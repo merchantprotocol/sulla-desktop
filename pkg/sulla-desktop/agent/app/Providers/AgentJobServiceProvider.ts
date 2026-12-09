@@ -102,6 +102,7 @@ export class AgentJobServiceProvider {
     const stops = new JobStopService(this.states, this.runtime, clock, taskLocator);
     const messages: JobWrapUpMessageSender = { send: async(input) => { const { sendJobMessage } = await import('../../tools/agents/send_job_message'); return sendJobMessage(input); } };
     this.wrapUp = new JobWrapUpService(stops, messages);
+    this.messaging.onMessagesDelivered((ids, threadId) => this.wrapUp.messagesConsumed(ids, threadId));
     this.service = new AgentJobService(this.jobs, this.runtime, recovery, clock, new JobIdGenerator(clock), taskLocator, this.states, stops, this.wrapUp);
     this.completionAcknowledgements = new CompletionAcknowledgementService(this.service, strandedEpisodes, completionInboxStore);
     this.delivery = new JobCompletionDelivery(this.service);
