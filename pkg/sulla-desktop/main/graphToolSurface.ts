@@ -48,7 +48,7 @@ export type ToolResolver = (name: string) => Promise<ToolWorker>;
 
 export interface GraphToolExecutionOptions {
   state:             BaseThreadState;
-  /** Present only for container runtimes; in-VM sessions run with the bound state alone. */
+  /** Existing container session context; in-VM website tools receive a scoped graph context. */
   executionContext?: ToolExecutionContext;
   resolveClerkCaller(name: string, signal: AbortSignal): Promise<ClerkCaller>;
   executionTarget(name: string): ToolExecutionTarget | undefined;
@@ -97,12 +97,14 @@ export function buildGraphToolHandler(
       const worker = await getTool(tool);
       let result;
       if (execution) {
+        const graphSignal = execution.state.metadata.options?.abort?.signal;
+        const signal = graphSignal ? AbortSignal.any([graphSignal, extra.signal]) : extra.signal;
         if (worker.metadata?.category === 'clerk') {
           if (!worker.bindClerkCaller || worker.name !== tool) throw new Error('Clerk worker cannot verify its caller.');
-          const graphSignal = execution.state.metadata.options?.abort?.signal;
-          const signal = graphSignal ? AbortSignal.any([graphSignal, extra.signal]) : extra.signal;
           worker.bindClerkCaller(await execution.resolveClerkCaller(tool, signal));
-        } else if (execution.executionContext) worker.executionContext = execution.executionContext;
+        } else {
+          worker.executionContext = execution.executionContext;
+        }
         chatTransport.attach(worker, execution.state);
         const runtime = execution.executionContext
           ? containerRuntimeForExecution(execution.executionContext, execution.executionTarget(tool))

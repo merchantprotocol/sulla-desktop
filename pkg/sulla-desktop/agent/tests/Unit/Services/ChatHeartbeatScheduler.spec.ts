@@ -7,14 +7,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatHeartbeatScheduler } from '../../../services/ChatHeartbeatScheduler';
 import { ChatHeartbeatDeliveryService } from '../../../services/ChatHeartbeatDeliveryService';
 import { HeartbeatNoticeBuilder } from '../../../services/HeartbeatNoticeBuilder';
+import { NodeTimeoutHarness } from '../../Support/NodeTimeoutHarness';
 
 const MINUTE = 60_000;
 const SIX_HOURS_MS = 6 * 60 * 60_000;
 const START = Date.UTC(2026, 10, 24, 20, 0, 0);
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 function schedulerHarness(
   hasPendingWait?: (target: { jobId: string; taskIndex: number }) => Promise<boolean>,
   deliver: any = vi.fn(async() => true),
+  timers?: NodeTimeoutHarness,
 ) {
   const beats: any[] = [];
   const configs: any[] = [];
@@ -24,6 +27,8 @@ function schedulerHarness(
     now:         () => Date.now(), // Injected clock; Vitest advances it with the timers.
     isGraphBusy: () => false,
     deliver,
+    setTimer: timers?.setTimer,
+    clearTimer: timers?.clearTimer,
     noticeBuilder: new HeartbeatNoticeBuilder('America/Los_Angeles'),
     hasPendingWait,
     jobHeartbeatChanged,
@@ -43,7 +48,7 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
   afterEach(() => { vi.useRealTimers() });
 
   it('appends a system notice to each delivered beat without changing the caller message', async() => {
-    // risk: a heartbeat without the system off-switch/expiry notice can run forever.
+    // risk: a heartbeat's notice misstates whether its schedule ends automatically.
     const { scheduler, deliver, beats } = schedulerHarness();
     scheduler.register({
       threadId: 'chat-1', channel: 'sulla-desktop', config: { intervalMinutes: 2, message: 'Check my open work.' },
@@ -55,8 +60,8 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     const delivered = String(deliver.mock.calls[0]?.[2]);
     expect(delivered).toContain('Check my open work.\n\n--- HEARTBEAT NOTICE ---');
     expect(delivered).toContain('Heartbeat notice: This message was sent automatically by your heartbeat');
-    expect(delivered).toContain('It fires every 2 minutes; it was set at Nov 24, 2026, 12:00 PM PST by the human');
-    expect(delivered).toContain('switches itself off at Nov 24, 2026, 6:00 PM PST');
+    expect(delivered).toContain('It fires every 2 minutes; it was set at Nov 24, 2026, 12:00 PM PST by the human and has no automatic off time');
+    expect(delivered).not.toContain('switches itself off at');
     expect(delivered).toContain('sulla chat/set_heartbeat \'{"intervalMinutes":0}\'');
     expect(scheduler.status('chat-1')?.message).toBe('Check my open work.');
     expect(beats[0]?.message).toBe(delivered);
@@ -91,7 +96,7 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
   });
 
   it('preserves a restored deadline and starts off without a beat when it has passed', async() => {
-    // risk: renderer or process restarts silently restart the six-hour expiration window.
+    // risk: a caller-supplied expired deadline is silently extended during restore.
     const { scheduler, deliver } = schedulerHarness();
     scheduler.register({
       threadId: 'expired-restore', channel: 'sulla-desktop',
@@ -126,31 +131,28 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     expect(deliver).toHaveBeenCalledTimes(2);
   });
 
-  it('turns itself off after six hours, delivers one final notice, then stops beating', async() => {
-    // risk: forgotten heartbeat timers waste tokens indefinitely or repeatedly claim to have auto-stopped.
+  it('stays enabled after six hours when no explicit expiry was supplied', async() => {
+    // risk: a hidden automatic cutoff interrupts open work despite the heartbeat staying enabled.
     const { scheduler, deliver, beats, configs, statuses } = schedulerHarness();
     scheduler.register({
-      threadId: 'chat-expire', channel: 'sulla-desktop', config: { intervalMinutes: 60, message: 'Review the task.' },
+      threadId: 'chat-expire', channel: 'sulla-desktop', config: { intervalMinutes: 360, message: 'Review the task.' },
       onBeat: beat => beats.push(beat), onConfig: config => configs.push(config), onStatus: status => statuses.push(status),
     });
 
     await vi.advanceTimersByTimeAsync(SIX_HOURS_MS);
 
-    expect(scheduler.status('chat-expire')).toMatchObject({ enabled: false, intervalMinutes: null, startedAt: null, expiresAt: null });
-    expect(configs.at(-1)).toMatchObject({ intervalMinutes: null, message: 'Review the task.' });
-    const finalBeats = beats.filter(beat => beat.autoOff);
-    expect(finalBeats).toHaveLength(1);
-    expect(finalBeats[0].message).toContain('--- HEARTBEAT NOTICE ---');
-    expect(finalBeats[0].message).toContain('System: your heartbeat was switched off automatically after 6 hours.');
-    // Registered from the composer (no setBy), so the human owns the decision to restart it.
-    expect(finalBeats[0].message).toContain('The human set this heartbeat. Leave it off unless they ask you to turn it back on.');
-    expect(statuses.at(-1)?.enabled).toBe(false);
-    const deliveredAtOff = deliver.mock.calls.length;
+    expect(scheduler.status('chat-expire')).toMatchObject({ enabled: true, intervalMinutes: 360, startedAt: START, expiresAt: null });
+    expect(configs).toHaveLength(1);
+    expect(configs[0]).toMatchObject({ intervalMinutes: 360, expiresAt: null });
+    expect(beats.filter(beat => beat.autoOff)).toHaveLength(0);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(statuses.at(-1)?.enabled).toBe(true);
 
     await vi.advanceTimersByTimeAsync(2 * SIX_HOURS_MS);
 
-    expect(deliver).toHaveBeenCalledTimes(deliveredAtOff);
-    expect(beats.filter(beat => beat.autoOff)).toHaveLength(1);
+    expect(scheduler.status('chat-expire')?.enabled).toBe(true);
+    expect(beats.filter(beat => beat.autoOff)).toHaveLength(0);
+    expect(deliver).toHaveBeenCalledTimes(3);
   });
 
   it('holds the chat auto-off notice while busy, then delivers once without aborting the live run', async() => {
@@ -176,7 +178,7 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     });
     scheduler.register({
       threadId: 'chat-expire-busy', channel: 'sulla-desktop',
-      config: { intervalMinutes: 1440, message: 'Finish the task.' },
+      config: { intervalMinutes: 1440, message: 'Finish the task.', expiresAt: START + SIX_HOURS_MS },
       onBeat: beat => beats.push(beat),
     });
 
@@ -206,7 +208,7 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     const { scheduler, beats } = schedulerHarness(undefined, deliver);
     scheduler.register({
       threadId: 'chat-expire-retry', channel: 'sulla-desktop',
-      config: { intervalMinutes: 1440, message: 'Continue.' },
+      config: { intervalMinutes: 1440, message: 'Continue.', expiresAt: START + SIX_HOURS_MS },
       onBeat: beat => beats.push(beat),
     });
 
@@ -220,24 +222,20 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     expect(deliver).toHaveBeenCalledTimes(2);
   });
 
-  it('re-setting an active heartbeat starts a fresh six-hour window', async() => {
-    // risk: repeated setup cannot extend a long-running task's intended heartbeat window.
+  it('re-setting an active heartbeat leaves it open-ended without a new explicit expiry', async() => {
+    // risk: setup silently reintroduces the removed automatic expiry.
     const { scheduler, beats } = schedulerHarness();
     scheduler.register({ threadId: 'chat-reset', channel: 'sulla-desktop', config: { intervalMinutes: 60, message: 'Check.' }, onBeat: beat => beats.push(beat) });
 
     await vi.advanceTimersByTimeAsync(5 * 60 * MINUTE);
     const resetAt = Date.now();
     scheduler.configure('chat-reset', { intervalMinutes: 60, message: 'Check again.' });
-    expect(scheduler.status('chat-reset')?.expiresAt).toBe(resetAt + SIX_HOURS_MS);
+    expect(scheduler.status('chat-reset')).toMatchObject({ enabled: true, expiresAt: null, startedAt: resetAt });
 
-    await vi.advanceTimersByTimeAsync(60 * MINUTE);
+    await vi.advanceTimersByTimeAsync(SIX_HOURS_MS);
+    expect(scheduler.status('chat-reset')?.enabled).toBe(true);
+    expect(scheduler.status('chat-reset')?.expiresAt).toBeNull();
     expect(beats.filter(beat => beat.autoOff)).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(5 * 60 * MINUTE - 1);
-    expect(beats.filter(beat => beat.autoOff)).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(Date.now()).toBe(resetAt + SIX_HOURS_MS);
-    expect(scheduler.status('chat-reset')?.enabled).toBe(false);
-    expect(beats.filter(beat => beat.autoOff)).toHaveLength(1);
   });
 
   it('cancels every timer when a delegated job task settles', async() => {
@@ -319,8 +317,8 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     expect(statuses).toHaveLength(seenByClosedTab);
   });
 
-  it('keeps the job binding and the original deadline when a tab registers the thread again', async() => {
-    // risk: a tab re-attach turns a job heartbeat into a chat heartbeat, or grants it a fresh six hours.
+  it('keeps the job binding and open-ended state when a tab registers the thread again', async() => {
+    // risk: a tab re-attach turns a job heartbeat into a chat heartbeat or reintroduces automatic expiry.
     const { scheduler, deliver } = schedulerHarness();
     scheduler.register({
       threadId: 'reattach', channel: 'sulla-desktop', jobId: 'reattach-job', taskIndex: 2,
@@ -339,33 +337,33 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     expect(scheduler.jobTarget('reattach')).toEqual({ jobId: 'reattach-job', taskIndex: 2 });
     expect(scheduler.status('reattach')).toMatchObject({
       intervalMinutes: 10, message: 'Keep working.', setBy: 'agent',
-      startedAt: original.startedAt, expiresAt: original.expiresAt,
+      startedAt: original.startedAt, expiresAt: null,
     });
     await vi.advanceTimersByTimeAsync(3 * 60 * MINUTE);
-    expect(scheduler.status('reattach')?.enabled).toBe(false);
+    expect(scheduler.status('reattach')?.enabled).toBe(true);
     expect(deliver.mock.calls.length).toBeGreaterThan(beatsBefore);
-    expect(deliver.mock.calls.at(-1)?.[5]).toEqual({ final: true });
+    expect(deliver.mock.calls.at(-1)?.[5]).not.toEqual({ final: true });
   });
 
-  it('enforces the five-minute minimum on any job-bound heartbeat, however it was set', async() => {
-    // risk: a composer-set one-minute heartbeat on a delegated job wakes a whole agent turn every minute.
+  it('honors one-minute intervals on any job-bound heartbeat, however it was set', async() => {
+    // risk: the removed delegated interval floor prevents the configured heartbeat from firing.
     const { scheduler } = schedulerHarness();
     scheduler.register({
       threadId: 'min-job', channel: 'sulla-desktop', jobId: 'min-job-id', taskIndex: 0,
       config: { intervalMinutes: 1, message: 'Check.' },
     });
-    expect(scheduler.status('min-job')?.intervalMinutes).toBe(5);
-    expect(scheduler.configure('min-job', { intervalMinutes: 2, message: 'Check.' })?.intervalMinutes).toBe(5);
+    expect(scheduler.status('min-job')?.intervalMinutes).toBe(1);
+    expect(scheduler.configure('min-job', { intervalMinutes: 1, message: 'Check.' })?.intervalMinutes).toBe(1);
     expect(scheduler.configure('min-job', { intervalMinutes: 30, message: 'Check.' })?.intervalMinutes).toBe(30);
 
     scheduler.register({ threadId: 'min-chat', channel: 'sulla-desktop', config: { intervalMinutes: 1, message: 'Check.' } });
     expect(scheduler.status('min-chat')?.intervalMinutes).toBe(1);
     scheduler.bindJob('min-chat', { jobId: 'late-bound', taskIndex: 0 });
-    expect(scheduler.configure('min-chat', { intervalMinutes: 1, message: 'Check.' })?.intervalMinutes).toBe(5);
+    expect(scheduler.configure('min-chat', { intervalMinutes: 1, message: 'Check.' })?.intervalMinutes).toBe(1);
   });
 
-  it('reports a job heartbeat change when it is set and again the moment it auto-expires', async() => {
-    // risk: an expired heartbeat's durable record survives and is restored by the next restart.
+  it('keeps a job heartbeat record after six hours when no explicit expiry was supplied', async() => {
+    // risk: a hidden cutoff drops durable heartbeat state while the delegated task is still active.
     const { scheduler, deliver, jobHeartbeatChanged } = schedulerHarness();
     scheduler.register({
       threadId: 'durable-job', channel: 'sulla-desktop', jobId: 'durable', taskIndex: 0,
@@ -374,19 +372,38 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     scheduler.configure('durable-job', { intervalMinutes: 60, message: 'Check.' });
     expect(jobHeartbeatChanged).toHaveBeenCalledTimes(1);
 
-    let recordAtExpiryCall: unknown = 'not-called';
-    jobHeartbeatChanged.mockImplementation(() => { recordAtExpiryCall = scheduler.jobHeartbeatRecord('durable-job') });
     await vi.advanceTimersByTimeAsync(SIX_HOURS_MS);
 
-    expect(jobHeartbeatChanged).toHaveBeenCalledTimes(2);
-    expect(jobHeartbeatChanged).toHaveBeenLastCalledWith('durable-job');
-    // Already off when reported, so the provider deletes the row rather than re-saving it.
-    expect(recordAtExpiryCall).toBeNull();
-    expect(deliver.mock.calls.at(-1)?.[5]).toEqual({ final: true });
+    expect(jobHeartbeatChanged).toHaveBeenCalledTimes(1);
+    expect(scheduler.status('durable-job')).toMatchObject({ enabled: true, expiresAt: null });
+    expect(scheduler.jobHeartbeatRecord('durable-job')).toMatchObject({ jobId: 'durable', expiresAt: null });
+    expect(deliver).toHaveBeenCalledTimes(6);
 
     // A chat heartbeat has no durable record to keep in step.
     scheduler.register({ threadId: 'plain', channel: 'sulla-desktop', config: { intervalMinutes: null, message: 'Check.' } });
     scheduler.configure('plain', { intervalMinutes: 60, message: 'Check.' });
-    expect(jobHeartbeatChanged).toHaveBeenCalledTimes(2);
+    expect(jobHeartbeatChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for a very long configured interval instead of letting Node overflow it', async() => {
+    // risk: Node's oversized setTimeout clamp turns a distant heartbeat into an immediate wake.
+    const timers = new NodeTimeoutHarness(() => Date.now(), time => vi.setSystemTime(time));
+    const { scheduler, deliver } = schedulerHarness(undefined, undefined, timers);
+    const intervalMinutes = Math.floor(MAX_TIMER_DELAY_MS / MINUTE) + 1;
+    const dueAt = START + intervalMinutes * MINUTE;
+    scheduler.register({ threadId: 'long-interval', channel: 'sulla-desktop', config: { intervalMinutes, message: 'Check later.' } });
+
+    expect(scheduler.status('long-interval')).toMatchObject({ enabled: true, intervalMinutes, nextAt: dueAt });
+    expect(timers.requestedDelays[0]).toBe(MAX_TIMER_DELAY_MS);
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(START + MAX_TIMER_DELAY_MS);
+    expect(scheduler.status('long-interval')?.enabled).toBe(true);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(timers.requestedDelays[1]).toBe(dueAt - Date.now());
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(dueAt);
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
   });
 });

@@ -33,6 +33,8 @@ async function fixture(saved: BaseThreadState | null = null) {
   const { AgentJobMessagingModel } = await import('../../../database/models/AgentJobMessagingModel');
   const { agentDefinitionService } = await import('../../../services/AgentDefinitionService');
   const { agentJobProvider } = await import('../../../app/Providers/AgentJobServiceProvider');
+  // This fixture models a non-delegated saved thread; restoration must see no task without opening a real Postgres query.
+  const findByTaskThread = vi.spyOn(agentJobProvider.jobs, 'findByTaskThread').mockResolvedValue(undefined);
   const durable = await import('../../../nodes/ThreadStateStore');
   vi.spyOn(durable, 'loadThreadState').mockResolvedValue(saved);
   const save = vi.spyOn(durable, 'saveThreadState').mockResolvedValue(undefined);
@@ -81,7 +83,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const stop = (target: string) => (service as any).handleChannelMessage(target, 'sulla-desktop', {
     type: 'stop_run', data: { threadId },
   });
-  return { makeAuthority, definition, execute, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked, terminal };
+  return { makeAuthority, definition, execute, findByTaskThread, GraphRegistry, wake, activeAborts, readiness, sendHuman, stop, service, save, firstDelivered, delivered, parked, terminal };
 }
 
 describe('backend chat-heartbeat dispatch', () => {
@@ -116,6 +118,7 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.wake).toHaveBeenCalledTimes(1);
     await expect(f.wake.mock.results[0].value).resolves.toBe(true);
     expect(f.execute).toHaveBeenCalledTimes(1);
+    if (saved) expect(f.findByTaskThread).toHaveBeenCalledExactlyOnceWith(threadId);
     const [state, entry] = f.execute.mock.calls[0] as [BaseThreadState, string];
     expect(entry).toBe('input_handler');
     expect(state.messages.at(-1)?.metadata?.source).toBe('agent_heartbeat');
@@ -210,7 +213,8 @@ describe('backend chat-heartbeat dispatch', () => {
       } else {
         // Use the real backend entry point with its instance-level ownership
         // fence while the ordinary graph really is in flight on another channel.
-        await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Competing beat', 1, { canDispatch: () => true })).resolves.toBe(false);
+        await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Competing beat', 1, { canDispatch: () => true })).resolves.toBe(true);
+        expect(state.messages.some(message => message.content?.includes('Competing beat'))).toBe(true);
         expect(f.execute).toHaveBeenCalledTimes(1);
       }
       expect(state.metadata.wsChannel).toBe(owner);
@@ -226,7 +230,8 @@ describe('backend chat-heartbeat dispatch', () => {
         if (first === 'human') {
           // Even after activeAborts is clear, this turn still owns the save.
           await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Beat during save', 1, { canDispatch: () => true }))
-            .resolves.toBe(false);
+            .resolves.toBe(true);
+          expect(state.messages.some(message => message.content?.includes('Beat during save'))).toBe(true);
         }
         expect(f.execute).toHaveBeenCalledTimes(1);
       } finally {
@@ -338,14 +343,18 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.execute.mock.calls[1][0].metadata.wsChannel).toBe(humanChannel);
   });
 
-  it.each(['OFF', 'revision change', 'expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
+  it.each(['OFF', 'revision change', 'explicit expiry'] as const)('lets the next human turn consume and acknowledge the completion after %s', async winner => {
     // risk: a deferred beat claims an unrelated child completion and its actual consumer never sees it.
     const { enqueueAgentCompletionQuietly, takeAgentCompletions } = await import('../../../services/AgentCompletionInbox');
     const f = await fixture();
     const completion = { jobId: 'child', taskIndex: 0, results: [] };
     enqueueAgentCompletionQuietly(channel, threadId, completion);
     const authority = f.makeAuthority();
-    const enabled = await authority.configure(threadId, { intervalMinutes: 1, message: 'Check progress' }, route);
+    const enabled = await authority.configure(threadId, {
+      intervalMinutes: 1,
+      message: 'Check progress',
+      ...(winner === 'explicit expiry' ? { expiresAt: Date.now() + 6 * 60 * minute } : {}),
+    }, route);
 
     let releaseDefinition!: () => void;
     f.definition.mockImplementationOnce(() => new Promise(resolve => {
@@ -365,6 +374,7 @@ describe('backend chat-heartbeat dispatch', () => {
         expect(updated.enabled).toBe(true);
         expect(updated.revision).toBeGreaterThan(enabled.revision ?? 0);
       } else {
+        // Omitted expiries are open-ended; this branch supplies a deliberate deadline.
         expect(enabled.expiresAt).toBeGreaterThan(Date.now());
         // Advance wall time with setup still in flight; don't run intervening beats.
         vi.setSystemTime(enabled.expiresAt!);

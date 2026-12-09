@@ -34,10 +34,12 @@ export class ListScreensWorker extends BaseTool {
       return { successBoolean: true, responseString: 'No capturable sources found.' };
     }
 
+    let screenNumber = 0;
     const lines = [`${ sources.length } source(s):\n`];
     for (const s of sources) {
       const type = s.id.startsWith('screen:') ? 'screen' : 'window';
-      lines.push(`- **${ s.id }** [${ type }] ${ s.name || '(untitled)' }`);
+      const label = s.name || (type === 'screen' ? `Screen ${ ++screenNumber }` : 'Window');
+      lines.push(`- **${ s.id }** [${ type }] ${ label }`);
     }
 
     return { successBoolean: true, responseString: lines.join('\n') };

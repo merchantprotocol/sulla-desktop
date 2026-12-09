@@ -14,7 +14,12 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
   private telemetryVersion = 0;
   private readonly telemetryReads = new Map<string, { expiresAt: number; version: number; value: Record<string, Record<number, AgentJobTaskTelemetry>> }>();
   private readonly telemetryInFlight = new Map<string, Promise<Record<string, Record<number, AgentJobTaskTelemetry>>>>();
+  private readonly deliveryListeners = new Set<(ids: string[], threadId: string) => void | Promise<void>>();
   private telemetryClock: () => number = Date.now;
+  onMessagesDelivered(listener: (ids: string[], threadId: string) => void | Promise<void>): () => void {
+    this.deliveryListeners.add(listener);
+    return () => this.deliveryListeners.delete(listener);
+  }
   /** Test seam for the telemetry cache clock. */
   setClock(clock: () => number): void { this.telemetryClock = clock; }
   /** Every check-in/message write goes through this repository; each one invalidates the telemetry cache. */
@@ -110,6 +115,10 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
       [ids as unknown as string, threadId],
     );
     this.telemetryChanged();
+    for (const listener of this.deliveryListeners) {
+      try { await listener(ids, threadId) }
+      catch (error) { console.warn('[AgentJobMessagingRepository] delivery listener failed:', error) }
+    }
   }
 
   async appendCheckin(threadId: string, input: {

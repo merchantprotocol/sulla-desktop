@@ -45,6 +45,20 @@ class CheckAgentJobsHarness extends CheckAgentJobsWorker {
 }
 
 describe('AgentFleetProjectionService', () => {
+  it('exposes a terminal worker last-state checkpoint and branch through check_agent_jobs', async() => {
+    // risk: a stopped coding worker leaves the manager unable to inspect the last observed state or work branch.
+    const lastState = { capturedAt: 2_000, message: { role: 'assistant', content: 'The second test is still failing.' } };
+    const terminalTask = { ...task('terminal-thread'), status: 'stopped' as const, branch: 'fix/worker-stop', lastState };
+    const terminalJob = { ...job('terminal-job', 'root-thread', [terminalTask], 1_000), status: 'stopped' as const, finishedAt: 2_000 };
+    const fleet = new AgentFleetProjectionService(new FleetStateReader([terminalJob]) as any, new FleetTelemetryReader(), new FleetTitleReader() as any, () => 3_000);
+    const tool = new CheckAgentJobsHarness(fleet);
+
+    const response = await tool.callValidated({ jobId: 'terminal-job' });
+    const view = JSON.parse(response.responseString).tasks[0];
+
+    expect(view).toMatchObject({ branch: 'fix/worker-stop', lastState });
+  });
+
   it('retains returned results in the bounded user-facing fleet list', async() => {
     // risk: check_agent_jobs and the result directory hide contracts that returned but were not consumed.
     const completion = { label: 'worker', status: 'completed' as const, output: 'report text', threadId: 'result-thread', result: { value: 7 } };

@@ -40,6 +40,7 @@ import { up as up_0177, down as down_0177 } from './0177_chat_heartbeats';
 import { up as up_0176, down as down_0176 } from './0176_subject_memory_item_retire';
 import { up as up_0178, down as down_0178 } from './0178_retire_thread_prefix_duplicate_messages';
 import { up as up_0179, down as down_0179 } from './0179_agent_job_live_parent_read_indexes';
+import { up as up_0185, down as down_0185 } from './0185_agent_task_wait_claim_leases';
 import { up as up_0166, down as down_0166 } from './0166_agent_job_custody';
 import { up as up_0106, down as down_0106 } from './0106_create_chat_artifacts';
 import { up as up_0107, down as down_0107 } from './0107_create_work_file_claims';
@@ -173,7 +174,7 @@ import { up as up_0144, down as down_0144 } from './0144_memory_sync_v1';
 import { DecisionReadIndexes } from './0182_index_decision_reads';
 import { up as up_0183, down as down_0183 } from './0183_agent_transcript_messages';
 import { up as up_0184, down as down_0184 } from './0184_conversation_message_producer_id';
-import { up as up_0185, down as down_0185 } from './0185_use_case_files_export_ledger';
+import { up as up_0186, down as down_0186 } from './0186_use_case_files_export_ledger';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -342,5 +343,6 @@ export const migrationsRegistry = [
   { name: '0182_index_decision_reads', up: DecisionReadIndexes.up, down: DecisionReadIndexes.down, transactional: false },
   { name: '0183_agent_transcript_messages', up: up_0183, down: down_0183 },
   { name: '0184_conversation_message_producer_id', up: up_0184, down: down_0184 },
-  { name: '0185_use_case_files_export_ledger', up: up_0185, down: down_0185 },
+  { name: '0185_agent_task_wait_claim_leases', up: up_0185, down: down_0185 },
+  { name: '0186_use_case_files_export_ledger', up: up_0186, down: down_0186 },
 ] as const;

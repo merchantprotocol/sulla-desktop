@@ -43,6 +43,7 @@ export class ClickCoordinatesWorker extends BaseTool {
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Clicked the page');
     if (!isBridgeResolved(result)) return result;
 
+
     try {
       const clickCount = input.double_click ? 2 : 1;
       const clicked = await result.bridge.clickAtCoordinate(x, y, {

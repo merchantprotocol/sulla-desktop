@@ -19,7 +19,7 @@ export class DecisionAskerWaiter implements DecisionQuestionAskerWaiter {
 
   async park(jobId: string, taskIndex: number, decisionId: string): Promise<void> {
     const parking = typeof this.parking === 'function' ? await this.parking() : this.parking;
-    const request = AgentWaitRequest.create(AgentWaitRequest.MAX_SECONDS, `Waiting for decision ${ decisionId }`);
+    const request = AgentWaitRequest.create(4 * 60 * 60, `Waiting for decision ${ decisionId }`);
     await parking.park(jobId, taskIndex, request);
   }
 

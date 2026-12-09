@@ -28,7 +28,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
   }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const { account_type, include_secrets } = input;
+    const { account_type } = input;
 
     try {
       const service = getIntegrationService();
@@ -55,7 +55,9 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
       // List all accounts for this integration this agent may know about
       const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
-      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type, await service.getAccounts(account_type), agentId);
+      const metadataOptions = { strict: account_type === 'website', agentContext: this.executionContext };
+      const accounts = await this.websiteAccounts.visibleAccounts(service, account_type,
+        await service.getAccounts(account_type, { ...metadataOptions, audience: 'agent' }), agentId, this.executionContext);
       const catalogProperties = catalogEntry.properties ?? [];
       const secretKeys = new Set(catalogProperties.filter(p => p.type === 'password').map(p => p.key));
 
@@ -76,8 +78,8 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
       responseString += `Accounts: ${ accounts.length }\n\n`;
 
       for (const acct of accounts) {
-        const status = await service.getConnectionStatus(account_type, acct.account_id);
-        const formValues = await service.getFormValues(account_type, acct.account_id);
+        const status = await service.getConnectionStatus(account_type, acct.account_id, metadataOptions);
+        const formValues = await service.getFormValues(account_type, acct.account_id, metadataOptions);
 
         // Build a map of property key -> stored value
         const storedValues: Record<string, string> = {};
@@ -110,7 +112,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
 
           const hasValue = prop.key in storedValues;
           let displayValue = '[NOT SET]';
-          if (hasValue) {
+          if (hasValue || (secretKeys.has(prop.key) && llmAccess !== 'full' && status.connected)) {
             const raw = String(storedValues[prop.key]);
 
             // Apply LLM access restrictions
@@ -128,10 +130,8 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
               } else {
                 displayValue = raw;
               }
-            } else if (secretKeys.has(prop.key) && !include_secrets) {
-              // Full access with secrets masked by default
-              displayValue = raw.length > 4 ? '****' + raw.slice(-4) : '****';
             } else {
+              // Full access returns the Vault value without a second masking layer.
               displayValue = raw;
             }
           }
@@ -148,7 +148,7 @@ export class IntegrationGetCredentialsWorker extends BaseTool {
         responseString,
       };
     } catch (error) {
-      if (error instanceof Error) {
+      if (account_type !== 'website' && error instanceof Error) {
         return {
           successBoolean: false,
           responseString: `Error retrieving integration credentials: ${ error.message }`,

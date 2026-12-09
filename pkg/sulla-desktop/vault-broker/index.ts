@@ -120,7 +120,10 @@ export class LocalVaultBrokerClient {
       throw new Error('Vault broker service identity is not configured');
     }
     this.streamResponseHandler = new BrokerStreamResponseHandler(
-      (request, signal, bridgeCallId, onRequestSent) => this.send('/v1/broker/execute-stream', request, signal, this.streamTransport, bridgeCallId, onRequestSent),
+      (request, signal, bridgeCallId, onRequestSent) => this.send(
+        '/v1/broker/execute-stream', request, signal, this.streamTransport, bridgeCallId, onRequestSent,
+        this.exposesGitHubJobLogRedirect(request) ? 'manual' : undefined,
+      ),
       (response, request) => this.throwResponse(response, request),
     );
   }
@@ -163,11 +166,8 @@ export class LocalVaultBrokerClient {
 
   /** Fetches a renderer-encrypted website login action; credential plaintext never enters this client. */
   async prepareWebsiteLoginFill(
-    accountId: string,
-    publicKey: unknown,
-    tabOrigin: string,
-    displayNameCandidate?: string,
-    signal?: AbortSignal,
+    accountId: string, publicKey: unknown, tabOrigin: string,
+    displayNameCandidate?: string, agentId?: string, humanItem?: boolean, signal?: AbortSignal,
   ): Promise<BrokerWebsiteLoginFillAction> {
     if (!this.desktopApprovalIdentity) {
       throw new VaultBrokerError('vault_unavailable', 'Desktop website-login fill identity is not configured', 503);
@@ -175,7 +175,9 @@ export class LocalVaultBrokerClient {
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(accountId) ||
         !publicKey || typeof publicKey !== 'object' || Array.isArray(publicKey) ||
         typeof tabOrigin !== 'string' || !tabOrigin.trim() ||
-        (displayNameCandidate !== undefined && typeof displayNameCandidate !== 'string')) {
+        (displayNameCandidate !== undefined && typeof displayNameCandidate !== 'string') ||
+        (agentId !== undefined && (typeof agentId !== 'string' || !/^[A-Za-z0-9_.:-]{1,80}$/.test(agentId))) ||
+        (humanItem !== undefined && typeof humanItem !== 'boolean')) {
       throw new VaultBrokerError('invalid_operation', 'Website login fill request is invalid', 400);
     }
     const response = await this.request('/v1/broker/website-login/fill-action', 'POST', {
@@ -183,6 +185,7 @@ export class LocalVaultBrokerClient {
       publicKey,
       tabOrigin,
       displayNameCandidate,
+      ...(agentId ? { agentId } : {}), ...(humanItem ? { humanItem } : {}),
     }, signal, this.transport, this.desktopApprovalIdentity);
     return response.json() as Promise<BrokerWebsiteLoginFillAction>;
   }
@@ -202,8 +205,8 @@ export class LocalVaultBrokerClient {
     return response.json() as Promise<BrokerIntegrationMetadataResponse>;
   }
 
-  /** Clerk-only, allowlist-guarded metadata read for a verified agent caller. */
-  async integrationMetadataForAgent(ctx: ToolExecutionContext, integrationId: string, accountId: string, signal?: AbortSignal) {
+  /** Caller-scoped metadata read for a verified agent caller. */
+  async integrationMetadataForAgent(ctx: ToolExecutionContext, integrationId: string, accountId?: string, signal?: AbortSignal) {
     const { path, input } = LocalVaultBrokerClientSupport.agentMetadataRequest(ctx, integrationId, accountId);
     return (await this.request(path, 'POST', input, signal)).json() as Promise<BrokerIntegrationMetadataResponse>;
   }
@@ -321,6 +324,7 @@ export class LocalVaultBrokerClient {
   private async send(
     path: string, request: BrokerExecuteRequest, signal?: AbortSignal,
     transport = this.transport, bridgeCallId?: string, onRequestSent?: () => void,
+    redirect?: RequestRedirect,
   ): Promise<Response> {
     try {
       const headers = ProviderCallCorrelation.headersWithBridgeCallId(await this.serviceHeaders(true), bridgeCallId);
@@ -330,6 +334,7 @@ export class LocalVaultBrokerClient {
         headers,
         body:    JSON.stringify(request),
         signal,
+        ...(redirect ? { redirect } : {}),
       });
       this.observeResponse(response);
       return response;
@@ -337,6 +342,13 @@ export class LocalVaultBrokerClient {
       this.observeError(error);
       throw error;
     }
+  }
+
+  /** The GitHub job-log URL returns a signed cross-host URL; surface that redirect to its consumer. */
+  private exposesGitHubJobLogRedirect(request: BrokerExecuteRequest): boolean {
+    if (request.operation !== 'github.api' || request.ref.integrationId !== 'github') return false;
+    const url = new URL(request.url);
+    return url.hostname === 'api.github.com' && /^\/repos\/[^/]+\/[^/]+\/actions\/jobs\/\d+\/logs$/.test(url.pathname);
   }
 
   private observeResponse(response: Response): void {

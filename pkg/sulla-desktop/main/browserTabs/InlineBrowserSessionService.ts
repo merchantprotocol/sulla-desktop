@@ -88,16 +88,16 @@ export interface InlineBrowserSessionServicePort extends InlineBrowserViewSource
   onUpdated(listener: InlineBrowserSessionUpdateListener): () => void;
   snapshot(sessionId: string): InlineBrowserSessionSnapshot | null;
   openOrNavigate(input: { caller: TabCaller; assetId: string; url: string; title?: string }): Promise<InlineBrowserSessionRecord>;
-  findForCaller(caller: TabCaller, assetId?: string): InlineBrowserSessionRecord | null;
-  listForCaller(caller: TabCaller): Promise<InlineBrowserSessionRecord[]>;
+  findForAgent(assetId?: string): InlineBrowserSessionRecord | null;
+  listForAgents(): Promise<InlineBrowserSessionRecord[]>;
   listForThread(rootThreadId: string): InlineBrowserSessionSnapshot[];
-  bridgeForCaller(caller: TabCaller, assetId?: string): Promise<{ bridge: GuestBridge; sessionId: string; assetId: string } | { error: string }>;
+  bridgeForAgent(assetId?: string): Promise<{ bridge: GuestBridge; sessionId: string; assetId: string } | { error: string }>;
   getWebContents(sessionId: string): WebContents | null;
-  closeForCaller(caller: TabCaller, assetId?: string): Promise<{ closed: boolean; response: string }>;
+  closeForAgent(assetId?: string): Promise<{ closed: boolean; response: string }>;
   close(sessionId: string, reason?: boolean | InlineBrowserCloseReason): boolean;
   takeControl(sessionId: string): boolean;
   handBack(sessionId: string): boolean;
-  needsHuman(caller: TabCaller, reason: string, assetId?: string): Promise<{ success: boolean; message: string }>;
+  needsHuman(reason: string, assetId?: string): Promise<{ success: boolean; message: string }>;
   openInTab(sessionId: string): Promise<{ tabId: string } | null>;
   setPlacement(sessionId: string, placement: 'chat' | 'pane'): boolean;
   runAction<T>(sessionId: string, description: string, operation: () => Promise<T>): Promise<T>;
@@ -171,7 +171,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     if (previous && previous.snapshot.status !== 'closed') {
       this.refreshOwnerWindow(previous.snapshot.sessionId);
       if (!await this.waitForAgent(previous.snapshot.sessionId)) throw new Error(this.closedSessionMessage(previous));
-      if (previous.snapshot.status === 'closed') throw new Error(this.closedSessionMessage(previous));
+      if (this.isClosed(previous)) throw new Error(this.closedSessionMessage(previous));
       const changed = previous.snapshot.url !== input.url;
       previous.snapshot.url = input.url;
       previous.snapshot.title = input.title ?? previous.snapshot.title;
@@ -235,32 +235,25 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     return this.publicRecord(record);
   }
 
-  /** Find the caller's session by the public asset id, native session id, URL, or title. */
-  findForCaller(caller: TabCaller, assetId?: string): InlineBrowserSessionRecord | null {
-    const ownerKey = this.ownerKey(caller);
-    const accessible = [...this.sessions.values()]
-      .filter(record => record.ownerKey === ownerKey && !(record.snapshot.status === 'closed' && record.closedMessageDelivered))
-      .sort((left, right) => right.snapshot.createdAt - left.snapshot.createdAt ||
-        Number(this.sessionByOwnerAndAsset.get(right.assetKey) === right.snapshot.sessionId) -
-        Number(this.sessionByOwnerAndAsset.get(left.assetKey) === left.snapshot.sessionId));
-    if (!assetId?.trim()) return accessible[0] ? this.publicRecord(accessible[0]) : null;
+  /** Find any open agent browser session by asset id, native id, URL, or title. */
+  findForAgent(assetId?: string): InlineBrowserSessionRecord | null {
+    const sessions = [...this.sessions.values()]
+      .filter(record => !(record.snapshot.status === 'closed' && record.closedMessageDelivered))
+      .map((record, index) => ({ record, index }))
+      .sort((left, right) => right.record.snapshot.createdAt - left.record.snapshot.createdAt || right.index - left.index)
+      .map(entry => entry.record);
+    if (!assetId?.trim()) return sessions[0] ? this.publicRecord(sessions[0]) : null;
     const query = assetId.trim().toLowerCase();
-    const exact = accessible.find(record => record.snapshot.sessionId.toLowerCase() === query || record.assetId.toLowerCase() === query);
+    const exact = sessions.find(record => record.snapshot.sessionId.toLowerCase() === query || record.assetId.toLowerCase() === query);
     if (exact) return this.publicRecord(exact);
-    const fuzzy = accessible.find(record => record.snapshot.url.toLowerCase().includes(query) || record.snapshot.title.toLowerCase().includes(query));
+    const fuzzy = sessions.find(record => record.snapshot.url.toLowerCase().includes(query) || record.snapshot.title.toLowerCase().includes(query));
     return fuzzy ? this.publicRecord(fuzzy) : null;
   }
 
-  /** List only the sessions owned by this exact agent execution. */
-  async listForCaller(caller: TabCaller): Promise<InlineBrowserSessionRecord[]> {
-    const records = [...this.sessions.values()].filter(record => record.ownerKey === this.ownerKey(caller))
+  /** List all sessions available to browser tools; caller identity is not an access boundary. */
+  async listForAgents(): Promise<InlineBrowserSessionRecord[]> {
+    const records = [...this.sessions.values()]
       .sort((left, right) => left.snapshot.createdAt - right.snapshot.createdAt);
-    const openRecords = records.filter(record => record.snapshot.status !== 'closed');
-    const ready = await Promise.all(openRecords.map(record => this.waitForAgent(record.snapshot.sessionId)));
-    if (ready.some(open => !open) || openRecords.some(record => record.snapshot.status === 'closed')) {
-      const closed = openRecords.find(record => record.snapshot.status === 'closed');
-      throw new Error(this.closedSessionMessage(closed));
-    }
     return records.map(record => this.publicRecord(record));
   }
 
@@ -272,13 +265,13 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
       .map(record => ({ ...record.snapshot }));
   }
 
-  async bridgeForCaller(caller: TabCaller, assetId?: string): Promise<{
+  async bridgeForAgent(assetId?: string): Promise<{
     bridge: GuestBridge;
     sessionId: string;
     assetId: string;
   } | { error: string }> {
-    const found = this.findForCaller(caller, assetId);
-    if (!found) return { error: 'No inline browser session is available to this caller. Open one with browser/tab.' };
+    const found = this.findForAgent(assetId);
+    if (!found) return { error: 'No inline browser session is available. Open one with browser/tab.' };
     if (!await this.waitForAgent(found.snapshot.sessionId)) return { error: this.closedSessionMessage(this.sessions.get(found.snapshot.sessionId)) };
     const record = this.sessions.get(found.snapshot.sessionId);
     if (!record || record.snapshot.status === 'closed') return { error: this.closedSessionMessage(record) };
@@ -292,8 +285,8 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     return !record || record.snapshot.status === 'closed' ? null : this.views.getWebContents(sessionId);
   }
 
-  async closeForCaller(caller: TabCaller, assetId?: string): Promise<{ closed: boolean; response: string }> {
-    const found = this.findForCaller(caller, assetId);
+  async closeForAgent(assetId?: string): Promise<{ closed: boolean; response: string }> {
+    const found = this.findForAgent(assetId);
     if (!found) return { closed: false, response: assetId ? `Browser session "${ assetId }" not found.` : 'No inline browser session is available.' };
     if (!await this.waitForAgent(found.snapshot.sessionId)) return { closed: false, response: this.closedSessionMessage(this.sessions.get(found.snapshot.sessionId)) };
     if (!this.close(found.snapshot.sessionId, false)) return { closed: false, response: this.closedSessionMessage(this.sessions.get(found.snapshot.sessionId)) };
@@ -346,9 +339,9 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     this.takeControl(sessionId);
   }
 
-  async needsHuman(caller: TabCaller, reason: string, assetId?: string): Promise<{ success: boolean; message: string }> {
-    const found = this.findForCaller(caller, assetId);
-    if (!found) return { success: false, message: 'No inline browser session is available to this caller.' };
+  async needsHuman(reason: string, assetId?: string): Promise<{ success: boolean; message: string }> {
+    const found = this.findForAgent(assetId);
+    if (!found) return { success: false, message: 'No inline browser session is available.' };
     const record = this.sessions.get(found.snapshot.sessionId)!;
     if (record.snapshot.status === 'closed') return { success: false, message: this.closedSessionMessage(record) };
     const normalizedReason = reason.trim().slice(0, 800);
@@ -357,7 +350,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
       return { success: true, message: `The human task is already waiting (request ${ record.needsYouDecisionId }).` };
     }
     if (!await this.waitForAgent(record.snapshot.sessionId)) return { success: false, message: this.closedSessionMessage(record) };
-    if (record.snapshot.status === 'closed') return { success: false, message: this.closedSessionMessage(record) };
+    if (this.isClosed(record)) return { success: false, message: this.closedSessionMessage(record) };
     record.snapshot.status = 'needs_you';
     record.snapshot.needsYouReason = normalizedReason;
     record.snapshot.lastAction = 'Needs your help';
@@ -612,6 +605,10 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     if (!waiters) return;
     this.handBackWaiters.delete(sessionId);
     for (const resolve of waiters) resolve(open);
+  }
+
+  private isClosed(record: { snapshot: InlineBrowserSessionSnapshot }): boolean {
+    return record.snapshot.status === 'closed';
   }
 
   private isHumanWaiting(status: InlineBrowserStatus): boolean {

@@ -185,16 +185,6 @@ export class ExecInPageWorker extends BaseTool {
       };
     }
 
-    const scriptDecision = await result.bridge.authorizeAgentJavaScript();
-    if (scriptDecision !== 'allowed') {
-      const refusal = scriptDecision === 'credential_filled'
-        ? 'eval_js is blocked for a document filled by the vault. Navigate or reload the page before using arbitrary JavaScript.'
-        : scriptDecision === 'password_field_filled'
-          ? 'eval_js is blocked while a password field has a value. Clear the field or reload the page before using arbitrary JavaScript.'
-          : 'eval_js is blocked because the page password-field safety check could not complete.';
-      return { successBoolean: false, responseString: `[${ result.assetId }] ${ refusal }` };
-    }
-
     try {
       const wrapped = buildWrapper(code, classified.form);
 

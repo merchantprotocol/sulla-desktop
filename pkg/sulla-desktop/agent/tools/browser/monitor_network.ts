@@ -7,7 +7,6 @@ import { BaseTool, ToolResponse } from '../base';
 
 import { getChromeApi } from '@pkg/main/chromeApi';
 import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE, type InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 interface TabWebContents { id: number }
 
@@ -20,7 +19,7 @@ export class MonitorNetworkWorker extends BaseTool {
 
   constructor(
     private readonly chromeProvider: typeof getChromeApi = getChromeApi,
-    private readonly sessions: Pick<InlineBrowserSessionServicePort, 'listForCaller' | 'getWebContents' | 'runAction'> = inlineBrowserSessionService,
+    private readonly sessions: Pick<InlineBrowserSessionServicePort, 'listForAgents' | 'getWebContents' | 'runAction'> = inlineBrowserSessionService,
   ) {
     super();
   }
@@ -28,9 +27,8 @@ export class MonitorNetworkWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     try {
       const chrome = this.chromeProvider();
-      const caller = TabCaller.fromToolState(this.state);
       const accessibleWebContentsIds = new Set<number>();
-      const sessions = (await this.sessions.listForCaller(caller)).filter(session => session.snapshot.status !== 'closed');
+      const sessions = (await this.sessions.listForAgents()).filter(session => session.snapshot.status !== 'closed');
       for (const session of sessions) {
         const webContents = this.sessions.getWebContents(session.snapshot.sessionId);
         if (webContents) accessibleWebContentsIds.add(webContents.id);

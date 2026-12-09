@@ -42,7 +42,7 @@ export class ItemEditorView {
     byId('proxy-hosts').value = detail?.proxy?.hosts?.join(', ') || ''; this.proxyRules.render(detail?.proxy?.rules); byId('proxy-hint').textContent = '';
     const itemPolicy = VaultFormat.policy(detail);
     byId('item-id').value = detail?.id || ''; byId('revision').value = detail?.revision || ''; byId('item-type').value = detail?.integration ? 'integration' : detail?.type || 'login';
-    byId('name').value = detail?.name || ''; byId('username').value = detail?.username || detail?.integration?.accountId || ''; byId('item-password').value = detail?.password || ''; byId('website').value = detail?.uris?.[0]?.uri || ''; byId('notes').value = detail?.notes || ''; byId('favorite').checked = Boolean(detail?.favorite);
+    byId('name').value = detail?.name || ''; byId('username').value = detail?.username ?? ''; byId('item-password').value = detail?.password || ''; byId('website').value = detail?.uris?.[0]?.uri || ''; byId('notes').value = detail?.notes || ''; byId('favorite').checked = Boolean(detail?.favorite);
     byId('integration-id').value = detail?.integration?.integrationId || ''; byId('account-id').value = detail?.integration?.accountId || ''; this.properties.render(detail?.integration?.properties); this.customFields.render(detail?.customFields);
     const agentsEnabled = itemPolicy.mode === 'agents'; byId('agent-enabled').checked = agentsEnabled; byId('only-me-access').checked = !agentsEnabled; this.setPolicyLevel(itemPolicy.level); byId('ask-first').checked = Boolean(itemPolicy.askFirst); byId('allow-server-agents').checked = Boolean(itemPolicy.allowServerAgents); byId('policy-sites').value = itemPolicy.sites.join(', '); byId('policy-expiry').value = VaultFormat.localDateValue(itemPolicy.expiresAt); this.syncPolicyEnabled();
     const integration = byId('item-type').value === 'integration'; byId('integration-fields').hidden = !integration; byId('item-secret-field').hidden = integration;
@@ -61,7 +61,7 @@ export class ItemEditorView {
     item.name = byId('name').value.trim(); item.favorite = byId('favorite').checked;
     item.username = byId('username').value; item.password = byId('item-password').value; item.notes = byId('notes').value;
     item.uris = origin ? [{ ...(existingUris[0] || {}), uri: origin }, ...existingUris.slice(1)] : existingUris.slice(1);
-    item.agentPolicy = { mode: byId('policy-mode').value, level: byId('policy-level').value, agents: [], sites: VaultFormat.sites(byId('policy-sites').value), expiresAt: expiry ? new Date(expiry).toISOString() : null, askFirst: byId('ask-first').checked, allowServerAgents: byId('allow-server-agents').checked };
+    item.agentPolicy = { mode: byId('policy-mode').value, level: byId('policy-level').value, agents: Array.isArray(item.agentPolicy?.agents) ? item.agentPolicy.agents : [], sites: VaultFormat.sites(byId('policy-sites').value), expiresAt: expiry ? new Date(expiry).toISOString() : null, askFirst: byId('ask-first').checked, allowServerAgents: byId('allow-server-agents').checked };
     if (type === 'integration') item.integration = { ...(item.integration || {}), integrationId: byId('integration-id').value.trim(), accountId: byId('account-id').value.trim(), properties: this.properties.read() };
     else delete item.integration;
     const customFields = this.customFields.read();

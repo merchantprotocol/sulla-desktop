@@ -128,7 +128,8 @@ function offerSteer(state: object, message: ChatMessage): boolean {
     if (taken) {
       // Parent-input waits stay pending until the provider confirms the actual
       // snapshot/replay/resume boundary, not merely a successful stdin write.
-      if (!Array.isArray((message as any).metadata?.parentInputWait)) markSteerDelivered(message);
+      const metadata = (message as any).metadata ?? {};
+      if (!Array.isArray(metadata.parentInputWait) && typeof metadata.jobMessageId !== 'string') markSteerDelivered(message);
       DeferredStallInput.settledInputs(state as { messages: ChatMessage[] }, [message]);
       return true;
     }
