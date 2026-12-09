@@ -14,6 +14,7 @@ export type AgentWakeHandler = (wait: AgentTaskWait) => Promise<boolean | void>;
 export class AgentWakeScheduler {
   static readonly RETRY_DELAY_MS = 30_000;
   static readonly MAX_ATTEMPTS = 5;
+  private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly failedAttempts = new Map<string, number>();
@@ -48,9 +49,19 @@ export class AgentWakeScheduler {
     const key = `${ wait.jobId }:${ wait.taskIndex }`;
     const prior = this.timers.get(key);
     if (prior) clearTimeout(prior);
+    this.arm(wait, key, wait.wakeAt.getTime());
+  }
+
+  private arm(wait: AgentTaskWait, key: string, wakeAt: number): void {
+    const remaining = Math.max(0, wakeAt - this.now());
+    const delay = Math.min(remaining, AgentWakeScheduler.MAX_TIMER_DELAY_MS);
     const timer = setTimeout(() => {
+      if (wakeAt > this.now()) {
+        this.arm(wait, key, wakeAt);
+        return;
+      }
       this.fire(wait.jobId, wait.taskIndex).catch(err => console.error(`[AgentWakeScheduler] Wake for ${ key } failed:`, err));
-    }, Math.max(0, wait.wakeAt.getTime() - this.now()));
+    }, delay);
     timer.unref?.();
     this.timers.set(key, timer);
   }
