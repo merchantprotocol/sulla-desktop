@@ -469,6 +469,7 @@ import { CaptureSourceTileReplacer } from './capture-studio/services/CaptureSour
 import { CaptureWatchDeviceCatalog } from './capture-studio/services/CaptureWatchDeviceCatalog';
 import { CaptureWatchSourceProjector, type CaptureWatchDeviceOption } from './capture-studio/services/CaptureWatchSourceProjector';
 import { CaptureSourceStartup } from './capture-studio/services/CaptureSourceStartup';
+import { CaptureSourceController } from './capture-studio/services/CaptureSourceController';
 import { CaptureWatchDefaultSourceStartup } from './capture-studio/services/CaptureWatchDefaultSourceStartup';
 import { CaptureContextMenuRouter } from './capture-studio/services/CaptureContextMenuRouter';
 import { PlaybackTileController } from './capture-studio/services/PlaybackTileController';
@@ -599,11 +600,62 @@ const sources = reactive<Source[]>([
   { id: 'mic', type: 'mic', name: 'Microphone', color: 'mic', status: '—', builtin: true, on: false, isVideo: false },
   { id: 'system', type: 'system', name: 'System Audio', color: 'sys', status: '—', builtin: true, on: false, isVideo: false },
 ]);
+const sourceController = new CaptureSourceController({
+  startSource: (sourceId, action) => sourceStartup.startSource(sourceId, action),
+  isClosing: () => captureLifecycle.isClosing,
+  assertCameraMutable: sourceId => mediaSources.assertCameraMutable(sourceId),
+  acquireSource: async(source, options) => {
+    const studioSource = sources.find(candidate => candidate.id === source.id);
+    if (!studioSource) return;
+    if (studioSource.type === 'screen') {
+      await mediaSources.acquireScreenForSource(studioSource.id, deviceIdMap[studioSource.name]);
+      console.log('[CaptureStudio] Screen acquired, stream:', mediaSources.screenStream.value ? 'active' : 'null', 'tracks:', mediaSources.screenStream.value?.getVideoTracks().length);
+      if (!captureLifecycle.isClosing) updateStreamAssignments();
+    } else if (studioSource.type === 'camera') {
+      await mediaSources.acquireCameraForSource(studioSource.id, options.useSystemDefault ? undefined : deviceIdMap[studioSource.name]);
+      const stream = mediaSources.cameraStreams[studioSource.id];
+      console.log('[CaptureStudio] Camera acquired:', studioSource.id, stream ? 'active' : 'null', 'tracks:', stream?.getVideoTracks().length);
+      if (!captureLifecycle.isClosing) updateStreamAssignments();
+    } else if (studioSource.type === 'mic') {
+      await audioOwnership.acquireMic(['webm-opus', 'pcm-s16le'], () => captureLifecycle.isClosing);
+    } else if (studioSource.type === 'system') {
+      await enableSystemAudio();
+    }
+  },
+  releaseSource: async(source) => {
+    const studioSource = sources.find(candidate => candidate.id === source.id);
+    if (!studioSource) return;
+    if (studioSource.type === 'screen') {
+      mediaSources.releaseScreen(studioSource.id);
+    } else if (studioSource.type === 'camera') {
+      await mediaSources.releaseCamera(studioSource.id);
+    } else if (studioSource.type === 'mic') {
+      await audioOwnership.releaseMic();
+    } else if (studioSource.type === 'system') {
+      await disableSystemAudio();
+    }
+  },
+  setStatusMessage: message => { statusMessage.value = message; },
+  afterSourceChange: () => {
+    autoAssign();
+    updateStreamAssignments();
+    console.log('[CaptureStudio] After autoAssign:', {
+      layout: currentLayout.value,
+      primary: assign.primary,
+      pip: assign.pip,
+      videoSources: videoSources.value.map(source => source.id),
+      screenStream: mediaSources.screenStream.value ? 'active' : 'null',
+      cameraStream: mediaSources.cameraStream.value ? 'active' : 'null',
+      primaryStream: primaryStream.value ? 'active' : 'null',
+    });
+  },
+  reportFailure: (source, error) => console.error(`[CaptureStudio] Failed to acquire ${source.type}:`, error instanceof Error ? error.message : error),
+});
 const defaultSourceStartup = new CaptureWatchDefaultSourceStartup({
   sources,
-  startSource: (source, options) => {
+  ensureSourceOn: (source, options) => {
     const studioSource = sources.find(candidate => candidate.id === source.id);
-    return studioSource ? toggleSrc(studioSource, options) : Promise.resolve();
+    return studioSource ? sourceController.ensureSourceOn(studioSource, options) : Promise.resolve();
   },
 });
 const selectedScreenSourceIds = reactive<Record<string, string>>({});
@@ -881,64 +933,8 @@ async function disableSystemAudio(): Promise<void> {
 }
 
 // ─── Source toggles (wired to real capture) ───
-async function toggleSrc(src: Source, options: { useSystemDefault?: boolean } = {}) {
-  return sourceStartup.startSource(async() => {
-  if (captureLifecycle.isClosing) return;
-  if (src.type === 'camera') {
-    try { mediaSources.assertCameraMutable(src.id); }
-    catch (error: any) { statusMessage.value = error.message; return; }
-  }
-  console.log('[CaptureStudio] toggleSrc:', src.id, src.type, 'currently on:', src.on, '→', !src.on);
-  src.on = !src.on;
-
-  if (src.on) {
-    src.errorReason = '';
-    try {
-      if (src.type === 'screen') {
-        await mediaSources.acquireScreenForSource(src.id, deviceIdMap[src.name]);
-        console.log('[CaptureStudio] Screen acquired, stream:', mediaSources.screenStream.value ? 'active' : 'null', 'tracks:', mediaSources.screenStream.value?.getVideoTracks().length);
-        if (!captureLifecycle.isClosing) updateStreamAssignments();
-      } else if (src.type === 'camera') {
-        await mediaSources.acquireCameraForSource(src.id, options.useSystemDefault ? undefined : deviceIdMap[src.name]);
-        const stream = mediaSources.cameraStreams[src.id];
-        console.log('[CaptureStudio] Camera acquired:', src.id, stream ? 'active' : 'null', 'tracks:', stream?.getVideoTracks().length);
-        if (!captureLifecycle.isClosing) updateStreamAssignments();
-      } else if (src.type === 'mic') {
-        await audioOwnership.acquireMic(['webm-opus', 'pcm-s16le'], () => captureLifecycle.isClosing);
-      } else if (src.type === 'system') {
-        await enableSystemAudio();
-      }
-    } catch (e: any) {
-      console.error(`[CaptureStudio] Failed to acquire ${ src.type }:`, e.message || e);
-      src.on = false; // revert toggle on failure
-      src.errorReason = defaultSourceStartup.reasonForFailure(src.type, e);
-    }
-  } else {
-    src.errorReason = '';
-    if (src.type === 'screen') {
-      mediaSources.releaseScreen(src.id);
-    } else if (src.type === 'camera') {
-      await mediaSources.releaseCamera(src.id);
-    } else if (src.type === 'mic') {
-      await audioOwnership.releaseMic();
-    } else if (src.type === 'system') {
-      await disableSystemAudio();
-    }
-  }
-
-  if (captureLifecycle.isClosing) { src.on = false; return; }
-  autoAssign();
-  updateStreamAssignments();
-  console.log('[CaptureStudio] After autoAssign:', {
-    layout:        currentLayout.value,
-    primary:       assign.primary,
-    pip:           assign.pip,
-    videoSources:  videoSources.value.map(s => s.id),
-    screenStream:  mediaSources.screenStream.value ? 'active' : 'null',
-    cameraStream:  mediaSources.cameraStream.value ? 'active' : 'null',
-    primaryStream: primaryStream.value ? 'active' : 'null',
-  });
-  });
+function toggleSrc(src: Source, options: { useSystemDefault?: boolean } = {}) {
+  return sourceController.toggleSource(src, options);
 }
 
 // ─── Layout selection ───
@@ -2754,6 +2750,8 @@ html, body {
   display: flex; gap: 3px; padding: 4px; background: var(--bg-surface);
   border: 1px solid var(--border-default); border-radius: 10px; z-index: 10;
 }
+/* The layout bar is 30px tall with 4px vertical padding and a 1px border, positioned 16px from the top. */
+.capture-studio-app { --capture-studio-header-clearance: calc(16px + 30px + 8px + 2px); }
 .layout-btn {
   width: 40px; height: 30px; background: none; border: 1px solid transparent;
   border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: center;

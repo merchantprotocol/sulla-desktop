@@ -273,7 +273,7 @@ function mainMeterBars(level: number): number[] {
 </script>
 
 <style scoped>
-.watch-view { position: absolute; inset: 18px 22px 104px; display: grid; grid-template-columns: minmax(0, 1fr) 360px; align-items: start; gap: 22px; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; color: var(--text-primary); }
+.watch-view { position: absolute; inset: 18px 22px 104px; display: grid; grid-template-columns: minmax(0, 1fr) 360px; align-items: start; gap: 22px; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; padding-top: var(--capture-studio-header-clearance); scrollbar-width: thin; color: var(--text-primary); }
 .watch-main, .watch-rail { min-width: 0; overflow: visible; }
 .watch-main { padding: 0 2px 18px 0; }
 .watch-player { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--border-default); border-radius: 16px; background: #171a20; box-shadow: 0 12px 34px color-mix(in srgb, var(--shadow) 34%, transparent); }

@@ -9,7 +9,7 @@ export interface CaptureWatchDefaultSource {
 
 export interface CaptureWatchDefaultSourceStartupDependencies {
   sources: readonly CaptureWatchDefaultSource[];
-  startSource: (source: CaptureWatchDefaultSource, options: { useSystemDefault: true }) => Promise<void>;
+  ensureSourceOn: (source: CaptureWatchDefaultSource, options: { useSystemDefault: true }) => Promise<void>;
 }
 
 /** Starts Capture Watch's built-in camera and microphone once per Studio session. */
@@ -24,18 +24,6 @@ export class CaptureWatchDefaultSourceStartup {
     return this.startPromise;
   }
 
-  reasonForFailure(type: string, error: unknown): string {
-    const device = type === 'camera' ? 'Camera' : type === 'mic' ? 'Microphone' : 'Source';
-    const errorName = error && typeof error === 'object' && 'name' in error ? String(error.name) : '';
-    if (['NotAllowedError', 'PermissionDeniedError', 'SecurityError'].includes(errorName)) return `${device} permission denied`;
-    if (['NotFoundError', 'DevicesNotFoundError'].includes(errorName)) return `No ${device.toLowerCase()} found`;
-    if (['NotReadableError', 'TrackStartError', 'AbortError'].includes(errorName)) return `${device} is in use or unavailable`;
-
-    const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-    const conciseMessage = message.trim().replace(/\s+/g, ' ').slice(0, 80);
-    return conciseMessage ? `${device} could not start: ${conciseMessage}` : `${device} could not start`;
-  }
-
   private async startDefaultSources(): Promise<void> {
     const defaultSources = ['cam', 'mic']
       .map(id => this.dependencies.sources.find(source => source.id === id))
@@ -44,13 +32,6 @@ export class CaptureWatchDefaultSourceStartup {
   }
 
   private async startDefaultSource(source: CaptureWatchDefaultSource): Promise<void> {
-    if (source.on) return;
-    source.errorReason = '';
-    try {
-      await this.dependencies.startSource(source, { useSystemDefault: true });
-    } catch (error) {
-      source.on = false;
-      source.errorReason = this.reasonForFailure(source.type, error);
-    }
+    await this.dependencies.ensureSourceOn(source, { useSystemDefault: true });
   }
 }
