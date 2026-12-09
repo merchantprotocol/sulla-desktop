@@ -5,7 +5,7 @@ import path from 'node:path';
 
 import { CaptureSessionLifecycle } from '../effects/CaptureSessionLifecycle';
 import { CaptureSourceController, type CaptureControlledSource, type CaptureSourceIntentOptions } from './CaptureSourceController';
-import { CaptureSourceStartup, type CaptureMediaAcquisitions } from './CaptureSourceStartup';
+import { CaptureSourceStartup } from './CaptureSourceStartup';
 import { CaptureWatchDefaultSourceStartup, type CaptureWatchDefaultSource } from './CaptureWatchDefaultSourceStartup';
 
 class PendingStart<T> {
@@ -230,25 +230,24 @@ describe('CaptureWatchDefaultSourceStartup', () => {
       acquireScreenForSource: async() => undefined,
       switchScreen: async() => undefined,
       acquireCamera: async() => undefined,
-      acquireCameraForSource: async() => {
+      acquireCameraForSource: async(sourceKey: string, _deviceId?: string): Promise<MediaStream> => {
         cameraCallStarted.resolve();
         const stream = await pendingCamera.promise;
-        cameraStreams.cam = stream;
+        cameraStreams[sourceKey] = stream;
         return stream;
       },
       switchCameraForSource: async() => undefined,
       switchCamera: async() => undefined,
       setCameraQuality: async() => undefined,
       setScreenQuality: async() => undefined,
-    } as unknown as CaptureMediaAcquisitions;
+    };
     sourceStartup.protectMediaSources(mediaSources);
-    const acquireCameraForSource = mediaSources.acquireCameraForSource as unknown as (sourceKey: string) => Promise<MediaStream>;
     const startup = new CaptureWatchDefaultSourceStartup({
       sources: fixture.sources,
       ensureSourceOn: (source) => sourceStartup.startSource(source.id, async() => {
         source.on = true;
         if (source.id === 'cam') {
-          try { await acquireCameraForSource('cam'); }
+          try { await mediaSources.acquireCameraForSource('cam'); }
           catch (error) { source.on = false; throw error; }
         }
       }),
