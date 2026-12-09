@@ -55,4 +55,13 @@ jobs:
       - name: Architecture guard
         env:
           GUARD_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
-        run: node scripts/architecture-guard/guard.mjs
+        shell: bash
+        run: |
+          set -o pipefail
+          node scripts/architecture-guard/guard.mjs 2>&1 | tee guard.out
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -v '^\s*$' guard.out | head -50 | while IFS= read -r line; do echo "::error title=architecture-guard::${line//%/%25}"; done
+            { echo '### architecture-guard output'; echo '```'; cat guard.out; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $status
