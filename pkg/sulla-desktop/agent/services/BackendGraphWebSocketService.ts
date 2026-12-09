@@ -9,6 +9,7 @@
 import { randomUUID } from 'node:crypto';
 import { toolRegistry } from '@pkg/agent/tools/registry';
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
+import { providerCliPinnedPrefixes } from '@pkg/shared/providerCliSelection';
 import { SUPPORT_TOOL_NAMES } from '@pkg/agent/tools/support/manifests';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { CompletionKey } from '../app/Services/CompletionKey';
@@ -251,6 +252,7 @@ export class BackendGraphWebSocketService {
     provider: string;
     model?: string;
     providerCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot;
+    cacheLeaseRelease?: () => void;
     agentId: string;
     lifecycle:         import('./AgentContainerLauncher').AgentContainerLifecycle;
     idleTimer:         ReturnType<typeof setTimeout>;
@@ -359,7 +361,7 @@ export class BackendGraphWebSocketService {
       }
       this.conversationContainers.delete(key);
       lifecycle.close('conversation-idle-timeout', 'BackendGraphWebSocketService.armConversationIdle')
-        .catch(error => console.warn('[BackendGraphWS] Failed to reap idle conversation container:', error));
+        .then(() => current?.cacheLeaseRelease?.(), error => console.warn('[BackendGraphWS] Failed to reap idle conversation container; retaining its provider CLI cache lease:', error));
     }, CONVERSATION_CONTAINER_IDLE_MS);
     timer.unref();
     return timer;
@@ -1314,7 +1316,7 @@ export class BackendGraphWebSocketService {
     for (const [, record] of this.conversationContainers) {
       clearTimeout(record.idleTimer);
       record.lifecycle.close('service-dispose', 'BackendGraphWebSocketService.dispose')
-        .catch(error => console.warn('[BackendGraphWS] Failed to close conversation container:', error));
+        .then(() => record.cacheLeaseRelease?.(), error => console.warn('[BackendGraphWS] Failed to close conversation container; retaining its provider CLI cache lease:', error));
     }
     this.conversationContainers.clear();
     this.subscribedChannels.clear();
@@ -1361,6 +1363,7 @@ export class BackendGraphWebSocketService {
     provider: string,
     state: AgentGraphState,
     recoveryCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot,
+    recoveryCacheLeaseRelease?: () => void,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const key = threadId;
     const agentId = String((state.metadata as any).agentId ?? state.metadata.wsChannel ?? '');
@@ -1383,7 +1386,7 @@ export class BackendGraphWebSocketService {
         await starting.catch(() => undefined);
         continue;
       }
-      const start = this.createOrReuseConversationContainer(channelId, threadId, provider, state, key, recoveryCliSnapshot);
+      const start = this.createOrReuseConversationContainer(channelId, threadId, provider, state, key, recoveryCliSnapshot, recoveryCacheLeaseRelease);
       this.conversationContainerStarts.set(key, start);
       try {
         return await start;
@@ -1399,11 +1402,13 @@ export class BackendGraphWebSocketService {
   private async createOrReuseConversationContainer(
     channelId: string, threadId: string, provider: string, state: AgentGraphState, key: string,
     recoveryCliSnapshot?: import('@pkg/shared/providerCliSelection').ProviderCliSnapshot,
+    recoveryCacheLeaseRelease?: () => void,
   ): Promise<import('./AgentContainerLauncher').AgentContainerLifecycle> {
     const existing = this.conversationContainers.get(key);
     const metadata = state.metadata as any;
     const route = !metadata.workerModelChatOverride && metadata.workerModelRoute;
     let providerCliSnapshot = recoveryCliSnapshot;
+    let cacheLeaseRelease = recoveryCacheLeaseRelease;
     const delegatedJobId = metadata.delegatedJobId ?? metadata.workerModelTask?.jobId;
     const recordedTaskIndex = Number.isInteger(metadata.delegatedTaskIndex)
       ? Number(metadata.delegatedTaskIndex)
@@ -1435,8 +1440,14 @@ export class BackendGraphWebSocketService {
       // existing lifecycle keeps its own snapshot even when settings change.
       providerCliSnapshot = recoveryCliSnapshot ?? existing?.providerCliSnapshot;
       if (!providerCliSnapshot && !existing && !recoveryCliSnapshot) {
-        const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
-        providerCliSnapshot = await captureProviderCliSnapshot();
+        cacheLeaseRelease ??= await agentJobProvider.providerCliCacheOwnership.acquireShared();
+        try {
+          const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
+          providerCliSnapshot = await captureProviderCliSnapshot();
+        } catch (error) {
+          cacheLeaseRelease?.(); cacheLeaseRelease = undefined;
+          throw error;
+        }
       }
     }
     let workerMappingKey = JSON.stringify([route ? [route.slug, route.revision, route.connections] : null, providerCliSnapshot ?? null]);
@@ -1463,32 +1474,54 @@ export class BackendGraphWebSocketService {
       if (existing.agentId !== agentId && this.hasActiveRunOnAnotherChannel(channelId, threadId)) {
         throw new ConversationContainerBusyError();
       }
+      // Hold the replacement's lease before releasing the current container's
+      // lease, so cleanup cannot race a selected-version refresh.
+      if (!delegatedJobId && !recoveryCliSnapshot) {
+        cacheLeaseRelease ??= await agentJobProvider.providerCliCacheOwnership.acquireShared();
+        try {
+          const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
+          providerCliSnapshot = await captureProviderCliSnapshot();
+          workerMappingKey = JSON.stringify([route ? [route.slug, route.revision, route.connections] : null, providerCliSnapshot]);
+        } catch (error) {
+          cacheLeaseRelease?.(); cacheLeaseRelease = undefined;
+          throw error;
+        }
+      }
       clearTimeout(existing.idleTimer);
       await existing.lifecycle.close(existing.agentId === agentId ? 'provider-or-model-switch' : 'agent-switch', 'BackendGraphWebSocketService.conversationContainer')
-        .catch(error => console.warn('[BackendGraphWS] Failed to close dead conversation container:', error));
+        .then(() => existing.cacheLeaseRelease?.(), error => console.warn('[BackendGraphWS] Failed to close dead conversation container; retaining its provider CLI cache lease:', error));
       this.conversationContainers.delete(key);
     }
-    // Closing an idle or switched ordinary root is a new container launch, so
-    // it adopts the current approved CLI selection. Recovery is the exception:
-    // it must retain the vanished root's snapshot.
-    if (!delegatedJobId && !recoveryCliSnapshot && existing) {
-      const { captureProviderCliSnapshot } = await import('../../backend/providerCliUpdates');
-      providerCliSnapshot = await captureProviderCliSnapshot();
-      workerMappingKey = JSON.stringify([route ? [route.slug, route.revision, route.connections] : null, providerCliSnapshot]);
+    let cachePrefixes: ReturnType<typeof providerCliPinnedPrefixes>;
+    try { cachePrefixes = providerCliPinnedPrefixes(providerCliSnapshot) }
+    catch (error) { cacheLeaseRelease?.(); throw error }
+    if (cachePrefixes.length && !cacheLeaseRelease) cacheLeaseRelease = await agentJobProvider.providerCliCacheOwnership.acquireShared();
+    if (!cachePrefixes.length && cacheLeaseRelease) { cacheLeaseRelease(); cacheLeaseRelease = undefined }
+    let lifecycle: import('./AgentContainerLauncher').AgentContainerLifecycle;
+    try {
+      const { createAgentContainerLifecycle } = await import('./AgentContainerLauncher');
+      lifecycle = await createAgentContainerLifecycle({
+        kind: delegatedJobId ? 'delegated' : 'chat',
+        jobId: delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
+        taskIndex: delegatedJobId ? delegatedTaskIndex! : 0,
+        provider,
+        model, state, providerCliSnapshot, workspacePath,
+        recoverExistingWorkspace,
+        legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
+        persistenceKey: conversationPersistenceKey(channelId, threadId, state),
+      });
+    } catch (error) {
+      // The launcher cleans up after a failed startup. An AggregateError here
+      // means that cleanup also failed, so retain the lease fail-closed; a
+      // plain startup error means its cleanup receipt proved the container gone.
+      if (!(error instanceof AggregateError)) {
+        cacheLeaseRelease?.();
+        cacheLeaseRelease = undefined;
+      }
+      throw error;
     }
-    const { createAgentContainerLifecycle } = await import('./AgentContainerLauncher');
-    const lifecycle = await createAgentContainerLifecycle({
-      kind: delegatedJobId ? 'delegated' : 'chat',
-      jobId: delegatedJobId ? String(delegatedJobId) : `chat-${ threadId }`,
-      taskIndex: delegatedJobId ? delegatedTaskIndex! : 0,
-      provider,
-      model, state, providerCliSnapshot, workspacePath,
-      recoverExistingWorkspace,
-      legacyConversationJobId: delegatedJobId ? `chat-${ threadId }` : undefined,
-      persistenceKey: conversationPersistenceKey(channelId, threadId, state),
-    });
     const idleTimer = this.armConversationIdle(key, lifecycle);
-    this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot });
+    this.conversationContainers.set(key, { provider, model, agentId, lifecycle, idleTimer, workerMappingKey, providerCliSnapshot, cacheLeaseRelease });
     return lifecycle;
   }
 
@@ -1502,14 +1535,25 @@ export class BackendGraphWebSocketService {
     const key = threadId;
     const current = this.conversationContainers.get(key);
     const recoveryCliSnapshot = current?.lifecycle === lost ? current.providerCliSnapshot : undefined;
+    const recoveryCacheLeaseRelease = current?.lifecycle === lost ? current.cacheLeaseRelease : undefined;
     if (current?.lifecycle === lost) {
       clearTimeout(current.idleTimer);
       this.conversationContainers.delete(key);
     }
-    await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer')
-      .catch(error => console.warn('[BackendGraphWS] Failed to close vanished conversation container:', error));
+    try {
+      await lost.close('container-disappeared', 'BackendGraphWebSocketService.recoverConversationContainer');
+    } catch (error) {
+      // A rejected close is not proof the old container stopped using its bind.
+      // Keep its shared lease and refuse recovery rather than unpinning the store.
+      console.warn('[BackendGraphWS] Failed to close vanished conversation container; retaining its provider CLI cache lease:', error);
+      throw error;
+    }
     console.warn(`[BackendGraphWS] Rebuilding vanished conversation container for ${ key }; retrying the same provider`);
-    return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot);
+    try { return await this.conversationContainer(channelId, threadId, provider, state, recoveryCliSnapshot, recoveryCacheLeaseRelease) }
+    catch (error) {
+      if (!(error instanceof AggregateError)) recoveryCacheLeaseRelease?.();
+      throw error;
+    }
   }
 
   /**
@@ -1977,7 +2021,7 @@ export class BackendGraphWebSocketService {
           clearTimeout(container.idleTimer);
           this.conversationContainers.delete(key);
           await container.lifecycle.close('new-conversation', 'BackendGraphWebSocketService.handleChannelMessage')
-            .catch(error => console.warn('[BackendGraphWS] Failed to close conversation container:', error));
+            .then(() => container.cacheLeaseRelease?.(), error => console.warn('[BackendGraphWS] Failed to close conversation container; retaining its provider CLI cache lease:', error));
         }
       }
       return;

@@ -529,8 +529,6 @@ export class SpawnAgentWorker extends BaseTool {
     const workerRoute = launchPrecedence.workerModelRoute;
     const modelDecision = this.modelDecisions.get(task);
     const modelOverride = this.modelOverrides.get(task);
-    const { captureProviderCliSnapshot } = await import('../../../backend/providerCliUpdates');
-    const providerCliSnapshot = await captureProviderCliSnapshot();
     const metadata = (this.state as any)?.metadata;
     const parentChannel = metadata?.wsChannel || 'sulla-desktop';
     const parentThreadId: string = decision.tabParentThreadId ?? metadata?.threadId;
@@ -547,30 +545,35 @@ export class SpawnAgentWorker extends BaseTool {
     const proposedChildThreadId = nextThreadId();
     const parentName = (await resolveRoutableAgent(parentAgentId))?.name ?? parentAgentId;
 
-    const job = await createJob([{
-      agentId:    childAgent.graphAgentId,
-      label:      title,
-      followUpOf:       task.followUpOf,
-      inlineReviewDigest: this.inlineReviewDigests.get(task),
-      inlineAcceptanceSource: this.inlineAcceptanceSources.get(task),
-      provider: task.provider, model: task.model, effort:           task.effort,
-      workerModelRoute: workerRoute,
-      modelDecision,
-      modelOverride,
-      workflowStep:     task.workflowStep,
-      providerCliSnapshot,
-      prompt:     task.prompt,
-      taskId:     task.projectTaskId?.trim(),
-      status:     'running',
-      threadId:   proposedChildThreadId,
-      startedAt:        Date.now(),
-      visibility: 'tab',
-      ...(decision.requestedVisibility ? { requestedVisibility: decision.requestedVisibility } : {}),
-      contract,
-      depth,
-    }], parentChannel, parentThreadId, {
-      visibility: 'tab', parentAgentId,
-      dedupeLabel: task.label?.trim() || undefined,
+    const { job, providerCliSnapshot } = await agentJobProvider.providerCliCacheOwnership.withShared(async() => {
+      const { captureProviderCliSnapshot } = await import('../../../backend/providerCliUpdates');
+      const providerCliSnapshot = await captureProviderCliSnapshot();
+      const job = await createJob([{
+        agentId:    childAgent.graphAgentId,
+        label:      title,
+        followUpOf:       task.followUpOf,
+        inlineReviewDigest: this.inlineReviewDigests.get(task),
+        inlineAcceptanceSource: this.inlineAcceptanceSources.get(task),
+        provider: task.provider, model: task.model, effort:           task.effort,
+        workerModelRoute: workerRoute,
+        modelDecision,
+        modelOverride,
+        workflowStep:     task.workflowStep,
+        providerCliSnapshot,
+        prompt:     task.prompt,
+        taskId:     task.projectTaskId?.trim(),
+        status:     'running',
+        threadId:   proposedChildThreadId,
+        startedAt:        Date.now(),
+        visibility: 'tab',
+        ...(decision.requestedVisibility ? { requestedVisibility: decision.requestedVisibility } : {}),
+        contract,
+        depth,
+      }], parentChannel, parentThreadId, {
+        visibility: 'tab', parentAgentId,
+        dedupeLabel: task.label?.trim() || undefined,
+      });
+      return { job, providerCliSnapshot };
     });
 
     const childThreadId = job.tasks[0]?.threadId || proposedChildThreadId;
@@ -635,14 +638,12 @@ export class SpawnAgentWorker extends BaseTool {
 
     // ── Lazy imports (keep out of renderer bundle) ──────────────
     const { GraphRegistry } = await import('../../services/GraphRegistry');
-    const { captureProviderCliSnapshot } = await import('../../../backend/providerCliUpdates');
-    const providerCliSnapshot = await captureProviderCliSnapshot();
 
     const parentChannel = (this.state)?.metadata?.wsChannel || 'sulla-desktop';
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
-    const jobTasks: AgentJobTask[] = tasks.map((task, index) => {
+    let jobTasks: AgentJobTask[] = tasks.map((task, index) => {
       const agentId = taskAgentSelector(task) || parentChannel;
       return {
         agentId,
@@ -652,7 +653,6 @@ export class SpawnAgentWorker extends BaseTool {
         modelDecision: this.modelDecisions.get(task),
         modelOverride: this.modelOverrides.get(task),
         workflowStep:     task.workflowStep,
-        providerCliSnapshot,
         provider:         task.provider?.trim() || undefined,
         model:      task.model?.trim() || undefined,
         ...(task.effort !== undefined ? { effort: task.effort } : {}),
@@ -676,6 +676,14 @@ export class SpawnAgentWorker extends BaseTool {
       // never partially reused. An omitted label opts out completely.
       dedupeLabel: tasks.length === 1 ? tasks[0].label?.trim() : undefined,
     };
+
+    const createPinnedJob = async() => agentJobProvider.providerCliCacheOwnership.withShared(async() => {
+      const { captureProviderCliSnapshot } = await import('../../../backend/providerCliUpdates');
+      const providerCliSnapshot = await captureProviderCliSnapshot();
+      const pinnedTasks = jobTasks.map(task => ({ ...task, providerCliSnapshot }));
+      const job = await createJob(pinnedTasks, parentChannel, parentThreadId, jobOptions);
+      return { job, pinnedTasks };
+    });
 
     // Abort signal for THIS job (set once the job is created below).
     // Threaded into each sub-agent so stop_agent_job(jobId) can cancel them.
@@ -1190,7 +1198,8 @@ export class SpawnAgentWorker extends BaseTool {
 
     // ── Async mode: fire and forget ─────────────────────────────
     if (async_) {
-      const job = await createJob(jobTasks, parentChannel, parentThreadId, jobOptions);
+      const { job, pinnedTasks } = await createPinnedJob();
+      jobTasks = pinnedTasks;
       if (job.deduplicated) {
         this.assertDeduplicatedEffort(tasks, job.tasks);
         if (tasks[0].followUpOf) await (await trackingService()).link({ jobId: job.jobId, taskIndex: 0 }, { followUpOf: tasks[0].followUpOf }, parentThreadId ?? '');
@@ -1249,7 +1258,8 @@ export class SpawnAgentWorker extends BaseTool {
     // ── Sync mode: block until complete ─────────────────────────
     // Sync launches need a durable job too: otherwise the rail and exchange
     // components would only exist for fire-and-forget work.
-    const syncJob = await createJob(jobTasks, parentChannel, parentThreadId, jobOptions);
+    const { job: syncJob, pinnedTasks } = await createPinnedJob();
+    jobTasks = pinnedTasks;
     if (syncJob.deduplicated) {
       this.assertDeduplicatedEffort(tasks, syncJob.tasks);
       if (tasks[0].followUpOf) await (await trackingService()).link({ jobId: syncJob.jobId, taskIndex: 0 }, { followUpOf: tasks[0].followUpOf }, parentThreadId ?? '');
