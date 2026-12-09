@@ -136,7 +136,7 @@ export class ChatHeartbeatAuthority {
       const expiresAt = enabled ? requestedExpiry : null;
       const startedAt = !enabled ? null
         : previous?.enabled ? previous.startedAt ?? requested.startedAt ?? now : requested.startedAt ?? now;
-      const nextAt = !enabled ? null
+      const nextAt = intervalMinutes === null ? null
         : previous?.enabled && previous.intervalMinutes === intervalMinutes && previous.nextAt !== null
             && previous.nextAt > now
           ? previous.nextAt : now + intervalMinutes * 60_000;
