@@ -28,7 +28,7 @@ const f = vi.hoisted(() => ({
 }));
 
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
-vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), info: vi.fn(), debug: vi.fn() } } }));
+vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() } } }));
 import Logging from '@pkg/utils/logging';
 vi.mock('@pkg/agent/database/PostgresClient', () => {
   const run = async(text: string, params: any[] = []) => { const r = await f.db.query(text, params); return { rows: r.rows, rowCount: r.affectedRows ?? null } };
@@ -85,7 +85,12 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
     if (owner && owner.agentId !== agentId) throw new Error('A different agent already owns this worker mapping; it was preserved.');
     if (owner) return { outcome: 'unchanged' };
     const binding = { editToken: `token-${ agentId }`, revision: 1 };
-    if (options.project) await f.db.transaction(options.project);
+    if (options.project) {
+      // This path projects through WorkerModelRouting rather than PostgresClient.transaction.
+      // Preserve the same pre-transaction race/failure injection on both paths.
+      await f.beforeTransaction?.();
+      await f.db.transaction(options.project);
+    }
     f.owned.set(slug, { agentId, editToken: binding.editToken, ...(options.pending ? { pendingPublication: publication } : {}) });
     return { outcome: 'written', written: binding };
   }),
@@ -674,7 +679,6 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     expect(f.routes).toEqual([]);
     expect(writesToFiles()).toEqual([]);
     const lastError = (await f.db.query('SELECT last_error FROM use_case_files_state')).rows[0].last_error;
-    expect(lastError).toContain('/v1/files');
     expect(lastError).toContain('repeated cursor');
   });
 

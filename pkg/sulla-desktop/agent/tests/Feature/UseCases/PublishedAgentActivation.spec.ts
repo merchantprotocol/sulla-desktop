@@ -76,7 +76,8 @@ dbDescribe('published agent activation on real Postgres', () => {
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
-    process.env.SULLA_DATABASE_POOL_MAX = '1';
+    // The scan holds one session for its advisory lock while its repositories use another.
+    process.env.SULLA_DATABASE_POOL_MAX = '2';
     ({ postgresClient } = await import('../../../database/PostgresClient'));
     await postgresClient.initialize();
     await postgresClient.query(`SET search_path TO "${ database.schema }", public`);
