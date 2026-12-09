@@ -8,13 +8,23 @@ import { app, BrowserWindow, dialog, session, WebContentsView } from 'electron';
 import fc from 'fast-check';
 import { describe, expect, it, vi } from 'vitest';
 
+const windowMocks = vi.hoisted(() => ({ openUrlInApp: vi.fn() }));
+
+vi.mock('@pkg/window', async(importOriginal) => ({
+  ...await importOriginal<typeof import('@pkg/window')>(),
+  openUrlInApp: windowMocks.openUrlInApp,
+}));
+
 vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }));
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
   const app = { on: () => {}, off: () => {}, getPath: vi.fn(() => '/tmp'), quit: () => {}, isPackaged: false, dock: undefined };
   const dialog = { showMessageBox: vi.fn().mockResolvedValue({ response: 1 }) };
-  const BrowserWindow = { fromWebContents: vi.fn(() => null), getFocusedWindow: vi.fn(() => null) };
+  const BrowserWindow = Object.assign(vi.fn(() => ({ show: vi.fn(), focus: vi.fn() })), {
+    fromWebContents: vi.fn(() => null),
+    getFocusedWindow: vi.fn(() => null),
+  });
   return {
     default: { app, screen: { getDisplayMatching: (b: { x: number }) => ({ scaleFactor: b.x > 0 ? 2 : 1 }) }, BrowserWindow, dialog },
     app,
@@ -41,6 +51,8 @@ import { WindowOverlayLayers } from './WindowOverlayLayers';
 const ownerWindow = (id: number) => ({
   id,
   isDestroyed: () => false,
+  show: vi.fn(),
+  focus: vi.fn(),
   once: vi.fn(),
   contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
 });
@@ -818,6 +830,57 @@ describe('foreground authority for visible browser tabs', () => {
     }
   });
 
+  it('denies plain links from a focused agent tab without routing or foregrounding a window', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    const focusedWindow = vi.spyOn(BrowserWindow, 'getFocusedWindow').mockReturnValue(owner);
+    windowMocks.openUrlInApp.mockClear();
+    (BrowserWindow as any).mockClear();
+    try {
+      const { openPopup } = nextView();
+      const { assetId } = tabRegistry.open({ assetId: 'agent-plain-link-tab', url: 'https://agent.example.test', origin: 'agent', ownerWindow: owner });
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+      expect(BrowserWindow.getFocusedWindow()).toBe(owner);
+      expect(manager.getFocusedTab(owner)).toBe(assetId);
+
+      for (const disposition of ['foreground-tab', 'background-tab'] as const) {
+        expect(openPopup({ url: 'https://plain-link.example.test', disposition, features: '' })).toEqual({ action: 'deny' });
+      }
+
+      expect(windowMocks.openUrlInApp).not.toHaveBeenCalled();
+      expect(BrowserWindow).not.toHaveBeenCalled();
+      for (const window of [owner, ...(BrowserWindow as any).mock.results.map((result: { value: any }) => result.value)]) {
+        expect(window.show).not.toHaveBeenCalled();
+        expect(window.focus).not.toHaveBeenCalled();
+      }
+    } finally {
+      focusedWindow.mockRestore();
+      cleanup();
+    }
+  });
+
+  it('routes a plain link from a focused user tab exactly once', () => {
+    const { manager, owner, nextView, cleanup } = setup();
+    const focusedWindow = vi.spyOn(BrowserWindow, 'getFocusedWindow').mockReturnValue(owner);
+    windowMocks.openUrlInApp.mockClear();
+    try {
+      const { openPopup } = nextView();
+      const { assetId } = tabRegistry.open({ assetId: 'user-plain-link-tab', url: 'https://user.example.test', origin: 'user', ownerWindow: owner });
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+      expect(BrowserWindow.getFocusedWindow()).toBe(owner);
+      expect(manager.getFocusedTab(owner)).toBe(assetId);
+
+      for (const disposition of ['foreground-tab', 'background-tab'] as const) {
+        windowMocks.openUrlInApp.mockClear();
+        expect(openPopup({ url: 'https://plain-link.example.test', disposition, features: '' })).toEqual({ action: 'deny' });
+        expect(windowMocks.openUrlInApp).toHaveBeenCalledOnce();
+        expect(windowMocks.openUrlInApp).toHaveBeenCalledWith('https://plain-link.example.test');
+      }
+    } finally {
+      focusedWindow.mockRestore();
+      cleanup();
+    }
+  });
+
   it('keeps the base popup path for legacy views without a registry record', () => {
     const { manager, owner, nextView, cleanup } = setup();
     try {
@@ -833,43 +896,55 @@ describe('foreground authority for visible browser tabs', () => {
     }
   });
 
-  it('keeps Chrome API create and update in sync without letting a background caller change focus', async() => {
+  it('keeps Chrome API create and update from stealing focus in either window for a top-level agent', async() => {
     const { manager, owner, nextView, cleanup } = setup();
+    const secondOwner = ownerWindow(144) as unknown as Electron.BrowserWindow;
     const chrome = ChromeApiService.getInstance(manager);
     // Supply the native window without bootstrapping Desktop's window registry.
-    const ownerLookup = vi.spyOn(chrome as any, 'ownerWindow').mockReturnValue(owner);
-    const background = new TabCaller('background-worker');
+    let currentOwner = owner;
+    const ownerLookup = vi.spyOn(chrome as any, 'ownerWindow').mockImplementation(() => currentOwner);
+    const topLevelAgent = TabCaller.fromToolState({ metadata: { threadId: 'top-level-chat', desktopChatVisible: true } });
     try {
       nextView();
-      const human = await chrome.tabs.create({ url: 'https://human.test', active: true });
-      expect(human.active).toBe(true);
-      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
-      expect(manager.getFocusedTab(owner)).toBe(human.id);
+      const firstHuman = await chrome.tabs.create({ url: 'https://human-a.test', active: true });
+      expect(firstHuman.active).toBe(true);
+
+      currentOwner = secondOwner;
+      nextView();
+      const secondHuman = await chrome.tabs.create({ url: 'https://human-b.test', active: true });
+      expect(secondHuman.active).toBe(true);
+      expect(tabRegistry.getActiveAssetId()).toBe(secondHuman.id);
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(secondHuman.id);
 
       nextView();
-      const agent = await chrome.tabs.create({ url: 'https://agent.test', active: true }, background);
+      const agent = await chrome.tabs.create({ url: 'https://agent.test', active: true }, topLevelAgent);
       expect(agent.active).toBe(false);
-      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
-      expect(manager.getFocusedTab(owner)).toBe(human.id);
+      expect(tabRegistry.getActiveAssetId()).toBe(secondHuman.id);
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(secondHuman.id);
 
-      expect((await chrome.tabs.update(agent.id, { active: true }, background))?.active).toBe(false);
-      expect(tabRegistry.getActiveAssetId()).toBe(human.id);
-      expect(manager.getFocusedTab(owner)).toBe(human.id);
+      expect((await chrome.tabs.update(agent.id, { active: true }, topLevelAgent))?.active).toBe(false);
+      expect(tabRegistry.getActiveAssetId()).toBe(secondHuman.id);
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(secondHuman.id);
 
       expect((await chrome.tabs.update(agent.id, { active: true }))?.active).toBe(true);
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
-      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(agent.id);
 
-      // The worker owns this tab, but still can't clear it after UI selection.
-      await chrome.tabs.update(agent.id, { active: false }, background);
+      // The agent owns this tab, but still can't clear it after UI selection.
+      await chrome.tabs.update(agent.id, { active: false }, topLevelAgent);
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
-      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(agent.id);
 
-      await chrome.tabs.update(human.id, { active: true });
-      const foreground = new TabCaller(background.threadId, undefined, true);
+      await chrome.tabs.update(firstHuman.id, { active: true });
+      expect(manager.getFocusedTab(owner)).toBe(firstHuman.id);
+      const foreground = new TabCaller(topLevelAgent.threadId, undefined, true);
       expect((await chrome.tabs.update(agent.id, { active: true }, foreground))?.active).toBe(true);
       expect(tabRegistry.getActiveAssetId()).toBe(agent.id);
-      expect(manager.getFocusedTab(owner)).toBe(agent.id);
+      expect(manager.getFocusedTab(secondOwner)).toBe(agent.id);
     } finally {
       ownerLookup.mockRestore();
       cleanup();
