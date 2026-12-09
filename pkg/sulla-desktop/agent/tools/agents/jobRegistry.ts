@@ -42,6 +42,8 @@ export interface AgentJobResult {
   status:   'completed' | 'blocked' | 'error' | 'stopped';
   output:   string;
   threadId: string;
+  /** Original exception class preserved for terminal failures. */
+  errorClass?: string;
   /** Contract name and the structured value the child returned, if it did. */
   contract?: string;
   result?:   unknown;
