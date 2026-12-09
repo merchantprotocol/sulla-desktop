@@ -282,7 +282,11 @@ describe('pending registration recovery across an app restart', () => {
       expect(await binding()).not.toHaveProperty('pendingPublication');
     });
 
-    it('is rejected inside the serialized mapping write when it appears after the pre-check', async() => {
+    // Story: A desktop owner resolves a stale publication marker before V2 can register or run.
+    // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+    // Catches: a different-publication marker appearing during the serialized write being reported as a generic retry.
+    // risk: data-integrity
+    it('surfaces owner resolution when a stale marker appears after the pre-check', async() => {
       publishV2();
       const v1Mapping = { editToken: 'v1-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], pendingPublication: { fileId: FILE, versionId: V1 } };
       // A concurrent V1 registration lands its marked mapping between the pre-check and this write.
@@ -290,7 +294,7 @@ describe('pending registration recovery across an app restart', () => {
         await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, v1Mapping as any));
         return { grok: 'grok-oauth-account' };
       });
-      await expect(restart().scan()).rejects.toThrow('activation will retry');
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(JSON.parse(audits.at(-1)!)).toMatchObject({ fileId: FILE, versionId: V2, action: 'use-case-index-error' });
       expect(await binding()).toEqual(v1Mapping);
       expect(await agent()).toBeUndefined();
