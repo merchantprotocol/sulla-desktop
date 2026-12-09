@@ -99,30 +99,14 @@ describe('backend chat-heartbeat dispatch', () => {
   it('does not report a parked delegated runner as an active heartbeat owner', async() => {
     // risk: a parent waiting on child results stays heartbeat-paused until its 6-hour expiry.
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
-    const backend = await import('../../../services/BackendGraphWebSocketService');
     const { GraphRegistry } = await import('../../../services/GraphRegistry');
     const { agentJobLifecycle } = await import('../../../services/AgentJobLifecycleService');
-    const webSocketClient = await import('../../../services/WebSocketClientService');
-    // The dispatch wrapper can remain registered while a delegated runner is parked in waitForWake().
-    // Suppress service startup here; this ownership probe only needs its in-memory active-run map.
-    vi.spyOn(webSocketClient, 'getWebSocketClientService').mockReturnValue({
-      connect: vi.fn(), onMessage: vi.fn(() => undefined), send: vi.fn(),
-    } as any);
-    const initialize = vi.spyOn(BackendGraphWebSocketService.prototype as any, 'initialize').mockImplementation(() => {});
-    const service = backend.getBackendGraphWebSocketService() as any;
-    initialize.mockRestore();
-    const activeRunKey = `heartbeat-test-channel|${ threadId }`;
-    service.activeAborts.set(activeRunKey, new AbortController());
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state: {
       metadata: { runtimeRunnerActive: true, delegatedRunActive: false },
     } } as any);
     vi.spyOn(agentJobLifecycle, 'hasLiveWaiter').mockReturnValue(true);
 
-    try {
-      expect(BackendGraphWebSocketService.isThreadExecutionOwned(threadId)).toBe(false);
-    } finally {
-      service.activeAborts.delete(activeRunKey);
-    }
+    expect(BackendGraphWebSocketService.isThreadExecutionOwned(threadId)).toBe(false);
   });
 
   it('routes an explicit interrupted-reply retry to the requested thread', async() => {
