@@ -87,6 +87,85 @@ describe('search_conversation_logs matching lines', () => {
       fixture.dispose();
     }
   });
+
+  it('returns every matching line when no limit is supplied', async() => { // risk: data accuracy — an omitted limit must not silently discard matches after row 200
+    const fixture = new ConversationLogsFixture();
+    const rows = Array.from({ length: 205 }, (_, index) => `needle-${ index }`);
+    try {
+      fixture.writeThreadLog('thread_1_1', rows);
+      const response = await fixture.worker.run({ thread_id: 'thread_1_1', keyword: 'needle' });
+
+      expect(response.successBoolean).toBe(true);
+      expect(response.responseString.split('\n')).toHaveLength(206);
+      expect(response.responseString).toContain('205 matching line(s)');
+      expect(response.responseString).toContain('conv_thread_1_1.jsonl: needle-204');
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it('returns exactly the caller-supplied number of matching lines', async() => { // risk: data accuracy — explicit caller limits remain honored without an implicit default cap
+    const fixture = new ConversationLogsFixture();
+    const rows = Array.from({ length: 260 }, (_, index) => `needle-${ index }`);
+    try {
+      fixture.writeThreadLog('thread_1_1', rows);
+      const response = await fixture.worker.run({ thread_id: 'thread_1_1', keyword: 'needle', limit: 250 });
+
+      expect(response.successBoolean).toBe(true);
+      expect(response.responseString.split('\n')).toHaveLength(251);
+      expect(response.responseString).toContain('250 matching line(s)');
+      expect(response.responseString).toContain('conv_thread_1_1.jsonl: needle-249');
+      expect(response.responseString).not.toContain('needle-250');
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it('searches matching lines located before the last 512 KiB of a file', async() => { // risk: data accuracy — whole files must be searched rather than only their final byte window
+    const fixture = new ConversationLogsFixture();
+    try {
+      fixture.writeThreadLog('thread_1_1', ['needle-before-large-file-tail', 'x'.repeat(600 * 1024)]);
+      const response = await fixture.worker.run({ thread_id: 'thread_1_1', keyword: 'needle' });
+
+      expect(response.successBoolean).toBe(true);
+      expect(response.responseString).toContain('conv_thread_1_1.jsonl: needle-before-large-file-tail');
+      expect(response.responseString).toContain('1 matching line(s)');
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it('lists and searches more than 500 candidate files when no limit is supplied', async() => { // risk: data accuracy — candidate-file scanning must not silently skip an older conversation log
+    const fixture = new ConversationLogsFixture();
+    try {
+      for (let index = 0; index < 501; index++) {
+        const filename = index === 500 ? 'conv_thread_1_1.jsonl' : `conv_thread_1_${ index }.jsonl`;
+        const content = index === 500
+          ? `${ JSON.stringify(traceRecord({ eventId: 'older-match', note: 'needle-old-match' })) }\n`
+          : 'unmatched\n';
+        fs.writeFileSync(path.join(fixture.logsDir, filename), content);
+      }
+      const oldTime = new Date(Date.now() - 60_000);
+      const targetPath = path.join(fixture.logsDir, 'conv_thread_1_1.jsonl');
+      fs.utimesSync(targetPath, oldTime, oldTime);
+
+      const listing = await fixture.worker.run({});
+      const limitedListing = await fixture.worker.run({ limit: 3 });
+      const search = await fixture.worker.run({ keyword: 'needle' });
+      const trace = await fixture.worker.run({ diagnostic_mode: 'chat_stall_trace' });
+
+      expect(listing.responseString).toContain('501 thread-scoped log file(s) in the recency window:');
+      expect(listing.responseString).toContain('conv_thread_1_1.jsonl');
+      expect(limitedListing.responseString.split('\n')).toHaveLength(5);
+      expect(search.responseString).toContain('conv_thread_1_1.jsonl:');
+      expect(search.responseString).toContain('needle-old-match');
+      expect(JSON.parse(trace.responseString).timeline).toEqual([
+        expect.objectContaining({ eventId: digest('older-match', 64) }),
+      ]);
+    } finally {
+      fixture.dispose();
+    }
+  });
 });
 
 describe('search_conversation_logs chat-stall trace mode', () => {
@@ -257,6 +336,40 @@ describe('search_conversation_logs chat-stall trace mode', () => {
       expect(diagnostic.episodes).toHaveLength(2);
       expect(diagnostic.episodes.map((episode: any) => episode.threadId).sort()).toEqual([
         digest('thread_1_1', 64), digest('thread_2_2', 64),
+      ]);
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it('returns all trace events by default and exactly the caller-selected number when limited', async() => { // risk: data accuracy — trace history must remain complete unless the caller chooses a result limit
+    const fixture = new ConversationLogsFixture();
+    try {
+      fixture.writeThreadLog('thread_1_1', Array.from({ length: 205 }, (_, index) => traceRecord({ eventId: `trace-${ index }` })));
+
+      const all = await fixture.worker.run({ thread_id: 'thread_1_1', diagnostic_mode: 'chat_stall_trace' });
+      const limited = await fixture.worker.run({ thread_id: 'thread_1_1', diagnostic_mode: 'chat_stall_trace', limit: 7 });
+
+      expect(JSON.parse(all.responseString).timeline).toHaveLength(205);
+      expect(JSON.parse(limited.responseString).timeline).toHaveLength(7);
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it('reads trace records located before the last 512 KiB of a JSONL file', async() => { // risk: data accuracy — diagnostics must not skip earlier JSONL events in large logs
+    const fixture = new ConversationLogsFixture();
+    try {
+      const record = traceRecord({ eventId: 'early-trace-record' });
+      fs.writeFileSync(
+        path.join(fixture.logsDir, 'conv_thread_1_1.jsonl'),
+        `${ JSON.stringify(record) }\n${ 'x'.repeat(600 * 1024) }\n`,
+      );
+
+      const response = await fixture.worker.run({ thread_id: 'thread_1_1', diagnostic_mode: 'chat_stall_trace' });
+
+      expect(JSON.parse(response.responseString).timeline).toEqual([
+        expect.objectContaining({ eventId: digest('early-trace-record', 64) }),
       ]);
     } finally {
       fixture.dispose();

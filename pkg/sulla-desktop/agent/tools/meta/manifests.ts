@@ -44,7 +44,7 @@ export const metaToolManifests: ToolManifest[] = [
       keyword:   { type: 'string', optional: true, description: 'Case-insensitive substring filter. In chat_stall_trace mode, matches only projected safe fields; a supplied raw run/call ID is hashed before matching.' },
       since:     { type: 'string', optional: true, description: 'ISO 8601 timestamp lower bound for the recency window (ignored when thread_id is set).' },
       days:      { type: 'number', optional: true, description: 'Recency window in days from now, used when since is omitted (ignored when thread_id is set).' },
-      limit:     { type: 'number', optional: true, description: 'Max files, matching lines, or trace events to return (default 50, max 200).' },
+      limit:     { type: 'number', optional: true, description: 'Optional result limit; omit to return every match (files, matching lines, or trace events).' },
     },
     operationTypes: ['read'],
     loader:         () => import('./search_conversation_logs'),

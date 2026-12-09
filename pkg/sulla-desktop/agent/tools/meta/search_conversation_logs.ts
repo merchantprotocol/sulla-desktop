@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 
 import { ConversationHistoryModel } from '../../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../../utils/sullaPaths';
@@ -33,11 +34,6 @@ const GLOBAL_LOG_FILES = new Set([
   'background-web-requests.log',
 ]);
 
-const MAX_FILES_SCANNED = 500;
-const MAX_BYTES_PER_FILE = 512 * 1024;
-const DEFAULT_LIMIT = 50;
-const MAX_LIMIT = 200;
-
 export interface SearchConversationLogsDependencies {
   resolveLogsDir: () => string;
   getFileAssociations: (threadId: string) => Promise<{ log_file: string | null }>;
@@ -57,18 +53,30 @@ function isThreadScopedLogFile(name: string): boolean {
   return name.endsWith('.log') || name.endsWith('.jsonl');
 }
 
-/** Read up to the last maxBytes of a file — cheap tail for large logs. */
-function readTail(filePath: string, maxBytes: number): string {
-  const stat = fs.statSync(filePath);
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    const start = Math.max(0, stat.size - maxBytes);
-    const length = stat.size - start;
-    const buf = Buffer.alloc(length);
-    fs.readSync(fd, buf, 0, length, start);
-    return buf.toString('utf8');
-  } finally {
-    fs.closeSync(fd);
+class ConversationLogFileReader {
+  async *readLines(filePath: string): AsyncGenerator<string> {
+    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
+    const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const line of lines) yield line;
+    } finally {
+      lines.close();
+      stream.destroy();
+    }
+  }
+
+  readTail(filePath: string, maxBytes: number): string {
+    const stat = fs.statSync(filePath);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const start = Math.max(0, stat.size - maxBytes);
+      const length = stat.size - start;
+      const buf = Buffer.alloc(length);
+      fs.readSync(fd, buf, 0, length, start);
+      return buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
   }
 }
 
@@ -91,7 +99,10 @@ export class SearchConversationLogsWorker extends BaseTool {
 
   private readonly traceProjector = new ChatStallTraceRecordProjector();
 
-  constructor(private readonly dependencies: SearchConversationLogsDependencies = DEFAULT_DEPENDENCIES) {
+  constructor(
+    private readonly dependencies: SearchConversationLogsDependencies = DEFAULT_DEPENDENCIES,
+    private readonly fileReader: ConversationLogFileReader = new ConversationLogFileReader(),
+  ) {
     super();
   }
 
@@ -108,7 +119,7 @@ export class SearchConversationLogsWorker extends BaseTool {
     const keyword = rawKeyword.trim().toLowerCase();
     const days = input.days !== undefined && Number.isFinite(Number(input.days)) ? Number(input.days) : undefined;
     const since = typeof input.since === 'string' ? input.since.trim() : '';
-    const limit = Math.min(Math.max(Number(input.limit) || DEFAULT_LIMIT, 1), MAX_LIMIT);
+    const limit = this.resolveLimit(input.limit);
 
     let dir: string;
     try {
@@ -181,8 +192,7 @@ export class SearchConversationLogsWorker extends BaseTool {
         })
         .filter((x): x is { f: string; mtimeMs: number } => x !== null)
         .filter(x => cutoffMs === undefined || x.mtimeMs >= cutoffMs)
-        .sort((a, b) => b.mtimeMs - a.mtimeMs)
-        .slice(0, MAX_FILES_SCANNED);
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
       candidates = withStats.map(x => x.f);
 
       if (candidates.length === 0) {
@@ -195,8 +205,8 @@ export class SearchConversationLogsWorker extends BaseTool {
       }
 
       if (!keyword && diagnosticMode !== 'chat_stall_trace') {
-        const preview = candidates.slice(0, limit).join('\n');
-        const overflow = candidates.length > limit
+        const preview = (limit === undefined ? candidates : candidates.slice(0, limit)).join('\n');
+        const overflow = limit !== undefined && candidates.length > limit
           ? `\n… (${ candidates.length - limit } more — narrow with keyword or a shorter window)`
           : '';
         return {
@@ -213,7 +223,7 @@ export class SearchConversationLogsWorker extends BaseTool {
     if (!keyword) {
       const sections = candidates.map((f) => {
         try {
-          const tail = readTail(path.join(dir, f), 4096).trim();
+          const tail = this.fileReader.readTail(path.join(dir, f), 4096).trim();
           const lastLines = tail.split('\n').slice(-10).join('\n');
           return `── ${ f } ──\n${ lastLines }`;
         } catch (err: any) {
@@ -225,18 +235,15 @@ export class SearchConversationLogsWorker extends BaseTool {
 
     const matches: string[] = [];
     for (const f of candidates) {
-      if (matches.length >= limit) break;
-      let content: string;
+      if (limit !== undefined && matches.length >= limit) break;
       try {
-        content = readTail(path.join(dir, f), MAX_BYTES_PER_FILE);
+        for await (const line of this.fileReader.readLines(path.join(dir, f))) {
+          if (!line.toLowerCase().includes(keyword)) continue;
+          matches.push(`${ f }: ${ line }`);
+          if (limit !== undefined && matches.length >= limit) break;
+        }
       } catch {
         continue;
-      }
-      for (const line of content.split('\n')) {
-        if (matches.length >= limit) break;
-        if (line.toLowerCase().includes(keyword)) {
-          matches.push(`${ f }: ${ line }`);
-        }
       }
     }
 
@@ -252,44 +259,41 @@ export class SearchConversationLogsWorker extends BaseTool {
     };
   }
 
-  private searchChatStallTrace(
+  private async searchChatStallTrace(
     dir: string,
     candidates: string[],
     requestedThreadId: string,
     keyword: string,
     rawKeyword: string,
-    limit: number,
-  ): ToolResponse {
-    const jsonlFiles = candidates.filter(file => file.endsWith('.jsonl')).slice(0, MAX_FILES_SCANNED);
+    limit: number | undefined,
+  ): Promise<ToolResponse> {
+    const jsonlFiles = candidates.filter(file => file.endsWith('.jsonl'));
     const timeline: ChatStallTraceProjection[] = [];
+    const seenEvents = new Set<string>();
     const typeMarker = /"type"\s*:\s*"chat_stall_trace"/;
 
     for (const filename of jsonlFiles) {
-      let content: string;
       try {
         const filePath = path.join(dir, filename);
         if (!fs.lstatSync(filePath).isFile()) continue;
-        content = readTail(filePath, MAX_BYTES_PER_FILE);
-        // A bounded tail can begin in the middle of a JSONL row; never treat that fragment as a record.
-        if (fs.statSync(filePath).size > MAX_BYTES_PER_FILE) {
-          const firstBoundary = content.indexOf('\n');
-          content = firstBoundary < 0 ? '' : content.slice(firstBoundary + 1);
+        for await (const line of this.fileReader.readLines(filePath)) {
+          if (!typeMarker.test(line)) continue;
+          let row: unknown;
+          try { row = JSON.parse(line) } catch { continue }
+          const projected = this.traceProjector.project(row, filename, requestedThreadId || undefined);
+          if (!projected) continue;
+          const identity = JSON.stringify([projected.threadId, projected.eventId]);
+          if (limit === undefined) {
+            if (seenEvents.has(identity)) continue;
+            seenEvents.add(identity);
+          } else if (timeline.some(event => event.threadId === projected.threadId && event.eventId === projected.eventId)) {
+            continue;
+          }
+          if (keyword && !this.matchesTraceKeyword(projected, keyword, rawKeyword)) continue;
+          this.keepMostRecent(timeline, projected, limit);
         }
       } catch {
         continue;
-      }
-
-      const lines = content.split('\n');
-      for (let index = lines.length - 1; index >= 0; index--) {
-        const line = lines[index];
-        if (!typeMarker.test(line)) continue;
-        let row: unknown;
-        try { row = JSON.parse(line) } catch { continue }
-        const projected = this.traceProjector.project(row, filename, requestedThreadId || undefined);
-        if (!projected) continue;
-        if (timeline.some(event => event.threadId === projected.threadId && event.eventId === projected.eventId)) continue;
-        if (keyword && !this.matchesTraceKeyword(projected, keyword, rawKeyword)) continue;
-        this.keepMostRecent(timeline, projected, limit);
       }
     }
 
@@ -315,6 +319,13 @@ export class SearchConversationLogsWorker extends BaseTool {
       ? rawKeyword.toLowerCase()
       : createHash('sha256').update(rawKeyword, 'utf8').digest('hex');
     return [record.runId, record.clientRunId, record.callId].some(identifier => identifier === lookup);
+  }
+
+  private resolveLimit(value: unknown): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    const limit = Number(value);
+    if (!Number.isFinite(limit) || limit <= 0) return undefined;
+    return Math.max(1, Math.floor(limit));
   }
 
   private buildEpisodes(timeline: ChatStallTraceProjection[]): ChatStallTraceEpisode[] {
@@ -348,7 +359,11 @@ export class SearchConversationLogsWorker extends BaseTool {
     return episodes;
   }
 
-  private keepMostRecent(timeline: ChatStallTraceProjection[], candidate: ChatStallTraceProjection, limit: number): void {
+  private keepMostRecent(timeline: ChatStallTraceProjection[], candidate: ChatStallTraceProjection, limit?: number): void {
+    if (limit === undefined) {
+      timeline.push(candidate);
+      return;
+    }
     let lower = 0;
     let upper = timeline.length;
     while (lower < upper) {
