@@ -4,6 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { BaseSequencer } from 'vitest/node';
@@ -60,5 +63,48 @@ test('runner keeps selection, one deadline and exit 124 when an instrumented Vit
     assert.match(errors[0], /timeout phase=vitest elapsedMs=60000 remainingMs=0 budgetMs=60000/);
   } finally {
     process.exitCode = priorExitCode;
+  }
+});
+
+// Story: Jonathon can see why an agent-tests shard failed before Vitest so CI failures can be fixed instead of hidden behind a generic exit code.
+// Asked: 2026-12-08 · Source: published-agents CI task brief
+// Catches: a setup failure that omits its diagnostic from the GitHub step summary and error annotation.
+test('runner publishes pre-Vitest diagnostics to the step summary and error annotation', async() => {
+  const priorExitCode = process.exitCode;
+  const priorSummaryPath = process.env.GITHUB_STEP_SUMMARY;
+  const directory = mkdtempSync(join(tmpdir(), 'sulla-pr-test-summary-'));
+  const summaryPath = join(directory, 'summary.md');
+  const errors = [];
+  writeFileSync(summaryPath, '');
+  process.env.GITHUB_STEP_SUMMARY = summaryPath;
+
+  const runner = new PerPrTestRunner({
+    clock: { now: () => 0 },
+    selector: { select: async() => { throw new Error('Vitest must not start after setup fails') } },
+    output: { log() {}, error: message => errors.push(message) },
+    vitestArgs: ['--shard=1/4'],
+    processRunner: {
+      async run() {
+        const error = new Error('node exited 1');
+        error.stderr = 'architecture-guard: FAILED (1 problem).\n  ✗ agent test setup diagnostic';
+        throw error;
+      },
+    },
+  });
+
+  try {
+    await runner.run();
+    const summary = readFileSync(summaryPath, 'utf8');
+    assert.match(summary, /Agent-tests setup failed before Vitest/);
+    assert.match(summary, /architecture-guard: FAILED/);
+    assert.match(summary, /agent test setup diagnostic/);
+    assert.ok(errors.some(message => String(message).includes('::error title=Agent-tests setup failed before Vitest::')));
+    assert.ok(errors.some(message => String(message).includes('agent test setup diagnostic')));
+    assert.equal(process.exitCode, 1);
+  } finally {
+    process.exitCode = priorExitCode;
+    if (priorSummaryPath === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+    else process.env.GITHUB_STEP_SUMMARY = priorSummaryPath;
+    rmSync(directory, { recursive: true, force: true });
   }
 });
