@@ -131,7 +131,9 @@ export class BrowserTabCdpIpc implements MainProcessIpcStep {
       authorize();
       if (tabId) mgr.wakeView(tabId);
       try {
-        return await mgr.agentScreenshots.capturePane(wc, authorize, options);
+        const capture = await mgr.agentScreenshots.capturePane(wc, authorize, options);
+        authorize();
+        return capture;
       } catch (err) {
         console.warn('[Sulla] browser-tab:capture-screenshot CDP error:', err);
         return null;

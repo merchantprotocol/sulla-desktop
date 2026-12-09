@@ -15,6 +15,7 @@ import { saveThreadState, loadThreadState } from '../nodes/ThreadStateStore';
 import { ApprovalService } from './ApprovalService';
 import { ThreadGraphCache } from './ThreadGraphCache';
 import { GraphStateAgentIdentity } from './GraphStateAgentIdentity';
+import { DelegatedTaskIdentityRestorer } from './DelegatedTaskIdentityRestorer';
 // Side-effect: ensure tool manifests are registered before any graph runs
 import '../tools/manifests';
 import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
@@ -326,6 +327,11 @@ export const GraphRegistry = {
    * Get or create AgentGraph — the standard graph for all tasks.
    * @param options Optional graph options that configure prompt directives, tool blocking, etc.
    */
+  restoreDelegatedTaskIdentity: async function(state: AgentGraphState, threadId: string): Promise<void> {
+    const { agentJobProvider } = await import('../app/Providers/AgentJobServiceProvider');
+    await new DelegatedTaskIdentityRestorer(agentJobProvider.jobs).restoreForThread(state, threadId);
+  },
+
   getOrCreate: async function(wsChannel: string, threadId: string, options?: { isTrustedUser?: 'trusted' | 'untrusted' | 'verify'; userVisibleBrowser?: boolean }): Promise<{
     graph: Graph<AgentGraphState>;
     state: AgentGraphState;
@@ -342,6 +348,7 @@ export const GraphRegistry = {
       const state = await buildAgentState(wsChannel, threadId, options);
       state.messages = [...cached.state.messages] as any;
       state.metadata.supportSessionId = cached.state.metadata.supportSessionId;
+      await GraphRegistry.restoreDelegatedTaskIdentity(state, threadId);
       registry.set(threadId, { graph, state });
       return { graph, state };
     }
@@ -354,6 +361,7 @@ export const GraphRegistry = {
         const state = await buildAgentState(wsChannel, threadId, options);
         state.messages = [...saved.messages] as any;
         state.metadata.supportSessionId = saved.metadata.supportSessionId;
+        await GraphRegistry.restoreDelegatedTaskIdentity(state, threadId);
         registry.set(threadId, { graph, state });
         return { graph, state };
       }

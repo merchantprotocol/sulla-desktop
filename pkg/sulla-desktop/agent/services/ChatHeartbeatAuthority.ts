@@ -5,7 +5,6 @@
 
 
 import {
-  CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES, CHAT_HEARTBEAT_MAX_DURATION_MS,
   defaultChatHeartbeatConfig, normalizeChatHeartbeatConfig,
   type ChatHeartbeatBeat, type ChatHeartbeatConfig, type ChatHeartbeatStatus,
 } from '@pkg/shared/chatHeartbeat';
@@ -26,6 +25,7 @@ interface Runtime {
   wake?: AbortController;
   busy?: boolean;
   writing?: boolean;
+  coalescedWake?: boolean;
 }
 
 interface HeartbeatListener {
@@ -37,19 +37,27 @@ const RETRY_MS = 5_000;
 
 /** The Desktop scheduler. Renderer attachment never starts, replaces or cancels a countdown. */
 export class ChatHeartbeatAuthority {
+  private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
   private readonly threads = new Map<string, Runtime>();
   private readonly operations = new Map<string, Promise<unknown>>();
   private readonly listeners = new Map<string, Set<HeartbeatListener>>();
   private hydration?: Promise<void>;
+  private readonly setTimer: typeof setTimeout;
+  private readonly clearTimer: typeof clearTimeout;
 
   constructor(private readonly store: ChatHeartbeatRecordStore, private readonly ports: {
     now(): number;
+    setTimer?: typeof setTimeout;
+    clearTimer?: typeof clearTimeout;
     isBusy(threadId: string): boolean;
     deliver: ChatHeartbeatDeliver;
     legacy(): Promise<ChatHeartbeatRecord[]>;
     setActive(threadId: string, active: boolean): void;
     pendingWait(target: ChatHeartbeatJobTarget): Promise<boolean>;
-  }, private readonly notices = new HeartbeatNoticeBuilder()) {}
+  }, private readonly notices = new HeartbeatNoticeBuilder()) {
+    this.setTimer = ports.setTimer ?? setTimeout;
+    this.clearTimer = ports.clearTimer ?? clearTimeout;
+  }
 
   hydrate(): Promise<void> {
     this.hydration ??= this.load().catch(error => {
@@ -66,13 +74,22 @@ export class ChatHeartbeatAuthority {
       await this.store.save(legacy);
       records.set(legacy.threadId, legacy);
     }
+    const now = this.ports.now();
     for (const [id, record] of records) {
       const runtime = this.runtime(id);
-      // Only a future countdown survives restart. Elapsed or in-flight ticks
-      // are dropped and start a new idle interval when the runtime is eligible.
-      runtime.state = record.nextAt !== null && record.nextAt <= this.ports.now()
-        ? { ...record, nextAt: null } : record;
-      this.ports.setActive(id, record.enabled && (record.expiresAt ?? 0) > this.ports.now());
+      // Deliver an overdue deadline once on recovery, then continue from now.
+      // Old busy-state pauses have no deadline, so treat those as one due beat too.
+      const deadlineElapsed = record.nextAt === null || record.nextAt <= now;
+      const recoverDeadline = record.enabled && record.intervalMinutes !== null
+        && (deadlineElapsed || record.paused === true);
+      const state = recoverDeadline
+        ? { ...record, paused: false, nextAt: deadlineElapsed ? now : record.nextAt, revision: record.revision + 1 }
+        : record.paused
+          ? { ...record, paused: false, revision: record.revision + 1 }
+          : record;
+      if (state !== record) await this.store.save(state);
+      runtime.state = state;
+      this.ports.setActive(id, state.enabled && (state.expiresAt === null || state.expiresAt > now));
       this.arm(id, runtime);
     }
   }
@@ -110,20 +127,27 @@ export class ChatHeartbeatAuthority {
       const previous = runtime.state;
       const now = this.ports.now();
       const requested = normalizeChatHeartbeatConfig({ ...config, message: config.message ?? previous?.message });
-      const intervalMinutes = requested.intervalMinutes === null ? null
-        : Math.max(target ? CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES : minimumMinutes, requested.intervalMinutes);
-      const enabled = intervalMinutes !== null;
-      const paused = enabled && (runtime.busy === true || this.ports.isBusy(threadId) || !!runtime.wake);
-      const nextAt = intervalMinutes === null || paused ? null
+      const desiredInterval = requested.intervalMinutes === null ? null : Math.max(minimumMinutes, requested.intervalMinutes);
+      const requestedExpiry = Object.prototype.hasOwnProperty.call(config, 'expiresAt')
+        ? requested.expiresAt ?? null
+        : previous?.enabled ? previous.expiresAt : null;
+      const enabled = desiredInterval !== null && (requestedExpiry === null || requestedExpiry > now);
+      const intervalMinutes = enabled ? desiredInterval : null;
+      const expiresAt = enabled ? requestedExpiry : null;
+      const startedAt = !enabled ? null
+        : previous?.enabled ? previous.startedAt ?? requested.startedAt ?? now : requested.startedAt ?? now;
+      const nextAt = !enabled ? null
         : previous?.enabled && previous.intervalMinutes === intervalMinutes && previous.nextAt !== null
+            && previous.nextAt > now
           ? previous.nextAt : now + intervalMinutes * 60_000;
       const state: ChatHeartbeatRecord = {
-        ...requested, threadId, channel, target, intervalMinutes, enabled, paused, pending: false, nextAt,
-        startedAt: enabled && !previous?.enabled ? now : previous?.startedAt ?? null,
-        expiresAt: enabled && !previous?.enabled ? now + CHAT_HEARTBEAT_MAX_DURATION_MS : previous?.expiresAt ?? null,
+        ...requested, threadId, channel, target, intervalMinutes, enabled, paused: false, pending: false, nextAt,
+        startedAt,
+        expiresAt,
         revision: (previous?.revision ?? 0) + 1, changedAt: now, actor: requested.setBy ?? 'human',
       };
       await this.commit(runtime, state);
+      runtime.coalescedWake = false;
       return this.status(state);
     });
   }
@@ -177,7 +201,7 @@ export class ChatHeartbeatAuthority {
       await this.store.save(state);
       if (invalidate) runtime.wake?.abort();
       runtime.state = state;
-      this.ports.setActive(state.threadId, state.enabled);
+      this.ports.setActive(state.threadId, state.enabled && (state.expiresAt === null || state.expiresAt > this.ports.now()));
       this.arm(state.threadId, runtime);
       for (const listener of this.listeners.get(state.threadId) ?? []) {
         try { listener.status(this.status(state)) } catch (error) { console.warn('[ChatHeartbeat] status listener failed:', error) }
@@ -200,19 +224,26 @@ export class ChatHeartbeatAuthority {
   }
 
   private arm(id: string, runtime: Runtime, retryMs?: number): void {
-    if (runtime.timer) clearTimeout(runtime.timer);
+    if (runtime.timer) this.clearTimer(runtime.timer);
     runtime.timer = undefined;
     const state = runtime.state;
-    if (!state?.enabled || state.expiresAt === null) return;
+    if (!state?.enabled || state.intervalMinutes === null) return;
     const now = this.ports.now();
     const due = retryMs !== undefined ? now + retryMs
-      : Math.min(state.expiresAt, runtime.wake ? Infinity : state.nextAt ?? now + 1_000);
-    runtime.timer = setTimeout(() => {
+      : Math.min(state.expiresAt ?? Infinity, state.nextAt ?? now + state.intervalMinutes * 60_000);
+    const delay = Math.min(Math.max(0, due - now), ChatHeartbeatAuthority.MAX_TIMER_DELAY_MS);
+    const timer = this.setTimer(() => {
+      if (runtime.timer !== timer) return;
       runtime.timer = undefined;
+      if (due > this.ports.now()) {
+        this.arm(id, runtime);
+        return;
+      }
       void this.serial(id, current => this.advance(id, current, true))
         .catch(error => this.retry(id, runtime, error));
-    }, Math.max(0, due - now));
-    runtime.timer.unref?.();
+    }, delay);
+    runtime.timer = timer;
+    timer.unref?.();
   }
 
   private retry(id: string, runtime: Runtime, error: unknown): void {
@@ -224,51 +255,62 @@ export class ChatHeartbeatAuthority {
     await this.expireIfDue(runtime);
     const state = runtime.state;
     if (!state?.enabled || state.intervalMinutes === null) return;
-    const busy = runtime.busy === true || this.ports.isBusy(id);
-    if (runtime.wake) return this.arm(id, runtime);
-    if (busy || state.nextAt === null || (!tick && state.paused)) {
-      const nextAt = busy ? null : this.ports.now() + state.intervalMinutes * 60_000;
-      if (nextAt !== state.nextAt || busy !== !!state.paused) {
-        await this.commit(runtime, { ...state, paused: busy, nextAt, revision: state.revision + 1 });
+    const now = this.ports.now();
+    const intervalMs = state.intervalMinutes * 60_000;
+    if (runtime.wake) {
+      if (tick && state.nextAt !== null && state.nextAt <= now) {
+        runtime.coalescedWake = true;
+        const nextAt = this.nextDeadline(state.nextAt, now, intervalMs);
+        await this.commit(runtime, { ...state, paused: false, nextAt, revision: state.revision + 1 }, false);
       } else this.arm(id, runtime);
       return;
     }
-    if (!tick || state.nextAt > this.ports.now()) return this.arm(id, runtime);
+    if (state.nextAt === null) {
+      await this.commit(runtime, { ...state, paused: false, nextAt: now + intervalMs, revision: state.revision + 1 }, false);
+      return;
+    }
+    if (!tick || state.nextAt > now) return this.arm(id, runtime);
 
-    // Persist consumption before starting asynchronous delivery. A crashed or offline
-    // process never replays an in-flight tick, and a replacement version fences it.
+    // Keep cadence anchored to the due deadline. If the timer was delayed long
+    // enough to cross another interval, skip catch-up and re-arm from now.
+    const nextAt = this.nextDeadline(state.nextAt, now, intervalMs);
+    await this.commit(runtime, { ...state, paused: false, nextAt, revision: state.revision + 1 }, false);
+    runtime.coalescedWake = false;
+    this.dispatch(id, runtime, state);
+  }
+
+  private nextDeadline(deadline: number, now: number, intervalMs: number): number {
+    const nextAt = deadline + intervalMs;
+    return nextAt > now ? nextAt : now + intervalMs;
+  }
+
+  private dispatch(id: string, runtime: Runtime, state: ChatHeartbeatRecord): void {
     const token = new AbortController();
     runtime.wake = token;
-    try {
-      await this.commit(runtime, { ...state, nextAt: null, revision: state.revision + 1 }, false);
-    } catch (error) {
-      runtime.wake = undefined;
-      throw error;
-    }
+    this.arm(id, runtime);
     void this.wake(id, runtime, state, token).catch(error => this.retry(id, runtime, error));
   }
 
   private async wake(id: string, runtime: Runtime, state: ChatHeartbeatRecord, token: AbortController): Promise<void> {
     const current = () => runtime.wake === token && !token.signal.aborted && !!runtime.state?.enabled
-      && !runtime.writing && this.ports.now() < (state.expiresAt ?? 0);
-    const readinessDeadline = this.ports.now() + 15_000;
-    const readinessSignal = AbortSignal.any([token.signal, AbortSignal.timeout(15_000)]);
-    const canDispatch = () => current() && !readinessSignal.aborted && this.ports.now() < readinessDeadline
-      && !runtime.busy && !this.ports.isBusy(id);
+      && !runtime.writing && (state.expiresAt === null || this.ports.now() < state.expiresAt);
+    const canDispatch = () => current();
+    const busy = runtime.busy === true || this.ports.isBusy(id);
     const interval = state.intervalMinutes!;
     let terminal = false;
     try {
       const pendingWait = state.target ? await this.ports.pendingWait(state.target).catch(() => false) : false;
       if (!canDispatch()) return;
       const message = this.notices.buildMessage({
-        message: state.message, intervalMinutes: interval, startedAt: state.changedAt,
-        expiresAt: state.expiresAt!, setBy: state.setBy, pendingWait,
+        message: state.message, intervalMinutes: interval, startedAt: state.startedAt ?? state.changedAt,
+        expiresAt: state.expiresAt, setBy: state.setBy, pendingWait,
       });
       const result = await this.ports.deliver(state.channel, id, message, interval, state.target, {
-        canDispatch, readinessSignal, actor: state.actor, changedAt: state.changedAt,
+        canDispatch, readinessSignal: token.signal, busy, actor: state.actor, changedAt: state.changedAt,
       });
       terminal = typeof result !== 'boolean' && result.terminal === true;
-      if (current() && (typeof result === 'boolean' ? result : result.delivered)) {
+      const accepted = typeof result === 'boolean' ? result : result.delivered || result.queued === true;
+      if (current() && accepted) {
         for (const listener of this.listeners.get(id) ?? []) {
           listener.beat?.({ threadId: id, createdAt: this.ports.now(), intervalMinutes: interval, message });
         }
@@ -280,7 +322,10 @@ export class ChatHeartbeatAuthority {
         if (active.wake !== token) return;
         active.wake = undefined;
         if (terminal && !token.signal.aborted && active.state?.enabled) await this.off(active, active.state);
-        else await this.advance(id, active, false);
+        else if (active.coalescedWake && !token.signal.aborted && active.state?.enabled) {
+          active.coalescedWake = false;
+          this.dispatch(id, active, active.state);
+        } else await this.advance(id, active, false);
       });
     }
   }

@@ -66,11 +66,16 @@ export async function saveScreenshot({ base64, mediaType, metadata }: CapturedSc
     throw new Error(`Browser returned an unexpected screenshot size: ${ width }×${ height }`);
   }
 
-  await fs.promises.writeFile(fullPath, buf);
   const thumbBuf = width > THUMBNAIL_WIDTH
     ? img.resize({ width: THUMBNAIL_WIDTH, quality: 'good' }).toJPEG(THUMBNAIL_QUALITY)
     : img.toJPEG(THUMBNAIL_QUALITY);
-  await fs.promises.writeFile(thumbPath, thumbBuf);
+  try {
+    await fs.promises.writeFile(fullPath, buf);
+    await fs.promises.writeFile(thumbPath, thumbBuf);
+  } catch (error) {
+    await Promise.allSettled([fs.promises.unlink(fullPath), fs.promises.unlink(thumbPath)]);
+    throw error;
+  }
 
   return {
     ...metadata,

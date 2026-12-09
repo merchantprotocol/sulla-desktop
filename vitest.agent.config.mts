@@ -173,6 +173,9 @@ if (agentTestConfig.test) {
     'pkg/sulla-desktop/agent/tests/Unit/Tools/ConversationServersTools.spec.ts',
     'pkg/sulla-desktop/agent/tests/Unit/Tools/ConversationServersToolSupport.spec.ts',
     'pkg/sulla-desktop/agent/tests/Unit/Tools/ConversationServersReplyInChannelThread.spec.ts',
+    // Website-login metadata and tainted browser history regressions.
+    'pkg/sulla-desktop/agent/services/IntegrationService.spec.ts',
+    'pkg/sulla-desktop/main/chromeApi/ChromeApiService.history.spec.ts',
     // Vault startup fatal-reporting regression coverage.
     'services/sulla-vault/test/StartupFailureReporter.spec.ts',
     'services/sulla-vault/test/brokerStreamingAdmission.spec.ts',

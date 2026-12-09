@@ -17,7 +17,16 @@ import { getJob } from './jobRegistry';
  * child is a desktop chat: the message steers its live turn, or starts a turn
  * when it is idle, through the same inject path the old message_tab used.
  */
-export async function sendJobMessage(input: { jobId: string; taskIndex?: number; message: string; waitForWake?: boolean; messageKind?: 'decision'; reviewItems?: string[]; closeReviewItems?: Array<{ id: string; status: 'wont_fix'; reason: string }> }): Promise<ToolResponse> {
+export async function sendJobMessage(input: {
+  jobId: string;
+  taskIndex?: number;
+  message: string;
+  waitForWake?: boolean;
+  messageKind?: 'decision';
+  reviewItems?: string[];
+  closeReviewItems?: Array<{ id: string; status: 'wont_fix'; reason: string }>;
+  onQueued?: (message: { id: string; taskIndex: number; threadId: string }) => void | Promise<void>;
+}): Promise<ToolResponse> {
   const { jobId, taskIndex, message } = input;
   if (!jobId || !message) {
     return { successBoolean: false, responseString: 'jobId and a non-empty message are required.' };
@@ -81,6 +90,12 @@ export async function sendJobMessage(input: { jobId: string; taskIndex?: number;
     target,
     record: await AgentJobMessagingModel.queueMessage(target, reviewMessageByTask.get(target.taskIndex) ?? message, messageKind),
   })));
+  for (const { target, record } of queued) {
+    try { await input.onQueued?.({ id: record.id, taskIndex: target.taskIndex, threadId: target.threadId ?? '' }) }
+    catch (error) { console.warn(`[send_job_message] queued-message observer failed for ${ jobId }:`, (error as Error).message) }
+  }
+  // Live routing only confirms that the message entered the current graph. The
+  // durable row becomes a receipt only after a provider-boundary acknowledgement.
   let deliveredLive = 0;
   const notWoken: Array<{ taskIndex: number; reason: string }> = [];
 
@@ -95,12 +110,10 @@ export async function sendJobMessage(input: { jobId: string; taskIndex?: number;
     };
 
     // Queue first (above), then route a live parent through the shared
-    // provider-boundary acknowledgement path. Marking the row delivered just
-    // because injectSteer accepted it would lose it if the live turn ended
-    // before consuming the steer.
+    // provider-boundary acknowledgement path. An accepted injection remains
+    // queued until the provider includes it in a model call.
     const { getBackendGraphWebSocketService } = await import('../../services/BackendGraphWebSocketService');
     if (getBackendGraphWebSocketService().steerOrchestratorMessageIfBusy(job?.parentChannel ?? 'sulla-desktop', target.threadId, message, meta)) {
-      deliveredLive += 1;
       continue;
     }
 
@@ -108,8 +121,6 @@ export async function sendJobMessage(input: { jobId: string; taskIndex?: number;
       const { messageAgentTab } = await import('../../services/AgentTabOpener');
       try {
         await messageAgentTab(target.threadId, job.tasks[target.taskIndex]?.agentId ?? '', message, meta);
-        await AgentJobMessagingModel.markMessagesDelivered([record.id], target.threadId);
-        deliveredLive += 1;
       } catch (err) {
         console.warn(`[send_job_message] tab delivery failed for ${ jobId }:`, (err as Error).message);
       }
@@ -144,8 +155,7 @@ export async function sendJobMessage(input: { jobId: string; taskIndex?: number;
           // false means the thread is mid-turn right now: wakeParkedAgent
           // declined to dispatch (so it cannot abort that live run) and the
           // already-queued message stays pending for the task's next turn.
-          const woken = await wake;
-          if (woken) deliveredLive += 1;
+          await wake;
         } catch (err) {
           console.warn(`[send_job_message] parked wake failed for ${ jobId } task ${ target.taskIndex }:`, (err as Error).message);
           notWoken.push({ taskIndex: target.taskIndex, reason: (err as Error).message });
@@ -156,7 +166,7 @@ export async function sendJobMessage(input: { jobId: string; taskIndex?: number;
     const { GraphRegistry } = await import('../../services/GraphRegistry');
     const running = GraphRegistry.get(target.threadId);
     if (!running) continue;
-    const accepted = injectSteer(running.state as any, {
+    injectSteer(running.state as any, {
       role:    'user',
       content: record.messageKind === 'decision' || record.messageKind === 'decision-fyi' ? message : `[Message from orchestrator]\n${ message }`,
       metadata: {
@@ -165,19 +175,25 @@ export async function sendJobMessage(input: { jobId: string; taskIndex?: number;
         ...meta,
       },
     } as any);
-    if (accepted) {
-      await AgentJobMessagingModel.markMessagesDelivered([record.id], target.threadId);
-      deliveredLive += 1;
+  }
+
+  // A provider may consume a message while this tool is routing later targets.
+  // Read durable receipts after routing so the response is accurate at return.
+  for (const { target, record } of queued) {
+    try {
+      const messages = await AgentJobMessagingModel.messagesForTask(jobId, target.taskIndex);
+      if (messages.some(message => message.id === record.id && message.deliveredAt !== undefined)) deliveredLive += 1;
+    } catch (err) {
+      console.warn(`[send_job_message] delivery receipt read failed for ${ jobId } task ${ target.taskIndex }:`, (err as Error).message);
     }
   }
 
-  return {
-    successBoolean: true,
-    responseString: JSON.stringify({
+  const result = {
       jobId,
       targetedTasks: queued.map(({ target }) => target.taskIndex),
       deliveredLive,
       queuedForNextBoundary: queued.length - deliveredLive,
+      messageIdsByTask: queued.map(({ target, record }) => ({ taskIndex: target.taskIndex, id: record.id, threadId: target.threadId ?? '' })),
       ...(reviewIds.length ? { reviewItemIds: reviewIds, reviewItemIdsByTask: reviewIdsByTask } : {}),
       ...(notWoken.length ? {
         notWoken: notWoken.map(entry => ({
@@ -185,8 +201,8 @@ export async function sendJobMessage(input: { jobId: string; taskIndex?: number;
           reason: `job is no longer parked, or its agent definition is missing (${ entry.reason }); the message stays queued and will be delivered at the task's next turn`,
         })),
       } : {}),
-    }, null, 2),
   };
+  return { successBoolean: true, result, responseString: JSON.stringify(result, null, 2) };
 }
 
 export class SendJobMessageWorker extends BaseTool {

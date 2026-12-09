@@ -2,8 +2,11 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { AgentTaskWait } from '../../app/Repositories/AgentTaskWaitRepository';
+import '../Support/TestHomeEnv';
+
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { AgentTaskWaitRepository, type AgentTaskWait } from '../../app/Repositories/AgentTaskWaitRepository';
+import { AgentWakeScheduler } from '../../services/AgentWakeScheduler';
 import { TestDatabase } from '../Support/TestDatabase';
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
@@ -55,9 +58,12 @@ dbDescribe('AgentTaskWaitRepository with real Postgres', () => {
     expect(persisted[0].status).toBe('parked');
     expect(persisted[0].tasks[0]).toMatchObject({ status: 'parked', waitReason: 'durable wait', wakeAt: wakeAt.getTime() });
 
-    expect(await repository.claim(job.jobId, 0)).toMatchObject({ state: 'claimed', reason: 'durable wait' });
+    const claim = await repository.claim(job.jobId, 0);
+    expect(claim).toMatchObject({ state: 'claimed', reason: 'durable wait', claimedUntil: expect.any(Date) });
     expect(await repository.claim(job.jobId, 0)).toBeNull();
     expect(await repository.cancel(job.jobId, 0)).toBe(false);
+    expect(await repository.completeClaim(job.jobId, 0, claim!.claimedUntil!)).toBe(true);
+    expect(await repository.claim(job.jobId, 0)).toBeNull();
   });
 
   it('releases an undelivered claimed wake back to the schedule, but never revives a cancelled one', async() => {
@@ -66,15 +72,71 @@ dbDescribe('AgentTaskWaitRepository with real Postgres', () => {
       { agentId: 'worker', label: 'waiter', prompt: 'wait', status: 'running', threadId: 'release-thread' },
     ]);
     expect(await schedule({ jobId: job.jobId, taskIndex: 0, wakeAt: new Date(Date.now() + 60_000), reason: 'deploy', state: 'scheduled' })).toBe(true);
-    expect(await repository.claim(job.jobId, 0)).toMatchObject({ state: 'claimed' });
+    const claim = await repository.claim(job.jobId, 0);
+    expect(claim).toMatchObject({ state: 'claimed', claimedUntil: expect.any(Date) });
 
     const retryAt = new Date(Date.now() + 30_000);
-    expect(await repository.release(job.jobId, 0, retryAt)).toMatchObject({ state: 'scheduled', reason: 'deploy', wakeAt: retryAt });
+    expect(await repository.release(job.jobId, 0, retryAt, claim!.claimedUntil!)).toMatchObject({ state: 'scheduled', reason: 'deploy', wakeAt: retryAt, claimedUntil: null });
     expect((await repository.scheduled()).map(wait => wait.jobId)).toContain(job.jobId);
 
     expect(await repository.cancel(job.jobId, 0)).toBe(true);
-    expect(await repository.release(job.jobId, 0, retryAt)).toBeNull();
+    expect(await repository.release(job.jobId, 0, retryAt, claim!.claimedUntil!)).toBeNull();
     expect(await repository.pending(job.jobId, 0)).toBeNull();
+  });
+
+  it('restores expired claims and lets only one concurrent claim own the next lease', async() => {
+    // risk: app restart or a hung wake strands a claimed row; concurrent schedulers must not double-fire it
+    const job = await registry.createJob([
+      { agentId: 'worker', label: 'waiter', prompt: 'wait', status: 'running', threadId: 'lease-thread' },
+    ]);
+    expect(await schedule({ jobId: job.jobId, taskIndex: 0, wakeAt: new Date(Date.now() - 60_000), reason: 'expired lease', state: 'scheduled' })).toBe(true);
+    const originalClaim = await repository.claim(job.jobId, 0);
+    expect(originalClaim?.claimedUntil).toBeInstanceOf(Date);
+    await database.query(`UPDATE agent_task_waits SET claimed_until=now() - interval '1 second' WHERE job_id=$1 AND task_index=0`, [job.jobId]);
+
+    expect((await repository.scheduled()).map(wait => wait.jobId)).toContain(job.jobId);
+    const concurrentRepository = new AgentTaskWaitRepository({
+      query: (sql: string, bindings: unknown[] = []) => database.query<any>(sql, bindings),
+    } as any);
+    const claims = await Promise.all([concurrentRepository.claim(job.jobId, 0), concurrentRepository.claim(job.jobId, 0)]);
+    expect(claims.filter(Boolean)).toHaveLength(1);
+    const winner = claims.find(Boolean)!;
+    expect(winner).toMatchObject({ state: 'claimed', reason: 'expired lease', claimedUntil: expect.any(Date) });
+    expect(await repository.completeClaim(job.jobId, 0, winner.claimedUntil!)).toBe(true);
+    expect(await repository.claim(job.jobId, 0)).toBeNull();
+    expect((await repository.scheduled()).map(wait => wait.jobId)).not.toContain(job.jobId);
+  });
+
+  it('startup fires overdue scheduled and expired-claimed rows exactly once', async() => {
+    // risk: restart skips claimed rows left by a hung wake, or concurrent startup restores double-fire one row
+    const scheduledJob = await registry.createJob([
+      { agentId: 'worker', label: 'scheduled', prompt: 'wait', status: 'running', threadId: 'startup-scheduled-thread' },
+    ]);
+    const claimedJob = await registry.createJob([
+      { agentId: 'worker', label: 'claimed', prompt: 'wait', status: 'running', threadId: 'startup-claimed-thread' },
+    ]);
+    const overdue = new Date(Date.now() - 60_000);
+    expect(await schedule({ jobId: scheduledJob.jobId, taskIndex: 0, wakeAt: overdue, reason: 'restart scheduled', state: 'scheduled' })).toBe(true);
+    expect(await schedule({ jobId: claimedJob.jobId, taskIndex: 0, wakeAt: overdue, reason: 'restart claimed', state: 'scheduled' })).toBe(true);
+    expect(await repository.claim(claimedJob.jobId, 0)).toMatchObject({ state: 'claimed', claimedUntil: expect.any(Date) });
+    await database.query(`UPDATE agent_task_waits SET claimed_until=now() - interval '1 second' WHERE job_id=$1 AND task_index=0`, [claimedJob.jobId]);
+
+    vi.useFakeTimers();
+    try {
+      const wake = vi.fn(async() => true);
+      const scheduler = new AgentWakeScheduler(repository, wake);
+      await scheduler.start();
+      await vi.runAllTimersAsync();
+      await vi.runAllTimersAsync();
+
+      expect(wake.mock.calls.map(([row]) => row.jobId).sort()).toEqual([claimedJob.jobId, scheduledJob.jobId].sort());
+      expect(wake).toHaveBeenCalledTimes(2);
+      expect(await repository.claim(claimedJob.jobId, 0)).toBeNull();
+      expect(await repository.claim(scheduledJob.jobId, 0)).toBeNull();
+      scheduler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the job running while a sibling task remains running', async() => {

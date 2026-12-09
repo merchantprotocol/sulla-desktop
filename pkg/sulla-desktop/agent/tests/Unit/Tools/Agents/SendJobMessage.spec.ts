@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const runtime = vi.hoisted(() => ({
   targetsForJob: vi.fn(async() => [{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' }]),
   queueMessage: vi.fn(async(_target: any, _message: string, messageKind = 'orchestrator') => ({ id: 'queued-message', messageKind })),
+  messagesForTask: vi.fn(async() => []),
   markMessagesDelivered: vi.fn(async() => undefined),
   wakeParkedAgent: vi.fn(async() => true),
   steerBusyMessage: vi.fn(() => false),
@@ -19,6 +20,7 @@ const runtime = vi.hoisted(() => ({
 vi.mock('../../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {
   targetsForJob: runtime.targetsForJob,
   queueMessage: runtime.queueMessage,
+  messagesForTask: runtime.messagesForTask,
   markMessagesDelivered: runtime.markMessagesDelivered,
 } }));
 vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: { jobs: { job: vi.fn(async() => runtime.job) }, reviewItems: {} } }));
@@ -40,6 +42,7 @@ describe('sendJobMessage', () => {
   beforeEach(() => {
     runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' }]);
     runtime.queueMessage.mockClear();
+    runtime.messagesForTask.mockReset().mockResolvedValue([]);
     runtime.markMessagesDelivered.mockClear();
     runtime.wakeParkedAgent.mockReset().mockResolvedValue(true);
     runtime.steerBusyMessage.mockReset().mockReturnValue(false);
@@ -98,6 +101,18 @@ describe('sendJobMessage', () => {
     }));
     expect(injectSteer).not.toHaveBeenCalled();
     expect(runtime.markMessagesDelivered).not.toHaveBeenCalled();
+    expect(JSON.parse(response.responseString)).toMatchObject({ deliveredLive: 0, queuedForNextBoundary: 1 });
+  });
+
+  it('reports delivered only after the durable receipt records model-call consumption', async() => {
+    // risk: parent sees a false delivery claim while the worker's next model call has not consumed the row.
+    runtime.targetsForJob.mockResolvedValue([{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'parent-thread' }]);
+    runtime.steerBusyMessage.mockReturnValue(true);
+    runtime.messagesForTask.mockResolvedValue([{ id: 'queued-message', deliveredAt: 123 } as any]);
+
+    const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'manager update' });
+
+    expect(runtime.messagesForTask).toHaveBeenCalledWith('parent-job', 0);
     expect(JSON.parse(response.responseString)).toMatchObject({ deliveredLive: 1, queuedForNextBoundary: 0 });
   });
 });

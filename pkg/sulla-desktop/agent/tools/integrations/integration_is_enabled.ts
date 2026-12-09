@@ -5,7 +5,9 @@
 
 import { integrations } from '../../integrations/catalog';
 import { getIntegrationService } from '../../services/IntegrationService';
+import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
+import { WebsiteAccountVisibility } from './WebsiteAccountVisibility';
 
 import { getExtensionService } from '@pkg/agent/services/ExtensionService';
 
@@ -15,6 +17,12 @@ import { getExtensionService } from '@pkg/agent/services/ExtensionService';
 export class IntegrationIsEnabledWorker extends BaseTool {
   name = '';
   description = '';
+
+  constructor(
+    private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
+    private readonly websiteAccounts: WebsiteAccountVisibility = new WebsiteAccountVisibility(credentialAccess),
+  ) { super() }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { account_type } = input;
 
@@ -41,10 +49,21 @@ export class IntegrationIsEnabledWorker extends BaseTool {
 
       await service.initialize();
 
-      const anyConnected = await service.isAnyAccountConnected(account_type);
-      const accounts = await service.getAccounts(account_type);
-      const activeAccountId = await service.getActiveAccountId(account_type);
-      const status = await service.getConnectionStatus(account_type, activeAccountId);
+      // Website status is derived from the scoped list, so a locked or unavailable vault must
+      // surface as an error instead of a successful "Enabled: No".
+      const agentId = this.credentialAccess.agentIdFrom(this.state?.metadata, this.executionContext);
+      const visibleAccounts = await this.websiteAccounts.visibleAccounts(service, account_type,
+        await service.getAccounts(account_type, { audience: 'agent', agentContext: this.executionContext }), agentId, this.executionContext);
+      const anyConnected = account_type === 'website'
+        ? visibleAccounts.some(account => account.connected)
+        : await service.isAnyAccountConnected(account_type, { agentContext: this.executionContext });
+      const activeAccount = visibleAccounts.find(account => account.active && account.humanItem !== true);
+      const activeAccountId = account_type === 'website'
+        ? activeAccount?.account_id ?? '(none)'
+        : await service.getActiveAccountId(account_type, { agentContext: this.executionContext });
+      const status = activeAccount
+        ? await service.getConnectionStatus(account_type, activeAccountId, { agentContext: this.executionContext })
+        : { connected_at: undefined, last_sync_at: undefined };
 
       let responseString = `Integration: ${ account_type } (${ catalogEntry.name })
 Enabled: ${ anyConnected ? 'Yes' : 'No' }
@@ -52,9 +71,13 @@ Active account: ${ activeAccountId }
 Connected at: ${ status.connected_at ? new Date(status.connected_at).toLocaleString() : 'Never' }
 Last sync at: ${ status.last_sync_at ? new Date(status.last_sync_at).toLocaleString() : 'Never' }`;
 
-      if (accounts.length > 1) {
-        responseString += `\n\nAccounts (${ accounts.length }):`;
-        for (const acct of accounts) {
+      if (visibleAccounts.length > 1 || (account_type === 'website' && visibleAccounts.some(account => account.humanItem === true))) {
+        responseString += `\n\nAccounts (${ visibleAccounts.length }):`;
+        for (const acct of visibleAccounts) {
+          if (this.websiteAccounts.isHumanWebsiteLogin(account_type, acct)) {
+            responseString += `\n- ${ await this.websiteAccounts.humanAccountSummary(service, acct, this.executionContext) }`;
+            continue;
+          }
           const marker = acct.active ? ' ★ ACTIVE' : '';
           responseString += `\n- ${ acct.label } (${ acct.account_id }) | ${ acct.connected ? 'Connected' : 'Disconnected' }${ marker }`;
         }
@@ -65,7 +88,7 @@ Last sync at: ${ status.last_sync_at ? new Date(status.last_sync_at).toLocaleStr
         responseString,
       };
     } catch (error) {
-      if (error instanceof Error) {
+      if (account_type !== 'website' && error instanceof Error) {
         return {
           successBoolean: false,
           responseString: `Error checking integration status: ${ error.message }`,

@@ -201,7 +201,8 @@ export class ChatPaneRouter implements ChatPaneShowPort {
   private itemKey(item: ChatPaneItem): string {
     if (item.kind === 'file') return `file:${ item.fileId }`;
     if (item.kind === 'artifact') return `artifact:${ item.artifactId }`;
-    return `url:${ item.url }`;
+    if (item.kind === 'url') return `url:${ item.url }`;
+    return `inline-browser:${ item.sessionId }`;
   }
 
   private reject(reason: ChatPaneRejection['reason'], message: string): ChatPaneRejection {

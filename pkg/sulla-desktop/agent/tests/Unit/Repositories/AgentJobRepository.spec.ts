@@ -9,6 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AgentJobRepository } from '../../../app/Repositories/AgentJobRepository';
 import { AgentJobChildrenQuery } from '../../../app/Repositories/AgentJobChildrenQuery';
 import { AgentJobRetentionRepository } from '../../../app/Repositories/AgentJobRetentionRepository';
+import { AgentJobTerminalErrorFormatter } from '../../../app/Services/AgentJobTerminalErrorFormatter';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 import { TestDatabase } from '../../Support/TestDatabase';
 import { up as normalizeTasks } from '../../../database/migrations/0155_normalize_agent_job_tasks';
@@ -57,6 +58,26 @@ dbDescribe('AgentJobRepository', () => {
     expect(claims.find(Boolean)).toMatchObject({ generation: 2 });
     expect(await database.query(`SELECT generation, result, completion FROM agent_job_result_history WHERE job_id = $1`, [input.jobId]))
       .toEqual([expect.objectContaining({ generation: 1, result: { answer: 1 }, completion: expect.objectContaining({ output: 'first' }) })]);
+  });
+
+  it('persists a failed task error class with the durable completion', async() => {
+    // risk: terminal manager failures lose their actionable error class in durable job state
+    const input = job('repository-terminal-error-class');
+    const terminal = new AgentJobTerminalErrorFormatter().describe(new TypeError('wake handler returned an invalid state'));
+    const completion = { label: 'lane', status: 'error' as const, output: terminal.output, threadId: 'thread-1', errorClass: terminal.errorClass };
+    input.status = 'failed';
+    input.finishedAt = Date.now();
+    input.error = terminal.output;
+    input.results = [completion];
+    input.tasks[0] = { ...input.tasks[0], status: 'error', finishedAt: input.finishedAt, completion };
+
+    await repository.insertJob(input);
+    await repository.complete(input);
+
+    const [stored] = await database.query<any>('SELECT error, results, tasks FROM agent_jobs WHERE job_id=$1', [input.jobId]);
+    expect(stored.error).toBe('TypeError: wake handler returned an invalid state');
+    expect(stored.results[0]).toMatchObject({ errorClass: 'TypeError' });
+    expect(stored.tasks[0].completion).toMatchObject({ errorClass: 'TypeError' });
   });
 
   it('reports open child work, including a child blocked on an unanswered question, and ignores settled children', async() => {

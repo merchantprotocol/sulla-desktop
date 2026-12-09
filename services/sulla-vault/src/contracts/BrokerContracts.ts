@@ -108,6 +108,8 @@ export interface BrokerIntegrationMetadataResponse {
     active:     boolean;
     revision:   number;
     properties: Record<string, string>;
+    /** True only for a personal human Login projected into the website integration. */
+    humanItem?: boolean;
     /** Non-secret Clerk policy metadata; an empty list means every agent is allowed. */
     allowedAgentIds?: string[];
   }>;
@@ -116,7 +118,7 @@ export interface BrokerIntegrationMetadataResponse {
 /** Agent-mode, caller-bound metadata read; Desktop supplies claims only after session verification. */
 export interface BrokerAgentIntegrationMetadataRequest {
   claims: BrokerClaims;
-  accountId: string;
+  accountId?: string;
 }
 
 /**

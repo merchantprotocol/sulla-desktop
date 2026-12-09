@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-// resolve_bridge.ts — Resolve only the caller's chat-owned inline browser session.
+// resolve_bridge.ts — Resolve an inline browser session for agent browser tools.
 
 import { inlineBrowserSessionService, type InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 
@@ -66,12 +66,12 @@ class InlineBrowserBridgeInstrumenter {
   }
 }
 
-/** Resolves a caller-owned bridge and instruments its activity/status updates. */
+/** Resolves an agent-accessible bridge and instruments its activity/status updates. */
 export class InlineBrowserBridgeResolver {
-  constructor(private readonly sessions: Pick<InlineBrowserSessionServicePort, 'bridgeForCaller' | 'runAction'>) {}
+  constructor(private readonly sessions: Pick<InlineBrowserSessionServicePort, 'bridgeForAgent' | 'runAction'>) {}
 
-  async resolveBridge(assetId: string | undefined, caller: TabCaller, activity?: string): Promise<BridgeResolution | ToolResponse> {
-    const resolved = await this.sessions.bridgeForCaller(caller, assetId);
+  async resolveBridge(assetId: string | undefined, _caller: TabCaller, activity?: string): Promise<BridgeResolution | ToolResponse> {
+    const resolved = await this.sessions.bridgeForAgent(assetId);
     if ('error' in resolved) {
       return { successBoolean: false, responseString: resolved.error };
     }

@@ -13,7 +13,6 @@ export const integrationsToolManifests: ToolManifest[] = [
     schemaDef:   {
       account_type:    { type: 'string', description: "The slug identifier of the integration (e.g. 'slack', 'github', 'hubspot')" },
       account_id:       { type: 'string', optional: true, description: 'Optional account ID to get credentials for a specific account. Defaults to the active account.' },
-      include_secrets:  { type: 'boolean', optional: true, description: 'When true, returns the full decrypted values for password/secret fields. Defaults to false, which masks sensitive values.' },
     },
     operationTypes: ['read'],
     loader:         () => import('./vault_read_secrets'),
@@ -105,7 +104,7 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:           'vault_list',
-    description:    'List the saved website logins this agent may autofill: safe name, site origin, and account_id only (never usernames or passwords). Pass account_id to vault/autofill to select a login. Includes website logins this agent saved with vault/create_password or vault/generate_password and a url. For API key items, use vault/list_api_keys and vault/request.',
+    description:    'List the saved website logins this agent may autofill: safe name and site origin (never usernames or passwords). Linked human logins omit their account ID; use the site origin with vault/autofill. Pass an account_id where shown to select a login. Includes website logins this agent saved with vault/create_password or vault/generate_password and a url. For API key items, use vault/list_api_keys and vault/request.',
     category:       'vault',
     schemaDef:      {},
     operationTypes: ['read'],

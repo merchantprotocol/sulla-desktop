@@ -222,6 +222,8 @@ export class AgentFleetProjectionService {
       lastActivityAt: new Date(activity.lastActivityAt).toISOString(),
       elapsed: this.elapsed(task.startedAt ?? job.createdAt, task.finishedAt),
       threadId: task.threadId ?? null,
+      branch: task.branch ?? null,
+      lastState: task.lastState ?? null,
       parentJobId: fields.parentJobId as string | null,
       parentTaskIndex: fields.parentTaskIndex as number | null,
       rootThreadId: fields.rootThreadId as string | null,
