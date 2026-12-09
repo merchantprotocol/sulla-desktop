@@ -19,7 +19,7 @@ interface ContactQuestion {
 export interface ContactDecisionStore {
   request(input: { kind: 'question'; title: string; questions: ContactQuestion[]; channel: string; conversationId: string; payload?: DecisionRecord['payload'] }, timeoutMs: number): Promise<{
     record: { id: string };
-    result: Promise<{ status: string; answers: { selected: string[] }[]; answeredBy?: { kind: 'human' | 'agent' } }>;
+    result: Promise<{ status: string; answers: { selected: string[] }[] }>;
   }>;
 }
 
@@ -33,10 +33,10 @@ class DesktopContactDecisionStore implements ContactDecisionStore {
 /**
  * Reuses the existing durable Ask/Decide question surface; no org-specific UI is introduced.
  *
- * Trust rule: only an explicit human click resolves a held contact request. A card that
- * has not reached the chat yet stays saved and is replayed by DecisionService; a request
- * that expires or is dismissed changes nothing — the messages stay held on the host and
- * the messenger may ask again later.
+ * Only an explicit selected answer resolves a held contact request. A card that has not
+ * reached the chat yet stays saved and is replayed by DecisionService; a request that
+ * expires or is dismissed changes nothing — the messages stay held on the host and the
+ * messenger may ask again later. Any authorized ancestor may answer the saved question.
  */
 export class OrgContactRequestDecisionPrompter implements OrgContactRequestPrompter {
   private readonly active = new Map<string, Promise<OrgContactPromptOutcome>>();
@@ -82,14 +82,10 @@ export class OrgContactRequestDecisionPrompter implements OrgContactRequestPromp
       questions,
       channel: this.channel,
       conversationId: first.data.conversationId,
-      payload: { decisionAuthority: 'human' },
     }, this.timeoutMs);
     // The decision and its chat card were saved together; the held messages are now awaiting this card.
     await prompt.shown();
     const answer = await result;
-    // Answering worker questions is open to ancestors, but releasing messages
-    // to a real person still requires the human's explicit consent.
-    if (answer.answeredBy?.kind !== 'human') return 'unanswered';
     const selected = answer.status === 'answered' ? answer.answers[0]?.selected[0] : undefined;
     const choice = selected ? this.choices[selected] : undefined;
     if (!choice) return 'unanswered';

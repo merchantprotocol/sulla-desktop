@@ -26,15 +26,16 @@ function decisions(result: Promise<{ status: string; answers: { selected: string
 }
 
 describe('OrgContactRequestDecisionPrompter', () => {
-  it('marks first-contact consent so the external release path can require the human actor', async () => {
-    // risk: external communication — answering a card is open, but only the human's explicit consent may release held messages.
+  it('does not mark a first-contact question human-only', async () => {
+    // risk: decision authority — an ancestor must be able to answer the same question as the human.
     const request = vi.fn(async () => ({ record: { id: 'decision-consent' }, result: new Promise<{ status: string; answers: { selected: string[] }[]; answeredBy?: { kind: 'human' | 'agent' } }>(() => {}) }));
     const decisionStore = { request } as unknown as ContactDecisionStore;
     const service = new OrgContactRequestDecisionPrompter(decisionStore);
 
     await service.request(prompt(vi.fn(async () => [])));
 
-    expect(request).toHaveBeenCalledWith(expect.objectContaining({ payload: { decisionAuthority: 'human' } }), expect.any(Number));
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.calls[0][0]).not.toHaveProperty('payload.decisionAuthority', 'human');
   });
 
   it('keeps the saved decision open and the request held while the human has not answered', async () => {
@@ -61,8 +62,8 @@ describe('OrgContactRequestDecisionPrompter', () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  it('accepts the parent answer as a decision outcome but keeps the external messages held', async() => {
-    // risk: external communication — a delegated agent must not impersonate the human's consent to send outside the system.
+  it('releases the held contact request for an explicit ancestor answer', async() => {
+    // risk: decision authority — a persisted ancestor answer must be honored without impersonating a human actor.
     const resolve = vi.fn(async() => []);
     const decisionStore = decisions(Promise.resolve({ status: 'answered', answers: [{ selected: ['Allow always'] }], answeredBy: { kind: 'agent' } }));
     const held = prompt(resolve);
@@ -71,7 +72,7 @@ describe('OrgContactRequestDecisionPrompter', () => {
     await service.request(held);
     await new Promise(resolveTick => setTimeout(resolveTick, 0));
     expect(held.shown).toHaveBeenCalledOnce();
-    expect(resolve).not.toHaveBeenCalled();
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('allow_always');
   });
 
   it('releases the held messages after a human answer', async() => {
