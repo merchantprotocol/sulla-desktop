@@ -5,13 +5,14 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { ParkedAgentRehydrator } from '../../../services/ParkedAgentRehydrator';
+import { WorkerPromptBuilder } from '../../../tools/agents/workerMessaging';
 import type { AgentJob } from '../../../tools/agents/jobRegistry';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 
 const parkedJob = (): AgentJob => ({
   jobId: 'manager-job', status: 'parked', createdAt: 1, finishedAt: null,
-  taskCount: 1, results: [], parentChannel: 'sulla-desktop', parentThreadId: 'root',
+  taskCount: 1, results: [], parentChannel: 'sulla-desktop', parentThreadId: 'root-parent-thread', parentAgentId: 'real-parent-agent',
   tasks: [{ agentId: 'coding-manager-sol', label: 'manager', prompt: 'own', status: 'parked', threadId: 'manager-thread', depth: 1, provider: 'codex', model: 'gpt-6.1-sol', effort: 'max', workerModelRoute: { version: 1, slug: 'coding-manager-sol', agentId: 'old-id', revision: 1, selected: 0, candidates: [{ provider: 'codex', model: 'gpt-6.2-sol' }] } }],
 });
 
@@ -65,8 +66,28 @@ describe('ParkedAgentRehydrator', () => {
     expect(identity).toMatchObject({ agentId: 'coding-manager-sol', taskIndex: 0, job: { jobId: 'manager-job' } });
     const state = { metadata: {} as Record<string, unknown> };
     service.apply(state, identity!);
-    expect(state.metadata).toMatchObject({ agentId: 'coding-manager-sol', isSubAgent: true, delegatedJobId: 'manager-job', subAgentDepth: 1, agent: { provider: 'codex', model: 'gpt-6.1-sol', effort: 'max' } });
+    expect(state.metadata).toMatchObject({ agentId: 'coding-manager-sol', isSubAgent: true, delegatedJobId: 'manager-job', delegatedTaskIndex: 0, managerAgentId: 'real-parent-agent', managerThreadId: 'root-parent-thread', subAgentDepth: 1, agent: { provider: 'codex', model: 'gpt-6.1-sol', effort: 'max' } });
+    expect(new WorkerPromptBuilder().build(state.metadata)).toContain('Manager: real-parent-agent (thread root-parent-thread, job manager-job)');
     expect(state.metadata).not.toHaveProperty('workerModelRoute');
+  });
+
+  it('clears stale parent aliases when the durable row has no parent thread or agent id', async() => {
+    // risk: a restarted worker could message an obsolete manager after its durable parent identity was removed.
+    const job = parkedJob();
+    delete job.parentAgentId;
+    delete job.parentThreadId;
+    const service = new ParkedAgentRehydrator(
+      { findByTaskThread: async() => job },
+      { findBySlug: async() => ({ slug: 'coding-manager-sol', enabled: true, status: 'production' }) },
+      vi.fn(), vi.fn(),
+    );
+    const identity = await service.resolve('manager-thread');
+    const state = { metadata: { managerAgentId: 'stale-manager', managerThreadId: 'stale-thread', parentAgentId: 'stale-parent', parentThreadId: 'stale-parent-thread' } as Record<string, unknown> };
+    service.apply(state, identity!);
+    expect(state.metadata).toMatchObject({ managerAgentId: 'sulla-desktop' });
+    expect(state.metadata).not.toHaveProperty('managerThreadId');
+    expect(state.metadata).not.toHaveProperty('parentAgentId');
+    expect(state.metadata).not.toHaveProperty('parentThreadId');
   });
 
   it('recognizes terminal delegated threads so late children cannot resurrect them', async() => {
