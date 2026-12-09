@@ -31,11 +31,11 @@ function reply(data: unknown) {
   return { stdout: JSON.stringify({ ok: true, data }), stderr: '', exitCode: 0 };
 }
 
-function setup() {
+function setup(windowTitle = marker) {
   const registry = new DesktopSnapshotRegistry();
   const worker = new DesktopWorker(registry, new DesktopTargetPolicy(), 'darwin');
   function call(tool: string, input: unknown) { worker.name = tool; return worker['_validatedCall'](input); }
-  const ownWindow = { id: 'w1', pid: ownPid, title: marker, app_name: alias };
+  const ownWindow = { id: 'w1', pid: ownPid, title: windowTitle, app_name: alias };
   const otherWindow = { id: 'w2', pid: 1234, title: 'Calculator', app_name: 'Calculator' };
 
   edge.runCommand.mockReset().mockImplementation(async(_binary, args: string[]) => {
@@ -63,6 +63,21 @@ describe('native desktop credential privacy', () => {
     expect(result.responseString).toContain(marker);
     expect(edge.runCommand).toHaveBeenCalledWith(expect.any(String), expect.arrayContaining(['snapshot']), expect.any(Object));
   });
+
+  it.each(['Keychain Access', '1Password', 'Bitwarden', 'localhost:4777'])(
+    'refuses a window titled %s even when its app name is not protected', async(title) => {
+      const { call } = setup(title);
+
+      const result = await call('snapshot', { app: alias, window_id: 'w1' });
+
+      expect(result).toEqual({
+        successBoolean: false,
+        responseString: 'Desktop control refused: this app or window is privacy-protected.',
+      });
+      expect(edge.runCommand).toHaveBeenCalledTimes(1);
+      expect(edge.runCommand).toHaveBeenCalledWith(expect.any(String), expect.arrayContaining(['list-windows']), expect.any(Object));
+    },
+  );
 
 
   it.each(['stdout', 'stderr'])('never publishes malformed helper %s in a desktop response', async(stream) => {
