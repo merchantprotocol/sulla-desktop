@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-/** Privacy policy for desktop automation targets. */
+/** Explicitly protected desktop targets. */
 export class DesktopTargetPolicy {
   private readonly blockedTargets = ['keychain access', '1password', 'bitwarden', 'localhost:4777'];
 

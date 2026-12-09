@@ -85,6 +85,7 @@ import {
   resolveAgentTaskForDispatch,
 } from '../workflow/lockedCoreRoutineExecution';
 
+import type { BaseThreadState } from '../nodes/Graph';
 import type { WorkflowPlaybookState, PlaybookNodeOutput, WorkflowHumanInputWait } from '../workflow/types';
 import { shouldWakeWorkflowConversation } from '../workflow/workflowContinuation';
 import { hostPort, loopbackOrigin } from '@pkg/utils/instance';
@@ -1589,7 +1590,7 @@ export class PlaybookController<TState = any> {
             throwIfAborted(signal);
             const toolActionId = randomUUID();
             RunActivity.recordActionForMetadata((state as any).metadata, 'tool_start', step.toolName, toolActionId);
-            const toolResult = await Promise.resolve().then(() => tool.invoke(step.params, state)).finally(() => {
+            const toolResult = await tool.invoke(step.params, state as unknown as BaseThreadState).finally(() => {
               RunActivity.recordActionForMetadata((state as any).metadata, 'tool_end', step.toolName, toolActionId);
             });
 

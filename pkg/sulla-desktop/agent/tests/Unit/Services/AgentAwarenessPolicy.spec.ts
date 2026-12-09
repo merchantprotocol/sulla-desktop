@@ -6,13 +6,13 @@ import { describe, expect, it } from 'vitest';
 import { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 
 describe('AgentAwarenessPolicy', () => {
-  it('hides only launch and discovery tools while retaining worker reporting tools', () => {
+  it('hides launch and discovery tools while retaining parent-management and worker reporting tools', () => {
     // risk: workers can see sibling work or lose the tools needed to report their own result.
     const policy = new AgentAwarenessPolicy();
     const tools = ['meta/spawn_agent', 'agents/directory', 'agents_list_agents', 'check_agent_jobs', 'send_job_message', 'stop_agent_job', 'start_agent_conversation', 'send_agent_message', 'read_agent_conversation', 'close_agent_conversation', 'promote_to_tab', 'report_progress', 'return_result', 'wait', 'org/directory', 'github_get_pr'];
     const definitions = tools.map(name => ({ type: 'function', function: { name } }));
-    expect(policy.filterToolNames(tools, { agent_awareness: false })).toEqual(['report_progress', 'return_result', 'wait', 'org/directory', 'github_get_pr']);
-    expect(policy.filterTools(definitions, { agent_awareness: false }).map(tool => tool.function.name)).toEqual(['report_progress', 'return_result', 'wait', 'org/directory', 'github_get_pr']);
+    expect(policy.filterToolNames(tools, { agent_awareness: false })).toEqual(['check_agent_jobs', 'send_job_message', 'stop_agent_job', 'report_progress', 'return_result', 'wait', 'org/directory', 'github_get_pr']);
+    expect(policy.filterTools(definitions, { agent_awareness: false }).map(tool => tool.function.name)).toEqual(['check_agent_jobs', 'send_job_message', 'stop_agent_job', 'report_progress', 'return_result', 'wait', 'org/directory', 'github_get_pr']);
     expect(policy.filterToolNames(tools, { agent_awareness: true })).toEqual(tools);
     expect(policy.filterTools(definitions, { agent_awareness: true })).toEqual(definitions);
     expect(policy.filterToolNames(tools)).toEqual(tools);

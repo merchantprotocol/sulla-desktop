@@ -4,7 +4,8 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { prepareWorkerTurnPrompt, WorkerPromptBuilder } from '../../tools/agents/workerMessaging';
+import '../Support/TestHomeEnv';
+import { prepareWorkerTurnPrompt, WorkerPromptBuilder, WorkerTurnPromptBuilder } from '../../tools/agents/workerMessaging';
 
 describe('WorkerPromptBuilder', () => {
   it('injects the delegated job identity and Sulla-only waiting rules', () => {
@@ -24,8 +25,28 @@ describe('WorkerPromptBuilder', () => {
 
   it('includes tracked review-item obligations in the delegated worker prompt', async() => {
     // risk: a worker could return without acknowledging or closing manager review findings
-    const prompt = await prepareWorkerTurnPrompt({ metadata: { isSubAgent: true } }, 'base prompt');
+    const { prompt } = await prepareWorkerTurnPrompt({ metadata: { isSubAgent: true } }, 'base prompt');
     expect(prompt).toContain('Tracked review items arrive with ids');
     expect(prompt).toContain('return_result is refused');
+  });
+
+  it('keeps a queued manager message pending until the prepared prompt crosses its model-call boundary', async() => {
+    // risk: delivery status must not drop while a worker turn has not yet included the text in a model call.
+    const rows = [{ id: 'job-message-1', jobId: 'job-1', taskIndex: 0, message: 'Use the second test path.', createdAt: 1 }];
+    const queue = {
+      pendingMessagesForThread: async(threadId: string) => threadId === 'worker-thread' ? rows.filter(row => !('deliveredAt' in row)) : [],
+      markMessagesDelivered: async(ids: string[], threadId: string) => {
+        if (threadId === 'worker-thread' && ids.includes('job-message-1')) (rows[0] as any).deliveredAt = 2;
+      },
+    };
+    const prepared = await new WorkerTurnPromptBuilder(queue as any).build({
+      metadata: { isSubAgent: true, threadId: 'worker-thread' }, messages: [],
+    }, 'Continue the task');
+
+    expect(prepared.prompt).toContain('Use the second test path.');
+    expect(rows[0]).not.toHaveProperty('deliveredAt');
+    await prepared.acknowledge();
+    await prepared.acknowledge();
+    expect(rows[0]).toHaveProperty('deliveredAt', 2);
   });
 });

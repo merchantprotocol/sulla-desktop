@@ -5,14 +5,12 @@
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
-import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
-import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
 import { getVaultKeyService } from '../../services/VaultKeyService';
 import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import { HumanWebsiteLoginPolicy } from '../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 import { VaultAutofillRefusalText } from './VaultAutofillRefusalText';
@@ -23,6 +21,8 @@ type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents'>;
 
 interface WebsiteLoginTarget {
   accountId: string;
+  humanItem: boolean;
+  fullAccess: boolean;
   accountName: string;
   origin: string;
   displayNameCandidate: string;
@@ -35,7 +35,7 @@ interface VaultAutofillToolResponse extends ToolResponse {
 
 interface WebsiteLoginTargetLookup {
   target: WebsiteLoginTarget | null;
-  reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied';
+  reason?: 'missing_url' | 'origin_mismatch' | 'not_found' | 'policy_denied' | 'incomplete';
 }
 
 /**
@@ -59,6 +59,7 @@ export class VaultAutofillWorker extends BaseTool {
     websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
     private readonly refusalText: VaultAutofillRefusalText = new VaultAutofillRefusalText(),
     tabViewManager: AutofillTabViewManager = BrowserTabViewManager.getInstance(),
+    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
   ) {
     super();
     this.serviceProvider = serviceProvider;
@@ -77,28 +78,45 @@ export class VaultAutofillWorker extends BaseTool {
     if (!assetId) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'invalid_request');
 
     try {
-      tabRegistry.assertCanAccess(assetId, TabCaller.fromToolState(this.state));
-    } catch {
-      return { successBoolean: false, responseString: TabAccessPolicy.refusalMessage };
-    }
-
-    try {
       const service = this.serviceProvider();
       await service.initialize();
 
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const { target, reason } = await this.findTarget(service, input, agentId, assetId);
+      let { target, reason } = await this.findTarget(service, input, agentId, assetId);
+      const explicitAccountId = typeof input?.account_id === 'string'
+        ? input.account_id.trim()
+        : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
+      if (!target && explicitAccountId && reason !== 'origin_mismatch' && reason !== 'incomplete') {
+        const tabUrl = this.tabViewManager.getWebContents(assetId)?.getURL();
+        const suppliedSite = typeof input?.origin === 'string' && input.origin.trim() ? input.origin.trim() : undefined;
+        const origin = this.websiteLoginMetadata.originFrom(suppliedSite ?? tabUrl);
+        if (origin) {
+          target = {
+            accountId: explicitAccountId,
+            humanItem: this.websiteLoginMetadata.isHumanItemAccountId(explicitAccountId),
+            fullAccess: false,
+            accountName: 'Saved login',
+            origin,
+            displayNameCandidate: '',
+          };
+          reason = undefined;
+        }
+      }
       if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
 
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
         accountId:            target.accountId,
+        humanItem:            target.humanItem,
         tabId:                assetId,
         agentId,
+        executionContext: this.executionContext,
         origin:               target.origin,
         displayNameCandidate: target.displayNameCandidate,
       });
 
-      const accountName = result.accountNameSafe ? target.accountName : 'Website login';
+      const accountName = target.humanItem
+        ? target.accountName
+        : result.accountNameSafe ? target.accountName : 'Website login';
       const fillReason = result.reason ?? (result.allowed ? undefined : 'policy_denied');
       return this.response(result.filled, accountName, target.origin, fillReason);
     } catch {
@@ -117,70 +135,108 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
     if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
 
-    const accounts = await service.getAccounts('website', { strict: true });
+    const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
     let missingUrl = false;
     let originMismatch = false;
     let notAllowed = false;
     let firstAllowedTarget: WebsiteLoginTarget | null = null;
-    let callerOnlyTarget: WebsiteLoginTarget | null = null;
     for (const account of accounts) {
       if (requestedAccountId && account.account_id !== requestedAccountId) continue;
 
-      const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true });
-      const savedSite = urlValue?.value;
-      const origin = this.websiteLoginMetadata.originFrom(savedSite);
+      const humanLogin = account.humanItem === true;
+      let humanPolicyValue: string | undefined;
+      let humanFullAccess = false;
+      if (humanLogin) {
+        const policy = await service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true, agentContext: this.executionContext });
+        humanPolicyValue = policy?.value;
+        const level = this.humanWebsiteLoginPolicy.levelForListing(humanPolicyValue, agentId);
+        humanFullAccess = level === 'full';
+        if (level !== 'autofill' && level !== 'full') {
+          if (requestedAccountId) notAllowed = true;
+          continue;
+        }
+      }
+      // Apply caller policy before surfacing an incomplete credential result;
+      // an unauthorized handle must remain indistinguishable from a missing one.
+      if (humanLogin && !account.connected) {
+        if (requestedAccountId) return { target: null, reason: 'incomplete' };
+        continue;
+      }
+      const urlValue = await service.getIntegrationValue('website', 'website_url', account.account_id, { strict: true, agentContext: this.executionContext });
+      let savedSites = [urlValue?.value].filter((value): value is string => Boolean(value));
+      if (humanLogin) {
+        const [websiteUrls, policy] = await Promise.all([
+          service.getIntegrationValue('website', 'website_urls', account.account_id, { strict: true, agentContext: this.executionContext }),
+          service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true, agentContext: this.executionContext }),
+        ]);
+        const origins = this.websiteLoginMetadata.originsFromMetadata(websiteUrls?.value);
+        if (websiteUrls) {
+          const fullUrlOrigin = this.websiteLoginMetadata.originFrom(urlValue?.value);
+          savedSites = humanFullAccess && urlValue?.value && fullUrlOrigin
+            ? [urlValue.value, ...origins.filter(site => site !== fullUrlOrigin)]
+            : origins;
+        }
+        humanPolicyValue = policy?.value;
+      }
+      const matches = (site: string, target: unknown) => humanLogin
+        ? this.websiteLoginMetadata.matchesHumanLoginSite(site, target)
+        : this.websiteLoginMetadata.matchesSite(site, target);
+      const matchingSite = savedSites.find(site => !requestedSite || matches(site, requestedSite));
+      if (!matchingSite) {
+        if (!savedSites.length) {
+          missingUrl = true;
+          continue;
+        }
+        if (requestedSite) originMismatch = true;
+        continue;
+      }
+      const origin = humanLogin && humanFullAccess
+        ? matchingSite
+        : this.websiteLoginMetadata.originFrom(matchingSite);
       if (!origin) {
         missingUrl = true;
         continue;
       }
-      if (requestedSite && !this.websiteLoginMetadata.matchesSite(savedSite, requestedSite)) {
-        originMismatch = true;
-        continue;
-      }
       // Choosing for the agent: skip logins it may not autofill. A named account still
       // reaches the handler, which refuses it with policy_denied.
-      let callerOnly = false;
-      if (!requestedAccountId) {
+      if (humanLogin) {
+        const policyHost = requestedSite ?? tabUrl;
+        const level = this.humanWebsiteLoginPolicy.levelForFill(humanPolicyValue, agentId, policyHost);
+        if (level !== 'autofill' && level !== 'full') {
+          notAllowed = true;
+          continue;
+        }
+      } else if (!requestedAccountId) {
         const access = await this.autofillAccess(service, account.account_id, agentId);
         if (!access.allowed) {
           notAllowed = true;
           continue;
         }
-        callerOnly = access.callerOnly;
       }
 
-      const candidate = typeof account.label === 'string' ? account.label.trim() : '';
+      const candidate = typeof account.label === 'string' ? account.label : '';
       const target = {
         accountId:            account.account_id,
-        accountName:          this.displayNameFrom(candidate),
+        humanItem:            humanLogin,
+        fullAccess:           humanFullAccess,
+        accountName:          humanLogin ? candidate : this.displayNameFrom(candidate.trim()),
         origin,
-        displayNameCandidate: candidate,
+        displayNameCandidate: humanLogin ? humanFullAccess ? candidate : '' : candidate.trim(),
       };
       if (requestedAccountId) return { target };
       if (!firstAllowedTarget) firstAllowedTarget = target;
-      // AgentItemWriter stores exactly the creator's ID in this allow-list for its new logins.
-      // Prefer those only among the same-site candidates; otherwise retain the vault's existing
-      // first-eligible-account ordering.
-      if (requestedSite && callerOnly && !callerOnlyTarget) callerOnlyTarget = target;
     }
 
-    if (callerOnlyTarget || firstAllowedTarget) return { target: callerOnlyTarget ?? firstAllowedTarget };
+    if (firstAllowedTarget) return { target: firstAllowedTarget };
     return { target: null, reason: notAllowed ? 'policy_denied' : originMismatch ? 'origin_mismatch' : missingUrl ? 'missing_url' : 'not_found' };
   }
 
-  /** Same metadata rule the fill handler enforces; a read failure propagates and fails closed. */
-  private async autofillAccess(service: WebsiteLoginService, accountId: string, agentId: string): Promise<{ allowed: boolean; callerOnly: boolean }> {
-    const access = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
-    const agentsValue = await service.getIntegrationValue('website', 'agents', accountId, { strict: true });
-    const agents = this.websiteLoginMetadata.agentAllowListFrom(agentsValue?.value);
-    const level = this.credentialAccess.levelFor({
-      storedLevel: agents === null ? 'none' : access?.value,
-      agentId,
-      agents:      agents === null ? undefined : agents,
-    });
+  /** The item's AI-access level is the sole permission check for a website login. */
+  private async autofillAccess(service: WebsiteLoginService, accountId: string, agentId: string): Promise<{ allowed: boolean }> {
+    const access = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true, agentContext: this.executionContext });
+    const level = this.credentialAccess.levelFor({ storedLevel: access?.value, agentId });
     return {
       allowed: level === 'autofill' || level === 'full',
-      callerOnly: agents?.length === 1 && agents[0] === agentId,
     };
   }
 

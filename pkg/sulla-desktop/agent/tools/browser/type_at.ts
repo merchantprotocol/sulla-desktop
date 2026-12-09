@@ -28,6 +28,7 @@ export class TypeCoordinatesWorker extends BaseTool {
     const { x, y, text } = input;
     const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Typed on the page');
     if (!isBridgeResolved(result)) return result;
+
     try {
       // Click to focus the target element
       const clicked = await result.bridge.clickAtCoordinate(x, y);
