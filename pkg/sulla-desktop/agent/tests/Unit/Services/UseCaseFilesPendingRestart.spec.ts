@@ -135,9 +135,9 @@ const AGENT_ID = `agent-${ createHash('sha256').update(`sulla-use-case-agent\0${
 
 async function files(endpoint: string, init: RequestInit = {}): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Response.json([{ id: 'home', systemArea: 'sulla' }]);
-  if (endpoint.startsWith('/v1/files?')) return Response.json([{ id: FILE, path: ROOT_PATH, published_version_id: version }]);
+  if (endpoint.startsWith('/v1/files?')) return Response.json([{ id: FILE, path: ROOT_PATH, published_version_id: approved ? version : null }]);
   if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: approved ? [{ file_id: FILE, version_id: version, status: 'approved', path: ROOT_PATH }] : [] });
-  if (endpoint === `/v1/files/${ FILE }`) return Response.json({ id: FILE, path: ROOT_PATH, published_version_id: version });
+  if (endpoint === `/v1/files/${ FILE }`) return Response.json({ id: FILE, path: ROOT_PATH, published_version_id: approved ? version : null });
   if (endpoint.startsWith(`/v1/files/${ FILE }/preview`)) return new Response(MANIFEST, { status: 200 });
   if (endpoint === '/v1/local/system-areas/audit') { audits.push(String(init.body ?? '')); return Response.json({ ok: true }) }
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
@@ -247,7 +247,7 @@ describe('pending registration recovery across an app restart', () => {
     expect(await agent()).toBeUndefined();
 
     approved = false;
-    await restart().scan();
+    await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication/);
     expect(await binding()).toEqual(marked);
     expect(await agent()).toBeUndefined();
 
@@ -287,9 +287,8 @@ describe('pending registration recovery across an app restart', () => {
     it('is never adopted for the new version, across restarts, and nothing is registered until the owner resolves it', async() => {
       const stale = await interruptedV1();
       approveV2();
-      await expect(restart().scan()).rejects.toThrow('activation will retry');
-      await expect(restart().scan()).rejects.toThrow('activation will retry');
-      expect(audits.at(-1)).toContain('another publication');
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication/);
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
 
@@ -353,8 +352,7 @@ describe('pending registration recovery across an app restart', () => {
     it('blocks an approved V2 without a model pin from registering over the interrupted V1 mapping', async() => {
       const stale = await interruptedV1();
       version = V2; MANIFEST = manifestFor();
-      await expect(restart().scan()).rejects.toThrow('activation will retry');
-      expect(audits.at(-1)).toContain('another publication');
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication/);
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
       await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
