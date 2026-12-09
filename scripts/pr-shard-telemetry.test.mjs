@@ -127,3 +127,23 @@ test('failure summary lists every unique test while keeping the annotation count
   assert.equal(emitted.length, 10);
   assert.ok(emitted.slice(1).every(line => line.startsWith('::error')));
 });
+
+// Story: A maintainer can tell which tests caused an unhandled Vitest error so the correct regression is fixed.
+// Asked: 2026-12-08 · Source: published-agents CI task brief
+// Catches: annotations for repeated errors in one file collapsing distinct failing test names into one entry.
+test('failure summary keeps distinct test names from multiline unhandled-error annotations', () => {
+  const summary = new AgentTestFailureSummary();
+  const emitted = [];
+  const annotation = name => `::error file=pkg/sulla-desktop/agent/services/PublishApprovalSettlement.ts,line=79,title=Unhandled error::Unhandled error: TypeError: this.lookup.openPublishApprovalsForFile is not a function%0AThe latest test that might've caused it is "${name}".%0A`;
+
+  summary.capture(annotation('shows a publish card in Detailed'));
+  summary.capture(annotation('shows a publish card in Standard'));
+  summary.capture(annotation('shows a publish card in Detailed'));
+  const failures = summary.flush(line => emitted.push(line));
+
+  assert.equal(failures.length, 2);
+  assert.ok(failures.some(failure => failure.includes('shows a publish card in Detailed')));
+  assert.ok(failures.some(failure => failure.includes('shows a publish card in Standard')));
+  assert.ok(emitted[0].includes('shows a publish card in Detailed'));
+  assert.ok(emitted[0].includes('shows a publish card in Standard'));
+});

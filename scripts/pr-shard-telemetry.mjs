@@ -48,7 +48,14 @@ function compactAnnotation(annotation) {
   }));
   const file = fields.file ? decodeWorkflowData(fields.file) : 'test';
   const line = fields.line ? `:${decodeWorkflowData(fields.line)}` : '';
-  const message = decodeWorkflowData(match[2]).split(/\r?\n/, 1)[0].replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '').trim();
+  const decoded = decodeWorkflowData(match[2]).replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '');
+  const implicatedTests = [...decoded.matchAll(/latest test that might(?:'|’)ve caused it is\s+["'`]([^"'`]+)["'`]/gi)]
+    .map(result => result[1].trim()).filter(Boolean);
+  const firstLine = decoded.split(/\r?\n/, 1)[0].replace(/\s+/g, ' ').trim();
+  const uniqueTests = [...new Set(implicatedTests)];
+  const message = uniqueTests.length
+    ? `${uniqueTests.map(name => `test "${name}"`).join(', ')}: ${firstLine}`
+    : firstLine;
   return `${file}${line} — ${message || fields.title || 'failed'}`;
 }
 
