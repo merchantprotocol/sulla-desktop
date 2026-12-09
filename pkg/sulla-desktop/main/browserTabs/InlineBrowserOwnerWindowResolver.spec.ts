@@ -55,4 +55,24 @@ describe('InlineBrowserOwnerWindowResolver', () => {
 
     await expect(resolver.resolve('thread-not-open')).resolves.toBe(fallback);
   });
+
+  it('re-resolves from the fallback to the chat’s current window and follows later window moves', async() => { // risk: a late-mounted or moved chat leaves its browser card stranded in the fallback window
+    const fallback = owner(1);
+    let currentOwner = owner(2);
+    const host = contents();
+    let hosts: Array<{ tabId: string; contents: WebContents; descriptor: unknown }> = [];
+    const resolver = new InlineBrowserOwnerWindowResolver(
+      { chatTabHosts: () => hosts },
+      { getByIds: async() => new Map() },
+      () => currentOwner,
+      () => fallback,
+    );
+
+    await expect(resolver.resolve('late-chat')).resolves.toBe(fallback);
+    hosts = [{ tabId: 'late-chat-tab', contents: host, descriptor: { mode: 'chat', agentChat: { threadId: 'late-chat' } } }];
+    expect(resolver.currentWindow('late-chat')).toBe(currentOwner);
+
+    currentOwner = owner(3);
+    expect(resolver.currentWindow('late-chat')).toBe(currentOwner);
+  });
 });

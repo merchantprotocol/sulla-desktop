@@ -180,6 +180,8 @@ export class BrowserTabViewManager {
   private lastActiveAt = new Map<string, number>();
   /** Last real human mouseDown/keyDown inside any tab page (ms epoch). */
   private lastPageUserInputAt = 0;
+  private readonly lastHumanInputAtByTab = new Map<string, number>();
+  private readonly humanControlledInlineSessions = new Set<string>();
   private sleepingTabs = new Set<string>();
   private faviconUrls = new Map<string, string>(); // tabId → current page's favicon URL
   private viewHealth = new Map<string, ViewHealth>();
@@ -214,10 +216,6 @@ export class BrowserTabViewManager {
 
   setInlineSurfaceBounds(sessionId: string, rect: InlineBrowserRect, visible: boolean): boolean {
     const updated = this.inlineSurfaceManager?.setBounds(sessionId, rect, visible) ?? false;
-    if (updated && visible) {
-      const view = this.views.get(sessionId);
-      if (view && this.inlineSurfaceManager?.ownsView(view)) this.parkedEmulation.clear(view.webContents);
-    }
     if (updated && !visible) {
       // The inline manager has detached the surface. Reconcile this session
       // through the same attached, offscreen path used by background tabs.
@@ -229,6 +227,11 @@ export class BrowserTabViewManager {
 
   resetInlineSurfaceHumanInput(sessionId: string): void {
     this.inlineSurfaceManager?.resetHumanInput(sessionId);
+  }
+
+  setInlineSessionHumanControl(sessionId: string, controlled: boolean): void {
+    if (controlled) this.humanControlledInlineSessions.add(sessionId);
+    else this.humanControlledInlineSessions.delete(sessionId);
   }
 
   displayDpr(window: Electron.BrowserWindow | null): number | null {
@@ -344,8 +347,9 @@ export class BrowserTabViewManager {
       storePath = path.join(Electron.app.getPath('userData'), 'browser-site-permissions.json');
     } catch { /* tests / app not ready — keep decisions in memory */ }
 
-    const policy = new BrowserPermissionPolicy(new SitePermissionStore(storePath), async(origin, description) => {
-      const parent = this.activeAgentWindow();
+    const policy = new BrowserPermissionPolicy(new SitePermissionStore(storePath), async(origin, description, promptParent) => {
+      const preferred = promptParent as Electron.BrowserWindow | undefined;
+      const parent = preferred && !preferred.isDestroyed() ? preferred : this.activeAgentWindow();
       const options: Electron.MessageBoxOptions = {
         type:      'question',
         buttons:   ['Block', 'Allow'],
@@ -362,15 +366,7 @@ export class BrowserTabViewManager {
     });
 
     const isUserVisible = (wc: Electron.WebContents): boolean => {
-      const tabId = [...this.views].find(([, view]) => view.webContents === wc)?.[0];
-      const owner = tabId ? this.ownerFor(tabId) : null;
-      if (tabId && owner && this.focusedFor(owner) === tabId) return true;
-      // Popup windows (OAuth, "sized" window.open) are real, visible windows.
-      try {
-        return !!Electron.BrowserWindow.fromWebContents(wc);
-      } catch {
-        return false;
-      }
+      return this.permissionRequestContext(wc).userVisible;
     };
 
     sess.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) => {
@@ -378,11 +374,24 @@ export class BrowserTabViewManager {
     });
     sess.setPermissionRequestHandler((wc, permission, callback, details) => {
       const origin = originOf((details as any)?.requestingUrl) ?? originOf(wc.getURL());
-      const permissionParent = this.ownerFor([...this.views.keys()].find(id => this.views.get(id)?.webContents === wc) ?? '');
-
-      policy.request({ permission, origin, details: details as any, userVisible: isUserVisible(wc) })
+      const context = this.permissionRequestContext(wc);
+      policy.request({ permission, origin, details: details as any, userVisible: isUserVisible(wc), promptParent: context.promptParent })
         .then(callback, () => callback(false));
     });
+  }
+
+  private permissionRequestContext(wc: Electron.WebContents): { userVisible: boolean; promptParent?: Electron.BrowserWindow } {
+    const entry = [...this.views].find(([, view]) => view.webContents === wc);
+    const tabId = entry?.[0];
+    const owner = tabId ? this.ownerFor(tabId) : null;
+    if (entry && this.inlineSurfaceManager?.ownsView(entry[1])) return { userVisible: true, promptParent: owner ?? undefined };
+    if (tabId && owner && this.focusedFor(owner) === tabId) return { userVisible: true };
+    // Popup windows (OAuth, "sized" window.open) are real, visible windows.
+    try {
+      return { userVisible: !!Electron.BrowserWindow.fromWebContents(wc) };
+    } catch {
+      return { userVisible: false };
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -527,6 +536,8 @@ export class BrowserTabViewManager {
     this.lastActiveAt.delete(tabId);
     this.sleepingTabs.delete(tabId);
     this.faviconUrls.delete(tabId);
+    this.lastHumanInputAtByTab.delete(tabId);
+    this.humanControlledInlineSessions.delete(tabId);
     this.clearPendingCredentials(tabId);
     if (mainWindow && this.focusedFor(mainWindow) === tabId) {
       this.focusedTabIds.delete(mainWindow.id);
@@ -1579,13 +1590,15 @@ export class BrowserTabViewManager {
    * has no opener to postMessage the credential back to, so accounts.google.com
    * bounces through /restart → /signin/oauth → /accountchooser forever.
    */
-  private buildWindowOpenHandler() {
+  private buildWindowOpenHandler(tabId?: string) {
+    const inlineSessionId = tabId && this.isInlineSessionId(tabId) ? tabId : undefined;
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
       if (this.isPopupRequest(details)) {
         return {
           action:                        'allow',
           outlivesOpener:                false,
           overrideBrowserWindowOptions:  {
+            ...(inlineSessionId ? { show: false } : {}),
             autoHideMenuBar: true,
             // Deliberately no width/height here — Electron already derives
             // those from `details.features`, and hardcoding them would
@@ -1601,7 +1614,7 @@ export class BrowserTabViewManager {
         };
       }
 
-      openUrlInApp(details.url);
+      openUrlInApp(details.url, inlineSessionId ? { agentOrigin: true, ownerWindow: this.ownerFor(inlineSessionId) } : undefined);
 
       return { action: 'deny' };
     };
@@ -1631,17 +1644,22 @@ export class BrowserTabViewManager {
     }
   }
 
+  private isInlineSessionId(tabId: string): boolean {
+    return tabId.startsWith('inline-');
+  }
+
   /**
    * Apply browser-tab semantics to a popup Electron just created for us:
    * same window-open policy, console forwarding, and a guard so a popup can
    * never outlive the app window it belongs to.
    */
-  private configurePopupWindow(popup: Electron.BrowserWindow, url: string, ownerForPopup: () => Electron.BrowserWindow | null): void {
+  private configurePopupWindow(popup: Electron.BrowserWindow, url: string, ownerForPopup: () => Electron.BrowserWindow | null,
+    inlineSessionId?: string): void {
     console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
-    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler());
+    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(inlineSessionId));
     popup.webContents.on('did-create-window', (nested, details) => {
-      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup);
+      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, inlineSessionId);
     });
 
     popup.webContents.on('console-message', (event) => {
@@ -1662,21 +1680,29 @@ export class BrowserTabViewManager {
     };
     bindOwnerClose();
 
-    popup.once('ready-to-show', () => popup.focus());
+    popup.once('ready-to-show', () => {
+      if (this.shouldShowPopupInactive(inlineSessionId)) popup.showInactive();
+      else popup.focus();
+    });
+  }
+
+  private shouldShowPopupInactive(inlineSessionId?: string): boolean {
+    if (!inlineSessionId || this.humanControlledInlineSessions.has(inlineSessionId)) return false;
+    return Date.now() - (this.lastHumanInputAtByTab.get(inlineSessionId) ?? 0) > 1_500;
   }
 
   private attachListeners(tabId: string, view: WebContentsView): void {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    wc.setWindowOpenHandler(this.buildWindowOpenHandler());
+    wc.setWindowOpenHandler(this.buildWindowOpenHandler(tabId));
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
     // session/handlers the tab views use so nested popups behave too.
     wc.on('did-create-window', (popup, details) => {
       const owner = currentOwner();
-      if (owner) this.configurePopupWindow(popup, details.url, currentOwner);
+      if (owner) this.configurePopupWindow(popup, details.url, currentOwner, this.isInlineSessionId(tabId) ? tabId : undefined);
     });
 
     const sendState = () => {
@@ -1733,6 +1759,7 @@ export class BrowserTabViewManager {
       const now = Date.now();
       if (isRecentSyntheticInput(wc, now)) return;
       this.lastPageUserInputAt = now;
+      this.lastHumanInputAtByTab.set(tabId, now);
       if (now - lastUserInputAt < 1_000) return;
       lastUserInputAt = now;
       const owner = currentOwner();
