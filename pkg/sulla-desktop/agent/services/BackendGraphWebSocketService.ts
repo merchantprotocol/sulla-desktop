@@ -12,6 +12,7 @@ import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import { SUPPORT_TOOL_NAMES } from '@pkg/agent/tools/support/manifests';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { CompletionKey } from '../app/Services/CompletionKey';
+import { InputProducerId } from '../types/InputProducerId';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
@@ -473,6 +474,20 @@ export class BackendGraphWebSocketService {
     const unique = new Map<string, PendingCompletion>();
     for (const entry of entries) unique.set(CompletionKey.of(entry), entry);
     return [...unique.values()];
+  }
+
+  /** Add each ordinary completion as its own actionable input in a non-completion turn. */
+  private appendCompletionInputs(state: AgentGraphState, entries: PendingCompletion[]): void {
+    for (const entry of entries) {
+      if (CompletionKey.isStall(entry)) continue;
+      DeferredStallInput.appendActionable(state, {
+        id: nextMessageId(), role: 'user', content: formatCompletionBatch([entry]), timestamp: Date.now(),
+        metadata: {
+          source: 'sub_agent_completion', inputSource: 'system',
+          inputProducerId: CompletionKey.inputProducerId(entry), completionEntries: [entry],
+        },
+      } as any);
+    }
   }
 
   private hasParentInput(state: AgentGraphState, kind: ParentInputWaitKind, inputId: string): boolean {
@@ -1050,6 +1065,7 @@ export class BackendGraphWebSocketService {
     const metadata = {
       source: 'agent_inbox',
       inputSource: 'system',
+      inputProducerId: InputProducerId.agentInbox(inboxMessageId),
       inboxMessageIds: [inboxMessageId],
       ...(entry.envelope.ids.remoteA2a ? { remoteA2a: entry.envelope.ids.remoteA2a } : {}),
       ...(entry.envelope.ids.remoteA2aStop ? { remoteA2aStop: entry.envelope.ids.remoteA2aStop } : {}),
@@ -1085,6 +1101,16 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
+    if (entries.length > 1) {
+      // Each durable inbox row starts its own graph input, independent of its batch position.
+      let aggregate: AgentInboxDeliveryReceipt = 'accepted';
+      for (const entry of entries) {
+        const receipt = await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry], context);
+        if (receipt === 'failed') return receipt;
+        if (receipt === 'deferred') aggregate = 'deferred';
+      }
+      return aggregate;
+    }
     const human = entries.every(entry => entry.envelope.kind === 'human');
     const decisionAnswers = entries.filter(entry => entry.envelope.kind === 'human'
       && DecisionAnswerDelivery.decisionIdFromOutboxId(entry.envelope.ids?.messageId));
@@ -1106,13 +1132,15 @@ export class BackendGraphWebSocketService {
     const lifecycleNotice = steerEntries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
     if (activeThreadRun && steerEntries.length) {
       if (lifecycleNotice && target.threadId) await this.cancelLifecycleParentWait(target.threadId);
-      const inboxMessageIds = steerEntries.map(entry => entry.envelope.ids.messageId);
-      const queuedAtById = new Map(steerEntries.map(entry => [entry.envelope.ids.messageId, entry.queuedAtMs ?? Date.now()] as [string, number]));
+      const inboxMessageId = steerEntries[0].envelope.ids.messageId;
+      const inboxMessageIds = [inboxMessageId];
+      const queuedAtById = new Map<string, number>([[inboxMessageId, steerEntries[0].queuedAtMs ?? Date.now()]]);
       const injected = await this.injectActiveParentInput(target.channel, target.threadId!, 'agent_inbox', this.agentInbox.render(steerEntries), {
         source: 'agent_inbox',
         inputSource: 'system',
+        inputProducerId: InputProducerId.agentInbox(inboxMessageId),
         inboxMessageIds,
-        relayed: steerEntries.some(entry => entry.envelope.ids.relayed === true),
+        relayed: steerEntries[0].envelope.ids.relayed === true,
       }, inboxMessageIds, [], queuedAtById);
       const hasLiveWaiter = target.threadId ? agentJobLifecycle.hasLiveWaiter(target.threadId) : false;
       if (lifecycleNotice && target.threadId && (hasLiveWaiter
@@ -1175,8 +1203,9 @@ export class BackendGraphWebSocketService {
         human ? 'keyboard' : 'system',
         {
           source: 'agent_inbox', workerMappingNewHumanTurn: human,
-          inboxMessageIds: entries.map(entry => entry.envelope.ids.messageId),
-          relayed: entries.some(entry => entry.envelope.ids.relayed === true),
+          inputProducerId: InputProducerId.agentInbox(entries[0].envelope.ids.messageId),
+          inboxMessageIds: [entries[0].envelope.ids.messageId],
+          relayed: entries[0].envelope.ids.relayed === true,
           ...(humanDecisionId ? { humanSend: {
             sendId: DecisionAnswerDelivery.sendId(humanDecisionId), route: 'idle', path: 'sent_fresh',
             enqueuedAtMs: entries[0].queuedAtMs ?? Date.now(),
@@ -1222,15 +1251,16 @@ export class BackendGraphWebSocketService {
       if (regular.length) {
         // Do not await advisory-stall validation before steering real helper
         // results: a later completion could otherwise overtake this batch.
-        const queuedAtById = new Map(regular.map(entry => [CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()] as [string, number]));
-        const injected = this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch(regular), {
-          source: 'sub_agent_completion',
-          inputSource: 'system',
-          completionEntries: regular,
-        }, regular.map(CompletionKey.of), regular, queuedAtById);
-        if (!injected) for (const entry of regular) {
-          if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
-          else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+        for (const entry of regular) {
+          const completionId = CompletionKey.inputProducerId(entry);
+          const queuedAtById = new Map<string, number>([[CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()]]);
+          const injected = this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch([entry]), {
+            source: 'sub_agent_completion', inputSource: 'system', inputProducerId: completionId, completionEntries: [entry],
+          }, [CompletionKey.of(entry)], [entry], queuedAtById);
+          if (!injected) {
+            if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
+            else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+          }
         }
       }
       if (stalls.length) {
@@ -1271,9 +1301,12 @@ export class BackendGraphWebSocketService {
       }
       const parked = await parkedAgentRehydrator.resolve(threadId);
       const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      return this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
-        source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
-      });
+      for (const entry of entries) {
+        await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
+          source: 'sub_agent_completion', inputProducerId: CompletionKey.inputProducerId(entry),
+          completionEntries: [entry], renderCompletionEntries: true,
+        });
+      }
     }).catch(err => {
       // Requeue (enqueue would drop these claimed entries as duplicates) with
       // backoff, so a persistent failure is retried later, not hot-looped.
@@ -1737,10 +1770,16 @@ export class BackendGraphWebSocketService {
       }
       const checkin = await this.restartResumeCheckin(current.jobId, index);
       if (this.recoveryAbort.signal.aborted || controller.signal.aborted) { receipt = 'failed'; return }
+      let inputProducerId = task.inputProducerId;
+      if (!inputProducerId) {
+        inputProducerId = `agent-task:${ current.jobId }:${ index }:${ task.generation ?? 1 }`;
+        const updated = await agentJobProvider.states.transition(current.jobId, index, { inputProducerId });
+        if (updated?.tasks[index]?.inputProducerId !== inputProducerId) { receipt = 'failed'; return }
+      }
       receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
         agentRestartResumePacket(current, task, index, checkin),
         task.threadId, undefined, task.agentId, 'system', {
-          source: 'runtime_restart_recovery', delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
+          source: 'runtime_restart_recovery', inputProducerId, delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
           ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
         }, undefined, controller);
       if (receipt === 'failed') console.warn('[BackendGraphWS] Interrupted worker turn failed; recovery will not replay it in this startup.');
@@ -2533,6 +2572,7 @@ export class BackendGraphWebSocketService {
 
       let deferredStalls: PendingCompletion[] = [];
       let regularCompletions: PendingCompletion[] | undefined;
+      let separateCompletionInputs = false;
       if (!decisionTurn && Array.isArray(metadata?.completionEntries)) {
         const claimed: PendingCompletion[] = metadata.completionEntries;
         const entries = claimed.some(entry => entry.noticeKind === 'stall')
@@ -2541,7 +2581,15 @@ export class BackendGraphWebSocketService {
         if (!entries.length && metadata.source === 'sub_agent_completion' && !message && !metadata.attachments?.length && !metadata.fileReferences?.length) return 'accepted';
         deferredStalls = entries.filter(entry => CompletionKey.isStall(entry));
         regularCompletions = entries.filter(entry => !CompletionKey.isStall(entry));
-        if (metadata.renderCompletionEntries) message = [message, formatCompletionBatch(regularCompletions)].filter(Boolean).join('\n\n');
+        separateCompletionInputs = Boolean(metadata.renderCompletionEntries) &&
+          (metadata.source !== 'sub_agent_completion' || regularCompletions.length > 1 || Boolean(message));
+        if (metadata.renderCompletionEntries && !separateCompletionInputs) {
+          message = [message, formatCompletionBatch(regularCompletions)].filter(Boolean).join('\n\n');
+          if (!metadata.inputProducerId && regularCompletions.length === 1) {
+            metadata.inputProducerId = CompletionKey.inputProducerId(regularCompletions[0]);
+          }
+        }
+        if (separateCompletionInputs) delete metadata.completionEntries;
         delete metadata.renderCompletionEntries;
       }
 
@@ -2694,7 +2742,9 @@ export class BackendGraphWebSocketService {
         id: nextMessageId(), role: 'user', content: '', timestamp: Date.now(),
         metadata: DeferredStallInput.metadata(channelId, threadId, deferredStalls),
       });
-      if (!deferredStalls.length || contextualMessage || hasAttachments) {
+      if (separateCompletionInputs && regularCompletions?.length) this.appendCompletionInputs(state, regularCompletions);
+      const appendMainInput = !separateCompletionInputs || Boolean(contextualMessage) || hasAttachments || Boolean(humanSend);
+      if (appendMainInput && (!deferredStalls.length || contextualMessage || hasAttachments || humanSend)) {
         const inputMessage = {
           id:        humanSend ? `user_${ humanSend.sendId }` : nextMessageId(),
           role:      'user',
