@@ -7,14 +7,14 @@ import Electron from 'electron';
 
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { InlineBrowserChannels } from '@pkg/shared/inlineBrowser';
-import { inlineBrowserSessionService, type InlineBrowserSessionService } from '@pkg/main/browserTabs/InlineBrowserSessionService';
+import { inlineBrowserSessionService, type InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 import type { MainProcessIpcContext, MainProcessIpcStep } from './MainProcessIpcContext';
 
 /** Chat-owned controls for inline agent browser sessions. No handler changes window or tab focus. */
 export class InlineBrowserSessionIpc implements MainProcessIpcStep {
   readonly name = 'inline-browser-sessions';
 
-  constructor(private readonly sessions: InlineBrowserSessionService = inlineBrowserSessionService) {}
+  constructor(private readonly sessions: InlineBrowserSessionServicePort = inlineBrowserSessionService) {}
 
   async register(ctx: MainProcessIpcContext): Promise<void> {
     const ownerWindow = (event: Electron.IpcMainInvokeEvent): Electron.BrowserWindow => {

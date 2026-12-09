@@ -59,12 +59,26 @@ describe('InlineBrowserSessionService', () => {
   it('keeps separately opened sites addressable for the same chat and delegated execution', async() => {
     // risk: two agent-owned sites in one chat overwrite one another or become cross-agent accessible.
     const first = await service.openOrNavigate({ caller: caller(), assetId: 'site-a', url: 'https://one.example.test/' });
-    const second = await service.openOrNavigate({ caller: caller(), assetId: 'site-b', url: 'https://two.example.test/' });
+    const secondCaller = caller({ executionThreadId: 'worker-thread-2', agentId: 'worker-2', jobId: 'job-2', taskIndex: 4 });
+    const second = await service.openOrNavigate({ caller: secondCaller, assetId: 'site-b', url: 'https://two.example.test/' });
+    const unownedCaller = caller({ executionThreadId: 'worker-thread-3', agentId: 'worker-3', jobId: 'job-3', taskIndex: 7 });
 
     expect(first.snapshot.sessionId).not.toBe(second.snapshot.sessionId);
     expect(service.findForCaller(caller(), first.snapshot.sessionId)?.assetId).toBe('site-a');
-    expect(service.findForCaller(new TabCaller('other-thread'), 'site-a')).toBeNull();
+    expect(service.findForCaller(secondCaller, 'site-a')).toBeNull();
+    expect(await service.bridgeForCaller(secondCaller, 'site-a')).toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
+    expect(service.findForCaller(unownedCaller)).toBeNull();
+    expect(await service.bridgeForCaller(unownedCaller)).toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
     expect(service.listForThread('root-chat').map(session => session.sessionId)).toEqual([first.snapshot.sessionId, second.snapshot.sessionId]);
+  });
+
+  it('restores a loading state after page-state reads instead of marking a pending navigation idle', async() => {
+    // risk: the inline card hides a slow or failed navigation as idle before its load event arrives.
+    const opened = await service.openOrNavigate({ caller: caller(), assetId: 'slow-load', url: 'https://slow.example.test/' });
+
+    await service.runAction(opened.snapshot.sessionId, 'Captured page snapshot', async() => 'snapshot');
+
+    expect(service.snapshot(opened.snapshot.sessionId)?.status).toBe('loading');
   });
 
   it('holds a browser action during human control and resumes only after hand-back', async() => {
@@ -91,8 +105,10 @@ describe('InlineBrowserSessionService', () => {
     expect(service.close(opened.snapshot.sessionId, true)).toBe(true);
     await expect(waiting).resolves.toBe(false);
     await expect(service.bridgeForCaller(caller(), 'closed')).resolves.toEqual({ error: HUMAN_CLOSED_BROWSER_MESSAGE });
+    await expect(service.bridgeForCaller(caller())).resolves.toEqual({ error: HUMAN_CLOSED_BROWSER_MESSAGE });
     expect(service.snapshot(opened.snapshot.sessionId)?.status).toBe('closed');
     expect(views.destroyView).toHaveBeenCalledWith(opened.snapshot.sessionId);
+    await expect(service.closeForCaller(caller(), 'closed')).resolves.toEqual({ closed: false, response: HUMAN_CLOSED_BROWSER_MESSAGE });
 
     const reopened = await service.openOrNavigate({ caller: caller(), assetId: 'closed', url: 'https://example.test/' });
     expect(reopened.snapshot.sessionId).not.toBe(opened.snapshot.sessionId);

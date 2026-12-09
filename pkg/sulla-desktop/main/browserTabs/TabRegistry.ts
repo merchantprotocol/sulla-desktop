@@ -167,9 +167,10 @@ export class TabRegistry {
    * caller's own, so its later tool calls without an assetId land here.
    */
   open(input: { viewport?: AgentViewport; assetId: string; url: string; title?: string; origin?: 'user' | 'agent'; owner?: TabOwner; ownerWindow?: Electron.BrowserWindow; bounds?: Electron.Rectangle; active?: boolean; caller?: TabCaller }): TabRecord {
-    // Agent-owned views are never activation candidates, even when a caller
-    // explicitly supplies active:true. User opens retain the old default.
-    const activate = (input.origin ?? 'agent') === 'user' && input.active !== false;
+    // Agent calls are never activation candidates, even if they label a view
+    // as user-origin or explicitly supply active:true. Trusted UI opens keep
+    // the old default behavior.
+    const activate = !input.caller && (input.origin ?? 'agent') === 'user' && input.active !== false;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError();
@@ -237,7 +238,7 @@ export class TabRegistry {
     return record;
   }
 
-  /** Route explicit activation through the owning shell, never native focus gates. */
+  /** Route trusted UI activation through the owning shell, never agent calls. */
   requestActivation(assetId: string, caller: TabCaller): void {
     const record = this.records.get(assetId);
     if (!record) return;
@@ -261,7 +262,7 @@ export class TabRegistry {
     for (const [key, remembered] of this.callerTabs) {
       if (remembered === assetId) this.callerTabs.delete(key);
     }
-    if (record.origin === 'user' && this.activeAssetId === assetId) {
+    if (!caller && record.origin === 'user' && this.activeAssetId === assetId) {
       // Hand the human's screen back to their own most recent tab; a
       // background agent tab is never promoted to active.
       this.activeAssetId = this.mostRecentUserTab();

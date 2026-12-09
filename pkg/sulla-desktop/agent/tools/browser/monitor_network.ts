@@ -6,7 +6,7 @@
 import { BaseTool, ToolResponse } from '../base';
 
 import { getChromeApi } from '@pkg/main/chromeApi';
-import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE, type InlineBrowserSessionService } from '@pkg/main/browserTabs/InlineBrowserSessionService';
+import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE, type InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 interface TabWebContents { id: number }
@@ -20,7 +20,7 @@ export class MonitorNetworkWorker extends BaseTool {
 
   constructor(
     private readonly chromeProvider: typeof getChromeApi = getChromeApi,
-    private readonly sessions: Pick<InlineBrowserSessionService, 'listForCaller' | 'getWebContents' | 'runAction'> = inlineBrowserSessionService,
+    private readonly sessions: Pick<InlineBrowserSessionServicePort, 'listForCaller' | 'getWebContents' | 'runAction'> = inlineBrowserSessionService,
   ) {
     super();
   }

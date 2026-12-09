@@ -50,8 +50,29 @@ export interface InlineBrowserSessionUpdateListener {
   (snapshot: InlineBrowserSessionSnapshot): void;
 }
 
+/** Public contract consumed by browser tools, placement IPC and session IPC. */
+export interface InlineBrowserSessionServicePort extends InlineBrowserViewSource, InlineBrowserHumanInputSink {
+  onUpdated(listener: InlineBrowserSessionUpdateListener): () => void;
+  snapshot(sessionId: string): InlineBrowserSessionSnapshot | null;
+  openOrNavigate(input: { caller: TabCaller; assetId: string; url: string; title?: string }): Promise<InlineBrowserSessionRecord>;
+  findForCaller(caller: TabCaller, assetId?: string): InlineBrowserSessionRecord | null;
+  listForCaller(caller: TabCaller): Promise<InlineBrowserSessionRecord[]>;
+  listForThread(rootThreadId: string): InlineBrowserSessionSnapshot[];
+  bridgeForCaller(caller: TabCaller, assetId?: string): Promise<{ bridge: GuestBridge; sessionId: string; assetId: string } | { error: string }>;
+  getWebContents(sessionId: string): WebContents | null;
+  closeForCaller(caller: TabCaller, assetId?: string): Promise<{ closed: boolean; response: string }>;
+  close(sessionId: string, byHuman?: boolean): boolean;
+  takeControl(sessionId: string): boolean;
+  handBack(sessionId: string): boolean;
+  needsHuman(caller: TabCaller, reason: string, assetId?: string): Promise<{ success: boolean; message: string }>;
+  openInTab(sessionId: string): Promise<{ tabId: string } | null>;
+  setPlacement(sessionId: string, placement: 'chat' | 'pane'): boolean;
+  runAction<T>(sessionId: string, description: string, operation: () => Promise<T>): Promise<T>;
+  waitForAgent(sessionId: string): Promise<boolean>;
+}
+
 /** Owns the agent's browser sessions, their lifecycle and the human/agent hand-off. */
-export class InlineBrowserSessionService implements InlineBrowserViewSource, InlineBrowserHumanInputSink {
+export class InlineBrowserSessionService implements InlineBrowserSessionServicePort {
   private readonly sessions = new Map<string, SessionState>();
   private readonly sessionByOwnerAndAsset = new Map<string, string>();
   private readonly handBackWaiters = new Map<string, Set<(open: boolean) => void>>();
@@ -327,16 +348,17 @@ export class InlineBrowserSessionService implements InlineBrowserViewSource, Inl
     if (!await this.waitForAgent(sessionId)) throw new Error(HUMAN_CLOSED_BROWSER_MESSAGE);
     const record = this.sessions.get(sessionId);
     if (!record || record.snapshot.status === 'closed') throw new Error(HUMAN_CLOSED_BROWSER_MESSAGE);
+    const previousStatus = record.snapshot.status;
     record.snapshot.lastAction = description;
     record.snapshot.lastActionAt = this.now();
     record.snapshot.status = 'acting';
     this.publish(record);
     try {
       const result = await operation();
-      if (record.snapshot.status === 'acting') this.setStatus(record, 'idle');
+      if (record.snapshot.status === 'acting') this.setStatus(record, previousStatus);
       return result;
     } catch (error) {
-      if (record.snapshot.status === 'acting') this.setStatus(record, 'idle');
+      if (record.snapshot.status === 'acting') this.setStatus(record, previousStatus);
       throw error;
     }
   }
@@ -493,4 +515,4 @@ class BrowserTabInlineSessionViewPort implements InlineBrowserSessionViewPort {
   }
 }
 
-export const inlineBrowserSessionService = new InlineBrowserSessionService(new BrowserTabInlineSessionViewPort());
+export const inlineBrowserSessionService: InlineBrowserSessionServicePort = new InlineBrowserSessionService(new BrowserTabInlineSessionViewPort());

@@ -5,7 +5,7 @@
 
 // resolve_bridge.ts — Resolve only the caller's chat-owned inline browser session.
 
-import { inlineBrowserSessionService } from '@pkg/main/browserTabs/InlineBrowserSessionService';
+import { inlineBrowserSessionService, type InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 
 import type { GuestBridge } from '@pkg/main/browserTabs/GuestBridge';
 import type { TabCaller } from '@pkg/main/browserTabs/TabCaller';
@@ -19,7 +19,7 @@ export interface BridgeResolution {
 
 /** Keeps activity/status updates around every bridge call without reaching a visible tab. */
 class InlineBrowserBridgeInstrumenter {
-  constructor(private readonly sessions: Pick<InlineBrowserSessionService, 'runAction'>) {}
+  constructor(private readonly sessions: Pick<InlineBrowserSessionServicePort, 'runAction'>) {}
 
   instrument(bridge: GuestBridge, sessionId: string, activity?: string): GuestBridge {
     return new Proxy(bridge, {
