@@ -50,7 +50,7 @@ describe('HeartbeatNoticeBuilder', () => {
     const agentNotice = builder.buildMessage({ ...common, setBy: 'agent' });
     const humanNotice = builder.buildMessage({ ...common, setBy: 'human' });
 
-    expect(agentNotice).toContain('switched off automatically after 6 hours');
+    expect(agentNotice).toContain('switched off automatically at Nov 24, 2026, 6:00 PM PST');
     expect(agentNotice).toContain(`Turn it back on if the work is still open: sulla chat/set_heartbeat '{"intervalMinutes":5,"message":"..."}'.`);
     expect(agentNotice).not.toContain('The human set this heartbeat.');
     // The heartbeat is already off, so the final beat must not tell the agent to turn it off.

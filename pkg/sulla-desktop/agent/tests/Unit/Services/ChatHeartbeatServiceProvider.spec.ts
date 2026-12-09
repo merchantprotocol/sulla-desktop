@@ -9,7 +9,6 @@ import { ChatHeartbeatServiceProvider, chatHeartbeatProvider } from '@pkg/agent/
 import type { AgentJob } from '@pkg/agent/tools/agents/jobRegistry';
 import type { ChatHeartbeatJobRecord } from '@pkg/agent/app/Repositories/ChatHeartbeatJobRepository';
 import { getChatHeartbeatService } from '@pkg/agent/services/ChatHeartbeatService';
-import { CHAT_HEARTBEAT_MAX_DURATION_MS } from '@pkg/shared/chatHeartbeat';
 import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore';
 import { MemoryHeartbeatStore } from '../../Support/MemoryHeartbeatStore';
 
@@ -29,13 +28,14 @@ describe('Desktop heartbeat composition', () => {
     expect(getChatHeartbeatService()).toBe(chatHeartbeatProvider.scheduler());
   });
 
-  it('imports exact unexpired delegated records once, preserving deadline and task membership', async() => {
-    // risk: a divergent record wakes a different task, or a restart extends the safety deadline.
+  it('imports exact delegated records once without retaining the former automatic cutoff', async() => {
+    // risk: stale linkage wakes another task or the former floor/expiry silently survives restart.
+    vi.setSystemTime(8 * 60 * 60_000);
     let changed: ((before: AgentJob, after: AgentJob) => void | Promise<void>) | undefined;
     const record: ChatHeartbeatJobRecord = {
       jobId: 'verified', taskIndex: 0, threadId: 'task-thread', channel: 'sulla-desktop',
-      config: { intervalMinutes: 5, message: 'Check work.' }, startedAt: 1_000,
-      expiresAt: 1_000 + CHAT_HEARTBEAT_MAX_DURATION_MS, setBy: 'agent',
+      config: { intervalMinutes: 1, message: 'Check work.' }, startedAt: 1_000,
+      expiresAt: 1_000 + 6 * 60 * 60_000, setBy: 'agent',
     };
     const legacy = new MemoryHeartbeatStore([
       record,
@@ -52,10 +52,10 @@ describe('Desktop heartbeat composition', () => {
     });
     const provider = make();
     await provider.rehydrateJobHeartbeats();
-    expect(await provider.scheduler().read('task-thread')).toMatchObject({ enabled: true, expiresAt: record.expiresAt, actor: 'agent' });
+    expect(await provider.scheduler().read('task-thread')).toMatchObject({ enabled: true, intervalMinutes: 1, expiresAt: null, actor: 'agent' });
     expect(await provider.scheduler().read('other-thread')).toMatchObject({ enabled: false, revision: 0 });
     expect(await provider.scheduler().read('expired-thread')).toMatchObject({ enabled: false, revision: 0 });
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(mocks.wake).toHaveBeenCalledWith('sulla-desktop', 'task-thread',
       expect.stringContaining('Your agents/wait timer is still pending'), 'worker',
       expect.objectContaining({ delegatedJobId: 'verified', heartbeatActor: 'agent' }), expect.any(Object));

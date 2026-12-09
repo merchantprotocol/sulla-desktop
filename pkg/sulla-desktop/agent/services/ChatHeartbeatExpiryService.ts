@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { CHAT_HEARTBEAT_MAX_DURATION_MS, type ChatHeartbeatConfig, type ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
+import { type ChatHeartbeatConfig, type ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
 
 import type { ChatHeartbeatDeliver, ChatHeartbeatJobTarget, ChatHeartbeatRuntime } from './ChatHeartbeatScheduler';
 import { HeartbeatNoticeBuilder } from './HeartbeatNoticeBuilder';
 
-/** Owns each heartbeat's bounded six-hour window and its final delivery. */
+/** Owns explicit heartbeat expiries and their final delivery. */
 export class ChatHeartbeatExpiryService {
   constructor(private readonly deps: {
     now: () => number;
@@ -28,18 +28,17 @@ export class ChatHeartbeatExpiryService {
   }) {}
 
   /**
-   * The window a (re)registration runs in. A live runtime or a persisted config keeps its
-   * original deadline; nulls mean off, including a restored deadline that already passed.
+   * Keeps explicit expiry stable across re-registration. An omitted expiry stays open-ended;
+   * an elapsed explicit expiry restores as off.
    */
   resolveWindow(config: ChatHeartbeatConfig, existing?: { startedAt: number | null; expiresAt: number | null }): {
     startedAt: number | null; expiresAt: number | null;
   } {
     if (config.intervalMinutes === null) return { startedAt: null, expiresAt: null };
     const now = this.deps.now();
-    const expiresAt = existing?.expiresAt ?? config.expiresAt
-      ?? (existing?.startedAt ?? config.startedAt ?? now) + CHAT_HEARTBEAT_MAX_DURATION_MS;
-    if (expiresAt <= now) return { startedAt: null, expiresAt: null };
-    return { startedAt: existing?.startedAt ?? config.startedAt ?? expiresAt - CHAT_HEARTBEAT_MAX_DURATION_MS, expiresAt };
+    const expiresAt = existing?.expiresAt ?? config.expiresAt ?? null;
+    if (expiresAt !== null && expiresAt <= now) return { startedAt: null, expiresAt: null };
+    return { startedAt: existing?.startedAt ?? config.startedAt ?? now, expiresAt };
   }
 
   schedule(runtime: ChatHeartbeatRuntime): void {
@@ -130,13 +129,13 @@ export class ChatHeartbeatExpiryService {
     const intervalMinutes = runtime.config.intervalMinutes;
     if (intervalMinutes === null) return Promise.resolve(runtime.config.message);
     const startedAt = runtime.startedAt ?? this.deps.now();
-    const expiresAt = runtime.expiresAt ?? this.deps.now();
+    const expiresAt = runtime.expiresAt;
     return this.buildMessage(runtime, runtime.config.message, intervalMinutes, startedAt, expiresAt);
   }
 
   activationNotice(runtime: ChatHeartbeatRuntime): string | null {
     const intervalMinutes = runtime.config.intervalMinutes;
-    if (intervalMinutes === null || runtime.startedAt === null || runtime.expiresAt === null) return null;
+    if (intervalMinutes === null || runtime.startedAt === null) return null;
     return this.deps.noticeBuilder.buildNotice({
       intervalMinutes, startedAt: runtime.startedAt, expiresAt: runtime.expiresAt,
       setBy: runtime.config.setBy ?? 'human',
@@ -148,7 +147,7 @@ export class ChatHeartbeatExpiryService {
   }
 
   private async buildMessage(runtime: ChatHeartbeatRuntime, message: string, intervalMinutes: number,
-    startedAt: number, expiresAt: number, autoOff = false): Promise<string> {
+    startedAt: number, expiresAt: number | null, autoOff = false): Promise<string> {
     const pendingWait = await this.pendingWait(this.targetFor(runtime));
     return this.deps.noticeBuilder.buildMessage({
       message, intervalMinutes, startedAt, expiresAt,
