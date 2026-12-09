@@ -60,7 +60,7 @@ vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: 
 vi.mock('@pkg/agent/database/repositories/UseCaseRemovalRepository', () => ({ UseCaseRemovalRepository: class { async listRemoved() { return [] } } }));
 vi.mock('@pkg/main/marketplace/databaseArtifacts', () => ({ readDatabaseArtifact: vi.fn(async() => { throw new Error('legacy export must not run') }) }));
 
-import { modelRouter } from '@pkg/agent/languagemodels/modelRouter';
+import { modelRouter, recommendedState } from '@pkg/agent/languagemodels/modelRouter';
 import { withWorkerBindingWrite } from '@pkg/agent/languagemodels/workerBindingAuthority';
 import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { workerModelRouting } from '@pkg/agent/services/WorkerModelRouting';
@@ -107,6 +107,21 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
 const binding = async() => (await modelRouter.getEditableState()).workerBindings?.[SLUG] as any;
 const agent = async() => (await f.db.query('SELECT * FROM agent_definitions WHERE slug=$1', [SLUG])).rows[0];
 const restart = () => new SullaUseCaseFiles(files);
+const lastAuditDetailsMessage = () => {
+  const latest = audits.at(-1);
+  if (!latest) return '(no audit was written)';
+  try { return JSON.parse(latest).details?.message ?? '(last audit has no details.message)' }
+  catch { return '(last audit body is not valid JSON)' }
+};
+async function expectSuccessfulScanWithAuditContext() {
+  const error = await restart().scan().then(() => undefined, rejection => rejection);
+  expect(error, `last audit details.message: ${ lastAuditDetailsMessage() }`).toBeUndefined();
+}
+async function expectRejectedScanWithAuditContext(expected: RegExp) {
+  const error = await restart().scan().then(() => undefined, rejection => rejection);
+  const message = error instanceof Error ? error.message : error === undefined ? undefined : String(error);
+  expect(message, `last audit details.message: ${ lastAuditDetailsMessage() }`).toMatch(expected);
+}
 const legacyMarker = () => ({
   editToken: 'legacy-package-token', agentId: AGENT_ID, revision: 1,
   connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }],
@@ -130,7 +145,7 @@ afterAll(async() => { await f.db?.close() });
 beforeEach(async() => {
   await f.db.exec('DROP TABLE IF EXISTS use_case_files_state, agent_definitions;');
   await f.db.exec(SCHEMA);
-  f.settings.clear(); f.failSettingsWrites = 0; f.beforeTransaction = undefined; version = V1; audits = []; MANIFEST = manifestFor('grok-4.7');
+  f.settings.clear(); f.settings.set('modelRouting', recommendedState()); f.failSettingsWrites = 0; f.beforeTransaction = undefined; version = V1; audits = []; MANIFEST = manifestFor('grok-4.7');
   vi.spyOn(workerModelRouting, 'validateSubscriptionCandidates').mockResolvedValue({ grok: 'grok-oauth-account' });
   vi.spyOn(workerModelRouting, 'subscriptionConnections').mockResolvedValue({ grok: 'grok-oauth-account' });
   // Definition lookup for new routes reads the same SQL rows.
@@ -213,7 +228,7 @@ describe('pending registration recovery across an app restart', () => {
   it('recovers an absent definition behind a matching legacy publication marker', async() => {
     const marked = await seedLegacyMarker();
 
-    await restart().scan();
+    await expectSuccessfulScanWithAuditContext();
 
     const registered = await agent();
     expect(registered).toMatchObject({ id: marked.agentId, use_case_file_id: FILE, use_case_version_id: V1 });
@@ -247,16 +262,16 @@ describe('pending registration recovery across an app restart', () => {
     it('is never adopted for the new version, across restarts, and nothing is registered until the owner resolves it', async() => {
       const stale = await interruptedV1();
       publishV2();
-      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
-      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      await expectRejectedScanWithAuditContext(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      await expectRejectedScanWithAuditContext(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
 
       // The owner removes the stale mapping in AI Models (exact compare-and-set); V2 then registers with its own pin.
       await withWorkerBindingWrite(() => modelRouter.replaceWorkerBinding(SLUG, AGENT_ID, { token: stale.editToken, revision: stale.revision }, null));
-      await restart().scan();
+      await expectSuccessfulScanWithAuditContext();
       expect(await agent()).toMatchObject({ id: AGENT_ID, use_case_version_id: V2 });
-      await restart().scan();
+      await expectSuccessfulScanWithAuditContext();
       expect(await binding()).toMatchObject({ agentId: AGENT_ID, candidates: [{ provider: 'grok', model: 'grok-4.5' }] });
       expect(await binding()).not.toHaveProperty('pendingPublication');
     });
@@ -326,10 +341,15 @@ describe('pending registration recovery across an app restart', () => {
 
     it('a V1 marker racing the atomic projection prevents the V2 definition from registering or running', async() => {
       version = V2; MANIFEST = manifestFor();
+      const v1Mapping = { ...legacyMarker(), editToken: 'v1-token' };
       // The concurrent V1 mapping lands after eligibility but before the definition transaction.
       f.beforeTransaction = async() => {
         f.beforeTransaction = undefined;
-        await seedLegacyMarker({ ...legacyMarker(), editToken: 'v1-token' });
+        const current = structuredClone(f.settings.get('modelRouting') as Record<string, any>);
+        f.settings.set('modelRouting', {
+          ...current,
+          workerBindings: { ...(current.workerBindings ?? {}), [SLUG]: v1Mapping },
+        });
       };
       await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await agent()).toBeUndefined();

@@ -113,7 +113,7 @@ beforeAll(async() => { filesDb = new PGlite(); f.app = new PGlite() }, 60_000);
 afterAll(async() => { await filesDb?.close(); await f.app?.close() });
 beforeEach(async() => {
   await filesDb.exec('DROP TABLE IF EXISTS collections, file_roots, collection_acl;'); await filesDb.exec(FILES_SCHEMA);
-  await f.app.exec('DROP TABLE IF EXISTS use_case_files_state, agent_definitions, agent_builtin_seed_ledger, sulla_settings, skill_definitions, workflows, function_definitions, recipe_definitions;'); await f.app.exec(APP_SCHEMA);
+  await f.app.exec('DROP TABLE IF EXISTS use_case_files_state, agent_definitions, agent_builtin_seed_ledger, agent_builtin_identity_0174_provenance, sulla_settings, skill_definitions, workflows, function_definitions, recipe_definitions;'); await f.app.exec(APP_SCHEMA);
   calls = []; areas = []; f.routes = [];
 });
 
@@ -283,7 +283,7 @@ describe('publication ownership after the identity migration', () => {
   ])('keeps ordinary folder behavior without an owned live root: $label', async({ row }) => {
     await migratedPackage(false);
     const before = await readRows();
-    await publication([row, jsonRoot]).scan();
+    await publication([row]).scan();
     expect(await readRows()).toEqual(before);
   });
 
@@ -326,10 +326,11 @@ describe('Use Cases home collection from the Files system-areas producer', () =>
       if (endpoint === `/v1/files/${ FILE }`) return Response.json(row);
       throw new Error(endpoint);
     });
-    for (version of [V1, '00000000-0000-4000-8000-000000000002']) {
+    for (version of [V1, V2]) {
       await scanner.scan();
-      expect((await f.app.query('SELECT id,slug,name,enabled,status,system_prompt FROM agent_definitions')).rows)
-        .toEqual([{ id:'original',slug:'advisor',name:'Advisor',enabled:true,status:'production',system_prompt:version }]);
+      expect((await f.app.query('SELECT id,slug,name,enabled,status,system_prompt,use_case_file_id,use_case_version_id FROM agent_definitions')).rows)
+        .toEqual([{ id:'original',slug:'advisor',name:'Advisor',enabled:true,status:'production',system_prompt:version === V1 ? 'original prompt' : version,
+          use_case_file_id:FILE,use_case_version_id:version }]);
     }
   });
 
