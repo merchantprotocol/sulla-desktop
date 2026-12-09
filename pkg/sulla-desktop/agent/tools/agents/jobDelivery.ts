@@ -16,6 +16,7 @@ import { OrphanedChildResultService, type OrphanedChildJobStore } from '../../se
 import { OrphanedChildRerouter } from '../../services/OrphanedChildRerouter';
 import { contractResultOutput, contractReturnStatus, normalizeContract } from './contract';
 import { AgentResultCardBuilder, subconsciousResultModel } from '../../services/agentResults/AgentResultCardBuilder';
+import { CompletionKey } from '../../app/Services/CompletionKey';
 
 import type { AgentResultCardData } from '../../../shared/agentResults/AgentResultCard';
 
@@ -100,7 +101,8 @@ export async function wakeParentGraph(
   if (!parentThreadId) return false;
 
   return enqueueAgentCompletion(parentChannel, parentThreadId, {
-    jobId, taskIndex, results, failureReason, terminal, acceptedResult: options.acceptedResult, queuedAtMs: options.queuedAtMs,
+    jobId, taskIndex, inputProducerId: CompletionKey.inputProducerId({ jobId, taskIndex }),
+    results, failureReason, terminal, acceptedResult: options.acceptedResult, queuedAtMs: options.queuedAtMs,
   });
 }
 

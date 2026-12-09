@@ -376,6 +376,46 @@ describe('DesktopRelayClient characterization', () => {
   });
 
   describe('request dispatch', () => {
+    it('dispatches a userMessageId only once when the accepted ACK is lost and retried', async() => {
+      // risk: irreversible side effects — a lost receipt must not execute the mobile turn twice.
+      fakes.accept.mockResolvedValueOnce('accepted').mockResolvedValueOnce('duplicate');
+      await pairedClient();
+      const socket = FakeSocket.instances[0];
+      socket.open();
+      const originalSend = socket.send.bind(socket);
+      let lostAck = false;
+      vi.spyOn(socket, 'send').mockImplementation(data => {
+        const frame = JSON.parse(data);
+        if (frame.type === 'ack' && !lostAck) {
+          lostAck = true;
+          return;
+        }
+        originalSend(data);
+      });
+      const mobileRetry = { type: 'chat', conversationId: 'c1', userMessageId: 'retry-1', messages: [{ role: 'user', content: 'hello' }] };
+
+      socket.deliver(mobileRetry);
+      await flush();
+      const dispatched = () => fakes.agentChannel.send.mock.calls.filter(([, frame]) => frame.type === 'user_message');
+      expect(lostAck).toBe(true);
+      expect(dispatched()).toHaveLength(1);
+      expect(dispatched()[0][1].data.metadata).toMatchObject({ inputProducerId: 'relay:c1:retry-1' });
+      expect(socket.frames().filter(frame => frame.type === 'ack')).toEqual([]);
+
+      socket.deliver(mobileRetry);
+      await flush();
+      expect(dispatched()).toHaveLength(1);
+
+      await fakes.bridge.handler!({ type: 'relay_dispatch_complete', data: { thread_id: 'c1', relayRunId: 'retry-1', outcome: 'accepted' } });
+      await flush();
+
+      expect(fakes.accept).toHaveBeenCalledTimes(2);
+      expect(dispatched()).toHaveLength(1);
+      expect(socket.frames().filter(frame => frame.type === 'ack')).toEqual([
+        expect.objectContaining({ userMessageId: 'retry-1', clientRunId: 'retry-1', duplicate: true }),
+      ]);
+    });
+
     it('does not ACK or dispatch until acceptance commits, then dispatches only the winner', async() => {
       // risk: irreversible side effects — concurrent delivery must not start two turns.
       let commit!: (value: 'accepted' | 'duplicate') => void;
@@ -434,7 +474,7 @@ describe('DesktopRelayClient characterization', () => {
       expect(fakes.agentChannel.connect).toHaveBeenCalledWith('mobile-relay');
       expect(fakes.agentChannel.send).toHaveBeenCalledWith('mobile-relay', {
         type:      'user_message',
-        data:      { content: 'hello', threadId: 'c1', relayRunId: 'u1', metadata: { source: 'mobile-relay', inputSource: 'keyboard', conversationId: 'c1' } },
+        data:      { content: 'hello', threadId: 'c1', relayRunId: 'u1', metadata: { source: 'mobile-relay', inputProducerId: 'relay:c1:u1', inputSource: 'keyboard', conversationId: 'c1' } },
         timestamp: expect.any(Number),
       });
 

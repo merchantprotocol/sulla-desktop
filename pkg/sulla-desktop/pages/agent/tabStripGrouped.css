@@ -329,8 +329,25 @@
 .app-titlebar .tab-activity-stalled { background: var(--status-error); }
 .app-titlebar .tab-activity-waiting { border: 1.5px solid var(--text-muted); background: var(--bg-surface-alt); }
 .app-titlebar .tab-activity-quiet { border: 1.5px solid var(--text-muted); background: var(--bg-surface-alt); }
+.app-titlebar .tab-browser-activity-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  z-index: 2;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--bg-surface-alt);
+}
+.app-titlebar .tab-browser-activity-working { background: #2b7694; animation: tab-browser-breathe 1.9s ease-in-out infinite; }
+.app-titlebar .tab-browser-activity-needs_you { background: #f0a020; box-shadow: 0 0 0 3px color-mix(in srgb, #f0a020 24%, transparent); }
+.app-titlebar .tab-browser-activity-error { background: #b3362b; }
+.app-titlebar .tab-active .tab-browser-activity-dot,
+.app-titlebar .tab-active-native .tab-browser-activity-dot { display: none; }
 .app-titlebar .tab-active .tab-activity-dot,
-.app-titlebar .tab-active-native .tab-activity-dot { box-shadow: 0 0 0 2px var(--bg-chrome-active); }
+.app-titlebar .tab-active-native .tab-activity-dot,
+.app-titlebar .tab-active .tab-browser-activity-dot,
+.app-titlebar .tab-active-native .tab-browser-activity-dot { box-shadow: 0 0 0 2px var(--bg-chrome-active); }
 .app-titlebar .tab-anim-move { transition: transform 180ms cubic-bezier(.2, .8, .2, 1); }
 .app-titlebar .tab-active-indicator { display: none; }
 .app-titlebar .tab-scroll-chevron { display: none; }
@@ -344,9 +361,11 @@
 @media (prefers-reduced-motion: reduce) {
   .app-titlebar .tab-working .tab-icon::after { animation: none; }
   .app-titlebar .tab-status-working path { animation: none; }
+  .app-titlebar .tab-browser-activity-working { animation: none; }
   .app-titlebar .tab-anim-enter-active,
   .app-titlebar .tab-anim-leave-active,
   .app-titlebar .tab-anim-move,
   .app-titlebar .tab-item { transition-duration: 0s; }
 }
 @keyframes tab-working-spin { to { transform: rotate(1turn); } }
+@keyframes tab-browser-breathe { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }

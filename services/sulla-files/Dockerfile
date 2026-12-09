@@ -31,8 +31,9 @@ COPY services/sulla-files/src ./src
 COPY services/sulla-files/web-src ./web-src
 COPY pkg/sulla-desktop/pages/files /app/pkg/sulla-desktop/pages/files
 COPY pkg/sulla-desktop/shared /app/pkg/sulla-desktop/shared
-# The Files document viewer (FileDetail.vue) renders Markdown with the chat renderer.
+# The Files document viewer uses the chat Markdown renderer and its local link-target policy.
 COPY pkg/sulla-desktop/pages/chat/messages/markdown.ts /app/pkg/sulla-desktop/pages/chat/messages/markdown.ts
+COPY pkg/sulla-desktop/pages/chat/messages/ChatLinkTargetPolicy.ts /app/pkg/sulla-desktop/pages/chat/messages/ChatLinkTargetPolicy.ts
 RUN npm run build && npm prune --omit=dev
 FROM node:24-alpine
 # Keep V8 below the compose service memory limit even if compose env is lost.

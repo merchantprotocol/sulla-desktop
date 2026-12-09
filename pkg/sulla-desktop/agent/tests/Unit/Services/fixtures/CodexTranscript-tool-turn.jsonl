@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"codex-fixture-thread"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"tool-search-1","type":"mcp_tool_call","tool":"sulla-native/memory_search","arguments":{"query":"synthetic fixture question"},"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"tool-search-1","type":"mcp_tool_call","tool":"sulla-native/memory_search","arguments":{"query":"synthetic fixture question"},"result":{"matches":["fixture result"]},"status":"completed"}}
+{"type":"item.completed","item":{"id":"reasoning-1","type":"reasoning","text":"The tool returned one fixture result."}}
+{"type":"item.completed","item":{"id":"message-1","type":"agent_message","text":"The fixture is complete."}}
+{"type":"turn.completed"}

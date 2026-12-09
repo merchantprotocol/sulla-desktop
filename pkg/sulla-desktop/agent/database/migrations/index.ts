@@ -171,7 +171,9 @@ import { up as up_0143, down as down_0143 } from './0143_agent_model_choice';
 import { up as up_0144, down as down_0144 } from './0144_memory_sync_v1';
 
 import { DecisionReadIndexes } from './0182_index_decision_reads';
-import { up as up_0184, down as down_0184 } from './0184_use_case_files_export_ledger';
+import { up as up_0183, down as down_0183 } from './0183_agent_transcript_messages';
+import { up as up_0184, down as down_0184 } from './0184_conversation_message_producer_id';
+import { up as up_0185, down as down_0185 } from './0185_use_case_files_export_ledger';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -338,5 +340,7 @@ export const migrationsRegistry = [
   { name: '0178_retire_thread_prefix_duplicate_messages', up: up_0178, down: down_0178 },
   { name: '0179_agent_job_live_parent_read_indexes', up: up_0179, down: down_0179 },
   { name: '0182_index_decision_reads', up: DecisionReadIndexes.up, down: DecisionReadIndexes.down, transactional: false },
-  { name: '0184_use_case_files_export_ledger', up: up_0184, down: down_0184 },
+  { name: '0183_agent_transcript_messages', up: up_0183, down: down_0183 },
+  { name: '0184_conversation_message_producer_id', up: up_0184, down: down_0184 },
+  { name: '0185_use_case_files_export_ledger', up: up_0185, down: down_0185 },
 ] as const;
