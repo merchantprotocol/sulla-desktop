@@ -186,6 +186,30 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
       }
     });
 
+    it('persists a human answer note in delegated route history', async() => {
+      // risk: auditability — a human's decision context must survive the durable graph-answer handoff.
+      const id = `graph-human-note-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRoutedRecord(id, threadId, jobId);
+      const response = { ...answer(record), note: 'Keep the existing deployment route.' };
+      const { handler } = makeHandler();
+      const service = makeService(handler);
+
+      try {
+        await seedJob({ jobId, threadId, taskStatus: 'parked' });
+        await seedGraphHeader(threadId);
+        await seedDecision(record);
+
+        await expect(service.resolve(response, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+        await expect(repository.findById(id)).resolves.toMatchObject({
+          route: { history: [expect.objectContaining({ action: 'answered', agentId: 'human', note: response.note })] },
+        });
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
     it('accepts an identical human retry with exactly one transcript and inbox row', async() => {
       // risk: duplicate communication — retrying Decide must return the saved answer without duplicating either durable destination.
       const id = `graph-identical-retry-${ randomUUID() }`;

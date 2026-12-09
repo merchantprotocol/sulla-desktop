@@ -24,7 +24,7 @@ export interface LateAnswerJobMessageSender {
 
 interface LateAnswerDecisionRepository {
   queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
-    options?: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null }): Promise<DecisionRecord | undefined>;
+    options?: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null; note?: string }): Promise<DecisionRecord | undefined>;
   findById(id: string): Promise<DecisionRecord | undefined>;
   taskForThread?(threadId: string, expected?: { jobId: string; taskIndex: number }): Promise<AgentJobTaskTarget | null>;
   markQuestionAnswerUnavailable?(id: string, attempt?: string, conversationId?: string): Promise<boolean | void>;
@@ -86,9 +86,7 @@ export class LateDecisionAnswerHandler {
     const graphTaskCannotWake = origin.type === 'graph' && (!asker || asker.jobId !== jobId || asker.taskIndex !== taskIndex
       || !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus));
     const retainGraphAnswer = actor.kind === 'human' && Boolean(jobId) && graphTaskCannotWake;
-    if (actor.kind === 'human') {
-      return this.handleHumanChatAnswer(record, answers, retainOnly || retainGraphAnswer, origin);
-    }
+    if (actor.kind === 'human') return this.handleHumanChatAnswer(record, answers, retainOnly || retainGraphAnswer, origin, response.note);
     if (jobId && Number.isInteger(taskIndex) && taskIndex >= 0) return this.handleJobAnswer(record, answers, envelope, jobId, taskIndex, asker);
     const body = envelope;
     const queued = await this.decisions.queueLateAnswer(record, answers, body, { originHeaderId: origin.id, originAgentId: origin.agentId });
@@ -103,10 +101,10 @@ export class LateDecisionAnswerHandler {
   }
 
   private async handleHumanChatAnswer(record: DecisionRecord, answers: NonNullable<DecisionRecord['answers']>, retainOnly: boolean,
-    origin: DecisionAnswerOrigin): Promise<LateAnswerReceipt> {
+    origin: DecisionAnswerOrigin, note?: string): Promise<LateAnswerReceipt> {
     const message = this.humanMessage(record, answers);
     const saved = await this.decisions.queueLateAnswer(record, answers, message, {
-      retainOnly, originHeaderId: origin.id, originAgentId: origin.agentId,
+      retainOnly, originHeaderId: origin.id, originAgentId: origin.agentId, ...(note ? { note } : {}),
     });
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
