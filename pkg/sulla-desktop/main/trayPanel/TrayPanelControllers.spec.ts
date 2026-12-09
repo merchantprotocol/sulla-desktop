@@ -13,11 +13,14 @@ import { TrayMenuController } from './TrayMenuController';
 import { TrayDockerContainerService } from './TrayDockerContainerService';
 
 const require = createRequire(import.meta.url);
-const { DockerContainerPoller } = require('./TrayPanelRendererControllers.cjs') as {
+const { DockerContainerPoller, TrayPanelStatusRefresher } = require('./TrayPanelRendererControllers.cjs') as {
   DockerContainerPoller: new (
     fetchContainers: () => Promise<unknown>, render: (snapshot: unknown) => void,
     options?: { intervalMs?: number; timeoutMs?: number; timers?: typeof globalThis; cancelRequest?: () => void },
   ) => { setContext(visible: boolean, tab: string): void };
+  TrayPanelStatusRefresher: new (
+    isVisible: () => boolean, refreshFilesStatus: () => Promise<unknown>, refreshDataDiskStatus: () => Promise<unknown>,
+  ) => { refreshFilesIfVisible(): boolean; refreshDataDiskIfVisible(): boolean };
 };
 
 function deferred<T>() {
@@ -170,6 +173,40 @@ describe('tray Docker container polling', () => {
     const service = new TrayDockerContainerService(() => ({ runClient } as any), () => 'STARTED');
 
     await expect(service.list()).resolves.toEqual({ state: 'error', containers: [] });
+  });
+});
+
+describe('tray Files and data-disk status refresh', () => {
+  it('runs the periodic status refreshes only while the panel is visible', async() => {
+    // risk: data freshness — hidden timers must not make status updates fail or run off-screen.
+    const visibility = { visible: false };
+    const refreshFilesStatus = vi.fn(async() => undefined);
+    const refreshDataDiskStatus = vi.fn(async() => undefined);
+    const refresher = new TrayPanelStatusRefresher(
+      () => visibility.visible,
+      refreshFilesStatus,
+      refreshDataDiskStatus,
+    );
+
+    expect(refresher.refreshFilesIfVisible()).toBe(false);
+    expect(refresher.refreshDataDiskIfVisible()).toBe(false);
+    await Promise.resolve();
+    expect(refreshFilesStatus).not.toHaveBeenCalled();
+    expect(refreshDataDiskStatus).not.toHaveBeenCalled();
+
+    visibility.visible = true;
+    expect(refresher.refreshFilesIfVisible()).toBe(true);
+    expect(refresher.refreshDataDiskIfVisible()).toBe(true);
+    await Promise.resolve();
+    expect(refreshFilesStatus).toHaveBeenCalledTimes(1);
+    expect(refreshDataDiskStatus).toHaveBeenCalledTimes(1);
+
+    visibility.visible = false;
+    refresher.refreshFilesIfVisible();
+    refresher.refreshDataDiskIfVisible();
+    await Promise.resolve();
+    expect(refreshFilesStatus).toHaveBeenCalledTimes(1);
+    expect(refreshDataDiskStatus).toHaveBeenCalledTimes(1);
   });
 });
 

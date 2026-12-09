@@ -100,4 +100,24 @@ class DockerContainerPoller {
   }
 }
 
-module.exports = { DockerContainerPoller, TrayMenu };
+class TrayPanelStatusRefresher {
+  constructor(isVisible, refreshFilesStatus, refreshDataDiskStatus) {
+    this.isVisible = isVisible;
+    this.refreshFilesStatus = refreshFilesStatus;
+    this.refreshDataDiskStatus = refreshDataDiskStatus;
+  }
+
+  refreshFilesIfVisible() {
+    if (!this.isVisible()) return false;
+    Promise.resolve().then(() => this.refreshFilesStatus()).catch(() => undefined);
+    return true;
+  }
+
+  refreshDataDiskIfVisible() {
+    if (!this.isVisible()) return false;
+    Promise.resolve().then(() => this.refreshDataDiskStatus()).catch(() => undefined);
+    return true;
+  }
+}
+
+module.exports = { DockerContainerPoller, TrayMenu, TrayPanelStatusRefresher };

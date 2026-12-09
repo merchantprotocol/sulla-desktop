@@ -9,7 +9,7 @@
  */
 
 const { ipcRenderer } = require('electron');
-const { DockerContainerPoller, TrayMenu } = require('./TrayPanelRendererControllers.cjs');
+const { DockerContainerPoller, TrayMenu, TrayPanelStatusRefresher } = require('./TrayPanelRendererControllers.cjs');
 
 const trayMenu = new TrayMenu(ipcRenderer);
 trayMenu.bind(document);
@@ -86,6 +86,11 @@ const dockerPoller = new DockerContainerPoller(
   () => ipcRenderer.invoke('tray-panel:docker-containers'),
   renderDockerSnapshot,
   { cancelRequest: () => ipcRenderer.send('tray-panel:docker-cancel') },
+);
+const statusRefresher = new TrayPanelStatusRefresher(
+  () => !document.body.classList.contains('panel-hidden'),
+  refreshFilesStatus,
+  refreshDataDiskStatus,
 );
 
 function updateDockerPolling() {
@@ -205,13 +210,13 @@ ipcRenderer.on('tray-panel:visibility', (_event, shown) => {
   document.body.classList.toggle('panel-hidden', !isVisible);
   updateDockerPolling();
   if (!isVisible) return;
-  refreshFilesStatus().catch(() => undefined);
-  refreshDataDiskStatus();
+  statusRefresher.refreshFilesIfVisible();
+  statusRefresher.refreshDataDiskIfVisible();
   if (document.getElementById('panel-files').classList.contains('active')) refreshFilesDashboard();
 });
 document.body.classList.add('panel-hidden');
-refreshFilesStatus(); setInterval(() => { if (panelShown) refreshFilesStatus().catch(() => undefined) }, 5_000);
-setInterval(() => { if (panelShown) refreshDataDiskStatus() }, 30_000);
+setInterval(() => { statusRefresher.refreshFilesIfVisible(); }, 5_000);
+setInterval(() => { statusRefresher.refreshDataDiskIfVisible(); }, 30_000);
 
 // Settings panel buttons
 document.getElementById('btn-support').addEventListener('click', () => {
@@ -468,6 +473,8 @@ window.addEventListener('focus', () => {
   // that happened before this page finished loading).
   document.body.classList.remove('panel-hidden');
   updateDockerPolling();
+  statusRefresher.refreshFilesIfVisible();
+  statusRefresher.refreshDataDiskIfVisible();
   if (document.getElementById('panel-files').classList.contains('active')) refreshFilesDashboard();
 });
 setInterval(() => { if (!document.body.classList.contains('panel-hidden') && document.getElementById('panel-files').classList.contains('active')) refreshFilesDashboard(); }, 10_000);

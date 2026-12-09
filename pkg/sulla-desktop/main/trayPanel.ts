@@ -411,8 +411,13 @@ function registerPanelIpc(readDataDiskHealth:DataDiskHealthReader, readDockerSta
     async() => (await getExtensionManager())?.client,
     readDockerState,
   );
-  const sendAgentCommand = (command:Record<string, unknown>):Promise<void> => new Promise((resolve, reject) => {
+  const ensureVisibleAgentWindow = () => {
     const agentWindow = ensureAgentWindow();
+    if (agentWindow.isMinimized()) agentWindow.restore();
+    return agentWindow;
+  };
+  const sendAgentCommand = (command:Record<string, unknown>):Promise<void> => new Promise((resolve, reject) => {
+    const agentWindow = ensureVisibleAgentWindow();
     if (!agentWindow || agentWindow.isDestroyed() || agentWindow.webContents.isDestroyed()) {
       reject(new Error('Sulla window is unavailable'));
       return;
@@ -429,13 +434,13 @@ function registerPanelIpc(readDataDiskHealth:DataDiskHealthReader, readDockerSta
     else send();
   });
   const menuController = new TrayMenuController({
-    showMainWindow: () => { ensureAgentWindow(); },
+    showMainWindow: () => { ensureVisibleAgentWindow(); },
     sendAgentCommand,
     closePanel: () => panelWindow?.hide(),
   });
 
   ipcMain.on('tray-panel:open-main', () => {
-    ensureAgentWindow();
+    ensureVisibleAgentWindow();
     panelWindow?.hide();
   });
 
