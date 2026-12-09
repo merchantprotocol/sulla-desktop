@@ -101,6 +101,45 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     expect(wrapper.find('.notify-menu').exists()).toBe(false);
   });
 
+  it.each(['server switch', 'home rail', 'discover rail'] as const)('requests a fresh host when leaving server settings through %s', async exit => {
+    // risk: authority recovery; alternate navigation must not leave this enrolled host permanently revoked
+    const revoke = vi.fn(async () => true);
+    const replace = vi.fn(async () => true);
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1', revokeBeforeSubview: revoke, replaceBeforeDecisionSurface: replace }, attachTo: document.body });
+    await openServer(wrapper, 'Open Community · Public');
+    await wrapper.get('[aria-label="Server settings"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('.srv-notify').exists()).toBe(true);
+
+    const navigation = exit === 'server switch'
+      ? wrapper.get('[aria-label="Open Acme HQ · Organization"]')
+      : exit === 'home rail'
+        ? wrapper.get('[aria-label="Direct messages"]')
+        : wrapper.get('[aria-label="Discover public servers"]');
+    await navigation.trigger('click');
+    await flushPromises();
+
+    expect(replace).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a rapid second server-settings toggle while the revoke acknowledgement is pending', async () => {
+    // risk: state consistency; duplicate clicks must not toggle back to the decision surface after one revoke
+    let acknowledge!: (value: boolean) => void;
+    const revoke = vi.fn(() => new Promise<boolean>(resolve => { acknowledge = resolve; }));
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1', revokeBeforeSubview: revoke }, attachTo: document.body });
+    await openServer(wrapper, 'Open Community · Public');
+
+    const settings = wrapper.get('[aria-label="Server settings"]');
+    await settings.trigger('click');
+    await settings.trigger('click');
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(wrapper.find('.srv-notify').exists()).toBe(false);
+
+    acknowledge(true);
+    await flushPromises();
+    expect(wrapper.find('.srv-notify').exists()).toBe(true);
+  });
+
   it('creates exactly one channel from the dialog\'s Create channel button, even on a double click', async () => {
     // risk: duplicate side effect; a double submit must not create two channels in Cloud
     wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
