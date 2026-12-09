@@ -13,6 +13,7 @@ import { ipcMain } from 'electron';
 
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
+import { getSullaLogger } from '@pkg/agent/services/SullaLogger';
 import { getDatabaseReadGuard } from '@pkg/main/DatabaseReadGuard';
 import type { RecordConversationInput, ConversationHistoryRecord } from '@pkg/agent/database/models/ConversationHistoryModel';
 import mainEvents from '@pkg/main/mainEvents';
@@ -28,10 +29,17 @@ const console = Logging.background;
  * Deletes each record's log_file (~/sulla/logs/).
  */
 async function cleanupFiles(records: ConversationHistoryRecord[]): Promise<void> {
+  const transcriptDrainDeadline = Date.now() + 2000;
   for (const record of records) {
     // Always clean up log files
     if (record.log_file) {
       try {
+        const remainingDrainMs = Math.max(0, transcriptDrainDeadline - Date.now());
+        const logger = getSullaLogger();
+        if (remainingDrainMs > 0) {
+          await logger.drainTranscriptBeforeDelete(record.thread_id ?? record.id, record.log_file, remainingDrainMs);
+        }
+        logger.forgetTranscriptAssociation(record.id);
         await fs.promises.unlink(record.log_file);
       } catch {
         // File may already be removed — ignore

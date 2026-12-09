@@ -59,6 +59,7 @@ function isPoolCapacityWait(error: unknown): boolean {
 }
 
 export class PostgresClient {
+  private readonly availabilityListeners = new Set<() => void>();
   private pool: Pool | null = null;
   private connected = false;
   private shuttingDown = false;
@@ -139,6 +140,7 @@ export class PostgresClient {
       if (downForMs !== null) {
         console.log(`[PostgresPool] Connection restored after ${ Math.round(downForMs / 1000) }s`);
       }
+      this.publishAvailable();
     });
     this.pool.on('error', err => this.handleSocketError('idle client', err));
 
@@ -413,6 +415,23 @@ export class PostgresClient {
 
   isConnected(): boolean {
     return this.connected;
+  }
+
+  onAvailable(listener: () => void): () => void {
+    this.availabilityListeners.add(listener);
+    if (this.connected) queueMicrotask(listener);
+    return () => this.availabilityListeners.delete(listener);
+  }
+
+  private publishAvailable(): void {
+    for (const listener of this.availabilityListeners) {
+      queueMicrotask(() => {
+        try { listener() } catch (error) {
+          const name = error instanceof Error ? error.name : 'UnknownError';
+          console.warn(`[PostgresClient] Availability listener failed (${ name })`);
+        }
+      });
+    }
   }
 }
 

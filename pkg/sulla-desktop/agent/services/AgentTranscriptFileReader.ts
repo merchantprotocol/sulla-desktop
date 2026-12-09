@@ -1,0 +1,84 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { open } from 'node:fs/promises';
+
+export interface TranscriptLine {
+  sourceOffset: number;
+  line: string;
+}
+
+export interface TranscriptReadBatch {
+  fileIdentity: string;
+  fileSize: number;
+  lines: TranscriptLine[];
+  nextOffset: number;
+  hasMore: boolean;
+}
+
+export interface TranscriptReadLimits {
+  maxLines: number;
+  maxBytes: number;
+}
+
+export class AgentTranscriptFileReader {
+  private readonly chunkBytes = 64 * 1024;
+
+  async readBatch(filePath: string, byteOffset: number, limits: TranscriptReadLimits): Promise<TranscriptReadBatch> {
+    const file = await open(filePath, 'r');
+    try {
+      const stat = await file.stat();
+      const fileIdentity = `${ stat.dev }:${ stat.ino }:${ stat.birthtimeMs }`;
+      const lines: TranscriptLine[] = [];
+      const pending: Buffer[] = [];
+      let pendingBytes = 0;
+      let lineOffset = byteOffset;
+      let position = byteOffset;
+      let nextOffset = byteOffset;
+      let consumedBytes = 0;
+      const buffer = Buffer.allocUnsafe(this.chunkBytes);
+
+      while (position < stat.size && lines.length < limits.maxLines) {
+        const bytesToRead = Math.min(buffer.length, stat.size - position);
+        const { bytesRead } = await file.read(buffer, 0, bytesToRead, position);
+        if (bytesRead === 0) break;
+
+        const chunk = buffer.subarray(0, bytesRead);
+        let segmentStart = 0;
+        for (let newline = chunk.indexOf(0x0a); newline !== -1; newline = chunk.indexOf(0x0a, segmentStart)) {
+          const segment = chunk.subarray(segmentStart, newline);
+          pending.push(Buffer.from(segment));
+          pendingBytes += segment.length;
+          const lineBytes = Buffer.concat(pending, pendingBytes);
+          lines.push({ sourceOffset: lineOffset, line: lineBytes.toString('utf8') });
+
+          const currentChunkLineBytes = segment.length + 1;
+          position += currentChunkLineBytes;
+          consumedBytes += pendingBytes + 1;
+          nextOffset = position;
+          lineOffset = position;
+          pending.length = 0;
+          pendingBytes = 0;
+          segmentStart = newline + 1;
+
+          if (lines.length >= limits.maxLines || consumedBytes >= limits.maxBytes) break;
+        }
+
+        if (lines.length >= limits.maxLines || consumedBytes >= limits.maxBytes) break;
+
+        const tail = chunk.subarray(segmentStart);
+        if (tail.length > 0) {
+          pending.push(Buffer.from(tail));
+          pendingBytes += tail.length;
+        }
+        position = byteOffset + consumedBytes + pendingBytes;
+      }
+
+      const hitBatchLimit = lines.length >= limits.maxLines || consumedBytes >= limits.maxBytes;
+      return { fileIdentity, fileSize: stat.size, lines, nextOffset, hasMore: hitBatchLimit && position < stat.size };
+    } finally {
+      await file.close();
+    }
+  }
+}
