@@ -249,7 +249,7 @@ async function openInTab(): Promise<void> {
     if (!session || !inlineBrowserSessions) return;
     try {
       await inlineBrowserSessions.openInTab(session.sessionId);
-      toast?.show('Opened in a browser tab. Sulla keeps working there; this card links to it.');
+      toast?.show('Opened this page in a new tab. The agent keeps working here.');
     } catch {
       toast?.show('Could not open the browser in a tab.');
     }
