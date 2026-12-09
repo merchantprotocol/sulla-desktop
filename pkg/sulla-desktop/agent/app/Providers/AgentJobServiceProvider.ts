@@ -107,3 +107,5 @@ export class AgentJobServiceProvider {
 }
 
 export const agentJobProvider = new AgentJobServiceProvider();
+
+// CI probe: keep the direct JobRegistry.spec import edge explicit.
