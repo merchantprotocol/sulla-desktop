@@ -5,12 +5,14 @@
 
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext } from './CliAgentService';
 import { ANTIGRAVITY_COMMAND, ANTIGRAVITY_MODEL, isDesktopAntigravityThread } from './antigravityCliConfig';
+import { antigravityToolProtocol } from './antigravityToolProtocol';
 import { InfrastructureFailure } from './providerRecovery';
 import { agentContainerRuntimeRegistry } from '../services/AgentContainerRuntimeRegistry';
 
 import type { ChatMessage, StreamCallbacks } from './BaseLanguageModel';
 
-function antigravityArgs({ existingSession, model }: CliAgentRunContext): string[] {
+function antigravityArgs({ existingSession, model, mcpSession }: CliAgentRunContext): string[] {
+  if (mcpSession) return [...ANTIGRAVITY_COMMAND, 'acp', '--sandbox'];
   const args = [...ANTIGRAVITY_COMMAND, '--input-format', 'stream-json', '--output-format', 'stream-json', '--sandbox'];
   if (existingSession) args.push('--conversation', existingSession);
   if (model) args.push('--model', model);
@@ -64,6 +66,7 @@ export class AntigravityService extends CliAgentService {
       useGuestHome:              true,
       avoidReplayAfterTools:     true,
       buildArgs:                 antigravityArgs,
+      createToolProtocol:        antigravityToolProtocol,
       encodePrompt:              prompt => `${ JSON.stringify({ event: 'user', message: { content: prompt } }) }\n`,
       parseEvent:                parseAntigravityEvent,
       isResumeFailure:           message => /(?:no|unknown) conversation|conversation.*(?:not found|does not exist)/i.test(message),

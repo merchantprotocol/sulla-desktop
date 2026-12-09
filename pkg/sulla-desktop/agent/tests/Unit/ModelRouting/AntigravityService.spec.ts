@@ -15,8 +15,9 @@ import { ensureGuestCli } from '@pkg/backend/guestClis';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn() }));
+const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), registerSession: vi.fn(), revoke: vi.fn(), mcpRunning: false }));
 
+vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: () => ({ running: mocks.mcpRunning, registerSession: mocks.registerSession }) }));
 vi.mock('child_process', async(importOriginal) => ({ ...await importOriginal<object>(), spawn: mocks.spawn }));
 vi.mock('@pkg/utils/logging', () => ({ default: new Proxy({}, { get: (_target, topic) => typeof topic === 'string' ? console : undefined }) }));
 vi.mock('../../../languagemodels/providerSessionStore', () => ({
@@ -62,7 +63,70 @@ function queueProcess(events: object[], exitCode = 0) {
 describe('Antigravity CLI turns', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.mcpRunning = false;
     mocks.setSession.mockResolvedValue(undefined);
+  });
+
+  it('binds a fresh Sulla tool lease on resume and ignores historical tool updates', async() => {
+    mocks.mcpRunning = true;
+    mocks.getSession.mockResolvedValue('existing-session');
+    mocks.registerSession.mockReturnValue({
+      id: 'test-lease',
+      url: 'http://sulla.test/mcp',
+      header: 'Bearer test-lease',
+      revoke: mocks.revoke,
+    });
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    mocks.spawn.mockReturnValueOnce(child);
+    const requests: any[] = [];
+    const update = (event: object) => ({ method: 'session/update', params: { sessionId: 'existing-session', update: event } });
+    const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+    child.stdin.on('data', chunk => {
+      const request = JSON.parse(chunk.toString());
+      requests.push(request);
+      queueMicrotask(() => {
+        if (request.method === 'initialize') emit({ id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+        if (request.method === 'session/load') {
+          emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Historical message' } }));
+          emit({ id: 2, result: { sessionId: 'existing-session' } });
+        }
+        if (request.method === 'session/prompt') {
+          emit({ id: 50, method: 'session/request_permission', params: {
+            sessionId: 'existing-session', toolCall: { name: 'run_command' },
+            options: [{ kind: 'allow_once', optionId: 'native-permission' }],
+          } });
+          emit({ id: 51, method: 'session/request_permission', params: {
+            sessionId: 'existing-session', toolCall: { name: 'call_mcp_tool', rawInput: { ServerName: 'sulla-native' } },
+            options: [{ kind: 'allow_once', optionId: 'lookup-permission' }],
+          } });
+          emit(update({ sessionUpdate: 'tool_call', toolCallId: 'lookup', status: 'in_progress', rawInput: { ToolName: 'check_agent_jobs' } }));
+          emit(update({ sessionUpdate: 'tool_call_update', toolCallId: 'lookup', status: 'completed', rawInput: { ToolName: 'check_agent_jobs' }, rawOutput: 'found' }));
+          emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Live reply' } }));
+          emit({ id: 3, result: { stopReason: 'end_turn' } });
+        }
+      });
+    });
+    child.stdin.on('end', () => child.emit('close', 0));
+
+    const onToolEvent = vi.fn();
+    const result = await desktopChatTurn(() => new AntigravityService().chatStream(
+      [{ role: 'user', content: 'Check the job' }], { onToolEvent }, { state },
+    ));
+
+    expect(result?.content).toBe('Live reply');
+    expect(mocks.registerSession).toHaveBeenCalledWith(state, expect.any(Number));
+    expect(mocks.revoke).toHaveBeenCalledOnce();
+    expect(mocks.spawn.mock.calls[0][1][4]).toContain("'agy' 'acp' '--sandbox'");
+    expect(mocks.spawn.mock.calls[0][1][4]).not.toContain('test-lease');
+    expect(requests[1]).toMatchObject({ method: 'session/load', params: {
+      sessionId: 'existing-session',
+      mcpServers: [{ name: 'sulla-native', type: 'http', url: 'http://sulla.test/mcp',
+        headers: [{ name: 'Authorization', value: 'Bearer test-lease' }] }],
+    } });
+    expect(requests.filter(request => request.method === 'session/prompt')).toHaveLength(1);
+    expect(requests.find(request => request.id === 50)?.result.outcome).toEqual({ outcome: 'cancelled' });
+    expect(requests.find(request => request.id === 51)?.result.outcome).toEqual({ outcome: 'selected', optionId: 'lookup-permission' });
+    expect(onToolEvent).toHaveBeenCalledWith(expect.objectContaining({ toolName: 'check_agent_jobs', resultChars: 5 }));
   });
 
   it('shares one managed guest install for concurrent connection attempts', async() => {

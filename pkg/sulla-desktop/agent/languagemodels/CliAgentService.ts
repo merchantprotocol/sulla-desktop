@@ -62,6 +62,12 @@ export interface CliAgentRunContext {
   model?:           string;
 }
 
+export interface CliTurnProtocol {
+  start(): void;
+  mayHaveExecutedWork?(): boolean;
+  receive(message: unknown): CliAgentEventResult;
+}
+
 export interface CliAgentSpec {
   id:                         ModelCliId;
   name:                       string;
@@ -74,6 +80,7 @@ export interface CliAgentSpec {
   useGuestHome?:              boolean;
   avoidReplayAfterTools?:     boolean;
   buildArgs(context: CliAgentRunContext): string[];
+  createToolProtocol?(context: CliAgentRunContext, prompt: string, send: (message: object) => void, end: () => void): CliTurnProtocol;
   buildEnv?(context: CliAgentRunContext): Record<string, string>;
   encodePrompt?(prompt: string): string;
   maxEncodedPromptBytes?:     number;
@@ -344,12 +351,12 @@ export class CliAgentService extends BaseLanguageModel {
       error.name = 'AbortError';
       throw error;
     }
-    const prompt = encode(preparedWorkerPrompt.prompt);
-    if (maxPromptBytes && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+    const prompt = format(preparedWorkerPrompt.prompt);
+    if (maxPromptBytes && Buffer.byteLength(encode(preparedWorkerPrompt.prompt), 'utf8') > maxPromptBytes) {
       const { InfrastructureFailure } = await import('./providerRecovery');
       throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
     }
-    const mcpSession = this.spec.buildEnv || this.spec.writeMcpConfig ? this.registerMcpSession(options.state) : null;
+    const mcpSession = this.spec.buildEnv || this.spec.writeMcpConfig || this.spec.createToolProtocol ? this.registerMcpSession(options.state) : null;
     const context: CliAgentRunContext = {
       existingSession,
       mcpSession,
@@ -366,7 +373,7 @@ export class CliAgentService extends BaseLanguageModel {
     const env = {
       HOME:               this.spec.useGuestHome ? '' : os.homedir(),
       PATH:               '$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH',
-      SULLA_TOOL_SESSION: mcpSession?.id ?? '',
+      SULLA_TOOL_SESSION: this.spec.createToolProtocol ? '' : mcpSession?.id ?? '',
       ...(this.spec.buildEnv?.(context) ?? {}),
     };
     const envAssignments = Object.entries(env).filter(([, value]) => value !== '').map(([key, value]) => {
@@ -400,7 +407,7 @@ export class CliAgentService extends BaseLanguageModel {
       let unresolvedTool = false;
       let watchdog: ReturnType<typeof setInterval> | undefined;
       let terminationPromise: Promise<void> | undefined;
-      const safeToReplay = () => liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
+      const safeToReplay = () => !protocol?.mayHaveExecutedWork?.() && liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
 
       const cleanup = () => {
         try { mcpSession?.revoke() } catch { /* already revoked */ }
@@ -474,12 +481,15 @@ export class CliAgentService extends BaseLanguageModel {
       }, 30_000);
       watchdog.unref?.();
 
+      const protocol = mcpSession && this.spec.createToolProtocol?.(
+        context, prompt, message => proc.stdin.write(`${ JSON.stringify(message) }\n`), () => proc.stdin.end(),
+      );
       const processLine = (line: string) => {
         const trimmed = line.trim();
         if (!trimmed) return;
         let parsed: any;
         try { parsed = JSON.parse(trimmed) } catch { return }
-        const event = this.spec.parseEvent(parsed);
+        const event = protocol ? protocol.receive(parsed) : this.spec.parseEvent(parsed);
         if (event.modelRequestStarted) {
           callbacks.onModelRequestStart?.();
           void preparedWorkerPrompt.acknowledge().catch(error =>
@@ -545,7 +555,8 @@ export class CliAgentService extends BaseLanguageModel {
         stderrBuffer += chunk.toString('utf8');
       });
       proc.stdin.on('error', () => { /* early CLI exit */ });
-      proc.stdin.end(prompt);
+      if (protocol) protocol.start();
+      else proc.stdin.end(this.spec.encodePrompt?.(prompt) ?? prompt);
 
       proc.on('error', async(err) => {
         if (sessionId) {
