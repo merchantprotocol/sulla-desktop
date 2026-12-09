@@ -342,7 +342,7 @@ export class ModelRouter {
     agentId: string,
     expected: { editToken?: string; revision: number } | null,
     next: { editToken: string; connections: Record<string, string>; candidates: ModelCandidate[]; modelTiers?: AgentModelTiers; filePublication?: { fileId: string; versionId: string }; pendingPublication?: { fileId: string; versionId: string } } | null,
-    options: { recheck?: () => Promise<void>; project?: (client: PoolClient) => Promise<void> } = {},
+    options: { recheck?: () => Promise<void>; project?: (client: PoolClient) => Promise<void>; settlePending?: { editToken: string; revision: number; fileId: string; versionId: string } } = {},
   ): Promise<{ editToken: string; revision: number } | null> {
     const revisionAfter = (expected?.revision ?? 0) + 1;
     const binding: WorkerModelBinding | undefined = next ? {
@@ -354,9 +354,16 @@ export class ModelRouter {
     if (binding) this.validatePatch({ workerBindings: { [slug]: binding } });
     const update = (current: EditableState) => {
       const existing = current.workerBindings?.[slug];
+      const settlement = options.settlePending;
+      const settlingPending = !!settlement && !next?.pendingPublication &&
+        !!existing?.pendingPublication && existing.agentId === agentId &&
+        existing.editToken === settlement.editToken && existing.revision === settlement.revision &&
+        existing.pendingPublication?.fileId === settlement.fileId && existing.pendingPublication?.versionId === settlement.versionId &&
+        existing.filePublication?.fileId === settlement.fileId && existing.filePublication?.versionId === settlement.versionId &&
+        (!next || (next.filePublication?.fileId === settlement.fileId && next.filePublication?.versionId === settlement.versionId));
       const same = expected === null ? !existing : !!existing && existing.agentId === agentId && (existing.editToken ?? '') === (expected.editToken ?? '') && existing.revision === expected.revision;
       if (!same) throw new Error(existing?.agentId === agentId && !reusableForPublication(existing, next?.pendingPublication) ? STALE_PUBLICATION_MAPPING : STALE_FILE_PUBLICATION);
-      if (existing && (!fileOwnedBinding(existing, agentId) || !reusableForPublication(existing, next?.pendingPublication))) throw new Error(STALE_FILE_PUBLICATION);
+      if (existing && (!fileOwnedBinding(existing, agentId) || (!reusableForPublication(existing, next?.pendingPublication) && !settlingPending))) throw new Error(STALE_FILE_PUBLICATION);
       if (binding && current.workerInheritance?.[slug]?.agentId === agentId) throw new Error(STALE_FILE_PUBLICATION);
       const workerBindings = { ...(current.workerBindings ?? {}) };
       if (binding) workerBindings[slug] = binding;
