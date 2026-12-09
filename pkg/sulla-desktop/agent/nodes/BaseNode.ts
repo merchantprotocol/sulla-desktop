@@ -64,6 +64,7 @@ import { templateSnapshotCache } from './TemplateSnapshotCache';
 import { LoopProviderResolution } from './LoopProviderResolution';
 import type { WebSocketMessageHandler } from '../services/WebSocketClientService';
 import type { ToolResult, ThreadState } from '../types';
+import type { ProducerIdentity, ReplyAttemptSupersededEvent } from '../types/ProducerIdentity';
 import '../prompts/sections/index'; // Register all sections on import
 import Logging from '@pkg/utils/logging';
 import { TurnHopTiming } from '../utils/turnHopTiming';
@@ -508,6 +509,64 @@ export async function loadAgentPromptData(agentId: string, templateVarsPromise?:
  */
 /** Pauses between routed retries of one provider (1s, then 3s). Exported so tests can shorten them. */
 export const routingRetryDelays = { firstMs: 1_000, laterMs: 3_000 };
+
+/** One provider invocation within a logical assistant reply. */
+class ReplyAttemptIdentity {
+  private lastVisibleProducerId?: ProducerIdentity;
+
+  constructor(
+    readonly runId: string,
+    readonly replyId: string,
+    readonly attempt: number,
+    readonly streamId: string = randomUUID(),
+  ) {}
+
+  producerId(segment: number): ProducerIdentity {
+    return {
+      producerKind: 'assistant_reply',
+      runId: this.runId,
+      replyId: this.replyId,
+      attempt: this.attempt,
+      streamId: this.streamId,
+      segment,
+    };
+  }
+
+  markVisible(segment: number): void {
+    this.lastVisibleProducerId = this.producerId(segment);
+  }
+
+  get visibleProducerId(): ProducerIdentity | undefined { return this.lastVisibleProducerId; }
+}
+
+/** Allocates one logical reply ID and monotonic attempt/stream identities per normalizedChat call. */
+class ReplyIdentitySequence {
+  private attemptCount = 0;
+  private failedVisibleProducerId?: ProducerIdentity;
+
+  constructor(private readonly runId: string, readonly replyId = randomUUID()) {}
+
+  beginAttempt(): { attempt: ReplyAttemptIdentity; superseded?: ReplyAttemptSupersededEvent } {
+    const attempt = new ReplyAttemptIdentity(this.runId, this.replyId, ++this.attemptCount);
+    const superseded = this.failedVisibleProducerId
+      ? {
+        type: 'reply_attempt_superseded' as const,
+        replyId: this.replyId,
+        producerId: this.failedVisibleProducerId,
+        supersededBy: attempt.producerId(0),
+      }
+      : undefined;
+    this.failedVisibleProducerId = undefined;
+
+    return { attempt, ...(superseded ? { superseded } : {}) };
+  }
+
+  markFailed(attempt: ReplyAttemptIdentity): void {
+    this.failedVisibleProducerId = attempt.visibleProducerId;
+  }
+
+  markSucceeded(): void { this.failedVisibleProducerId = undefined; }
+}
 
 export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
   id:                            string;
@@ -1344,6 +1403,11 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const nodeName = this.name;
     const previousRunContext = this.currentNodeRunContext;
     this.currentNodeRunContext = nodeRunContext;
+    const logicalRunId = typeof (state.metadata as any).runId === 'string' && (state.metadata as any).runId
+      ? (state.metadata as any).runId as string
+      : nodeRunContext.runId;
+    const replyIdentitySequence = new ReplyIdentitySequence(logicalRunId);
+    let replyAttemptIdentity: ReplyAttemptIdentity | undefined;
     const primaryAttemptEpoch = modelRouter.attemptToken?.(this.routingCandidates[0]?.provider || this.llm.getProviderName());
     // Hoisted so the VaultUnreachable replay in the catch can use the same controller and mode.
     const controller = this.getChatController();
@@ -1371,6 +1435,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
 
       // Always use streaming when available — voice mode adds progressive TTS dispatch
       TurnHopTiming.mark(state, 'callLLMStreaming.start', messages.length);
+      replyAttemptIdentity = await this.beginReplyAttempt(state, replyIdentitySequence);
       let reply: NormalizedResponse | null = await this.callLLMStreaming(state, messages, {
         maxTokens:   options.maxTokens,
         format:      options.format,
@@ -1381,11 +1446,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         nodeName,
         profileId:   (state.metadata as any).profileId,
         routingOwnedRetry: true,
-      }, nodeRunContext);
+      }, nodeRunContext, undefined, undefined, replyAttemptIdentity);
       TurnHopTiming.mark(state, 'callLLMStreaming.end');
 
 
-      if (reply?.metadata.reusedAssistantMessage) return reply;
+      if (reply?.metadata.reusedAssistantMessage) {
+        replyIdentitySequence.markSucceeded();
+        replyAttemptIdentity = undefined;
+        return reply;
+      }
       if (!reply || (!reply.content?.trim() && !reply.metadata.tool_calls?.length)) {
         throw new Error(`LLM returned empty response (model=${ this.llm.getModel() }, provider=${ this.llm.getProviderName() })`);
       }
@@ -1398,12 +1467,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       }
 
       // Append to state — stores native tool_use content arrays when present
-      this.appendResponse(state, reply.content, reply.metadata.rawProviderContent);
+      this.appendResponse(state, reply.content, reply.metadata.rawProviderContent, (reply.metadata as any).producerId);
 
       // Send token information to AgentPersona
       this.dispatchTokenInfoToAgentPersona(state, reply);
       await extensionHooks.runAction('after_model_response', { response: reply, model: this.llm.getModel(), threadId: state.metadata.threadId });
       await modelRouter.markSuccess(this.routingCandidates[0]?.provider || this.llm.getProviderName());
+      replyIdentitySequence.markSucceeded();
+      replyAttemptIdentity = undefined;
 
       return reply;
     } catch (err) {
@@ -1412,30 +1483,43 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       if (isContainerLifecycleLost(err)) throw err;
       // A provider-owned tool already ran in the failed call: replaying it anywhere could repeat a side effect.
       if ((err as any)?.unsafeToFallback) throw err;
+      if (replyAttemptIdentity) {
+        replyIdentitySequence.markFailed(replyAttemptIdentity);
+        replyAttemptIdentity = undefined;
+      }
       const vaultFailure = findVaultFailure(err);
       if (vaultFailure instanceof VaultUnreachable) {
         // A vault outage is not a provider failure: replay this same primary exactly once,
         // and never route the request to another provider if the replay fails.
         let replay: NormalizedResponse | null;
+        let replayAttemptIdentity: ReplyAttemptIdentity | undefined;
         try {
-          replay = await new VaultUnreachableRecovery().replayPrimary(vaultFailure, () => this.callLLMStreaming(state, messages, {
-            maxTokens: options.maxTokens, format: options.format, temperature: options.temperature,
-            signal: abortSignal, tools: llmTools, conversationId, nodeName, routingOwnedRetry: true,
-            profileId: (state.metadata as any).profileId,
-          }, nodeRunContext, this.llm ?? undefined), abortSignal);
+          replay = await new VaultUnreachableRecovery().replayPrimary(vaultFailure, async() => {
+            replayAttemptIdentity = await this.beginReplyAttempt(state, replyIdentitySequence);
+            return this.callLLMStreaming(state, messages, {
+              maxTokens: options.maxTokens, format: options.format, temperature: options.temperature,
+              signal: abortSignal, tools: llmTools, conversationId, nodeName, routingOwnedRetry: true,
+              profileId: (state.metadata as any).profileId,
+            }, nodeRunContext, this.llm ?? undefined, undefined, replayAttemptIdentity);
+          }, abortSignal);
         } catch (replayError) {
+          if (replayAttemptIdentity) replyIdentitySequence.markFailed(replayAttemptIdentity);
           throwIfAborted(abortSignal);
           throw replayError;
         }
-        if (replay?.metadata.reusedAssistantMessage) return replay;
+        if (replay?.metadata.reusedAssistantMessage) {
+          replyIdentitySequence.markSucceeded();
+          return replay;
+        }
         if (!replay || (!replay.content?.trim() && !replay.metadata.tool_calls?.length)) {
           throw new Error(`LLM returned empty response (provider=${ this.llm.getProviderName() }, model=${ this.llm.getModel() })`);
         }
         if (chatMode === 'text') controller.processNonVoiceSpeak(replay, controller.buildContext(state));
-        this.appendResponse(state, replay.content, replay.metadata.rawProviderContent);
+        this.appendResponse(state, replay.content, replay.metadata.rawProviderContent, (replay.metadata as any).producerId);
         this.dispatchTokenInfoToAgentPersona(state, replay);
         await extensionHooks.runAction('after_model_response', { response: replay, model: this.llm.getModel(), threadId: state.metadata.threadId });
         await modelRouter.markSuccess(this.routingCandidates[0]?.provider || this.llm.getProviderName());
+        replyIdentitySequence.markSucceeded();
 
         return replay;
       }
@@ -1498,12 +1582,17 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
             );
             if ((state.metadata as any).delegatedJobId && !(state.metadata as any).workerModelRoute) await workerModelRouting.recordInheritedSelection(state, candidate);
             this.recordModelStatus(state, service);
+            replyAttemptIdentity = await this.beginReplyAttempt(state, replyIdentitySequence);
             const reply = await this.callLLMStreaming(state, retryMessages, {
               maxTokens: options.maxTokens, format: options.format, temperature: options.temperature,
               signal: abortSignal, tools: llmTools, conversationId, nodeName, routingOwnedRetry: true,
               profileId: (state.metadata as any).profileId,
-            }, nodeRunContext, service, index > 0 ? { provider: failedFirst.provider, model: failedFirst.model, reason: firstFailureKind } : undefined);
-            if (reply?.metadata.reusedAssistantMessage) return reply;
+            }, nodeRunContext, service, index > 0 ? { provider: failedFirst.provider, model: failedFirst.model, reason: firstFailureKind } : undefined, replyAttemptIdentity);
+            if (reply?.metadata.reusedAssistantMessage) {
+              replyIdentitySequence.markSucceeded();
+              replyAttemptIdentity = undefined;
+              return reply;
+            }
             if (!reply || (!reply.content?.trim() && !reply.metadata.tool_calls?.length)) throw new Error(`LLM returned empty response (provider=${ candidate.provider }, model=${ candidate.model })`);
             if (index > 0) {
               (reply.metadata as any).fallback_used = true;
@@ -1517,10 +1606,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
               (reply.metadata as any).retry_provider = candidate.provider;
               (reply.metadata as any).retry_model = candidate.model;
             }
-            this.appendResponse(state, reply.content, reply.metadata.rawProviderContent);
+            this.appendResponse(state, reply.content, reply.metadata.rawProviderContent, (reply.metadata as any).producerId);
             await modelRouter.markSuccess(candidate.provider);
+            replyIdentitySequence.markSucceeded();
+            replyAttemptIdentity = undefined;
             return reply;
           } catch (candidateError) {
+            if (replyAttemptIdentity) {
+              replyIdentitySequence.markFailed(replyAttemptIdentity);
+              replyAttemptIdentity = undefined;
+            }
             throwIfAborted(abortSignal);
             if (isContainerLifecycleLost(candidateError)) throw candidateError;
             recovery = classifyLLMFailure(candidateError);
@@ -1547,6 +1642,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       this.currentNodeRunContext = previousRunContext;
       (state.metadata as any).__toolAccessPolicy = previousToolAccessPolicy;
     }
+  }
+
+  private async beginReplyAttempt(state: BaseThreadState, sequence: ReplyIdentitySequence): Promise<ReplyAttemptIdentity> {
+    const { attempt, superseded } = sequence.beginAttempt();
+    if (superseded) {
+      const { type, ...payload } = superseded;
+      await this.wsChatMessage(state, '', 'assistant', type, payload, type);
+    }
+
+    return attempt;
   }
 
   private buildReducedRetryMessages(messages: ChatMessage[]): ChatMessage[] {
@@ -1653,7 +1758,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
      * When present and containing tool_use blocks, the native content array is stored directly
      * so buildRequestBody can pass it through as-is on subsequent turns.
      */
-  protected appendResponse(state: BaseThreadState, content: string, rawProviderContent?: any): void {
+  protected appendResponse(state: BaseThreadState, content: string, rawProviderContent?: any, producerId?: ProducerIdentity): void {
     const contentStr = typeof content === 'string' ? content : JSON.stringify(content);
     const normalizedContent = stripProtocolTagsForUi(contentStr);
     const keepPrivateOverheardContext = isOverheardProtocolTurn(contentStr);
@@ -1689,6 +1794,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const messageMeta: Record<string, any> = {
       nodeId:    this.id,
       timestamp: Date.now(),
+      ...(producerId ? { producerId } : {}),
     };
 
     if (this.currentNodeRunContext) {
@@ -1738,6 +1844,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     nodeRunContext: any,
     provider: BaseLanguageModel = this.llm!,
     fallbackFrom?: NonNullable<import('../../shared/agentState/AgentModelStatus').AgentModelStatusValue['fallbackFrom']>,
+    replyAttempt?: ReplyAttemptIdentity,
   ): Promise<NormalizedResponse | null> {
     const actionable = DeferredStallInput.actionableMessages(state, messages);
     const controller = this.getChatController();
@@ -1772,7 +1879,12 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     let wsStreamingSendCount = 0;
     let lastWsStreamingSendAt = 0;
     // Provider boundaries preserve one continuous reply; tool work advances its visible segment.
-    const replyStreamId = randomUUID();
+    const attemptIdentity = replyAttempt ?? new ReplyAttemptIdentity(
+      typeof (state.metadata as any).runId === 'string' && (state.metadata as any).runId ? (state.metadata as any).runId : randomUUID(),
+      randomUUID(),
+      1,
+    );
+    const replyStreamId = attemptIdentity.streamId;
     const segments = new StreamSegmentPolicy(() => randomUUID());
     const replyAttribution = this.recordedReplyAttribution(state, provider.getModel());
     // Keep main's stable per-provider-call id plus numbered bubble guard, while
@@ -1785,7 +1897,10 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       nodeRunContext?.turnTiming?.markFirstVisibleText();
       wsStreamingSendCount++;
       lastWsStreamingSendAt = Date.now();
-      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment: currentReplySegment(), replyAttribution })
+      const segment = currentReplySegment();
+      const producerId = attemptIdentity.producerId(segment);
+      if (!(state.metadata as any).subconsciousSilent && !(state.metadata as any)._muteWsChat) attemptIdentity.markVisible(segment);
+      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment: segment, replyAttribution, producerId })
         .catch(error => console.warn(`[${ this.name }] live reply send failed:`, error));
       segments.markVisible();
       streamingOpen = true;
@@ -1828,8 +1943,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       if (isVoiceMode || !segments.toolWork()) return false;
       flushOpenSegmentText();
       if (streamingOpen) {
+        const segment = currentReplySegment();
         this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-          replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim',
+          replyStreamId, replySegment: segment, replyDisposition: 'interim', producerId: attemptIdentity.producerId(segment),
         });
       }
       streamingOpen = false;
@@ -2114,11 +2230,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
             replyStreamId, replySegment: segments.finalSegmentIndex,
             replyDisposition: endsTurn ? 'final' : 'interim', reportedModel, agentReporting,
+            producerId: attemptIdentity.producerId(segments.finalSegmentIndex),
           });
           streamingOpen = false;
         } else if (streamingOpen) {
+          const segment = currentReplySegment();
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-            replyStreamId, replySegment: currentReplySegment(), replyDisposition: 'interim', reportedModel,
+            replyStreamId, replySegment: segment, replyDisposition: 'interim', reportedModel,
+            producerId: attemptIdentity.producerId(segment),
           });
           streamingOpen = false;
         }
@@ -2131,6 +2250,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     if (!reply) {
       return null;
     }
+
+    (reply.metadata as any).producerId = attemptIdentity.producerId(segments.finalSegmentIndex);
 
     if (reply.content?.trim() || reply.metadata.tool_calls?.length) {
       const used = { model: reply.metadata.reportedModel || provider.getModel(), modelEvidence: reply.metadata.reportedModel ? 'provider' as const : 'unconfirmed' as const, provider: provider.getProviderId?.() || provider.getProviderName?.() || 'unknown', effort: provider.getEffort?.() ?? null, source: 'resolved' as const };
@@ -2275,7 +2396,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // path — flips graphRunning on the frontend). Subconscious agents
     // (memory-recall, V7 memory, etc.) pass 'subconscious_message' so
     // their emissions render in the chat bubble but don't affect run-state.
-    messageType: 'assistant_message' | 'subconscious_message' = 'assistant_message',
+    messageType: 'assistant_message' | 'subconscious_message' | 'reply_attempt_superseded' = 'assistant_message',
   ): Promise<boolean> {
     // Post-turn subconscious writers are fire-and-forget observers. Their
     // graph runs after the primary graph has already emitted completion, so
@@ -2296,7 +2417,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // and structured-payload kinds (citation) carry meaning in `kind`/
     // `extras` with intentionally empty content. Don't drop them here —
     // the renderer needs them to close bubbles or render cards.
-    const isSentinelKind = kind === 'streaming_complete' || kind === 'thinking_complete';
+    const isSentinelKind = kind === 'streaming_complete' || kind === 'thinking_complete' || kind === 'reply_attempt_superseded';
     const isStructuredKind = extras?.readinessWaitId !== undefined || kind === 'citation' || kind === 'chat_tool_activity' || kind === 'workflow_document' || kind === 'tool_approval' || kind === 'tool_question' || kind === 'file_patch' || kind === 'inline_file_reference';
     if (!content && !isSentinelKind && !isStructuredKind) {
       return false;
@@ -2321,7 +2442,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // turn completes, even when it skips re-sending it over the WebSocket
     // because streaming already displayed it — see logConversationMessage).
     if (kind !== 'thinking' && kind !== 'streaming' && content.trim()) {
-      this.logConversationMessage(state, role, content);
+      const producerId = extras?.producerId;
+      this.logConversationMessage(state, role, content,
+        producerId && typeof producerId === 'object' ? { producerId: producerId as ProducerIdentity } : undefined);
     }
 
     if (muted) {
@@ -2423,13 +2546,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
    * has the text from streaming chunks, but the log still needs it since
    * individual streaming chunks are excluded from logging as noise).
    */
-  protected logConversationMessage(state: BaseThreadState, role: 'user' | 'assistant' | 'system', content: string): void {
+  protected logConversationMessage(state: BaseThreadState, role: 'user' | 'assistant' | 'system', content: string, metadata?: Record<string, unknown>): void {
     if (!content.trim()) return;
     const convId = (state.metadata as any).conversationId;
     if (!convId) return;
     try {
       const { getConversationLogger } = require('../services/ConversationLogger');
-      getConversationLogger().logMessage(convId, role, content.trim());
+      const logger = getConversationLogger() as unknown as {
+        logMessage(conversationId: string, role: 'user' | 'assistant' | 'system', content: string, metadata?: Record<string, unknown>): void;
+      };
+      logger.logMessage(convId, role, content.trim(), metadata);
     } catch { /* best-effort */ }
   }
 
