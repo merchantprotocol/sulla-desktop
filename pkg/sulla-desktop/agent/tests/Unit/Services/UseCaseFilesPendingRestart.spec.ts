@@ -55,6 +55,19 @@ vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsM
     if (f.failSettingsWrites > 0) { f.failSettingsWrites--; throw new Error('settings store temporarily unavailable') }
     f.settings.set(key, structuredClone(value));
   }),
+  projectModelRouting: vi.fn(async(project: (client: any, current: any) => Promise<unknown>) => {
+    const current = structuredClone(f.settings.get('modelRouting') ?? {});
+    await f.beforeTransaction?.();
+    await f.db.query('BEGIN');
+    try {
+      const next = await project({ query: async(text: string, params: any[] = []) => f.db.query(text, params) }, current);
+      await f.db.query('COMMIT');
+      f.settings.set('modelRouting', structuredClone(next));
+    } catch (error) {
+      await f.db.query('ROLLBACK');
+      throw error;
+    }
+  }),
 } }));
 vi.mock('@pkg/agent/languagemodels/index', () => ({ PROVIDER_FACTORIES: { grok: {}, codex: {}, 'claude-code': {} } }));
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => ({ onValueChange: vi.fn() }) }));

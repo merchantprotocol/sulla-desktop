@@ -55,4 +55,18 @@ jobs:
       - name: Architecture guard
         env:
           GUARD_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
-        run: node scripts/architecture-guard/guard.mjs
+        run: |
+          set +e
+          node scripts/architecture-guard/guard.mjs 2>&1 | tee guard.out
+          status=${PIPESTATUS[0]}
+          set -e
+
+          count=0
+          while IFS= read -r line; do
+            echo "::error::$line"
+            count=$((count + 1))
+            if [[ "$count" -ge 50 ]]; then break; fi
+          done < <(grep -E '^(The allowlist has entries that are already fixed|architecture-guard: FAILED|  - |  ✗ )' guard.out || true)
+
+          cat guard.out >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
