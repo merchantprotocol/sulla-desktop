@@ -21,6 +21,7 @@ export class TabCaller {
   readonly agentId: string;
   readonly jobId?: string;
   readonly taskIndex?: number;
+  readonly runId?: string;
   readonly channel: string;
   private readonly callId = randomUUID();
 
@@ -30,6 +31,7 @@ export class TabCaller {
     agentId?: string;
     jobId?: string;
     taskIndex?: number;
+    runId?: string;
     channel?: string;
   }) {
     if (owner) this.owner = { ...owner };
@@ -38,6 +40,7 @@ export class TabCaller {
     this.agentId = identity?.agentId || 'agent';
     this.jobId = identity?.jobId;
     this.taskIndex = identity?.taskIndex;
+    this.runId = identity?.runId;
     this.channel = identity?.channel || '';
   }
 
@@ -71,11 +74,12 @@ export class TabCaller {
       agentId: asString(metadata.agentId) || asString(metadata.wsChannel) || 'agent',
       jobId: asString(jobId),
       taskIndex,
+      runId: asString(metadata.runId),
       channel: asString(metadata.wsChannel) || '',
     });
   }
 
-  /** A sessionless caller gets a per-invocation key, never a cross-call identity. */
+  /** Anonymous callers share a browser identity only across calls with the same run ID. */
   get anonymous(): boolean {
     return !this.owner && this.threadId === 'default';
   }
@@ -83,6 +87,7 @@ export class TabCaller {
   /** Stable identity: the graph owner when bound, otherwise the thread. */
   get key(): string {
     if (this.owner) return `${ this.owner.kind }:${ this.owner.sessionId }`;
-    return this.anonymous ? `call:${ this.callId }` : `thread:${ this.threadId }`;
+    if (this.anonymous) return this.runId ? `run:${ this.runId }` : `call:${ this.callId }`;
+    return `thread:${ this.threadId }`;
   }
 }

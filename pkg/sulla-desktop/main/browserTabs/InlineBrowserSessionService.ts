@@ -14,6 +14,7 @@ import type { TabCaller } from './TabCaller';
 import { tabRegistry } from './TabRegistry';
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import type { DecisionService } from '@pkg/agent/services/DecisionService';
+import type { DecisionRecord } from '@pkg/shared/decisions';
 import type { InlineBrowserSessionSnapshot, InlineBrowserStatus } from '@pkg/shared/inlineBrowser';
 import type { InlineBrowserHumanInputSink, InlineBrowserViewSource } from './InlineBrowserPorts';
 import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
@@ -35,15 +36,40 @@ export interface InlineBrowserSessionViewPort extends InlineBrowserViewSource {
   getWebContents(sessionId: string): WebContents | null;
   createBridge(sessionId: string): GuestBridge | null;
   ownerWindow(sessionId: string): BrowserWindow | null;
+  currentOwnerWindowForThread?(rootThreadId: string): BrowserWindow | null;
+  rehomeView?(sessionId: string, ownerWindow: BrowserWindow): boolean;
+  setHumanControl?(sessionId: string, controlled: boolean): void;
   resetHumanInput?(sessionId: string): void;
 }
 
 export interface InlineBrowserDecisionPort {
   requestQuestion: DecisionService['requestQuestion'];
+  dismiss?(id: string, conversationId: string): Promise<{ settled: boolean }>;
+  subscribe?(listener: (record: DecisionRecord) => void): () => void;
+}
+
+export type InlineBrowserCloseReason = 'human' | 'agent' | 'window_closed' | 'renderer_gone' | 'run_ended';
+
+export interface InlineBrowserJobLifecyclePort {
+  subscribe(listener: (job: { jobId: string; status: string; tasks: Array<{ status?: string; finishedAt?: number; returnedAt?: number } | null> }) => void): () => void;
+}
+
+/** Lazily observes delegated-job settlement without coupling service startup to the agent provider graph. */
+class AgentJobInlineBrowserLifecycle implements InlineBrowserJobLifecyclePort {
+  subscribe(listener: (job: { jobId: string; status: string; tasks: Array<{ status?: string; finishedAt?: number; returnedAt?: number } | null> }) => void): () => void {
+    let disposed = false;
+    let unsubscribe: (() => void) | undefined;
+    void import('@pkg/agent/app/Providers/AgentJobServiceProvider').then(({ agentJobProvider }) => {
+      if (disposed) return;
+      unsubscribe = agentJobProvider.states.onJobChange((_previous, next) => listener(next));
+    }).catch(() => undefined);
+    return () => { disposed = true; unsubscribe?.() };
+  }
 }
 
 interface SessionState extends InlineBrowserSessionRecord {
   ownerKey: string;
+  assetKey: string;
   channel: string;
   ownerWindowId: number | null;
   ownerWindowRef: BrowserWindow | null;
@@ -67,7 +93,7 @@ export interface InlineBrowserSessionServicePort extends InlineBrowserViewSource
   bridgeForCaller(caller: TabCaller, assetId?: string): Promise<{ bridge: GuestBridge; sessionId: string; assetId: string } | { error: string }>;
   getWebContents(sessionId: string): WebContents | null;
   closeForCaller(caller: TabCaller, assetId?: string): Promise<{ closed: boolean; response: string }>;
-  close(sessionId: string, byHuman?: boolean): boolean;
+  close(sessionId: string, reason?: boolean | InlineBrowserCloseReason): boolean;
   takeControl(sessionId: string): boolean;
   handBack(sessionId: string): boolean;
   needsHuman(caller: TabCaller, reason: string, assetId?: string): Promise<{ success: boolean; message: string }>;
@@ -82,14 +108,26 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
   private readonly sessions = new Map<string, SessionState>();
   private readonly sessionByOwnerAndAsset = new Map<string, string>();
   private readonly handBackWaiters = new Map<string, Set<(open: boolean) => void>>();
+  private readonly ownerRefreshInFlight = new Set<string>();
   private readonly emitter = new EventEmitter();
+  private readonly stopDecisionListener: () => void;
+  private readonly stopJobListener: () => void;
 
   constructor(
     private readonly views: InlineBrowserSessionViewPort,
     private readonly decisions: InlineBrowserDecisionPort = decisionService,
     private readonly now: () => number = Date.now,
     private readonly createId: () => string = randomUUID,
-  ) {}
+    lifecycle: InlineBrowserJobLifecyclePort = new AgentJobInlineBrowserLifecycle(),
+  ) {
+    this.stopDecisionListener = decisions.subscribe?.(decision => this.onDecisionChanged(decision)) ?? (() => undefined);
+    this.stopJobListener = lifecycle.subscribe(job => this.closeFinishedJobSessions(job));
+  }
+
+  dispose(): void {
+    this.stopDecisionListener();
+    this.stopJobListener();
+  }
 
   /** The placement layer reads a session's native surface through this port. */
   getView(sessionId: string): WebContentsView | null {
@@ -99,10 +137,12 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
   }
 
   ownerWindowId(sessionId: string): number | null {
+    this.refreshOwnerWindow(sessionId);
     return this.sessions.get(sessionId)?.ownerWindowId ?? null;
   }
 
   ownerWindow(sessionId: string): BrowserWindow | null {
+    this.refreshOwnerWindow(sessionId);
     return this.sessions.get(sessionId)?.ownerWindowRef ?? null;
   }
 
@@ -127,6 +167,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     const previousId = this.sessionByOwnerAndAsset.get(key);
     const previous = previousId ? this.sessions.get(previousId) : undefined;
     if (previous && previous.snapshot.status !== 'closed') {
+      this.refreshOwnerWindow(previous.snapshot.sessionId);
       if (!await this.waitForAgent(previous.snapshot.sessionId)) throw new Error(HUMAN_CLOSED_BROWSER_MESSAGE);
       if (previous.snapshot.status === 'closed') throw new Error(HUMAN_CLOSED_BROWSER_MESSAGE);
       const changed = previous.snapshot.url !== input.url;
@@ -171,6 +212,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
       snapshot,
       assetId: input.assetId,
       ownerKey: this.ownerKey(input.caller),
+      assetKey: key,
       channel: input.caller.channel || 'sulla-desktop',
       ownerWindowId: null,
       ownerWindowRef: null,
@@ -250,32 +292,42 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
   }
 
   /** Close button path: close the native view and wake any agent parked on human control. */
-  close(sessionId: string, byHuman = true): boolean {
+  close(sessionId: string, reason: boolean | InlineBrowserCloseReason = 'human'): boolean {
     const record = this.sessions.get(sessionId);
     if (!record || record.snapshot.status === 'closed') return false;
+    const closeReason = typeof reason === 'boolean' ? (reason ? 'human' : 'agent') : reason;
     record.snapshot.status = 'closed';
-    record.snapshot.lastAction = byHuman ? 'Closed by you' : 'Closed by agent';
+    record.snapshot.lastAction = closeReason === 'human' ? 'Closed by you'
+      : closeReason === 'agent' ? 'Closed by agent'
+        : closeReason === 'window_closed' ? 'Window closed'
+          : closeReason === 'renderer_gone' ? 'Renderer closed' : 'Run ended';
     record.snapshot.lastActionAt = this.now();
     record.snapshot.needsYouReason = undefined;
     record.snapshot.errorMessage = undefined;
+    this.dismissNeedsYouDecision(record);
+    this.views.setHumanControl?.(sessionId, false);
     this.publish(record);
     this.releaseWaiters(sessionId, false);
     this.views.destroyView(sessionId);
+    this.removeClosedRecord(record);
     return true;
   }
 
   takeControl(sessionId: string): boolean {
-    return this.setStatusById(sessionId, 'human_control');
+    const changed = this.setStatusById(sessionId, 'human_control');
+    if (changed) this.views.setHumanControl?.(sessionId, true);
+    return changed;
   }
 
   handBack(sessionId: string): boolean {
     const record = this.sessions.get(sessionId);
     if (!record || record.snapshot.status === 'closed') return false;
     record.snapshot.needsYouReason = undefined;
-    record.needsYouDecisionId = undefined;
+    this.dismissNeedsYouDecision(record);
     record.snapshot.errorMessage = undefined;
     record.snapshot.status = 'idle';
     this.publish(record);
+    this.views.setHumanControl?.(sessionId, false);
     this.views.resetHumanInput?.(sessionId);
     this.releaseWaiters(sessionId, true);
     return true;
@@ -312,7 +364,8 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
         questions: [{ question: normalizedReason, header: 'Browser login', task: true, options: [{ label: 'Done' }] }],
         payload: { inlineBrowserSessionId: record.snapshot.sessionId, inlineBrowserReason: normalizedReason },
       }, undefined, { reuseOpenQuestion: false, parkAsker: false });
-      record.needsYouDecisionId = decision.id;
+      if (record.snapshot.status === 'needs_you') record.needsYouDecisionId = decision.id;
+      else if (this.decisions.dismiss) void this.decisions.dismiss(decision.id, record.snapshot.rootThreadId).catch(() => undefined);
       return { success: true, message: `The human task is saved for this chat (request ${ decision.id }). The browser card is waiting for hand-back.` };
     } catch (error) {
       record.snapshot.status = 'error';
@@ -362,7 +415,10 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     this.publish(record);
     try {
       const result = await operation();
-      if (record.snapshot.status === 'acting') this.setStatus(record, previousStatus);
+      if (record.snapshot.status === 'acting') {
+        record.snapshot.errorMessage = undefined;
+        this.setStatus(record, previousStatus === 'error' ? 'idle' : previousStatus);
+      }
       return result;
     } catch (error) {
       if (record.snapshot.status === 'acting') this.setStatus(record, previousStatus);
@@ -423,7 +479,9 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
       if (record.snapshot.status !== 'closed') this.setError(record, `Page renderer stopped: ${ details?.reason || 'unknown reason' }`);
     });
     wc.once('destroyed', () => {
-      if (record.snapshot.status !== 'closed') this.close(record.snapshot.sessionId, true);
+      if (record.snapshot.status !== 'closed') {
+        this.close(record.snapshot.sessionId, record.ownerWindowRef?.isDestroyed() ? 'window_closed' : 'renderer_gone');
+      }
     });
   }
 
@@ -449,6 +507,66 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
 
   private publish(record: SessionState): void {
     this.emitter.emit('updated', { ...record.snapshot });
+  }
+
+  private onDecisionChanged(decision: DecisionRecord): void {
+    if (decision.status !== 'answered') return;
+    const sessionId = decision.payload?.inlineBrowserSessionId;
+    if (typeof sessionId === 'string') this.handBack(sessionId);
+  }
+
+  private dismissNeedsYouDecision(record: SessionState): void {
+    const decisionId = record.needsYouDecisionId;
+    record.needsYouDecisionId = undefined;
+    if (!decisionId || !this.decisions.dismiss) return;
+    void this.decisions.dismiss(decisionId, record.snapshot.rootThreadId).catch(() => undefined);
+  }
+
+  private refreshOwnerWindow(sessionId: string): void {
+    const record = this.sessions.get(sessionId);
+    if (!record || record.snapshot.status === 'closed') return;
+    const current = this.views.currentOwnerWindowForThread?.(record.snapshot.rootThreadId);
+    if (current && !current.isDestroyed()) {
+      this.rehomeToWindow(record, current);
+      return;
+    }
+    // A session can be created before its chat tab is mounted, in which case
+    // the initial resolver selects the main-agent fallback. Re-run the
+    // history-backed lookup on later owner reads so that late-mounted chats
+    // can claim their inline view without a renderer restart.
+    if (this.ownerRefreshInFlight.has(sessionId)) return;
+    this.ownerRefreshInFlight.add(sessionId);
+    void this.views.ownerWindowForThread(record.snapshot.rootThreadId)
+      .then(owner => { if (owner) this.rehomeToWindow(record, owner) })
+      .catch(() => undefined)
+      .finally(() => this.ownerRefreshInFlight.delete(sessionId));
+  }
+
+  private rehomeToWindow(record: SessionState, owner: BrowserWindow): void {
+    if (this.sessions.get(record.snapshot.sessionId) !== record || record.snapshot.status === 'closed' ||
+        owner.isDestroyed() || owner.id === record.ownerWindowId) return;
+    if (!this.views.rehomeView?.(record.snapshot.sessionId, owner)) return;
+    record.ownerWindowRef = owner;
+    record.ownerWindowId = owner.id;
+  }
+
+  private closeFinishedJobSessions(job: { jobId: string; status: string; tasks: Array<{ status?: string; finishedAt?: number; returnedAt?: number } | null> }): void {
+    const jobEnded = ['completed', 'failed', 'stopped'].includes(job.status);
+    const terminalTasks = new Set(['completed', 'error', 'failed', 'stopped', 'lost', 'cancelled']);
+    for (const record of [...this.sessions.values()]) {
+      if (record.snapshot.jobId !== job.jobId) continue;
+      const task = record.snapshot.taskIndex === undefined ? undefined : job.tasks[record.snapshot.taskIndex];
+      // A blocked task can still be waiting on its human. It is terminal only
+      // after the runner returned or the task has a finish timestamp.
+      const taskEnded = !!task && (terminalTasks.has(task.status ?? '') ||
+        (task.status === 'blocked' && (task.returnedAt !== undefined || task.finishedAt !== undefined)));
+      if (jobEnded || taskEnded) this.close(record.snapshot.sessionId, 'run_ended');
+    }
+  }
+
+  private removeClosedRecord(record: SessionState): void {
+    this.sessions.delete(record.snapshot.sessionId);
+    if (this.sessionByOwnerAndAsset.get(record.assetKey) === record.snapshot.sessionId) this.sessionByOwnerAndAsset.delete(record.assetKey);
   }
 
   private releaseWaiters(sessionId: string, open: boolean): void {
@@ -485,6 +603,9 @@ type BrowserTabManagerPort = {
   createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow?: BrowserWindow | null): void;
   getView(tabId: string): WebContentsView | null;
   destroyView(tabId: string): void;
+  moveViewToWindow(tabId: string, ownerWindow: BrowserWindow, options?: { focus?: boolean }): boolean;
+  setInlineSurfaceBounds(sessionId: string, rect: import('@pkg/shared/inlineBrowser').InlineBrowserRect, visible: boolean): boolean;
+  setInlineSessionHumanControl(sessionId: string, controlled: boolean): void;
   getWebContents(tabId: string): WebContents | null;
   getOwnerWindow(tabId: string): BrowserWindow | null;
   agentScreenshots: import('./AgentScreenshotCapture').AgentScreenshotCapture;
@@ -509,6 +630,10 @@ class BrowserTabInlineSessionViewPort implements InlineBrowserSessionViewPort {
     return this.owners.resolve(rootThreadId);
   }
 
+  currentOwnerWindowForThread(rootThreadId: string): BrowserWindow | null {
+    return this.owners.currentWindow(rootThreadId);
+  }
+
   createView(sessionId: string, url: string, ownerWindow: BrowserWindow | null): WebContentsView {
     const manager = this.manager();
     manager.createView(sessionId, url, { x: 0, y: 0, width: 0, height: 0 }, ownerWindow);
@@ -522,6 +647,12 @@ class BrowserTabInlineSessionViewPort implements InlineBrowserSessionViewPort {
   getWebContents(sessionId: string): WebContents | null { return this.manager().getWebContents(sessionId); }
   ownerWindow(sessionId: string): BrowserWindow | null { return this.manager().getOwnerWindow(sessionId); }
   ownerWindowId(sessionId: string): number | null { return this.ownerWindow(sessionId)?.id ?? null; }
+  rehomeView(sessionId: string, ownerWindow: BrowserWindow): boolean {
+    const manager = this.manager();
+    manager.setInlineSurfaceBounds(sessionId, { x: 0, y: 0, width: 0, height: 0 }, false);
+    return manager.moveViewToWindow(sessionId, ownerWindow);
+  }
+  setHumanControl(sessionId: string, controlled: boolean): void { this.manager().setInlineSessionHumanControl(sessionId, controlled); }
   resetHumanInput(sessionId: string): void { this.manager().resetInlineSurfaceHumanInput(sessionId); }
 
   createBridge(sessionId: string): GuestBridge | null {

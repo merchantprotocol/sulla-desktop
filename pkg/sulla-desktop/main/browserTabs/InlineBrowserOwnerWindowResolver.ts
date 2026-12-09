@@ -15,6 +15,8 @@ export interface InlineBrowserChatHistorySource {
 
 /** Resolves the existing owner window for a root chat without activating or focusing a tab. */
 export class InlineBrowserOwnerWindowResolver {
+  private readonly hostByThread = new Map<string, string>();
+
   constructor(
     private readonly hosts: InlineBrowserChatHostSource,
     private readonly history: InlineBrowserChatHistorySource,
@@ -28,7 +30,10 @@ export class InlineBrowserOwnerWindowResolver {
 
     const liveHosts = this.hosts.chatTabHosts().filter(host => !host.contents.isDestroyed());
     const directHost = liveHosts.find(host => this.agentChatThread(host.descriptor) === threadId);
-    if (directHost) return this.ownerForContents(directHost.contents) ?? this.fallback();
+    if (directHost) {
+      this.hostByThread.set(threadId, directHost.tabId);
+      return this.ownerForContents(directHost.contents) ?? this.fallback();
+    }
 
     const historyHosts = liveHosts.filter(host => !this.agentChatThread(host.descriptor));
     if (!historyHosts.length) return this.fallback();
@@ -40,7 +45,23 @@ export class InlineBrowserOwnerWindowResolver {
     }
 
     const chatHost = historyHosts.find(host => rows.get(host.tabId)?.thread_id?.trim() === threadId);
-    return chatHost ? (this.ownerForContents(chatHost.contents) ?? this.fallback()) : this.fallback();
+    if (!chatHost) return this.fallback();
+    this.hostByThread.set(threadId, chatHost.tabId);
+    return this.ownerForContents(chatHost.contents) ?? this.fallback();
+  }
+
+  /** Synchronous live lookup used to re-home sessions when their host tab moves windows. */
+  currentWindow(rootThreadId: string): BrowserWindow | null {
+    const threadId = rootThreadId.trim();
+    if (!threadId) return this.fallback();
+    const liveHosts = this.hosts.chatTabHosts().filter(host => !host.contents.isDestroyed());
+    const host = liveHosts.find(candidate => this.agentChatThread(candidate.descriptor) === threadId)
+      ?? liveHosts.find(candidate => candidate.tabId === this.hostByThread.get(threadId));
+    if (host) {
+      this.hostByThread.set(threadId, host.tabId);
+      return this.ownerForContents(host.contents) ?? this.fallback();
+    }
+    return null;
   }
 
   private agentChatThread(descriptor: unknown): string {

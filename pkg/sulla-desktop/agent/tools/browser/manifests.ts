@@ -47,7 +47,6 @@ export const browserToolManifests: ToolManifest[] = [
     description: 'Open or navigate the inline browser card for this chat, remove its session, or ask the human to take over. When opening (action=upsert), the response includes a dehydrated DOM snapshot. Reuse the same assetId to navigate that session; opening another site creates a separate session. For sign-in, 2FA, or captcha, call action=needs_human with a reason so the human gets a durable task in this chat. Agent calls never activate or control the human\'s browser tabs.',
     category:    'browser',
     schemaDef:   {
-      viewport:  { type: 'object', optional: true, properties: viewportProperties, description: 'Persist this tab’s agent layout in CSS pixels (default 1440x900). Open with active:false to keep this layout off-screen. Never resizes the human pane.' },
       action:    { type: 'enum', enum: ['upsert', 'remove', 'needs_human'], default: 'upsert', description: 'upsert opens or navigates an inline browser session; remove closes it by assetId; needs_human posts a durable human task and pauses the agent until hand-back.' },
       assetType: { type: 'enum', optional: true, enum: ['browser', 'iframe', 'document'], description: 'Type of tab to open. Defaults to browser.' },
       assetId:   { type: 'string', optional: true, description: 'Stable asset ID. Reuse the same ID to update an existing tab.' },
@@ -107,11 +106,11 @@ export const browserToolManifests: ToolManifest[] = [
   },
   {
     name:        'screenshot',
-    description: 'Capture a visual screenshot of a tab. Image is saved to disk and the response returns a compact `{ screenshot: { assetId, path, width, height, bytes } }` reference — never inline base64. Use Read on the returned path to inspect the image visually. Parked tabs include a coordinate grid by default; set annotate=true for numbered boxes. A selected tab returns liveHumanView:true and its unmodified pane. Use active:false for agent-sized captures.',
+    description: 'Capture a visual screenshot of the caller’s inline browser session. Image is saved to disk and the response returns a compact `{ screenshot: { assetId, path, width, height, bytes } }` reference — never inline base64. Use Read on the returned path to inspect the image visually. Captures use the stable agent viewport whether the inline card is visible or hidden. A selected human tab is never captured.',
     category:    'browser',
     schemaDef:   {
       assetId:  { type: 'string', optional: true, description: 'Optional session target; omit to use the caller\'s latest inline session.' },
-      viewport: { type: 'object', optional: true, properties: viewportProperties, description: 'One-shot CSS dimensions for a parked tab; otherwise defaults to its persisted agent viewport. For a selected tab, liveHumanView is true: capture its actual pane without grid, annotations or resizing.' },
+      viewport: { type: 'object', optional: true, properties: viewportProperties, description: 'One-shot CSS dimensions for the inline session capture; otherwise defaults to its persisted agent viewport.' },
       fullPage: { type: 'boolean', optional: true, description: 'Capture from the top through scroll height. The result reports capped when truncated.' },
       scale:    { type: 'number', optional: true, description: 'Image pixels per CSS pixel: 1 (default) or 2.' },
       grid:     { type: 'boolean', optional: true, description: 'Show coordinate grid overlay (default true)' },
