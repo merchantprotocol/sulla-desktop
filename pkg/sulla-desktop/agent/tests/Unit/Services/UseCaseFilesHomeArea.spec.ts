@@ -187,18 +187,20 @@ function publication(rows: Root[] = [yamlRoot, jsonRoot], content = winner) {
 }
 
 describe('publication ownership after the identity migration', () => {
-  // Story: A desktop owner can use a published Use Case agent before the legacy export completes, so the runtime does not stay stale.
+  // Story: A desktop owner can use a published Use Case agent during the first migration scan, so the runtime does not stay stale.
   // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
   // Catches: a pending scan postponing a published version instead of projecting it into the runtime.
   // risk: data-integrity
-  it('projects a new published winner beside the owned root while export is pending', async() => {
+  it('projects a new published winner beside the owned root during the first migration scan', async() => {
     await migratedPackage(false);
+    expect((await f.app.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).toBeNull();
     const { scan, announce } = publication();
     for (let pass = 0; pass < 2; pass++) {
       await scan();
       expect(await readRows()).toEqual([{ ...original, system_prompt: 'JSON prompt', use_case_file_id: JSON_FILE, use_case_version_id: V2 }]);
       const state = (await f.app.query('SELECT initial_export_completed_at,last_scan_at,last_error FROM use_case_files_state')).rows[0];
-      expect(state.initial_export_completed_at).toBeNull();
+      // The first clean pending scan projects the winner, then intentionally completes the one-time export.
+      expect(state.initial_export_completed_at).not.toBeNull();
       expect(state.last_scan_at).not.toBeNull();
       expect(state.last_error).toBeNull();
     }
@@ -260,8 +262,10 @@ describe('publication ownership after the identity migration', () => {
     await scan();
     expect(await readRows()).toEqual([{ ...before, system_prompt: 'YAML prompt', use_case_file_id: FILE, use_case_version_id: updatedYaml.published_version_id }]);
     expect(audits).toEqual([]);
-    expect((await f.app.query('SELECT initial_export_completed_at,last_error FROM use_case_files_state')).rows[0])
-      .toEqual({ initial_export_completed_at: null, last_error: null });
+    // The loader skipped the empty JSON root, but a clean pending scan still completes the one-time export.
+    const state = (await f.app.query('SELECT initial_export_completed_at,last_error FROM use_case_files_state')).rows[0];
+    expect(state.initial_export_completed_at).not.toBeNull();
+    expect(state.last_error).toBeNull();
   });
 
   it('preserves both published rows when the loader skips the checked root', async() => {
@@ -331,18 +335,25 @@ describe('publication ownership after the identity migration', () => {
     })]);
   });
 
-  // Story: A desktop owner does not lose the last indexed agent while the initial Files export is pending.
+  // Story: A desktop owner does not lose the last indexed agent while an initial Files export is still failing.
   // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
-  // Catches: a pending scan running completed-path disableMissing and archiving a still-recoverable runtime row.
+  // Catches: a failed export being treated as complete and running completed-path disableMissing too early.
   // risk: data-integrity
-  it('leaves the original active when its package is not yet listed during a pending export', async() => {
+  it('leaves the original active while a deliberately failing export keeps migration pending', async() => {
     await migratedPackage(false);
+    // This DB-only workflow forces a real migration failure through the mocked artifact reader;
+    // unlike a clean scan, this pending-path test must not complete the marker.
+    await f.app.query(`INSERT INTO workflows(id,enabled,status,updated_at,use_case_file_id)
+      VALUES ('legacy-export-failure',TRUE,'production',now(),NULL)`);
     const before = await readRows();
     const { scan, announce } = publication([]);
-    await scan();
+    await expect(scan()).rejects.toThrow('migration: Use Case initial export will retry for: workflows/legacy-export-failure: legacy export must not run');
     expect(await readRows()).toEqual(before);
     expect(announce).not.toHaveBeenCalledWith({ type: 'agent', slug: 'advisor', change: 'deleted' });
-    expect((await f.app.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).toBeNull();
+    expect((await f.app.query('SELECT initial_export_completed_at,last_error FROM use_case_files_state')).rows[0]).toEqual({
+      initial_export_completed_at: null,
+      last_error: expect.stringContaining('workflows/legacy-export-failure: legacy export must not run'),
+    });
   });
 });
 
