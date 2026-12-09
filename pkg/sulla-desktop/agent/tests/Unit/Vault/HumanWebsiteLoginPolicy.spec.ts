@@ -88,15 +88,16 @@ describe('human website-login routing policy', () => {
     ])).toEqual(['https://bank.example.test:8443']);
   });
 
-  it('authorizes HTTPS wildcard rules only in trusted code and exact origins in the page', () => {
+  it('authorizes HTTP and HTTPS wildcard rules only in trusted code and exact origins in the page', () => {
     const cases: Array<[string, string, boolean]> = [
       ['https://*.ripplecore.app', 'https://staging.ripplecore.app', true],
       ['https://*.ripplecore.app', 'https://a.b.ripplecore.app', true],
       ['https://*.ripplecore.app', 'https://ripplecore.app', false],
       ['https://*.ripplecore.app', 'https://evilripplecore.app', false],
       ['https://*.ripplecore.app', 'https://ripplecore.app.evil.com', false],
-      ['https://*.ripplecore.app', 'http://staging.ripplecore.app', false],
-      ['http://*.ripplecore.app', 'http://staging.ripplecore.app', false],
+      ['https://*.ripplecore.app', 'http://staging.ripplecore.app', true],
+      ['http://*.ripplecore.app', 'http://staging.ripplecore.app', true],
+      ['http://*.ripplecore.app', 'https://staging.ripplecore.app', true],
       ['https://*.ripplecore.app:8443', 'https://staging.ripplecore.app:8443', true],
       ['https://*.ripplecore.app:8443', 'https://staging.ripplecore.app', false],
       ['https://*.ripplecore.app:443', 'https://staging.ripplecore.app', true],
@@ -135,8 +136,15 @@ describe('human website-login routing policy', () => {
       if (expected) expect(serializedMatcher(tab, tab, false)).toBe(true);
     }
     expect(metadata.savedSiteIssue('https://*.co.uk')).toBeNull();
+    expect(metadata.savedSiteIssue('http://*.co.uk')).toBeNull();
     expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'https://ripplecore.app')).toBe('different host');
-    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'http://staging.ripplecore.app')).toBe('http not allowed');
+    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'http://staging.ripplecore.app', true)).toBe('http not allowed');
+    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'http://staging.ripplecore.app', false)).toBeNull();
+    expect(metadata.matchesSite('https://*.ripplecore.app', 'http://staging.ripplecore.app')).toBe(true);
+    expect(metadata.matchesHumanLoginSite('https://*.ripplecore.app', 'http://staging.ripplecore.app')).toBe(false);
+    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'http://ripplecore.app', false)).toBe('different host');
+    expect(metadata.savedSiteIssue('http://foo*.ripplecore.app')).toBe('invalid wildcard pattern');
+    expect(metadata.siteMatchFailureReason('http://foo*.ripplecore.app', 'http://staging.ripplecore.app')).toBe('invalid wildcard pattern');
     expect(metadata.siteMatchFailureReason('https://*.ripplecore.app:8443', 'https://staging.ripplecore.app')).toBe('port differs');
   });
 
@@ -174,6 +182,7 @@ describe('human website-login routing policy', () => {
       { uri: 'https://unknown.example.test/', match: 'future-mode' },
       { uri: 'https://default.example.test/login', match: 'default' },
       { uri: 'https://domain.example.test:8443/app', match: 'domain' },
+      { uri: 'http://plain-domain.example.test:8080/app', match: 'domain' },
       { uri: 'https://host.example.test:9443/app', match: 'host' },
       { uri: 'https://null.example.test/', match: null },
     ];
@@ -182,10 +191,13 @@ describe('human website-login routing policy', () => {
       'https://default.example.test',
       'https://domain.example.test:8443',
       'https://*.domain.example.test:8443',
+      'http://plain-domain.example.test:8080',
+      'http://*.plain-domain.example.test:8080',
       'https://host.example.test:9443',
       'https://null.example.test',
     ]);
     expect(metadata.matchesHumanLoginSite('https://*.domain.example.test:8443', 'https://sub.domain.example.test:8443')).toBe(true);
+    expect(metadata.matchesHumanLoginSite('http://*.plain-domain.example.test:8080', 'http://sub.plain-domain.example.test:8080')).toBe(true);
   });
 
 

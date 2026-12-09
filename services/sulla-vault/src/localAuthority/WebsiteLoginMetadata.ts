@@ -48,7 +48,7 @@ export class WebsiteLoginMetadata {
   /**
    * Canonical, unique http(s) origins from encrypted Login URIs whose saved
    * matcher can be enforced with origin-only metadata. A Bitwarden `domain`
-   * matcher is represented as its exact origin plus an HTTPS wildcard directly
+   * matcher is represented as its exact origin plus a wildcard directly
    * below that host. Path-based, `never`, and unknown rules are excluded rather
    * than widened.
    */
@@ -134,7 +134,6 @@ export class WebsiteLoginMetadata {
     const host = saved.hostname;
     if (!host.includes('*')) return this.isConcreteHost(host) ? null : 'invalid saved site';
     if (!host.startsWith('*.') || !this.isConcreteHost(host.slice(2), false)) return 'invalid wildcard pattern';
-    if (saved.protocol !== 'https:') return 'http not allowed';
     return null;
   }
 
@@ -145,12 +144,11 @@ export class WebsiteLoginMetadata {
     const saved = this.sitePartsFrom(savedValue)!;
     const tab = this.sitePartsFrom(tabValue);
     if (!tab || !this.isConcreteHost(tab.hostname)) return 'different host';
+    if (prohibitHttpsDowngrade && saved.protocol === 'https:' && tab.protocol === 'http:') return 'http not allowed';
     if (saved.hostname.startsWith('*.')) {
-      if (tab.protocol !== 'https:') return 'http not allowed';
       const base = saved.hostname.slice(2);
       if (!tab.hostname.endsWith(`.${ base }`)) return 'different host';
     } else {
-      if (prohibitHttpsDowngrade && saved.protocol === 'https:' && tab.protocol === 'http:') return 'http not allowed';
       if (saved.hostname !== tab.hostname) return 'different host';
     }
     return saved.port === tab.port ? null : 'port differs';
@@ -196,7 +194,7 @@ export class WebsiteLoginMetadata {
 
   private domainWildcardOrigin(value: unknown): string | null {
     const site = this.sitePartsFrom(value);
-    if (!site || site.protocol !== 'https:' || site.hostname.includes('*')) return null;
+    if (!site || site.hostname.includes('*')) return null;
     const candidate = `${ site.protocol }//*.${ site.hostname }${ site.port ? `:${ site.port }` : '' }`;
     return this.savedSiteIssue(candidate) ? null : candidate;
   }
