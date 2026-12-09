@@ -9,6 +9,95 @@
  */
 
 const { ipcRenderer } = require('electron');
+const { DockerContainerPoller, TrayMenu, TrayPanelStatusRefresher } = require('./TrayPanelRendererControllers.cjs');
+
+const trayMenu = new TrayMenu(ipcRenderer);
+trayMenu.bind(document);
+
+function renderDockerSnapshot(snapshot) {
+  const metaDot = document.getElementById('docker-meta-dot');
+  const metaStatus = document.getElementById('docker-meta-status');
+  const containerList = document.getElementById('docker-container-list');
+  if (!metaDot || !metaStatus || !containerList) return;
+
+  metaDot.className = `dot ${ snapshot.state === 'running' ? 'running' : 'off' }`;
+  if (snapshot.state === 'running') {
+    const running = snapshot.containers.filter(container => container.state === 'running').length;
+    metaStatus.textContent = snapshot.containers.length ? `${ running } of ${ snapshot.containers.length } running` : '0 containers';
+  } else {
+    metaStatus.textContent = snapshot.state === 'stopped' ? 'Stopped' : snapshot.state === 'starting' ? 'Starting…' : 'Unavailable';
+  }
+
+  containerList.replaceChildren();
+  if (snapshot.state !== 'running' || !snapshot.containers.length) {
+    const labels = {
+      stopped: ['Docker is stopped', 'No containers to show. Start Docker from the Docker tab.'],
+      starting: ['Docker is starting', 'Container information will appear when Docker is ready.'],
+      error: ['Couldn’t load containers', 'Docker may be unavailable. Try opening the Docker tab.'],
+      running: ['No containers', 'Docker is running, but there are no containers to show.'],
+    };
+    const [title, detail] = labels[snapshot.state] || labels.error;
+    const empty = document.createElement('div');
+    empty.className = 'docker-empty';
+    const heading = document.createElement('strong');
+    const dot = document.createElement('span');
+    dot.className = 'dot off';
+    heading.append(dot, document.createTextNode(title));
+    const description = document.createElement('span');
+    description.textContent = detail;
+    empty.append(heading, description);
+    containerList.append(empty);
+    return;
+  }
+
+  const section = document.createElement('div');
+  section.className = 'docker-section-title';
+  section.append(document.createTextNode('Containers'));
+  const count = document.createElement('span');
+  count.className = 'docker-section-count';
+  count.textContent = String(snapshot.containers.length);
+  section.append(count);
+  containerList.append(section);
+
+  snapshot.containers.forEach((container) => {
+    const row = document.createElement('div');
+    row.className = `docker-row${ container.state === 'stopped' ? ' is-stopped' : '' }`;
+    const dot = document.createElement('span');
+    dot.className = `dot ${ container.state === 'running' ? 'running' : 'off' }`;
+    const nameAndImage = document.createElement('span');
+    nameAndImage.className = 'docker-row-name';
+    const name = document.createElement('strong');
+    name.textContent = container.name;
+    name.title = container.name;
+    const image = document.createElement('small');
+    image.textContent = container.image;
+    image.title = container.image;
+    const status = document.createElement('span');
+    status.className = 'docker-row-status';
+    status.textContent = container.status;
+    status.title = container.status;
+    nameAndImage.append(name, image);
+    row.append(dot, nameAndImage, status);
+    containerList.append(row);
+  });
+}
+
+const dockerPoller = new DockerContainerPoller(
+  () => ipcRenderer.invoke('tray-panel:docker-containers'),
+  renderDockerSnapshot,
+  { cancelRequest: () => ipcRenderer.send('tray-panel:docker-cancel') },
+);
+const statusRefresher = new TrayPanelStatusRefresher(
+  () => !document.body.classList.contains('panel-hidden'),
+  refreshFilesStatus,
+  refreshDataDiskStatus,
+);
+
+function updateDockerPolling() {
+  const isVisible = !document.body.classList.contains('panel-hidden');
+  const selectedPanel = document.querySelector('.panel.active')?.id.replace(/^panel-/, '') ?? '';
+  dockerPoller.setContext(isVisible, selectedPanel);
+}
 
 // ── Sidebar navigation ──────────────────────────────────────────────────
 
@@ -26,7 +115,8 @@ function selectPanel(target) {
     document.getElementById('app').classList.toggle('files-mode', target === 'files');
     if (target === 'files') refreshFilesDashboard();
     else sendPanelSize();
-    if (target === 'status') refreshDataDiskStatus();
+    if (target === 'docker') refreshDataDiskStatus();
+    updateDockerPolling();
 }
 
 // Size the window to the visible view (the Files view is wider and taller).
@@ -60,23 +150,7 @@ try {
   console.error('[panel.js] Failed to load controller:', e);
 }
 
-// ── Button handlers ─────────────────────────────────────────────────────
-
-document.getElementById('btn-open-sulla').addEventListener('click', () => {
-  ipcRenderer.send('tray-panel:open-main');
-});
-
-document.getElementById('btn-open-docker').addEventListener('click', () => {
-  ipcRenderer.send('tray-panel:open-docker');
-});
-
-document.getElementById('btn-secretary-mode').addEventListener('click', () => {
-  ipcRenderer.send('tray-panel:secretary-mode');
-});
-
-document.getElementById('btn-capture-studio').addEventListener('click', () => {
-  ipcRenderer.send('tray-panel:open-capture-studio');
-});
+// ── Sulla menu actions are bound by TrayMenu above ────────────────────────
 
 let filesPaused = false;
 async function openFilesFolder() {
@@ -91,10 +165,20 @@ document.getElementById('btn-pause-files').addEventListener('click', async() => 
 async function refreshFilesStatus() {
   const status = await ipcRenderer.invoke('tray-panel:files-status'); filesPaused = status.state === 'paused';
   const dot = document.getElementById('files-dot'); const label = document.getElementById('files-status');
-  dot.className = `dot ${ status.state === 'synced' ? 'running' : status.state === 'syncing' ? 'starting' : status.state === 'paused' ? 'off' : 'error' }`;
-  label.textContent = status.state === 'syncing' ? `Syncing ${ status.pendingFiles || '' }`.trim() : status.state[0].toUpperCase() + status.state.slice(1);
+  const dotClass = status.state === 'synced' ? 'running' : status.state === 'syncing' ? 'starting' : status.state === 'paused' ? 'off' : 'error';
+  const detail = status.state === 'syncing' ? `Syncing ${ status.pendingFiles || ''}`.trim() : status.state[0].toUpperCase() + status.state.slice(1);
+  dot.className = `dot ${ dotClass }`;
+  label.textContent = detail;
   label.title = status.lastError || '';
-  document.getElementById('files-action-label').textContent = filesPaused ? 'Resume sync' : 'Pause sync';
+  const menuDot = document.getElementById('files-menu-dot');
+  const menuStatus = document.getElementById('files-menu-status');
+  if (menuDot) menuDot.className = `dot ${ dotClass }`;
+  if (menuStatus) menuStatus.textContent = status.state === 'synced' ? 'Files synced' : detail;
+  const pauseButton = document.getElementById('btn-pause-files');
+  if (pauseButton) {
+    pauseButton.title = filesPaused ? 'Resume sync' : 'Pause sync';
+    pauseButton.setAttribute('aria-label', pauseButton.title);
+  }
 }
 async function refreshDataDiskStatus() {
   const dot = document.getElementById('vm-disk-dot');
@@ -121,18 +205,18 @@ async function refreshDataDiskStatus() {
 // This window runs with backgroundThrottling off (it hosts mic capture), so
 // document.hidden stays false while it is hidden. Main tells us when the panel
 // is actually on screen; poll and animate only then.
-let panelShown = false;
 ipcRenderer.on('tray-panel:visibility', (_event, shown) => {
-  panelShown = shown === true;
-  document.body.classList.toggle('panel-hidden', !panelShown);
-  if (!panelShown) return;
-  refreshFilesStatus().catch(() => undefined);
-  refreshDataDiskStatus();
+  const isVisible = shown === true;
+  document.body.classList.toggle('panel-hidden', !isVisible);
+  updateDockerPolling();
+  if (!isVisible) return;
+  statusRefresher.refreshFilesIfVisible();
+  statusRefresher.refreshDataDiskIfVisible();
   if (document.getElementById('panel-files').classList.contains('active')) refreshFilesDashboard();
 });
 document.body.classList.add('panel-hidden');
-refreshFilesStatus(); setInterval(() => { if (panelShown) refreshFilesStatus().catch(() => undefined) }, 5_000);
-setInterval(() => { if (panelShown) refreshDataDiskStatus() }, 30_000);
+setInterval(() => { statusRefresher.refreshFilesIfVisible(); }, 5_000);
+setInterval(() => { statusRefresher.refreshDataDiskIfVisible(); }, 30_000);
 
 // Settings panel buttons
 document.getElementById('btn-support').addEventListener('click', () => {
@@ -187,28 +271,9 @@ toggleBackground.addEventListener('change', () => {
 
 // ── State updates from main process ─────────────────────────────────────
 
-const STATE_MAP = {
-  STOPPED:  { cls: 'off', label: 'Stopped' },
-  STARTING: { cls: 'starting', label: 'Starting...' },
-  STARTED:  { cls: 'running', label: 'Running' },
-  STOPPING: { cls: 'starting', label: 'Stopping...' },
-  ERROR:    { cls: 'error', label: 'Error' },
-  DISABLED: { cls: 'off', label: 'Disabled' },
-};
-
-function updateDot(dotEl, statusEl, state) {
-  const mapped = STATE_MAP[state] || STATE_MAP.STOPPED;
-  dotEl.className = `dot ${ mapped.cls }`;
-  statusEl.textContent = mapped.label;
-}
-
 ipcRenderer.on('tray-panel:state-update', (_event, state) => {
   if (state.docker) {
-    updateDot(
-      document.getElementById('docker-dot'),
-      document.getElementById('docker-status'),
-      state.docker,
-    );
+    if (!document.body.classList.contains('panel-hidden') && document.getElementById('panel-docker').classList.contains('active')) void dockerPoller.refresh();
   }
 
 });
@@ -406,10 +471,13 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && do
 window.addEventListener('focus', () => {
   // The panel hides on blur, so focus means it is on screen (covers a show
   // that happened before this page finished loading).
-  panelShown = true; document.body.classList.remove('panel-hidden');
+  document.body.classList.remove('panel-hidden');
+  updateDockerPolling();
+  statusRefresher.refreshFilesIfVisible();
+  statusRefresher.refreshDataDiskIfVisible();
   if (document.getElementById('panel-files').classList.contains('active')) refreshFilesDashboard();
 });
-setInterval(() => { if (panelShown && document.getElementById('panel-files').classList.contains('active')) refreshFilesDashboard(); }, 10_000);
+setInterval(() => { if (!document.body.classList.contains('panel-hidden') && document.getElementById('panel-files').classList.contains('active')) refreshFilesDashboard(); }, 10_000);
 
 function selectUploadMode(mode) {
   filesUploadMode = mode;
