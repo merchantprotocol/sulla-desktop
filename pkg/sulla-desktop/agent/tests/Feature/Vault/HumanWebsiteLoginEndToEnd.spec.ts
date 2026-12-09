@@ -587,15 +587,14 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(metadata.accounts).toHaveLength(1);
     expect(metadata.accounts[0]).toMatchObject({
       accountId: saved.accountId,
-      label: 'Saved login',
+      label: itemName,
       humanItem: true,
     });
     assertNoCredentials(metadata);
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
     expect(listed.responseString).toContain(saved.accountId);
-    expect(listed.responseString).toContain(`Saved login: ${ SITE_ORIGIN }`);
-    expect(listed.responseString).not.toContain(itemName);
+    expect(listed.responseString).toContain(`${ itemName }: ${ SITE_ORIGIN }`);
     expect(listed.responseString).toContain('account_id: ' + saved.accountId);
     expect(listed.responseString).not.toContain(HUMAN_USERNAME);
     expect(listed.responseString).not.toContain(HUMAN_PASSWORD);
@@ -604,7 +603,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const tabs = new SyntheticTabViewManager(SITE_URL);
     const fill = await new TestVaultAutofillWorker(wired.service, tabs, new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
-    expect(fill.result).toMatchObject({ filled: true, accountName: 'Saved login', origin: SITE_ORIGIN });
+    expect(fill.result).toMatchObject({ filled: true, accountName: itemName, origin: SITE_ORIGIN });
     expect(fill.responseString).not.toContain(HUMAN_PASSWORD);
     expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
     expect(fill.tabs.scripts.length).toBeGreaterThanOrEqual(2);
@@ -696,7 +695,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     // The item's Metadata level exposes only a safe label and origin; legacy mode is not a second gate.
     expect(metadata.accounts).toMatchObject([{
       accountId: saved.accountId,
-      label: 'Saved login',
+      label: itemName,
       properties: { website_url: SITE_ORIGIN, llm_access: 'metadata' },
     }]);
     expect(JSON.stringify(metadata)).not.toContain(HUMAN_USERNAME);
@@ -876,7 +875,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     if (itemPolicy.level === 'metadata') {
       expect(metadata.accounts[0]).toMatchObject({
         accountId,
-        properties: { llm_access: 'metadata', account_label: 'Saved login', website_url: SITE_ORIGIN },
+        properties: { llm_access: 'metadata', account_label: `Synthetic ${ id }`, website_url: SITE_ORIGIN },
       });
     }
     assertNoCredentials(metadata);
@@ -912,7 +911,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(metadataOnly.accounts).toMatchObject([{
       accountId,
       humanItem: true,
-      label: 'Saved login',
+      label: 'Synthetic linked projection login',
       properties: { llm_access: 'metadata', website_url: SITE_ORIGIN },
     }]);
     expect(project).toHaveBeenCalledTimes(1);

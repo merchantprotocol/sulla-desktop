@@ -95,14 +95,19 @@ export class IntegrationAccountMetadataReader {
       );
       properties.llm_access = accessLevel;
       if (accessLevel === 'full') Object.assign(properties, this.fullCredentialProperties(plaintext));
-      if (integrationId === 'website') properties.account_label = 'Saved login';
+      const websiteTitle = typeof sourceProperties.account_label === 'string' && sourceProperties.account_label
+        ? sourceProperties.account_label
+        : typeof plaintext.name === 'string' && plaintext.name ? plaintext.name : accountId;
+      if (integrationId === 'website') properties.account_label = websiteTitle;
       const explicitStatus = properties.connection_status?.toLowerCase();
       const hasCredential = Object.entries(sourceProperties)
         .some(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0);
       const credentialRequired = Object.keys(sourceProperties).some(name => CREDENTIAL_PROPERTY_PATTERN.test(name));
       return {
         accountId,
-        label: integrationId === 'website' ? 'Saved login' : properties.account_label || accountId,
+        label: integrationId === 'website'
+          ? websiteTitle
+          : properties.account_label || accountId,
         connected: explicitStatus ? ['connected', 'true'].includes(explicitStatus) : hasCredential,
         credentialRequired,
         active: accountId === activeAccountId,

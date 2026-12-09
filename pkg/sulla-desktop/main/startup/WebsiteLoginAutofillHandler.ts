@@ -259,10 +259,7 @@ export class WebsiteLoginAutofillHandler {
   }
 
   private isLoopbackHttp(url: string): boolean {
-    const site = this.websiteLoginMetadata.sitePartsFrom(url);
-    if (!site || site.protocol !== 'http:') return false;
-    const host = site.hostname.toLowerCase();
-    return host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host);
+    return this.websiteLoginMetadata.sitePartsFrom(url)?.protocol === 'http:' && this.websiteLoginMetadata.allowsHumanFillTransport(url);
   }
 
   private isPublicKey(value: unknown): boolean {

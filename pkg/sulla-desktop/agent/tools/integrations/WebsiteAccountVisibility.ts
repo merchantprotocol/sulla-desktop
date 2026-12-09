@@ -67,7 +67,7 @@ export class WebsiteAccountVisibility {
     const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
     const value = (property: string) => values.find(entry => entry.property === property)?.value;
     const fullAccess = this.humanWebsiteLoginPolicy.levelForListing(value('agent_policy'), '') === 'full';
-    const name = fullAccess ? value('account_label') : undefined;
+    const name = value('account_label');
     const site = fullAccess ? websiteUrl : origin;
     const id = this.humanAccountId(account);
     return `${ name ?? 'Saved login' }${ site ? `: ${ site }` : '' }${ id ? ` (account_id: "${ id }")` : '' }`;
