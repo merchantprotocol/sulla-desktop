@@ -62,6 +62,45 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     expect(wrapper.find('.notify-menu').exists()).toBe(false);
   });
 
+  it.each(['sidebar bell', 'channel header bell'] as const)('waits for revocation before opening settings from the %s and requests replacement on close', async entryPoint => {
+    // risk: decision authority; neither bell may expose notification controls until main confirms revocation
+    let acknowledge!: (value: boolean) => void;
+    const revoke = vi.fn(() => new Promise<boolean>(resolve => { acknowledge = resolve; }));
+    const replace = vi.fn(async () => true);
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1', revokeBeforeSubview: revoke, replaceBeforeDecisionSurface: replace }, attachTo: document.body });
+    await openServer(wrapper, 'Open Community · Public');
+
+    const bell = entryPoint === 'sidebar bell' ? wrapper.get('button.bell') : wrapper.get('[aria-label="Notifications"]');
+    await bell.trigger('click');
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(wrapper.find('.notify-menu').exists()).toBe(false);
+
+    acknowledge(true);
+    await flushPromises();
+    expect(wrapper.find('.notify-menu').exists()).toBe(true);
+    expect(wrapper.get('.notify-menu').text()).toContain('Default for everyone');
+
+    await bell.trigger('click');
+    await flushPromises();
+    expect(replace).toHaveBeenCalledOnce();
+    // A successful replacement request leaves the revoked host on the non-decision settings surface.
+    expect(wrapper.find('.notify-menu').exists()).toBe(true);
+  });
+
+  it.each(['sidebar bell', 'channel header bell'] as const)('keeps notification settings closed when the %s revoke acknowledgement is negative', async entryPoint => {
+    // risk: fail closed; a rejected acknowledgement must never expose either bell's notification controls
+    const revoke = vi.fn(async () => false);
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1', revokeBeforeSubview: revoke }, attachTo: document.body });
+    await openServer(wrapper, 'Open Community · Public');
+
+    const bell = entryPoint === 'sidebar bell' ? wrapper.get('button.bell') : wrapper.get('[aria-label="Notifications"]');
+    await bell.trigger('click');
+    await flushPromises();
+
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(wrapper.find('.notify-menu').exists()).toBe(false);
+  });
+
   it('creates exactly one channel from the dialog\'s Create channel button, even on a double click', async () => {
     // risk: duplicate side effect; a double submit must not create two channels in Cloud
     wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });
