@@ -13,6 +13,7 @@ import { AgentDefinitionModel } from '@pkg/agent/database/models/AgentDefinition
 import { SkillDefinitionModel } from '@pkg/agent/database/models/SkillDefinitionModel';
 import { BUILTIN_AGENT_RENAMES } from '@pkg/shared/agentJobNames';
 import { AgentModelCategoryPolicy } from '@pkg/agent/languagemodels/AgentModelCategoryPolicy';
+import { STALE_PUBLICATION_MAPPING } from '@pkg/agent/languagemodels/modelRouter';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { UseCaseRemovalRepository } from '@pkg/agent/database/repositories/UseCaseRemovalRepository';
 import { UseCaseFilesStateRepository } from '@pkg/agent/database/repositories/UseCaseFilesStateRepository';
@@ -618,9 +619,9 @@ export class SullaUseCaseFiles {
         reconciled = true;
         projectedThisScan.set(key, versionKey);
       } catch (error) {
-        failedPackages.push(key);
         const message = error instanceof Error ? error.message : String(error);
-        if (pendingRegistration && message.includes('unsettled package model mapping from another publication')) unresolvedMappings.add(`agents/${ group.slug }`);
+        if (message === STALE_PUBLICATION_MAPPING) unresolvedMappings.add(`agents/${ group.slug }`);
+        else failedPackages.push(key);
         this.logPackageOutcome(group.type, group.slug, 'skipped', anchor, `activation failed: ${ message }`);
         await this.auditError(anchor, versionId, `${ key }: ${ message }`);
       }
