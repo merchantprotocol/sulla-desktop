@@ -99,6 +99,7 @@ const CONTRACT_REMINDER = '[Return contract reminder]\nYou ended your turn witho
 type DelegatedWorkflowStep = import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
 
 interface SpawnTask {
+  inputProducerId?: string;
   workflowStep?: DelegatedWorkflowStep;
   followUpOf?:    ResultReference;
   implementationSource?: ResultReference;
@@ -699,7 +700,11 @@ export class SpawnAgentWorker extends BaseTool {
       delegationIds[index] = delegationId;
 
       if (activityJobId) {
-        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now() });
+        const generation = input.generation ?? 1;
+        task.inputProducerId = input.task.inputProducerId && (input.task.generation ?? 1) === generation
+          ? input.task.inputProducerId
+          : `agent-task:${ activityJobId }:${ index }:${ generation }`;
+        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now(), inputProducerId: task.inputProducerId });
         await emitSubAgentExchange(parentChannel, parentThreadId, {
           direction: 'to_agent',
           agentId: selector || parentChannel,
@@ -781,6 +786,7 @@ export class SpawnAgentWorker extends BaseTool {
           content: activityJobId
             ? `${ task.prompt }\n\n${ contractFooter({ jobId: activityJobId, contract, visibility: 'hidden' }) }`
             : task.prompt,
+          ...(task.inputProducerId ? { metadata: { inputProducerId: task.inputProducerId } } : {}),
         });
 
         // Mark as sub-agent. Spawned agents do real delegated work — primary
