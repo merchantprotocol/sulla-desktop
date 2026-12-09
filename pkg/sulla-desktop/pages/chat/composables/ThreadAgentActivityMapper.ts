@@ -262,6 +262,8 @@ export class ThreadAgentActivityMapper {
     const latestCheckin = agent.checkins[agent.checkins.length - 1];
     return {
       id: row.key,
+      jobId: row.jobId,
+      taskIndex: row.taskIndex,
       usageThreadId: row.threadId,
       name: row.label?.trim() || row.agentId || 'Agent',
       initials: agent.initials,

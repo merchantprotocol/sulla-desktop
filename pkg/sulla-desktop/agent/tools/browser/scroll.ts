@@ -17,7 +17,7 @@ export class ScrollToElementWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { selector } = input;
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), `Scrolled to “${ selector }”`);
     if (!isBridgeResolved(result)) return result;
     try {
       const scrolled = await result.bridge.scrollTo(selector);

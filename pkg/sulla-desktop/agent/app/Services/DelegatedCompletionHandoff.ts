@@ -89,25 +89,26 @@ export class DelegatedCompletionHandoff {
     DelegatedCompletionHandoff.recordWakeEntries(state, regular);
     const deliveredAtMs = this.clock();
     const runId = typeof state.metadata?.runId === 'string' ? state.metadata.runId : undefined;
-    const parentInputWait = regular.map(entry => this.waitRecorder.deferred({
-      kind: 'completion', threadId, inputId: CompletionKey.of(entry),
-      queuedAtMs: entry.queuedAtMs ?? deliveredAtMs, deferredAtMs: deliveredAtMs,
-      ...(runId ? { runId } : {}),
-    }));
-    this.inject(state, {
-      id:        this.nextId(),
-      role:      'user',
-      content:   this.inbox.format(regular),
-      timestamp: deliveredAtMs,
-      metadata:  { source: 'sub_agent_completion', inputSource: 'system', completionEntries: regular, parentInputWait },
-    }, { onConsumed: async() => {
-      for (const entry of regular) {
+    for (const entry of regular) {
+      const inputProducerId = entry.inputProducerId ?? CompletionKey.inputProducerId(entry);
+      const parentInputWait = this.waitRecorder.deferred({
+        kind: 'completion', threadId, inputId: CompletionKey.of(entry),
+        queuedAtMs: entry.queuedAtMs ?? deliveredAtMs, deferredAtMs: deliveredAtMs,
+        ...(runId ? { runId } : {}),
+      });
+      this.inject(state, {
+        id:        this.nextId(),
+        role:      'user',
+        content:   this.inbox.format([entry]),
+        timestamp: deliveredAtMs,
+        metadata:  { source: 'sub_agent_completion', inputSource: 'system', inputProducerId, completionEntries: [entry], parentInputWait: [parentInputWait] },
+      }, { onConsumed: async() => {
         if (CompletionKey.isTaskCompletion(entry)) await this.marks.firstDelivered(entry);
         await this.marks.acknowledge(entry);
-      }
-      this.completionConsumed(channel, threadId, regular);
-    }, recorder: this.waitRecorder });
-    for (const wait of parentInputWait) this.waitRecorder.injected(wait, deliveredAtMs);
+        this.completionConsumed(channel, threadId, [entry]);
+      }, recorder: this.waitRecorder });
+      this.waitRecorder.injected(parentInputWait, deliveredAtMs);
+    }
   }
 
   private async deliverStalls(channel: string, threadId: string, state: DelegatedThreadState, stalls: PendingCompletion[]): Promise<void> {

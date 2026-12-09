@@ -104,6 +104,8 @@ export interface AgentJobTask extends ResultTracking {
   inheritedModel?: import('../../languagemodels/modelRouter').ModelCandidate;
   /** Exact worker CLI selection captured when this task was created; absent on legacy tasks. */
   providerCliSnapshot?:   import('../../../shared/providerCliSelection').ProviderCliSnapshot;
+  /** Durable identity of the first user input that started this task's current generation. */
+  inputProducerId?: string;
   provider?: string;
   model?: string;
   effort?:                string;

@@ -24,6 +24,7 @@
     :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen && !drawerState.visible.value, 'chat-drawer-open': drawerState.visible.value && drawerState.mode.value === 'docked' }"
   >
     <Canvas />
+    <ChatActionToast :controller="actionToasts" />
 
     <div
       ref="shellRef"
@@ -86,6 +87,7 @@
                     :action-blips="actionBlips"
                     :now="activityNow"
                     @open-agent="openChartAgent"
+                    @open-browser="openChartBrowser"
                   />
                 </template>
               </Transcript>
@@ -174,6 +176,10 @@ import type { SubAgentConversationTarget } from './components/subagent/subAgentC
 
 import { restoreChatFromHistory } from './services/historyRestore';
 import { CHAT_PANE_LOCAL_ARTIFACTS_KEY, ChatPaneLocalArtifactBridge } from './services/pane/ChatPaneLocalArtifactBridge';
+import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from './services/browser/InlineBrowserSessionStore';
+import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from './services/browser/ChatActionToastController';
+import { INLINE_BROWSER_PANE_ACTION_KEY, InlineBrowserPaneAction } from './services/InlineBrowserPaneAction';
+import ChatActionToast from './components/ChatActionToast.vue';
 
 import { AgentModelSelectorController } from '@pkg/pages/agent/AgentModelSelectorController';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
@@ -446,6 +452,10 @@ watch(
 
 // Provide so every descendant can call `useChatController()`.
 const reportingLevel = ref<ReportingLevel>('info');
+const browserSessions = createInlineBrowserSessionStore();
+const actionToasts = new ChatActionToastController();
+provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
+provide(CHAT_ACTION_TOAST_KEY, actionToasts);
 provide(ChatControllerKey, controller);
 // The composer's remote session waits for this restore before it binds or sends.
 provide(PENDING_THREAD_RESTORE, restore);
@@ -537,6 +547,10 @@ onBeforeUnmount(() => {
 // thread until its first send, so the pane stays hidden (chat full width) until then.
 const paneThreadId = computed(() => subAgentParentThreadId.value ?? '');
 const paneRef = ref<InstanceType<typeof ChatArtifactPane> | null>(null);
+const browserPaneAction = new InlineBrowserPaneAction(browserSessions, () => paneThreadId.value, event => {
+  void paneRef.value?.show(event);
+});
+provide(INLINE_BROWSER_PANE_ACTION_KEY, browserPaneAction);
 // Workflow-run and patch views are local (unsaved) artifacts; they show in the pane too.
 const localArtifacts = new ChatPaneLocalArtifactBridge(
   controller,
@@ -546,6 +560,10 @@ const localArtifacts = new ChatPaneLocalArtifactBridge(
 provide(CHAT_PANE_LOCAL_ARTIFACTS_KEY, localArtifacts);
 localArtifacts.start();
 onBeforeUnmount(() => localArtifacts.stop());
+onBeforeUnmount(() => {
+  browserSessions.dispose();
+  actionToasts.dispose();
+});
 
 // ─── Derived state ────────────────────────────────────────────────
 // The persona's hasSentMessage lives in a per-tab localStorage scope that is
@@ -830,6 +848,14 @@ async function openChartAgent({ agentId }: { agentId: string }): Promise<void> {
   if (!parentThreadId) return;
   const opened = await ipcRenderer.invoke('agents:open-job-in-tab' as any, row.jobId, parentThreadId, row.taskIndex).catch(() => false);
   if (!opened) console.warn('[ChatPage] WorkerChart could not open agent tab', row.key);
+}
+
+async function openChartBrowser(identity: { jobId: string; taskIndex: number }): Promise<void> {
+  try {
+    await browserPaneAction.openWorker(identity.jobId, identity.taskIndex);
+  } catch {
+    actionToasts.show('Could not open the worker browser in the side pane.');
+  }
 }
 
 onMounted(() => {

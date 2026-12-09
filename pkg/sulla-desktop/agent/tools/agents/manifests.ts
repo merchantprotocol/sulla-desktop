@@ -118,6 +118,20 @@ export const agentToolManifests: ToolManifest[] = [
     loader:         () => import('./check_agent_jobs'),
   },
   {
+    name:        'read_transcript',
+    description: 'Read stored transcript rows for any worker by job/task or thread, whether it is running, stopped, or finished. This tool adds no ownership/status gate or read-time redaction. Pages are ordered by transcript row id and include decoded stored lines.',
+    category:    'agents',
+    schemaDef:   {
+      jobId: { type: 'string', optional: true, description: 'Worker job id. Use with taskIndex (defaults to 0) unless threadId is supplied.' },
+      taskIndex: { type: 'number', optional: true, description: 'Zero-based task index; defaults to 0 for jobId lookups.' },
+      threadId: { type: 'string', optional: true, description: 'Transcript thread id. Takes precedence over jobId when both are supplied.' },
+      afterId: { type: 'string', optional: true, description: 'Return only rows whose id is greater than this decimal row id; use nextAfterId from the prior page.' },
+      limit: { type: 'number', optional: true, default: 200, description: 'Maximum rows in this page (default 200; no application maximum).' },
+    },
+    operationTypes: ['read'],
+    loader:         () => import('./read_transcript'),
+  },
+  {
     name:        'send_job_message',
     description: 'Send new direction to one or all running tasks in a delegated job, hidden or tab. Hidden workers get it live when possible, otherwise at their next model-call boundary; a tab child gets it in its chat (steers a live turn or starts one).',
     category:    'agents',
