@@ -129,13 +129,16 @@ export class SullaCloudService {
     this.host.requireDesktopIdentity(callerId, token);
     const keys = this.host.requireKeys();
     const method = String(input?.method ?? '').toUpperCase();
+    const configuredBase = new URL(`https://${ SULLA_CLOUD_HOST }`);
     let target: URL;
-    try { target = new URL(input.path, `https://${ SULLA_CLOUD_HOST }`); } catch {
+    try { target = new URL(input.path, configuredBase); } catch {
       throw new LocalVaultError('invalid_operation', 400, 'Sulla Cloud request path is invalid');
     }
-    if (target.origin !== `https://${ SULLA_CLOUD_HOST }` || input.path !== `${ target.pathname }${ target.search }`) {
-      throw new LocalVaultError('destination_denied', 403, 'Sulla Cloud request must use a relative path on Sulla Cloud');
+    if (target.origin !== configuredBase.origin) {
+      throw new LocalVaultError('destination_denied', 403, 'Sulla Cloud request must target the configured Sulla Cloud origin');
     }
+    // URL fragments are client-side only; accept them but do not pass them as an HTTP target.
+    target.hash = '';
     const state = await this.host.integrationStateRepository.findActive<{ active_account_id: string }>(keys.userId, SULLA_CLOUD_INTEGRATION_ID);
     const accountId = state.rows[0]?.active_account_id;
     if (!accountId) throw new LocalVaultError('credential_field_missing', 404, 'Sulla Cloud session is unavailable; sign in again');
