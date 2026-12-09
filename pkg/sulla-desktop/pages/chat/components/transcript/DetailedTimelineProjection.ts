@@ -6,6 +6,7 @@
 import type { Message, SullaMessage, UserMessage } from '../../models/Message';
 import type { AgentTraceHistoryData } from '@pkg/agent/app/Services/AgentTraceHistory';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import { DetailedTraceProjection } from './DetailedTraceProjection';
 import type { TraceRow } from './traceTypes';
 import { TranscriptReporting, type TranscriptEntry } from './toolGroups';
@@ -21,6 +22,7 @@ export type DetailedTimelineItem =
   | { id: string; at: number; kind: 'header'; header: DetailedTimelineHeader }
   | { id: string; at: number; kind: 'message'; entry: TranscriptEntry; streamingParagraphBreak: boolean }
   | { id: string; at: number; kind: 'trace'; row: TraceRow }
+  | { id: string; at: number; kind: 'browser'; session: InlineBrowserSessionSnapshot; expanded: boolean }
   | { id: string; at: number; kind: 'waiting'; message: UserMessage; since: number };
 
 interface TimelineEvent {

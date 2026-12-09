@@ -28,6 +28,18 @@ describe('InlineBrowserCardPresenter', () => {
     expect(presenter.state('error')).toBe('error');
     expect(presenter.attention(session('error', { errorMessage: 'Connection timed out.' }))).toBe('Connection timed out.');
     expect(presenter.controlAction(session('error'))).toBe('take_control');
+    expect(presenter.controlAction(session('loading'))).toBe('take_control');
+    expect(presenter.controlAction(session('idle'))).toBe('take_control');
+  });
+
+  it('keeps an expanded card live through loading and after opening a separate tab', () => { // risk: browser continuity — navigation or opening a normal tab must not hide the agent's live page
+    const presenter = new InlineBrowserCardPresenter();
+
+    expect(presenter.showsLivePage(session('loading'), true)).toBe(true);
+    expect(presenter.showsSummaryRow(session('loading'), true)).toBe(false);
+    expect(presenter.showsLivePage(session('acting', { placement: 'tab' }), true)).toBe(true);
+    expect(presenter.showsSummaryRow(session('acting', { placement: 'tab' }), true)).toBe(false);
+    expect(presenter.showsLivePage(session('acting', { placement: 'tab' }), false)).toBe(false);
   });
 
   it('derives a read-only address and a site label from the latest URL', () => { // risk: user awareness — the card must identify the page currently being controlled

@@ -27,8 +27,18 @@ export class InlineBrowserCardPresenter {
 
   controlAction(session: InlineBrowserSessionSnapshot): InlineBrowserControlAction {
     if (session.status === 'human_control') return 'hand_back';
-    if (session.status === 'acting' || session.status === 'needs_you' || session.status === 'error') return 'take_control';
+    if (session.status === 'loading' || session.status === 'acting' || session.status === 'idle' ||
+        session.status === 'needs_you' || session.status === 'error') return 'take_control';
     return null;
+  }
+
+  showsLivePage(session: InlineBrowserSessionSnapshot, expanded: boolean): boolean {
+    return expanded && (session.placement === 'chat' || session.placement === 'tab') &&
+      session.status !== 'closed' && session.status !== 'error';
+  }
+
+  showsSummaryRow(session: InlineBrowserSessionSnapshot, expanded: boolean): boolean {
+    return !expanded || session.placement === 'pane' || session.status === 'closed';
   }
 
   site(session: InlineBrowserSessionSnapshot): string {

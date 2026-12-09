@@ -66,7 +66,7 @@
       </div>
       <span class="browser-grow" />
       <button
-        v-if="presenter.controlAction(session) === 'take_control' && session.status === 'acting'"
+        v-if="presenter.controlAction(session) === 'take_control' && session.status !== 'needs_you' && session.status !== 'error'"
         class="browser-icon-action"
         type="button"
         title="Take control"
@@ -74,14 +74,14 @@
         @click="takeControl"
       ><svg class="browser-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5.5 8V3.5a1 1 0 0 1 2 0v4M7.5 7V2.8a1 1 0 0 1 2 0v4.7M9.5 7.5V3.8a1 1 0 0 1 2 0v5.7a4 4 0 0 1-4 4H7a4 4 0 0 1-3.3-1.7l-1.4-2.2a1 1 0 0 1 1.6-1.2L5.5 10"/></svg></button>
       <button
-        v-if="session.placement === 'chat'"
+        v-if="session.placement !== 'pane'"
         class="browser-action"
         type="button"
         title="Show in side pane"
         @click="setPlacement('pane')"
       ><svg class="browser-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M9.5 3v10"/></svg><span>Side pane</span></button>
       <button
-        v-if="session.placement === 'chat'"
+        v-if="session.placement !== 'pane'"
         class="browser-action"
         type="button"
         title="Open in tab"
@@ -98,25 +98,12 @@
       <div v-if="session.status === 'loading'" class="browser-progress" aria-hidden="true" />
     </div>
 
-    <div v-if="session.status === 'needs_you' || session.status === 'human_control'" class="browser-strip" :class="`browser-strip-${visualState}`">
-      <p>
-        <b v-if="session.status === 'human_control'">You're in control.</b>
-        <b v-else>Needs you:</b>
-        {{ presenter.attention(session) }}
-      </p>
-      <button
-        v-if="presenter.controlAction(session) === 'hand_back'"
-        class="browser-primary-action"
-        type="button"
-        @click="handBack"
-      >Hand back to agent</button>
-      <button
-        v-else
-        class="browser-primary-action"
-        type="button"
-        @click="takeControl"
-      >Take over</button>
-    </div>
+    <InlineBrowserControlStrip
+      v-if="session.status === 'needs_you' || session.status === 'human_control'"
+      :session="session"
+      :store="store"
+      :toast-controller="toastController"
+    />
 
     <div class="browser-stage" :class="{ 'browser-stage-loading': session.status === 'loading' }">
       <InlineBrowserView v-if="showLivePage" :session-id="session.sessionId" />
@@ -140,6 +127,7 @@ import { computed } from 'vue';
 
 import type { InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import InlineBrowserView from './InlineBrowserView.vue';
+import InlineBrowserControlStrip from './InlineBrowserControlStrip.vue';
 import { InlineBrowserCardPresenter } from '../../services/browser/InlineBrowserCardPresenter';
 import type { InlineBrowserSessionStore } from '../../services/browser/InlineBrowserSessionStore';
 import type { ChatActionToastController } from '../../services/browser/ChatActionToastController';
@@ -155,9 +143,8 @@ defineEmits<{ toggle: [] }>();
 const presenter = new InlineBrowserCardPresenter();
 const visualState = computed(() => presenter.state(props.session.status));
 const address = computed(() => presenter.address(props.session));
-const showLivePage = computed(() => props.expanded && props.session.placement === 'chat' &&
-  props.session.status !== 'closed' && props.session.status !== 'loading' && props.session.status !== 'error');
-const isSummaryRow = computed(() => !props.expanded || props.session.placement !== 'chat' || props.session.status === 'closed');
+const showLivePage = computed(() => presenter.showsLivePage(props.session, props.expanded));
+const isSummaryRow = computed(() => presenter.showsSummaryRow(props.session, props.expanded));
 const summaryKind = computed(() => props.session.status === 'closed' ? 'closed' : props.session.placement);
 const summaryLabel = computed(() => props.session.status === 'closed'
   ? `Closed browser at ${presenter.site(props.session)}`
@@ -165,16 +152,12 @@ const summaryLabel = computed(() => props.session.status === 'closed'
 const summaryText = computed(() => {
   if (props.session.status === 'closed') return 'You closed this browser';
   if (props.session.placement === 'pane') return 'Showing in the side pane';
-  if (props.session.placement === 'tab') return 'Opened in a browser tab';
+  if (props.session.placement === 'tab') return 'Opened in a new tab · The agent keeps working here';
   return props.session.lastAction || presenter.activity(props.session);
 });
 
 async function takeControl(): Promise<void> {
   await runAction(() => props.store.takeControl(props.session.sessionId), 'Could not take control of the browser.');
-}
-
-async function handBack(): Promise<void> {
-  await runAction(() => props.store.handBack(props.session.sessionId), 'Could not hand the browser back to Sulla.');
 }
 
 async function close(): Promise<void> {
@@ -187,7 +170,7 @@ async function setPlacement(placement: 'chat' | 'pane'): Promise<void> {
 
 async function openInTab(): Promise<void> {
   const result = await runAction(() => props.store.openInTab(props.session.sessionId), 'Could not open the browser in a tab.');
-  if (result) props.toastController.show('Opened in a browser tab. Sulla keeps working there; this card links to it.');
+  if (result) props.toastController.show('Opened this page in a new tab. The agent keeps working here.');
 }
 
 async function runAction<T>(action: () => Promise<T>, failureMessage: string): Promise<T | undefined> {
@@ -258,12 +241,6 @@ async function runAction<T>(action: () => Promise<T>, failureMessage: string): P
 .browser-progress { position: absolute; right: 0; bottom: -1px; left: 0; height: 2px; overflow: hidden; }
 .browser-progress::before { position: absolute; inset: 0; width: 40%; border-radius: 2px; background: var(--ab-ac); content: ""; animation: browser-progress 1.2s ease-in-out infinite; }
 .browser-strip { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 14px; border-top: 1px solid var(--ab-line); font-size: 13px; }
-.browser-strip p { flex: 1; min-width: 0; margin: 0; color: var(--ab-text2); }
-.browser-strip p b { margin-right: 4px; color: var(--ab-text); font-weight: 500; }
-.browser-strip-needs { background: color-mix(in srgb, var(--ab-warn-fill) 10%, var(--ab-bg)); }
-.browser-strip-control { background: color-mix(in oklab, var(--ab-ac) 7%, var(--ab-bg)); }
-.browser-primary-action { min-height: 30px; padding: 0 12px; background: var(--ab-ac); color: #fff; font-weight: 500; }
-.browser-primary-action:hover { background: var(--ab-ac-dark); }
 .browser-stage { position: relative; height: 360px; overflow: hidden; border-top: 1px solid var(--ab-line); background: var(--ab-bg); }
 .browser-stage > :deep(.inline-browser-view) { position: absolute; inset: 0; }
 .browser-skeleton, .browser-error { position: absolute; inset: 0; background: var(--ab-bg); }

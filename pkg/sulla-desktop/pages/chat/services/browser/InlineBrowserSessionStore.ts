@@ -26,6 +26,8 @@ export class InlineBrowserSessionStore {
 
   private activeRootThreadId: string | null = null;
   private readonly listRevisions = new Map<string, number>();
+  private readonly broadcastRevisions = new Map<string, number>();
+  private readonly sessionBroadcastRevisions = new Map<string, Map<string, number>>();
   private readonly onSessionUpdated: IpcRendererListener<typeof InlineBrowserChannels.sessionUpdated>;
 
   constructor(private readonly ipc: InlineBrowserSessionIpc) {
@@ -38,13 +40,24 @@ export class InlineBrowserSessionStore {
     this.activeRootThreadId = rootThreadId;
     const revision = (this.listRevisions.get(rootThreadId) ?? 0) + 1;
     this.listRevisions.set(rootThreadId, revision);
+    const broadcastRevisionAtStart = this.broadcastRevisions.get(rootThreadId) ?? 0;
+    this.sessionBroadcastRevisions.set(rootThreadId, new Map());
 
     try {
       const snapshots = await this.ipc.invoke(InlineBrowserChannels.list, rootThreadId);
       if (this.activeRootThreadId !== rootThreadId || revision !== (this.listRevisions.get(rootThreadId) ?? 0)) return;
-      this.replaceThreadSnapshots(rootThreadId, snapshots);
+      const merged = new Map(snapshots.map(snapshot => [snapshot.sessionId, snapshot]));
+      const currentById = new Map(this.forThread(rootThreadId).map(snapshot => [snapshot.sessionId, snapshot]));
+      for (const [sessionId, lastBroadcast] of this.sessionBroadcastRevisions.get(rootThreadId) ?? []) {
+        if (lastBroadcast <= broadcastRevisionAtStart) continue;
+        const broadcast = currentById.get(sessionId);
+        if (broadcast) merged.set(sessionId, broadcast);
+      }
+      this.replaceThreadSnapshots(rootThreadId, [...merged.values()]);
     } catch {
       // Keep the last broadcast/list view visible if a transient refresh fails.
+    } finally {
+      if (revision === (this.listRevisions.get(rootThreadId) ?? 0)) this.sessionBroadcastRevisions.delete(rootThreadId);
     }
   }
 
@@ -80,7 +93,9 @@ export class InlineBrowserSessionStore {
 
   private applySnapshot(snapshot: InlineBrowserSessionSnapshot): void {
     if (!snapshot.rootThreadId || !snapshot.sessionId) return;
-    this.listRevisions.set(snapshot.rootThreadId, (this.listRevisions.get(snapshot.rootThreadId) ?? 0) + 1);
+    const revision = (this.broadcastRevisions.get(snapshot.rootThreadId) ?? 0) + 1;
+    this.broadcastRevisions.set(snapshot.rootThreadId, revision);
+    this.sessionBroadcastRevisions.get(snapshot.rootThreadId)?.set(snapshot.sessionId, revision);
     const current = this.snapshotsByThread.value.get(snapshot.rootThreadId) ?? [];
     const next = current.filter(session => session.sessionId !== snapshot.sessionId);
     next.push(snapshot);

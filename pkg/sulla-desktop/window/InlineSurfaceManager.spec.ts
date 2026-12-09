@@ -88,6 +88,40 @@ describe('InlineSurfaceManager', () => {
     expect(owner.operations.slice(-1)).toEqual(['detach:second-view']);
   });
 
+  it('offsets and clips a tab-host card, detaches while its host is hidden, and re-adds above a raised host', () => { // risk: native inline page is misplaced, clipped outside its chat, or hidden behind a reattached tab host
+    const owner = new TestSurfaceWindow(18);
+    const view = new TestSurfaceView('hosted-view');
+    const manager = new InlineSurfaceManager(
+      { getView: () => view as never, ownerWindowId: () => owner.id },
+      { onHumanInput: vi.fn() },
+      { fromId: () => owner as never },
+      () => false,
+    );
+    let onHostLayout: ((bounds: { x: number; y: number; width: number; height: number } | null, raised: boolean) => void) | undefined;
+    manager.setHostLayout('hosted-session', {
+      key: {},
+      observe: listener => {
+        onHostLayout = listener;
+        listener({ x: 24, y: 32, width: 90, height: 90 }, false);
+        return vi.fn();
+      },
+    });
+
+    manager.setBounds('hosted-session', { x: 80, y: 60, width: 100, height: 100 }, true);
+    expect(view.operations).toEqual(['bounds:104,92,10,30']);
+    expect(owner.operations).toEqual(['attach:hosted-view']);
+
+    onHostLayout?.({ x: 24, y: 32, width: 90, height: 90 }, true);
+    expect(owner.operations).toEqual(['attach:hosted-view', 'attach:hosted-view']);
+    onHostLayout?.(null, false);
+    expect(owner.operations).toEqual(['attach:hosted-view', 'attach:hosted-view', 'detach:hosted-view']);
+    onHostLayout?.({ x: 24, y: 32, width: 90, height: 90 }, true);
+
+    expect(view.operations).toEqual(['bounds:104,92,10,30', 'bounds:104,92,10,30', 'bounds:104,92,10,30']);
+    expect(owner.operations).toEqual(['attach:hosted-view', 'attach:hosted-view', 'detach:hosted-view', 'attach:hosted-view']);
+    manager.closeAll();
+  });
+
   it('releases the attached view and input listener when its owner window closes', () => {
     // risk: a closed chat window retains native views or session listeners
     const owner = new TestSurfaceWindow(14);

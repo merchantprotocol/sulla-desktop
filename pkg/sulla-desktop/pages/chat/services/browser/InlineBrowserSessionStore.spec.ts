@@ -4,6 +4,8 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {} }));
+
 import { InlineBrowserChannels, type InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import type { InlineBrowserSessionIpc } from './InlineBrowserSessionStore';
 import { InlineBrowserSessionStore } from './InlineBrowserSessionStore';
@@ -36,7 +38,7 @@ describe('InlineBrowserSessionStore', () => {
     expect(ipc.removeListener).toHaveBeenCalledWith(InlineBrowserChannels.sessionUpdated, expect.any(Function));
   });
 
-  it('does not let a delayed list overwrite a newer session update', async () => { // risk: stale-state regression — page status and close state must remain current
+  it('merges broadcasts received during list() with every session returned by that list', async () => { // risk: transcript completeness — one live update must not discard sibling sessions from the initial load
     let resolveList!: (items: InlineBrowserSessionSnapshot[]) => void;
     let listener: ((event: unknown, value: InlineBrowserSessionSnapshot) => void) | undefined;
     const ipc = {
@@ -47,11 +49,16 @@ describe('InlineBrowserSessionStore', () => {
     const store = new InlineBrowserSessionStore(ipc);
 
     const loading = store.load('root-1');
-    listener?.({}, snapshot({ status: 'human_control', lastAction: "You're in control" }));
-    resolveList([snapshot()]);
+    listener?.({}, snapshot({ status: 'human_control', lastAction: "You're in control", lastActionAt: 11 }));
+    resolveList([
+      snapshot(),
+      snapshot({ sessionId: 'session-2', url: 'https://two.example.com/', createdAt: 2 }),
+      snapshot({ sessionId: 'session-3', url: 'https://three.example.com/', createdAt: 3 }),
+    ]);
     await loading;
 
-    expect(store.forThread('root-1')[0]?.status).toBe('human_control');
+    expect(store.forThread('root-1').map(item => item.sessionId)).toEqual(['session-1', 'session-2', 'session-3']);
+    expect(store.forThread('root-1')[0]).toMatchObject({ status: 'human_control', lastAction: "You're in control", lastActionAt: 11 });
     store.dispose();
   });
 
