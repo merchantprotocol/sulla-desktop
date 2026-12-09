@@ -15,7 +15,7 @@ const message = (id: string, text = id) => ({ id: asMessageId(id), kind: 'user',
 const ids = (items: readonly { id: string }[]) => items.map(item => String(item.id));
 const assistant = (id: string, text: string, replyId: string, attempt: number, disposition: 'interim' | 'final' = 'interim') => ({
   id: asMessageId(id), kind: 'sulla', createdAt: 1, text, replyDisposition: disposition,
-  producerIdentity: { producerKind: 'assistant_reply', runId: 'run-1', replyId, attempt, streamId: `stream-${ attempt }`, segment: 1 },
+  producer: { producerKind: 'assistant_reply', runId: 'run-1', replyId, attempt, streamId: `stream-${ attempt }`, segment: 1 },
 }) as any;
 
 describe('RestoredThreadMerger', () => {
@@ -28,8 +28,11 @@ describe('RestoredThreadMerger', () => {
 
   // risk: duplicate replies — restored partial and live final share reply identity but have distinct UI ids.
   it('keeps the later assistant attempt when restored and live ids differ', () => {
+    const restoredPartial = assistant('A', 'partial', 'R', 1);
+    restoredPartial.metadata = { producer: restoredPartial.producer };
+    delete restoredPartial.producer;
     const merged = new RestoredThreadMerger().list(
-      [assistant('A', 'partial', 'R', 1)],
+      [restoredPartial],
       [assistant('B', 'final answer', 'R', 2, 'final')],
     );
 

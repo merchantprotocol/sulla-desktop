@@ -7,7 +7,7 @@ type Identified = {
   id: string;
   kind?: unknown;
   role?: unknown;
-  producerIdentity?: unknown;
+  producer?: unknown;
   producerKind?: unknown;
   replyId?: unknown;
   segment?: unknown;
@@ -165,7 +165,7 @@ export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThre
 
   private producerKey(item: Identified): ProducerKey | undefined {
     const metadata = this.asRecord(item.metadata);
-    const identity = this.asRecord(item.producerIdentity) ?? this.asRecord(metadata?.producerIdentity);
+    const identity = this.asRecord(item.producer) ?? this.asRecord(metadata?.producer);
     const producerKind = identity?.producerKind ?? item.producerKind ?? metadata?.producerKind;
     const replyId = identity?.replyId ?? item.replyId ?? metadata?.replyId;
     const segment = identity?.segment ?? item.segment ?? metadata?.segment;

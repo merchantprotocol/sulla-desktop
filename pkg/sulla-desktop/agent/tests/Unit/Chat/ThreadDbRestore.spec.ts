@@ -46,16 +46,16 @@ afterEach(() => { vi.useRealTimers() });
 
 describe('ThreadDbRestore', () => {
   // risk: duplicate replies after restart — the real restore path must replace a persisted partial with the live final.
-  it('reconciles the restored partial and resumed live final by producer identity', async() => {
+  it('reconciles the restored partial and resumed live final by producer', async() => {
     const stored = storedThread();
     stored.thread.messages = [{
       id: asMessageId('reply-partial'), kind: 'sulla', createdAt: 1, text: 'partial', replyDisposition: 'interim',
-      producerIdentity: { producerKind: 'assistant_reply', runId: 'run-1', replyId: 'R', attempt: 1, streamId: 'stream-1', segment: 1 },
+      producer: { producerKind: 'assistant_reply', runId: 'run-1', replyId: 'R', attempt: 1, streamId: 'stream-1', segment: 1 },
     } as any];
     const { saves, chat, restore } = setup(async() => stored);
     chat.appendMessage({
       id: asMessageId('reply-final'), kind: 'sulla', createdAt: 2, text: 'final answer', replyDisposition: 'final',
-      producerIdentity: { producerKind: 'assistant_reply', runId: 'run-1', replyId: 'R', attempt: 2, streamId: 'stream-2', segment: 1 },
+      producer: { producerKind: 'assistant_reply', runId: 'run-1', replyId: 'R', attempt: 2, streamId: 'stream-2', segment: 1 },
     } as any);
 
     await restore.run();

@@ -225,7 +225,7 @@ export class LogRecoveryThreadStateRepository extends Service implements ThreadS
     const inputProducerId = typeof event.inputProducerId === 'string'
       ? event.inputProducerId
       : typeof eventMetadata.inputProducerId === 'string' ? eventMetadata.inputProducerId : undefined;
-    const producerIdentity = this.producerIdentity(event, eventMetadata);
+    const producer = this.producer(event, eventMetadata);
     const disposition = typeof event.disposition === 'string'
       ? event.disposition
       : typeof eventMetadata.disposition === 'string' ? eventMetadata.disposition : undefined;
@@ -238,14 +238,14 @@ export class LogRecoveryThreadStateRepository extends Service implements ThreadS
       ...(typeof event.id === 'string' ? { id: event.id } : {}),
       role: event.role as BaseThreadState['messages'][number]['role'],
       content: event.content as BaseThreadState['messages'][number]['content'],
-      ...(producerIdentity ? { producerIdentity } : {}),
+      ...(producer ? { producer } : {}),
       ...(disposition !== undefined ? { disposition } : {}),
       ...(typeof event.replyDisposition === 'string' ? { replyDisposition: event.replyDisposition } : {}),
       metadata,
     } as BaseThreadState['messages'][number];
   }
-  private producerIdentity(event: Record<string, unknown>, metadata: Record<string, unknown>): Record<string, unknown> | undefined {
-    const explicit = this.asRecord(event.producerIdentity) ?? this.asRecord(metadata.producerIdentity);
+  private producer(event: Record<string, unknown>, metadata: Record<string, unknown>): Record<string, unknown> | undefined {
+    const explicit = this.asRecord(event.producer) ?? this.asRecord(metadata.producer);
     if (explicit) return explicit;
 
     const source = event.producerKind === 'assistant_reply' ? event

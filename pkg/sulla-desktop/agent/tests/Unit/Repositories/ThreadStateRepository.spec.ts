@@ -33,16 +33,24 @@ const redisClient = () => {
 };
 
 describe('ThreadStateRepository strategies', () => {
-  // risk: duplicate replies after recovery — JSONL producer identity and input identity must survive reconstruction.
+  // risk: duplicate replies after recovery — JSONL producer and input identity must survive reconstruction.
   it('keeps JSONL producer fields and still reads legacy records', async() => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'thread-state-jsonl-'));
     const log = path.join(directory, 'conversation.jsonl');
-    const producerIdentity = {
+    const nestedProducer = {
       producerKind: 'assistant_reply', runId: 'run-1', replyId: 'R', attempt: 1, streamId: 'stream-1', segment: 1,
     };
+    const metadataProducer = {
+      producerKind: 'assistant_reply', runId: 'run-2', replyId: 'R2', attempt: 1, streamId: 'stream-2', segment: 1,
+    };
+    const flatProducer = {
+      producerKind: 'assistant_reply', runId: 'run-3', replyId: 'R3', attempt: 2, streamId: 'stream-3', segment: 1,
+    };
     const records = [
-      { type: 'message', role: 'assistant', content: 'partial', ts: '2026-12-09T01:00:00.000Z', id: 'assistant-a', ...producerIdentity, disposition: 'interim' },
+      { type: 'message', role: 'assistant', content: 'partial', ts: '2026-12-09T01:00:00.000Z', id: 'assistant-a', producer: nestedProducer, disposition: 'interim' },
       { type: 'message', role: 'user', content: 'input', inputProducerId: 'user:input-1' },
+      { type: 'message', role: 'assistant', content: 'metadata producer', id: 'assistant-metadata', metadata: { producer: metadataProducer } },
+      { type: 'message', role: 'assistant', content: 'flat producer', id: 'assistant-flat', ...flatProducer, disposition: 'final' },
       { type: 'message', role: 'user', content: 'legacy without producer fields' },
     ];
     fs.writeFileSync(log, records.map(record => JSON.stringify(record)).join('\n'));
@@ -54,11 +62,13 @@ describe('ThreadStateRepository strategies', () => {
       const restored = await repository.load('thread-1');
 
       expect(restored?.messages[0]).toMatchObject({
-        id: 'assistant-a', role: 'assistant', content: 'partial', producerIdentity, disposition: 'interim',
+        id: 'assistant-a', role: 'assistant', content: 'partial', producer: nestedProducer, disposition: 'interim',
       });
       expect(restored?.messages[1]).toMatchObject({ role: 'user', content: 'input', metadata: { inputProducerId: 'user:input-1' } });
-      expect(restored?.messages[2]).toMatchObject({ role: 'user', content: 'legacy without producer fields', metadata: { timestamp: 1234 } });
-      expect(restored?.messages[2]).not.toHaveProperty('producerIdentity');
+      expect(restored?.messages[2]).toMatchObject({ id: 'assistant-metadata', producer: metadataProducer });
+      expect(restored?.messages[3]).toMatchObject({ id: 'assistant-flat', producer: flatProducer, disposition: 'final' });
+      expect(restored?.messages[4]).toMatchObject({ role: 'user', content: 'legacy without producer fields', metadata: { timestamp: 1234 } });
+      expect(restored?.messages[4]).not.toHaveProperty('producer');
     } finally {
       fs.rmSync(directory, { recursive: true, force: true });
     }
