@@ -9,6 +9,8 @@ import { PassThrough } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AntigravityService } from '../../../languagemodels/AntigravityService';
+import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
+
 import { ensureGuestCli } from '@pkg/backend/guestClis';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
@@ -23,7 +25,23 @@ vi.mock('../../../languagemodels/providerSessionStore', () => ({
 vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve(prompt) }));
 vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: () => Promise.resolve() }));
 
-const state = { metadata: { threadId: 'chat-1', wsChannel: 'sulla-desktop' } } as BaseThreadState;
+const state = { metadata: { threadId: 'chat-1', wsChannel: 'sulla-desktop', desktopChatVisible: true } } as unknown as BaseThreadState;
+
+const chatBinding = {
+  podId:         'chat-container',
+  subject:       'desktop-user',
+  jobId:         'chat-chat-1',
+  taskIndex:     0,
+  threadId:      'chat-1',
+  deviceId:      'desktop-device',
+  workspacePath: '/workspace',
+  desktopChat:   true as const,
+};
+
+function desktopChatTurn<T>(run: () => Promise<T>): Promise<T> {
+  const unregister = agentContainerRuntimeRegistry.register(chatBinding);
+  return agentContainerRuntimeRegistry.withRuntime(chatBinding, run).finally(unregister);
+}
 
 function queueProcess(events: object[], exitCode = 0) {
   const child = Object.assign(new EventEmitter(), {
@@ -74,7 +92,7 @@ describe('Antigravity CLI turns', () => {
     const service = new AntigravityService();
     const onToken = vi.fn();
 
-    const first = await service.chatStream([{ role: 'user', content: 'Say hello' }], { onToken }, { state });
+    const first = await desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Say hello' }], { onToken }, { state, conversationId: 'unrelated' }));
 
     const args = mocks.spawn.mock.calls[0][1];
     expect(args.slice(0, 4)).toEqual(['exec', '--', 'sh', '-c']);
@@ -86,7 +104,7 @@ describe('Antigravity CLI turns', () => {
     expect(mocks.setSession).toHaveBeenCalledWith('antigravity_session:chat-1', 'agy-session');
 
     queueProcess([{ event: 'result', result: { status: 'SUCCESS', response: 'Still here' } }]);
-    const second = await service.chatStream([{ role: 'user', content: 'Continue' }], { onToken }, { state });
+    const second = await desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Continue' }], { onToken }, { state }));
 
     expect(second?.content).toBe('Still here');
     expect(mocks.spawn.mock.calls[1][1][4]).toContain("'--conversation' 'agy-session'");
@@ -99,6 +117,35 @@ describe('Antigravity CLI turns', () => {
     expect(mocks.spawn).not.toHaveBeenCalled();
   });
 
+  it('denies delegated, mismatched, and revoked runtimes before spawning', async() => {
+    const service = new AntigravityService();
+    const run = () => service.chatStream([{ role: 'user', content: 'Hello' }], { onToken: vi.fn() }, { state });
+    for (const binding of [
+      { ...chatBinding, desktopChat: undefined, jobId: 'worker-job' },
+      { ...chatBinding, threadId: 'chat-2', jobId: 'chat-chat-2' },
+      chatBinding,
+    ]) {
+      const unregister = agentContainerRuntimeRegistry.register(binding);
+      try {
+        if (binding === chatBinding) unregister();
+        await expect(agentContainerRuntimeRegistry.withRuntime(binding, run)).rejects.toThrow('available in Sulla Desktop chat');
+      } finally {
+        unregister();
+      }
+    }
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it('rejects relayed or delegated turns even when the current binding owns the chat', async() => {
+    const service = new AntigravityService();
+    for (const metadata of [{ relayed: true }, { isSubAgent: true }, { delegatedJobId: 'worker-job' }]) {
+      await expect(desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Hello' }], { onToken: vi.fn() }, {
+        state: { ...state, metadata: { ...state.metadata, ...metadata } },
+      }))).rejects.toThrow('available in Sulla Desktop chat');
+    }
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
   it('does not replay a failed turn after a tool action', async() => {
     queueProcess([
       { event: 'step_update', step_update: { step_type: 'tool', tool_name: 'write_to_file', step_index: 1, state: 'DONE' } },
@@ -106,7 +153,7 @@ describe('Antigravity CLI turns', () => {
     ], 1);
     const service = new AntigravityService();
 
-    await expect(service.chatStream([{ role: 'user', content: 'Draft a file' }], { onToken: vi.fn() }, { state })).rejects.toMatchObject({ unsafeToFallback: true });
+    await expect(desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Draft a file' }], { onToken: vi.fn() }, { state }))).rejects.toMatchObject({ unsafeToFallback: true });
     expect(mocks.spawn).toHaveBeenCalledTimes(1);
   });
 });

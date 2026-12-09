@@ -1515,6 +1515,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const toolBinding: AgentContainerRuntimeBinding = {
       podId: containerName, subject, orgId: metadata.orgId, agentId, jobId: run.jobId,
       taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: run.workspacePath ?? '',
+      ...(run.kind === 'chat' ? { desktopChat: true as const } : {}),
     };
 
     const issuer = leases = new ContainerSessionLeases(toolBinding, getMCPServerHost(),
