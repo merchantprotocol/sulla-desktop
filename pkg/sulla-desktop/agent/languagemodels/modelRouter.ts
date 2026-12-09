@@ -20,6 +20,7 @@ import type { PoolClient } from 'pg';
 
 export interface ModelCandidate { provider: string; model: string; effort?: string }
 export type EditableState = EditableRoutingState;
+export type ModelRouteTarget = 'agents' | 'subconscious' | 'desktop';
 
 export class InheritedModelUnavailableError extends Error {
   constructor(readonly candidate: ModelCandidate, readonly reason: 'disconnected' | 'blocked' | 'model-unavailable' | 'effort-unavailable') {
@@ -85,6 +86,7 @@ function emptyClasses(): Record<ModelClass, ClassModel[]> {
 }
 
 export function recommendedState(connected = providerOrder): EditableState {
+  connected = connected.filter(provider => provider !== 'antigravity');
   const classes = emptyClasses();
   for (const provider of providerOrder) for (const cls of MODEL_CLASSES) {
     for (const model of DEFAULT_MODELS[provider]?.[cls] || []) classes[cls].push({ provider, model });
@@ -543,7 +545,7 @@ export class ModelRouter {
     return [...candidates.filter(row => !this.backedOff(row.provider)), ...candidates.filter(row => this.backedOff(row.provider))];
   }
 
-  async resolve(target: 'agents'|'subconscious', choice: AgentModelChoice = { mode: 'list' }, previewState?: EditableState): Promise<ModelCandidate[]> {
+  async resolve(target: ModelRouteTarget, choice: AgentModelChoice = { mode: 'list' }, previewState?: EditableState): Promise<ModelCandidate[]> {
     const state = previewState ?? await this.getEditableState();
     const live = await this.liveProviders();
     const pinned = choice.mode === 'pin'
@@ -552,6 +554,7 @@ export class ModelRouter {
     // A human's explicit selector choice is a hard route boundary. Recovery may retry this
     // exact route, but it must never substitute a configured alternate provider or model.
     if (pinned) {
+      if (target === 'subconscious' && pinned.provider === 'antigravity') return [];
       const provider = live.get(pinned.provider);
       if (!provider?.connected && !provider?.connectionUnknown) throw new Error(`Provider ${ pinned.provider } is not connected for the selected account`);
       const advertised = provider?.models.find(model => model.id === pinned.model);
@@ -568,6 +571,9 @@ export class ModelRouter {
     // Rules pick from the live lists; never-use models are skipped everywhere except an explicit pin above.
     const liveModels = new Map([...live].map(([id, p]) => [id, p.models] as const));
     const classes = applyRules(state.classes, liveModels, state.neverUse).classes;
+    if (target !== 'desktop') {
+      for (const role of MODEL_CLASSES) classes[role] = classes[role].filter(item => item.provider !== 'antigravity');
+    }
     // A list row uses its provider's first model in the row's own class. If that class has no model for the
     // provider the row is skipped: it never silently changes class. Only an agent that asks for a class
     // directly walks the class fallback chain (approved mockup, Projects/sulla-desktop/mockups/model-routing).
@@ -616,6 +622,8 @@ export class ModelRouter {
    * and record what changed since the previous check.
    */
   async refreshCatalog(): Promise<ModelCatalogReport> {
+    const { clearAntigravityStatus } = await import('../tools/models/shared');
+    clearAntigravityStatus();
     const { sharedModelCatalog } = await import('./sharedModelCatalog');
     await sharedModelCatalog.refreshNow();
     this.invalidateLiveProviders();
@@ -624,6 +632,7 @@ export class ModelRouter {
     const checks: NonNullable<ModelCatalogReport['checks']> = [];
     for (const [id, p] of live) {
       if (!p.connected) continue;
+      if (id === 'antigravity') continue; // This integration uses the CLI's configured default.
       const reported = p.models.filter(model => !model.unverified && !['claude-code', 'codex', 'cursor', 'opencode'].includes(model.id));
       // Codex's Auto sentinel is a valid selectable CLI route; it is intentionally
       // excluded from concrete catalog diffs, but must not turn a successful refresh

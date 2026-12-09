@@ -31,6 +31,7 @@ export interface CliAgentEventResult {
   /** Provider-specific evidence that a model step received the submitted prompt. */
   modelRequestStarted?: boolean;
   text?:      string;
+  finalText?: string;
   terminal?:  boolean;
   sessionId?: string;
   usage?:     Record<string, unknown>;
@@ -69,8 +70,11 @@ export interface CliAgentSpec {
   systemPromptInUserMessage?: boolean;
   /** True when each event reports one step rather than a cumulative turn total. */
   accumulateUsage?:           boolean;
+  useGuestHome?:              boolean;
+  avoidReplayAfterTools?:     boolean;
   buildArgs(context: CliAgentRunContext): string[];
   buildEnv?(context: CliAgentRunContext): Record<string, string>;
+  encodePrompt?(prompt: string): string;
   parseEvent(event: any): CliAgentEventResult;
   writeMcpConfig?(session: RegisteredSession): string;
   isResumeFailure?(message: string): boolean;
@@ -305,7 +309,7 @@ export class CliAgentService extends BaseLanguageModel {
     const prompt = this.spec.systemPromptInUserMessage && systemPrompt
       ? `<system_instructions>\n${ systemPrompt }\n</system_instructions>\n\n${ preparedWorkerPrompt.prompt }`
       : preparedWorkerPrompt.prompt;
-    const mcpSession = this.registerMcpSession(options.state);
+    const mcpSession = this.spec.buildEnv || this.spec.writeMcpConfig ? this.registerMcpSession(options.state) : null;
     const context: CliAgentRunContext = {
       existingSession,
       mcpSession,
@@ -320,7 +324,7 @@ export class CliAgentService extends BaseLanguageModel {
 
     const args = this.spec.buildArgs(context).map(shq).join(' ');
     const env = {
-      HOME:               os.homedir(),
+      HOME:               this.spec.useGuestHome ? '' : os.homedir(),
       PATH:               '$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH',
       SULLA_TOOL_SESSION: mcpSession?.id ?? '',
       ...(this.spec.buildEnv?.(context) ?? {}),
@@ -356,6 +360,7 @@ export class CliAgentService extends BaseLanguageModel {
       let unresolvedTool = false;
       let watchdog: ReturnType<typeof setInterval> | undefined;
       let terminationPromise: Promise<void> | undefined;
+      const safeToReplay = () => liveness.toolsInFlight === 0 && !unresolvedTool && !(this.spec.avoidReplayAfterTools && (sawToolExecution || text));
 
       const cleanup = () => {
         try { mcpSession?.revoke() } catch { /* already revoked */ }
@@ -423,7 +428,8 @@ export class CliAgentService extends BaseLanguageModel {
           proc.removeAllListeners('error');
           proc.on('error', () => { /* late child error after forced teardown */ });
           if (sessionId) this.setSession(conversationId, sessionId).catch(() => {});
-          rejectOnce(new CliFaultError('stall', errorMessage));
+          const retrySafe = safeToReplay();
+          rejectOnce(new CliFaultError('stall', errorMessage, undefined, retrySafe, !retrySafe));
         }, error => rejectOnce(error instanceof Error ? error : new CliFaultError('transport', String(error), error, false)));
       }, 30_000);
       watchdog.unref?.();
@@ -440,6 +446,7 @@ export class CliAgentService extends BaseLanguageModel {
             log.warn(`[${ this.spec.name }] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
         }
         if (event.toolState?.toolUseId) {
+          if (this.spec.avoidReplayAfterTools) sawToolExecution = true;
           // A failed, errored or cancelled call is over too; only 'started' holds the run open.
           if (event.toolState.status !== 'started') liveness.toolFinished(event.toolState.toolUseId);
           else {
@@ -475,9 +482,10 @@ export class CliAgentService extends BaseLanguageModel {
         if (event.toolEvent) {
           try { callbacks.onToolEvent?.(event.toolEvent) } catch { /* UI callback */ }
         }
-        if (event.text) {
-          text += event.text;
-          try { callbacks.onToken?.(event.text) } catch { /* UI callback */ }
+        const delta = event.text || (!text ? event.finalText : undefined);
+        if (delta) {
+          text += delta;
+          try { callbacks.onToken?.(delta) } catch { /* UI callback */ }
         }
       };
 
@@ -497,7 +505,7 @@ export class CliAgentService extends BaseLanguageModel {
         stderrBuffer += chunk.toString('utf8');
       });
       proc.stdin.on('error', () => { /* early CLI exit */ });
-      proc.stdin.end(prompt);
+      proc.stdin.end(this.spec.encodePrompt?.(prompt) ?? prompt);
 
       proc.on('error', async(err) => {
         if (sessionId) {
@@ -506,7 +514,7 @@ export class CliAgentService extends BaseLanguageModel {
             return;
           }
         }
-        const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool;
+        const retrySafe = safeToReplay();
         const safety = retrySafe ? '' : ' Recovery was not attempted because a tool or approval was still unresolved.';
         rejectOnce(new CliFaultError('spawn', `${ this.spec.name } process error: ${ err.message }.${ safety }`, err, retrySafe, !retrySafe));
       });
@@ -553,7 +561,7 @@ export class CliAgentService extends BaseLanguageModel {
             return;
           }
         }
-        if (existingSession && !retryWithoutSession && !sawToolExecution && code !== 0 && this.spec.isResumeFailure?.(combinedError)) {
+        if (existingSession && !retryWithoutSession && !sawToolExecution && !text && code !== 0 && this.spec.isResumeFailure?.(combinedError)) {
           options.diagnosticRun?.retry(new CliFaultError('process_exit', 'CLI session resume retry'));
           void this.deleteSession(conversationId).then(() => this.runCli(messages, callbacks, options, true)).then(resolve, reject);
           return;
@@ -568,21 +576,21 @@ export class CliAgentService extends BaseLanguageModel {
           if (/unauthorized|invalid api key|credential|quota|usage balance|weekly limit|session limit|rate limit|too many requests/i.test(combinedError)) {
             reject(new Error(message));
           } else {
-            const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool && !isPermanentCliFailure(combinedError);
+            const retrySafe = safeToReplay() && !isPermanentCliFailure(combinedError);
             const safety = retrySafe ? '' : ' Recovery was not attempted because a tool or approval was still unresolved.';
-            reject(new CliFaultError(errorMessage.includes('stalled') ? 'stall' : 'process_exit', `${ message }${ safety }`, undefined, retrySafe, !retrySafe && (liveness.toolsInFlight > 0 || unresolvedTool)));
+            reject(new CliFaultError(errorMessage.includes('stalled') ? 'stall' : 'process_exit', `${ message }${ safety }`, undefined, retrySafe, !safeToReplay()));
           }
           return;
         }
         if (!sawTerminalResult) {
-          const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool;
+          const retrySafe = safeToReplay();
           reject(new CliFaultError('protocol', `${ this.spec.name } exited before emitting a terminal result event.`, undefined, retrySafe, !retrySafe));
           return;
         }
         if (!text.trim()) {
-          const retrySafe = liveness.toolsInFlight === 0 && !unresolvedTool && !isPermanentCliFailure(stderrBuffer);
+          const retrySafe = safeToReplay() && !isPermanentCliFailure(stderrBuffer);
           const safety = retrySafe ? '' : ' Recovery was not attempted because a tool was still unresolved.';
-          reject(new CliFaultError('protocol', `${ this.spec.name } returned no text. ${ stderrBuffer.trim().slice(-300) }${ safety }`, undefined, retrySafe, !retrySafe && (liveness.toolsInFlight > 0 || unresolvedTool)));
+          reject(new CliFaultError('protocol', `${ this.spec.name } returned no text. ${ stderrBuffer.trim().slice(-300) }${ safety }`, undefined, retrySafe, !safeToReplay()));
           return;
         }
         recordEngineUsage(this.spec.id, usage, this.getModel(), Date.now() - started).catch(() => {});

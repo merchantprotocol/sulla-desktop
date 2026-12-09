@@ -303,6 +303,35 @@
                 </div>
               </div> -->
 
+              <div
+                v-if="integration.id === 'antigravity'"
+                class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 space-y-3"
+              >
+                <h3 class="text-lg font-semibold text-[var(--text-primary)]">Google Antigravity</h3>
+                <template v-if="antigravityAwaitingCode">
+                  <form class="space-y-3" @submit.prevent="finishAntigravityConnection">
+                    <label class="block text-sm text-[var(--text-secondary)]" for="antigravity-code">Paste the authorization code shown by Google.</label>
+                    <input
+                      id="antigravity-code"
+                      v-model.trim="antigravityCode"
+                      type="password"
+                      autocomplete="off"
+                      class="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-base)] px-3 py-2"
+                    >
+                    <button type="submit" :disabled="antigravityBusy || !antigravityCode" class="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm text-[var(--text-on-accent)] disabled:opacity-50">Finish connecting</button>
+                    <button type="button" class="ml-3 text-sm text-[var(--text-secondary)]" @click="cancelAntigravityConnection">Start over</button>
+                  </form>
+                </template>
+                <button
+                  v-else-if="!integration.connected"
+                  type="button"
+                  :disabled="antigravityBusy"
+                  class="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm text-[var(--text-on-accent)] disabled:opacity-50"
+                  @click="startAntigravityConnection"
+                >{{ antigravityBusy ? 'Preparing Google sign-in…' : 'Connect Google Antigravity' }}</button>
+                <p v-else class="text-sm text-[var(--text-secondary)]">Connected. Choose Google Antigravity from the agent and model picker in chat.</p>
+                <p v-if="antigravityError" class="text-sm text-[var(--status-error)]" role="alert">{{ antigravityError }}</p>
+              </div>
               <ClerkIntegrationSettings
                 v-if="integration.id === 'clerk'"
                 @changed="clerkConnectionChanged"
@@ -1176,7 +1205,62 @@ const editingAccountLabel = computed(() => {
 });
 
 /** Show the connection form when: no accounts connected yet, OR user clicked "Add Another Account" */
-const showConnectionForm = computed(() => true);
+const showConnectionForm = computed(() => integration.value?.id !== 'antigravity');
+
+const antigravityBusy = ref(false);
+const antigravityAwaitingCode = ref(false);
+const antigravityCode = ref('');
+const antigravityError = ref('');
+let antigravityAttempt = 0;
+
+async function startAntigravityConnection() {
+  const attempt = ++antigravityAttempt;
+  antigravityBusy.value = true;
+  antigravityError.value = '';
+  try {
+    const result = await ipcRenderer.invoke('antigravity-login:start');
+    if (attempt !== antigravityAttempt || integration.value?.id !== 'antigravity') return;
+    integration.value.connected = result.connected;
+    antigravityAwaitingCode.value = !result.connected;
+  } catch (error) {
+    if (attempt === antigravityAttempt) antigravityError.value = error instanceof Error ? error.message : 'Could not start Google sign-in.';
+  } finally {
+    if (attempt === antigravityAttempt) antigravityBusy.value = false;
+  }
+}
+
+async function finishAntigravityConnection() {
+  const attempt = antigravityAttempt;
+  const code = antigravityCode.value;
+  antigravityCode.value = '';
+  antigravityBusy.value = true;
+  antigravityError.value = '';
+  try {
+    await ipcRenderer.invoke('antigravity-login:finish', code);
+    if (attempt !== antigravityAttempt || integration.value?.id !== 'antigravity') return;
+    integration.value.connected = true;
+    antigravityAwaitingCode.value = false;
+  } catch (error) {
+    if (attempt === antigravityAttempt) antigravityError.value = error instanceof Error ? error.message : 'Could not finish Google sign-in.';
+  } finally {
+    if (attempt === antigravityAttempt) antigravityBusy.value = false;
+  }
+}
+
+async function cancelAntigravityConnection() {
+  const attempt = ++antigravityAttempt;
+  antigravityAwaitingCode.value = false;
+  antigravityCode.value = '';
+  antigravityError.value = '';
+  antigravityBusy.value = true;
+  try {
+    await ipcRenderer.invoke('antigravity-login:cancel');
+  } catch (error) {
+    if (attempt === antigravityAttempt) antigravityError.value = error instanceof Error ? error.message : 'Could not cancel Google sign-in.';
+  } finally {
+    if (attempt === antigravityAttempt) antigravityBusy.value = false;
+  }
+}
 
 // Carousel functions
 const nextImage = () => {
@@ -1672,6 +1756,17 @@ const { loading: configurationLoading, error: configurationError, start: loadCon
     return;
   }
 
+  if (integrationId === 'antigravity') {
+    accounts.value = [];
+    activeAccountId.value = '';
+    vaultLocked.value = false;
+    const providers = await ipcRenderer.invoke('model-provider:get-providers');
+    if (integration.value?.id === integrationId) {
+      integration.value.connected = providers.some(provider => provider.id === integrationId && provider.connected);
+    }
+    return;
+  }
+
   if (integration.value.id !== 'clerk') {
     try {
       await refreshAccounts(true);
@@ -1705,7 +1800,12 @@ onMounted(() => {
   ipcRenderer.on('provider-auth:reconnect-required' as any, onReconnectRequired);
   void loadConfiguration();
 });
-onBeforeUnmount(() => ipcRenderer.removeListener('provider-auth:reconnect-required' as any, onReconnectRequired));
+onBeforeUnmount(() => {
+  ipcRenderer.removeListener('provider-auth:reconnect-required' as any, onReconnectRequired);
+  if (integration.value?.id === 'antigravity' && (antigravityBusy.value || antigravityAwaitingCode.value)) {
+    void cancelAntigravityConnection();
+  }
+});
 </script>
 
 <style scoped>

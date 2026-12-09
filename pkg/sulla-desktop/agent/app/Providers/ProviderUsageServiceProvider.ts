@@ -41,6 +41,7 @@ export const USAGE_PROVIDER_REGISTRY: Readonly<Record<string, UsageProviderDefin
     limitSource: { kind: 'settings', key: 'codexLimitSnapshot' },
   },
   opencode: { id: 'opencode', label: 'OpenCode', usageSource: { kind: 'settings', key: 'opencodeUsage' } },
+  antigravity: { id: 'antigravity', label: 'Google Antigravity', usageSource: { kind: 'settings', key: 'antigravityUsage' } },
   cursor: { id: 'cursor', label: 'Cursor', usageSource: { kind: 'settings', key: 'cursorUsage' } },
   grok: { id: 'grok', label: 'Grok', usageSource: { kind: 'meterable', providerId: 'grok' } },
   anthropic: { id: 'anthropic', label: 'Anthropic API', usageSource: { kind: 'meterable', providerId: 'anthropic' } },

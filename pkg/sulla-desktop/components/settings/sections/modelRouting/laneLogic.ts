@@ -32,6 +32,7 @@ export function chipHealth(state: Pick<ModelRoutingState, 'providers' | 'neverUs
   const provider = findProvider(state, item.provider);
   if (!provider?.connected) return 'offline';
   if (isPairBlocked(state.neverUse ?? [], item.provider, item.model, effectiveEffort(item, provider.models))) return 'blocked';
+  if (item.provider === 'antigravity' && provider.models.some(model => model.id === item.model)) return 'ok';
   if (!isLiveList(provider.models.filter(m => !isAutoEntry(item.provider, m.id)))) return 'unverified';
   return isUnlisted(item, provider.models) ? 'unlisted' : 'ok';
 }
@@ -57,7 +58,7 @@ export function addableProviders(state: ModelRoutingState, cls: ModelClass, lane
 /** The model a new chip starts on: the provider's first real model, never on the never-use list. */
 export function firstUsableModel(state: Pick<ModelRoutingState, 'providers' | 'neverUse'>, provider: string): string {
   const models = findProvider(state, provider)?.models ?? [];
-  return models.find(m => !isAutoEntry(provider, m.id) && !isBlocked(state.neverUse ?? [], provider, m.id))?.id ?? '';
+  return models.find(m => (provider === 'antigravity' || !isAutoEntry(provider, m.id)) && !isBlocked(state.neverUse ?? [], provider, m.id))?.id ?? '';
 }
 
 function itemKey(m: ClassModel): string { return `${ modelKey(m) }|${ m.rule ? JSON.stringify(m.rule) : '' }|${ m.effort ?? '' }` }

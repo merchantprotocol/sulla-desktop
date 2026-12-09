@@ -34,6 +34,7 @@ import { ModelRequestSettings } from './ModelRequestSettings';
 export const PROVIDER_FACTORIES: Record<string, () => Promise<BaseLanguageModel>> = {
   'claude-code': async() => { const { getClaudeCodeService } = await import('./ClaudeCodeService'); return getClaudeCodeService() },
   codex:         async() => { const { getCodexService } = await import('./CodexService'); return getCodexService() },
+  antigravity:   async() => { const { AntigravityService } = await import('./AntigravityService'); return new AntigravityService() },
   opencode:      async() => { const { getOpenCodeService } = await import('./OpenCodeService'); return getOpenCodeService() },
   cursor:        async() => { const { getCursorAgentService } = await import('./CursorAgentService'); return getCursorAgentService() },
   arcee:         async() => { const { getArceeService } = await import('./ArceeService'); return getArceeService() },
@@ -129,6 +130,9 @@ export class LLMRegistryImpl {
         // Same singleton concern as claude-code.
         const { createCodexService } = await import('./CodexService');
         svc = createCodexService(modelOverride, runEffort);
+      } else if (providerId === 'antigravity') {
+        const { AntigravityService } = await import('./AntigravityService');
+        svc = new AntigravityService(modelOverride);
       } else if (modelOverride && providerId === 'grok') {
         // Keep explicit models separate from each other and the default singleton.
         const { GrokService } = await import('./GrokService');

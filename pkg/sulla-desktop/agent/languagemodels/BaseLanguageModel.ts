@@ -615,7 +615,7 @@ export abstract class BaseLanguageModel {
     // subscription CLIs are not BYO-key calls, and Cloud-billed calls never
     // enter this path, so excluding them prevents duplicate Cloud billing.
     const provider = this.providerId?.trim().toLowerCase();
-    if (provider && !['ollama', 'claude-code', 'codex', 'cursor', 'opencode'].includes(provider)) {
+    if (provider && !['ollama', 'claude-code', 'codex', 'cursor', 'opencode', 'antigravity'].includes(provider)) {
       const source: ByoUsageSource = executionContext?.workflow_execution_id ? 'routine' : executionContext?.job_id ? 'agent' : 'chat';
       const agent = executionContext?.agent_id || nodeName;
       await ByoUsageSync.enqueue({
