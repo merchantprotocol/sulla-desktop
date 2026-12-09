@@ -171,7 +171,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     if (previous && previous.snapshot.status !== 'closed') {
       this.refreshOwnerWindow(previous.snapshot.sessionId);
       if (!await this.waitForAgent(previous.snapshot.sessionId)) throw new Error(this.closedSessionMessage(previous));
-      if (previous.snapshot.status === 'closed') throw new Error(this.closedSessionMessage(previous));
+      if (this.isClosed(previous)) throw new Error(this.closedSessionMessage(previous));
       const changed = previous.snapshot.url !== input.url;
       previous.snapshot.url = input.url;
       previous.snapshot.title = input.title ?? previous.snapshot.title;
@@ -357,7 +357,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
       return { success: true, message: `The human task is already waiting (request ${ record.needsYouDecisionId }).` };
     }
     if (!await this.waitForAgent(record.snapshot.sessionId)) return { success: false, message: this.closedSessionMessage(record) };
-    if (record.snapshot.status === 'closed') return { success: false, message: this.closedSessionMessage(record) };
+    if (this.isClosed(record)) return { success: false, message: this.closedSessionMessage(record) };
     record.snapshot.status = 'needs_you';
     record.snapshot.needsYouReason = normalizedReason;
     record.snapshot.lastAction = 'Needs your help';
@@ -612,6 +612,10 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     if (!waiters) return;
     this.handBackWaiters.delete(sessionId);
     for (const resolve of waiters) resolve(open);
+  }
+
+  private isClosed(record: { snapshot: InlineBrowserSessionSnapshot }): boolean {
+    return record.snapshot.status === 'closed';
   }
 
   private isHumanWaiting(status: InlineBrowserStatus): boolean {
