@@ -241,21 +241,28 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
     agentId: string,
     declared: { candidates: ModelCandidate[]; modelTiers?: AgentModelTiers } | undefined,
     publication: { fileId: string; versionId: string },
-    options: { pending?: boolean; verifyVersion?: () => Promise<void>; project?: (client: PoolClient) => Promise<void> } = {},
+    options: { pending?: boolean; settlePending?: { editToken: string; revision: number }; verifyVersion?: () => Promise<void>; project?: (client: PoolClient) => Promise<void> } = {},
   ): Promise<PublishedBindingOutcome> {
     const state = await modelRouter.getEditableState();
     const existing = state.workerBindings?.[slug];
+    const settlement = options.settlePending;
+    const settlingPending = !!settlement && !!existing?.pendingPublication;
+    if (settlement && existing?.pendingPublication && (existing.agentId !== agentId || existing.editToken !== settlement.editToken || existing.revision !== settlement.revision ||
+      existing.pendingPublication!.fileId !== publication.fileId || existing.pendingPublication!.versionId !== publication.versionId)) {
+      throw new InfrastructureFailure(STALE_PUBLICATION_MAPPING);
+    }
+    const fileOwned = fileOwnedBinding(existing, agentId);
+    if (settlingPending && !fileOwned) throw new InfrastructureFailure(STALE_PUBLICATION_MAPPING);
     if (existing && existing.agentId !== agentId) {
       if (!declared) return { outcome: 'unchanged' };
       throw new InfrastructureFailure('A different agent already owns this worker mapping; it was preserved.');
     }
-    if (declared && existing && !reusableForPublication(existing, options.pending ? publication : undefined)) throw new InfrastructureFailure(STALE_PUBLICATION_MAPPING);
-    const fileOwned = fileOwnedBinding(existing, agentId);
+    if (declared && existing && !reusableForPublication(existing, options.pending || settlingPending ? publication : undefined)) throw new InfrastructureFailure(STALE_PUBLICATION_MAPPING);
     if (!existing && !declared) return { outcome: 'unchanged' };
     const sameVersion = existing?.filePublication?.fileId === publication.fileId && existing.filePublication.versionId === publication.versionId;
-    if (existing && declared && (fileOwned ? sameVersion && sameStoredModels(existing, declared) : sameEffectiveModels(existing, declared))) return { outcome: 'unchanged' };
+    if (existing && declared && !settlingPending && (fileOwned ? sameVersion && sameStoredModels(existing, declared) : sameEffectiveModels(existing, declared))) return { outcome: 'unchanged' };
     if (!fileOwned) {
-      if (existing && !declared && !existing.filePublication) return { outcome: 'unchanged' };
+      if (existing && !declared && !existing.filePublication && !settlingPending) return { outcome: 'unchanged' };
       const owner = existing
         ? `the owner's model mapping (${ existing.candidates.map(formatModelCandidate).join(', ') }) was kept`
         : state.workerInheritance?.[slug]?.agentId === agentId ? 'the owner chose shared model routing, which was kept' : undefined;
@@ -283,7 +290,10 @@ export class WorkerModelRoutingService extends WorkerModelSelection {
         }
         await options.verifyVersion?.();
       };
-      const written = await withWorkerBindingWrite(() => modelRouter.writeFilePublishedBinding(slug, agentId, expected, next, { recheck, project: options.project }));
+      const written = await withWorkerBindingWrite(() => modelRouter.writeFilePublishedBinding(slug, agentId, expected, next, {
+        recheck, project: options.project,
+        ...(settlingPending ? { settlePending: { ...settlement!, fileId: publication.fileId, versionId: publication.versionId } } : {}),
+      }));
       return { outcome: 'written', written };
     } catch (error) {
       throw new InfrastructureFailure(error instanceof Error ? error.message : 'Worker model mapping could not be saved safely.', error);
