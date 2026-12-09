@@ -3,6 +3,8 @@ import { formatModelCandidate, resolveTierEntries, type AgentModelTiers } from '
 import { effectiveEffort, isPairBlocked } from './modelCatalogRules';
 import { InfrastructureFailure } from './providerRecovery';
 
+import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
+
 import type { ModelCandidate } from './modelRouter';
 import type { RoutingProviderInfo, NeverUsePair } from './modelRoutingTypes';
 
@@ -63,7 +65,7 @@ export function workerRouteCandidates(route: WorkerModelRoute, providers: Routin
   }
   let waitingForCatalog = false;
   const result = route.candidates.slice(route.selected).filter(candidate => {
-    if (!['codex', 'claude-code', 'grok'].includes(candidate.provider)) return false;
+    if (!supportsWorkerSubscription(candidate.provider)) return false;
     const provider = providers.find(p => p.id === candidate.provider);
     if (!provider) return false;
     const model = provider.models.find(item => item.id === candidate.model);

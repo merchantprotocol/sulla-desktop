@@ -79,6 +79,28 @@ describe('model routing over per-candidate client compatibility', () => {
     await expect(subject.resolve('subconscious')).resolves.toEqual([]);
   });
 
+  it('uses each saved role’s order and waterfalls to the next available choice', async() => {
+    const claude = { provider: 'claude-code', model: 'claude-opus-5-5' };
+    const codex = { provider: 'codex', model: 'gpt-6.2-sol' };
+    const antigravity = { provider: 'antigravity', model: 'antigravity' };
+    f.saved.classes = {
+      frontier: [antigravity, claude, codex],
+      standard: [claude, codex, antigravity],
+      fast: [codex, antigravity, claude],
+      coding: [antigravity, codex, claude],
+      local: [],
+    };
+    const desktop = router(['antigravity', 'claude-code', 'codex']);
+    for (const role of ['frontier', 'standard', 'fast', 'coding'] as const) {
+      await expect(desktop.resolve('desktop', { mode: 'class', class: role })).resolves.toEqual(f.saved.classes[role]);
+    }
+
+    const background = router(['antigravity', 'claude-code', 'codex']);
+    await expect(background.resolve('agents', { mode: 'class', class: 'frontier' })).resolves.toEqual([claude, codex]);
+    const disconnected = router(['claude-code', 'codex']);
+    await expect(disconnected.resolve('desktop', { mode: 'class', class: 'coding' })).resolves.toEqual([codex, claude]);
+  });
+
   it('skips a list candidate whose client check fails and routes the next connected one', async() => {
     // risk: one broken CLI takes down every agent turn
     f.versions['claude-code'] = missingImage();

@@ -66,6 +66,11 @@ export function providerAccessLabel(method: ProviderAccessMethod): string {
   return LABELS[method];
 }
 
+/** Worker pins need a provider with a supported subscription credential authority. */
+export function supportsWorkerSubscription(provider: string, method?: ProviderAccessMethod): boolean {
+  return ['claude-code', 'codex', 'grok'].includes(provider) && (method === undefined || isSubscriptionAccess(method));
+}
+
 export function isSubscriptionAccess(method: ProviderAccessMethod): boolean {
   return method === 'subscription' || method === 'subscription-cli';
 }
