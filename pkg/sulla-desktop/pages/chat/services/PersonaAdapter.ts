@@ -48,6 +48,7 @@ import type {
   PatchMessage, PatchHunk, ProactiveMessage, InlineFileReferenceMessage,
 } from '../models/Message';
 import type { ChatArtifactChangedEvent, ChatArtifactRecord } from '@pkg/shared/chatArtifacts';
+import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 
 export interface PersonaAdapterOptions {
   channelId?:          string;
@@ -58,6 +59,12 @@ export interface PersonaAdapterOptions {
   supportSendBlocked?:  boolean;
   supportToolNames?:    string[];
 }
+
+type ProducerAwareBackendMessage = BackendMessage & {
+  producer?: ProducerIdentity;
+  superseded?: boolean;
+  supersededBy?: ProducerIdentity | undefined;
+};
 
 export class PersonaAdapter {
   private readonly voiceAgentRouting = new VoiceAgentRouting();
@@ -785,6 +792,11 @@ export class PersonaAdapter {
     const backend = this.ci.messages.value;
     const transcript = this.controller.thread.value.messages;
     const indexById = new Map(transcript.map((message, index) => [message.id, index]));
+    const indexByProducer = new Map<string, number>();
+    transcript.forEach((message, index) => {
+      if (message.producer) indexByProducer.set(this.producerKey(message.producer), index);
+    });
+    let supersessionSeen = false;
     const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
     for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
     for (const map of [this.lastRawSignature, this.lastMappedHash, this.firstSeenAt, this.firstCompletedAt]) {
@@ -806,6 +818,12 @@ export class PersonaAdapter {
       if (this.seen.has(b.id) && this.lastRawSignature.get(b.id) === rawSig) continue;
       this.lastRawSignature.set(b.id, rawSig);
 
+      const producerMessage = b as ProducerAwareBackendMessage;
+      if (producerMessage.superseded === true && producerMessage.producer && producerMessage.supersededBy) {
+        this.controller.supersedeProducerAttempt(producerMessage.producer, producerMessage.supersededBy);
+        supersessionSeen = true;
+      }
+
       const mapped = this.mapBackendMessage(b);
       if (mapped && mapped.kind !== 'sulla' && mapped.kind !== 'streaming' && b.modelStatus) mapped.by = { agent: this.controller.thread.value.agentId ?? undefined, model: b.modelStatus.model, modelStatus: b.modelStatus };
       // A null mapping means the message is represented elsewhere (e.g. in the
@@ -817,18 +835,28 @@ export class PersonaAdapter {
       }
       // Also update when the message was restored from the local save: appending
       // it again would create a duplicate card that updates can never reach.
-      const existingIndex = indexById.get(mapped.id);
+      // Producer rows use the stable logical key, even if a restored copy has
+      // an older row id from before a provider retry changed its attempt id.
+      const producerKey = mapped.producer ? this.producerKey(mapped.producer) : undefined;
+      const existingIndex = indexById.get(mapped.id) ?? (producerKey ? indexByProducer.get(producerKey) : undefined);
       const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
       if (this.seen.has(b.id) || existing) {
         this.seen.add(b.id);
-        this.controller.updateMessage(mapped.id, this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped)) as Partial<Message>, existingIndex);
+        const existingId = existing?.id ?? mapped.id;
+        const update = this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped));
+        this.controller.updateMessage(existingId, { ...update, id: existingId } as Partial<Message>, existingIndex);
+        if (existingIndex !== undefined) indexById.set(mapped.id, existingIndex);
+        if (producerKey && existingIndex !== undefined) indexByProducer.set(producerKey, existingIndex);
       } else {
         this.seen.add(b.id);
         this.controller.appendMessage(mapped);
-        indexById.set(mapped.id, this.controller.thread.value.messages.length - 1);
+        const index = this.controller.thread.value.messages.length - 1;
+        indexById.set(mapped.id, index);
+        if (producerKey) indexByProducer.set(producerKey, index);
       }
     }
     this.applyPendingA2aStatuses();
+    if (supersessionSeen) this.controller.persistThread();
   }
 
   private applyPendingA2aStatuses(): void {
@@ -898,6 +926,7 @@ export class PersonaAdapter {
    * so kind|role|contentLen already makes their signature stable.
    */
   private rawSignature(b: BackendMessage): string {
+    const producerMessage = b as ProducerAwareBackendMessage;
     const contentLen = typeof b.content === 'string' ? b.content.length : -1;
     const completed = (b as any)._completed === true ? 1 : 0;
     const tool = b.toolCard
@@ -920,7 +949,21 @@ export class PersonaAdapter {
     const remoteA2aStopSignature = remoteA2aStop ? JSON.stringify([
       remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
     ]) : '';
-    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
+    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ JSON.stringify(producerMessage.producer ?? null) }|${ producerMessage.superseded === true }|${ JSON.stringify(producerMessage.supersededBy ?? null) }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
+  }
+
+  private producerFields(b: BackendMessage): { producer?: ProducerIdentity; superseded?: boolean; supersededBy?: ProducerIdentity | undefined } {
+    const producerMessage = b as ProducerAwareBackendMessage;
+    if (!producerMessage.producer) return {};
+    return {
+      producer: producerMessage.producer,
+      superseded: producerMessage.superseded === true,
+      supersededBy: producerMessage.superseded === true ? producerMessage.supersededBy : undefined,
+    };
+  }
+
+  private producerKey(producer: ProducerIdentity): string {
+    return JSON.stringify([producer.replyId, producer.segment]);
   }
 
   private syncRunState(running: boolean): void {
@@ -1318,6 +1361,7 @@ export class PersonaAdapter {
           ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
           ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
           ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
+          ...this.producerFields(b),
           fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
           fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
         } satisfies SullaMessage;
@@ -1329,6 +1373,7 @@ export class PersonaAdapter {
         text:      b.content ?? '',
         startedAt: createdAt,
         ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
+        ...this.producerFields(b),
         decisionFollowUpId: b.decisionFollowUpId,
         agentReporting: b.agentReporting,
       } satisfies StreamingMessage;
@@ -1362,7 +1407,10 @@ export class PersonaAdapter {
       decisionFollowUpId: b.decisionFollowUpId,
       agentReporting: b.agentReporting,
       ...(b.terminalRunError === true ? { terminalRunError: true } : {}),
+      ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
+      ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
       ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
+      ...this.producerFields(b),
       fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
       fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
     } satisfies SullaMessage;

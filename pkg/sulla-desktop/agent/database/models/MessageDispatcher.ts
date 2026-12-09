@@ -27,6 +27,7 @@ import { isTerminalRunError } from '@pkg/agent/workflow/agentNodeError';
 import { AgentReadinessStatus } from '@pkg/shared/agentReadinessStatus';
 import { readAgentResultCard } from '@pkg/shared/agentResults/AgentResultCard';
 import type { A2aInboundEnvelope, RemoteA2aStopMetadata } from '@pkg/shared/conversationServerA2a';
+import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '@pkg/agent/types/ProducerIdentity';
 
 import type { ChatMessage, AgentPersonaRegistry, RemoteA2aMessageMetadata } from '../registry/AgentPersonaRegistry';
 import type { Ref } from 'vue';
@@ -95,12 +96,19 @@ function contentToString(content: any): string {
 
 export type SpeakListener = (text: string, threadId: string, pipelineSequence: number | null, voiceTurnId: string | null) => void;
 
+/** Producer metadata that must survive the backend transcript-to-renderer mapping. */
+export interface ProducerAwareChatMessage extends ChatMessage {
+  producer?: ProducerIdentity;
+  superseded?: boolean;
+  supersededBy?: ProducerIdentity;
+}
+
 /**
  * Shared state and helpers that handlers need from AgentPersonaService.
  * Constructed once and passed to all handlers.
  */
 export interface DispatchContext {
-  messages:             ChatMessage[];
+  messages:             ProducerAwareChatMessage[];
   graphRunning:         Ref<boolean>;
   waitingForUser:       Ref<boolean>;
   stopReason:           Ref<string | null>;
@@ -133,6 +141,88 @@ type RemoteA2aMetadataRead =
   | { kind: 'none' }
   | { kind: 'invalid' }
   | { kind: 'valid'; threadId: string; metadata: RemoteA2aMessageMetadata };
+
+/** Validates and compares only structured producer identities; message text is never considered. */
+class ProducerIdentityReconciler {
+  read(value: unknown): ProducerIdentity | undefined {
+    const record = this.asRecord(value);
+    if (!record || record.producerKind !== 'assistant_reply' ||
+      typeof record.runId !== 'string' || !record.runId || typeof record.replyId !== 'string' || !record.replyId ||
+      !Number.isInteger(record.attempt) || (record.attempt as number) < 1 ||
+      typeof record.streamId !== 'string' || !record.streamId ||
+      !Number.isInteger(record.segment) || (record.segment as number) < 0) return undefined;
+    return {
+      producerKind: 'assistant_reply',
+      runId: record.runId,
+      replyId: record.replyId,
+      attempt: record.attempt as number,
+      streamId: record.streamId,
+      segment: record.segment as number,
+    };
+  }
+
+  readSupersededEvent(messageType: string, value: unknown): ReplyAttemptSupersededEventPayload | undefined {
+    const record = this.asRecord(value);
+    if (!record || (messageType !== 'reply_attempt_superseded' && record.type !== 'reply_attempt_superseded' &&
+      record.kind !== 'reply_attempt_superseded')) return undefined;
+    const producerId = this.read(record.producerId);
+    const supersededBy = this.read(record.supersededBy);
+    if (!producerId || !supersededBy || typeof record.replyId !== 'string' || record.replyId !== producerId.replyId ||
+      record.replyId !== supersededBy.replyId || supersededBy.attempt <= producerId.attempt) return undefined;
+    return { replyId: record.replyId, producerId, supersededBy };
+  }
+
+  sameAttempt(left: ProducerIdentity | undefined, right: ProducerIdentity): boolean {
+    return !!left && left.producerKind === right.producerKind && left.runId === right.runId && left.replyId === right.replyId &&
+      left.attempt === right.attempt && left.streamId === right.streamId;
+  }
+
+  sameIdentity(left: ProducerIdentity | undefined, right: ProducerIdentity): boolean {
+    return this.sameAttempt(left, right) && left?.segment === right.segment;
+  }
+
+  sameReplySegment(left: ProducerIdentity | undefined, right: ProducerIdentity): boolean {
+    return !!left && left.replyId === right.replyId && left.segment === right.segment;
+  }
+
+  clearSupersededAttempt<T extends ProducerAwareChatMessage & { _completed?: boolean }>(
+    message: T,
+    replacement: ProducerIdentity,
+  ): T {
+    const updated = { ...message } as T;
+    if (!this.sameIdentity(message.producer, replacement)) {
+      delete updated.superseded;
+      delete updated.supersededBy;
+      delete updated.replyDisposition;
+      delete updated.replyAttribution;
+      delete updated.agentReporting;
+      delete updated.decisionFollowUpId;
+      delete updated.fileReferences;
+      delete updated.inlineFileReference;
+      delete updated.terminalRunError;
+      delete updated._completed;
+    }
+    return updated;
+  }
+
+  applySupersession(
+    messages: ProducerAwareChatMessage[],
+    agentId: string,
+    threadId: string,
+    event: ReplyAttemptSupersededEventPayload,
+  ): void {
+    for (const message of messages) {
+      if (message.channelId !== agentId || message.threadId !== threadId || !this.sameAttempt(message.producer, event.producerId)) continue;
+      message.superseded = true;
+      message.supersededBy = event.supersededBy;
+      (message as ProducerAwareChatMessage & { _completed?: boolean })._completed = true;
+    }
+  }
+
+  private asRecord(value: unknown): Record<string, unknown> | undefined {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  }
+}
 
 /** Accepts remote A2A provenance only on the dedicated backend event with an explicit chat thread. */
 class RemoteA2aMetadataReader {
@@ -326,7 +416,14 @@ function reconcileStreamSegments(segments: string[], final: string, oneStream: b
 }
 
 function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: string, msg: WebSocketMessage): void {
-  if (msg.data && typeof msg.data === 'object' && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, msg.data as Record<string, unknown>)) return;
+  const data = msg.data && typeof msg.data === 'object' && !Array.isArray(msg.data) ? msg.data as Record<string, any> : null;
+  const producerIdentity = new ProducerIdentityReconciler();
+  const supersededEvent = producerIdentity.readSupersededEvent(msg.type, data);
+  if (supersededEvent) {
+    producerIdentity.applySupersession(ctx.messages, agentId, msgThreadId, supersededEvent);
+    return;
+  }
+  if (data && AgentReadinessStatus.apply(ctx.messages, agentId, msgThreadId, data)) return;
   const creationTime = Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {};
   const activity = msg.data as { kind?: string; role?: string; thread_id?: string; chatToolActivity?: ChatMessage['chatToolActivity']; metadata?: { source?: string } } | null;
   const inline = msg.data && typeof msg.data === 'object' ? (msg.data as any).inlineFileReference : undefined;
@@ -416,7 +513,6 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   }
 
   // ── Object payload ──
-  const data = (msg.data && typeof msg.data === 'object') ? (msg.data as any) : null;
   if (!data) {
     console.warn(`⚠️ [MessageDispatcher] NULL/MISSING data in assistant message dropped`, {
       msgType: msg.type, channel: agentId, threadId: msgThreadId,
@@ -431,9 +527,10 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   }
 
   const kindRaw = typeof data.kind === 'string' ? data.kind : undefined;
-  const replyStreamId = msg.type === 'assistant_message' && typeof data.replyStreamId === 'string'
-    ? data.replyStreamId : undefined;
-  const replySegment = replyStreamId && Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
+  const producer = producerIdentity.read(data.producer);
+  const replyStreamId = producer?.streamId ?? (msg.type === 'assistant_message' && typeof data.replyStreamId === 'string'
+    ? data.replyStreamId : undefined);
+  const replySegment = producer?.segment ?? (replyStreamId && Number.isInteger(data.replySegment) ? data.replySegment as number : undefined);
   const agentReporting = (msg.type === 'assistant_message' || msg.type === 'subconscious_message' || msg.type === 'chat_message') &&
     (data.role === undefined || data.role === 'assistant') &&
     (data.agentReporting === 'brief' || data.agentReporting === 'standard')
@@ -455,10 +552,12 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       const replyDisposition = data.replyDisposition === 'interim' || data.replyDisposition === 'final'
         ? data.replyDisposition as 'interim' | 'final' : undefined;
       const replyMessages = ctx.messages.filter(message => message.kind === 'streaming' && message.channelId === agentId &&
-        message.threadId === msgThreadId && message.replyStreamId === replyStreamId);
+        message.threadId === msgThreadId && (producer
+          ? producerIdentity.sameAttempt(message.producer, producer)
+          : message.replyStreamId === replyStreamId));
       // Final turn intent may arrive after the provider already closed this
       // segment; apply it by ID to the completed bubble as well as the live one.
-      const targetSegment = Number.isInteger(data.replySegment) ? data.replySegment as number : undefined;
+      const targetSegment = replySegment;
       const lastReply = replyMessages.at(-1);
       const closing = (agentReporting || replyDisposition) ? (targetSegment === undefined
         ? (replyDisposition === 'final' && lastReply?.replyDisposition === 'interim' ? undefined : lastReply)
@@ -468,7 +567,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       if (closing && replyDisposition) closing.replyDisposition = replyDisposition;
       for (const message of ctx.messages) {
         if (message.kind !== 'streaming' || message.channelId !== agentId || message.threadId !== msgThreadId ||
-          message.replyStreamId !== replyStreamId) continue;
+          (producer ? !producerIdentity.sameAttempt(message.producer, producer) : message.replyStreamId !== replyStreamId)) continue;
         (message as ChatMessage & { _completed?: boolean })._completed = true;
         if (reportedModel) message.replyAttribution = { ...message.replyAttribution, model: reportedModel };
       }
@@ -798,18 +897,21 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   // ── Streaming: update in-place, but respect segment boundaries ──
   if (kind === 'streaming' && role === 'assistant') {
     // Streaming chunks carry the FULL accumulated text-so-far, not deltas.
-    // First preference: the bubble this chunk's numbered segment already
-    // owns. replyStreamId + replySegment is the bubble's identity, so a later
-    // chunk updates it in place even after a tool card sealed it. A provider
+    // First preference: the producer's stable logical segment. A later attempt
+    // with the same replyId + segment replaces that row in place; legacy events
+    // continue to use replyStreamId + replySegment. A provider
     // tool card is sent a microtask after the text around it and can land
     // between two chunks of one segment; arrival order must never copy the
     // reply into a second bubble. (An unnumbered id may span several bubbles
     // split by boundaries, so it keeps the open-bubble rule below.)
-    let existingIdx = replySegment === undefined ? -1 : ctx.messages.findLastIndex(m =>
-      m.kind === 'streaming' && m.role === 'assistant' && m.channelId === agentId && m.threadId === msgThreadId &&
-      m.replyStreamId === replyStreamId && m.replySegment === replySegment);
+    let existingIdx = producer
+      ? ctx.messages.findLastIndex(m => m.role === 'assistant' && m.channelId === agentId &&
+        m.threadId === msgThreadId && producerIdentity.sameReplySegment(m.producer, producer))
+      : replySegment === undefined ? -1 : ctx.messages.findLastIndex(m =>
+        m.kind === 'streaming' && m.role === 'assistant' && m.channelId === agentId && m.threadId === msgThreadId &&
+        m.replyStreamId === replyStreamId && m.replySegment === replySegment);
     // Next: an open streaming bubble of this reply — replace its content.
-    for (let i = ctx.messages.length - 1; existingIdx === -1 && i >= 0; i--) {
+    for (let i = ctx.messages.length - 1; !producer && existingIdx === -1 && i >= 0; i--) {
       const m = ctx.messages[i];
       if (replyBoundary(m)) break;
       if (m.kind === 'streaming' && m.role === 'assistant' && m.threadId === msgThreadId && belongsToReply(m) && !(m as any)._completed) {
@@ -828,8 +930,26 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (existingIdx !== -1) {
       // A late chunk of a segment a tool card already sealed only updates its
       // text; the thinking that followed that tool card is still live.
-      const resumedOpenBubble = !(ctx.messages[existingIdx] as any)._completed;
-      ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
+      const existingProducer = (ctx.messages[existingIdx] as ProducerAwareChatMessage).producer;
+      const resumedOpenBubble = !(ctx.messages[existingIdx] as any)._completed ||
+        (!!producer && !producerIdentity.sameIdentity(existingProducer, producer));
+      if (producer) {
+        const existing = ctx.messages[existingIdx] as ProducerAwareChatMessage & { _completed?: boolean };
+        const updated = producerIdentity.clearSupersededAttempt(existing, producer);
+        ctx.messages[existingIdx] = {
+          ...updated,
+          kind: 'streaming',
+          content: finalContent,
+          producer,
+          ...(replyStreamId ? { replyStreamId } : {}),
+          ...(replySegment !== undefined ? { replySegment } : {}),
+          ...(agentReporting ? { agentReporting } : {}),
+          ...(replyAttribution ? { replyAttribution } : {}),
+          ...referenceUpdate,
+        };
+      } else {
+        ctx.messages[existingIdx] = { ...ctx.messages[existingIdx], content: finalContent, ...referenceUpdate };
+      }
       // Text resumed in the same open bubble after thinking: this agent's thinking is over.
       for (let i = existingIdx + 1; resumedOpenBubble && i < ctx.messages.length; i++) {
         const m = ctx.messages[i];
@@ -855,9 +975,11 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     }
     // A fresh view may first see a later chunk, so numbered segments derive
     // their row ID from the producer's segment identity, not its first packet.
-    const id = replySegment === undefined
-      ? chatEventMessageId(ctx, agentId, msgThreadId, msg, 'streaming')
-      : `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, replyStreamId, replySegment])) }`;
+    const id = producer
+      ? `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, producer.replyId, producer.segment])) }`
+      : replySegment === undefined
+        ? chatEventMessageId(ctx, agentId, msgThreadId, msg, 'streaming')
+        : `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, replyStreamId, replySegment])) }`;
     ctx.messages.push({
       id,
       ...creationTime,
@@ -871,6 +993,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       ...(replyAttribution ? { replyAttribution } : {}),
       ...(replyStreamId ? { replyStreamId } : {}),
       ...(replySegment !== undefined ? { replySegment } : {}),
+      ...(producer ? { producer } : {}),
       ...referenceUpdate,
     });
     return;
@@ -912,8 +1035,55 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     return;
   }
 
-  // ── Non-streaming assistant message: reconcile with any streaming segments ──
-  if (role === 'assistant') {
+  const producerFinal = !!producer && role === 'assistant' &&
+    (kind === undefined || kind === 'text' || data.standaloneReply === true) && !terminalRunError;
+
+  // Producer-bearing final events reconcile by stable logical segment identity. They never
+  // use content similarity to attach one logical reply to another reply's stream.
+  if (producerFinal && producer) {
+    const logicalIndex = ctx.messages.findLastIndex(message => message.role === 'assistant' && message.channelId === agentId &&
+      message.threadId === msgThreadId && producerIdentity.sameReplySegment(message.producer, producer));
+    if (logicalIndex >= 0) {
+      const existing = ctx.messages[logicalIndex] as ProducerAwareChatMessage & { _completed?: boolean };
+      const prepared = producerIdentity.clearSupersededAttempt(existing, producer);
+      const replyDisposition = data.replyDisposition === 'interim' || data.replyDisposition === 'final'
+        ? data.replyDisposition as 'interim' | 'final' : undefined;
+      const updated = {
+        ...prepared,
+        kind: kind ?? 'text',
+        content: finalContent,
+        producer,
+        ...(replyStreamId ? { replyStreamId } : {}),
+        ...(replySegment !== undefined ? { replySegment } : {}),
+        ...(agentReporting ? { agentReporting } : {}),
+        ...(decisionFollowUpId ? { decisionFollowUpId } : {}),
+        ...(replyAttribution ? { replyAttribution } : {}),
+        ...(replyDisposition ? { replyDisposition } : {}),
+        ...referenceUpdate,
+      } as ProducerAwareChatMessage & { _completed?: boolean };
+      updated._completed = true;
+      ctx.messages[logicalIndex] = updated;
+      for (let i = ctx.messages.length - 1; i >= 0; i--) {
+        const message = ctx.messages[i];
+        if (message.kind === 'thinking' && message.role === 'assistant' && !(message as any)._completed) {
+          (message as any)._completed = true;
+          break;
+        }
+      }
+      ctx.registry.setLoading(agentId, false);
+      return;
+    }
+    for (let i = ctx.messages.length - 1; i >= 0; i--) {
+      const message = ctx.messages[i];
+      if (message.kind === 'thinking' && message.role === 'assistant' && !(message as any)._completed) {
+        (message as any)._completed = true;
+        break;
+      }
+    }
+  }
+
+  // ── Non-streaming assistant message: reconcile legacy events with any streaming segments ──
+  if (role === 'assistant' && !producer) {
     // Collect recent assistant streaming bubbles (our segmented view of this
     // turn). Walk back until we hit a user message or non-assistant kind.
     const recentStreamIndexes: number[] = [];
@@ -972,7 +1142,9 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   }
 
   const message: ChatMessage = {
-    id:        chatEventMessageId(ctx, agentId, msgThreadId, msg),
+    id:        producer
+      ? `ws_streaming_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, producer.replyId, producer.segment])) }`
+      : chatEventMessageId(ctx, agentId, msgThreadId, msg),
     ...creationTime,
     channelId: agentId,
     threadId:  msgThreadId,
@@ -983,6 +1155,10 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     ...(agentReporting ? { agentReporting } : {}),
     ...(decisionFollowUpId ? { decisionFollowUpId } : {}),
     ...(replyAttribution ? { replyAttribution } : {}),
+    ...(producer ? { producer } : {}),
+    ...(producer ? { replyStreamId, replySegment } : {}),
+    ...(producer && (data.replyDisposition === 'interim' || data.replyDisposition === 'final')
+      ? { replyDisposition: data.replyDisposition as 'interim' | 'final' } : {}),
     ...referenceUpdate,
   };
 
@@ -1522,6 +1698,7 @@ export function createMessageDispatcher(): MessageDispatcher {
   dispatcher.register('user_message', handleChatMessage);
   dispatcher.register('system_message', handleChatMessage);
   dispatcher.register('subconscious_message', handleChatMessage);
+  dispatcher.register('reply_attempt_superseded', handleChatMessage);
 
   // Speak
   dispatcher.register('speak_dispatch', handleSpeakDispatch);
