@@ -1760,6 +1760,7 @@ export class BrowserTabViewManager {
     // The injected menu reports clicks through __sullaBridgeEmit, which the
     // page itself can also call. Only honour an action while a menu Sulla
     // actually opened (from a native right-click) is live, and only once.
+    let menuGeneration = 0;
     let armedMenu: {
       until: number; generation: number; frame: Electron.WebFrameMain; owner: Electron.BrowserWindow;
       linkURL: string; srcURL: string; selectionText: string;
@@ -1788,6 +1789,7 @@ export class BrowserTabViewManager {
       const frame = wc.mainFrame;
       armedMenu = {
         until: Date.now() + CONTEXT_MENU_ARM_MS,
+        generation: ++menuGeneration,
         frame,
         owner,
         linkURL: ctx.linkURL,

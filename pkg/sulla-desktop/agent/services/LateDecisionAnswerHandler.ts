@@ -134,7 +134,7 @@ export class LateDecisionAnswerHandler {
       return { settled: true, conversationId: record.conversationId, late: true,
         reason: 'The answer is recorded, but the asker has finished or stopped; its task cannot be woken.' };
     }
-    if (!await this.jobMessages.send(jobId, taskIndex, body)) {
+    if (!await this.jobMessages.send(exactAsker.jobId, exactAsker.taskIndex, body)) {
       await this.decisions.markJobAnswerUnavailable?.(record.id);
       return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but the delegated task is no longer available to receive it.' };
     }

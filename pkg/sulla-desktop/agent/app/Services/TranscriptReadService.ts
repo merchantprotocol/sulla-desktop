@@ -43,7 +43,7 @@ export interface TranscriptReadPage {
 
 export class TranscriptReadService {
   private static readonly DEFAULT_LIMIT = 200;
-  private static readonly MAX_POSTGRES_BIGINT = 9_223_372_036_854_775_807n;
+  private static readonly MAX_POSTGRES_BIGINT = BigInt('9223372036854775807');
 
   constructor(private readonly repository: TranscriptReadRepositoryPort) {}
 
