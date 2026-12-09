@@ -770,6 +770,8 @@ describe('foreground authority for visible browser tabs', () => {
       const webContents = {
         ...edge.contents, session: browserSession, ipc: new EventEmitter(), setWindowOpenHandler,
         once: edge.once.bind(edge), close: vi.fn(),
+        navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+        inspectElement: vi.fn(),
         loadURL: async() => {}, getTitle: () => '', isLoading: () => false,
       } as unknown as Electron.WebContents;
       vi.mocked(WebContentsView).mockImplementationOnce(() => ({ ...edge.view, webContents }) as unknown as Electron.WebContentsView);
@@ -875,6 +877,51 @@ describe('foreground authority for visible browser tabs', () => {
         expect(windowMocks.openUrlInApp).toHaveBeenCalledOnce();
         expect(windowMocks.openUrlInApp).toHaveBeenCalledWith('https://plain-link.example.test');
       }
+    } finally {
+      focusedWindow.mockRestore();
+      cleanup();
+    }
+  });
+
+  it('requires a trusted human selection before a guest context-menu message can open foreground surfaces', async() => {
+    // risk: guest JavaScript can forge a menu action after the native menu was legitimately armed
+    const { manager, owner, nextView, cleanup } = setup();
+    const focusedWindow = vi.spyOn(BrowserWindow, 'getFocusedWindow').mockReturnValue(owner);
+    (BrowserWindow as any).mockClear();
+    const ownerContents = { isDestroyed: () => false, send: vi.fn() };
+    (owner as any).webContents = ownerContents;
+    try {
+      const { edge, webContents } = nextView();
+      const { assetId } = tabRegistry.open({ assetId: 'human-context-menu-tab', url: 'https://human-context.example.test', origin: 'user', ownerWindow: owner, active: true });
+      tabRegistry.setActive(assetId);
+      manager.setFocusedTab(assetId, undefined, undefined, owner);
+
+      const context = {
+        x: 24, y: 32, selectionText: '', linkURL: 'https://link.example.test', srcURL: '', mediaType: '', isEditable: false,
+        misspelledWord: '', dictionarySuggestions: [],
+      };
+      const sendPageAction = async(action: string, data: Record<string, unknown> = {}) => {
+        webContents.ipc.emit('browser-tab-view:bridge-event', {}, { type: 'context-menu-action', data: { action, ...data } });
+        await new Promise<void>(resolve => queueMicrotask(resolve));
+      };
+
+      // This is a real, user-selected tab and native right-click, so the menu is genuinely armed.
+      edge.emit('input-event', {}, { type: 'mouseDown', button: 'right', x: context.x, y: context.y });
+      edge.emit('context-menu', {}, context);
+      // The guest page tries to substitute actions without a human selecting a menu item.
+      await sendPageAction('view-source');
+      await sendPageAction('inspect', { x: context.x, y: context.y });
+      await sendPageAction('open-link-tab', { url: context.linkURL });
+      expect(BrowserWindow).not.toHaveBeenCalled();
+      expect(webContents.inspectElement).not.toHaveBeenCalled();
+      expect(ownerContents.send).not.toHaveBeenCalled();
+
+      // A native left click is the trusted human selection that keeps the actual menu usable.
+      edge.emit('input-event', {}, { type: 'mouseDown', button: 'left', x: context.x + 12, y: context.y + 20 });
+      await sendPageAction('open-link-tab', { url: context.linkURL });
+      expect(ownerContents.send).toHaveBeenCalledWith('browser-context-menu:ai-action', expect.objectContaining({
+        tabId: assetId, action: 'open-link-tab', url: context.linkURL,
+      }));
     } finally {
       focusedWindow.mockRestore();
       cleanup();
@@ -1053,6 +1100,21 @@ describe('vault popup stays above the page view', () => {
     expect(contentView.children).not.toContain(vaultView);
     expect(contentView.top()).toBe(page.view);
     vault.destroy();
+  });
+});
+
+describe('wedged-view recovery focus restoration', () => {
+  it.each([false, true])('restores webContents keyboard focus only when it had focus (%s)', async(hadFocus) => {
+    // risk: a background tab recovery steals keyboard focus from the human's current app
+    const edge = new CaptureEdge();
+    (edge.contents as any).isFocused = vi.fn(() => hadFocus);
+    (edge.contents as any).focus = vi.fn();
+    const { manager } = fixture(true, 1, laptop, edge);
+
+    await (manager as any).recoverWedgedView('tab', 'test');
+
+    expect((edge.contents as any).isFocused).toHaveBeenCalledOnce();
+    expect((edge.contents as any).focus).toHaveBeenCalledTimes(hadFocus ? 1 : 0);
   });
 });
 
