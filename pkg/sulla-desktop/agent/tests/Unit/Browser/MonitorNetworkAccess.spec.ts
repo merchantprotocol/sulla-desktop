@@ -20,40 +20,33 @@ const ports = vi.hoisted(() => {
 });
 
 vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: () => ports.chrome }));
-vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
-  createView: vi.fn(),
-  destroyView: vi.fn(),
-  getWebContents: (assetId: string) => ports.webContentsByAssetId.get(assetId) ?? null,
-}) } }));
 
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import { TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { MonitorNetworkWorker } from '../../../tools/browser/monitor_network';
 
 class MonitorNetworkProbe extends MonitorNetworkWorker {
   run(input: Record<string, unknown>) { return this._validatedCall(input); }
 }
 
-describe('monitor_network requests from open browser tabs', () => {
-  let registry: TabRegistry;
-
+describe('monitor_network requests from open inline sessions', () => {
   beforeEach(() => {
     ports.webContentsByAssetId.clear();
-    registry = new TabRegistry();
-    const callerA = new TabCaller('network-agent-a');
-    const callerB = new TabCaller('network-agent-b');
     ports.webContentsByAssetId.set('network-a-own', { id: 3101 });
     ports.webContentsByAssetId.set('network-b-private', { id: 3102 });
     ports.webContentsByAssetId.set('network-human', { id: 3103 });
-    registry.open({ assetId: 'network-a-own', url: 'https://own.example.test/', origin: 'agent', caller: callerA });
-    registry.open({ assetId: 'network-b-private', url: 'https://foreign.example.test/', origin: 'agent', caller: callerB });
-    registry.open({ assetId: 'network-human', url: 'https://human.example.test/', origin: 'user' });
   });
 
-  it('returns requests from every open tab while dropping unregistered events in both modes', async() => {
-    // risk: an obsolete caller scope prevents the agent from investigating the open page's network activity.
-    const worker = new MonitorNetworkProbe(undefined, registry, assetId => ports.webContentsByAssetId.get(assetId) ?? null);
-    worker.setState({ metadata: { threadId: 'network-agent-a' } });
+  it('returns requests from every open inline session and drops events unrelated to those sessions', async() => {
+    // risk: caller scope hides open browser activity that the single-user agent needs to inspect.
+    const sessions = {
+      listForAgents: async() => [
+        { snapshot: { sessionId: 'network-a-own', status: 'idle' } } as any,
+        { snapshot: { sessionId: 'network-b-private', status: 'idle' } } as any,
+        { snapshot: { sessionId: 'network-human', status: 'idle' } } as any,
+      ],
+      getWebContents: (sessionId: string) => ports.webContentsByAssetId.get(sessionId) ?? null,
+      runAction: async(_sessionId: string, _description: string, operation: () => Promise<unknown>) => operation(),
+    };
+    const worker = new MonitorNetworkProbe(undefined, sessions);
 
     const capturePromise = worker.run({ action: 'capture', durationSeconds: 0.01 });
     for (const [webContentsId, url] of [

@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","session_id":"claude-fixture-session"}
+{"type":"user","isReplay":true,"message":{"content":"User: hi"}}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"delta that must be coalesced"}}}
+{"type":"assistant","message":{"id":"assistant-tool-turn","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"thinking","thinking":"Inspecting the fixture."},{"type":"tool_use","id":"tool-read-1","name":"Read","input":{"file_path":"/repo/README.md"}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":2}}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-read-1","content":"fixture file contents","is_error":false}]}}
+{"type":"assistant","message":{"id":"assistant-final","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"All set."}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}}
+{"type":"result","session_id":"claude-fixture-session","result":"All set.","is_error":false,"usage":{"input_tokens":6,"output_tokens":4}}

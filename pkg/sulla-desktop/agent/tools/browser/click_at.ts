@@ -40,7 +40,7 @@ export class ClickCoordinatesWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { x, y } = input;
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Clicked the page');
     if (!isBridgeResolved(result)) return result;
 
 

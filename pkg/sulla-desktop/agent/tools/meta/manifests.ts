@@ -36,7 +36,7 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'search_conversation_logs',
-    description: 'Read-only search over ~/sulla/logs/ for the Conversation Reader. Pass thread_id to resolve that conversation\'s specific log file(s) (channel-scoped .log plus the conv_<id>.jsonl event stream); omit it to scan all thread-scoped log files within a recency window (since / days). Add keyword to filter matching content. Set diagnostic_mode to chat_stall_trace to return only validated, payload-free Trace episode metadata from per-thread JSONL records. Excludes global non-thread-scoped infra logs (chat.log, dispatcher.log, index.log, etc).',
+    description: 'Read-only search over ~/sulla/logs/ for the Conversation Reader. Pass thread_id to resolve that conversation\'s specific log file(s) (channel-scoped .log plus the conv_<id>.jsonl event stream); omit it to scan all thread-scoped log files within a recency window (since / days). Add keyword to filter matching content; matching log lines are returned in full. Set diagnostic_mode to chat_stall_trace to return only validated, payload-free Trace episode metadata from per-thread JSONL records. Excludes global non-thread-scoped infra logs (chat.log, dispatcher.log, index.log, etc).',
     category:    'observation',
     schemaDef:   {
       diagnostic_mode: { type: 'enum', optional: true, enum: ['chat_stall_trace'], description: 'Safe structured diagnostic mode. chat_stall_trace reads only validated trace metadata from thread JSONL logs; keyword searches only the projected safe fields.' },
@@ -44,7 +44,7 @@ export const metaToolManifests: ToolManifest[] = [
       keyword:   { type: 'string', optional: true, description: 'Case-insensitive substring filter. In chat_stall_trace mode, matches only projected safe fields; a supplied raw run/call ID is hashed before matching.' },
       since:     { type: 'string', optional: true, description: 'ISO 8601 timestamp lower bound for the recency window (ignored when thread_id is set).' },
       days:      { type: 'number', optional: true, description: 'Recency window in days from now, used when since is omitted (ignored when thread_id is set).' },
-      limit:     { type: 'number', optional: true, description: 'Max files, matching lines, or trace events to return (default 50, max 200).' },
+      limit:     { type: 'number', optional: true, description: 'Optional result limit; omit to return every match (files, matching lines, or trace events).' },
     },
     operationTypes: ['read'],
     loader:         () => import('./search_conversation_logs'),
@@ -62,6 +62,16 @@ export const metaToolManifests: ToolManifest[] = [
     },
     operationTypes: ['execute'],
     loader:         () => import('./exec'),
+  },
+  {
+    name:        'backfill_agent_transcripts',
+    description: 'Import JSONL agent transcripts from the last N days into Postgres. Safe to re-run; processes one file at a time and returns aggregate counts only.',
+    category:    'meta',
+    schemaDef:   {
+      days: { type: 'number', optional: true, default: 30, description: 'Transcript file modification window in days (default 30).' },
+    },
+    operationTypes: ['execute'],
+    loader: () => import('./backfill_agent_transcripts'),
   },
   {
     name:        'exechost',

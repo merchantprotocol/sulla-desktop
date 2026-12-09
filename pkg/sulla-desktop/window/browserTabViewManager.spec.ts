@@ -16,6 +16,7 @@ const loginStorage = vi.hoisted(() => ({
   getAccounts: vi.fn(),
   getIntegrationValue: vi.fn(),
 }));
+const browserWindowCalls = vi.hoisted(() => ({ openUrlInApp: vi.fn() }));
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => loginStorage }));
 
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: (sender: { owner?: unknown }) => sender.owner ?? null }));
@@ -24,7 +25,7 @@ vi.mock('./vaultPermissionPolicy', () => ({ VaultPermissionPolicy: class { } }))
 vi.mock('@pkg/main/vaultTls', () => ({ configureVaultPinnedSession: vi.fn(), VAULT_HTTPS_ORIGIN: 'https://vault.test' }));
 vi.mock('@pkg/window', async(importOriginal) => ({
   ...await importOriginal<typeof import('@pkg/window')>(),
-  openUrlInApp: vi.fn(),
+  openUrlInApp: browserWindowCalls.openUrlInApp,
 }));
 vi.mock('electron', () => {
   // window/index.ts registers app.on('before-quit') at module load, so the import chain needs app.
@@ -43,6 +44,8 @@ import { BrowserTabCdpIpc } from '../main/startup/BrowserTabCdpIpc';
 import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } from '../main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
+import { BrowserPermissionPolicy, SitePermissionStore } from '../main/browserTabs/browserPermissions';
+import { InlineSurfaceManager } from './InlineSurfaceManager';
 import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
@@ -431,6 +434,114 @@ describe('agent viewport lifecycle', () => {
     layout.detach(view as any);
     expect(window.contentView.removeChildView).toHaveBeenCalledWith(view);
     expect(layout.owner(view as any)).toBeNull();
+  });
+});
+
+describe('inline browser surface visibility', () => {
+  it('prompts for permissions from a visible inline view in its owning window', async() => {
+    // risk: camera, microphone or location requests are denied while the human is looking at the inline page.
+    const owner = ownerWindow(45);
+    const view = { webContents: new EventEmitter() };
+    const manager = Object.create(BrowserTabViewManager.prototype) as any;
+    manager.views = new Map([['inline-session', view]]);
+    manager.ownerFor = vi.fn(() => owner);
+    manager.focusedFor = vi.fn(() => 'human-tab');
+    manager.inlineSurfaceManager = { ownsView: vi.fn(candidate => candidate === view) };
+
+    const context = manager.permissionRequestContext(view.webContents);
+    expect(context).toEqual({ userVisible: true, promptParent: owner });
+
+    const prompt = vi.fn(async() => true);
+    const policy = new BrowserPermissionPolicy(new SitePermissionStore(null), prompt);
+    await expect(policy.request({ permission: 'geolocation', origin: 'https://maps.example.test', userVisible: context.userVisible,
+      promptParent: context.promptParent })).resolves.toBe(true);
+    expect(prompt).toHaveBeenCalledWith('https://maps.example.test', 'know your location', owner);
+  });
+
+  it('keeps agent capture bounds consistent with the inline surface visible or hidden', async() => {
+    // risk: a detached inline browser stops rendering or captures blank while the human is elsewhere
+    const owner = { ...ownerWindow(44), focus: vi.fn(), show: vi.fn(), getBounds: () => ({ x: 0 }) };
+    const sessionId = 'inline-session';
+    const edge = new CaptureEdge();
+    Object.assign(edge.contents, { once: edge.once.bind(edge), removeListener: edge.removeListener.bind(edge) });
+    const view = Object.assign(edge.view, { focus: vi.fn(), show: vi.fn(), moveTop: vi.fn() });
+    const webContents = edge.contents as unknown as Electron.WebContents;
+    const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [
+      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(),
+    ]);
+    (manager as any).views.set(sessionId, view);
+    (manager as any).owners.set(sessionId, owner);
+    (manager as any).focusedTabIds.set(owner.id, 'human-tab');
+    manager.agentViewports.set(webContents, laptop);
+    manager.parkedEmulation.apply(webContents, laptop);
+    const surfaces = new InlineSurfaceManager({
+      getView: id => id === sessionId ? view as never : null,
+      ownerWindowId: id => id === sessionId ? owner.id : null,
+    }, { onHumanInput: vi.fn() }, { fromId: id => id === owner.id ? owner as never : null }, () => false);
+    manager.registerInlineSurfaceManager(surfaces);
+    const setFocusedTab = vi.spyOn(manager, 'setFocusedTab');
+    vi.spyOn(manager, 'wakeView').mockImplementation(() => undefined);
+
+    expect(manager.setInlineSurfaceBounds(sessionId, pane, true)).toBe(true);
+    expect(surfaces.ownsView(view as never)).toBe(true);
+    expect(edge.emulated).toEqual(laptop);
+    const visibleCapture = await manager.agentScreenshots.capture(webContents, once => manager.beginTabCapture(sessionId, webContents, once));
+    expect(visibleCapture.metadata.viewport).toEqual(laptop);
+    expect(manager.setInlineSurfaceBounds(sessionId, pane, false)).toBe(true);
+
+    expect(edge.rect).toEqual({ x: -1380, y: 0, ...laptop });
+    expect(edge.emulated).toEqual(laptop);
+    const hiddenCapture = await manager.agentScreenshots.capture(webContents, once => manager.beginTabCapture(sessionId, webContents, once));
+    expect(hiddenCapture.metadata.viewport).toEqual(visibleCapture.metadata.viewport);
+    expect(edge.view.setVisible).toHaveBeenLastCalledWith(true);
+    expect(owner.contentView.addChildView).toHaveBeenLastCalledWith(view, 0);
+    expect(surfaces.ownsView(view as never)).toBe(false);
+    expect(manager.getFocusedTab(owner as any)).toBe('human-tab');
+    expect(setFocusedTab).not.toHaveBeenCalled();
+    expect(owner.focus).not.toHaveBeenCalled();
+    expect(owner.show).not.toHaveBeenCalled();
+    expect(view.focus).not.toHaveBeenCalled();
+    expect(view.show).not.toHaveBeenCalled();
+    expect(view.moveTop).not.toHaveBeenCalled();
+  });
+});
+
+describe('inline session new-window behavior', () => {
+  it('opens _blank destinations in the owning window without routing, while OAuth popups stay inactive', () => {
+    // risk: an inline agent click changes the human route or raises the app while opening a page.
+    const owner = ownerWindow(61);
+    const manager = Object.create(BrowserTabViewManager.prototype) as any;
+    manager.owners = new Map([['inline-session', owner]]);
+    manager.views = new Map([['inline-session', { webContents: new EventEmitter() }]]);
+    manager.humanControlledInlineSessions = new Set<string>();
+    manager.lastHumanInputAtByTab = new Map<string, number>();
+    manager.ensureSession = vi.fn(() => ({}));
+
+    const handler = manager.buildWindowOpenHandler('inline-session');
+    expect(handler({ url: 'https://target.example.test/', disposition: 'foreground-tab', features: '' } as any)).toEqual({ action: 'deny' });
+    expect(browserWindowCalls.openUrlInApp).toHaveBeenCalledWith('https://target.example.test/', { agentOrigin: true, ownerWindow: owner });
+
+    const popupResponse = handler({ url: 'https://oauth.example.test/', disposition: 'new-window', features: 'width=640,height=480' } as any);
+    expect(popupResponse.action).toBe('allow');
+    expect(popupResponse.overrideBrowserWindowOptions?.show).toBe(false);
+
+    const createPopup = () => {
+      const popupContents = Object.assign(new EventEmitter(), { setWindowOpenHandler: vi.fn() });
+      const popup = Object.assign(new EventEmitter(), {
+        webContents: popupContents, isDestroyed: () => false, close: vi.fn(), showInactive: vi.fn(), focus: vi.fn(),
+      });
+      manager.configurePopupWindow(popup, 'https://oauth.example.test/', () => owner, 'inline-session');
+      popup.emit('ready-to-show');
+      return popup;
+    };
+    const agentPopup = createPopup();
+    expect(agentPopup.showInactive).toHaveBeenCalledOnce();
+    expect(agentPopup.focus).not.toHaveBeenCalled();
+
+    manager.humanControlledInlineSessions.add('inline-session');
+    const humanPopup = createPopup();
+    expect(humanPopup.focus).toHaveBeenCalledOnce();
+    expect(humanPopup.showInactive).not.toHaveBeenCalled();
   });
 });
 

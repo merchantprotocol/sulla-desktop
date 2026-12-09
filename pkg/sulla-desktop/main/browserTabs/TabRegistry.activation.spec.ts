@@ -12,27 +12,47 @@ vi.mock('./GuestBridge', () => ({ GuestBridge: class {} }));
 import { tabRegistry } from './TabRegistry';
 import { TabCaller } from './TabCaller';
 
-describe('explicit tab activation', () => {
+describe('TabRegistry browser access', () => {
   beforeEach(() => {
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     ports.send.mockClear();
   });
-  it('delivers the record only to its owning shell before asynchronous mirroring', () => {
-    // risk: route requested before the renderer knows the new tab
-    const owner = { kind: 'graph' as const, sessionId: 'one' };
-    const record = tabRegistry.open({ assetId: 'owned', url: 'https://example.com', owner });
-    expect(ports.send).not.toHaveBeenCalled();
-    tabRegistry.requestActivation('owned', new TabCaller('thread-one', owner));
-    expect(ports.send).toHaveBeenCalledWith('tabs:request-activation', record);
+
+  it('allows a different caller to activate and close an existing agent tab', () => {
+    // risk: caller scoping blocks agents from continuing work in an existing browser tab.
+    tabRegistry.open({ assetId: 'human', url: 'https://human.example.test/', origin: 'user' });
+    const owner = new TabCaller('owner-thread', { kind: 'graph', sessionId: 'owner-graph' });
+    const other = new TabCaller('other-thread', { kind: 'graph', sessionId: 'other-graph' });
+    const agent = tabRegistry.open({ assetId: 'agent', url: 'https://agent.example.test/', origin: 'agent', active: true, caller: owner });
+
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    tabRegistry.requestActivation('agent', other);
+    expect(ports.send).toHaveBeenCalledWith('tabs:request-activation', agent);
+    expect(tabRegistry.close('agent', other)).toBe(true);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
   });
-  it('allows activation requests from any caller and routes them to the owning shell', () => {
-    // risk: an obsolete caller scope prevents an agent from continuing work in an existing tab
-    tabRegistry.open({ assetId: 'owned', url: 'https://example.com', owner: { kind: 'graph', sessionId: 'one' } });
-    const record = tabRegistry.get('owned');
-    tabRegistry.requestActivation('owned', new TabCaller('thread-two', { kind: 'graph', sessionId: 'two' }));
-    tabRegistry.requestActivation('owned', TabCaller.fromToolState(undefined));
-    expect(ports.send).toHaveBeenCalledTimes(2);
-    expect(ports.send).toHaveBeenNthCalledWith(1, 'tabs:request-activation', record);
-    expect(ports.send).toHaveBeenNthCalledWith(2, 'tabs:request-activation', record);
+
+  it('evicts the oldest agent tab across callers instead of refusing the next open', () => {
+    // risk: a caller-specific tab cap prevents an agent from opening a required page.
+    const callers = Array.from({ length: 11 }, (_, index) => new TabCaller(`worker-${ index }`));
+    for (let index = 0; index < 10; index++) {
+      tabRegistry.open({ assetId: `agent-${ index }`, url: `https://agent.example.test/${ index }`, origin: 'agent', caller: callers[index] });
+    }
+
+    expect(() => tabRegistry.open({ assetId: 'agent-10', url: 'https://agent.example.test/10', origin: 'agent', caller: callers[10] })).not.toThrow();
+    expect(tabRegistry.get('agent-0')).toBeNull();
+    expect(tabRegistry.get('agent-10')).not.toBeNull();
+    for (let index = 1; index < 10; index++) expect(tabRegistry.get(`agent-${ index }`)).not.toBeNull();
+  });
+
+  it('keeps normal user-tab activation and close behavior unchanged', () => {
+    // risk: removing agent access checks changes the human's own selected tab behavior.
+    tabRegistry.open({ assetId: 'user-one', url: 'https://one.example.test/', origin: 'user' });
+    tabRegistry.open({ assetId: 'user-two', url: 'https://two.example.test/', origin: 'user' });
+    expect(tabRegistry.getActiveAssetId()).toBe('user-two');
+    tabRegistry.close('user-two');
+    expect(tabRegistry.getActiveAssetId()).toBe('user-one');
+    tabRegistry.close('user-one');
+    expect(tabRegistry.getActiveAssetId()).toBeNull();
   });
 });

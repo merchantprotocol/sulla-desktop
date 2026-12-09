@@ -17,7 +17,7 @@ export class WaitForElementWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { selector, timeout = 5000 } = input;
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), `Waited for “${ selector }”`);
     if (!isBridgeResolved(result)) return result;
     try {
       const found = await result.bridge.waitForSelector(selector, timeout);

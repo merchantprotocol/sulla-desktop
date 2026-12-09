@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * Category for each meta tool, used to build a runner's tool scope.
+ * Category for each meta tool, used to route bare tool names to the internal-tool endpoint.
  * Mirrors pkg/sulla-desktop/agent/tools/meta/manifests.ts without importing its tool loaders;
  * scripts/contracts/server-split-contract.test.mjs fails if the two drift.
  */

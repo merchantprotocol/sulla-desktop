@@ -23,7 +23,7 @@ export class ScreenshotWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Captured a screenshot');
     if (!isBridgeResolved(result)) return result;
 
 

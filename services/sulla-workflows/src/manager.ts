@@ -17,6 +17,7 @@ import {
   identitySql,
   requireMutationRole,
   requireOwner,
+  workflowRunCredentials,
   type AuthenticatedRequest,
   type RequestIdentity,
 } from './auth.js';
@@ -32,9 +33,8 @@ import { ProcessGuard } from './ProcessGuard.js';
 import { DatabaseHealthRepository } from './Repositories/DatabaseHealthRepository.js';
 import { StartupDatabaseWait } from './StartupDatabaseWait.js';
 import { WorkflowConcurrencyLimitError } from './WorkflowConcurrencyLimitError.js';
-
-import { issueCapabilityToken } from '../../../packages/runtime-protocol/src/capabilityToken.js';
-import { META_TOOL_CATEGORIES } from './metaToolCategories.js';
+import { PostgresWorkflowStartRepository, WorkflowStartAuthorization } from './WorkflowStartAuthorization.js';
+import { WorkflowToolGateway } from './WorkflowToolGateway.js';
 
 import type { WorkflowPlaybookState } from '../../../packages/workflow-engine/src/types.js';
 
@@ -50,6 +50,8 @@ let schedulerLeader = false;
 const managerStartedAt = new Date();
 const guard = new ProcessGuard({ name: 'workflow-manager' }).catchCrashes();
 const databaseHealth = new DatabaseHealthRepository(pool);
+const workflowToolGateway = new WorkflowToolGateway(workflowRunCredentials, config.toolApiUrl);
+const workflowStartAuthorization = new WorkflowStartAuthorization(new PostgresWorkflowStartRepository(pool));
 const abandonedRuns = new AbandonedRunReaper({
   db:               pool,
   lockPool:         advisoryLockPool,
@@ -59,27 +61,6 @@ const abandonedRuns = new AbandonedRunReaper({
   managerStartedAt,
   location:          'desktop',
 });
-
-function hashToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
-}
-
-function canonicalToolScope(toolName: string): string {
-  if (toolName.includes('/')) return toolName;
-  return `${ META_TOOL_CATEGORIES[toolName] ?? 'meta' }/${ toolName }`;
-}
-
-function runnerTools(nodes: any[]): string[] {
-  const allowedTools = new Set<string>(['meta/spawn_agent', 'agents/check_agent_jobs']);
-  for (const node of nodes) {
-    const toolName = node?.data?.config?.toolName;
-    if (typeof toolName === 'string' && toolName && toolName !== '*' && !toolName.endsWith('/*')) {
-      allowedTools.add(canonicalToolScope(toolName));
-    }
-    if (node?.data?.subtype === 'desktop-notification') allowedTools.add('notify/notify_user');
-  }
-  return [...allowedTools];
-}
 
 function cronFor(configValue: Record<string, unknown>): string | null {
   const frequency = String(configValue.frequency ?? 'daily');
@@ -137,24 +118,6 @@ async function boundedText(response: Response, maxBytes = 10 * 1024 * 1024): Pro
   return new TextDecoder().decode(bytes);
 }
 
-async function issueRunToken(run: any, allowedTools: string[]): Promise<string> {
-  if (!config.capabilitySigningKey) throw new Error('Workflow manager requires SULLA_CAPABILITY_SIGNING_KEY or SULLA_API_TOKEN');
-  const token = issueCapabilityToken({
-    sub:                   run.owner_subject,
-    org_id:                run.organization_id ?? undefined,
-    agent_id:              `workflow:${ run.execution_id }`,
-    workflow_execution_id: run.execution_id,
-    scopes:                allowedTools,
-    expiresInSeconds:      3600,
-  }, config.capabilitySigningKey, 'sulla-workflow-manager');
-  await pool.query(
-    `INSERT INTO workflow_run_tokens (token_hash, execution_id, allowed_tools, expires_at)
-     VALUES ($1, $2, $3::jsonb, NOW() + INTERVAL '1 hour')`,
-    [hashToken(token), run.execution_id, JSON.stringify(allowedTools)],
-  );
-  return token;
-}
-
 async function launchUnchecked(executionId: string): Promise<string> {
   const run = (await pool.query(
     `SELECT e.execution_id,e.playbook_state,e.owner_issuer,e.owner_subject,e.authority_id,e.organization_id,
@@ -165,8 +128,7 @@ async function launchUnchecked(executionId: string): Promise<string> {
   )).rows[0];
   if (!run?.owner_issuer || !run?.owner_subject) throw new Error('workflow execution has no owner');
   if (run.runner_id || run.owner_id || run.lease_token) throw new Error(`workflow execution ${ executionId } is already launching or owned`);
-  const allowedTools = runnerTools(run?.playbook_state?.definition?.nodes ?? []);
-  const token = await issueRunToken(run, allowedTools);
+  const token = await workflowRunCredentials.issueRunnerCredential(executionId);
   let runnerId: string | null = null;
   let assigned = false;
   try {
@@ -238,37 +200,7 @@ async function startRun(params: {
   parentExecutionId?:        string;
   playbookState?:            WorkflowPlaybookState;
 }, identity: RequestIdentity): Promise<{ executionId: string; runnerId: string; deduplicated?: boolean }> {
-  if (identity.kind === 'runner' && params.parentExecutionId !== identity.executionId) {
-    throw new Error('runner may only start an explicitly linked child workflow');
-  }
-  if (identity.kind === 'runner') {
-    const parent = (await pool.query(
-      `SELECT playbook_state
-         FROM workflow_executions WHERE execution_id=$5 AND status='running' AND ${ identitySql }`,
-      [...identityParams(identity), identity.executionId],
-    )).rows[0];
-    const allowedChildren = new Set<string>();
-    for (const node of parent?.playbook_state?.definition?.nodes ?? []) {
-      for (const value of [node?.data?.config?.workflowId, node?.data?.config?.targetWorkflowId]) {
-        if (typeof value === 'string' && value) allowedChildren.add(value);
-      }
-    }
-    if (!allowedChildren.has(params.workflowId)) throw new Error('child workflow is outside this runner scope');
-  }
-  const workflowResult = await pool.query(
-    `SELECT * FROM workflows
-     WHERE (id = $5 OR definition->>'slug' = $5) AND enabled = TRUE AND status <> 'archive' AND location = 'desktop' AND ${ identitySql }
-     LIMIT 1`,
-    [...identityParams(identity), params.workflowId],
-  );
-  const workflow = workflowResult.rows[0];
-  if (!workflow) throw new Error(`Enabled Desktop workflow "${ params.workflowId }" was not found`);
-  if (identity.kind === 'runner') {
-    const parentScopes = new Set(identity.allowedTools ?? []);
-    const widenedScopes = runnerTools(workflow.definition?.nodes ?? []).filter(scope => !parentScopes.has(scope));
-    if (widenedScopes.length) throw new Error('child workflow would widen this runner grant');
-  }
-
+  const workflow = await workflowStartAuthorization.findStartableWorkflow(identity, params.workflowId, params.parentExecutionId);
   const definition = workflow.definition;
   const maxConcurrentRuns = workflowConcurrencyLimit(definition);
   const autoRestart = definition.auto_restart !== false && maxConcurrentRuns > 1;
@@ -673,29 +605,8 @@ app.post('/v1/schedules/catch-up', requireOwner, requireMutationRole, async(requ
 app.post('/internal/tools/:category/:tool', async(request, response, next) => {
   try {
     const token = request.headers.authorization?.replace(/^Bearer\s+/i, '') ?? '';
-    const tokenRow = (await pool.query(
-      `SELECT t.* FROM workflow_run_tokens t
-       JOIN workflow_executions e ON e.execution_id=t.execution_id
-       WHERE t.token_hash=$1 AND t.expires_at > NOW() AND e.status='running'`,
-      [hashToken(token)],
-    )).rows[0];
-    if (!tokenRow) return response.status(401).json({ error: 'invalid or expired workflow run token' });
-    const allowed = tokenRow.allowed_tools as string[];
-    const scopedName = `${ request.params.category }/${ request.params.tool }`;
-    if (!allowed.includes(scopedName)) {
-      return response.status(403).json({ error: 'tool is outside this run scope' });
-    }
-    const upstream = await fetch(`${ config.toolApiUrl }/v1/tools/internal/${ encodeURIComponent(request.params.category) }/${ encodeURIComponent(request.params.tool) }/call`, {
-      method:  'POST',
-      headers: {
-        'Content-Type':               'application/json',
-        Authorization:                `Bearer ${ token }`,
-        'X-Sulla-Workflow-Execution': tokenRow.execution_id,
-      },
-      body:     JSON.stringify(request.body ?? {}),
-      redirect: 'error',
-      signal:   AbortSignal.timeout(120_000),
-    });
+    const upstream = await workflowToolGateway.forward(token, request.params.category, request.params.tool, request.body);
+    if (!upstream) return response.status(401).json({ error: 'invalid or inactive workflow runner credential' });
     response.status(upstream.status).send(await boundedText(upstream));
   } catch (error) { next(error) }
 });

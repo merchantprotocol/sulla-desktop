@@ -26,7 +26,7 @@ export class TypeCoordinatesWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { x, y, text } = input;
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Typed on the page');
     if (!isBridgeResolved(result)) return result;
 
     try {

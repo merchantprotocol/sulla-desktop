@@ -59,9 +59,11 @@ function isPoolCapacityWait(error: unknown): boolean {
 }
 
 export class PostgresClient {
+  private readonly availabilityListeners = new Set<() => void>();
   private pool: Pool | null = null;
   private connected = false;
   private shuttingDown = false;
+  private initialAvailabilityPublished = false;
   private statementTimeout: AsyncLocalStorage<number> | null = IN_RENDERER ? null : new AsyncLocalStorage<number>();
   private readonly socketOutage = new DatabaseOutageState();
   private classifier: DatabaseUnavailableClassifier | null = null;
@@ -138,6 +140,9 @@ export class PostgresClient {
       const downForMs = this.socketOutage.markAvailable();
       if (downForMs !== null) {
         console.log(`[PostgresPool] Connection restored after ${ Math.round(downForMs / 1000) }s`);
+        this.connected = true;
+        this.initialAvailabilityPublished = true;
+        this.publishAvailable();
       }
     });
     this.pool.on('error', err => this.handleSocketError('idle client', err));
@@ -178,6 +183,7 @@ export class PostgresClient {
 
       client.release();
       this.connected = true;
+      this.publishInitialAvailability();
       console.log('[PostgresClient] Pool connected and healthy');
       return true;
     } catch (error: any) {
@@ -211,7 +217,13 @@ export class PostgresClient {
         const client = await pool.connect();
         this.connected = true;
         const downForMs = this.socketOutage.markAvailable();
-        if (downForMs !== null) console.log(`[PostgresPool] Connection restored after ${ Math.round(downForMs / 1000) }s`);
+        if (downForMs !== null) {
+          console.log(`[PostgresPool] Connection restored after ${ Math.round(downForMs / 1000) }s`);
+          this.initialAvailabilityPublished = true;
+          this.publishAvailable();
+        } else {
+          this.publishInitialAvailability();
+        }
         return client;
       } catch (error) {
         if (isPoolCapacityWait(error)) {
@@ -413,6 +425,29 @@ export class PostgresClient {
 
   isConnected(): boolean {
     return this.connected;
+  }
+
+  onAvailable(listener: () => void): () => void {
+    this.availabilityListeners.add(listener);
+    if (this.connected) queueMicrotask(listener);
+    return () => this.availabilityListeners.delete(listener);
+  }
+
+  private publishAvailable(): void {
+    for (const listener of this.availabilityListeners) {
+      queueMicrotask(() => {
+        try { listener() } catch (error) {
+          const name = error instanceof Error ? error.name : 'UnknownError';
+          console.warn(`[PostgresClient] Availability listener failed (${ name })`);
+        }
+      });
+    }
+  }
+
+  private publishInitialAvailability(): void {
+    if (this.initialAvailabilityPublished) return;
+    this.initialAvailabilityPublished = true;
+    this.publishAvailable();
   }
 }
 
