@@ -6,7 +6,7 @@
 import type { PublishBatch } from './publishBatch';
 
 export type DecisionAuthority = 'human' | 'any';
-export type DecisionAgentAction = 'answer' | 'pass';
+export type DecisionAgentAction = 'answer' | 'pass' | 'approve' | 'deny';
 export type DecisionActor = { kind: 'human' } | { kind: 'agent'; agentId?: string; label?: string; threadId?: string; note?: string };
 export type DecisionRouteEntry = {
   threadId: string;

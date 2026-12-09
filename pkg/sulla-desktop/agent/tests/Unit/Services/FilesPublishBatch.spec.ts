@@ -72,9 +72,9 @@ class DecideFixture {
     await this.repo.updatePublishBatchItem(...args);
   }
 
-  async settle(id: string, status: 'approved' | 'denied') {
+  async settle(id: string, status: 'approved' | 'denied', answeredBy: NonNullable<DecisionRecord['answeredBy']> = { kind: 'human' }) {
     const row = (await this.find(id))!;
-    expect(await this.repo.settleDurablePublish(id, status, { ...row, status, answeredBy: { kind: 'human' } }, Date.now())).toBe(true);
+    expect(await this.repo.settleDurablePublish(id, status, { ...row, status, answeredBy }, Date.now())).toBe(true);
   }
 }
 
@@ -116,10 +116,13 @@ it('revalidates access after denial rather than opening a new unauthorized appro
 });
 
 it.each([false, true])('queues a single explicit Retry behind replay (draft changed: %s)', async(changed) => {
-  // risk: irreversible side effects — retry the exact reviewed version only, after the ordinary result is committed.
+  // risk: irreversible side effects — an ancestor-approved batch must apply, and retries must preserve exact-version checks.
   const { decisionId } = await batches.request([item]);
-  await expect(batches.apply(decisionId, true)).rejects.toThrow('human-approved');
-  await decide.settle(decisionId, 'approved');
+  await expect(batches.apply(decisionId, true)).rejects.toThrow('approved');
+  await decide.settle(decisionId, 'approved', { kind: 'agent', threadId: 'manager-thread', agentId: 'manager' });
+  await expect(decide.pending.publishApprovalsToApply(10)).resolves.toEqual([
+    expect.objectContaining({ id: decisionId, answeredBy: { kind: 'agent', threadId: 'manager-thread', agentId: 'manager' } }),
+  ]);
   const ordinary = batches.apply(decisionId);
   await files.started.promise;
   const retry = batches.apply(decisionId, true);

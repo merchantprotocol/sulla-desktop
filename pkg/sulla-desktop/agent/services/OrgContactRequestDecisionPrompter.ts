@@ -13,7 +13,7 @@ interface ContactQuestion {
 
 /**
  * The slice of DecisionService the prompter needs; injected so the trust decision is testable.
- * DecisionService saves the human-only question with its one chat card (same id) and
+ * DecisionService saves the question with its one chat card (same id) and
  * delivers/replays that card itself, so the prompter never emits a card.
  */
 export interface ContactDecisionStore {
@@ -33,10 +33,10 @@ class DesktopContactDecisionStore implements ContactDecisionStore {
 /**
  * Reuses the existing durable Ask/Decide question surface; no org-specific UI is introduced.
  *
- * Trust rule: only an explicit human click resolves a held contact request. A card that
- * has not reached the chat yet stays saved and is replayed by DecisionService; a request
- * that expires or is dismissed changes nothing — the messages stay held on the host and
- * the messenger may ask again later.
+ * Only an explicit selected answer resolves a held contact request. A card that has not
+ * reached the chat yet stays saved and is replayed by DecisionService; a request that
+ * expires or is dismissed changes nothing — the messages stay held on the host and the
+ * messenger may ask again later. Any authorized ancestor may answer the saved question.
  */
 export class OrgContactRequestDecisionPrompter implements OrgContactRequestPrompter {
   private readonly active = new Map<string, Promise<OrgContactPromptOutcome>>();
@@ -82,7 +82,6 @@ export class OrgContactRequestDecisionPrompter implements OrgContactRequestPromp
       questions,
       channel: this.channel,
       conversationId: first.data.conversationId,
-      payload: { decisionAuthority: 'human' },
     }, this.timeoutMs);
     // The decision and its chat card were saved together; the held messages are now awaiting this card.
     await prompt.shown();

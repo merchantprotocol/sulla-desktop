@@ -172,18 +172,19 @@ describe('For You decision behavior', () => {
     expect(f.records[0]).toMatchObject({ attention: 'answered', answers });
   });
 
-  it('keeps an agent-held task out of human answer actions', async() => {
-    f.records = [question('held-task', { status: 'pending', expiresAt: Date.now() + 60_000, route: { authority: 'any', holderIndex: 0, chain: [
+  it('lets the human answer an open task while an ancestor is notified', async() => {
+    f.records = [question('held-task', { status: 'pending', expiresAt: Date.now() + 60_000, route: { authority: 'any', holderIndex: 0, history: [], chain: [
       { threadId: 'agent-thread', channel: 'channel', agentId: 'worker', kind: 'agent' },
       { threadId: 'a', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ] } })];
     const view = await fixture();
     const record = view.store.decisions.value[0];
+    const answers = [{ question: 'Which environment?', selected: ['Staging'] }];
 
-    expect(view.store.openCount.value).toBe(0);
-    await expect(view.store.resolve(record, 'answered', [{ question: 'Which environment?', selected: ['Staging'] }]))
-      .rejects.toThrow(/no longer available|already being saved/i);
-    expect(f.invoke.mock.calls.some(call => call[0] === 'decisions:resolve')).toBe(false);
+    expect(view.store.openCount.value).toBe(1);
+    await expect(view.store.resolve(record, 'answered', answers)).resolves.toBeUndefined();
+    expect(f.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({ id: 'held-task', action: 'answered', answers }));
+    expect(view.store.decisions.value[0]).toMatchObject({ attention: 'answered', answers });
   });
 
   it('keeps durable decisions out of Waiting on you and makes transcript-only entries jump-only', async() => {

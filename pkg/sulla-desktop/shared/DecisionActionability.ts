@@ -47,8 +47,9 @@ export class DecisionActionability {
     return this.isLive(record, now) && this.routedToAgent(record);
   }
 
+  /** A routed-to-agent hint never excludes the human from an open decision. */
   isHumanActionable(record: DecisionRecord, now = this.clock.now()): boolean {
-    return this.isLive(record, now) && !this.isHeldByAgent(record, now);
+    return this.isLive(record, now);
   }
 
   /**

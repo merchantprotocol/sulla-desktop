@@ -5,7 +5,6 @@
 
 import { ChatToolReporting } from '@pkg/agent/tools/ChatToolReporting';
 import type { AgentResultItem } from '@pkg/shared/agentResults/AgentResultCard';
-import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
 import { LegacyAgentNotices } from '../../messages/legacyAgentNotice';
@@ -78,15 +77,16 @@ export class TranscriptReporting {
     viewLevel: ReportingLevel = level,
     runIsLive = false,
   ): TranscriptEntry[] {
+    // Kept in the public signature for callers; decisions never hide answerable cards.
+    void decisionRecords;
     const entries: TranscriptEntry[] = [];
     const seen = new Set<string>();
-    const decisionsById = new Map(decisionRecords.map(record => [record.id, record]));
     const legacyFinalReplyIds = level === 'fatal' ? this.briefReplySelector.legacyFinalReplyIds(messages, runIsLive) : undefined;
     for (const message of messages) {
       if (seen.has(message.id)) continue;
       seen.add(message.id);
       for (const entry of this.project(message, level, needsHumanDecision, viewLevel)) {
-        if (this.isVisibleAtLevel(entry, level, viewLevel, decisionsById, legacyFinalReplyIds)) entries.push(entry);
+        if (this.isVisibleAtLevel(entry, level, legacyFinalReplyIds)) entries.push(entry);
       }
     }
     return entries;
@@ -95,11 +95,8 @@ export class TranscriptReporting {
   private isVisibleAtLevel(
     entry: TranscriptEntry,
     level: ReportingLevel,
-    viewLevel: ReportingLevel,
-    decisionsById: ReadonlyMap<string, DecisionRecord>,
     legacyFinalReplyIds?: ReadonlySet<string>,
   ): boolean {
-    if (viewLevel !== 'debug' && this.isAgentToAgentQuestion(entry, decisionsById)) return false;
     // Brief delegates only assistant reply bubbles to the selector; other
     // actionable cards keep their existing level/essential rules.
     if (!this.showsStreamingText(level) && entry.kind === 'card' && legacyFinalReplyIds &&
@@ -112,15 +109,6 @@ export class TranscriptReporting {
   /** Brief shows only the turn-ending reply; Standard and Detailed show text as it streams. */
   showsStreamingText(level: ReportingLevel): boolean {
     return level !== 'fatal';
-  }
-
-  /** Hide questions while an agent holds them, and after an agent has answered. */
-  private isAgentToAgentQuestion(entry: TranscriptEntry, decisionsById: ReadonlyMap<string, DecisionRecord>): boolean {
-    if (entry.kind !== 'card' || entry.message.kind !== 'tool_question' || !entry.message.questionId) return false;
-    const record = decisionsById.get(entry.message.questionId);
-    if (record?.kind !== 'question') return false;
-    if (record.route?.authority === 'human' || record.route?.chain[record.route.holderIndex]?.kind === 'human') return false;
-    return DecisionAttention.heldByAgent(record) || record.answeredBy?.kind === 'agent';
   }
 
   /** Stable Standard projection shared by Standard and Detailed; Brief remains filtered. */

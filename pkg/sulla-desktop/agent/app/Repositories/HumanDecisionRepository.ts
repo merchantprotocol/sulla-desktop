@@ -55,7 +55,7 @@ export class HumanDecisionRepository {
   async updatePublishBatchItem(id: string, fileId: string, result: import('@pkg/shared/publishBatch').PublishBatchResult): Promise<DecisionRecord | undefined> {
     const rows = await this.client.query<{ record: DecisionRecord }>(`UPDATE human_decisions
       SET record = jsonb_set(record, ARRAY['payload','publishBatch','results',$2], $3::jsonb), updated_at = NOW()
-      WHERE id = $1 AND status = 'approved' AND record#>>'{answeredBy,kind}' = 'human'
+      WHERE id = $1 AND status = 'approved'
         AND EXISTS (SELECT 1 FROM jsonb_array_elements(record#>'{payload,publishBatch,items}') item WHERE item->>'fileId' = $2)
         AND (record#>>ARRAY['payload','publishBatch','results',$2,'state']) IS DISTINCT FROM 'published'
       RETURNING record`, [id, fileId, JSON.stringify(result)]);
