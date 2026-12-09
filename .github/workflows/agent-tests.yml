@@ -439,7 +439,7 @@ jobs:
           exit 1
       - name: Full agent runtime specs on main or dispatch
         if: github.event_name != 'pull_request'
-        run: yarn test:agent --reporter=default --reporter=github-actions
+        run: yarn test:agent --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
       - name: Require full related selection on this PR revision
         id: overflow
         if: github.event_name == 'pull_request'

@@ -31,13 +31,92 @@ export class AgentShardSequencer extends BaseSequencer {
   }
 }
 
+function decodeWorkflowData(value) {
+  return value.replace(/%0D/g, '\r').replace(/%0A/g, '\n').replace(/%3A/g, ':').replace(/%2C/g, ',').replace(/%25/g, '%');
+}
+
+function escapeWorkflowData(value) {
+  return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
+}
+
+function compactAnnotation(annotation) {
+  const match = /^::error(?:\s+([^:]*))?::([\s\S]*)$/.exec(annotation.trim());
+  if (!match) return annotation.trim();
+  const fields = Object.fromEntries((match[1] ?? '').split(',').flatMap(field => {
+    const separator = field.indexOf('=');
+    return separator < 0 ? [] : [[field.slice(0, separator), field.slice(separator + 1)]];
+  }));
+  const file = fields.file ? decodeWorkflowData(fields.file) : 'test';
+  const line = fields.line ? `:${decodeWorkflowData(fields.line)}` : '';
+  const message = decodeWorkflowData(match[2]).split(/\r?\n/, 1)[0].replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '').trim();
+  return `${file}${line} — ${message || fields.title || 'failed'}`;
+}
+
+export class AgentTestFailureSummary {
+  #annotations = new Set();
+
+  capture(annotation) {
+    const line = String(annotation).trimEnd();
+    if (line.startsWith('::error')) this.#annotations.add(line);
+  }
+
+  flush(write) {
+    const annotations = [...this.#annotations];
+    const failures = [...new Set(annotations.map(compactAnnotation))];
+    if (failures.length) {
+      const message = `Agent-tests failures (${failures.length} unique): ${failures.join(' | ')}`;
+      write(`::error title=Agent-tests failure summary::${escapeWorkflowData(message)}\n`);
+      // Keep the all-failures annotation inside GitHub's per-step cap, while
+      // preserving individual file/line annotations for the first nine cases.
+      for (const annotation of annotations.slice(0, 9)) write(`${annotation}\n`);
+    }
+    return failures;
+  }
+}
+
 export default class AgentShardProgressReporter {
   #started = 0;
   #completed = 0;
   #lastStarted = 'none';
   #lastCompleted = 'none';
+  #failureSummary = new AgentTestFailureSummary();
+  #originalStdoutWrite;
+  #wrappedStdoutWrite;
+
+  #captureFailureAnnotations() {
+    if (process.env.GITHUB_ACTIONS !== 'true') return;
+    const stream = process.stdout;
+    const originalMethod = stream.write;
+    const originalWrite = originalMethod.bind(stream);
+    this.#originalStdoutWrite = originalMethod;
+    const summary = this.#failureSummary;
+    this.#wrappedStdoutWrite = function(chunk, encoding, callback) {
+      const text = Buffer.isBuffer(chunk) ? chunk.toString(typeof encoding === 'string' ? encoding : 'utf8') : String(chunk);
+      const annotationPattern = /(^|(?<=\n))::error(?:\s|::)[^\r\n]*(?:\r?\n|$)/g;
+      const annotations = [...text.matchAll(annotationPattern)];
+      if (!annotations.length) return originalWrite(chunk, encoding, callback);
+      for (const annotation of annotations) summary.capture(annotation[0]);
+      const passthrough = text.replace(annotationPattern, '');
+      const done = typeof encoding === 'function' ? encoding : callback;
+      if (passthrough) return originalWrite(passthrough, typeof encoding === 'string' ? encoding : undefined, done);
+      done?.();
+      return true;
+    };
+    stream.write = this.#wrappedStdoutWrite;
+  }
+
+  #flushFailureAnnotations() {
+    const stream = process.stdout;
+    if (this.#originalStdoutWrite) {
+      this.#failureSummary.flush(this.#originalStdoutWrite.bind(stream));
+      if (stream.write === this.#wrappedStdoutWrite) stream.write = this.#originalStdoutWrite;
+      this.#originalStdoutWrite = undefined;
+      this.#wrappedStdoutWrite = undefined;
+    }
+  }
 
   onTestRunStart(specs) {
+    this.#captureFailureAnnotations();
     const serialized = process.env.SULLA_AGENT_TEST_PLAN;
     if (!serialized) return;
     const plan = AgentRelatedPlan.parse(serialized, process.env.GITHUB_SHA);
@@ -58,6 +137,7 @@ export default class AgentShardProgressReporter {
   }
 
   onTestRunEnd() {
+    this.#flushFailureAnnotations();
     this.#emit('run-end');
   }
 

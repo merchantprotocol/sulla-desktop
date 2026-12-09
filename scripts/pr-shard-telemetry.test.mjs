@@ -6,12 +6,11 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { BaseSequencer } from 'vitest/node';
 
-import { AgentShardSequencer } from './pr-shard-telemetry.mjs';
+import { AgentShardSequencer, AgentTestFailureSummary } from './pr-shard-telemetry.mjs';
 import { PerPrTestRunner } from './test-pr.mjs';
 
 test('telemetry returns the native shard partition in native order', async() => {
@@ -107,4 +106,24 @@ test('runner publishes pre-Vitest diagnostics to the step summary and error anno
     else process.env.GITHUB_STEP_SUMMARY = priorSummaryPath;
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+// Story: A maintainer can see every failing test file and name from agent-tests so GitHub's annotation cap cannot hide epic regressions.
+// Asked: 2026-12-08 · Source: published-agents CI task brief
+// Catches: failure annotations being truncated at GitHub's per-step limit before the full test list is visible.
+test('failure summary lists every unique test while keeping the annotation count under GitHub’s cap', () => {
+  const summary = new AgentTestFailureSummary();
+  const emitted = [];
+  const annotation = index => `::error file=pkg/agent/Failure${index}.spec.ts,line=${index},title=Vitest failure::pkg/agent/Failure${index}.spec.ts > suite > test ${index}: assertion failed\n`;
+
+  for (let index = 1; index <= 12; index++) summary.capture(annotation(index));
+  summary.capture(annotation(1));
+  const failures = summary.flush(line => emitted.push(line));
+
+  assert.equal(failures.length, 12);
+  assert.ok(failures.some(failure => failure.includes('Failure12.spec.ts') && failure.includes('test 12')));
+  assert.ok(emitted[0].includes('Agent-tests failure summary'));
+  assert.ok(emitted[0].includes('test 12'));
+  assert.equal(emitted.length, 10);
+  assert.ok(emitted.slice(1).every(line => line.startsWith('::error')));
 });
