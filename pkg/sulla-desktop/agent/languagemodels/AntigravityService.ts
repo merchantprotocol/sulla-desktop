@@ -4,7 +4,8 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext } from './CliAgentService';
-import { ANTIGRAVITY_COMMAND, ANTIGRAVITY_MODEL, isDesktopAntigravityThread } from './antigravityCliConfig';
+import { ANTIGRAVITY_COMMAND, ANTIGRAVITY_MODEL, isDesktopAntigravityThread, withAntigravityProfile } from './antigravityCliConfig';
+import { antigravityConversationKey } from './antigravityProfile';
 import { antigravityToolProtocol } from './antigravityToolProtocol';
 import { InfrastructureFailure } from './providerRecovery';
 import { agentContainerRuntimeRegistry } from '../services/AgentContainerRuntimeRegistry';
@@ -88,6 +89,9 @@ export class AntigravityService extends CliAgentService {
     }
     // Desktop launches the sandboxed CLI in the VM. The chat container never
     // receives the Google profile, a credential mount, or a generic guest command.
-    return super.chatStream(messages, callbacks, { ...options, conversationId: metadata.threadId });
+    return withAntigravityProfile(async() => {
+      const conversationId = await antigravityConversationKey(metadata.threadId);
+      return super.chatStream(messages, callbacks, { ...options, conversationId });
+    });
   }
 }

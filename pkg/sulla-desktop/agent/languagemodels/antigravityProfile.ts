@@ -1,0 +1,34 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+
+import { randomUUID } from 'node:crypto';
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+import paths from '@pkg/utils/paths';
+
+function generationFile(): string {
+  return path.join(paths.appHome, 'antigravity-profile-generation');
+}
+
+export async function antigravityConversationKey(threadId: string): Promise<string> {
+  try {
+    const generation = (await readFile(generationFile(), 'utf8')).trim();
+    if (!/^[0-9a-f-]{36}$/.test(generation)) throw new Error('Invalid Antigravity connection state.');
+    return `${ generation }:${ threadId }`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return threadId;
+    throw error;
+  }
+}
+
+/** Start a fresh provider-session namespace without deleting Sulla conversations. */
+export async function rotateAntigravityProfile(): Promise<void> {
+  const generation = randomUUID();
+  const file = generationFile();
+  const temporary = `${ file }.${ generation }`;
+  await writeFile(temporary, generation, { mode: 0o600, flag: 'wx' });
+  try { await rename(temporary, file) } finally { await unlink(temporary).catch(() => {}) }
+}

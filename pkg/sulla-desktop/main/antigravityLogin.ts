@@ -19,6 +19,25 @@ export function googleAuthorizationUrl(output: string): string | undefined {
   return undefined;
 }
 
+export function googleAccountChooser(authorizationUrl: string): string {
+  const url = new URL(authorizationUrl);
+  const prompts = new Set((url.searchParams.get('prompt') ?? '').split(' ').filter(Boolean));
+  prompts.delete('none');
+  prompts.add('select_account');
+  url.searchParams.set('prompt', [...prompts].join(' '));
+  return url.href;
+}
+
+export function antigravityLogoutSucceeded(output: string): boolean {
+  return output.split('\n').some(line => {
+    try {
+      const response = JSON.parse(line);
+      return response?.jsonrpc === '2.0' && response.id === 1 &&
+        Object.hasOwn(response, 'result') && !response.error;
+    } catch { return false }
+  });
+}
+
 /** Google owns the sign-in exchange. Sulla forwards only the one-time code over the terminal. */
 export class AntigravityLogin {
   private readonly challenge = Promise.withResolvers<string | undefined>();

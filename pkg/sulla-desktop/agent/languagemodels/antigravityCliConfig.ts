@@ -29,3 +29,20 @@ export function isDesktopAntigravityThread(metadata: {
   return metadata.wsChannel === SULLA_DESKTOP_CHANNEL_ID && metadata.desktopChatVisible === true &&
     !metadata.isSubAgent && !metadata.delegatedJobId && !metadata.relayed;
 }
+
+// All Desktop Antigravity turns share one Google CLI profile.
+let profileChanging = false;
+let activeTurns = 0;
+
+export function acquireAntigravityProfileChange(): () => void {
+  if (profileChanging) throw new Error('An Antigravity connection change is already in progress.');
+  if (activeTurns) throw new Error('Wait for Antigravity to finish its active chat turns before changing accounts.');
+  profileChanging = true;
+  return () => { profileChanging = false };
+}
+
+export async function withAntigravityProfile<T>(run: () => Promise<T>): Promise<T> {
+  if (profileChanging) throw new Error('Finish changing the Antigravity connection before starting a chat turn.');
+  activeTurns++;
+  try { return await run() } finally { activeTurns-- }
+}

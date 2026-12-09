@@ -5,7 +5,9 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { AntigravityLogin, googleAuthorizationUrl } from '@pkg/main/antigravityLogin';
+import { AntigravityLogin, antigravityLogoutSucceeded, googleAccountChooser, googleAuthorizationUrl } from '@pkg/main/antigravityLogin';
+
+import { acquireAntigravityProfileChange, withAntigravityProfile } from '../../../languagemodels/antigravityCliConfig';
 
 import type { IPty } from 'node-pty';
 
@@ -25,6 +27,33 @@ function fakeTerminal() {
 const url = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=test&state=example';
 
 describe('Antigravity Google sign-in', () => {
+  it('asks Google for an account choice while preserving OAuth state and consent', () => {
+    const chooser = new URL(googleAccountChooser(`${ url }&prompt=consent`));
+    expect(chooser.searchParams.get('state')).toBe('example');
+    expect(chooser.searchParams.get('prompt')).toBe('consent select_account');
+  });
+
+  it('requires an explicit CLI logout acknowledgement', () => {
+    expect(antigravityLogoutSucceeded('diagnostic\n{"jsonrpc":"2.0","id":1,"result":{}}')).toBe(true);
+    expect(antigravityLogoutSucceeded('{"jsonrpc":"2.0","id":1,"error":{"code":-32601}}')).toBe(false);
+    expect(antigravityLogoutSucceeded('{"jsonrpc":"2.0","id":2,"result":{}}')).toBe(false);
+  });
+
+  it('cannot change accounts while a turn is active or start a turn during a change', async() => {
+    const pending = Promise.withResolvers<void>();
+    const running = withAntigravityProfile(() => pending.promise);
+    expect(() => acquireAntigravityProfileChange()).toThrow('active chat turns');
+    pending.resolve();
+    await running;
+    const unlock = acquireAntigravityProfileChange();
+    try {
+      await expect(withAntigravityProfile(async() => {})).rejects.toThrow('connection');
+    } finally {
+      unlock();
+    }
+    await expect(withAntigravityProfile(async() => 'ready')).resolves.toBe('ready');
+  });
+
   it('opens only the Google authorization endpoint', () => {
     expect(googleAuthorizationUrl(`Visit ${ url }\n`)).toBe(url);
     expect(googleAuthorizationUrl(`Visit ${ url.replace('accounts.google.com', 'accounts.google.com.example.org') }\n`)).toBeUndefined();

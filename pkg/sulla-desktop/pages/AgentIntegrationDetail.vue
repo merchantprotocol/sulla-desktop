@@ -329,7 +329,13 @@
                   class="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm text-[var(--text-on-accent)] disabled:opacity-50"
                   @click="startAntigravityConnection"
                 >{{ antigravityBusy ? 'Preparing Google sign-in…' : 'Connect Google Antigravity' }}</button>
-                <p v-else class="text-sm text-[var(--text-secondary)]">Connected. Choose Google Antigravity from the agent and model picker in chat.</p>
+                <template v-else>
+                  <p class="text-sm text-[var(--text-secondary)]">Connected using the Google account signed in to the Antigravity CLI. Sulla uses one Antigravity account at a time.</p>
+                  <div class="flex flex-wrap gap-3">
+                    <button type="button" :disabled="antigravityBusy" class="rounded-lg border border-[var(--border-subtle)] px-4 py-2 text-sm disabled:opacity-50" @click="disconnectAntigravity(true)">Switch Google account</button>
+                    <button type="button" :disabled="antigravityBusy" class="rounded-lg px-4 py-2 text-sm text-[var(--status-error)] disabled:opacity-50" @click="disconnectAntigravity(false)">Disconnect</button>
+                  </div>
+                </template>
                 <p v-if="antigravityError" class="text-sm text-[var(--status-error)]" role="alert">{{ antigravityError }}</p>
               </div>
               <ClerkIntegrationSettings
@@ -1224,6 +1230,22 @@ async function startAntigravityConnection() {
     antigravityAwaitingCode.value = !result.connected;
   } catch (error) {
     if (attempt === antigravityAttempt) antigravityError.value = error instanceof Error ? error.message : 'Could not start Google sign-in.';
+  } finally {
+    if (attempt === antigravityAttempt) antigravityBusy.value = false;
+  }
+}
+
+async function disconnectAntigravity(reconnect: boolean) {
+  const attempt = ++antigravityAttempt;
+  antigravityBusy.value = true;
+  antigravityError.value = '';
+  try {
+    await ipcRenderer.invoke('antigravity-login:disconnect');
+    if (attempt !== antigravityAttempt || integration.value?.id !== 'antigravity') return;
+    integration.value.connected = false;
+    if (reconnect) await startAntigravityConnection();
+  } catch (error) {
+    if (attempt === antigravityAttempt) antigravityError.value = error instanceof Error ? error.message : 'Could not disconnect Antigravity.';
   } finally {
     if (attempt === antigravityAttempt) antigravityBusy.value = false;
   }

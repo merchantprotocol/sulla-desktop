@@ -50,12 +50,16 @@ export interface ProviderRuntimeStatus {
   ready:           boolean;
 }
 
-const antigravityStatus = new SingleFlightTtlCache<ProviderRuntimeStatus['commandLine']>(30_000);
+let antigravityStatus = new SingleFlightTtlCache<ProviderRuntimeStatus['commandLine']>(30_000);
 
-export function clearAntigravityStatus(): void { antigravityStatus.clear() }
+export function clearAntigravityStatus(): void {
+  // A probe that began before logout must not repopulate the new profile's cache.
+  antigravityStatus = new SingleFlightTtlCache(30_000);
+}
 
 async function getAntigravityStatus(): Promise<ProviderRuntimeStatus['commandLine']> {
-  return antigravityStatus.fresh() ?? antigravityStatus.join(async() => {
+  const cache = antigravityStatus;
+  return cache.fresh() ?? cache.join(async() => {
     const base = { required: true, command: 'agy' };
     const options = { runInGuest: true, timeoutMs: 10_000, maxOutputChars: 8_000 };
     const version = await runCommand(antigravityGuestCommand('--version'), [], options);
@@ -75,7 +79,7 @@ async function getAntigravityStatus(): Promise<ProviderRuntimeStatus['commandLin
       : {
         ...installed, authenticated, error: 'Choose Connect Google Antigravity to sign in with Google.',
       };
-    if (authenticated) antigravityStatus.store(status);
+    if (authenticated) cache.store(status);
     return status;
   });
 }

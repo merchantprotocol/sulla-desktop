@@ -634,6 +634,7 @@ export interface IpcMainInvokeEvents {
   'model-provider:get-providers':          () => { id: string; name: string; connected: boolean; connectionStatus?: 'unknown'; accessMethod?: import('@pkg/shared/providerAccess').ProviderAccessMethod; accessLabel?: string; selectable?: boolean }[];
   'antigravity-login:start':              () => { connected: boolean };
   'antigravity-login:finish':             (code: string) => void;
+  'antigravity-login:disconnect':         () => void;
   'antigravity-login:cancel':             () => void;
   'model-provider:get-accounts':           (providerId: string) => { accountId: string; label: string; active: boolean; connected: boolean }[];
   'model-provider:set-active-account':     (providerId: string, accountId: string) => void;

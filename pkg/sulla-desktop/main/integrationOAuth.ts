@@ -21,9 +21,10 @@
 
 import { app, BrowserWindow, ipcMain, shell } from 'electron';
 
-import { AntigravityLogin } from './antigravityLogin';
+import { AntigravityLogin, antigravityLogoutSucceeded, googleAccountChooser } from './antigravityLogin';
 
-import { antigravityGuestCommand } from '@pkg/agent/languagemodels/antigravityCliConfig';
+import { acquireAntigravityProfileChange, antigravityGuestCommand } from '@pkg/agent/languagemodels/antigravityCliConfig';
+import { rotateAntigravityProfile } from '@pkg/agent/languagemodels/antigravityProfile';
 import { alibabaBaseUrl, kimiBaseUrl } from '@pkg/agent/languagemodels/providerEndpoints';
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { getOAuthService } from '@pkg/agent/services/OAuthService';
@@ -351,16 +352,43 @@ function registerAntigravityLogin(): void {
     await getModelProviderService().notifyProviderConnectionChanged();
   };
 
+  ipcMain.handle('antigravity-login:disconnect', async(event) => {
+    assertFirstRunOrMainSender(event);
+    const unlock = acquireAntigravityProfileChange();
+    try {
+      await rotateAntigravityProfile();
+      const { runCommand } = await import('@pkg/agent/tools/util/CommandRunner');
+      const result = await runCommand(antigravityGuestCommand('acp', '--sandbox'), [], {
+        runInGuest: true,
+        timeoutMs: 15_000,
+        maxOutputChars: 8_000,
+        stdin: `${ JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'logout', params: {} }) }\n`,
+      });
+      if (result.exitCode !== 0 || !antigravityLogoutSucceeded(result.stdout)) {
+        throw new Error('Antigravity could not disconnect the Google account. Try again.');
+      }
+      const stillConnected = await status();
+      await connected();
+      if (stillConnected) throw new Error('Antigravity still reports a Google connection. Try disconnecting again.');
+    } finally {
+      unlock();
+    }
+  });
+
   ipcMain.handle('antigravity-login:start', async(event) => {
     assertFirstRunOrMainSender(event);
     if (active) throw new Error('An Antigravity sign-in is already in progress.');
+    const unlock = acquireAntigravityProfileChange();
     const owner = event.sender;
     const session: LoginSession = {
       owner,
       release: () => {
         owner.removeListener('destroyed', session.release);
         session.login?.cancel();
-        if (active === session) active = undefined;
+        if (active === session) {
+          active = undefined;
+          unlock();
+        }
       },
     };
     active = session;
@@ -380,6 +408,8 @@ function registerAntigravityLogin(): void {
         import('node-pty'), import('@pkg/utils/paths'), import('@pkg/backend/sullaRuntime/artifacts'),
       ]);
       if (active !== session) throw new Error('Antigravity sign-in was canceled.');
+      await rotateAntigravityProfile();
+      if (active !== session) throw new Error('Antigravity sign-in was canceled.');
       const terminal = spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', antigravityGuestCommand('acp', '--login')], {
         name: 'xterm-256color',
         cols: 2048,
@@ -397,7 +427,7 @@ function registerAntigravityLogin(): void {
         throw new Error('Antigravity could not start Google sign-in. Try connecting again.');
       }
       if (active !== session) throw new Error('Antigravity sign-in was canceled.');
-      await shell.openExternal(url);
+      await shell.openExternal(googleAccountChooser(url));
       awaitingCode = true;
       login.waitForExit().then(session.release);
       return { connected: false };
