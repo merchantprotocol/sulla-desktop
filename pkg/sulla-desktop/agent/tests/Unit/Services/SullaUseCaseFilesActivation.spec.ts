@@ -16,9 +16,9 @@ const f = vi.hoisted(() => ({
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), info: vi.fn(), debug: vi.fn() } } }));
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
-  queryOne: vi.fn(async(sql: string) => sql.includes('initial_export_completed_at')
+  queryOne: vi.fn(async(sql: string, params: any[] = []) => sql.includes('initial_export_completed_at')
     ? { initial_export_completed_at: 'done' }
-    : (await db.query(sql, ['grok-pr-reviewer'])).rows[0]),
+    : (await db.query(sql, params)).rows[0]),
   query: vi.fn(async() => []),
   getClient: vi.fn(async() => ({
     query: async(sql: string) => {
