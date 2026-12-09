@@ -8,7 +8,9 @@ const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
   createView: viewManager.createView,
   destroyView: viewManager.destroyView,
-  getWebContents: () => null,
+  getWebContents: (assetId: string) => assetId === 'caller-own-login'
+    ? { getURL: () => 'https://login.example.test/' }
+    : null,
   wakeView: vi.fn(),
 }) } }));
 vi.mock('@pkg/main/startup/VaultTransferIpc', () => ({ WebsiteLoginAutofillHandler: class {} }));

@@ -8,6 +8,8 @@ import { TextDecoder } from 'node:util';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { SyntheticLoginFillWorld } from '../../Support/Vault/SyntheticLoginFillWorld';
+
 const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn(), createItem: vi.fn(), issueLocalBrokerContext: vi.fn() }));
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(), wakeView: vi.fn(), getWebContents: vi.fn() }));
@@ -272,41 +274,14 @@ class SyntheticAgentWebsiteStore {
   };
 }
 
-/** A login form reachable only through the DOM, as seen from a Chromium isolated world. */
-class SyntheticIsolatedLoginForm {
-  constructor(private readonly filledFields: { username: string; password: string }, private readonly pageUrl: string) {}
-
-  run(code: string): unknown {
-    const fields = this.filledFields;
-    const form = { querySelectorAll: () => inputs };
-    class SyntheticInput {
-      constructor(readonly type: string, readonly name: string) {}
-      get value(): string { return this.name === 'email' ? fields.username : fields.password; }
-      set value(next: string) { if (this.name === 'email') fields.username = next; else fields.password = next; }
-      getAttribute(): string { return ''; }
-      setAttribute(): void {}
-      closest() { return form; }
-      getClientRects(): unknown[] { return [{}]; }
-      dispatchEvent(): boolean { return true; }
-    }
-    const inputs = [new SyntheticInput('email', 'email'), new SyntheticInput('password', 'password')];
-    const location = new URL(this.pageUrl);
-    return runInNewContext(code, {
-      location: { protocol: location.protocol, hostname: location.hostname, port: location.port },
-      document: form,
-      HTMLInputElement: SyntheticInput,
-      Event: class { constructor(readonly type: string) {} },
-      getComputedStyle: () => ({ visibility: 'visible', display: 'block' }),
-    });
-  }
-}
-
 class SyntheticTabViewManager {
   readonly scripts: string[] = [];
   readonly isolatedScripts: string[] = [];
   readonly filledFields = { username: '', password: '' };
-  private readonly isolatedForm: SyntheticIsolatedLoginForm;
+  private readonly isolatedForm: SyntheticLoginFillWorld;
   private readonly pageWindow: Record<string, any>;
+
+  get submissionCount(): number { return this.isolatedForm.submissionCount; }
 
   constructor(
     private readonly url: string,
@@ -314,7 +289,7 @@ class SyntheticTabViewManager {
     private readonly pageUrlConstructor: typeof URL = URL,
   ) {
     const location = new URL(pageUrl);
-    this.isolatedForm = new SyntheticIsolatedLoginForm(this.filledFields, pageUrl);
+    this.isolatedForm = new SyntheticLoginFillWorld(this.filledFields, pageUrl, location.protocol === 'https:' ? webcrypto : undefined);
     this.pageWindow = {
       // Plain-http pages are not secure contexts and have no crypto.subtle.
       crypto: location.protocol === 'https:' ? webcrypto : {},
@@ -414,7 +389,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
       () => vaultIsUnlocked,
       credentialAccess,
       () => fillBroker,
-    ), access);
+    ), access, undefined, undefined, tabs as any);
   }
 
   fill(agentId: string, input: unknown, metadata: Record<string, string> = graphMetadata(agentId), verifiedAgentId?: string) {
@@ -481,11 +456,11 @@ describe('agent-created website logins', () => {
     const matchingResult = await new TestVaultAutofillWorker(service, matchingTab, matchingBroker).fill(CREATOR_AGENT_ID, {
       assetId: 'synthetic-tab', accountId: ACCOUNT_ID,
     });
-    expect(matchingResult.result).toMatchObject({ filled: true, origin: 'https://login.example.test' });
+    expect(matchingResult.result).toMatchObject({ filled: true, origin: 'http://login.example.test' });
     expect(matchingTab.filledFields).toEqual({ username: USERNAME, password: PASSWORD });
     // Plain-http page: filled from the trusted side through an isolated world, no page scripts.
     expect(matchingTab.scripts).toHaveLength(0);
-    expect(matchingTab.isolatedScripts).toHaveLength(1);
+    expect(matchingTab.isolatedScripts).toHaveLength(2);
 
     // risk: permissions — the Vault access level is the only gate for an agent-created website login.
     const stored = JSON.parse(store.plaintextById.get(store.rows[0].id)!);
@@ -815,7 +790,7 @@ describe('agent logins saved with vault/create_password (A13)', () => {
     const missing = await fillAs(CREATOR_AGENT_ID, service, fill, { assetId: 'synthetic-tab', accountId: 'missing-login' });
     expect(named.result.result).toMatchObject({ filled: true });
     expect(named.tab.filledFields).toEqual({ username: 'human-user', password: 'human-password' });
-    expect(missing.result.result).toMatchObject({ filled: false, reason: 'not_found' });
+    expect(missing.result.result).toMatchObject({ filled: false, reason: 'unavailable' });
 
     const chosen = await fillAs(CREATOR_AGENT_ID, service, fill, { assetId: 'synthetic-tab', origin: 'https://login.example.test' });
     expect(chosen.tab.filledFields).toEqual({ username: USERNAME, password: PASSWORD });
@@ -897,7 +872,7 @@ describe('human-owned website Login items', () => {
   it('lists only safe metadata, supports folders and every valid URI, and fills through the encrypted envelope', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, HUMAN_ITEM_ID, {
-      urls: ['javascript:alert(1)', 'https://QA.EXAMPLE.test:443/path', 'http://second.example.test/login', 'https://QA.EXAMPLE.test/again'],
+      urls: ['javascript:alert(1)', 'https://QA.EXAMPLE.test:443/path', 'https://second.example.test/login', 'https://QA.EXAMPLE.test/again', 'https://*.github.io'],
       folder: 'Imported QA folder',
       policy: policy({ sites: ['qa.example.test', 'second.example.test'] }),
     });
@@ -909,7 +884,7 @@ describe('human-owned website Login items', () => {
     expect(metadata.accounts[0]).toMatchObject({ accountId: handle, label: 'Human QA login', active: false, humanItem: true });
     expect(metadata.accounts[0].properties).toMatchObject({
       website_url: 'https://qa.example.test',
-      website_urls: JSON.stringify(['https://qa.example.test', 'http://second.example.test']),
+      website_urls: JSON.stringify(['https://qa.example.test', 'https://second.example.test', 'https://*.github.io']),
     });
     expect(JSON.stringify(metadata)).not.toContain(HUMAN_USERNAME);
     expect(JSON.stringify(metadata)).not.toContain(HUMAN_PASSWORD);
@@ -917,17 +892,93 @@ describe('human-owned website Login items', () => {
     const listed = await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID);
     expect(listed.responseString).toContain('Human QA login: https://qa.example.test');
     expect(listed.responseString).toContain(`account_id: ${ handle }`);
+    expect(listed.responseString).toContain(`Human QA login: https://second.example.test (account_id: ${ handle })`);
+    expect(listed.responseString).toContain(`Human QA login: https://*.github.io (account_id: ${ handle })`);
+    expect(listed.responseString).not.toContain('wildcard over a public suffix');
     expect(listed.responseString).not.toContain(HUMAN_USERNAME);
     expect(listed.responseString).not.toContain(HUMAN_PASSWORD);
 
-    // One handle per item; its metadata exposes the primary origin, while fill matches any valid URI.
+    // One handle per item; listing and fill use every supported saved origin.
     const secondaryFill = await fillAs(wired, CREATOR_AGENT_ID, 'https://second.example.test/login', handle);
-    expect(secondaryFill.result.result).toMatchObject({ filled: true, origin: 'http://second.example.test' });
+    expect(secondaryFill.result.result).toMatchObject({ filled: true, origin: 'https://second.example.test' });
     expect(secondaryFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
     const primaryFill = await fillAs(wired, CREATOR_AGENT_ID, 'https://qa.example.test/sign-in', handle);
     expect(primaryFill.result.result).toMatchObject({ filled: true, origin: 'https://qa.example.test' });
     expect(primaryFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+  });
+
+  it('fills a wildcard-only human login at the concrete tab origin and refuses a different registrable domain', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const handle = plant(store, HUMAN_ITEM_ID, { urls: ['https://*.ripplecore-synthetic.com'] });
+    const wired = wire(store);
+
+    const allowed = await fillAs(wired, CREATOR_AGENT_ID, 'https://staging.ripplecore-synthetic.com/login', handle);
+    expect(allowed.result.result).toMatchObject({ filled: true, origin: 'https://staging.ripplecore-synthetic.com' });
+    expect(allowed.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+    const refused = await fillAs(wired, CREATOR_AGENT_ID, 'https://staging.evilripplecore-synthetic.com/login', handle);
+    expect(refused.result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(refused.tabs.filledFields).toEqual({ username: '', password: '' });
+
+    const output = JSON.stringify([allowed.result, refused.result]);
+    expect(output).not.toContain(HUMAN_USERNAME);
+    expect(output).not.toContain(HUMAN_PASSWORD);
+  });
+
+  // risk: sign-in — an explicitly saved wildcard over a public-suffix-like host remains usable.
+  it('fills and submits a human Login saved with a public-suffix-like wildcard', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const handle = plant(store, HUMAN_ITEM_ID, { urls: ['https://*.github.io'] });
+    const wired = wire(store);
+
+    const allowed = await fillAs(wired, CREATOR_AGENT_ID, 'https://tenant.github.io/sign-in', handle);
+
+    expect(allowed.result.result).toMatchObject({ filled: true, origin: 'https://tenant.github.io' });
+    expect(allowed.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+    expect(allowed.tabs.submissionCount).toBe(1);
+  });
+
+  // RR-02: a caller-supplied origin pins the destination; a sibling the same wildcard allows is not a substitute.
+  it('refuses when the supplied origin is a different sibling than the tab, before any vault work', async() => {
+    const store = new SyntheticAgentWebsiteStore();
+    const handle = plant(store, HUMAN_ITEM_ID, { urls: ['https://*.ripplecore-synthetic.com'] });
+    const wired = wire(store);
+    const tabs = new SyntheticTabViewManager('https://staging.ripplecore-synthetic.com/login');
+    const broker = new SyntheticWebsiteLoginFillBroker(wired.fill);
+    const worker = new TestVaultAutofillWorker(wired.service, tabs, broker, true);
+
+    const result = await worker.fill(CREATOR_AGENT_ID, {
+      assetId: 'synthetic-tab', origin: 'https://admin.ripplecore-synthetic.com', account_id: handle,
+    });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+  });
+
+  // R3-03: a blank or whitespace-only origin is a (failed) pin, not "use the tab".
+  // R4-02: an explicit null origin survives input parsing as a pin; omission still defaults to the tab.
+  it('keeps an explicit null origin as a pin through the public input parser', () => {
+    const worker = new TestVaultAutofillWorker(wire(new SyntheticAgentWebsiteStore()).service, new SyntheticTabViewManager('https://x.ripplecore-synthetic.com/'), undefined as any, true);
+    const parse = (raw: unknown) => (worker as any).parseInput(raw) as Record<string, unknown>;
+
+    expect(parse({ assetId: 'synthetic-tab', origin: null })).toMatchObject({ origin: '' });
+    expect(parse(JSON.stringify({ assetId: 'synthetic-tab', origin: null }))).toMatchObject({ origin: '' });
+    expect(parse({ input: { assetId: 'synthetic-tab', origin: null } })).toMatchObject({ origin: '' });
+    expect(parse({ assetId: 'synthetic-tab' })).not.toHaveProperty('origin');
+    expect(parse({ assetId: 'synthetic-tab', origin: 'https://x.ripplecore-synthetic.com' }).origin).not.toBe('');
+  });
+
+  it.each(['', '   '])('refuses a supplied blank origin %j instead of defaulting to the tab', async(origin) => {
+    const store = new SyntheticAgentWebsiteStore();
+    const handle = plant(store, HUMAN_ITEM_ID, { urls: ['https://*.ripplecore-synthetic.com'] });
+    const wired = wire(store);
+    const tabs = new SyntheticTabViewManager('https://staging.ripplecore-synthetic.com/login');
+    const worker = new TestVaultAutofillWorker(wired.service, tabs, new SyntheticWebsiteLoginFillBroker(wired.fill), true);
+
+    const result = await worker.fill(CREATOR_AGENT_ID, { assetId: 'synthetic-tab', origin, account_id: handle });
+
+    expect(result.result).toMatchObject({ filled: false, reason: 'origin_mismatch' });
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
   });
 
   it('uses only top-level fields and saved URIs for a standalone human login (R6-01, R5-03)', async() => {

@@ -5,6 +5,7 @@
 
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { WebsiteLoginAutofillHandler } from '@pkg/main/startup/VaultTransferIpc';
+import type { WebsiteLoginAutofillResult } from '@pkg/main/startup/VaultTransferIpc';
 
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
@@ -73,6 +74,27 @@ export class VaultAutofillWorker extends BaseTool {
     ));
   }
 
+  protected parseInput(raw: unknown): Record<string, unknown> {
+    const source = this.sourceInput(raw);
+    const parsed = super.parseInput(source ?? raw);
+    return source?.origin === null ? { ...parsed, origin: '' } : parsed;
+  }
+
+  private sourceInput(raw: unknown): Record<string, unknown> | null {
+    let source: unknown = raw;
+    if (typeof source === 'string') {
+      try { source = JSON.parse(source) as unknown } catch { return null }
+    }
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+    const record = source as Record<string, unknown>;
+    const nested = record.input;
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const nestedRecord = nested as Record<string, unknown>;
+      if (record.assetId === undefined && typeof nestedRecord.assetId === 'string') return nestedRecord;
+    }
+    return record;
+  }
+
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const assetId = typeof input?.assetId === 'string' ? input.assetId.trim() : '';
     if (!assetId) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'invalid_request');
@@ -87,15 +109,16 @@ export class VaultAutofillWorker extends BaseTool {
         ? input.account_id.trim()
         : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
       if (!target && explicitAccountId && reason !== 'origin_mismatch' && reason !== 'incomplete') {
+        const humanItem = this.websiteLoginMetadata.isHumanItemAccountId(explicitAccountId);
         const tabUrl = this.tabViewManager.getWebContents(assetId)?.getURL();
         const suppliedSite = typeof input?.origin === 'string' && input.origin.trim() ? input.origin.trim() : undefined;
         const origin = this.websiteLoginMetadata.originFrom(suppliedSite ?? tabUrl);
         if (origin) {
           target = {
             accountId: explicitAccountId,
-            humanItem: this.websiteLoginMetadata.isHumanItemAccountId(explicitAccountId),
+            humanItem,
             fullAccess: false,
-            accountName: 'Saved login',
+            accountName: humanItem ? explicitAccountId : 'Website login',
             origin,
             displayNameCandidate: '',
           };
@@ -118,7 +141,7 @@ export class VaultAutofillWorker extends BaseTool {
         ? target.accountName
         : result.accountNameSafe ? target.accountName : 'Website login';
       const fillReason = result.reason ?? (result.allowed ? undefined : 'policy_denied');
-      return this.response(result.filled, accountName, target.origin, fillReason);
+      return this.response(result.filled, accountName, target.origin, fillReason, result);
     } catch {
       return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', 'unavailable');
     }
@@ -128,12 +151,17 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedAccountId = typeof input?.account_id === 'string'
       ? input.account_id.trim()
       : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
-    const suppliedSite = typeof input?.origin === 'string' && input.origin.trim()
-      ? input.origin.trim()
+    const hasSuppliedOrigin = Object.hasOwn(input ?? {}, 'origin') && input.origin !== undefined;
+    const suppliedSite = hasSuppliedOrigin
+      ? typeof input.origin === 'string' ? input.origin.trim() : ''
       : undefined;
-    const tabUrl = suppliedSite ? undefined : this.tabViewManager.getWebContents(tabId)?.getURL();
-    const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
-    if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
+    const tabUrl = this.tabViewManager.getWebContents(tabId)?.getURL();
+    const tabOrigin = this.websiteLoginMetadata.originFrom(tabUrl);
+    const suppliedOrigin = suppliedSite === undefined ? null : this.websiteLoginMetadata.originFrom(suppliedSite);
+    if (suppliedSite !== undefined && (!suppliedOrigin || (tabOrigin && suppliedOrigin !== tabOrigin))) {
+      return { target: null, reason: 'origin_mismatch' };
+    }
+    const requestedSite = suppliedSite ?? tabOrigin;
 
     const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
     let missingUrl = false;
@@ -192,7 +220,7 @@ export class VaultAutofillWorker extends BaseTool {
       }
       const origin = humanLogin && humanFullAccess
         ? matchingSite
-        : this.websiteLoginMetadata.originFrom(matchingSite);
+        : this.websiteLoginMetadata.originFrom(requestedSite ?? matchingSite);
       if (!origin) {
         missingUrl = true;
         continue;
@@ -250,12 +278,29 @@ export class VaultAutofillWorker extends BaseTool {
     accountName: string,
     origin: string,
     reason?: string,
+    details: Partial<WebsiteLoginAutofillResult> = {},
   ): VaultAutofillToolResponse {
-    const result = { filled, accountName, origin };
+    const fields = details.fields ?? { username: filled, password: filled };
+    const result = {
+      filled,
+      accountName,
+      origin,
+      fields,
+      authenticated: details.authenticated ?? false,
+      outcome: details.outcome ?? 'unknown',
+      outcome_reason: details.outcome_reason ?? 'none',
+      visible_error: details.visible_error ?? '',
+      ...(details.new_origin ? { new_origin: details.new_origin } : {}),
+      ...(details.siteMatchFailureReason ? { siteMatchFailureReason: details.siteMatchFailureReason } : {}),
+      ...(details.itemId ? { itemId: details.itemId } : {}),
+    };
     const prefix = reason === 'policy_denied' ? 'not allowed; ' : '';
+    const nextStep = filled
+      ? ' Autofill submitted the login form. Call vault/login_outcome with this assetId to read the outcome and any visible page error. If the outcome is unknown, wait and check again.'
+      : '';
     return {
       successBoolean: filled,
-      responseString: `${ prefix }filled=${ filled }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }`,
+      responseString: `${ prefix }filled=${ filled }; fields=${ JSON.stringify(fields) }; authenticated=${ result.authenticated }; outcome=${ result.outcome }; outcome_reason=${ result.outcome_reason }; accountName=${ JSON.stringify(accountName) }; origin=${ origin }${ reason ? `; reason=${ reason }` : '' }${ result.visible_error ? `; visible_error=${ JSON.stringify(result.visible_error) }` : '' }${ nextStep }`,
       result: reason ? { ...result, reason } : result,
       // Callers (ToolExecutor, the relay tunnel) show error text first; the structured result is not readable there.
       ...(filled ? {} : { error: this.refusalText.messageFor(reason ?? 'fill_failed', origin) }),
