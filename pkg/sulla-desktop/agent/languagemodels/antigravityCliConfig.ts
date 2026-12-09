@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import { SULLA_DESKTOP_CHANNEL_ID } from '../services/ChatAgentRouting';
+
 export const ANTIGRAVITY_MODEL = {
   id:          'antigravity',
   name:        'Auto (Antigravity default)',
@@ -15,4 +17,15 @@ export const ANTIGRAVITY_COMMAND = ['env', '-u', 'GEMINI_API_KEY', '-u', 'GOOGLE
 
 export function antigravityGuestCommand(...args: string[]): string {
   return [...ANTIGRAVITY_COMMAND, ...args].map(arg => `'${ arg.replaceAll("'", "'\\''") }'`).join(' ');
+}
+
+export function isDesktopAntigravityThread(metadata: {
+  wsChannel?: string;
+  desktopChatVisible?: unknown;
+  isSubAgent?: unknown;
+  delegatedJobId?: unknown;
+  relayed?: unknown;
+}): boolean {
+  return metadata.wsChannel === SULLA_DESKTOP_CHANNEL_ID && metadata.desktopChatVisible === true &&
+    !metadata.isSubAgent && !metadata.delegatedJobId && !metadata.relayed;
 }

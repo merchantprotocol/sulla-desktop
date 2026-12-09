@@ -20,6 +20,7 @@ import type { PoolClient } from 'pg';
 
 export interface ModelCandidate { provider: string; model: string; effort?: string }
 export type EditableState = EditableRoutingState;
+export type ModelRouteTarget = 'agents' | 'subconscious' | 'desktop';
 
 export class InheritedModelUnavailableError extends Error {
   constructor(readonly candidate: ModelCandidate, readonly reason: 'disconnected' | 'blocked' | 'model-unavailable' | 'effort-unavailable') {
@@ -537,7 +538,7 @@ export class ModelRouter {
     return [...candidates.filter(row => !this.backedOff(row.provider)), ...candidates.filter(row => this.backedOff(row.provider))];
   }
 
-  async resolve(target: 'agents'|'subconscious', choice: AgentModelChoice = { mode: 'list' }, previewState?: EditableState): Promise<ModelCandidate[]> {
+  async resolve(target: ModelRouteTarget, choice: AgentModelChoice = { mode: 'list' }, previewState?: EditableState): Promise<ModelCandidate[]> {
     const state = previewState ?? await this.getEditableState();
     const live = await this.liveProviders();
     const pinned = choice.mode === 'pin'
@@ -563,6 +564,9 @@ export class ModelRouter {
     // Rules pick from the live lists; never-use models are skipped everywhere except an explicit pin above.
     const liveModels = new Map([...live].map(([id, p]) => [id, p.models] as const));
     const classes = applyRules(state.classes, liveModels, state.neverUse).classes;
+    if (target !== 'desktop') {
+      for (const role of MODEL_CLASSES) classes[role] = classes[role].filter(item => item.provider !== 'antigravity');
+    }
     // A list row uses its provider's first model in the row's own class. If that class has no model for the
     // provider the row is skipped: it never silently changes class. Only an agent that asks for a class
     // directly walks the class fallback chain (approved mockup, Projects/sulla-desktop/mockups/model-routing).
@@ -574,7 +578,6 @@ export class ModelRouter {
     if (!previewState) await this.loadHealth();
     const now = Date.now(); const healthy: ModelCandidate[] = []; const backedOff: ModelCandidate[] = []; const skipped: string[] = [];
     for (let item of source) {
-      if (item.provider === 'antigravity') continue;
       const provider = live.get(item.provider);
       // Discovery is advisory; unknown status still enters authenticated execution.
       if (!provider?.connected && !provider?.connectionUnknown) continue;

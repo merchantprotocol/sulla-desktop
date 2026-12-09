@@ -4,10 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext } from './CliAgentService';
-import { ANTIGRAVITY_COMMAND, ANTIGRAVITY_MODEL } from './antigravityCliConfig';
+import { ANTIGRAVITY_COMMAND, ANTIGRAVITY_MODEL, isDesktopAntigravityThread } from './antigravityCliConfig';
 import { InfrastructureFailure } from './providerRecovery';
 import { agentContainerRuntimeRegistry } from '../services/AgentContainerRuntimeRegistry';
-import { SULLA_DESKTOP_CHANNEL_ID } from '../services/ChatAgentRouting';
 
 import type { ChatMessage, StreamCallbacks } from './BaseLanguageModel';
 
@@ -79,8 +78,7 @@ export class AntigravityService extends CliAgentService {
 
   override async chatStream(messages: ChatMessage[], callbacks: StreamCallbacks, options: Parameters<CliAgentService['chatStream']>[2] = {}) {
     const metadata = options.state?.metadata;
-    if (!metadata?.threadId || metadata.wsChannel !== SULLA_DESKTOP_CHANNEL_ID || metadata.desktopChatVisible !== true ||
-        metadata.isSubAgent || metadata.delegatedJobId || metadata.relayed ||
+    if (!metadata?.threadId || !isDesktopAntigravityThread(metadata) ||
         !agentContainerRuntimeRegistry.ownsCurrentDesktopChat(metadata.threadId)) {
       throw new InfrastructureFailure('Google Antigravity is available in Sulla Desktop chat.');
     }

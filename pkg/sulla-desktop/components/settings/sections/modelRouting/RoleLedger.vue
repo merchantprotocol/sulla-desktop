@@ -228,6 +228,7 @@ function sourceText(c: ModelClass, i: number): string {
           type="button"
           class="ld-ghost"
           :aria-expanded="open === `add:${c}`"
+          :aria-label="`Add provider to ${CLASS_LABELS[c]}`"
           @click="toggle(`add:${c}`)"
         >
           {{ open === `add:${c}` ? 'Hide' : 'Add provider' }}
