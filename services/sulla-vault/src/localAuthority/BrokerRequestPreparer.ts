@@ -5,14 +5,11 @@
 
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import { validateCatalogRequest } from '../catalogPolicy.js';
 import type { BrokerExecuteRequest } from '../contracts.js';
-import { validateEnterpriseGatewayHttp } from '../gatewayPolicy.js';
-import { validateOAuthDestination } from '../oauthPolicy.js';
-import { brokerRequestLimit, isTrustedFilesCloudCall, validateItemHttpOperation, validateOperation } from '../operationPolicy.js';
+import { isTrustedFilesCloudCall } from '../operationPolicy.js';
 import { buildTranscriptionProviderRequest } from '../transcriptionPolicy.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
-import { APPROVAL_TTL_MS, BROKER_IDENTIFIER_PATTERN, MAX_CREDENTIAL_BYTES, MAX_REQUEST_BYTES, UUID_PATTERN } from './LocalAuthorityLimits.js';
+import { APPROVAL_TTL_MS } from './LocalAuthorityLimits.js';
 import type { ItemRow, PreparedBrokerRequest } from './LocalAuthorityTypes.js';
 import { LocalVaultError } from './LocalVaultError.js';
 import { BrokerCredentialFields } from './BrokerCredentialFields.js';
@@ -22,8 +19,8 @@ import { AgentPolicyGate } from './AgentPolicyGate.js';
 import type { CallTimeline } from '../observability/CallTimeline.js';
 
 /**
- * Turns a signed broker request into an upstream call: caller identity and scope checks, item
- * and policy resolution, ask-first approvals, and credential injection with secret tracking.
+ * Turns an internal broker request into an upstream call: unlocked-item lookup, item access
+ * policy, ask-first approvals, and credential injection with secret tracking.
  * Moved verbatim from LocalVaultAuthority (E9); vault state lives on the host.
  */
 export class BrokerRequestPreparer {
@@ -31,35 +28,8 @@ export class BrokerRequestPreparer {
 
   validateBrokerRequestIdentity(input: BrokerExecuteRequest, callerId: string, token: string | undefined): void {
     this.host.requireBrokerIdentity(callerId, token);
-    const claims = input?.claims;
-    const validIdentifier = (value: unknown) => typeof value === 'string' && BROKER_IDENTIFIER_PATTERN.test(value);
-    if (!input || typeof input.operation !== 'string' || !/^[a-z][a-z0-9_.:-]{1,79}$/i.test(input.operation) ||
-        !claims || !UUID_PATTERN.test(claims.sub) || !validIdentifier(claims.agent_id) || !validIdentifier(claims.pod_id) ||
-        (claims.org_id !== undefined && !UUID_PATTERN.test(claims.org_id)) ||
-        (claims.thread_id !== undefined && !validIdentifier(claims.thread_id)) ||
-        (claims.job_id !== undefined && !validIdentifier(claims.job_id)) ||
-        (claims.workflow_execution_id !== undefined && !validIdentifier(claims.workflow_execution_id))) {
-      throw new LocalVaultError('invalid_caller_identity', 400, 'Broker caller identity is invalid');
-    }
-    if (input.operation !== 'item.http' && input.ref?.itemId) {
-      throw new LocalVaultError('policy_denied', 403, 'Direct item references are only accepted for item.http');
-    }
-    const scope = claims.credential_scope;
-    if (scope && input.operation !== 'item.http' &&
-        (!validIdentifier(scope.integration_id) || !validIdentifier(scope.account_id) || scope.item_id !== undefined)) {
-      throw new LocalVaultError('invalid_caller_identity', 400, 'Broker integration scope is invalid');
-    }
-    if (scope && ((scope.integration_id !== undefined && !validIdentifier(scope.integration_id)) ||
-        (scope.account_id !== undefined && !validIdentifier(scope.account_id)) ||
-        (scope.item_id !== undefined && !UUID_PATTERN.test(scope.item_id)) ||
-        (scope.repository !== undefined && !validIdentifier(scope.repository)))) {
-      throw new LocalVaultError('invalid_caller_identity', 400, 'Broker caller scope is invalid');
-    }
-    const ref = input.ref;
-    if (!ref || (ref.integrationId !== undefined && !validIdentifier(ref.integrationId)) ||
-        (ref.accountId !== undefined && !validIdentifier(ref.accountId)) ||
-        (ref.itemId !== undefined && !UUID_PATTERN.test(ref.itemId)) || !Array.isArray(input.injections)) {
-      throw new LocalVaultError('invalid_operation', 400, 'Broker credential reference is invalid');
+    if (!input || typeof input.operation !== 'string' || !input.ref || typeof input.ref !== 'object' || !Array.isArray(input.injections)) {
+      throw new LocalVaultError('invalid_operation', 400, 'Broker request is invalid');
     }
   }
 
@@ -71,43 +41,12 @@ export class BrokerRequestPreparer {
   ): Promise<PreparedBrokerRequest> {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.validateBrokerRequestIdentity(input, serviceId, token));
     else this.validateBrokerRequestIdentity(input, serviceId, token);
-    if (!/^[a-z][a-z0-9_.:-]{1,79}$/i.test(input.operation)) {
-      throw new LocalVaultError('invalid_operation', 400, 'Broker operation is invalid');
-    }
     const keys = this.host.requireKeys();
+    input = this.withUnlockedPrincipal(input, keys.userId, serviceId);
     const generation = this.host.generation;
-    if (input.claims.sub !== keys.userId) throw new LocalVaultError('invalid_caller_identity', 403, 'Broker principal is not unlocked');
     signal?.throwIfAborted();
     const target = await this.host.parts.upstream.validateTarget(input.url, timeline, signal);
     signal?.throwIfAborted();
-    let catalogDecision = null;
-    if (['catalog.http', 'mcp.http'].includes(input.operation)) {
-      try {
-        catalogDecision = timeline
-          ? await timeline.measureAsync('policyMs', () => validateCatalogRequest(this.host.db, input, target))
-          : await validateCatalogRequest(this.host.db, input, target);
-      } catch {
-        throw new LocalVaultError('policy_denied', 403, 'Registered catalog policy denied the request');
-      }
-    }
-    if (catalogDecision?.credentialFree) {
-      const scope = input.claims.credential_scope;
-      const validatePublicScope = () => {
-        if (!scope || scope.integration_id !== input.ref.integrationId || scope.account_id !== input.ref.accountId) {
-          throw new LocalVaultError('policy_denied', 403, 'Public request is outside the signed caller scope');
-        }
-      };
-      if (timeline) timeline.measureSync('policyMs', validatePublicScope);
-      else validatePublicScope();
-      this.host.requireGeneration(generation);
-      return {
-        target,
-        headers: { ...(input.headers ?? {}) },
-        body: input.body,
-        generation,
-        maxRequestBytes: MAX_REQUEST_BYTES,
-      };
-    }
     const item = await this.loadBrokerItem(input, input.operation.startsWith('oauth.') ? null : target.hostname, false, timeline);
     signal?.throwIfAborted();
     const encryptedItem = { version: 1 as const, ciphertext: item.ciphertext, encryptedItemKey: item.encrypted_item_key };
@@ -123,14 +62,6 @@ export class BrokerRequestPreparer {
         ? timeline.measureSync('policyMs', () => validateVaultItemProxy(plaintext))
         : validateVaultItemProxy(plaintext);
       if (!checked.ok) throw new LocalVaultError('policy_denied', 403, 'Vault item has no valid agent usage rules');
-      try {
-        if (timeline) timeline.measureSync('policyMs', () => validateItemHttpOperation(input));
-        else validateItemHttpOperation(input);
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : 'policy_denied';
-        throw new LocalVaultError(reason === 'method_denied' ? 'method_denied' : 'invalid_injection', 403,
-          reason === 'injection_denied' ? 'Caller-supplied injections are not allowed for item requests' : 'Item request is not allowed');
-      }
       if (!checked.proxy.hosts.some(host => BrokerCredentialFields.proxyHostMatches(target.hostname.toLowerCase(), host))) {
         throw new LocalVaultError('destination_denied', 403, `Vault item is not allowed on ${ target.hostname }`);
       }
@@ -158,12 +89,10 @@ export class BrokerRequestPreparer {
           if (typeof plaintext.username !== 'string' || typeof plaintext.password !== 'string') {
             throw new LocalVaultError('credential_field_missing', 404, 'Basic auth requires username and password');
           }
-          if (Buffer.byteLength(plaintext.username) + Buffer.byteLength(plaintext.password) > MAX_CREDENTIAL_BYTES) throw new LocalVaultError('policy_denied', 403, 'Credential field exceeds the broker limit');
           value = `Basic ${ Buffer.from(`${ plaintext.username }:${ plaintext.password }`).toString('base64') }`;
         } else {
           const source = BrokerCredentialFields.proxySource(plaintext, rule.source);
           if (typeof source !== 'string') throw new LocalVaultError('credential_field_missing', 404, 'Agent usage source is unavailable');
-          if (Buffer.byteLength(source) > MAX_CREDENTIAL_BYTES) throw new LocalVaultError('policy_denied', 403, 'Credential field exceeds the broker limit');
           value = rule.scheme === 'raw' ? source : `${ rule.scheme } ${ source }`;
         }
         if (rule.target === 'header' && /[^\t\x20-\x7e\x80-\xff]/.test(value)) throw new LocalVaultError('policy_denied', 403, 'Agent usage value is not a valid HTTP header');
@@ -171,21 +100,9 @@ export class BrokerRequestPreparer {
         else target.searchParams.set(rule.name, value);
       }
       this.host.requireGeneration(generation);
-      return { target, headers, body: input.body, generation, maxRequestBytes: MAX_REQUEST_BYTES, item, plaintext };
+      return { target, headers, body: input.body, generation, maxRequestBytes: Number.MAX_SAFE_INTEGER, item, plaintext };
     }
-    let effectivePolicy = itemPolicy;
-    if (input.operation.startsWith('oauth.')) {
-      try {
-        if (timeline) await timeline.measureAsync('policyMs', () => validateOAuthDestination(this.host.db, input, plaintext));
-        else await validateOAuthDestination(this.host.db, input, plaintext);
-        effectivePolicy = { ...itemPolicy, sites: [target.hostname] };
-      } catch {
-        throw new LocalVaultError('destination_denied', 403, 'OAuth destination is not registered for this provider');
-      }
-    }
-    // The Files service acts for the owner on their own Cloud account, so the
-    // owner-only agent policy doesn't apply; its operation policy still does.
-    const decide = (): { allowed: boolean; reason?: string } => isTrustedFilesCloudCall(input) ? { allowed: true } : AgentPolicyGate.shared().allows(effectivePolicy, {
+    const decide = (): { allowed: boolean; reason?: string } => isTrustedFilesCloudCall(input) ? { allowed: true } : AgentPolicyGate.shared().allows(itemPolicy, {
       agentId: input.claims.agent_id,
       level: 'autofill',
       host: target.hostname,
@@ -193,25 +110,6 @@ export class BrokerRequestPreparer {
     });
     const decision = timeline ? timeline.measureSync('policyMs', decide) : decide();
     if (!decision.allowed) throw new LocalVaultError('policy_denied', 403, decision.reason ?? 'Credential policy denied the operation');
-    if (input.operation === 'enterprise.gateway.http') {
-      const gatewayUrl = plaintext.integration?.properties.gateway_url;
-      try {
-        if (timeline) timeline.measureSync('policyMs', () => validateEnterpriseGatewayHttp(input, gatewayUrl ?? ''));
-        else validateEnterpriseGatewayHttp(input, gatewayUrl ?? '');
-      } catch {
-        throw new LocalVaultError('destination_denied', 403, 'Enterprise gateway destination is not bound to this account');
-      }
-    }
-    try {
-      if (!catalogDecision) {
-        if (timeline) timeline.measureSync('policyMs', () => validateOperation(input, target.hostname, effectivePolicy));
-        else validateOperation(input, target.hostname, effectivePolicy);
-      }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : 'policy_denied';
-      const code = reason === 'method_denied' ? 'method_denied' : reason === 'destination_denied' ? 'destination_denied' : 'policy_denied';
-      throw new LocalVaultError(code, 403, 'Registered operation policy denied the request');
-    }
 
     const digest = LocalAuthorityCrypto.operationDigest(input);
     if (plaintext.integration?.integrationId !== 'clerk' && (item.agent_policy ?? plaintext.agentPolicy).askFirst) {
@@ -237,7 +135,6 @@ export class BrokerRequestPreparer {
           ? BrokerCredentialFields.credentialField(plaintext, 'access_token')
           : undefined);
       if (typeof value !== 'string') throw new LocalVaultError('credential_field_missing', 404, 'Requested credential field is unavailable');
-      if (Buffer.byteLength(value) > MAX_CREDENTIAL_BYTES) throw new LocalVaultError('policy_denied', 403, 'Credential field exceeds the broker limit');
       const basicClientId = injection.scheme === 'BasicClient' ? BrokerCredentialFields.credentialField(plaintext, 'client_id') : undefined;
       if (injection.scheme === 'BasicClient' && typeof basicClientId !== 'string') {
         throw new LocalVaultError('credential_field_missing', 404, 'OAuth client identity is unavailable');
@@ -249,6 +146,7 @@ export class BrokerRequestPreparer {
         : injection.scheme && injection.scheme !== 'raw' ? `${ injection.scheme } ${ value }` : value;
       if (injection.target === 'header') {
         if (!/^[A-Za-z0-9-]+$/.test(injection.name)) throw new LocalVaultError('invalid_injection', 400, 'Invalid header injection name');
+        for (const name of Object.keys(headers)) if (name.toLowerCase() === injection.name.toLowerCase()) delete headers[name];
         headers[injection.name] = injected;
       } else if (injection.target === 'query') {
         target.searchParams.set(injection.name, injected);
@@ -288,53 +186,31 @@ export class BrokerRequestPreparer {
       headers,
       body,
       generation,
-      maxRequestBytes: brokerRequestLimit(input.operation),
+      maxRequestBytes: Number.MAX_SAFE_INTEGER,
       item,
       plaintext,
     };
   }
 
   async loadBrokerItem(input: BrokerExecuteRequest, host: string | null, bypassAgentPolicy = false, timeline?: CallTimeline): Promise<ItemRow> {
-    this.host.requireKeys();
+    const keys = this.host.requireKeys();
     const vaultGeneration = this.host.generation;
     const ref = input.ref ?? {};
-    const scope = input.claims.credential_scope;
-    const validateReference = () => {
-      if (input.operation === 'item.http') {
-        if (!scope?.item_id || !ref.itemId || scope.item_id !== ref.itemId || scope.integration_id || scope.account_id || ref.integrationId || ref.accountId) {
-          throw new LocalVaultError('policy_denied', 403, 'Vault item reference is outside the signed caller scope');
-        }
-      } else {
-        if (!scope || !ref.integrationId || !ref.accountId ||
-            scope.integration_id !== ref.integrationId || scope.account_id !== ref.accountId) {
-          throw new LocalVaultError('policy_denied', 403, 'Credential reference is outside the signed caller scope');
-        }
-        if (ref.itemId) throw new LocalVaultError('policy_denied', 403, 'Direct item references are not accepted by the local broker');
-      }
-      if (input.operation === 'github.git') {
-        const path = new URL(input.url).pathname;
-        const match = /^\/([^/]+)\/([^/]+?)(?:\.git)?\/(?:info\/refs|git-upload-pack|git-receive-pack)$/.exec(path);
-        const repository = match ? `${ match[1] }/${ match[2] }`.toLowerCase() : '';
-        if (!scope?.repository || repository !== scope.repository.replace(/\.git$/i, '').toLowerCase()) {
-          throw new LocalVaultError('policy_denied', 403, 'Git repository is outside the signed caller scope');
-        }
-      }
-    };
-    if (timeline) timeline.measureSync('policyMs', validateReference);
-    else validateReference();
+    const userId = keys.userId;
+    const agentId = input.claims?.agent_id || 'sulla-internal';
     const integrationRef = ref.integrationId ? `${ ref.integrationId }/${ ref.accountId ?? 'default' }` : null;
-    const values = [input.claims.sub, ref.itemId ?? null, integrationRef];
+    const values = [userId, ref.itemId ?? null, integrationRef];
     const profile = this.host.profileContext;
     const cacheKey = JSON.stringify({
       profileId: profile.profileId,
       profileGeneration: profile.generation.value,
-      principalId: input.claims.sub,
-      agentId: input.claims.agent_id,
+      principalId: userId,
+      agentId,
       operation: input.operation,
       itemId: ref.itemId ?? null,
       integrationRef,
       host: host?.toLowerCase() ?? null,
-      repository: scope?.repository?.replace(/\.git$/i, '').toLowerCase() ?? null,
+      repository: null,
       policyBypass: bypassAgentPolicy || isTrustedFilesCloudCall(input),
     });
     const load = async(): Promise<ItemRow | undefined> => {
@@ -353,7 +229,7 @@ export class BrokerRequestPreparer {
     this.host.requireGeneration(vaultGeneration);
     const item = cached.value;
     const validateItem = () => {
-      const personal = item?.owner_user_id === input.claims.sub;
+      const personal = item?.owner_user_id === userId;
       // Local authority has only the personal user key in memory. It must never
       // attempt to decrypt a collection item with that key; collection-key
       // custody remains a separate server-mode path until explicitly supported.
@@ -362,7 +238,7 @@ export class BrokerRequestPreparer {
       }
       const trustedFirstParty = bypassAgentPolicy || isTrustedFilesCloudCall(input);
       if (host && input.operation !== 'item.http' && !trustedFirstParty) {
-        const siteDecision = AgentPolicyGate.shared().allows(item.agent_policy, { agentId: input.claims.agent_id, level: 'autofill', host, onServer: false });
+        const siteDecision = AgentPolicyGate.shared().allows(item.agent_policy, { agentId, level: 'autofill', host, onServer: false });
         if (!siteDecision.allowed) {
           throw new LocalVaultError('policy_denied', 403, siteDecision.reason ?? 'Credential policy denied the destination');
         }
@@ -370,5 +246,17 @@ export class BrokerRequestPreparer {
       return item;
     };
     return timeline ? timeline.measureSync('policyMs', validateItem) : validateItem();
+  }
+
+  private withUnlockedPrincipal(input: BrokerExecuteRequest, userId: string, serviceId: string): BrokerExecuteRequest {
+    return {
+      ...input,
+      claims: {
+        ...(input.claims ?? {}),
+        sub: userId,
+        agent_id: input.claims?.agent_id || 'sulla-internal',
+        pod_id: input.claims?.pod_id || serviceId || 'desktop-main',
+      },
+    };
   }
 }

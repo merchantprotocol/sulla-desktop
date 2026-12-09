@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { OPENAI_COMPATIBLE_PROVIDER_BINDINGS } from './BrokerOperationPolicy.js';
-
 export const TRUSTED_INTEGRATION_ORIGINS: Readonly<Record<string, string[]>> = {
   github:    ['api.github.com', 'github.com'],
   clerk:         ['api.clerk.com'],
@@ -27,8 +25,16 @@ export const TRUSTED_INTEGRATION_ORIGINS: Readonly<Record<string, string[]>> = {
   cohere:    ['api.cohere.ai', 'api.cohere.com'],
   deepseek:  ['api.deepseek.com'],
   arcee:     ['api.arcee.ai'],
-  ...Object.fromEntries(OPENAI_COMPATIBLE_PROVIDER_BINDINGS.flatMap(provider =>
-    'hosts' in provider ? [[provider.integration, [...provider.hosts]]] : [])),
+  openrouter: ['openrouter.ai'],
+  fireworks: ['api.fireworks.ai'],
+  perplexity: ['api.perplexity.ai'],
+  zai: ['api.z.ai', 'open.bigmodel.cn'],
+  minimax: ['api.minimax.io', 'api.minimaxi.com'],
+  huggingface: ['router.huggingface.co'],
+  'github-models': ['models.github.ai'],
+  deepinfra: ['api.deepinfra.com'],
+  sambanova: ['api.sambanova.ai'],
+  'ollama-cloud': ['ollama.com'],
   enterprise_gateway: [],
 };
 

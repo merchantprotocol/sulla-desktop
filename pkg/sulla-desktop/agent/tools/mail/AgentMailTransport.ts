@@ -11,7 +11,7 @@ import type { BrokerExecuteRequest, BrokerExecuteResponse } from '../../../vault
 /** Vault account and field that hold the AGENT_MAIL_TOKEN. */
 export const AGENT_MAIL_INTEGRATION_ID = 'sulla_agent_mail';
 export const AGENT_MAIL_TOKEN_FIELD = 'token';
-/** Vault broker operation (services/sulla-vault/src/callerPolicies.ts). */
+/** Vault broker operation identifier. */
 export const AGENT_MAIL_BROKER_OPERATION = 'sulla-agent-mail.api';
 /** The user's Sulla Cloud session account and its agent-mailbox vault lanes. */
 export const SULLA_CLOUD_INTEGRATION_ID = 'sulla-cloud';

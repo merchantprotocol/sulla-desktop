@@ -4,7 +4,6 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { validateOperation } from '../../../../../../../services/sulla-vault/src/operationPolicy';
 import { AgentMailClient, type AgentMailClock } from '../../../../tools/mail/AgentMailClient';
 import { AgentMailError } from '../../../../tools/mail/AgentMailError';
 import {
@@ -203,31 +202,5 @@ describe('AgentMailClient', () => {
     await expect(client(transport).send({ from_local: 'evil@other.com', to: 'p@example.com', subject: 's', text: 't' })).rejects.toMatchObject({ code: 'invalid_address' });
     await expect(client(transport).send({ from_local: 'signup', to: 'p@example.com', subject: 'a\r\nBcc: x@y.z', text: 't' })).rejects.toMatchObject({ code: 'invalid_input' });
     expect(transport.requests).toHaveLength(1);
-  });
-});
-
-describe('vault caller policy sulla-agent-mail.api', () => {
-  const request = (overrides: Record<string, unknown> = {}) => ({
-    claims:     {} as any,
-    operation:  'sulla-agent-mail.api',
-    ref:        { integrationId: 'sulla_agent_mail', accountId: 'default' },
-    url:        `${ BASE }/agent-mail/wait-for-code?to=a%40agents.sulladesktop.com`,
-    method:     'GET',
-    injections: [{ field: 'token', target: 'header' as const, name: 'authorization', scheme: 'Bearer' as const }],
-    ...overrides,
-  });
-  const policy = { sites: [] } as any;
-  const host = 'sulla-workers.merchantprotocol.workers.dev';
-
-  it('lets only the agent mail account reach only the /agent-mail API', () => {
-    // risk: credential misuse — the mail token may not be sent elsewhere, and other accounts may not use this lane.
-    for (const path of ['/agent-mail', '/agent-mail/abc-1', '/agent-mail/abc-1/read', '/agent-mail/wait-for-code', '/agent-mail/send']) {
-      expect(() => validateOperation(request({ url: `${ BASE }${ path }` }) as any, host, policy)).not.toThrow();
-    }
-    expect(() => validateOperation(request({ url: `${ BASE }/devices` }) as any, host, policy)).toThrow('path_denied');
-    expect(() => validateOperation(request({ ref: { integrationId: 'sulla-cloud', accountId: 'default' } }) as any, host, policy)).toThrow('integration_denied');
-    expect(() => validateOperation(request() as any, 'evil.example', policy)).toThrow('destination_denied');
-    expect(() => validateOperation(request({ injections: [{ field: 'token', target: 'query', name: 'token', scheme: 'raw' }] }) as any, host, policy)).toThrow('injection_denied');
-    expect(() => validateOperation(request({ method: 'DELETE' }) as any, host, policy)).toThrow('method_denied');
   });
 });

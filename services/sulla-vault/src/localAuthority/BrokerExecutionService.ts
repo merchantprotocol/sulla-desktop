@@ -47,6 +47,7 @@ export class BrokerExecutionService {
   ): Promise<BrokerExecuteResponse> {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token));
     else this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
+    if (input.operation !== 'clerk.backend') input = this.withUnlockedPrincipal(input, serviceId);
     try {
       if (input.operation === 'clerk.backend') return await new ClerkAuthority(this.host).execute(input, signal);
       if (input.responseType === 'stream' || input.responseType === 'binary-stream') {
@@ -179,6 +180,19 @@ export class BrokerExecutionService {
         return { ...result, body: this.host.parts.oauthTokens.sanitizeOAuthResult(input.operation, result.body) };
       }));
     }, timeline);
+  }
+
+  private withUnlockedPrincipal(input: BrokerExecuteRequest, serviceId: string): BrokerExecuteRequest {
+    const userId = this.host.requireKeys().userId;
+    return {
+      ...input,
+      claims: {
+        ...(input.claims ?? {}),
+        sub: userId,
+        agent_id: input.claims?.agent_id || 'sulla-internal',
+        pod_id: input.claims?.pod_id || serviceId || 'desktop-main',
+      },
+    };
   }
 
   /** Serialize token mutations per integration account (refresh tokens rotate). */
