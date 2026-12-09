@@ -47,6 +47,7 @@ vi.mock('@pkg/agent/services/SkillDefinitionService', () => ({ hashSkillContent:
 vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill: vi.fn(), listPacks: async() => [], uninstallPack: vi.fn() }));
 vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: { invalidate: vi.fn() } }));
 vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
+  pendingPublicationBindings: vi.fn(async() => []),
   reconcilePublishedPackageBinding: vi.fn(async(...args: any[]) => {
     f.initializedRoutes.push(args);
     if (f.routeCreated) return { outcome: 'unchanged' };
