@@ -266,9 +266,8 @@ export class AgentItemWriter {
     const id = randomUUID();
     const item: VaultItemPlaintext = { type: 'login', name: `${ integrationId } (${ accountId })`, integration: { integrationId, accountId, properties: { [property]: String(input.value) } }, agentPolicy: { mode: 'agents', level: 'metadata', agents: [input.claims.agent_id], sites: [], expiresAt: null, askFirst: false, allowServerAgents: false } };
     if (integrationId === 'website') {
-      // Same access as a login saved with vault/create_password: the creator only, autofill.
-      Object.assign(item.integration!.properties, this.creatorOnlyAccess(input.claims.agent_id));
-      item.agentPolicy = { ...item.agentPolicy!, level: 'autofill' };
+      // The Vault item's AI-access level is the only gate for website logins.
+      item.agentPolicy = { ...item.agentPolicy!, level: 'autofill', agents: [], sites: [] };
       if (property === 'website_url') {
         this.requireSameWebsiteSite(undefined, String(input.value), false);
         this.keepPolicySitesInStep(item, String(input.value));

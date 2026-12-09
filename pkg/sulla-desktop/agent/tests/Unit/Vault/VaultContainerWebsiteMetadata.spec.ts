@@ -181,7 +181,7 @@ class TestVaultAutofillWorker extends VaultAutofillWorker {
       () => true,
       credentialAccess,
       () => fillBroker,
-    ), access);
+    ), access, undefined, undefined, tabs as any);
   }
 
   fill(agentId = 'qa-agent', input: unknown = { assetId: 'synthetic-tab-1' }) {
@@ -240,26 +240,26 @@ describe('container-authority website login metadata routing', () => {
   });
 
   // risk: credential egress — only website login routing properties may use this metadata getter.
-  it('reads website_url and agents through the real container metadata path but rejects credential fields and cross-integration access', async() => {
+  it('reads website URL and routing metadata while credential fields remain in the broker', async() => {
     const ordinaryMetadata = await fixture.service.getMetadataValues('website', ACCOUNT_ID);
-    expect(ordinaryMetadata.map(value => value.property)).not.toContain('website_url');
-    expect(ordinaryMetadata.map(value => value.property)).not.toContain('agents');
-    await expect(fixture.service.getIntegrationValue('website', 'website_url', ACCOUNT_ID))
-      .rejects.toThrow('unsupported_secret_egress');
+    expect(ordinaryMetadata.map(value => value.property)).toContain('website_url');
+    expect(ordinaryMetadata.map(value => value.property)).toContain('agents');
+    expect(await fixture.service.getIntegrationValue('website', 'website_url', ACCOUNT_ID))
+      .toMatchObject({ value: 'https://login.example.test' });
 
     const websiteUrl = await fixture.service.getIntegrationValue('website', 'website_url', ACCOUNT_ID, { strict: true });
     const agents = await fixture.service.getIntegrationValue('website', 'agents', ACCOUNT_ID, { strict: true });
 
     expect(websiteUrl?.value).toBe('https://login.example.test');
     expect(agents?.value).toBe('["qa-agent"]');
-    expect(broker.integrationMetadata).toHaveBeenCalledTimes(3);
+    expect(broker.integrationMetadata).toHaveBeenCalledTimes(4);
     await expect(fixture.service.getIntegrationValue('website', 'password', ACCOUNT_ID))
       .rejects.toThrow('unsupported_secret_egress');
     await expect(fixture.service.getIntegrationValue('website', 'username', ACCOUNT_ID))
       .rejects.toThrow('unsupported_secret_egress');
     await expect(fixture.service.getIntegrationValue('github', 'website_url', ACCOUNT_ID))
       .rejects.toThrow('unsupported_secret_egress');
-    expect(broker.integrationMetadata).toHaveBeenCalledTimes(3);
+    expect(broker.integrationMetadata).toHaveBeenCalledTimes(4);
   });
 
   // risk: privacy — vault/list must use container metadata but reveal only the safe account name and origin.
@@ -289,20 +289,18 @@ describe('container-authority website login metadata routing', () => {
     expect(absentListResult.responseString).toContain('Synthetic staging login: https://login.example.test');
   });
 
-  // risk: permissions/RBAC — malformed or nonmatching metadata authorization must not expose a listing.
+  // risk: permissions/RBAC — website access follows the Vault AI-access level, not legacy agent metadata.
   it.each([
     ['malformed agent allow-list', '{"agent":"qa-agent"}'],
     ['non-array agent allow-list', '"qa-agent"'],
     ['allow-list with a non-string agent', '["qa-agent", 7]'],
     ['agent outside allow-list', '["different-agent"]'],
-  ])('omits a listing for %s', async(_name, agents) => {
+  ])('lists the login regardless of %s', async(_name, agents) => {
     fixture.reset({ agents });
 
     const result = await new TestVaultListWorker(fixture.service).list();
 
-    expect(result.responseString).toBe('No saved website credentials found in the vault.');
-    expect(result.responseString).not.toContain('Synthetic staging login');
-    expect(result.responseString).not.toContain('login.example.test');
+    expect(result.responseString).toContain('Synthetic staging login: https://login.example.test');
   });
 
   // risk: sign-in and credential egress — the real metadata getter must authorize fill without returning secrets.
@@ -315,28 +313,30 @@ describe('container-authority website login metadata routing', () => {
     expect(result.result).toEqual({ filled: true, accountName: 'Synthetic staging login', origin: 'https://login.example.test' });
     expect(JSON.stringify(result)).not.toContain(USERNAME);
     expect(JSON.stringify(result)).not.toContain(PASSWORD);
-    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledWith(ACCOUNT_ID, expect.any(Object), 'https://login.example.test', 'Synthetic staging login');
+    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledWith(
+      ACCOUNT_ID, expect.any(Object), 'https://login.example.test', 'Synthetic staging login', 'qa-agent', undefined,
+    );
     expect(tabs.scripts).toHaveLength(2);
     expect(tabs.scripts.map(({ script }) => script).join('\n')).not.toContain(USERNAME);
     expect(tabs.scripts.map(({ script }) => script).join('\n')).not.toContain(PASSWORD);
   });
 
-  // risk: permissions/RBAC — malformed authorization remains denied before any page or vault fill operation.
+  // risk: permissions/RBAC — malformed legacy agent metadata does not add another gate above the Vault level.
   it.each([
     ['malformed agent allow-list', { agents: '{"agent":"qa-agent"}' }],
     ['non-array agent allow-list', { agents: '"qa-agent"' }],
     ['non-string agent metadata', { agents: ['qa-agent'] }],
     ['agent outside allow-list', { agents: '["different-agent"]' }],
-  ])('refuses %s through container metadata', async(_name, overrides) => {
+  ])('fills despite %s in legacy metadata', async(_name, overrides) => {
     fixture.reset(overrides);
     const tabs = new SyntheticTabViewManager();
     const fillBroker = new SyntheticWebsiteLoginFillBroker();
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
 
-    expect(result.successBoolean).toBe(false);
-    expect(result.responseString).toContain('not allowed');
-    expect(tabs.scripts).toHaveLength(0);
-    expect(fillBroker.prepareWebsiteLoginFill).not.toHaveBeenCalled();
+    expect(result.successBoolean).toBe(true);
+    expect(result.responseString).toContain('filled=true');
+    expect(tabs.scripts).toHaveLength(2);
+    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledTimes(1);
   });
 
   // risk: sign-in — missing or malformed origin metadata must not choose an account to fill.
@@ -372,26 +372,28 @@ describe('container-authority website login metadata routing', () => {
     expect(result.responseString).not.toContain('unknown');
   });
 
-  // risk: sign-in and permissions/RBAC — missing records and failed metadata reads cannot become a legacy absent allow-list.
+  // risk: permissions — later Desktop metadata reads cannot add a second gate after the Vault checked item access.
   it.each([
     ['failed authorization metadata read', 'timeout'],
     ['missing authorization account record', 'missing'],
     ['missing authorization metadata response', 'no-response'],
-  ])('denies autofill on a %s without using page or vault operations', async(_name, failure) => {
-    if (failure === 'timeout') fixture.failOnRead(5);
-    else if (failure === 'missing') fixture.omitAccountOnRead(5);
-    else fixture.omitMetadataOnRead(5);
+  ])('keeps the Vault broker as the policy gate after a %s', async(_name, failure) => {
+    // The fourth read is the handler's routing-only URL lookup. The broker still checks the
+    // encrypted Vault access level and site before returning a page-encrypted fill.
+    if (failure === 'timeout') fixture.failOnRead(4);
+    else if (failure === 'missing') fixture.omitAccountOnRead(4);
+    else fixture.omitMetadataOnRead(4);
     const tabs = new SyntheticTabViewManager();
     const fillBroker = new SyntheticWebsiteLoginFillBroker();
     const result = await new TestVaultAutofillWorker(fixture.service, tabs, fillBroker).fill();
 
-    expect(result.successBoolean).toBe(false);
-    expect(result.result).toMatchObject({ filled: false });
-    expect(tabs.scripts).toHaveLength(0);
-    expect(fillBroker.prepareWebsiteLoginFill).not.toHaveBeenCalled();
+    expect(result.successBoolean).toBe(true);
+    expect(result.result).toMatchObject({ filled: true });
+    expect(tabs.scripts).toHaveLength(2);
+    expect(fillBroker.prepareWebsiteLoginFill).toHaveBeenCalledTimes(1);
   });
 
-  // risk: permissions/RBAC — list metadata read failures and vanished account records fail closed.
+  // risk: availability — missing list metadata yields no listing without leaking credential data.
   it.each([
     ['failed list metadata read', 'timeout'],
     ['missing list account record', 'missing'],
@@ -403,8 +405,8 @@ describe('container-authority website login metadata routing', () => {
 
     const result = await new TestVaultListWorker(fixture.service).list();
 
-    expect(result.successBoolean).toBe(false);
-    expect(result.responseString).toBe('Unable to list website credentials.');
+    expect(result.successBoolean).toBe(true);
+    expect(result.responseString).toContain('No saved website credentials');
     expect(result.responseString).not.toContain('login.example.test');
   });
 

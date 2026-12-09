@@ -164,8 +164,8 @@ class SyntheticWebContents extends EventEmitter {
 
 class SyntheticWebsiteLoginService {
   private readonly values: Record<string, string> = {
-    website_url: 'http://example.test/login',
-    llm_access: 'autofill',
+    website_url: 'https://example.test/login',
+    llm_access: 'full',
     agents: JSON.stringify(['qa-agent']),
   };
 
@@ -174,15 +174,6 @@ class SyntheticWebsiteLoginService {
   async getIntegrationValue(_integrationId: string, property: string): Promise<any> {
     const value = this.values[property];
     return value === undefined ? null : { property, value };
-  }
-}
-
-class SyntheticFillBroker {
-  calls = 0;
-
-  async prepareWebsiteLoginFill(): Promise<any> {
-    this.calls++;
-    return { version: 1, encryptedKey: 'AA', iv: 'AA', ciphertext: 'AA', accountNameSafe: true };
   }
 }
 
@@ -202,7 +193,10 @@ class SyntheticEncryptedFillBroker {
   }
 }
 
-function createHandler(webContents: SyntheticWebContents, broker: SyntheticFillBroker): WebsiteLoginAutofillHandler {
+function createHandler(
+  webContents: SyntheticWebContents,
+  broker: Pick<SyntheticEncryptedFillBroker, 'prepareWebsiteLoginFill'>,
+): WebsiteLoginAutofillHandler {
   const tabs = {
     getWebContents: (tabId: string) => tabId === TAB_ID ? webContents : null,
     executeJavaScript: (tabId: string, code: string) => tabId === TAB_ID ? webContents.executeJavaScript(code) : Promise.resolve(undefined),
@@ -262,7 +256,7 @@ describe('website login fill browser interoperability', () => {
   beforeEach(() => {
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     tabViewSlot.views.clear();
-    webContents = new SyntheticWebContents();
+    webContents = new SyntheticWebContents('https://example.test/login');
     tabViewSlot.webContents = webContents;
     bridge = createBridge(webContents);
     bridgeSlot.bridge = bridge;
@@ -281,9 +275,9 @@ describe('website login fill browser interoperability', () => {
 
   // risk: permissions — an Autofill-level login must not create a second read/capture lock around its tab.
   it('fills a synthetic human website login without a verified context and keeps browser tools working on the same tab', async() => {
-    const broker = new SyntheticFillBroker();
+    const broker = new SyntheticEncryptedFillBroker();
     const fill = await createHandler(webContents, broker).handle({
-      accountId: 'synthetic-account-id', humanItem: true, tabId: TAB_ID, agentId: 'qa-agent', origin: 'http://example.test',
+      accountId: 'synthetic-account-id', humanItem: true, tabId: TAB_ID, agentId: 'qa-agent', origin: 'https://example.test',
     });
     expect(fill).toMatchObject({ allowed: true, filled: true });
     expect(webContents.document.querySelector('#username').value).toBe(SYNTHETIC_USERNAME);
@@ -291,7 +285,7 @@ describe('website login fill browser interoperability', () => {
     const form = await callWorker(new GetFormValuesWorker(), {});
     const snapshot = await callWorker(new GetPageSnapshotWorker(), { mode: 'full' });
     const dehydrated = await callWorker(new GetPageSnapshotWorker(), { mode: 'dehydrated' });
-    const tabState = await callWorker(new BrowserTabWorker(), { action: 'upsert', url: 'http://example.test/login', active: false });
+    const tabState = await callWorker(new BrowserTabWorker(), { action: 'upsert', url: 'https://example.test/login', active: false });
     const markdown = await bridge.getActionableMarkdown();
     const buttonHandle = markdown.match(/\*\*(@btn-[^*]+)\*\*/)![1];
     const clicked = await callWorker(new ClickElementWorker(), { handle: buttonHandle });
@@ -309,7 +303,7 @@ describe('website login fill browser interoperability', () => {
     expect(dehydrated.successBoolean).toBe(true);
     expect(tabState.successBoolean).toBe(true);
     expect(tabState.responseString).toContain('Test sign in');
-    expect(tabState.responseString).toContain('http://example.test/login');
+    expect(tabState.responseString).toContain('https://example.test/login');
     expect(clicked.successBoolean).toBe(true);
     expect(text.successBoolean).toBe(true);
     expect(screenshot.successBoolean).toBe(true);
