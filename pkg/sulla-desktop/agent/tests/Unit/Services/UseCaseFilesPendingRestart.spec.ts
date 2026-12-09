@@ -13,7 +13,6 @@ const f = vi.hoisted(() => ({
   settings: new Map<string, unknown>(),
   failSettingsWrites: 0,
   beforeTransaction: undefined as undefined | (() => Promise<void>),
-  scanLockHeld: false,
 }));
 
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
@@ -23,25 +22,14 @@ vi.mock('@pkg/agent/database/PostgresClient', () => {
   return { postgresClient: {
     query:    async(text: string, params?: any[]) => (await run(text, params)).rows,
     queryOne: async(text: string, params?: any[]) => (await run(text, params)).rows[0] ?? null,
-    getClient: async() => {
-      let ownsLock = false;
-      return {
-        query: async(text: string, params?: any[]) => {
-          if (text.includes('pg_try_advisory_lock')) {
-            ownsLock = !f.scanLockHeld;
-            if (ownsLock) f.scanLockHeld = true;
-            return { rows: [{ locked: ownsLock }] };
-          }
-          if (text.includes('pg_advisory_unlock')) {
-            if (ownsLock) f.scanLockHeld = false;
-            ownsLock = false;
-            return { rows: [{ unlocked: true }] };
-          }
-          return run(text, params);
-        },
-        release: () => { if (ownsLock) f.scanLockHeld = false },
-      };
-    },
+    getClient: async() => ({
+      query: async(text: string) => {
+        if (text.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+        if (text.includes('pg_advisory_unlock')) return { rows: [{ unlocked: true }] };
+        throw new Error('Unexpected scan-lock query');
+      },
+      release: () => undefined,
+    }),
     transaction: async(work: (client: any) => Promise<unknown>) => {
       await f.beforeTransaction?.();
       await f.db.query('BEGIN');
@@ -49,27 +37,36 @@ vi.mock('@pkg/agent/database/PostgresClient', () => {
     },
   } };
 });
-vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: {
-  get: vi.fn(async(key: string, fallback: unknown) => structuredClone(f.settings.has(key) ? f.settings.get(key) : fallback)),
-  set: vi.fn(async(key: string, value: unknown) => {
-    if (f.failSettingsWrites > 0) { f.failSettingsWrites--; throw new Error('settings store temporarily unavailable') }
-    f.settings.set(key, structuredClone(value));
-  }),
-  projectModelRouting: vi.fn(async(project: (client: any, current: any) => Promise<unknown>) => {
-    const current = structuredClone(f.settings.get('modelRouting') ?? {});
-    await f.beforeTransaction?.();
-    await f.db.query('BEGIN');
-    try {
-      const next = await project({ query: async(text: string, params: any[] = []) => f.db.query(text, params) }, current);
+vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => {
+  const routingQuery = async(text: string, params: any[] = []) => {
+    const result = await f.db.query(text, params);
+    return { rows: result.rows, rowCount: result.affectedRows ?? null };
+  };
+  return { SullaSettingsModel: {
+    get: vi.fn(async(key: string, fallback: unknown) => {
+      if (!f.settings.has(key) && key === 'modelRouting') f.settings.set(key, structuredClone(fallback));
+      return structuredClone(f.settings.has(key) ? f.settings.get(key) : fallback);
+    }),
+    set: vi.fn(async(key: string, value: unknown) => {
       if (f.failSettingsWrites > 0) { f.failSettingsWrites--; throw new Error('settings store temporarily unavailable') }
-      await f.db.query('COMMIT');
-      f.settings.set('modelRouting', structuredClone(next));
-    } catch (error) {
-      await f.db.query('ROLLBACK');
-      throw error;
-    }
-  }),
-} }));
+      f.settings.set(key, structuredClone(value));
+    }),
+    projectModelRouting: vi.fn(async(project: (client: any, current: unknown) => Promise<unknown>) => {
+      await f.beforeTransaction?.();
+      await f.db.query('BEGIN');
+      try {
+        // The real settings model reads the locked routing row inside the transaction.
+        const current = structuredClone(f.settings.get('modelRouting'));
+        const next = await project({ query: routingQuery }, current);
+        await f.db.query('COMMIT');
+        f.settings.set('modelRouting', structuredClone(next));
+      } catch (error) {
+        await f.db.query('ROLLBACK');
+        throw error;
+      }
+    }),
+  } };
+});
 vi.mock('@pkg/agent/languagemodels/index', () => ({ PROVIDER_FACTORIES: { grok: {}, codex: {}, 'claude-code': {} } }));
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => ({ onValueChange: vi.fn() }) }));
 vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill: vi.fn(), listPacks: vi.fn(async() => []), uninstallPack: vi.fn() }));
@@ -77,7 +74,7 @@ vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: 
 vi.mock('@pkg/agent/database/repositories/UseCaseRemovalRepository', () => ({ UseCaseRemovalRepository: class { async listRemoved() { return [] } } }));
 vi.mock('@pkg/main/marketplace/databaseArtifacts', () => ({ readDatabaseArtifact: vi.fn(async() => { throw new Error('legacy export must not run') }) }));
 
-import { modelRouter } from '@pkg/agent/languagemodels/modelRouter';
+import { modelRouter, recommendedState } from '@pkg/agent/languagemodels/modelRouter';
 import { withWorkerBindingWrite } from '@pkg/agent/languagemodels/workerBindingAuthority';
 import { agentDefinitionService } from '@pkg/agent/services/AgentDefinitionService';
 import { workerModelRouting } from '@pkg/agent/services/WorkerModelRouting';
@@ -90,6 +87,20 @@ const SCHEMA = `
     package_key TEXT PRIMARY KEY, artifact_hash TEXT NOT NULL, anchor_file_id UUID, anchor_version_id UUID,
     completed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
+  CREATE TABLE skill_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, deleted_at TIMESTAMPTZ,
+    frontmatter JSONB NOT NULL DEFAULT '{}'::jsonb, use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE TABLE workflows (
+    id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'draft', enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE TABLE function_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+  CREATE TABLE recipe_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
   CREATE TABLE agent_definitions (
     id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '',
     soul_content TEXT NOT NULL DEFAULT '', allowed_tools TEXT[] NOT NULL DEFAULT '{}', skill_refs TEXT[] NOT NULL DEFAULT '{}', routine_refs TEXT[] NOT NULL DEFAULT '{}',
@@ -101,23 +112,6 @@ const SCHEMA = `
     cost_tier TEXT CHECK (cost_tier IS NULL OR cost_tier IN ('low','medium','high')), can_call TEXT[] NOT NULL DEFAULT '{}', front_door BOOLEAN,
     use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   );
-  CREATE TABLE skill_definitions (
-    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, deleted_at TIMESTAMPTZ,
-    frontmatter JSONB NOT NULL DEFAULT '{}'::jsonb, use_case_file_id UUID, use_case_version_id UUID,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  );
-  CREATE TABLE workflows (
-    id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'draft', enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    use_case_file_id UUID, use_case_version_id UUID, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  );
-  CREATE TABLE function_definitions (
-    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, use_case_file_id UUID, use_case_version_id UUID,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  );
-  CREATE TABLE recipe_definitions (
-    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, use_case_file_id UUID, use_case_version_id UUID,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-  );
 `;
 
 const SLUG = 'qa-chat-grok-20261117';
@@ -127,7 +121,6 @@ const ROOT_PATH = `Use Cases/agents/${ SLUG }/agent.yaml`;
 const V2 = '0f6e1a52-6d7b-4c1e-9a43-2f1d8b0c7e11';
 const manifestFor = (model?: string) => `slug: ${ SLUG }\nname: QA chat Grok\n${ model ? `provider: grok\nmodel: ${ model }\n` : '' }systemPrompt: Answer MENU_AGENT_OK.\n`;
 let MANIFEST = manifestFor('grok-4.7');
-let approved = true;
 let version = V1;
 let audits: string[] = [];
 /** The stable registration identity for this slug and root file, independent of version. */
@@ -135,9 +128,9 @@ const AGENT_ID = `agent-${ createHash('sha256').update(`sulla-use-case-agent\0${
 
 async function files(endpoint: string, init: RequestInit = {}): Promise<Response> {
   if (endpoint === '/v1/local/system-areas') return Response.json([{ id: 'home', systemArea: 'sulla' }]);
-  if (endpoint.startsWith('/v1/files?')) return Response.json([{ id: FILE, path: ROOT_PATH, published_version_id: approved ? version : null }]);
-  if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: approved ? [{ file_id: FILE, version_id: version, status: 'approved', path: ROOT_PATH }] : [] });
-  if (endpoint === `/v1/files/${ FILE }`) return Response.json({ id: FILE, path: ROOT_PATH, published_version_id: approved ? version : null });
+  if (endpoint.startsWith('/v1/files?')) return Response.json([{ id: FILE, path: ROOT_PATH, published_version_id: version }]);
+  if (endpoint.startsWith('/v1/files/publish-requests?')) return Response.json({ requests: [] });
+  if (endpoint === `/v1/files/${ FILE }`) return Response.json({ id: FILE, path: ROOT_PATH, published_version_id: version });
   if (endpoint.startsWith(`/v1/files/${ FILE }/preview`)) return new Response(MANIFEST, { status: 200 });
   if (endpoint === '/v1/local/system-areas/audit') { audits.push(String(init.body ?? '')); return Response.json({ ok: true }) }
   return Response.json({ error: `unexpected ${ endpoint }` }, { status: 500 });
@@ -155,78 +148,115 @@ const restart = () => {
   scanners.push(service);
   return service;
 };
-const insertRacer = () => f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ('agent-racer','${ SLUG }','Racer','draft',FALSE,'grok-4.5','local')`);
+const lastAuditDetailsMessage = () => {
+  const latest = audits.at(-1);
+  if (!latest) return '(no audit was written)';
+  try { return JSON.parse(latest).details?.message ?? '(last audit has no details.message)' }
+  catch { return '(last audit body is not valid JSON)' }
+};
+async function expectSuccessfulScanWithAuditContext() {
+  const error = await restart().scan().then(() => undefined, rejection => rejection);
+  expect(error, `last audit details.message: ${ lastAuditDetailsMessage() }`).toBeUndefined();
+}
+async function expectRejectedScanWithAuditContext(expected: RegExp) {
+  const error = await restart().scan().then(() => undefined, rejection => rejection);
+  const message = error instanceof Error ? error.message : error === undefined ? undefined : String(error);
+  expect(message, `last audit details.message: ${ lastAuditDetailsMessage() }`).toMatch(expected);
+}
+const legacyMarker = () => ({
+  editToken: 'legacy-package-token', agentId: AGENT_ID, revision: 1,
+  connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }],
+  filePublication: { fileId: FILE, versionId: V1, revision: 1 }, pendingPublication: { fileId: FILE, versionId: V1 },
+});
+async function seedLegacyMarker(mapping = legacyMarker()) {
+  await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, mapping as any));
+  return mapping;
+}
+async function insertRacer() {
+  await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ('agent-racer','${ SLUG }','Racer','production',TRUE,'grok-4.5','marketplace')`);
+}
+async function seedLegacyMarkerWithCompetingDefinition() {
+  const marker = await seedLegacyMarker();
+  await insertRacer();
+  return marker;
+}
 
 beforeAll(async() => { f.db = new PGlite() }, 60_000);
 afterAll(async() => { await f.db?.close() });
+afterEach(() => {
+  for (const scanner of scanners) scanner.stop();
+  scanners.length = 0;
+});
+
 beforeEach(async() => {
-  await f.db.exec('DROP TABLE IF EXISTS use_case_files_state, use_case_files_export_ledger, agent_definitions, skill_definitions, workflows, function_definitions, recipe_definitions;');
+  await f.db.exec('DROP TABLE IF EXISTS use_case_files_export_ledger, use_case_files_state, agent_definitions, skill_definitions, workflows, function_definitions, recipe_definitions;');
   await f.db.exec(SCHEMA);
-  f.settings.clear(); f.failSettingsWrites = 0; f.beforeTransaction = undefined; f.scanLockHeld = false; approved = true; version = V1; audits = []; MANIFEST = manifestFor('grok-4.7');
+  f.settings.clear(); f.settings.set('modelRouting', recommendedState()); f.failSettingsWrites = 0; f.beforeTransaction = undefined; version = V1; audits = []; MANIFEST = manifestFor('grok-4.7');
   vi.spyOn(workerModelRouting, 'validateSubscriptionCandidates').mockResolvedValue({ grok: 'grok-oauth-account' });
   vi.spyOn(workerModelRouting, 'subscriptionConnections').mockResolvedValue({ grok: 'grok-oauth-account' });
   // Definition lookup for new routes reads the same SQL rows.
   vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async(slug: string) => (await f.db.query('SELECT * FROM agent_definitions WHERE slug=$1', [slug])).rows[0] ?? null);
 });
-afterEach(() => {
-  for (const scanner of scanners) scanner.stop();
-  scanners.length = 0;
-  vi.restoreAllMocks();
-});
 
 describe('pending registration recovery across an app restart', () => {
-  /** A competing local row wins before the atomic definition+model-routing transaction starts. */
-  async function competingLocalAgentWins() {
-    f.beforeTransaction = async() => { f.beforeTransaction = undefined; await insertRacer() };
-    await expect(restart().scan()).rejects.toThrow(/changed during activation/);
-    expect(await binding()).toBeUndefined();
-    expect(await agent()).toMatchObject({ id: 'agent-racer', source_kind: 'local', use_case_file_id: null, use_case_version_id: null });
-  }
+  /** Pre-migration marker persisted by an older two-phase scan, with another source owning the slug. */
 
-  // risk: data accuracy — a failed activation must not bind a package to a different local row.
-  it('rolls back the package mapping when a local definition wins the activation race, then retries with its id', async() => {
-    await competingLocalAgentWins();
-    await restart().scan();
-    expect(await agent()).toMatchObject({ id: 'agent-racer', use_case_file_id: FILE, use_case_version_id: V1 });
-    expect(await binding()).toMatchObject({ agentId: 'agent-racer', filePublication: { fileId: FILE, versionId: V1 } });
+  // Story: A desktop owner keeps the winning agent and removes only a stale Use Case mapping after restart.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: recovery deleting the winner or retaining a marked mapping that belongs to another definition.
+  // risk: data-integrity
+  it('removes exactly a stale legacy mapping after restart and keeps the winning definition', async() => {
+    const stale = await seedLegacyMarkerWithCompetingDefinition();
+    const racer = await agent();
+    await expect(restart().scan()).rejects.toThrow('Use Case activation will retry');
+    expect(await binding()).toBeUndefined();
+    expect(await agent()).toEqual(racer);
+    expect(stale.agentId).not.toBe(racer.id);
   });
 
-  // risk: data accuracy — the definition and its route must commit or roll back together.
-  it('rolls back both sides when routing persistence fails, then repairs them on restart', async() => {
+  // Story: A desktop owner can recover a stale model mapping after a transient settings outage without deleting the winner.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: a failed marker removal being hidden or retried against the wrong definition.
+  // risk: data-integrity
+  it('keeps failing visibly while legacy-marker removal fails, then repairs it', async() => {
+    const stale = await seedLegacyMarkerWithCompetingDefinition();
+    const racer = await agent();
     f.failSettingsWrites = 1;
-    await expect(restart().scan()).rejects.toThrow(/settings store temporarily unavailable/);
-    expect(await agent()).toBeUndefined();
+    await expect(restart().scan()).rejects.toThrow('settings store temporarily unavailable');
+    expect(await binding()).toEqual(stale);
+    expect(await agent()).toEqual(racer);
+    await expect(restart().scan()).rejects.toThrow('Use Case activation will retry');
     expect(await binding()).toBeUndefined();
-    await restart().scan();
-    const registered = await agent();
-    expect(registered).toMatchObject({ enabled: true, use_case_file_id: FILE, use_case_version_id: V1 });
-    expect(await binding()).toMatchObject({ agentId: registered.id, filePublication: { fileId: FILE, versionId: V1 } });
+    expect(await agent()).toEqual(racer);
   });
 
-  // risk: permissions — a package update must not overwrite an owner's selected model route.
-  it("preserves the owner's mapping after a competing local definition wins", async() => {
-    await competingLocalAgentWins();
-    // The owner maps the winning local definition before publication is retried.
+  // Story: A desktop owner’s saved model choice remains theirs after restart, even if an older migration marker exists.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: recovery removing an owner-edited mapping while cleaning a stale legacy marker.
+  // risk: data-integrity
+  it("preserves the owner's newer mapping saved before the restart", async() => {
+    const stale = await seedLegacyMarkerWithCompetingDefinition();
+    // The owner saves a mapping for the winning agent in AI Models (exact compare-and-set).
     await withWorkerBindingWrite(() => modelRouter.replaceWorkerBinding(SLUG, 'agent-racer',
-      { token: '', revision: 0, entry: null },
+      { token: '', revision: 0, entry: { agentId: stale.agentId, editToken: stale.editToken, revision: stale.revision } },
       { editToken: 'owner-token', connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.5' }] }));
     const owner = await binding();
-    await restart().scan();
-    expect(await agent()).toMatchObject({ id: 'agent-racer', use_case_file_id: FILE, use_case_version_id: V1 });
+    await expect(restart().scan()).rejects.toThrow('Use Case activation will retry');
     expect(await binding()).toEqual(owner);
+    expect(await agent()).toMatchObject({ id: 'agent-racer', source_kind: 'marketplace' });
     expect(owner).toMatchObject({ agentId: 'agent-racer', editToken: 'owner-token' });
-    expect(owner).not.toHaveProperty('filePublication');
+    expect(owner).not.toHaveProperty('pendingPublication');
   });
 
-  it('settles a durable marker from an older registration after a transient settings write failure', async() => {
-    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,use_case_file_id,use_case_version_id,source_kind) VALUES($1,$2,'QA chat Grok','production',TRUE,$3,$4,'local')`, [AGENT_ID, SLUG, FILE, V1]);
-    const marked = { editToken: 'package-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], filePublication: { fileId: FILE, versionId: V1, revision: 1 }, pendingPublication: { fileId: FILE, versionId: V1 } };
-    await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, marked as any));
-    f.failSettingsWrites = 1;
-    await expect(restart().scan()).rejects.toThrow(/settings store temporarily unavailable/);
-    expect(await agent()).toMatchObject({ enabled: true, use_case_file_id: FILE, use_case_version_id: V1 });
+  // Story: A desktop owner’s disabled agent stays disabled when restart recovery settles its exact legacy publication marker.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: legacy-marker settlement re-enabling or otherwise mutating the owner’s agent row.
+  // risk: data-integrity
+  it('settles a legacy marker for an already-committed definition without touching the row or mapping', async() => {
+    const marked = await seedLegacyMarker();
+    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,use_case_file_id,use_case_version_id)
+      VALUES ($1,$2,'QA chat Grok','production',TRUE,'local',$3,$4)`, [AGENT_ID, SLUG, FILE, V1]);
     expect(await binding()).toEqual(marked);
-    const registered = await agent();
     // The owner then disables the agent.
     await f.db.query(`UPDATE agent_definitions SET enabled=FALSE,status='draft' WHERE slug=$1`, [SLUG]);
     const disabled = await agent();
@@ -235,35 +265,21 @@ describe('pending registration recovery across an app restart', () => {
     await restart().scan();
     expect(await agent()).toEqual(disabled);
     expect(await binding()).toEqual(mapping);
-    expect(registered?.id).toBe(AGENT_ID);
   });
 
-  it('never deletes a marked mapping while its definition is absent, and finishes the registration once approved again', async() => {
-    // A durable marker may survive from an older, split registration path.
-    const seeded = { editToken: 'package-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], filePublication: { fileId: FILE, versionId: V1, revision: 1 }, pendingPublication: { fileId: FILE, versionId: V1 } };
-    await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, seeded as any));
-    const marked = await binding();
-    expect(marked).toEqual(seeded);
-    expect(await agent()).toBeUndefined();
+  // Story: A desktop owner can recover a published agent left behind by an older interrupted registration, so the package becomes usable.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: a published version remaining stuck behind its own legacy marker when its definition row is absent.
+  // risk: data-integrity
+  it('recovers an absent definition behind a matching legacy publication marker', async() => {
+    const marked = await seedLegacyMarker();
 
-    approved = false;
-    await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication/);
-    expect(await binding()).toEqual(marked);
-    expect(await agent()).toBeUndefined();
+    await expectSuccessfulScanWithAuditContext();
 
-    approved = true;
-    await restart().scan();
     const registered = await agent();
     expect(registered).toMatchObject({ id: marked.agentId, use_case_file_id: FILE, use_case_version_id: V1 });
-    await restart().scan();
-    const settled = await binding();
-    expect(settled).toMatchObject({
-      agentId: marked.agentId,
-      connections: marked.connections,
-      candidates: marked.candidates,
-      filePublication: { fileId: FILE, versionId: V1 },
-    });
-    expect(settled).not.toHaveProperty('pendingPublication');
+    expect(await binding()).not.toHaveProperty('pendingPublication');
+    await expect(workerModelRouting.newRoute(SLUG)).resolves.toMatchObject({ agentId: marked.agentId, candidates: [{ provider: 'grok', model: 'grok-4.7' }] });
   });
 
   it('settles a marker only on the exact entry it was written with', async() => {
@@ -279,58 +295,61 @@ describe('pending registration recovery across an app restart', () => {
   });
 
   describe('a marked mapping from a different publication of the same agent', () => {
-    /** A durable V1 (grok-4.7) marked mapping survived from the previous split-registration implementation. */
+    /** V1 (grok-4.7) left a legacy marker before V2 (grok-4.5) was published. */
     async function interruptedV1() {
-      const stale = { editToken: 'v1-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], filePublication: { fileId: FILE, versionId: V1, revision: 1 }, pendingPublication: { fileId: FILE, versionId: V1 } };
-      await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, stale as any));
-      expect(await binding()).toEqual(stale);
+      const stale = await seedLegacyMarker();
+      expect(stale).toMatchObject({ agentId: AGENT_ID, candidates: [{ provider: 'grok', model: 'grok-4.7' }], pendingPublication: { fileId: FILE, versionId: V1 } });
       expect(await agent()).toBeUndefined();
       return stale;
     }
-    /** The same root file is then published and approved at V2 with a different model. */
-    const approveV2 = () => { version = V2; MANIFEST = manifestFor('grok-4.5') };
+    /** The same root file is then published at V2 with a different model. */
+    const publishV2 = () => { version = V2; MANIFEST = manifestFor('grok-4.5') };
 
     it('is never adopted for the new version, across restarts, and nothing is registered until the owner resolves it', async() => {
       const stale = await interruptedV1();
-      approveV2();
-      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication/);
-      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication/);
+      publishV2();
+      await expectRejectedScanWithAuditContext(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      await expectRejectedScanWithAuditContext(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
 
       // The owner removes the stale mapping in AI Models (exact compare-and-set); V2 then registers with its own pin.
       await withWorkerBindingWrite(() => modelRouter.replaceWorkerBinding(SLUG, AGENT_ID, { token: stale.editToken, revision: stale.revision }, null));
-      await restart().scan();
+      await expectSuccessfulScanWithAuditContext();
       expect(await agent()).toMatchObject({ id: AGENT_ID, use_case_version_id: V2 });
-      await restart().scan();
+      await expectSuccessfulScanWithAuditContext();
       expect(await binding()).toMatchObject({ agentId: AGENT_ID, candidates: [{ provider: 'grok', model: 'grok-4.5' }] });
       expect(await binding()).not.toHaveProperty('pendingPublication');
     });
 
-    it('is rejected inside the serialized mapping write when it appears after the pre-check', async() => {
-      approveV2();
+    // Story: A desktop owner resolves a stale publication marker before V2 can register or run.
+    // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+    // Catches: a different-publication marker appearing during the serialized write being reported as a generic retry.
+    // risk: data-integrity
+    it('surfaces owner resolution when a stale marker appears after the pre-check', async() => {
+      publishV2();
       const v1Mapping = { editToken: 'v1-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], pendingPublication: { fileId: FILE, versionId: V1 } };
       // A concurrent V1 registration lands its marked mapping between the pre-check and this write.
       vi.mocked(workerModelRouting.validateSubscriptionCandidates).mockImplementationOnce(async() => {
         await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, v1Mapping as any));
         return { grok: 'grok-oauth-account' };
       });
-      await expect(restart().scan()).rejects.toThrow('activation will retry');
-      expect(audits.at(-1)).toContain('another publication');
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      expect(JSON.parse(audits.at(-1)!)).toMatchObject({ fileId: FILE, versionId: V2, action: 'use-case-index-error' });
       expect(await binding()).toEqual(v1Mapping);
       expect(await agent()).toBeUndefined();
     });
 
     it('keeps the marker and the mapping, and fails visibly, when the registered definition has different provenance', async() => {
       // The definition with the same id is already registered at V2; the leftover mapping is marked for V1.
-      approveV2();
+      publishV2();
       await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,use_case_file_id,use_case_version_id) VALUES ($1,$2,'QA chat Grok','production',TRUE,'local',$3,$4)`, [AGENT_ID, SLUG, FILE, V2]);
       const v1Mapping = { editToken: 'v1-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], pendingPublication: { fileId: FILE, versionId: V1 } };
       await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, v1Mapping as any));
       const row = await agent();
 
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await binding()).toEqual(v1Mapping);
       expect(await agent()).toEqual(row);
 
@@ -355,10 +374,10 @@ describe('pending registration recovery across an app restart', () => {
       expect(await binding()).toEqual(v1);
     });
 
-    it('blocks an approved V2 without a model pin from registering over the interrupted V1 mapping', async() => {
+    it('blocks a published V2 without a model pin from registering over the interrupted V1 mapping', async() => {
       const stale = await interruptedV1();
       version = V2; MANIFEST = manifestFor();
-      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
       await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
@@ -370,19 +389,26 @@ describe('pending registration recovery across an app restart', () => {
       await expect(workerModelRouting.newRoute(SLUG)).rejects.toThrow(/still being registered/);
     });
 
-    it('a marker that raced in after the pre-check, before the unpinned insert, still cannot run', async() => {
-      version = V2; MANIFEST = manifestFor();
-      // The concurrent V1 mapping lands between eligibility and the definition insert.
+    it('a V1 marker racing the atomic projection prevents the V2 definition from registering or running', async() => {
+      version = V2; MANIFEST = manifestFor('grok-4.5');
+      const v1Mapping = { ...legacyMarker(), editToken: 'v1-token' };
+      // A durable V1 marker appears at the serialized settings-write boundary, after the read-only
+      // eligibility check but before the V2 definition projection is committed.
       f.beforeTransaction = async() => {
         f.beforeTransaction = undefined;
-        await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, { editToken: 'v1-token', agentId: AGENT_ID, revision: 1, connections: {}, candidates: [{ provider: 'grok', model: 'grok-4.7' }], pendingPublication: { fileId: FILE, versionId: V1 } } as any));
+        const current = structuredClone(f.settings.get('modelRouting') as Record<string, any>);
+        f.settings.set('modelRouting', {
+          ...current,
+          workerBindings: { ...(current.workerBindings ?? {}), [SLUG]: v1Mapping },
+        });
       };
-      await restart().scan();
-      expect(await agent()).toMatchObject({ id: AGENT_ID, use_case_version_id: V2 });
-      await expect(workerModelRouting.newRoute(SLUG)).rejects.toThrow(/still being registered/);
-      // The next scan reports the mismatch for the owner instead of settling it.
-      await expect(restart().scan()).rejects.toThrow(/different publication/);
-      await expect(workerModelRouting.newRoute(SLUG)).rejects.toThrow(/still being registered/);
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      expect(await agent()).toBeUndefined();
+      expect(await binding()).toMatchObject({ pendingPublication: { fileId: FILE, versionId: V1 } });
+      await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
+      // The next scan reports the publication mismatch instead of adopting the stale mapping.
+      await expect(restart().scan()).rejects.toThrow(/unsettled model mapping from a different publication needs the owner's decision in AI Models/);
+      await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
     });
 
     it('still reuses an unmarked owner-saved mapping for the same agent', async() => {
@@ -394,12 +420,16 @@ describe('pending registration recovery across an app restart', () => {
     });
   });
 
-  it('a legacy committed registration stays gated until its durable marker is settled after restart', async() => {
-    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,use_case_file_id,use_case_version_id,source_kind) VALUES($1,$2,'QA chat Grok','production',TRUE,$3,$4,'local')`, [AGENT_ID, SLUG, FILE, V1]);
-    const marked = { editToken: 'package-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], filePublication: { fileId: FILE, versionId: V1, revision: 1 }, pendingPublication: { fileId: FILE, versionId: V1 } };
-    await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, marked as any));
+  // Story: A desktop owner’s exact legacy model mapping is not runnable until marker settlement succeeds after restart.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: a transient failure to persist marker settlement exposing an unsettled agent route.
+  // risk: data-integrity
+  it('fails closed when settling an exact legacy marker fails, then resumes the committed definition', async() => {
+    const marked = await seedLegacyMarker();
+    await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,use_case_file_id,use_case_version_id)
+      VALUES ($1,$2,'QA chat Grok','production',TRUE,'local',$3,$4)`, [AGENT_ID, SLUG, FILE, V1]);
     f.failSettingsWrites = 1;
-    await expect(restart().scan()).rejects.toThrow(/settings store temporarily unavailable/);
+    await expect(restart().scan()).rejects.toThrow('settings store temporarily unavailable');
     expect(await binding()).toEqual(marked);
     await expect(workerModelRouting.newRoute(SLUG)).rejects.toThrow(/still being registered/);
     await restart().scan();
@@ -407,6 +437,10 @@ describe('pending registration recovery across an app restart', () => {
     await expect(workerModelRouting.newRoute(SLUG)).resolves.toMatchObject({ agentId: AGENT_ID, candidates: [{ provider: 'grok', model: 'grok-4.7' }] });
   });
 
+  // Story: A desktop owner can use a newly published agent once its mapping and runtime definition commit together.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: a successful registration being treated as pending or exposing a mapping without its definition.
+  // risk: data-integrity
   it('leaves an ordinary successful registration with a plain mapping', async() => {
     await restart().scan();
     const registered = await agent();
