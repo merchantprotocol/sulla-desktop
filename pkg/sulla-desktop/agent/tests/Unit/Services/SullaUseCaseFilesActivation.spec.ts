@@ -94,6 +94,16 @@ describe('published legacy agent registration retry', () => {
       front_door boolean, use_case_file_id text, use_case_version_id text, agent_awareness boolean,
       model_choice jsonb, updated_at timestamptz
     )`);
+    await db.exec(`CREATE TABLE use_case_files_export_ledger (
+      package_key text PRIMARY KEY,
+      artifact_hash text NOT NULL,
+      anchor_file_id uuid,
+      anchor_version_id uuid,
+      completed_at timestamptz,
+      created_at timestamptz NOT NULL DEFAULT NOW(),
+      updated_at timestamptz NOT NULL DEFAULT NOW(),
+      CHECK ((anchor_file_id IS NULL) = (anchor_version_id IS NULL))
+    )`);
   });
   afterAll(async() => { await db.close() });
 
