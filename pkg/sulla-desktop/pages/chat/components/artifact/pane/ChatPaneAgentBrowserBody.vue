@@ -10,6 +10,12 @@
       <span class="cpane-agent-browser-url" :title="session.url">{{ session.url }}</span>
       <span class="cpane-agent-browser-action" :title="session.lastAction">{{ session.lastAction }}</span>
     </header>
+    <InlineBrowserControlStrip
+      v-if="session && store && toastController"
+      :session="session"
+      :store="store"
+      :toast-controller="toastController"
+    />
     <ChatPaneNotice v-if="!session" tone="loading" message="Loading the browser session…" />
     <ChatPaneNotice v-else-if="session.status === 'closed'" message="This browser session is closed." />
     <ChatPaneNotice v-else-if="session.placement !== 'pane'" message="This browser has moved back into the chat." />
@@ -22,16 +28,21 @@
 </template>
 
 <script setup lang="ts">
-import { watch } from 'vue';
+import { inject, watch } from 'vue';
 
 import type { InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import type { ChatPaneBodyMeta } from '@pkg/pages/chat/services/pane/ChatPaneBodyMeta';
+import { INLINE_BROWSER_SESSION_STORE_KEY } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
+import { CHAT_ACTION_TOAST_KEY } from '@pkg/pages/chat/services/browser/ChatActionToastController';
 
 import ChatPaneNotice from './ChatPaneNotice.vue';
 import InlineBrowserView from '../../browser/InlineBrowserView.vue';
+import InlineBrowserControlStrip from '../../browser/InlineBrowserControlStrip.vue';
 
 const props = defineProps<{ session: InlineBrowserSessionSnapshot | null }>();
 const emit = defineEmits<{ meta: [meta: ChatPaneBodyMeta] }>();
+const store = inject(INLINE_BROWSER_SESSION_STORE_KEY, null);
+const toastController = inject(CHAT_ACTION_TOAST_KEY, undefined);
 
 watch(() => props.session, session => {
   emit('meta', session ? {

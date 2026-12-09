@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { BrowserWindow, WebContents, WebContentsView } from 'electron';
+import type { BrowserWindow, Rectangle, WebContents, WebContentsView } from 'electron';
 
 import { isRecentSyntheticInput } from '@pkg/main/browserTabs/syntheticInput';
 import type { InlineBrowserHumanInputSink, InlineBrowserViewSource } from '@pkg/main/browserTabs/InlineBrowserPorts';
@@ -13,8 +13,11 @@ export interface InlineBrowserWindowLookup {
 }
 
 interface InlineSurfaceRecord {
+  sessionId: string;
   view: WebContentsView;
   owner: BrowserWindow;
+  rect: InlineBrowserRect;
+  visible: boolean;
   attached: boolean;
   humanInputReported: boolean;
   onDestroyed: () => void;
@@ -22,9 +25,23 @@ interface InlineSurfaceRecord {
   onInput: (event: Electron.Event, input: { type: string }) => void;
 }
 
+export interface InlineBrowserHostLayoutSource {
+  key: object;
+  observe(listener: (bounds: Rectangle | null, raised: boolean) => void): () => void;
+  onDisposed?(listener: () => void): (() => void) | null;
+}
+
+interface InlineHostLayoutState {
+  key: object;
+  bounds: Rectangle | null | undefined;
+  stopObserving: () => void;
+  stopDisposed: () => void;
+}
+
 /** Places session-owned native browser views without participating in tab focus or activation. */
 export class InlineSurfaceManager {
   private readonly surfaces = new Map<string, InlineSurfaceRecord>();
+  private readonly hostLayouts = new Map<string, InlineHostLayoutState>();
 
   constructor(
     private readonly views: InlineBrowserViewSource,
@@ -52,7 +69,11 @@ export class InlineSurfaceManager {
 
     if (!visible) {
       const current = this.surfaces.get(sessionId);
-      if (current?.view === view && current.owner === owner) this.detach(current);
+      if (current?.view === view && current.owner === owner) {
+        current.rect = rect;
+        current.visible = false;
+        this.detach(current);
+      }
       else {
         if (current) this.closeSession(sessionId);
         try { owner.contentView.removeChildView(view); } catch { /* already detached */ }
@@ -63,19 +84,44 @@ export class InlineSurfaceManager {
     if (![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return false;
 
     const record = this.recordFor(sessionId, view, owner);
+    record.rect = rect;
+    record.visible = true;
+    return this.place(record);
+  }
 
-    try {
-      if (!record.attached) {
-        owner.contentView.addChildView(view);
-        record.attached = true;
-      }
-      view.setBounds({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-    } catch {
-      this.closeSession(sessionId);
-      return false;
+  /** Use the sender's owning tab bounds to translate and clip renderer-local card geometry. */
+  setHostLayout(sessionId: string, source: InlineBrowserHostLayoutSource | null): void {
+    const existing = this.hostLayouts.get(sessionId);
+    if (source && existing?.key === source.key) return;
+    if (existing) this.stopObservingHost(sessionId, existing);
+    if (!source) {
+      const record = this.surfaces.get(sessionId);
+      if (record) this.place(record);
+      return;
     }
 
-    return true;
+    const state: InlineHostLayoutState = {
+      key: source.key,
+      bounds: undefined,
+      stopObserving: () => undefined,
+      stopDisposed: () => undefined,
+    };
+    this.hostLayouts.set(sessionId, state);
+    state.stopObserving = source.observe((bounds, raised) => {
+      if (this.hostLayouts.get(sessionId) !== state) return;
+      state.bounds = bounds;
+      const record = this.surfaces.get(sessionId);
+      if (!record) return;
+      if (bounds === null) this.detach(record);
+      else if (record.visible) this.place(record, raised);
+    });
+    const stopDisposed = source.onDisposed?.(() => {
+      if (this.hostLayouts.get(sessionId) !== state) return;
+      state.bounds = null;
+      const record = this.surfaces.get(sessionId);
+      if (record) this.detach(record);
+    });
+    if (stopDisposed) state.stopDisposed = stopDisposed;
   }
 
   /** Rearm human-takeover reporting after the session hands control back to its agent. */
@@ -88,6 +134,8 @@ export class InlineSurfaceManager {
   /** Remove every attachment and event listener when a browser session closes. */
   closeSession(sessionId: string): void {
     const record = this.surfaces.get(sessionId);
+    const hostLayout = this.hostLayouts.get(sessionId);
+    if (hostLayout) this.stopObservingHost(sessionId, hostLayout);
 
     if (!record) return;
 
@@ -105,7 +153,7 @@ export class InlineSurfaceManager {
   }
 
   closeAll(): void {
-    for (const sessionId of [...this.surfaces.keys()]) this.closeSession(sessionId);
+    for (const sessionId of new Set([...this.surfaces.keys(), ...this.hostLayouts.keys()])) this.closeSession(sessionId);
   }
 
   ownsView(view: WebContentsView): boolean {
@@ -130,8 +178,11 @@ export class InlineSurfaceManager {
 
     const webContents = view.webContents;
     const record: InlineSurfaceRecord = {
+      sessionId,
       view,
       owner,
+      rect: { x: 0, y: 0, width: 0, height: 0 },
+      visible: false,
       attached: false,
       humanInputReported: false,
       onDestroyed: () => this.closeSession(sessionId),
@@ -161,5 +212,49 @@ export class InlineSurfaceManager {
       try { record.owner.contentView.removeChildView(record.view); } catch { /* already detached */ }
     }
     record.attached = false;
+  }
+
+  private place(record: InlineSurfaceRecord, raised = false): boolean {
+    if (!record.visible) {
+      this.detach(record);
+      return true;
+    }
+    const hostLayout = this.hostLayouts.get(record.sessionId);
+    if (hostLayout && hostLayout.bounds === undefined) {
+      this.detach(record);
+      return true;
+    }
+    const hostBounds = hostLayout?.bounds;
+    if (hostBounds === null) {
+      this.detach(record);
+      return true;
+    }
+
+    const x = hostBounds ? Math.max(0, record.rect.x) : record.rect.x;
+    const y = hostBounds ? Math.max(0, record.rect.y) : record.rect.y;
+    const width = hostBounds ? Math.min(hostBounds.width, record.rect.x + record.rect.width) - x : record.rect.width;
+    const height = hostBounds ? Math.min(hostBounds.height, record.rect.y + record.rect.height) - y : record.rect.height;
+    if (width < 1 || height < 1) {
+      this.detach(record);
+      return true;
+    }
+
+    try {
+      record.view.setBounds({ x: x + (hostBounds?.x ?? 0), y: y + (hostBounds?.y ?? 0), width, height });
+      if (!record.attached || raised) {
+        record.owner.contentView.addChildView(record.view);
+        record.attached = true;
+      }
+    } catch {
+      this.closeSession(record.sessionId);
+      return false;
+    }
+    return true;
+  }
+
+  private stopObservingHost(sessionId: string, state: InlineHostLayoutState): void {
+    state.stopObserving();
+    state.stopDisposed();
+    if (this.hostLayouts.get(sessionId) === state) this.hostLayouts.delete(sessionId);
   }
 }

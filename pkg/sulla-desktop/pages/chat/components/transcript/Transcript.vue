@@ -33,9 +33,12 @@
         <DetailedTimeline
           v-if="reportingLevel === 'debug'"
           :items="detailedTimeline"
+          :browser-sessions="browserSessions"
+          :toast-controller="actionToasts"
           :register-element="(id, element) => jumper.register(id, element)"
           @stop="controller.stop()"
           @resend="resend"
+          @toggle-browser="browserExpansion.toggle($event)"
         />
         <template v-else>
           <template v-for="(entry, index) in renderedEntries" :key="entry.id">
@@ -114,7 +117,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
@@ -159,7 +162,7 @@ const browserProjection = new InlineBrowserTranscriptProjection();
 const rootThreadId = computed(() => controller.thread.value.backendThreadId ?? controller.thread.value.id);
 const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadId.value));
 watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
-watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions), { immediate: true });
+watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
 const reporting = new TranscriptReporting();
 const decisions = ChatDecisions.useChatDecisions();
@@ -263,12 +266,17 @@ onBeforeUnmount(() => {
 
 // Sent but nothing back yet: show a live "working" row instead of nothing.
 const waiting = computed(() => waitingOn(controller.messages.value, controller.isRunning.value));
-const detailedTimeline = computed(() => timelineProjection.project(
-  transcriptMessages.value,
-  transcriptEntries.value,
-  agentState?.snapshot.value.rows,
-  typingIndicator.waitingFallbackVisible ? waiting.value : null,
-  threadAgentActivity?.traceHistories.value,
+const detailedTimeline = computed(() => browserProjection.projectDetailed(
+  timelineProjection.project(
+    transcriptMessages.value,
+    transcriptEntries.value,
+    agentState?.snapshot.value.rows,
+    typingIndicator.waitingFallbackVisible ? waiting.value : null,
+    threadAgentActivity?.traceHistories.value,
+  ),
+  chatBrowserSessions.value,
+  rootThreadId.value,
+  browserExpansion,
 ));
 function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
   const entries: Array<{ id: string; sourceId?: string }> = [];
@@ -276,7 +284,8 @@ function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
     if (item.kind === 'header') continue;
     if (item.kind === 'trace') entries.push({ id: item.row.id, sourceId: item.row.sourceMessageId });
     else if (item.kind === 'message') entries.push({ id: item.entry.id, sourceId: item.entry.sourceId });
-    else entries.push({ id: item.id, sourceId: String(item.message.id) });
+    else if (item.kind === 'waiting') entries.push({ id: item.id, sourceId: String(item.message.id) });
+    else entries.push({ id: item.id, sourceId: item.id });
   }
   return entries;
 }

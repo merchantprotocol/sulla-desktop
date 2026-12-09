@@ -6,12 +6,19 @@ import Electron from 'electron';
 
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { InlineBrowserChannels, type InlineBrowserBoundsRequest } from '@pkg/shared/inlineBrowser';
-import { InlineSurfaceManager, type InlineBrowserWindowLookup } from '@pkg/window/InlineSurfaceManager';
+import { InlineSurfaceManager, type InlineBrowserHostLayoutSource, type InlineBrowserWindowLookup } from '@pkg/window/InlineSurfaceManager';
 import type { InlineBrowserHumanInputSink, InlineBrowserViewSource } from '@pkg/main/browserTabs/InlineBrowserPorts';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 import type { MainProcessIpcContext, MainProcessIpcStep } from './MainProcessIpcContext';
 
 export type InlineBrowserSenderWindow = (sender: Electron.WebContents) => Electron.BrowserWindow | null;
+
+export interface InlineBrowserTabHostLayoutSource {
+  hostViewForSender(sender: Electron.WebContents): Electron.WebContentsView | null;
+  observeHostLayout(sender: Electron.WebContents, listener: (bounds: Electron.Rectangle | null, raised: boolean) => void): () => void;
+  onHostDisposed(sender: Electron.WebContents, listener: () => void): (() => void) | null;
+}
 
 /** Owns renderer-to-native bounds placement for session-specific inline browser surfaces. */
 export class InlineBrowserViewIpc implements MainProcessIpcStep {
@@ -22,6 +29,11 @@ export class InlineBrowserViewIpc implements MainProcessIpcStep {
     private readonly humanInput?: InlineBrowserHumanInputSink,
     private readonly senderWindow: InlineBrowserSenderWindow = sender => agentWindowFromSender(sender),
     private readonly windows: InlineBrowserWindowLookup = Electron.BrowserWindow,
+    private readonly tabHosts: InlineBrowserTabHostLayoutSource = {
+      hostViewForSender: sender => InternalTabViewManager.getInstance().hostViewForSender(sender),
+      observeHostLayout: (sender, listener) => InternalTabViewManager.getInstance().observeHostLayout(sender, listener),
+      onHostDisposed: (sender, listener) => InternalTabViewManager.getInstance().onHostDisposed(sender, listener),
+    },
   ) {}
 
   async register(ctx: MainProcessIpcContext): Promise<void> {
@@ -45,6 +57,13 @@ export class InlineBrowserViewIpc implements MainProcessIpcStep {
       const owner = this.senderWindow(event.sender);
       if (!owner || owner.isDestroyed() || source.ownerWindowId(request.sessionId) !== owner.id) return;
 
+      const hostView = this.tabHosts.hostViewForSender(event.sender);
+      const hostLayout: InlineBrowserHostLayoutSource | null = hostView ? {
+        key: event.sender,
+        observe: listener => this.tabHosts.observeHostLayout(event.sender, listener),
+        onDisposed: listener => this.tabHosts.onHostDisposed(event.sender, listener),
+      } : null;
+      manager.setHostLayout(request.sessionId, hostLayout);
       ctx.tabs().setInlineSurfaceBounds(request.sessionId, request.rect, request.visible);
     });
   }

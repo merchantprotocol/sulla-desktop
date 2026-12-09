@@ -21,9 +21,10 @@ import { lazyScreen } from '../pages/agent/lazyScreen';
 import { AgentStateClient } from '@pkg/services/agentState/AgentStateClient';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 import { ThemeStore } from '@pkg/composables/useTheme';
-import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
+import type { ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
 import { startWindowContextHydration } from '@pkg/sulla';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { ChatActivityForwarder } from './ChatActivityForwarder';
 
 ThemeStore.shared().applyCachedTheme();
 
@@ -59,6 +60,9 @@ const tabHost = new URLSearchParams(window.location.search).get('tabHost') === '
 const hostedTabId = new URLSearchParams(window.location.search).get('tabId') || '';
 if (tabHost && hostedTabId) {
   let graphRunning = false;
+  const activityForwarder = new ChatActivityForwarder({
+    send: (channel, tabId, running, activity) => ipcRenderer.send(channel, tabId, running, activity),
+  });
   const onChatRunning = (event: Event) => {
     const detail = (event as CustomEvent<{ tabId?: string; running?: boolean }>).detail;
     if (detail?.tabId === hostedTabId && typeof detail.running === 'boolean') {
@@ -68,11 +72,7 @@ if (tabHost && hostedTabId) {
   };
   const onChatActivity = (event: Event) => {
     const detail = (event as CustomEvent<ChatTabActivitySnapshot & { tabId?: string }>).detail;
-    if (detail?.tabId !== hostedTabId || !isChatTabActivitySnapshot(detail)) return;
-    ipcRenderer.send('internal-tab-view:chat-running', hostedTabId, graphRunning, {
-      state: detail.state,
-      ...(detail.detail ? { detail: detail.detail } : {}),
-    });
+    activityForwarder.forward(hostedTabId, graphRunning, detail);
   };
   window.addEventListener('sulla:chat-running', onChatRunning);
   window.addEventListener('sulla:chat-activity', onChatActivity);

@@ -5,6 +5,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
+import type { DetailedTimelineItem } from '../../components/transcript/DetailedTimelineProjection';
 import type { TranscriptEntry } from '../../components/transcript/toolGroups';
 import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from './InlineBrowserTranscriptProjection';
 
@@ -47,5 +48,21 @@ describe('InlineBrowserTranscriptProjection', () => {
     expansion.sync([oldSession, latest, session('newest', 3)]);
     rows = projection.project([], [oldSession, latest, session('newest', 3)], 'root-1', expansion);
     expect(rows.filter(row => row.kind === 'browser' && row.expanded).map(row => row.id)).toEqual(['inline-browser:newest']);
+  });
+
+  it('inserts the main agent browser card into the detailed timeline by creation time', () => { // risk: transcript visibility — Detailed view must not hide the main agent's live browser
+    const projection = new InlineBrowserTranscriptProjection();
+    const expansion = new InlineBrowserCardExpansionState();
+    const current = session('main-browser', 5);
+    const worker = session('worker-browser', 6, { executionThreadId: 'worker-thread' });
+    expansion.sync([current, worker], 'root-1');
+    const timeline: DetailedTimelineItem[] = [{
+      id: 'header:turn-1', at: 1, kind: 'header', header: { agent: 'Sulla', time: '1:00', metadata: [] },
+    }];
+
+    const projected = projection.projectDetailed(timeline, [current, worker], 'root-1', expansion);
+
+    expect(projected.map(item => item.id)).toEqual(['header:turn-1', 'inline-browser:main-browser']);
+    expect(projected[1]).toMatchObject({ kind: 'browser', expanded: true, session: current });
   });
 });
