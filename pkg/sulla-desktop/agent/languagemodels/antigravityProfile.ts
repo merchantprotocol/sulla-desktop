@@ -9,26 +9,40 @@ import path from 'node:path';
 
 import paths from '@pkg/utils/paths';
 
-function generationFile(): string {
-  return path.join(paths.appHome, 'antigravity-profile-generation');
+/** Persists the current Antigravity profile generation so account switches get a fresh session namespace. */
+export class AntigravityProfileStore {
+  private generationFile(): string {
+    return path.join(paths.appHome, 'antigravity-profile-generation');
+  }
+
+  async conversationKey(threadId: string): Promise<string> {
+    try {
+      const generation = (await readFile(this.generationFile(), 'utf8')).trim();
+      if (!/^[0-9a-f-]{36}$/.test(generation)) throw new Error('Invalid Antigravity connection state.');
+      return `${ generation }:${ threadId }`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return threadId;
+      throw error;
+    }
+  }
+
+  /** Start a fresh provider-session namespace without deleting Sulla conversations. */
+  async rotate(): Promise<void> {
+    const generation = randomUUID();
+    const file = this.generationFile();
+    const temporary = `${ file }.${ generation }`;
+    await writeFile(temporary, generation, { mode: 0o600, flag: 'wx' });
+    try { await rename(temporary, file) } finally { await unlink(temporary).catch(() => {}) }
+  }
 }
 
+const antigravityProfileStore = new AntigravityProfileStore();
+
 export async function antigravityConversationKey(threadId: string): Promise<string> {
-  try {
-    const generation = (await readFile(generationFile(), 'utf8')).trim();
-    if (!/^[0-9a-f-]{36}$/.test(generation)) throw new Error('Invalid Antigravity connection state.');
-    return `${ generation }:${ threadId }`;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return threadId;
-    throw error;
-  }
+  return antigravityProfileStore.conversationKey(threadId);
 }
 
 /** Start a fresh provider-session namespace without deleting Sulla conversations. */
 export async function rotateAntigravityProfile(): Promise<void> {
-  const generation = randomUUID();
-  const file = generationFile();
-  const temporary = `${ file }.${ generation }`;
-  await writeFile(temporary, generation, { mode: 0o600, flag: 'wx' });
-  try { await rename(temporary, file) } finally { await unlink(temporary).catch(() => {}) }
+  return antigravityProfileStore.rotate();
 }

@@ -50,38 +50,50 @@ export interface ProviderRuntimeStatus {
   ready:           boolean;
 }
 
-let antigravityStatus = new SingleFlightTtlCache<ProviderRuntimeStatus['commandLine']>(30_000);
+class AntigravityStatusCache {
+  private cache = new SingleFlightTtlCache<ProviderRuntimeStatus['commandLine']>(30_000);
+
+  clear(): void {
+    // A probe that began before logout must not repopulate the new profile's cache.
+    this.cache = new SingleFlightTtlCache(30_000);
+  }
+
+  get(): Promise<ProviderRuntimeStatus['commandLine']> {
+    const cache = this.cache;
+    return cache.fresh() ?? cache.join(async() => {
+      const base = { required: true, command: 'agy' };
+      const options = { runInGuest: true, timeoutMs: 10_000, maxOutputChars: 8_000 };
+      const version = await runCommand(antigravityGuestCommand('--version'), [], options);
+      if (version.exitCode !== 0) {
+        return { ...base, installed: false, error: 'Choose Connect Google Antigravity to install the CLI.' };
+      }
+      const installed = { ...base, installed: true, version: (version.stdout || version.stderr).trim() };
+      const help = await runCommand(antigravityGuestCommand('--help'), [], options);
+      const flags = `${ help.stdout }\n${ help.stderr }`;
+      if (!flags.includes('--input-format') || !flags.includes('--output-format')) {
+        return { ...installed, authenticated: false, error: 'Choose Connect Google Antigravity to update the CLI.' };
+      }
+      const models = await runCommand(antigravityGuestCommand('models'), [], options);
+      const authenticated = models.exitCode === 0 && !!models.stdout.trim();
+      const status = authenticated
+        ? { ...installed, authenticated }
+        : {
+          ...installed, authenticated, error: 'Choose Connect Google Antigravity to sign in with Google.',
+        };
+      if (authenticated) cache.store(status);
+      return status;
+    });
+  }
+}
+
+const antigravityStatusCache = new AntigravityStatusCache();
 
 export function clearAntigravityStatus(): void {
-  // A probe that began before logout must not repopulate the new profile's cache.
-  antigravityStatus = new SingleFlightTtlCache(30_000);
+  antigravityStatusCache.clear();
 }
 
 async function getAntigravityStatus(): Promise<ProviderRuntimeStatus['commandLine']> {
-  const cache = antigravityStatus;
-  return cache.fresh() ?? cache.join(async() => {
-    const base = { required: true, command: 'agy' };
-    const options = { runInGuest: true, timeoutMs: 10_000, maxOutputChars: 8_000 };
-    const version = await runCommand(antigravityGuestCommand('--version'), [], options);
-    if (version.exitCode !== 0) {
-      return { ...base, installed: false, error: 'Choose Connect Google Antigravity to install the CLI.' };
-    }
-    const installed = { ...base, installed: true, version: (version.stdout || version.stderr).trim() };
-    const help = await runCommand(antigravityGuestCommand('--help'), [], options);
-    const flags = `${ help.stdout }\n${ help.stderr }`;
-    if (!flags.includes('--input-format') || !flags.includes('--output-format')) {
-      return { ...installed, authenticated: false, error: 'Choose Connect Google Antigravity to update the CLI.' };
-    }
-    const models = await runCommand(antigravityGuestCommand('models'), [], options);
-    const authenticated = models.exitCode === 0 && !!models.stdout.trim();
-    const status = authenticated
-      ? { ...installed, authenticated }
-      : {
-        ...installed, authenticated, error: 'Choose Connect Google Antigravity to sign in with Google.',
-      };
-    if (authenticated) cache.store(status);
-    return status;
-  });
+  return antigravityStatusCache.get();
 }
 
 export function getAiProviderIntegrations() {

@@ -33,19 +33,31 @@ export function isDesktopAntigravityThread(metadata: {
     !metadata.isSubAgent && !metadata.delegatedJobId && !metadata.relayed;
 }
 
-// All Desktop Antigravity turns share one Google CLI profile.
-let profileChanging = false;
-let activeTurns = 0;
+/** Coordinates exclusive profile changes against active Desktop Antigravity turns. */
+export class AntigravityProfileGuard {
+  private profileChanging = false;
+  private activeTurns = 0;
+
+  acquireProfileChange(): () => void {
+    if (this.profileChanging) throw new Error('An Antigravity connection change is already in progress.');
+    if (this.activeTurns) throw new Error('Wait for Antigravity to finish its active chat turns before changing accounts.');
+    this.profileChanging = true;
+    return () => { this.profileChanging = false };
+  }
+
+  async withProfile<T>(run: () => Promise<T>): Promise<T> {
+    if (this.profileChanging) throw new Error('Finish changing the Antigravity connection before starting a chat turn.');
+    this.activeTurns++;
+    try { return await run() } finally { this.activeTurns-- }
+  }
+}
+
+const antigravityProfileGuard = new AntigravityProfileGuard();
 
 export function acquireAntigravityProfileChange(): () => void {
-  if (profileChanging) throw new Error('An Antigravity connection change is already in progress.');
-  if (activeTurns) throw new Error('Wait for Antigravity to finish its active chat turns before changing accounts.');
-  profileChanging = true;
-  return () => { profileChanging = false };
+  return antigravityProfileGuard.acquireProfileChange();
 }
 
 export async function withAntigravityProfile<T>(run: () => Promise<T>): Promise<T> {
-  if (profileChanging) throw new Error('Finish changing the Antigravity connection before starting a chat turn.');
-  activeTurns++;
-  try { return await run() } finally { activeTurns-- }
+  return antigravityProfileGuard.withProfile(run);
 }

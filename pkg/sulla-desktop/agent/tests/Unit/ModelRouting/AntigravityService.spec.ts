@@ -24,7 +24,9 @@ vi.mock('@pkg/utils/logging', () => ({ default: new Proxy({}, { get: (_target, t
 vi.mock('../../../languagemodels/providerSessionStore', () => ({
   providerSessionStore: { get: mocks.getSession, set: mocks.setSession, delete: mocks.deleteSession },
 }));
-vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve(prompt) }));
+vi.mock('../../../tools/agents/workerMessaging', () => ({
+  prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve({ prompt, acknowledge: () => Promise.resolve() }),
+}));
 vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: () => Promise.resolve() }));
 vi.mock('../../../database/models/MeterableUsageModel', () => ({ MeterableUsageModel: { accrue: () => Promise.resolve() } }));
 
