@@ -21,6 +21,7 @@ import { VaultKeyIpc } from './VaultKeyIpc';
 import { DesktopVaultStateDependencies, VaultStateCoordinator } from './VaultStateCoordinator';
 import { VaultTransferIpc } from './VaultTransferIpc';
 import { VaultViewIpc } from './VaultViewIpc';
+import { InlineBrowserViewIpc } from './InlineBrowserViewIpc';
 import { WindowContextInitializer } from './WindowContextInitializer';
 
 /**
@@ -53,5 +54,6 @@ export class SullaStartup {
     new SecurityIpc(),
     new RuntimeIpc(),
     new VaultTransferIpc(),
+    new InlineBrowserViewIpc(),
   ]);
 }

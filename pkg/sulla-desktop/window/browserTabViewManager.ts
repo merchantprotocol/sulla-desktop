@@ -12,6 +12,8 @@ import { AgentScreenshotCapture, type CapturePlacement } from '@pkg/main/browser
 import { AgentViewportPolicy, type AgentViewport } from '@pkg/main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import type { InlineBrowserRect } from '@pkg/shared/inlineBrowser';
+import { InlineSurfaceManager } from '@pkg/window/InlineSurfaceManager';
 import { BrowserPermissionPolicy, SitePermissionStore, originOf } from '@pkg/main/browserTabs/browserPermissions';
 import { BROWSER_SESSION_PARTITION, getBrowserSession } from '@pkg/main/browserTabs/browserSession';
 import { isRecentSyntheticInput } from '@pkg/main/browserTabs/syntheticInput';
@@ -196,12 +198,27 @@ export class BrowserTabViewManager {
   private sessionInitialised = false;
   /** Subscribers notified for every tab view created (see onViewCreated). */
   private viewCreatedListeners = new Set<(tabId: string, wc: Electron.WebContents) => void>();
+  /** Inline surfaces have independent placement and are deliberately excluded from focused-tab reconciliation. */
+  private inlineSurfaceManager: InlineSurfaceManager | null = null;
   private webRequestFixer: SullaWebRequestFixer | null = null;
 
   private constructor(readonly agentViewports: AgentViewportPolicy, readonly agentScreenshots: AgentScreenshotCapture,
     readonly parkedEmulation: ParkedViewportEmulation,
     /** Views (the vault popup) kept above whichever page view this manager promotes. */
     readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console)) {}
+
+  registerInlineSurfaceManager(manager: InlineSurfaceManager): void {
+    this.inlineSurfaceManager?.closeAll();
+    this.inlineSurfaceManager = manager;
+  }
+
+  setInlineSurfaceBounds(sessionId: string, rect: InlineBrowserRect, visible: boolean): boolean {
+    return this.inlineSurfaceManager?.setBounds(sessionId, rect, visible) ?? false;
+  }
+
+  resetInlineSurfaceHumanInput(sessionId: string): void {
+    this.inlineSurfaceManager?.resetHumanInput(sessionId);
+  }
 
   displayDpr(window: Electron.BrowserWindow | null): number | null {
     return window && !window.isDestroyed() ? Electron.screen.getDisplayMatching(window.getBounds()).scaleFactor : null;
@@ -220,6 +237,7 @@ export class BrowserTabViewManager {
   beginShutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    this.inlineSurfaceManager?.closeAll();
     for (const tabId of this.retryTimers.keys()) this.stopRetry(tabId);
     if (this.healthMonitor) {
       clearInterval(this.healthMonitor);
@@ -476,6 +494,8 @@ export class BrowserTabViewManager {
     if (!view) {
       return;
     }
+
+    this.inlineSurfaceManager?.closeView(view);
 
     const mainWindow = this.ownerFor(tabId);
 
@@ -756,8 +776,8 @@ export class BrowserTabViewManager {
    *     compositor keeps producing frames for CDP screenshots independently
    *     of the human pane. The capturePage health probe remains separate.
    *
-   * This is the ONLY place in the codebase that mutates
-   * contentView.addChildView / removeChildView / setBounds for tab views.
+   * Inline session views are excluded from this focus-driven reconciliation;
+   * their independent InlineSurfaceManager owns their attachment and bounds.
    */
   private reconcileVisibility(ownerWindow?: Electron.BrowserWindow, onlyTabId?: string, refreshEmulation = false): number {
     if (this.shuttingDown) return 0;
@@ -773,6 +793,7 @@ export class BrowserTabViewManager {
 
     for (const [tabId, view] of this.views) {
       if ((onlyTabId !== undefined && onlyTabId !== tabId) || this.owners.get(tabId) !== mainWindow) continue;
+      if (this.inlineSurfaceManager?.ownsView(view)) continue;
       if (tabId === focusedTabId) this.captureBounds.delete(view);
       if (tabId === focusedTabId && !this.awaitingOwnerBounds.has(tabId)) {
         // Explicitly clear any native hidden state before attaching/promoting
@@ -885,6 +906,7 @@ export class BrowserTabViewManager {
   sleepIdleViews(now = Date.now()): void {
     for (const [tabId, view] of this.views) {
       const owner = this.ownerFor(tabId);
+      if (this.inlineSurfaceManager?.ownsView(view)) continue;
       if ((owner && tabId === this.focusedFor(owner)) || this.sleepingTabs.has(tabId)) continue;
       const wc = view.webContents;
       try {
@@ -1119,6 +1141,10 @@ export class BrowserTabViewManager {
 
   getWebContents(tabId: string): Electron.WebContents | null {
     return this.views.get(tabId)?.webContents ?? null;
+  }
+
+  getView(tabId: string): Electron.WebContentsView | null {
+    return this.views.get(tabId) ?? null;
   }
 
   /** Returns the SullaWebRequestFixer instance for the shared browser session. */
