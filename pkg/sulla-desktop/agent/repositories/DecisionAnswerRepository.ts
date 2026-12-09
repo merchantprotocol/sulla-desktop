@@ -20,7 +20,7 @@ export class DecisionAnswerRepository {
 
   /** The answer, exact-thread transcript entry, and durable inbox message commit together. */
   async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
-    options: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null } = {}): Promise<DecisionRecord | undefined> {
+    options: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null; note?: string } = {}): Promise<DecisionRecord | undefined> {
     const messageId = `decision-answer:${ record.id }`;
     const transcriptMessageId = `user_${ messageId }`;
     const transcriptRowId = `${ record.conversationId }:${ transcriptMessageId }`;
@@ -33,7 +33,8 @@ export class DecisionAnswerRepository {
       threadId: actor.kind === 'agent' ? actor.threadId : record.route?.chain.at(-1)?.threadId ?? record.conversationId,
       agentId: actor.kind === 'agent' ? actor.agentId ?? 'agent' : 'human',
       action: 'answered', at: Date.now(),
-      ...(actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}),
+      ...(actor.kind === 'human' && options.note ? { note: options.note.slice(0, 500) }
+        : actor.kind === 'agent' && actor.note ? { note: actor.note.slice(0, 500) } : {}),
     }];
     const expectedHolder = actor.kind === 'agent' ? record.route?.holderIndex ?? null : null;
     const verifiedOrigin = options.originHeaderId
