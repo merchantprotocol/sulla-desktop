@@ -155,7 +155,6 @@ const answerable = computed(() => {
 const decisionLabel = computed(() => {
   const record = inlineRecord.value;
   if (!record) return undefined;
-  if (DecisionAttention.heldByAgent(record, decisions.now.value)) return 'Waiting on agent';
   if (record.kind === 'approval' && (record.status === 'expired' || record.expiresAt <= decisions.now.value)) return 'Expired';
   // Keep the original Done/Replied or Answered state for a finished answer.
   if (record.status === 'answered' || record.answerDelivery === 'delivered') return undefined;

@@ -840,7 +840,11 @@ export class BrowserTabViewManager {
         const placement = `${ mainWindow.id }:${ parked.x },${ parked.y },${ parked.width },${ parked.height }`;
         // Already parked here — re-bounding and re-ordering it again is pure
         // native churn on every switch.
-        if (this.appliedPlacement.get(view) === placement) {
+        // Inline surfaces may detach this view without changing its parked
+        // bounds. The placement cache alone is not proof that Electron still
+        // has the child attached; detached WebContentsViews stop painting in
+        // Electron 40, so reattach before treating the compositor as warm.
+        if (this.appliedPlacement.get(view) === placement && mainWindow.contentView.children.includes(view)) {
           this.parkedEmulation.apply(view.webContents, parked, refreshEmulation);
           continue;
         }
@@ -1756,6 +1760,7 @@ export class BrowserTabViewManager {
     // The injected menu reports clicks through __sullaBridgeEmit, which the
     // page itself can also call. Only honour an action while a menu Sulla
     // actually opened (from a native right-click) is live, and only once.
+    let menuGeneration = 0;
     let armedMenu: {
       until: number; generation: number; frame: Electron.WebFrameMain; owner: Electron.BrowserWindow;
       linkURL: string; srcURL: string; selectionText: string;
@@ -1784,6 +1789,7 @@ export class BrowserTabViewManager {
       const frame = wc.mainFrame;
       armedMenu = {
         until: Date.now() + CONTEXT_MENU_ARM_MS,
+        generation: ++menuGeneration,
         frame,
         owner,
         linkURL: ctx.linkURL,

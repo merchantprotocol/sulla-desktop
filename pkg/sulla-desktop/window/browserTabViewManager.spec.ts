@@ -52,13 +52,27 @@ import { VaultViewManager } from './vaultViewManager';
 import { WindowOverlayLayers } from './WindowOverlayLayers';
 import Logging from '@pkg/utils/logging';
 
-const ownerWindow = (id: number) => ({
-  id,
-  isDestroyed: () => false,
-  once: vi.fn(),
-  setContentProtection: vi.fn(),
-  contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
-});
+const ownerWindow = (id: number) => {
+  const children: unknown[] = [];
+  return {
+    id,
+    isDestroyed: () => false,
+    once: vi.fn(),
+    setContentProtection: vi.fn(),
+    contentView: {
+      children,
+      addChildView: vi.fn((view: unknown, index?: number) => {
+        const existingIndex = children.indexOf(view);
+        if (existingIndex !== -1) children.splice(existingIndex, 1);
+        children.splice(index === undefined ? children.length : index, 0, view);
+      }),
+      removeChildView: vi.fn((view: unknown) => {
+        const existingIndex = children.indexOf(view);
+        if (existingIndex !== -1) children.splice(existingIndex, 1);
+      }),
+    },
+  };
+};
 
 const managerWith = (tabId: string, view: any, owner: any) => {
   const manager = Object.create(BrowserTabViewManager.prototype) as any;
@@ -472,8 +486,11 @@ describe('inline browser surface visibility', () => {
     (manager as any).views.set(sessionId, view);
     (manager as any).owners.set(sessionId, owner);
     (manager as any).focusedTabIds.set(owner.id, 'human-tab');
-    manager.agentViewports.set(webContents, laptop);
-    manager.parkedEmulation.apply(webContents, laptop);
+    manager.setAgentViewport(sessionId, laptop);
+    // Seed the cached parked placement before the inline surface attaches.
+    // Detaching the surface without changing its old bounds must still make
+    // reconciliation reattach it for the next agent screenshot.
+    manager.setBounds(sessionId, pane, owner as any);
     const surfaces = new InlineSurfaceManager({
       getView: id => id === sessionId ? view as never : null,
       ownerWindowId: id => id === sessionId ? owner.id : null,
@@ -493,6 +510,7 @@ describe('inline browser surface visibility', () => {
     expect(edge.emulated).toEqual(laptop);
     const hiddenCapture = await manager.agentScreenshots.capture(webContents, once => manager.beginTabCapture(sessionId, webContents, once));
     expect(hiddenCapture.metadata.viewport).toEqual(visibleCapture.metadata.viewport);
+    expect(owner.contentView.children).toContain(view);
     expect(edge.view.setVisible).toHaveBeenLastCalledWith(true);
     expect(owner.contentView.addChildView).toHaveBeenLastCalledWith(view, 0);
     expect(surfaces.ownsView(view as never)).toBe(false);
@@ -503,6 +521,55 @@ describe('inline browser surface visibility', () => {
     expect(view.focus).not.toHaveBeenCalled();
     expect(view.show).not.toHaveBeenCalled();
     expect(view.moveTop).not.toHaveBeenCalled();
+  });
+
+  it('reattaches a detached hidden inline view before the CDP screenshot waits for a frame', async() => {
+    // risk: a hidden/detached agent page never paints, so browser/screenshot times out
+    vi.useFakeTimers();
+    try {
+      const owner = { ...ownerWindow(45), focus: vi.fn(), show: vi.fn(), getBounds: () => ({ x: 0 }) };
+      const sessionId = 'inline-hidden-capture';
+      const edge = new CaptureEdge();
+      Object.assign(edge.contents, { once: edge.once.bind(edge), removeListener: edge.removeListener.bind(edge) });
+      const view = Object.assign(edge.view, { focus: vi.fn(), show: vi.fn(), moveTop: vi.fn() });
+      const webContents = edge.contents as unknown as Electron.WebContents;
+      const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [
+        new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(),
+      ]);
+      (manager as any).views.set(sessionId, view);
+      (manager as any).owners.set(sessionId, owner);
+      (manager as any).focusedTabIds.set(owner.id, 'human-tab');
+      manager.setAgentViewport(sessionId, laptop);
+      manager.setBounds(sessionId, pane, owner as any);
+      const surfaces = new InlineSurfaceManager({
+        getView: id => id === sessionId ? view as never : null,
+        ownerWindowId: id => id === sessionId ? owner.id : null,
+      }, { onHumanInput: vi.fn() }, { fromId: id => id === owner.id ? owner as never : null }, () => false);
+      manager.registerInlineSurfaceManager(surfaces);
+      expect(manager.setInlineSurfaceBounds(sessionId, pane, true)).toBe(true);
+      expect(owner.contentView.children).toContain(view);
+
+      // Simulate a hidden card detaching its native surface. CDP returns only
+      // when the real parent has reattached the parked WebContentsView.
+      expect(manager.setInlineSurfaceBounds(sessionId, pane, false)).toBe(true);
+      edge.captureFrame.mockImplementationOnce(() => owner.contentView.children.includes(view)
+        ? Promise.resolve({ data: 'real-image' })
+        : new Promise(() => {}));
+
+      const capture = manager.agentScreenshots.capture(webContents,
+        once => manager.beginTabCapture(sessionId, webContents, once));
+      const captured = expect(capture).resolves.toMatchObject({ base64: 'real-image', metadata: { liveHumanView: false } });
+      await vi.advanceTimersByTimeAsync(10_001);
+      await captured;
+      expect(owner.contentView.children).toContain(view);
+      expect(edge.sendCommand).toHaveBeenCalledWith('Page.captureScreenshot', expect.any(Object));
+      expect(owner.focus).not.toHaveBeenCalled();
+      expect(owner.show).not.toHaveBeenCalled();
+      expect(view.focus).not.toHaveBeenCalled();
+      expect(view.show).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

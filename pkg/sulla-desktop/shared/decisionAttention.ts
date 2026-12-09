@@ -42,7 +42,7 @@ export class DecisionAttention {
     return this.actionability(now).isRetainedActive(record, now);
   }
 
-  /** A human can act only when an any-authority request is not currently held by an agent. */
+  /** The route holder is a notification hint, not an exclusive answer lock. */
   static heldByAgent(record: DecisionRecord, now = Date.now()): boolean {
     return this.actionability(now).isHeldByAgent(record, now);
   }
@@ -64,7 +64,6 @@ export class DecisionAttention {
   static label(record: DecisionRecord, now = Date.now()): string {
     const actionability = this.actionability(now);
     if (record.supersededBy) return 'Duplicate request';
-    if (actionability.isHeldByAgent(record, now)) return 'With an agent';
     if (record.status === 'approved') return 'Approved';
     if (record.status === 'denied') return 'Denied';
     if (record.answerDelivery === 'interrupted') return 'Answer delivery interrupted';

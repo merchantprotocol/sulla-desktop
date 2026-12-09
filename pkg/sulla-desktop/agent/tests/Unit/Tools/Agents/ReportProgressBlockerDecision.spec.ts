@@ -8,6 +8,7 @@ const fakes = vi.hoisted(() => ({
   taskForThread: vi.fn(),
   appendCheckin: vi.fn(),
   publish: vi.fn(),
+  notifyParent: vi.fn(),
   touch: vi.fn(),
   notifyPresentationChange: vi.fn(),
   itemsForTask: vi.fn(),
@@ -23,6 +24,9 @@ vi.mock('../../../../app/Providers/AgentJobServiceProvider', () => ({
     reviewItems: { itemsForTask: fakes.itemsForTask },
   },
 }));
+vi.mock('../../../../services/ReportProgressParentNotifier', () => ({
+  ReportProgressParentNotifier: class { notify(receipt: unknown) { return fakes.notifyParent(receipt) } },
+}));
 
 import { ReportProgressWorker } from '../../../../tools/agents/report_progress';
 
@@ -33,46 +37,42 @@ class ReportProgressHarness extends ReportProgressWorker {
   }
 }
 
-describe('ReportProgressWorker blocker publication', () => {
+describe('ReportProgressWorker blocker check-ins', () => {
   const receipt = {
-    target: { jobId: 'child-job', taskIndex: 2, threadId: 'child-thread', parentChannel: 'sulla-desktop', label: 'worker' },
+    target: { jobId: 'child-job', taskIndex: 2, threadId: 'child-thread', parentThreadId: 'manager-thread', parentChannel: 'sulla-desktop', label: 'worker' },
     checkin: { step: 'blocked', summary: 'Need a choice', blockers: ['Choose the migration schema'], filesTouched: [], createdAt: 10 },
     blockersChanged: true,
   };
 
-  beforeEach(() => vi.clearAllMocks());
-
-  it('waits for the durable decision publisher before reporting success', async() => {
-    // risk: parent misses an answerable blocker because the child returns before its decision is persisted.
-    let release!: () => void;
+  beforeEach(() => {
+    vi.clearAllMocks();
+    fakes.taskForThread.mockResolvedValue(receipt.target);
     fakes.appendCheckin.mockResolvedValue(receipt);
-    fakes.publish.mockImplementation(() => new Promise<void>(resolve => { release = resolve }));
-    const worker = new ReportProgressHarness();
-    let returned = false;
-    const resultPromise = worker.run('child-thread', { summary: 'Need a choice', blockers: ['Choose the migration schema'] }).then(value => {
-      returned = true;
-      return value;
-    });
+    fakes.notifyParent.mockResolvedValue('sent');
+  });
 
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(fakes.publish).toHaveBeenCalledWith(receipt, 'child-thread', 'sulla-desktop');
-    expect(returned).toBe(false);
-    release();
-    await expect(resultPromise).resolves.toMatchObject({ successBoolean: true });
+  it('persists a blocker as check-in telemetry and alerts its direct parent without creating a decision', async() => {
+    // risk: parent visibility — blockers must stay readable as telemetry and wake the direct parent, never create an acknowledge card.
+    const worker = new ReportProgressHarness();
+
+    await expect(worker.run('child-thread', { summary: 'Need a choice', blockers: ['Choose the migration schema'] }))
+      .resolves.toMatchObject({ successBoolean: true, responseString: expect.stringContaining('"parentAlert": "sent"') });
+
+    expect(fakes.appendCheckin).toHaveBeenCalledWith('child-thread', expect.objectContaining({ blockers: ['Choose the migration schema'] }));
+    expect(fakes.notifyParent).toHaveBeenCalledExactlyOnceWith(receipt);
+    expect(fakes.publish).not.toHaveBeenCalled();
     expect(fakes.notifyPresentationChange).toHaveBeenCalledOnce();
     expect(fakes.touch).not.toHaveBeenCalled();
   });
 
-  it('does not claim success when decision persistence fails', async() => {
-    // risk: user communication — a durable check-in alone must not masquerade as a routed parent decision.
-    fakes.appendCheckin.mockResolvedValue(receipt);
-    fakes.publish.mockRejectedValue(new Error('persistence unavailable'));
+  it('keeps the durable check-in when the parent wake cannot be delivered', async() => {
+    // risk: data accuracy — notification failure must not erase the recorded blocker or falsely claim the parent was woken.
+    fakes.notifyParent.mockResolvedValue('failed');
     const worker = new ReportProgressHarness();
 
     await expect(worker.run('child-thread', { summary: 'Need a choice', blockers: ['Choose the migration schema'] }))
-      .resolves.toMatchObject({ successBoolean: false, errorCode: 'decision_publish_failed' });
-    expect(fakes.notifyPresentationChange).toHaveBeenCalledOnce();
-    expect(fakes.touch).not.toHaveBeenCalled();
+      .resolves.toMatchObject({ successBoolean: true, responseString: expect.stringContaining('"parentAlert": "failed"') });
+    expect(fakes.appendCheckin).toHaveBeenCalledOnce();
+    expect(fakes.publish).not.toHaveBeenCalled();
   });
 });

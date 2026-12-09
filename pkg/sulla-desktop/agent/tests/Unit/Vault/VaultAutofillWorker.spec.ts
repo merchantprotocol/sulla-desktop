@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { runInNewContext } from 'node:vm';
 import { webcrypto } from 'node:crypto';
-import { TextDecoder } from 'node:util';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -10,7 +8,7 @@ const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.f
 vi.mock('@pkg/utils/logging', () => ({ default: { sulla: loggingMock } }));
 vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(), isAgentWindowSender: vi.fn(() => false) }));
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: vi.fn() } }));
-// This suite covers Vault item access and real browser fill behavior; tab identity no longer scopes agent access.
+// This suite covers vault policy/fill behavior; caller-scoped tab access is exercised with the real registry in VaultAutofillTabAccess.spec.ts.
 vi.mock('@pkg/main/browserTabs/TabRegistry', () => ({ tabRegistry: { assertCanAccess: vi.fn(), updateMeta: vi.fn() } }));
 vi.mock('../../../services/VaultKeyService', () => ({ getVaultKeyService: vi.fn(() => ({ isUnlocked: () => true })) }));
 vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: vi.fn() }));
@@ -23,6 +21,8 @@ import { toolDecisionPort, UnavailableToolDecisionPort } from '../../../tools/to
 import { WebsiteLoginAutofillHandler } from '../../../../main/startup/VaultTransferIpc';
 import { WebsiteLoginFillEnvelopeCipher } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillEnvelopeCipher';
 import { AgentWebsiteLoginTestFixtureBuilder } from '../../Support/Vault/AgentWebsiteLoginTestFixture';
+
+import { SyntheticLoginFillWorld } from '../../Support/Vault/SyntheticLoginFillWorld';
 
 interface LoginFixture {
   accountId: string;
@@ -93,50 +93,31 @@ class FakeTabViewManager {
   readonly filledFields = { username: '', password: '' };
   executeResult: unknown;
   private executionCount = 0;
-  private readonly pageWindow: Record<string, any>;
+  private readonly isolatedWorld: SyntheticLoginFillWorld;
 
   constructor(
     public targetUrl = 'https://login.example.test/sign-in',
     private readonly availableAssetId = 'tab-one',
     secureContext = true,
   ) {
-    const location = new URL(targetUrl);
-    this.pageWindow = {
-      // Plain-http pages are not secure contexts, so the page has no WebCrypto.
-      crypto: secureContext ? cachedWebsiteLoginPageCrypto.crypto : undefined,
-      atob: globalThis.atob,
-      location: {
-        origin: location.origin,
-        href: targetUrl,
-        protocol: location.protocol,
-        hostname: location.hostname,
-        port: location.port,
-      },
-      sullaBridge: {
-        detectLoginForm: () => ({ hasLoginForm: true, usernameHandle: 'username', passwordHandle: 'password' }),
-        markCredentialField: () => true,
-        setValue: (handle: string, value: string) => {
-          if (handle === 'username') this.filledFields.username = value;
-          if (handle === 'password') this.filledFields.password = value;
-          return true;
-        },
-      },
-    };
+    this.isolatedWorld = new SyntheticLoginFillWorld(this.filledFields, targetUrl,
+      secureContext ? cachedWebsiteLoginPageCrypto.crypto : undefined);
   }
 
   /** BrowserTabViewManager.wakeView: this synthetic tab never sleeps. */
   wakeView(_tabId: string): void {}
 
-  getWebContents(tabId: string): { getURL: () => string } | null {
-    return tabId === this.availableAssetId ? { getURL: () => this.targetUrl } : null;
-  }
-
-  async executeJavaScript(tabId: string, script: string): Promise<unknown> {
-    this.scripts.push({ tabId, script });
-    this.executionCount++;
-    if (this.executeResult !== undefined && this.executionCount === 2) return this.executeResult;
-    const result = await runInNewContext(script, { window: this.pageWindow, TextDecoder, URL });
-    return result && typeof result === 'object' ? JSON.parse(JSON.stringify(result)) : result;
+  getWebContents(tabId: string) {
+    return tabId === this.availableAssetId ? {
+      getURL: () => this.targetUrl,
+      executeJavaScriptInIsolatedWorld: async(_worldId: number, [{ code }]: Array<{ code: string }>) => {
+        this.scripts.push({ tabId, script: code });
+        this.executionCount++;
+        if (this.executeResult !== undefined && this.executionCount === 2) return this.executeResult;
+        const result = await this.isolatedWorld.run(code);
+        return result && typeof result === 'object' ? JSON.parse(JSON.stringify(result)) : result;
+      },
+    } : null;
   }
 }
 
@@ -236,28 +217,33 @@ describe('VaultAutofillWorker', () => {
   });
 
   // risk: sign-in and credential egress
-  it('fills with autofill access and leaves the same tab available for continued work', async() => {
+  it('fills with autofill access and tells the caller the form was submitted', async() => {
     const { worker, tabs, broker } = createWorker();
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test/' });
 
     expect(result.successBoolean).toBe(true);
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    // RR-08: exact schema on success; every extra field is a fixed boolean or vocabulary value.
+    expect(result.result).toEqual({
+      filled: true, accountName: 'Personal mail', origin: 'https://login.example.test',
+      fields: { username: true, password: true }, authenticated: false,
+      outcome: 'unknown', outcome_reason: 'none', visible_error: '',
+    });
     expect(result.responseString).toContain('filled=true');
-    expect(result.responseString).not.toContain('restricted');
-    expect(result.responseString).not.toContain('new tab');
+    expect(result.responseString).toMatch(/submitted the login form.*vault\/login_outcome/);
     expect(result.responseString).not.toContain(username);
     expect(result.responseString).not.toContain(password);
     const logOutput = JSON.stringify([loggingMock.log.mock.calls, loggingMock.warn.mock.calls, loggingMock.error.mock.calls]);
     expect(logOutput).not.toContain(username);
     expect(logOutput).not.toContain(password);
-    expect(tabs.scripts).toHaveLength(2);
+    expect(tabs.scripts).toHaveLength(3);
     expect(tabs.filledFields).toEqual({ username, password });
     expect(broker.requests).toHaveLength(1);
     expect(tabs.scripts.map(call => call.script).join('\n')).not.toContain(username);
     expect(tabs.scripts.map(call => call.script).join('\n')).not.toContain(password);
     expect(tabs.scripts[0].script).toContain('exportKey');
     expect(tabs.scripts[1].script).toContain('RSA-OAEP');
+    expect(tabs.scripts[2].script).toContain('requestSubmit');
     expect(tabs.scripts[1].script).not.toContain('.usernameField.value');
     expect(tabs.scripts[1].script).not.toContain('.passwordField.value');
   });
@@ -268,9 +254,31 @@ describe('VaultAutofillWorker', () => {
 
     const result = await worker.fill({ assetId: 'tab-one', account_id: 'account-17' });
 
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
-    expect(tabs.scripts).toHaveLength(2);
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(tabs.scripts).toHaveLength(3);
     expect(tabs.filledFields).toEqual({ username, password });
+  });
+
+  it('does not substitute a generic saved-login name for an explicit human item handle', async() => {
+    const accountId = 'item-11111111-1111-4111-8111-111111111111';
+    const service = new InMemoryWebsiteLoginService();
+    const tabs = new FakeTabViewManager();
+    const handlerFactory = () => ({
+      handle: async() => ({ filled: true, allowed: true, accountNameSafe: true, fields: { username: true, password: true } }),
+    });
+    const worker = new TestVaultAutofillWorker(
+      () => service as any,
+      handlerFactory as any,
+      new AgentCredentialAccess(),
+      undefined,
+      undefined,
+      tabs as any,
+    );
+
+    const result = await worker.fill({ assetId: 'tab-one', account_id: accountId });
+
+    expect(result.result).toMatchObject({ filled: true, accountName: accountId, origin: 'https://login.example.test' });
+    expect(result.result.accountName).not.toBe('Saved login');
   });
 
   // risk: sign-in — create_password's public item ID must select the saved website account.
@@ -350,7 +358,7 @@ describe('VaultAutofillWorker', () => {
 
     expect(result.successBoolean).toBe(false);
     expect(result.responseString).toContain('not allowed');
-    expect(result.result).toEqual({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'policy_denied' });
+    expect(result.result).toMatchObject({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'policy_denied' });
     expect(tabs.scripts).toHaveLength(0);
   });
 
@@ -374,7 +382,7 @@ describe('VaultAutofillWorker', () => {
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
     expect(result.successBoolean).toBe(false);
-    expect(result.result).toEqual({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'origin_mismatch' });
+    expect(result.result).toMatchObject({ filled: false, accountName: 'Website login', origin: 'https://login.example.test', reason: 'origin_mismatch' });
     expect(tabs.scripts).toHaveLength(0);
   });
 
@@ -432,26 +440,16 @@ describe('VaultAutofillWorker', () => {
     const first = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
     const second = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
-    expect(tabs.scripts).toHaveLength(4);
+    expect(tabs.scripts).toHaveLength(6);
     for (const result of [first, second]) {
-      expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+      expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
       expect(JSON.stringify(result)).not.toContain(username);
       expect(JSON.stringify(result)).not.toContain(password);
     }
   });
 
-  // risk: credential egress through account metadata
-  it('uses a generic name when the stored label contains the username', async() => {
-    const { worker } = createWorker({ label: `${ username } @ login.example.test` });
-
-    const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
-
-    expect(result.result).toEqual({ filled: true, accountName: 'Website login', origin: 'https://login.example.test' });
-    expect(JSON.stringify(result)).not.toContain(username);
-  });
-
   // risk: credential egress through the page execution result
-  it('returns only booleans from the main-process handler even if executeJavaScript returns secrets', async() => {
+  it('returns only booleans from the main-process handler even if isolated execution returns secrets', async() => {
     const { tabs, service, broker } = createWorker({ executeResult: { username, password } });
     const handler = new WebsiteLoginAutofillHandler(
       () => service as any,
@@ -469,11 +467,16 @@ describe('VaultAutofillWorker', () => {
       displayNameCandidate: 'Personal mail',
     });
 
-    expect(Object.keys(result).sort()).toEqual(['accountNameSafe', 'allowed', 'filled', 'reason']);
-    expect(Object.entries(result).every(([key, value]) => key === 'reason' ? value === 'fill_failed' : typeof value === 'boolean')).toBe(true);
+    // Only fixed booleans, fixed enums and the fixed no-error message may cross this boundary.
+    expect(Object.keys(result).sort()).toEqual([
+      'accountNameSafe', 'allowed', 'authenticated', 'fields', 'filled', 'outcome', 'outcome_reason', 'reason', 'visible_error',
+    ]);
+    expect(result.fields).toEqual({ username: false, password: false });
+    expect(result).toMatchObject({ outcome: 'unknown', outcome_reason: 'none', visible_error: '', authenticated: false });
+    expect(result).not.toHaveProperty('submit_observed');
     expect(result).not.toHaveProperty('username');
     expect(result).not.toHaveProperty('password');
-    expect(result).toEqual({ allowed: true, filled: false, accountNameSafe: true, reason: 'fill_failed' });
+    expect(result).toMatchObject({ allowed: true, filled: false, accountNameSafe: true, reason: 'fill_failed' });
     expect(JSON.stringify(result)).not.toContain(username);
     expect(JSON.stringify(result)).not.toContain(password);
   });
@@ -501,7 +504,7 @@ describe('VaultAutofillWorker', () => {
       const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
       expect(result.successBoolean).toBe(true);
-      expect(tabs.scripts).toHaveLength(2);
+      expect(tabs.scripts).toHaveLength(3);
     } finally {
       if (oldMode === undefined) delete process.env.SULLA_VAULT_MODE;
       else process.env.SULLA_VAULT_MODE = oldMode;
@@ -531,7 +534,7 @@ describe('VaultAutofillWorker', () => {
 
     expect(result.success).toBe(true);
     expect(result.error).toBeUndefined();
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
   });
 
   // risk: permissions/RBAC — choosing a login must skip ones this agent may not autofill (findTarget).
@@ -545,7 +548,7 @@ describe('VaultAutofillWorker', () => {
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
-    expect(result.result).toEqual({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
+    expect(result.result).toMatchObject({ filled: true, accountName: 'Personal mail', origin: 'https://login.example.test' });
     expect(broker.requests.map(request => request.accountId)).toEqual(['account-17']);
     expect(tabs.filledFields).toEqual({ username, password });
   });

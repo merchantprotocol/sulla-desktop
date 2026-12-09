@@ -12,7 +12,7 @@ const deliveryEffects = vi.hoisted(() => ({
 vi.mock('../../services/AgentCompletionInbox', () => ({ enqueueAgentCompletion: deliveryEffects.enqueueAgentCompletion }));
 vi.mock('../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: deliveryEffects.send }) }));
 
-import { buildWakeContent, JobCompletionDelivery } from '../../tools/agents/jobDelivery';
+import { buildWakeContent, JobCompletionDelivery, returnedJobResult } from '../../tools/agents/jobDelivery';
 import { AgentCompletionInboxService } from '../../app/Services/AgentCompletionInboxService';
 import { CompletionFormatter } from '../../app/Services/CompletionFormatter';
 import { CompletionIdleDispatcher } from '../../app/Services/CompletionIdleDispatcher';
@@ -20,6 +20,40 @@ import { FailedManagerCompletionRerouter } from '../../services/FailedManagerCom
 import type { AgentJob } from '../../tools/agents/jobRegistry';
 
 describe('orphaned child job delivery', () => {
+  it('renders one body for one default-contract result without collapsing distinct child results by text', () => {
+    // risk: duplicate result — the same accepted child identity must not render its summary and output as two replies.
+    const marker = 'TRANSCRIPT-QA-DONE';
+    const task: any = {
+      agentId: 'worker', label: 'worker', prompt: 'work', status: 'completed', threadId: 'child-thread',
+      contract: { name: 'result' }, summary: marker,
+      result: { status: 'completed', summary: marker, output: marker },
+    };
+
+    const result = returnedJobResult(task, 'worker', 'child-thread');
+    const parentInput = buildWakeContent('child-job', [result]);
+
+    expect(result.output).toBe(marker);
+    expect(parentInput.match(/TRANSCRIPT-QA-DONE/g)).toHaveLength(1);
+
+    const summaryOnly = returnedJobResult({ ...task, result: { status: 'completed', summary: marker }, summary: marker }, 'worker', 'child-thread');
+    expect(summaryOnly.output).toBe(marker);
+
+    const structuredTask: any = {
+      ...task,
+      summary: 'Fixed X in PR #1',
+      result: { status: 'completed', summary: 'Fixed X in PR #1', output: { pr: '#1' } },
+    };
+    const structuredResult = returnedJobResult(structuredTask, 'worker', 'child-thread');
+    const structuredParentInput = buildWakeContent('structured-child-job', [structuredResult]);
+    expect(structuredParentInput).toContain('Fixed X in PR #1');
+    expect(structuredParentInput).toContain('"pr": "#1"');
+
+    // Identical text from two task identities is still two valid results; no text-based dedupe is allowed.
+    const secondChildResult = { ...result, label: 'second worker' };
+    const twoParentInputs = buildWakeContent('two-child-job', [result, secondChildResult]);
+    expect(twoParentInputs.match(/TRANSCRIPT-QA-DONE/g)).toHaveLength(2);
+  });
+
   it('uses one CompletionKey producer id for accepted return and normal runner settlement', async() => {
     // risk: accepting a result before runner exit must not create a second parent-visible input when settlement later repeats it.
     deliveryEffects.enqueueAgentCompletion.mockClear();
@@ -39,7 +73,8 @@ describe('orphaned child job delivery', () => {
     await delivery.deliverAccepted(job, 0);
     await delivery.deliver(job, [accepted], 0);
 
-    expect(deliveryEffects.enqueueAgentCompletion.mock.calls.map(call => call[2].inputProducerId)).toEqual([
+    expect(deliveryEffects.enqueueAgentCompletion.mock.calls.map(call =>
+      (call as unknown as [string, string, { inputProducerId: string }])[2].inputProducerId)).toEqual([
       'completion:accepted-job:0', 'completion:accepted-job:0',
     ]);
     const parentInputs = inbox.take('coding-manager', 'parent-thread');

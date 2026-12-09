@@ -267,7 +267,7 @@ describe('InlineBrowserSessionService', () => {
       conversationId: 'root-chat',
       questions: [expect.objectContaining({ question: 'Sign in and complete the 2FA challenge.', task: true })],
       payload: expect.objectContaining({ inlineBrowserSessionId: opened.snapshot.sessionId }),
-    }), undefined, expect.objectContaining({ parkAsker: false }));
+    }), undefined, expect.objectContaining({ reuseOpenQuestion: false }));
     expect(service.snapshot(opened.snapshot.sessionId)).toMatchObject({ status: 'needs_you', needsYouReason: 'Sign in and complete the 2FA challenge.' });
   });
 

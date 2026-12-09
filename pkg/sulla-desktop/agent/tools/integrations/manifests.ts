@@ -131,15 +131,25 @@ export const integrationsToolManifests: ToolManifest[] = [
   },
   {
     name:        'vault_autofill',
-    description: 'Autofill a login form in a browser tab (assetId) with a saved website login. Use the account_id from vault/list or the item ID returned by vault/create_password. Matching is by host name (http and https match). Without account_id, autofill matches the current page host and prefers a login created by this agent before other logins this agent may use; the remaining order is unchanged. Success is returned only after the tab proves the expected fields are non-empty. The password is injected directly into the browser and never appears in this conversation. On refusal the error says why: not allowed, no matching login, wrong site, vault locked, or fill failed.',
+    description: 'Place a saved website login into the browser tab identified by the required assetId and submit its login form; there is no active-tab fallback. Use the account_id from vault/list or the item ID returned by vault/create_password. Matching is by the saved site rule (http://*.example.com and https://*.example.com cover subdomains, never the bare domain); origin, when given, must be the tab\'s own origin. Without account_id, matches the specified tab and prefers a login created by this agent. The fill result reports per-field booleans and an initial unknown outcome; it does not return the credentials. Use vault/login_outcome with the same assetId to read the outcome and any visible page error text. Outcome/authenticated values are heuristics, not proof of a session. On refusal the error explains why and names the item when allowed.',
     category:    'vault',
     schemaDef:   {
       origin:     { type: 'string', optional: true, description: 'Website origin to match (e.g. "https://github.com"). If omitted, autofill uses the current tab host.' },
       account_id: { type: 'string', optional: true, description: 'Specific website login ID from vault/list or vault/create_password. If omitted, prefers this agent\'s own login for the current host.' },
-      assetId:    { type: 'string', optional: true, description: 'Specific browser tab assetId to fill, including a background tab. If omitted, targets the active tab.' },
+      assetId:    { type: 'string', description: 'Required browser tab assetId to fill, including a background tab. No active-tab fallback is available.' },
     },
     operationTypes: ['update'],
     loader:         () => import('./vault_autofill'),
+  },
+  {
+    name:        'vault_login_outcome',
+    description: 'Read the sign-in outcome after vault/autofill submits the login form. Call with the same assetId. The observer verifies the same origin and fill generation and returns an outcome, reason category, and the page\'s actual visible error text when present. An accepted outcome is a heuristic based on document navigation and is not proof of a session. Unknown or timed_out is not proof of failure; call again if the page is still settling.',
+    category:    'vault',
+    schemaDef:   {
+      assetId: { type: 'string', description: 'The same browser tab assetId that vault/autofill filled.' },
+    },
+    operationTypes: ['read'],
+    loader:         () => import('./vault_login_outcome'),
   },
   {
     name:        'vault_delete_credential',

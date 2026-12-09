@@ -68,6 +68,86 @@ describe('human website-login routing policy', () => {
     expect(metadata.matchesHumanLoginSite('https://bank.example.test:8443', 'https://bank.example.test:9443')).toBe(false);
   });
 
+  it('lets the page guard accept an HTTP-to-HTTPS upgrade but not an HTTPS downgrade', () => {
+    const serializedMatcher = runInNewContext(metadata.browserMatcherSource()) as (
+      saved: ReturnType<WebsiteLoginMetadata['sitePartsFrom']>, tab: ReturnType<WebsiteLoginMetadata['sitePartsFrom']>,
+    ) => boolean;
+    const savedHttp = metadata.sitePartsFrom('http://bank.example.test:8443/login');
+    const pageHttps = metadata.sitePartsFrom('https://bank.example.test:8443/sign-in');
+    const savedHttps = metadata.sitePartsFrom('https://bank.example.test:8443/login');
+    const pageHttp = metadata.sitePartsFrom('http://bank.example.test:8443/sign-in');
+
+    expect(serializedMatcher(savedHttp, pageHttps)).toBe(true);
+    expect(serializedMatcher(savedHttps, pageHttp)).toBe(false);
+    expect(serializedMatcher(savedHttp, metadata.sitePartsFrom('https://bank.example.test:9443/sign-in'))).toBe(false);
+  });
+
+  it('derives the plain saved origin from an HTTP(S) URI that includes userinfo', () => {
+    expect(metadata.originsFromItemUris([
+      { uri: 'https://synthetic-user:synthetic-password@bank.example.test:8443/login' },
+    ])).toEqual(['https://bank.example.test:8443']);
+  });
+
+  it('authorizes HTTP and HTTPS wildcard rules only in trusted code and exact origins in the page', () => {
+    const cases: Array<[string, string, boolean]> = [
+      ['https://*.ripplecore.app', 'https://staging.ripplecore.app', true],
+      ['https://*.ripplecore.app', 'https://a.b.ripplecore.app', true],
+      ['https://*.ripplecore.app', 'https://ripplecore.app', false],
+      ['https://*.ripplecore.app', 'https://evilripplecore.app', false],
+      ['https://*.ripplecore.app', 'https://ripplecore.app.evil.com', false],
+      ['https://*.ripplecore.app', 'http://staging.ripplecore.app', true],
+      ['http://*.ripplecore.app', 'http://staging.ripplecore.app', true],
+      ['http://*.ripplecore.app', 'https://staging.ripplecore.app', true],
+      ['https://*.ripplecore.app:8443', 'https://staging.ripplecore.app:8443', true],
+      ['https://*.ripplecore.app:8443', 'https://staging.ripplecore.app', false],
+      ['https://*.ripplecore.app:443', 'https://staging.ripplecore.app', true],
+      ['https://*.RIPPLECORE.APP', 'https://Staging.RIPPLECORE.APP', true],
+      ['https://*.ripplecore.app', 'https://staging.ripplecore.app.', false],
+      ['https://*.ripplecore.app.', 'https://staging.ripplecore.app', false],
+      ['https://ripplecore.app.', 'https://ripplecore.app', false],
+      ['https://*.bücher.example', 'https://shop.xn--bcher-kva.example', true],
+      ['https://*.co.uk', 'https://login.co.uk', true],
+      ...['co.id', 'co.ke', 'myshopify.com', 'duckdns.org', 'azurestaticapps.net',
+        's3.us-east-1.amazonaws.com', 'github.io', 'vercel.app', 'surge.sh', 'storage.googleapis.com'].map((host): [string, string, boolean] =>
+        [`https://*.${ host }`, `https://tenant.${ host }`, true]),
+      ['https://*.ripplecore-synthetic.com', 'https://staging.ripplecore-synthetic.com', true],
+      // RR-01: a wildcard under one tenant of a shared host stays inside that tenant.
+      ['https://*.acme.surge.sh', 'https://app.acme.surge.sh', true],
+      ['https://*.acme.surge.sh', 'https://evil.surge.sh', false],
+      // Shared-hosting suffixes do not block an explicitly saved wildcard.
+      ['https://*.eu.pythonanywhere.com', 'https://tenant.eu.pythonanywhere.com', true],
+      ['https://*.acme.eu.pythonanywhere.com', 'https://app.acme.eu.pythonanywhere.com', true],
+      ['https://*.acme.eu.pythonanywhere.com', 'https://other.eu.pythonanywhere.com', false],
+      ['https://*.ripplecore-synthetic.com', 'https://a..ripplecore-synthetic.com', false],
+      ['https://*..ripplecore-synthetic.com', 'https://a.ripplecore-synthetic.com', false],
+      ['https://foo*.ripplecore.app', 'https://staging.ripplecore.app', false],
+      ['https://*.*.ripplecore.app', 'https://staging.ripplecore.app', false],
+      ['https://a.*.ripplecore.app', 'https://a.staging.ripplecore.app', false],
+    ];
+    const serializedMatcher = runInNewContext(metadata.browserMatcherSource()) as (
+      saved: unknown, tab: unknown, prohibitHttpsDowngrade: boolean,
+    ) => boolean;
+
+    for (const [savedUrl, tabUrl, expected] of cases) {
+      const saved = metadata.sitePartsFrom(savedUrl);
+      const tab = metadata.sitePartsFrom(tabUrl);
+      expect(metadata.matchesSite(savedUrl, tabUrl), `${ savedUrl} -> ${ tabUrl }`).toBe(expected);
+      expect(serializedMatcher(saved, tab, false)).toBe(false);
+      if (expected) expect(serializedMatcher(tab, tab, false)).toBe(true);
+    }
+    expect(metadata.savedSiteIssue('https://*.co.uk')).toBeNull();
+    expect(metadata.savedSiteIssue('http://*.co.uk')).toBeNull();
+    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'https://ripplecore.app')).toBe('different host');
+    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'http://staging.ripplecore.app', true)).toBe('http not allowed');
+    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'http://staging.ripplecore.app', false)).toBeNull();
+    expect(metadata.matchesSite('https://*.ripplecore.app', 'http://staging.ripplecore.app')).toBe(true);
+    expect(metadata.matchesHumanLoginSite('https://*.ripplecore.app', 'http://staging.ripplecore.app')).toBe(false);
+    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app', 'http://ripplecore.app', false)).toBe('different host');
+    expect(metadata.savedSiteIssue('http://foo*.ripplecore.app')).toBe('invalid wildcard pattern');
+    expect(metadata.siteMatchFailureReason('http://foo*.ripplecore.app', 'http://staging.ripplecore.app')).toBe('invalid wildcard pattern');
+    expect(metadata.siteMatchFailureReason('https://*.ripplecore.app:8443', 'https://staging.ripplecore.app')).toBe('port differs');
+  });
+
   it('enforces the human HTTPS no-downgrade rule in both page scripts and the isolated-world filler', async() => {
     const saved = metadata.sitePartsFrom('https://bank.example.test/login')!;
     const pageScripts = new WebsiteLoginPageScripts(metadata);
@@ -102,6 +182,7 @@ describe('human website-login routing policy', () => {
       { uri: 'https://unknown.example.test/', match: 'future-mode' },
       { uri: 'https://default.example.test/login', match: 'default' },
       { uri: 'https://domain.example.test:8443/app', match: 'domain' },
+      { uri: 'http://plain-domain.example.test:8080/app', match: 'domain' },
       { uri: 'https://host.example.test:9443/app', match: 'host' },
       { uri: 'https://null.example.test/', match: null },
     ];
@@ -109,9 +190,14 @@ describe('human website-login routing policy', () => {
     expect(metadata.originsFromItemUris(uris)).toEqual([
       'https://default.example.test',
       'https://domain.example.test:8443',
+      'https://*.domain.example.test:8443',
+      'http://plain-domain.example.test:8080',
+      'http://*.plain-domain.example.test:8080',
       'https://host.example.test:9443',
       'https://null.example.test',
     ]);
+    expect(metadata.matchesHumanLoginSite('https://*.domain.example.test:8443', 'https://sub.domain.example.test:8443')).toBe(true);
+    expect(metadata.matchesHumanLoginSite('http://*.plain-domain.example.test:8080', 'http://sub.plain-domain.example.test:8080')).toBe(true);
   });
 
 

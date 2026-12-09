@@ -364,7 +364,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
         channel: record.channel,
         questions: [{ question: normalizedReason, header: 'Browser login', task: true, options: [{ label: 'Done' }] }],
         payload: { inlineBrowserSessionId: record.snapshot.sessionId, inlineBrowserReason: normalizedReason },
-      }, undefined, { reuseOpenQuestion: false, parkAsker: false });
+      }, undefined, { reuseOpenQuestion: false });
       if (record.snapshot.status === 'needs_you') record.needsYouDecisionId = decision.id;
       else if (this.decisions.dismiss) void this.decisions.dismiss(decision.id, record.snapshot.rootThreadId).catch(() => undefined);
       return { success: true, message: `The human task is saved for this chat (request ${ decision.id }). The browser card is waiting for hand-back.` };

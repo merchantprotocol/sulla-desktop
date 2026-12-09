@@ -155,6 +155,8 @@ class SyntheticWebContents extends EventEmitter {
       const world = {
         document: this.document, location: this.currentUrl, getComputedStyle: this.window.getComputedStyle,
         Event: this.window.Event, InputEvent: this.window.Event, HTMLInputElement: this.window.HTMLInputElement,
+        // Electron isolates JavaScript globals but exposes the page Web APIs in each world.
+        crypto: this.window.crypto, atob: this.window.atob, TextDecoder: this.window.TextDecoder, TextEncoder: this.window.TextEncoder,
       };
       context = createContext(Object.assign(world, { window: world }));
       this.isolatedContexts.set(worldId, context);
@@ -230,7 +232,8 @@ function createHandler(
     new AgentCredentialAccess(),
     () => broker as any,
     new WebsiteLoginMetadata(),
-    undefined,
+    undefined, // Use the production process-wide single-flight instance.
+    undefined, // Use the production isolated-world login filler.
     fillKeyFactory,
   );
 }

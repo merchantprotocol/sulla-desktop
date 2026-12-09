@@ -11,13 +11,15 @@
  *       decision creation call, direct human_decisions/decision_chat_cards
  *       insert and tool_question/tool_approval card emitter, and compares them
  *       with the explicit registry below. A new path that bypasses
- *       DecisionService (or a stale registry entry) fails this spec.
+ *       DecisionService (or a stale registry entry) fails this spec. Blockers are check-ins, not decisions.
  *   (b) Real chat-linked adapters: each entry point runs through its real producer and a
  *       real DecisionService and must leave exactly one Decide row and one chat
- *       card outbox entry with the same id, in the expected chat thread.
+ *       card outbox entry with the same id, in the asker or direct-parent thread.
  *   (c) Settlement: answering in chat or Decide settles that one record once;
- *       the duplicate is refused, and an agent can never settle a human-only one.
+ *       the duplicate is refused; ancestor authorization is covered by route-focused specs.
  */
+
+import '../../Support/TestHomeEnv';
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,7 +38,6 @@ vi.mock('../../../tools/toolRuntime', () => ({ toolRuntime: {
 
 import { DecisionService, decisionService } from '../../../services/DecisionService';
 import { DecisionChatCardWriter, type DecisionCardOutbox } from '../../../services/DecisionChatCardWriter';
-import { BlockerDecisionPublisher } from '../../../services/BlockerDecisionPublisher';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import { OrgContactRequestDecisionPrompter } from '../../../services/OrgContactRequestDecisionPrompter';
 import { AskUserQuestionWorker } from '../../../tools/meta/ask_user_question';
@@ -57,7 +58,7 @@ import type { DecisionRecord } from '@pkg/shared/decisions';
 const PKG_ROOT = path.resolve(__dirname, '../../../..');
 const SCANNED_DIRS = ['agent', 'main', 'shared', 'pages'];
 
-type Signal = 'create:request' | 'create:requestQuestion' | 'create:reconcileBlockerDecision' | 'insert' | 'card:tool_question' | 'card:tool_approval' | 'legacy:park';
+type Signal = 'create:request' | 'create:requestQuestion' | 'insert' | 'card:tool_question' | 'card:tool_approval' | 'legacy:park';
 interface RegisteredSite { file: string; scope: string; signal: Signal; why: string }
 
 /**
@@ -74,10 +75,9 @@ const REGISTRY: RegisteredSite[] = [
   // Producers: each hands its request to DecisionService and returns a receipt.
   { file: 'agent/tools/meta/ask_user_question.ts', scope: 'AskUserQuestionWorker._validatedCall', signal: 'create:requestQuestion', why: 'ask_user_question (graph, CLI, tab, hidden sub-agent, task:true).' },
   { file: 'main/MCPServerHost.ts', scope: 'MCPServerHost.buildMcpServer', signal: 'create:requestQuestion', why: 'mcp__sulla-native__ask_user_question.' },
+  { file: 'main/browserTabs/InlineBrowserSessionService.ts', scope: 'InlineBrowserSessionService.needsHuman', signal: 'create:requestQuestion', why: 'Inline-browser human hand-back decision for login/2FA.' },
   { file: 'agent/tools/base.ts', scope: 'BaseTool.call', signal: 'create:request', why: 'Tool-approval policy and relayed-write gates through the registered DecisionService port.' },
   { file: 'agent/tools/files/request_publish.ts', scope: 'FilesRequestPublishWorker._validatedCall', signal: 'create:request', why: 'files/request_publish durable approval.' },
-  { file: 'agent/services/BlockerDecisionPublisher.ts', scope: 'BlockerDecisionPublisher.publish', signal: 'create:reconcileBlockerDecision', why: 'report_progress blockers.' },
-  { file: 'agent/services/BlockerDecisionPublisher.ts', scope: 'RuntimeBlockerDecisionAccess.reconcileBlockerDecision', signal: 'create:reconcileBlockerDecision', why: 'Lazy DecisionService access for blockers.' },
   { file: 'agent/services/OrgContactRequestDecisionPrompter.ts', scope: 'OrgContactRequestDecisionPrompter.ask', signal: 'create:request', why: 'Cross-Desktop first contact (human-only question with a waiter for held-message trust).' },
   { file: 'agent/services/OrgContactRequestDecisionPrompter.ts', scope: 'DesktopContactDecisionStore.request', signal: 'create:request', why: 'Lazy DecisionService access for first contact.' },
   { file: 'agent/workflow/WorkflowHumanInputRequester.ts', scope: 'WorkflowHumanInputRequester.ask', signal: 'create:requestQuestion', why: 'Workflow user-input node, needs-user-input hand-back, blocked workflow sub-agent (open text).' },
@@ -111,7 +111,7 @@ interface FoundSite { file: string; scope: string; signal: Signal }
 
 /** Finds decision creation, insert and card-emission sites with the TypeScript compiler API. */
 class DecisionSiteScanner {
-  private static readonly CREATORS = new Set(['request', 'requestQuestion', 'reconcileBlockerDecision']);
+  private static readonly CREATORS = new Set(['request', 'requestQuestion']);
   private static readonly CARD_KINDS = new Set(['tool_question', 'tool_approval']);
   private static readonly EQUALITY = new Set([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken]);
 
@@ -285,7 +285,7 @@ class DecisionStore {
     queueLateAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
       const row = this.rows.get(record.id);
       if (!row || row.attention === 'answered') return undefined;
-      const next = { ...row, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: 'queued' as const };
+      const next = { ...row, status: 'answered' as const, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: 'queued' as const };
       this.rows.set(record.id, next);
       return next;
     }),
@@ -322,14 +322,12 @@ class DecisionStore {
     send: async(channel: string, message: unknown) => { if (!this.busUp) return false; this.sent.push({ channel, message }); return true },
   }));
 
-  /** Real mailbox handler for durable (inbox) question answers; the wake signal is local. */
-  readonly lateAnswers = new LateDecisionAnswerHandler(this.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true });
+  /** Real mailbox handler for durable question answers; the wake signal is local. */
+  readonly lateAnswers = new LateDecisionAnswerHandler(this.pending as any, { send: async() => true });
 
   readonly service = new DecisionService(this.lateAnswers, {
     decisions:         this.repository as any,
     pendingDecisions:  this.pending as any,
-    parentFyiNotifier: { notify: async() => undefined } as any,
-    askerWaiter:       { park: async() => {}, parkQuestionAsker: async() => false },
     routeResolver:     { resolve: async() => [] } as any,
     cardWriter:        this.writer,
     cardBackfillStore: this.backfillStore,
@@ -416,12 +414,12 @@ const ENTRY_POINTS: EntryPoint[] = [
     run: store => askWorker(store, 'root-chat', 'sulla-desktop').call({ questions: plain }),
   },
   {
-    name: 'ask_user_question from a hidden sub-agent two levels deep', thread: 'root-chat', channel: 'sulla-desktop', kind: 'tool_question',
+    name: 'ask_user_question from a hidden sub-agent goes to its direct parent', thread: 'child', channel: 'child-channel', kind: 'tool_question',
     hops: { grandchild: hidden('child', 'child-channel'), child: hidden('root-chat') },
     run: store => askWorker(store, 'grandchild', 'worker-channel').call({ questions: plain }),
   },
   {
-    name: 'ask_user_question from an agent tab', thread: 'tab-thread', channel: 'tab-channel', kind: 'tool_question',
+    name: 'ask_user_question from an agent tab routes to its direct parent', thread: 'root-chat', channel: 'sulla-desktop', kind: 'tool_question',
     hops: { 'tab-thread': { visible: true, parentThreadId: 'root-chat', parentChannel: 'sulla-desktop' } },
     run: store => askWorker(store, 'tab-thread', 'tab-channel').call({ questions: plain }),
   },
@@ -435,14 +433,6 @@ const ENTRY_POINTS: EntryPoint[] = [
       const session = { state: { metadata: { threadId: 'mcp-thread', wsChannel: 'sulla-desktop' } } };
       return (new MCPServerHost() as any).buildMcpServer(session)._registeredTools.ask_user_question.handler({ questions: plain }, {});
     },
-  },
-  {
-    name: 'report_progress worker blocker', thread: 'root-chat', channel: 'sulla-desktop', kind: 'tool_question',
-    hops: { 'worker-thread': hidden('root-chat') },
-    run: store => new BlockerDecisionPublisher(store.service).publish({
-      target: { jobId: 'job-1', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', threadId: 'worker-thread', label: 'Worker' },
-      checkin: { blockers: ['Need the staging URL'] }, blockersChanged: true,
-    } as any, 'worker-thread', 'worker-channel'),
   },
   {
     name: 'tool-approval policy gate', thread: 'root-chat', channel: 'sulla-desktop', kind: 'tool_approval',
@@ -622,7 +612,7 @@ describe('decision entry-point contract — (c) answering a workflow decision re
     await Promise.all(handled);
 
     expect(fromChat.settled).toBe(true);
-    expect(fromDecide.settled).toBe(false);
+    expect(fromDecide.settled).toBe(true);
     expect(resumes).toBe(1);
   });
 });
@@ -659,17 +649,4 @@ describe('decision entry-point contract — (c) answering in either place settle
     await expect(result).resolves.toMatchObject({ status: 'approved' });
   });
 
-  it('never lets an agent settle a human-only approval or task', async() => {
-    // risk: permissions — approvals and tasks only Jonathon may decide must stay human-only on every path.
-    const { record } = await store.service.request({ kind: 'approval', title: 'Allow write?', toolName: 'write', conversationId: 'root-chat', channel: 'sulla-desktop' });
-    await askWorker(store, 'root-chat', 'sulla-desktop').call({ questions: [{ question: 'Sign in to the vault', task: true }] });
-    const task = [...store.rows.values()].find(row => row.kind === 'question')!;
-    const agent = { kind: 'agent' as const, agentId: 'worker', threadId: 'root-chat' };
-
-    await expect(store.service.resolveAs(agent, { id: record.id, conversationId: 'root-chat', action: 'approved' })).resolves.toMatchObject({ settled: false });
-    await expect(store.service.resolveAs(agent, { id: task.id, conversationId: 'root-chat', action: 'answered', answers: [{ question: 'Sign in to the vault', selected: ['Done'] }] })).resolves.toMatchObject({ settled: false });
-    expect(store.rows.get(record.id)?.status).toBe('pending');
-    expect(store.rows.get(task.id)?.attention).toBe('active');
-    await store.service.resolve({ id: record.id, conversationId: 'root-chat', action: 'denied' }, { kind: 'human' });
-  });
 });

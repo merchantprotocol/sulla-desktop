@@ -147,11 +147,11 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'answer_decision',
-    description: 'Answer or pass a plain question currently held by you. Approvals can only be decided by a human. Identity is bound to your verified tool session.',
+    description: 'Answer or pass a worker question, or approve/deny a worker approval. Any ancestor of the asker can act; identity is bound to your verified tool session.',
     category:    'agents',
     schemaDef:   {
       decisionId: { type: 'string', description: 'The decision id from the holder notification.' },
-      action: { type: 'enum', enum: ['answer', 'pass'], description: 'Answer or pass a plain question currently held by you.' },
+      action: { type: 'enum', enum: ['answer', 'pass', 'approve', 'deny'], description: 'Answer or pass a worker question, or approve/deny a worker approval.' },
       answers: { type: 'array', optional: true, items: { type: 'object', properties: { question: { type: 'string' }, selected: { type: 'array', items: { type: 'string' } } } } },
       note: { type: 'string', optional: true, description: 'Plain-text pass note, capped at 500 characters.' },
     },

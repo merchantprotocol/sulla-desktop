@@ -26,7 +26,7 @@ import {
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Save persistent questions as answerable cards in this chat and in Decide and return a receipt immediately without parking the asker or holding this tool call open. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. Continue independent work or end the turn naturally; do not re-ask or infer an answer, and do not do decision-dependent work until the answer arrives as ordinary later chat input.';
+  description = 'Save a persistent question card in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. The tool returns immediately without parking the asker; continue independent work or end the turn naturally, and do decision-dependent work only after the answer arrives as ordinary later input. Replies identify who answered.';
 
   schemaDef: InputSchemaDef = {
     questions: {
@@ -72,7 +72,7 @@ export class AskUserQuestionWorker extends BaseTool {
       title: questions[0].question, questions,
       conversationId: this.state?.metadata?.threadId || '',
       channel: this.state?.metadata?.wsChannel || '',
-    }, this.state?.metadata?.options?.abort?.signal, { parkAsker: false });
+    }, this.state?.metadata?.options?.abort?.signal);
     // DecisionService saved and delivered this decision's one chat card; the tool returns a receipt only.
     return { successBoolean: true, responseString: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), new QuestionReceiptPolicy().parentMayAnswer(record)) };
   }

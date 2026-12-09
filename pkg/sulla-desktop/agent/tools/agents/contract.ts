@@ -163,13 +163,23 @@ export function contractReturnStatus(contract: AgentContractSpec, result: unknow
 /** Human/orchestrator-readable rendering of a returned contract. */
 export function formatContractResult(contract: AgentContractSpec, result: any, summary?: string): string {
   const lines: string[] = [];
-  if (summary?.trim()) lines.push(summary.trim());
   if (!contract.schema && result && typeof result === 'object') {
-    if (!summary?.trim() && typeof result.summary === 'string') lines.push(result.summary.trim());
-    if (result.output !== undefined) {
-      lines.push(typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2));
+    // A string output is the body, so the summary is only its fallback. A
+    // structured output is a separate deliverable, so preserve both fields.
+    // Keep this field/type based: identical text from separate jobs stays
+    // independent and is never deduplicated by content.
+    const fallbackSummary = summary?.trim() || (typeof result.summary === 'string' ? result.summary.trim() : '');
+    if (typeof result.output === 'string') {
+      if (result.output.length > 0) lines.push(result.output);
+      else if (fallbackSummary) lines.push(fallbackSummary);
+    } else if (result.output !== undefined && result.output !== null) {
+      if (fallbackSummary) lines.push(fallbackSummary);
+      lines.push(JSON.stringify(result.output, null, 2));
+    } else {
+      if (fallbackSummary) lines.push(fallbackSummary);
     }
   } else if (contract.name === 'ui-test-issues' && result && typeof result === 'object') {
+    if (summary?.trim()) lines.push(summary.trim());
     const counts = result.summary ?? {};
     lines.push(`PASS ${ counts.pass ?? 0 }  ·  FAIL ${ counts.fail ?? 0 }  ·  BLOCKED ${ counts.blocked ?? 0 }  ·  NOT RUN ${ counts.notRun ?? 0 }`);
     const issues = Array.isArray(result.issues) ? result.issues : [];
@@ -181,6 +191,7 @@ export function formatContractResult(contract: AgentContractSpec, result: any, s
       if (issue.expected) lines.push(`Expected: ${ issue.expected }`);
     }
   } else {
+    if (summary?.trim()) lines.push(summary.trim());
     lines.push(JSON.stringify(result, null, 2));
   }
   return lines.filter(Boolean).join('\n');
