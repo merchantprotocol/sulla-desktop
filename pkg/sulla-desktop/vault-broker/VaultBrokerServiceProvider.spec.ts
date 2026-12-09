@@ -14,6 +14,21 @@ describe('LocalVaultBrokerClient stream routing', () => {
     expect(stream).toHaveBeenCalledTimes(1);
   });
 
+  it('decodes relay event lines larger than 4 MiB without refusing the response', async() => {
+    // risk: response integrity — a large event payload must not be truncated or rejected by a Desktop response cap.
+    const payload = 'x'.repeat(4 * 1024 * 1024 + 1);
+    const stream = vi.fn(async() => new Response(`${ JSON.stringify({ sequence: 1, type: 'message', payload }) }\n`, {
+      headers: { 'content-type': 'application/x-ndjson' },
+    }));
+    const client = new LocalVaultBrokerClient(
+      'https://127.0.0.1:30135', { serviceId: 'sulla-tools', serviceToken: 'fixture' }, vi.fn(async() => new Response('{}')), stream,
+    );
+    const events: Array<{ sequence: number; type: string; payload: unknown }> = [];
+    for await (const event of client.relayEventStream('relay-1')) events.push(event);
+
+    expect(events).toEqual([{ sequence: 1, type: 'message', payload }]);
+  });
+
   it('returns only the encrypted website-login action from the vault operation', async() => {
     // risk: sign-in and credential egress — the main broker client must never receive a username or password.
     const action = { version: 1, encryptedKey: 'wrapped-key', iv: 'opaque-iv', ciphertext: 'opaque-ciphertext', accountNameSafe: true };

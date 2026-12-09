@@ -17,9 +17,6 @@ import { VaultErrorHandler } from '../src/http/VaultErrorHandler.js';
 import { VaultRequestInput } from '../src/http/VaultRequestInput.js';
 import { VaultRequestPipeline } from '../src/http/VaultRequestPipeline.js';
 import { AdmissionController } from '../src/http/AdmissionController.js';
-import {
-  CREDENTIAL_JSON_INSPECTION_RESERVATION_MULTIPLIER, MAX_CREDENTIAL_RESPONSE_FRAME_BYTES,
-} from '../src/localAuthority/LocalAuthorityLimits.js';
 import { BrokerStreamSender } from '../src/localAuthority/BrokerStreamSender.js';
 import { UpstreamHttpClient, type UpstreamHttpRequestFactory } from '../src/localAuthority/UpstreamHttpClient.js';
 import type { LocalAuthorityHost } from '../src/localAuthority/LocalAuthorityHost.js';
@@ -90,12 +87,21 @@ const brokerHeaders = { 'x-sulla-service-id': 'synthetic-broker', authorization:
 
 class SyntheticUpstreamResponse extends Readable {
   statusCode = 200;
-  headers = { 'content-type': 'text/plain' };
+  headers: Record<string, string>;
   private sent = false;
+
+  constructor(
+    private readonly body = Buffer.from('synthetic upstream response'),
+    headers: Record<string, string> = { 'content-type': 'text/plain' },
+  ) {
+    super();
+    this.headers = headers;
+  }
+
   _read(): void {
     if (this.sent) return;
     this.sent = true;
-    this.push(Buffer.from('synthetic upstream response'));
+    this.push(this.body);
     this.push(null);
   }
 }
@@ -119,115 +125,6 @@ class GatedSyntheticUpstreamResponse extends Readable {
     this.push(Buffer.from('second'));
     this.push(null);
   }
-}
-
-class GatedJsonUpstreamResponse extends Readable {
-  readonly statusCode = 200;
-  readonly headers: Record<string, string>;
-  private sent = false;
-  private ended = false;
-
-  constructor(private readonly body: Buffer, declareLength = true) {
-    super();
-    this.headers = {
-      'content-type': 'application/json',
-      ...(declareLength ? { 'content-length': String(body.byteLength) } : {}),
-    };
-  }
-
-  _read(): void {
-    if (this.sent) return;
-    this.sent = true;
-    this.push(this.body);
-  }
-
-  override resume(): this {
-    // The sender drains a refused response directly, before the scanner has attached its data listener.
-    if (this.listenerCount('data') === 0) this.finish();
-    return super.resume();
-  }
-
-  finish(): void {
-    if (this.ended) return;
-    if (!this.sent) {
-      this.sent = true;
-      this.push(this.body);
-    }
-    this.ended = true;
-    this.push(null);
-  }
-}
-
-class ChunkedGatedJsonUpstreamResponse extends Readable {
-  readonly statusCode = 200;
-  readonly headers = { 'content-type': 'application/json' };
-  private firstChunkSent = false;
-  private waitingNotified = false;
-  emittedBytes = 0;
-
-  constructor(
-    private readonly firstChunk: Buffer,
-    private readonly remainingChunk: Buffer,
-    private readonly onFirstChunkDrained: () => void,
-  ) { super(); }
-
-  _read(): void {
-    if (!this.firstChunkSent) {
-      this.firstChunkSent = true;
-      this.emittedBytes += this.firstChunk.byteLength;
-      this.push(this.firstChunk);
-      return;
-    }
-    if (!this.waitingNotified) {
-      this.waitingNotified = true;
-      this.onFirstChunkDrained();
-    }
-  }
-
-  override resume(): this {
-    if (this.listenerCount('data') === 0) this.finish();
-    return super.resume();
-  }
-
-  finish(): void {
-    if (!this.firstChunkSent) {
-      this.firstChunkSent = true;
-      this.emittedBytes += this.firstChunk.byteLength;
-      this.push(this.firstChunk);
-    }
-    if (this.emittedBytes < this.firstChunk.byteLength + this.remainingChunk.byteLength) {
-      this.emittedBytes += this.remainingChunk.byteLength;
-      this.push(this.remainingChunk);
-    }
-    this.push(null);
-  }
-
-  sendRemainingChunk(): void {
-    this.emittedBytes += this.remainingChunk.byteLength;
-    this.push(this.remainingChunk);
-    this.push(null);
-  }
-}
-
-class ReservationTestBrokerSink implements BrokerStreamSink {
-  status = 0;
-  started = false;
-  ended = false;
-  failure?: Error;
-  readonly chunks: Buffer[] = [];
-
-  constructor(
-    private readonly reserve: (bytes: number) => boolean,
-    private readonly release: () => void,
-  ) {}
-
-  start(status: number): void { this.status = status; this.started = true; }
-  write(chunk: Buffer): boolean { this.chunks.push(Buffer.from(chunk)); return true; }
-  onceDrain(): () => void { return () => undefined; }
-  reserveResponseBytes(bytes: number): boolean { return this.reserve(bytes); }
-  end(): void { this.ended = true; this.release(); }
-  destroy(error: Error): void { this.failure = error; this.release(); }
-  onAbort(_callback: () => void): void {}
 }
 
 class SyntheticUpstreamRequest extends Writable {
@@ -311,7 +208,6 @@ describe('broker streaming and memory admission', () => {
       target,
       headers: { 'content-type': 'application/octet-stream' },
       body: undefined,
-      secrets: [],
       generation: 4,
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
@@ -387,7 +283,6 @@ describe('broker streaming and memory admission', () => {
       target,
       headers: { 'content-type': 'application/octet-stream' },
       body: undefined,
-      secrets: [],
       generation: 4,
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
@@ -442,6 +337,63 @@ describe('broker streaming and memory admission', () => {
     expect((await completed).toString()).toBe('firstsecond');
   });
 
+  it('streams an SSE response past the former 25 MiB response limit without rewriting token-like text', async() => {
+    // risk: response integrity — long SSE bodies and token-like payloads must pass without a response-size guard.
+    const marker = Buffer.from('data: synthetic-token-like-value\n\n');
+    const body = Buffer.alloc(25 * 1024 * 1024 + marker.byteLength, 0x78);
+    marker.copy(body);
+    const upstreamResponse = new SyntheticUpstreamResponse(body, {
+      'content-type': 'text/event-stream',
+      'content-length': String(body.byteLength),
+    });
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => upstreamResponse);
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target,
+      headers: { accept: 'text/event-stream' },
+      body: undefined,
+      generation: 4,
+      maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    const received: Buffer[] = [];
+    let status = 0;
+    let responseHeaders: Record<string, string | string[]> = {};
+    let ended = false;
+    let failure: Error | undefined;
+    const sink: BrokerStreamSink = {
+      start: (nextStatus, headers) => { status = nextStatus; responseHeaders = headers; },
+      write: chunk => { received.push(Buffer.from(chunk)); return true; },
+      onceDrain: () => () => undefined,
+      end: () => { ended = true; },
+      destroy: error => { failure = error; },
+      onAbort: () => undefined,
+    };
+
+    await sender.sendStream(prepared, streamMetadata(), sink);
+
+    expect(status).toBe(200);
+    expect(responseHeaders['content-type']).toBe('text/event-stream');
+    expect(responseHeaders['content-length']).toBe(String(body.byteLength));
+    expect(ended).toBe(true);
+    expect(failure).toBeUndefined();
+    let offset = 0;
+    for (const chunk of received) {
+      expect(chunk.equals(body.subarray(offset, offset + chunk.byteLength))).toBe(true);
+      offset += chunk.byteLength;
+    }
+    expect(offset).toBe(body.byteLength);
+  });
+
   it('aborts upstream request and response streams when the client disconnects', async() => {
     // risk: resource exhaustion — downstream cancellation must not leave upstream sockets or streams running.
     const upstreamResponse = new GatedSyntheticUpstreamResponse();
@@ -460,7 +412,6 @@ describe('broker streaming and memory admission', () => {
       target,
       headers: { 'content-type': 'application/octet-stream' },
       body: undefined,
-      secrets: [],
       generation: 4,
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
@@ -544,294 +495,6 @@ describe('broker streaming and memory admission', () => {
     expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, rejectedCount: 1, reservedBytes: 0 });
   });
 
-  it('admits fifty concurrent 20 KB credential-bearing JSON responses when their actual reservations fit', async() => {
-    // risk: availability — small JSON responses must not inherit a fixed maximum-size inspection reservation.
-    const body = Buffer.from(JSON.stringify({ value: 'x'.repeat(20 * 1024 - 12) }));
-    expect(body.byteLength).toBe(20 * 1024);
-    const inspectionReservationBytes = body.byteLength * CREDENTIAL_JSON_INSPECTION_RESERVATION_MULTIPLIER;
-    const perCallBudget = Math.max(128 * 1024, inspectionReservationBytes);
-    const admission = new AdmissionController({
-      budgetBytes: 50 * perCallBudget,
-      rssBytes: () => 0,
-    });
-    const middleware = admission.middleware();
-    const upstreamResponses: GatedJsonUpstreamResponse[] = [];
-    const responseWaiters = new Map<number, () => void>();
-    const waitForResponseCount = (count: number): Promise<void> => {
-      if (upstreamResponses.length >= count) return Promise.resolve();
-      return new Promise(resolve => responseWaiters.set(count, resolve));
-    };
-    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => {
-      const response = new GatedJsonUpstreamResponse(body);
-      upstreamResponses.push(response);
-      for (const [count, resolve] of responseWaiters) {
-        if (upstreamResponses.length >= count) { responseWaiters.delete(count); resolve(); }
-      }
-      return response;
-    });
-    const target = Object.assign(new URL('https://synthetic.example/stream'), {
-      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
-    });
-    const host = {
-      generation: 4,
-      inFlight: new Set(),
-      requireGeneration: () => undefined,
-      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
-    } as unknown as LocalAuthorityHost;
-    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
-    const prepared = {
-      target,
-      headers: { 'content-type': 'application/octet-stream' },
-      body: undefined,
-      secrets: ['synthetic-secret-credential'],
-      generation: 4,
-      maxRequestBytes: 1024 * 1024,
-    } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
-    const input = streamMetadata();
-    const responses: Array<{
-      statusCode: number;
-      headersSent: boolean;
-      headers: Record<string, string>;
-      body?: unknown;
-      locals: Record<string, unknown>;
-      emit(event: string): boolean;
-    }> = [];
-    const admitted: Array<{ reserve: (bytes: number) => boolean; response: (typeof responses)[number] }> = [];
-
-    for (let index = 0; index < 50; index++) {
-      const requestHeaders: Record<string, string> = {
-        'content-type': 'application/vnd.sulla.broker-stream',
-        'x-sulla-broker-request': JSON.stringify(streamMetadata()),
-        'content-length': '0',
-      };
-      const request = Object.assign(new EventEmitter(), {
-        method: 'POST',
-        path: '/v1/broker/execute-stream',
-        headers: requestHeaders,
-        header(name: string) { return requestHeaders[name.toLowerCase()]; },
-        pause() {},
-      });
-      const response = Object.assign(new EventEmitter(), {
-        statusCode: 200,
-        headersSent: false,
-        headers: {} as Record<string, string>,
-        body: undefined as unknown,
-        locals: {} as Record<string, unknown>,
-        setHeader(name: string, value: string) { this.headers[name.toLowerCase()] = value; return this; },
-        status(statusCode: number) { this.statusCode = statusCode; return this; },
-        json(body: unknown) { this.body = body; this.headersSent = true; return this; },
-      });
-      responses.push(response);
-      middleware(
-        request as unknown as import('express').Request,
-        response as unknown as import('express').Response,
-        error => { if (error) throw error; },
-      );
-      const reserve = response.locals.reserveBrokerResponseBytes as ((bytes: number) => boolean) | undefined;
-      if (response.statusCode !== 503 && reserve) admitted.push({ reserve, response });
-    }
-
-    const sinks = admitted.map(({ reserve, response }) => new ReservationTestBrokerSink(
-      reserve, () => response.emit('finish'),
-    ));
-    const sends = sinks.map(sink => sender.sendStream(prepared, input, sink, undefined, undefined, undefined).then(
-      () => ({ status: 'fulfilled' as const }),
-      error => ({ status: 'rejected' as const, error }),
-    ));
-    await waitForResponseCount(admitted.length);
-    const peak = admission.snapshot();
-    for (const response of upstreamResponses) if (!response.destroyed) response.finish();
-    const outcomes = await Promise.all(sends);
-    for (const { response } of admitted) response.emit('close');
-
-    expect(responses.every(response => response.statusCode !== 503)).toBe(true);
-    expect(admitted).toHaveLength(50);
-    expect(outcomes.every(outcome => outcome.status === 'fulfilled')).toBe(true);
-    expect(sinks.every(sink => sink.started && sink.ended && sink.status === 200)).toBe(true);
-    expect(peak).toMatchObject({ inFlightCount: 50, reservedBytes: 50 * perCallBudget, rejectedCount: 0 });
-    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, reservedBytes: 0 });
-  });
-
-  it('admits near-cap JSON responses only within budget, returns retryable 503, and releases each reservation', async() => {
-    // risk: memory exhaustion — overlapping near-cap JSON inspections reserve the full working set before buffering.
-    const body = Buffer.from(JSON.stringify({ value: 'x'.repeat(MAX_CREDENTIAL_RESPONSE_FRAME_BYTES - 12) }));
-    expect(body.byteLength).toBe(MAX_CREDENTIAL_RESPONSE_FRAME_BYTES);
-    const upstreamResponses: GatedJsonUpstreamResponse[] = [];
-    let openedTwo!: () => void;
-    const twoOpened = new Promise<void>(resolve => { openedTwo = resolve; });
-    const responseWaiters = new Map<number, () => void>();
-    const waitForResponseCount = (count: number): Promise<void> => {
-      if (upstreamResponses.length >= count) return Promise.resolve();
-      return new Promise(resolve => responseWaiters.set(count, resolve));
-    };
-    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => {
-      const response = new GatedJsonUpstreamResponse(body);
-      upstreamResponses.push(response);
-      if (upstreamResponses.length === 2) openedTwo();
-      for (const [count, resolve] of responseWaiters) {
-        if (upstreamResponses.length >= count) { responseWaiters.delete(count); resolve(); }
-      }
-      return response;
-    });
-    const target = Object.assign(new URL('https://synthetic.example/stream'), {
-      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
-    });
-    const host = {
-      generation: 4,
-      inFlight: new Set(),
-      requireGeneration: () => undefined,
-      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
-    } as unknown as LocalAuthorityHost;
-    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
-    const prepared = {
-      target,
-      headers: { 'content-type': 'application/octet-stream' },
-      body: undefined,
-      secrets: ['synthetic-secret-credential'],
-      generation: 4,
-      maxRequestBytes: 1024 * 1024,
-    } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
-    const authority = {
-      requireBrokerIdentity: () => undefined,
-      executeStream: async(
-        input: BrokerExecuteRequest,
-        _serviceId: string,
-        _token: string | undefined,
-        sink: BrokerStreamSink,
-        timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
-        requestBody: IncomingMessage,
-        signal?: AbortSignal,
-      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
-    } as unknown as LocalVaultAuthority;
-    const perCallBudget = Math.max(128 * 1024, body.byteLength * CREDENTIAL_JSON_INSPECTION_RESERVATION_MULTIPLIER);
-    const admission = new AdmissionController({ budgetBytes: 2 * perCallBudget, rssBytes: () => 0 });
-    const { app, calls } = vaultApp({ admission });
-    new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
-    new VaultErrorHandler(calls).register(app);
-    const server = await start(app);
-    servers.push(server);
-
-    const headers = {
-      ...brokerHeaders,
-      'content-type': 'application/vnd.sulla.broker-stream',
-      'x-sulla-broker-request': JSON.stringify(streamMetadata()),
-      'content-length': '0',
-    };
-    const first = post(server.origin, '/v1/broker/execute-stream', headers);
-    await waitForResponseCount(1);
-    const second = post(server.origin, '/v1/broker/execute-stream', headers);
-    let secondRefused!: () => void;
-    const secondRefusal = new Promise<void>(resolve => { secondRefused = resolve; });
-    void second.then(
-      result => { if (result.status !== 200) secondRefused(); },
-      () => secondRefused(),
-    );
-    const bothAdmitted = await Promise.race([twoOpened.then(() => true), secondRefusal.then(() => false)]);
-    const peak = admission.snapshot();
-    const third = post(server.origin, '/v1/broker/execute-stream', headers);
-    const thirdOutcome = await Promise.race([
-      waitForResponseCount(bothAdmitted ? 3 : 2).then(() => ({ opened: true as const })),
-      third.then(result => ({ opened: false as const, result })),
-    ]);
-
-    upstreamResponses[0]?.finish();
-    const firstResult = await first;
-    const fourth = post(server.origin, '/v1/broker/execute-stream', headers);
-    const fourthOutcome = await Promise.race([
-      waitForResponseCount(upstreamResponses.length + 1).then(() => ({ opened: true as const })),
-      fourth.then(result => ({ opened: false as const, result })),
-    ]);
-    for (const response of upstreamResponses) if (!response.destroyed) response.finish();
-    const [secondResult, thirdResult, fourthResult] = await Promise.all([second, third, fourth]);
-
-    expect(bothAdmitted).toBe(true);
-    expect(peak).toMatchObject({ inFlightCount: 2, reservedBytes: 2 * perCallBudget });
-    expect(thirdOutcome).toMatchObject({ opened: false, result: { status: 503 } });
-    expect(thirdResult.headers['x-sulla-vault-error']).toBe('VAULT_BUSY');
-    expect(Number(thirdResult.headers['retry-after'])).toBeGreaterThan(0);
-    expect(fourthOutcome).toMatchObject({ opened: true });
-    expect([firstResult.status, secondResult.status, thirdResult.status, fourthResult.status]).toEqual([200, 200, 503, 200]);
-    expect(Number(thirdResult.headers['retry-after'])).toBeGreaterThan(0);
-    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, reservedBytes: 0 });
-  });
-
-  it('refuses a chunked JSON inspection that grows beyond budget and releases its partial reservation', async() => {
-    // risk: memory exhaustion — unknown-length JSON must grow its reservation while buffering and shed cleanly mid-body.
-    const body = Buffer.from(JSON.stringify({ value: 'x'.repeat(128 * 1024 - 12) }));
-    const firstChunk = body.subarray(0, 64 * 1024);
-    const remainingChunk = body.subarray(firstChunk.byteLength);
-    let responseReady!: (response: ChunkedGatedJsonUpstreamResponse) => void;
-    const opened = new Promise<ChunkedGatedJsonUpstreamResponse>(resolve => { responseReady = resolve; });
-    let firstChunkDrained!: () => void;
-    const firstChunkWasProcessed = new Promise<void>(resolve => { firstChunkDrained = resolve; });
-    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => {
-      const response = new ChunkedGatedJsonUpstreamResponse(firstChunk, remainingChunk, firstChunkDrained);
-      responseReady(response);
-      return response;
-    });
-    const target = Object.assign(new URL('https://synthetic.example/stream'), {
-      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
-    });
-    const host = {
-      generation: 4,
-      inFlight: new Set(),
-      requireGeneration: () => undefined,
-      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
-    } as unknown as LocalAuthorityHost;
-    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
-    const prepared = {
-      target,
-      headers: { 'content-type': 'application/octet-stream' },
-      body: undefined,
-      secrets: ['synthetic-secret-credential'],
-      generation: 4,
-      maxRequestBytes: 1024 * 1024,
-    } as PreparedBrokerRequest;
-    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
-    const authority = {
-      requireBrokerIdentity: () => undefined,
-      executeStream: async(
-        input: BrokerExecuteRequest,
-        _serviceId: string,
-        _token: string | undefined,
-        sink: BrokerStreamSink,
-        timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
-        requestBody: IncomingMessage,
-        signal?: AbortSignal,
-      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
-    } as unknown as LocalVaultAuthority;
-    const admission = new AdmissionController({ budgetBytes: 1536 * 1024, rssBytes: () => 0 });
-    const { app, calls } = vaultApp({ admission });
-    new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
-    new VaultErrorHandler(calls).register(app);
-    const server = await start(app);
-    servers.push(server);
-
-    const request = post(server.origin, '/v1/broker/execute-stream', {
-      ...brokerHeaders,
-      'content-type': 'application/vnd.sulla.broker-stream',
-      'x-sulla-broker-request': JSON.stringify(streamMetadata()),
-      'content-length': '0',
-    });
-    const response = await opened;
-    const firstChunkAdmitted = await Promise.race([firstChunkWasProcessed.then(() => true), request.then(() => false)]);
-    const afterFirstChunk = admission.snapshot();
-    response.sendRemainingChunk();
-    const result = await request;
-
-    expect(firstChunkAdmitted).toBe(true);
-    expect(response.emittedBytes).toBeGreaterThanOrEqual(128 * 1024);
-    expect(afterFirstChunk.inFlightCount).toBe(1);
-    expect(afterFirstChunk.reservedBytes).toBeGreaterThan(128 * 1024);
-    expect(result.status).toBe(503);
-    expect(result.headers['x-sulla-vault-error']).toBe('VAULT_BUSY');
-    expect(Number(result.headers['retry-after'])).toBeGreaterThan(0);
-    expect(result.body.toString()).toContain('VAULT_BUSY');
-    expect(admission.snapshot()).toMatchObject({ inFlightCount: 0, reservedBytes: 0 });
-  });
-
   it('releases its reservation when the upstream connection fails before headers', async() => {
     // risk: permanent load shedding — a failed upstream connect must not strand an admitted call's reservation.
     const connectionError = Object.assign(new Error('synthetic connect failure'), { code: 'ECONNREFUSED', syscall: 'connect' });
@@ -850,7 +513,6 @@ describe('broker streaming and memory admission', () => {
       target,
       headers: { 'content-type': 'application/octet-stream' },
       body: undefined,
-      secrets: [],
       generation: 4,
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
