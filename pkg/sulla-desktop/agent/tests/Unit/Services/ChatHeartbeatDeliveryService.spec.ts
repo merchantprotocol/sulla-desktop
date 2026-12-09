@@ -54,13 +54,13 @@ describe('ChatHeartbeatDeliveryService', () => {
     expect(wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'hidden-thread', message, 'codex-sol-worker', {
       origin: 'agent_heartbeat', inputSource: 'system', intervalMinutes: 15,
       delegatedJobId: 'job-1', delegatedTaskIndex: 0,
-    });
+    }, expect.any(Object));
     const metadata = wakeParkedAgent.mock.calls[0]?.[4];
     expect({ source: 'orchestrator_job_message', ...metadata }.source).toBe('orchestrator_job_message');
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('queues the final auto-off beat instead of dropping it when the task is running or has open children', async() => {
+  it('queues the final auto-off beat and routes it through the live owner when the task is running or has open children', async() => {
     // risk: the agent is never told its heartbeat switched off, and waits on a wake that will not come.
     for (const state of [{ taskStatus: 'running', children: false }, { taskStatus: 'parked', children: true }]) {
       const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
@@ -78,7 +78,8 @@ describe('ChatHeartbeatDeliveryService', () => {
         .resolves.toEqual({ delivered: true, queued: true });
       expect(queueJobMessage).toHaveBeenCalledTimes(1);
       expect(queueJobMessage).toHaveBeenCalledWith({ jobId: 'job-1', taskIndex: 0 }, 'busy-thread', 'final notice');
-      expect(wakeParkedAgent).not.toHaveBeenCalled();
+      expect(wakeParkedAgent).toHaveBeenCalledOnce();
+      expect(wakeParkedAgent.mock.calls[0]?.[4]).toMatchObject({ jobMessageId: 'queued-1', jobMessageThreadId: 'busy-thread' });
     }
   });
 
@@ -96,7 +97,7 @@ describe('ChatHeartbeatDeliveryService', () => {
     });
 
     await expect(service.deliver('sulla-desktop', 'idle-thread', 'final notice', 5, { jobId: 'job-1', taskIndex: 0 }, { final: true }))
-      .resolves.toEqual({ delivered: true });
+      .resolves.toEqual({ delivered: true, queued: true });
     expect(wakeParkedAgent.mock.calls[0]?.[4]).toMatchObject({
       jobId: 'job-1', taskIndex: 0, jobMessageId: 'queued-7', jobMessageThreadId: 'idle-thread',
     });
@@ -141,8 +142,8 @@ describe('ChatHeartbeatDeliveryService', () => {
       .resolves.toEqual({ delivered: true, queued: true });
   });
 
-  it('skips a heartbeat while its target task is already running without creating a user turn', async() => {
-    // risk: sending user_message to a busy worker starts a disconnected turn and strands its spawn_agent waiter.
+  it('routes a regular heartbeat for a running task through its existing owner without creating a user turn', async() => {
+    // risk: a running worker misses its heartbeat because busy work is mistaken for a reason to drop it.
     const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
     const send = vi.fn(async() => true);
     const hasRunningChildren = vi.fn(async() => false);
@@ -155,17 +156,17 @@ describe('ChatHeartbeatDeliveryService', () => {
       hasRunningChildren, wakeParkedAgent, queueJobMessage, send, now: () => 123,
     });
 
-    await expect(service.deliver('sulla-desktop', 'busy-thread', 'heartbeat', 5, { jobId: 'job-1', taskIndex: 0 }))
-      .resolves.toEqual({ delivered: false, skipped: true });
-    expect(wakeParkedAgent).not.toHaveBeenCalled();
+    await expect(service.deliver('sulla-desktop', 'busy-thread', 'heartbeat', 5, { jobId: 'job-1', taskIndex: 0 }, { busy: true } as any))
+      .resolves.toEqual({ delivered: true });
+    expect(wakeParkedAgent).toHaveBeenCalledWith('sulla-desktop', 'busy-thread', 'heartbeat', 'codex-sol-worker', expect.objectContaining({ delegatedJobId: 'job-1' }), expect.objectContaining({ busy: true }));
     expect(send).not.toHaveBeenCalled();
     expect(hasRunningChildren).not.toHaveBeenCalled();
     // A regular beat is disposable; only the final one may pile up in the job's message queue.
     expect(queueJobMessage).not.toHaveBeenCalled();
   });
 
-  it('skips a parked task while it has active child jobs because child results will wake it', async() => {
-    // risk: a parent is needlessly reawakened while its own child work is still delivering results.
+  it('routes a parked parent heartbeat even while child jobs are running', async() => {
+    // risk: a busy manager with children never receives its enabled heartbeat.
     const wakeParkedAgent = vi.fn<WakeParkedAgent>(async() => true);
     const send = vi.fn(async() => true);
     const service = new ChatHeartbeatDeliveryService({
@@ -178,8 +179,8 @@ describe('ChatHeartbeatDeliveryService', () => {
     });
 
     await expect(service.deliver('sulla-desktop', 'parent-thread', 'heartbeat', 5, { jobId: 'parent-job', taskIndex: 0 }))
-      .resolves.toEqual({ delivered: false, skipped: true });
-    expect(wakeParkedAgent).not.toHaveBeenCalled();
+      .resolves.toEqual({ delivered: true });
+    expect(wakeParkedAgent).toHaveBeenCalledOnce();
     expect(send).not.toHaveBeenCalled();
   });
 
