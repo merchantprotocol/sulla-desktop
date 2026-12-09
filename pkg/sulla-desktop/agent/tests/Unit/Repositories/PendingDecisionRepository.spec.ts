@@ -47,7 +47,7 @@ describe('PendingDecisionRepository', () => {
     expect(params).toEqual(['child-thread']);
   });
 
-  it('preflights graph origins only through the persisted asker task and returns the exact header', async() => {
+  it('preflights graph origins against the current unique thread owner and returns the exact header', async() => {
     // risk: authorization — a graph history row must be tied to the decision's exact delegated task before it can receive an answer.
     const record = { id: 'delegated-question', conversationId: 'graph-thread', kind: 'question',
       answeredBy: { kind: 'human' } } as any;
@@ -57,8 +57,12 @@ describe('PendingDecisionRepository', () => {
     await expect(repository.findConversation(record, { actorKind: 'human' })).resolves.toEqual({ id: 'graph-thread', agentId: 'asker-agent', type: 'graph' });
     const [sql, params] = client.spy.mock.calls[0];
     expect(sql).toContain("origin.type='graph'");
-    expect(sql).toContain("asker_task.thread_id=decision.record->>'conversationId'");
-    expect(sql).toContain("asker_task.task_index::text=decision.record#>>'{payload,askerTaskIndex}'");
+    expect(sql).toContain("WHERE current_task.thread_id=decision.record->>'conversationId'");
+    expect(sql).toContain('rank() OVER (ORDER BY current_job.created_at DESC, current_task.task_index ASC) AS owner_rank');
+    expect(sql).toContain('count(*) OVER (PARTITION BY current_job.created_at, current_task.task_index) AS owner_tie_count');
+    expect(sql).toContain('current_owner.owner_rank=1 AND current_owner.owner_tie_count=1');
+    expect(sql).toContain("current_owner.job_id=decision.record#>>'{payload,askerJobId}'");
+    expect(sql).toContain("current_owner.task_index::text=decision.record#>>'{payload,askerTaskIndex}'");
     expect(sql).toContain("decision.record#>>'{requestedBy,jobId}'");
     expect(params).toEqual(['delegated-question', 'graph-thread', 'human', false]);
   });
