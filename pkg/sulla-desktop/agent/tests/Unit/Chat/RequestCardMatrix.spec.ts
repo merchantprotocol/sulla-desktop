@@ -111,6 +111,7 @@ class InMemoryDecisionDatabase {
     settleDurablePublish: async(id: string, status: DecisionRecord['status'], next: DecisionRecord) => this.transition(id, { ...next, status }),
     expirePending: async(id: string) => this.transition(id, { ...this.rows.get(id)!, status: 'expired' }) ? this.rows.get(id) : undefined,
     expireUnavailableApprovals: async() => [],
+    openPublishApprovalsForFile: async() => [],
     listRecent: async() => [...this.rows.values()].map(row => structuredClone(row)),
   };
 

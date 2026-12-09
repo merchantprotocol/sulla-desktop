@@ -143,16 +143,22 @@ function publication(rows: Root[] = [yamlRoot, jsonRoot], content = winner) {
 }
 
 describe('publication ownership after the identity migration', () => {
-  it('defers a new approved winner beside the owned root while export is pending', async() => {
+  // Story: A desktop owner can use a published Use Case agent before the legacy export completes, so the runtime does not stay stale.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: a pending scan postponing a published version instead of projecting it into the runtime.
+  // risk: data-integrity
+  it('projects a new published winner beside the owned root while export is pending', async() => {
     await migratedPackage(false);
     const { scan, announce } = publication();
     for (let pass = 0; pass < 2; pass++) {
       await scan();
-      expect(await readRows()).toEqual([original]);
-      expect((await f.app.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).toBeNull();
+      expect(await readRows()).toEqual([{ ...original, system_prompt: 'JSON prompt', use_case_file_id: JSON_FILE, use_case_version_id: V2 }]);
+      const state = (await f.app.query('SELECT initial_export_completed_at,last_scan_at,last_error FROM use_case_files_state')).rows[0];
+      expect(state.initial_export_completed_at).toBeNull();
+      expect(state.last_scan_at).not.toBeNull();
+      expect(state.last_error).toBeNull();
     }
-    expect(f.routes).toEqual([]);
-    expect(announce).not.toHaveBeenCalled();
+    expect(announce).not.toHaveBeenCalledWith(expect.objectContaining({ change: 'deleted' }));
   });
 
   it('projects the new winner onto the original ID after export is completed', async() => {
@@ -183,14 +189,17 @@ describe('publication ownership after the identity migration', () => {
     expect(announce).not.toHaveBeenCalled();
   });
 
-  it.each([true, false])('defers a secondary-root match if the legacy row owns the winner (completed: %s)', async(completed) => {
+  // Story: A desktop owner keeps an unambiguous agent definition when two published roots claim the same winner.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: a split root owner silently overwriting either published definition during projection.
+  // risk: data-integrity
+  it.each([true, false])('rejects a split owner for a secondary-root match (completed: %s)', async(completed) => {
     await migratedPackage(completed);
     await f.app.query(`INSERT INTO agent_definitions(id,slug,name,use_case_file_id,use_case_version_id,status,enabled)
       VALUES ('second','opus-worker','Other',$1,$2,'archive',false)`, [JSON_FILE, V2]);
     const before = await readRows();
     const { scan, announce } = publication();
-    if (completed) await expect(scan()).rejects.toThrow(/retry/);
-    else await scan();
+    await expect(scan()).rejects.toThrow(/retry/);
     expect(await readRows()).toEqual(before);
     expect(announce).not.toHaveBeenCalled();
   });
