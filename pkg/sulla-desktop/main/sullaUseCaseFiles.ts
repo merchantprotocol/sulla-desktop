@@ -484,7 +484,7 @@ export class SullaUseCaseFiles {
       const { workerModelRouting } = await import('@pkg/agent/services/WorkerModelRouting');
       for (const entry of await workerModelRouting.pendingPublicationBindings()) {
         try {
-          const row = await postgresClient.queryOne<{id:string;use_case_file_id:string|null;use_case_version_id:string|null}>('SELECT id,use_case_file_id,use_case_version_id FROM agent_definitions WHERE slug=$1', [entry.slug]);
+          const row = await AgentDefinitionModel.findExactBySlug(entry.slug);
           if (!row) { missingDefinition.push(entry); continue; }
           const created = { editToken:entry.editToken, revision:entry.revision };
           if (row.id !== entry.agentId) await workerModelRouting.removeBindingForDefinition(entry.slug, entry.agentId, created);
