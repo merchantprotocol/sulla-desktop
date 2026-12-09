@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
@@ -538,7 +539,7 @@ describe('Antigravity CLI turns', () => {
           toolConfig:              { opaqueConfigRef: 'tool-w1', mcpUrl: 'http://sulla-host-relay:30124/_sulla/54005/mcp', environment: { SULLA_MCP_SESSION_TOKEN: 'worker-lease', SULLA_TOOL_SESSION: 'worker-lease' } },
         },
       })),
-      spawn:     vi.fn(() => child),
+      spawn:     vi.fn(() => child as unknown as ChildProcessWithoutNullStreams),
       terminate: vi.fn(),
       files:     { write: vi.fn() },
     };

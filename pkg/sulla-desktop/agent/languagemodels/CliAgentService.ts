@@ -216,8 +216,8 @@ export class CliAgentService extends BaseLanguageModel {
     this.effort = typeof effort === 'string' ? effort.trim() : '';
   }
 
-  getEffort(): string | undefined {
-    return this.effort || undefined;
+  override getEffort(): string {
+    return this.effort;
   }
 
   override managesOwnLoop(): boolean {

@@ -59,7 +59,7 @@ class AntigravityStatusCache {
     this.cache = new SingleFlightTtlCache(30_000);
   }
 
-  get(): Promise<ProviderRuntimeStatus['commandLine']> {
+  async get(): Promise<ProviderRuntimeStatus['commandLine']> {
     const cache = this.cache;
     return cache.fresh() ?? cache.join(async() => {
       const base = { required: true, command: 'agy' };
