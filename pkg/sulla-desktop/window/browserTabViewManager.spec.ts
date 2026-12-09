@@ -25,6 +25,7 @@ import { BrowserTabCdpIpc } from '../main/startup/BrowserTabCdpIpc';
 import { AgentScreenshotCapture, type CaptureOptions, type CaptureOverlays } from '../main/browserTabs/AgentScreenshotCapture';
 import { AgentViewportPolicy } from '../main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '../main/browserTabs/ParkedViewportEmulation';
+import { InlineSurfaceManager } from './InlineSurfaceManager';
 import { HiddenTabLayout } from '../main/chromeApi/HiddenTabLayout';
 import { BrowserTabViewManager } from './browserTabViewManager';
 import { VaultViewManager } from './vaultViewManager';
@@ -209,6 +210,50 @@ describe('agent viewport lifecycle', () => {
     layout.detach(view as any);
     expect(window.contentView.removeChildView).toHaveBeenCalledWith(view);
     expect(layout.owner(view as any)).toBeNull();
+  });
+});
+
+describe('inline browser surface visibility', () => {
+  it('parks a hidden surface in the agent viewport without changing focus', () => {
+    // risk: a detached inline browser stops rendering or captures blank while the human is elsewhere
+    const owner = { ...ownerWindow(44), focus: vi.fn(), show: vi.fn() };
+    const sessionId = 'inline-session';
+    const edge = new CaptureEdge();
+    Object.assign(edge.contents, { once: edge.once.bind(edge), removeListener: edge.removeListener.bind(edge) });
+    const view = Object.assign(edge.view, { focus: vi.fn(), show: vi.fn(), moveTop: vi.fn() });
+    const webContents = edge.contents as unknown as Electron.WebContents;
+    const manager: BrowserTabViewManager = Reflect.construct(BrowserTabViewManager as any, [
+      new AgentViewportPolicy(), new AgentScreenshotCapture(), new ParkedViewportEmulation(),
+    ]);
+    (manager as any).views.set(sessionId, view);
+    (manager as any).owners.set(sessionId, owner);
+    (manager as any).focusedTabIds.set(owner.id, 'human-tab');
+    manager.agentViewports.set(webContents, laptop);
+    manager.parkedEmulation.apply(webContents, laptop);
+    const surfaces = new InlineSurfaceManager({
+      getView: id => id === sessionId ? view as never : null,
+      ownerWindowId: id => id === sessionId ? owner.id : null,
+    }, { onHumanInput: vi.fn() }, { fromId: id => id === owner.id ? owner as never : null }, () => false);
+    manager.registerInlineSurfaceManager(surfaces);
+    const setFocusedTab = vi.spyOn(manager, 'setFocusedTab');
+
+    expect(manager.setInlineSurfaceBounds(sessionId, pane, true)).toBe(true);
+    expect(surfaces.ownsView(view as never)).toBe(true);
+    expect(edge.emulated).toBeUndefined();
+    expect(manager.setInlineSurfaceBounds(sessionId, pane, false)).toBe(true);
+
+    expect(edge.rect).toEqual({ x: -1380, y: 0, ...laptop });
+    expect(edge.emulated).toEqual(laptop);
+    expect(edge.view.setVisible).toHaveBeenLastCalledWith(true);
+    expect(owner.contentView.addChildView).toHaveBeenLastCalledWith(view, 0);
+    expect(surfaces.ownsView(view as never)).toBe(false);
+    expect(manager.getFocusedTab(owner as any)).toBe('human-tab');
+    expect(setFocusedTab).not.toHaveBeenCalled();
+    expect(owner.focus).not.toHaveBeenCalled();
+    expect(owner.show).not.toHaveBeenCalled();
+    expect(view.focus).not.toHaveBeenCalled();
+    expect(view.show).not.toHaveBeenCalled();
+    expect(view.moveTop).not.toHaveBeenCalled();
   });
 });
 
