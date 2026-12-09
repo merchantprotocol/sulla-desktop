@@ -64,17 +64,31 @@ export class BrokerStreamSender {
         if (error) reject(error);
         else resolve();
       };
+      const safeFailure = (error: unknown): Error => error instanceof LocalVaultError
+        ? error
+        : new LocalVaultError('upstream_failed', 502, 'Broker upstream stream failed', 'upstream_stream_failed');
+      const fail = (error: unknown, request?: ClientRequest, response?: IncomingMessage) => {
+        if (settled) return;
+        const failure = safeFailure(error);
+        settle(failure);
+        timeline?.fail(failure);
+        abortController.abort();
+        if (outputStarted && !aborted) sink.destroy(failure);
+        if (response && !response.destroyed) response.destroy(failure);
+        const upstreamRequest = request ?? current;
+        if (upstreamRequest) this.host.inFlight.delete(upstreamRequest);
+        if (upstreamRequest && !upstreamRequest.destroyed) upstreamRequest.destroy(failure);
+      };
       abortClient = () => {
-        if (aborted) return;
+        if (aborted || settled) return;
         aborted = true;
         if (!signal?.aborted) timeline?.markClientAbort();
-        abortController.abort();
-        current?.destroy(new LocalVaultError('upstream_failed', 499, 'Broker client disconnected'));
+        fail(new LocalVaultError('upstream_failed', 499, 'Broker client disconnected'));
       };
       sink.onAbort(abortClient);
       signal?.addEventListener('abort', abortClient, { once: true });
       if (signal?.aborted) abortClient();
-      if (aborted) { settle(); return; }
+      if (aborted) return;
       try {
         this.host.parts.upstream.openUpstream(prepared.target, {
         operation: input.operation,
@@ -94,20 +108,11 @@ export class BrokerStreamSender {
           current = request;
           if (aborted) request.destroy(new LocalVaultError('upstream_failed', 499, 'Broker client disconnected'));
         },
-        onError: (_request, safe) => {
-          abortController.abort();
-          if (aborted) { settle(); return; }
-          timeline?.fail(safe);
-          if (outputStarted) {
-            sink.destroy(safe);
-            settle();
-          } else {
-            settle(safe);
-          }
-        },
+        onError: (request, safe) => fail(safe, request),
         onResponse: (request, response) => {
+          if (settled) { response.destroy(); return; }
           if (prepared.generation !== this.host.generation) {
-            response.destroy(new LocalVaultError('vault_locked', 423, 'Vault locked during request'));
+            fail(new LocalVaultError('vault_locked', 423, 'Vault locked during request'), request, response);
             return;
           }
           const outputHeaders: Record<string, string | string[]> = {};
@@ -127,15 +132,11 @@ export class BrokerStreamSender {
           }).then(() => {
             this.host.inFlight.delete(request);
             settle();
-          }).catch(error => {
-            timeline?.fail(error);
-            const failure = error instanceof Error ? error : new Error('Broker response stream failed');
-            request.destroy(failure);
-          });
+          }).catch(error => fail(error, request, response));
         },
       });
       } catch (error) {
-        settle(error instanceof Error ? error : new Error('Broker upstream stream failed'));
+        fail(error);
       }
     });
   }
