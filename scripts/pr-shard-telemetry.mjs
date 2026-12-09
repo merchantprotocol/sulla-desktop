@@ -39,10 +39,10 @@ function escapeWorkflowData(value) {
   return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
 }
 
-const DETAILED_USE_CASE_SPECS = new Set([
-  'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesHomeArea.spec.ts',
-  'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesPendingRestart.spec.ts',
-]);
+function isDetailedUseCaseSpec(file) {
+  return file === 'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesHomeArea.spec.ts' ||
+    file === 'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesPendingRestart.spec.ts';
+}
 
 function detailedUseCaseDiagnostic(annotation) {
   const match = /^::error(?:\s+([^:]*))?::([\s\S]*)$/.exec(annotation.trim());
@@ -54,7 +54,7 @@ function detailedUseCaseDiagnostic(annotation) {
   const body = decodeWorkflowData(match[2]).replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '').trim();
   const testFile = /(?:this )?error originated in\s+["'`]([^"'`]+\.spec\.(?:ts|mts|js|mjs))["'`]\s+test file/i.exec(body)?.[1];
   const file = testFile ?? (fields.file ? decodeWorkflowData(fields.file) : undefined);
-  if (!DETAILED_USE_CASE_SPECS.has(file)) return undefined;
+  if (!isDetailedUseCaseSpec(file)) return undefined;
 
   const lines = body.split(/\r?\n/);
   const appFrame = lines.find(line => {
