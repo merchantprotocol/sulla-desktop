@@ -242,12 +242,13 @@ describe('CaptureWatchDefaultSourceStartup', () => {
       setScreenQuality: async() => undefined,
     } as unknown as CaptureMediaAcquisitions;
     sourceStartup.protectMediaSources(mediaSources);
+    const acquireCameraForSource = mediaSources.acquireCameraForSource as unknown as (sourceKey: string) => Promise<MediaStream>;
     const startup = new CaptureWatchDefaultSourceStartup({
       sources: fixture.sources,
       ensureSourceOn: (source) => sourceStartup.startSource(source.id, async() => {
         source.on = true;
         if (source.id === 'cam') {
-          try { await mediaSources.acquireCameraForSource('cam'); }
+          try { await acquireCameraForSource('cam'); }
           catch (error) { source.on = false; throw error; }
         }
       }),
