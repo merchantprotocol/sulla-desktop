@@ -64,6 +64,16 @@ export const metaToolManifests: ToolManifest[] = [
     loader:         () => import('./exec'),
   },
   {
+    name:        'backfill_agent_transcripts',
+    description: 'Import JSONL agent transcripts from the last N days into Postgres. Safe to re-run; processes one file at a time and returns aggregate counts only.',
+    category:    'meta',
+    schemaDef:   {
+      days: { type: 'number', optional: true, default: 30, description: 'Transcript file modification window in days (default 30).' },
+    },
+    operationTypes: ['execute'],
+    loader: () => import('./backfill_agent_transcripts'),
+  },
+  {
     name:        'exechost',
     description: 'LAST RESORT host shell — runs a command on the HOST macOS machine, NOT the Sulla VM. Default to regular exec (VM sandbox) for everyday work; home files are already mounted into the VM. Use exechost ONLY when the parent host MUST be used (host-only binaries/GUI apps, host Docker Desktop, tools unavailable in the VM, or explicit user request). Uses the user\'s login shell (/bin/zsh or /bin/bash) so PATH includes Homebrew/nvm/rbenv. Silent output, no Terminal window. Requires "Allow access to the host machine" in Preferences → Application → Administrative Access. Prefer this over AppleScript→Terminal when host execution is truly required.',
     category:    'meta',

@@ -1,0 +1,296 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type { PoolClient } from 'pg';
+
+import { postgresClient, type PostgresClient } from '../PostgresClient';
+
+export interface AgentTranscriptCursor {
+  thread_id: string;
+  log_file: string;
+  file_identity: string;
+  byte_offset: number;
+  skipped_wallet: number;
+  wallet_call_ids: string[];
+  last_error: string | null;
+}
+
+export interface AgentTranscriptMessageInput {
+  thread_id: string;
+  file_identity: string;
+  source_offset: number;
+  line_sha256: string;
+  /** Base64 of source line bytes, or the safe filtered event if wallet content was excluded. */
+  raw_line: string;
+  event_at: string | null;
+  event_type: string | null;
+  role: string | null;
+  job_id: string | null;
+  task_index: number | null;
+  agent_id: string | null;
+  model: string | null;
+  provider: string | null;
+  raw_event: unknown;
+  raw_event_error?: string | null;
+}
+
+export interface AgentTranscriptJobTask {
+  job_id: string;
+  task_index: number;
+  agent_id: string | null;
+}
+
+export interface AgentTranscriptRepositoryPort {
+  getCursor(threadId: string): Promise<AgentTranscriptCursor | null>;
+  initializeCursor(threadId: string, logFile: string, fileIdentity: string): Promise<void>;
+  listCursors(): Promise<AgentTranscriptCursor[]>;
+  listConversationLogFiles(): Promise<Array<{ thread_id: string; log_file: string }>>;
+  getJobTask(threadId: string): Promise<AgentTranscriptJobTask | null>;
+  getLatestAgentId(threadId: string): Promise<string | null>;
+  appendBatch(input: {
+    threadId: string;
+    logFile: string;
+    fileIdentity: string;
+    nextOffset: number;
+    forceReset: boolean;
+    skippedWallet: number;
+    walletCallIds: string[];
+    jobTask?: AgentTranscriptJobTask | null;
+    messages: AgentTranscriptMessageInput[];
+  }): Promise<number>;
+  updateCursorLogFile(threadId: string, logFile: string): Promise<void>;
+  deleteCursor(threadId: string, fileIdentity: string): Promise<void>;
+  recordError(threadId: string, error: unknown): Promise<void>;
+  listByThreadId(threadId: string): Promise<Record<string, unknown>[]>;
+  listByJobTask(jobId: string, taskIndex: number): Promise<Record<string, unknown>[]>;
+}
+
+interface EncodedRawEvent {
+  json: string;
+  error: string | null;
+}
+
+/** Keeps JSONB valid while the exact original line remains available in raw_line. */
+class AgentTranscriptRawEventSanitizer {
+  sanitize(value: unknown): EncodedRawEvent {
+    let changed = false;
+    const safeValue = this.cloneValue(value, () => { changed = true });
+    let json: string;
+    try {
+      json = JSON.stringify(safeValue) ?? 'null';
+    } catch {
+      return { json: 'null', error: 'unserializable_raw_event' };
+    }
+    return { json, error: changed ? 'unsafe_unicode_escaped' : null };
+  }
+
+  private cloneValue(value: unknown, onChange: () => void): unknown {
+    if (typeof value === 'string') return this.sanitizeString(value, onChange);
+    if (Array.isArray(value)) return value.map(item => this.cloneValue(item, onChange));
+    if (value && typeof value === 'object') {
+      const safe: Record<string, unknown> = Object.create(null);
+      for (const [key, item] of Object.entries(value)) {
+        const safeKey = this.sanitizeString(key, onChange);
+        safe[safeKey] = this.cloneValue(item, onChange);
+      }
+      return safe;
+    }
+    return value;
+  }
+
+  private sanitizeString(value: string, onChange: () => void): string {
+    let safe = '';
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code === 0) {
+        safe += '\\u0000';
+        onChange();
+      } else if (code >= 0xd800 && code <= 0xdbff) {
+        const next = value.charCodeAt(index + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          safe += value[index] + value[index + 1];
+          index += 1;
+        } else {
+          safe += `\\u${ code.toString(16).padStart(4, '0') }`;
+          onChange();
+        }
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        safe += `\\u${ code.toString(16).padStart(4, '0') }`;
+        onChange();
+      } else {
+        safe += value[index];
+      }
+    }
+    return safe;
+  }
+}
+
+export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort {
+  private readonly rawEventSanitizer = new AgentTranscriptRawEventSanitizer();
+
+  constructor(private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient) {}
+
+  async getCursor(threadId: string): Promise<AgentTranscriptCursor | null> {
+    const rows = await this.database.query<{
+      thread_id: string; log_file: string; file_identity: string;
+      byte_offset: string; skipped_wallet: string; last_error: string | null;
+      wallet_call_ids: string[];
+    }>(`SELECT thread_id, log_file, file_identity, byte_offset::text AS byte_offset,
+               skipped_wallet::text AS skipped_wallet, wallet_call_ids, last_error
+        FROM agent_transcript_cursors WHERE thread_id = $1`, [threadId]);
+    const row = rows[0];
+    return row ? {
+      ...row,
+      byte_offset: Number(row.byte_offset),
+      skipped_wallet: Number(row.skipped_wallet),
+      wallet_call_ids: row.wallet_call_ids ?? [],
+    } : null;
+  }
+
+  async initializeCursor(threadId: string, logFile: string, fileIdentity: string): Promise<void> {
+    await this.database.query(`
+      INSERT INTO agent_transcript_cursors (thread_id, log_file, file_identity, byte_offset)
+      VALUES ($1, $2, $3, 0)
+      ON CONFLICT (thread_id) DO NOTHING
+    `, [threadId, logFile, fileIdentity]);
+  }
+
+  async listCursors(): Promise<AgentTranscriptCursor[]> {
+    const rows = await this.database.query<{
+      thread_id: string; log_file: string; file_identity: string;
+      byte_offset: string; skipped_wallet: string; last_error: string | null;
+      wallet_call_ids: string[];
+    }>(`SELECT thread_id, log_file, file_identity, byte_offset::text AS byte_offset,
+               skipped_wallet::text AS skipped_wallet, wallet_call_ids, last_error
+        FROM agent_transcript_cursors`);
+    return rows.map(row => ({
+      ...row,
+      byte_offset: Number(row.byte_offset),
+      skipped_wallet: Number(row.skipped_wallet),
+      wallet_call_ids: row.wallet_call_ids ?? [],
+    }));
+  }
+
+  async listConversationLogFiles(): Promise<Array<{ thread_id: string; log_file: string }>> {
+    return this.database.query(`
+      SELECT id AS thread_id, log_file
+      FROM conversation_history
+      WHERE log_file IS NOT NULL
+    `);
+  }
+
+  async getJobTask(threadId: string): Promise<AgentTranscriptJobTask | null> {
+    const rows = await this.database.query<{
+      job_id: string; task_index: number; agent_id: string | null;
+    }>(`SELECT job_id, task_index, agent_id
+        FROM agent_job_tasks WHERE thread_id = $1
+        ORDER BY task_index LIMIT 1`, [threadId]);
+    return rows[0] ?? null;
+  }
+
+  async getLatestAgentId(threadId: string): Promise<string | null> {
+    const rows = await this.database.query<{ agent_id: string }>(`
+      SELECT agent_id FROM agent_transcript_messages
+      WHERE thread_id = $1 AND agent_id IS NOT NULL
+      ORDER BY id DESC LIMIT 1
+    `, [threadId]);
+    return rows[0]?.agent_id ?? null;
+  }
+
+  async appendBatch(input: {
+    threadId: string;
+    logFile: string;
+    fileIdentity: string;
+    nextOffset: number;
+    forceReset: boolean;
+    skippedWallet: number;
+    walletCallIds: string[];
+    jobTask?: AgentTranscriptJobTask | null;
+    messages: AgentTranscriptMessageInput[];
+  }): Promise<number> {
+    return this.database.transaction(async(client: PoolClient) => {
+      let inserted = 0;
+      if (input.jobTask) {
+        await client.query(`
+          UPDATE agent_transcript_messages
+          SET job_id = $2, task_index = $3, agent_id = COALESCE(agent_id, $4)
+          WHERE thread_id = $1 AND job_id IS NULL
+        `, [input.threadId, input.jobTask.job_id, input.jobTask.task_index, input.jobTask.agent_id]);
+      }
+      for (const message of input.messages) {
+        const rawEvent = this.rawEventSanitizer.sanitize(message.raw_event);
+        const rawEventErrors = [...new Set([message.raw_event_error, rawEvent.error].filter((value): value is string => Boolean(value)))];
+        const rows = await client.query<{ id: string }>(`
+          INSERT INTO agent_transcript_messages (
+            thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
+            job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error
+          ) VALUES ($1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15)
+          ON CONFLICT (thread_id, file_identity, source_offset) DO NOTHING
+          RETURNING id
+        `, [
+          message.thread_id, message.file_identity, message.source_offset, message.line_sha256, message.event_at,
+          message.event_type, message.role, message.job_id, message.task_index,
+          message.agent_id, message.model, message.provider, rawEvent.json, message.raw_line,
+          rawEventErrors.length > 0 ? rawEventErrors.join(',') : null,
+        ]);
+        inserted += rows.rowCount ?? rows.rows.length;
+      }
+
+      await client.query(`
+        INSERT INTO agent_transcript_cursors (
+          thread_id, log_file, file_identity, byte_offset, skipped_wallet, wallet_call_ids, updated_at, last_error
+        ) VALUES ($1,$2,$3,$4,$5,$7,now(),NULL)
+        ON CONFLICT (thread_id) DO UPDATE SET
+          log_file = EXCLUDED.log_file,
+          byte_offset = CASE
+            WHEN $6::boolean OR agent_transcript_cursors.file_identity IS DISTINCT FROM EXCLUDED.file_identity
+              THEN EXCLUDED.byte_offset
+            ELSE GREATEST(agent_transcript_cursors.byte_offset, EXCLUDED.byte_offset)
+          END,
+          file_identity = EXCLUDED.file_identity,
+          skipped_wallet = agent_transcript_cursors.skipped_wallet + EXCLUDED.skipped_wallet,
+          wallet_call_ids = EXCLUDED.wallet_call_ids,
+          updated_at = now(),
+          last_error = NULL
+      `, [input.threadId, input.logFile, input.fileIdentity, input.nextOffset, input.skippedWallet, input.forceReset, input.walletCallIds]);
+      return inserted;
+    });
+  }
+
+  async updateCursorLogFile(threadId: string, logFile: string): Promise<void> {
+    await this.database.query(`
+      UPDATE agent_transcript_cursors SET log_file = $2, updated_at = now()
+      WHERE thread_id = $1
+    `, [threadId, logFile]);
+  }
+
+  async deleteCursor(threadId: string, fileIdentity: string): Promise<void> {
+    await this.database.query(`DELETE FROM agent_transcript_cursors WHERE thread_id = $1 AND file_identity = $2`, [threadId, fileIdentity]);
+  }
+
+  async recordError(threadId: string, error: unknown): Promise<void> {
+    const errorName = error instanceof Error ? error.name : 'UnknownError';
+    await this.database.query(`
+      UPDATE agent_transcript_cursors SET last_error = $2, updated_at = now()
+      WHERE thread_id = $1
+    `, [threadId, errorName]);
+  }
+
+  async listByThreadId(threadId: string): Promise<Record<string, unknown>[]> {
+    return this.database.query(`
+      SELECT id, thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
+             job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at
+      FROM agent_transcript_messages WHERE thread_id = $1 ORDER BY id
+    `, [threadId]);
+  }
+
+  async listByJobTask(jobId: string, taskIndex: number): Promise<Record<string, unknown>[]> {
+    return this.database.query(`
+      SELECT id, thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
+             job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, ingested_at
+      FROM agent_transcript_messages
+      WHERE job_id = $1 AND task_index = $2 ORDER BY id
+    `, [jobId, taskIndex]);
+  }
+}
