@@ -110,6 +110,39 @@ describe('Antigravity CLI turns', () => {
     expect(mocks.spawn.mock.calls[1][1][4]).toContain("'--conversation' 'agy-session'");
   });
 
+  it('keeps the complete latest request when opening a provider session on a large restored chat', async() => {
+    const input = queueProcess([{ event: 'result', result: { status: 'SUCCESS', response: 'Acknowledged' } }]);
+    const service = new AntigravityService();
+    const largeToolResult = `conversation-log://test-artifact ${ '📄'.repeat(20_000) }`;
+    const request = 'Keep the exact latest request, including its final detail Ω.';
+    await desktopChatTurn(() => service.chatStream([
+      { role: 'system', content: 'Keep system instructions.' },
+      { role: 'user', content: 'Old request' },
+      ...Array.from({ length: 17 }, () => ({ role: 'tool' as const, content: largeToolResult })),
+      { role: 'assistant', content: 'Recent relevant context' },
+      { role: 'user', content: request },
+    ], { onToken: vi.fn() }, { state }));
+
+    const encoded = input.join('');
+    const content = JSON.parse(encoded).message.content;
+    expect(Buffer.byteLength(encoded, 'utf8')).toBeLessThanOrEqual(128 * 1024);
+    expect(content).toContain('Keep system instructions.');
+    expect(content).toContain('Earlier Sulla conversation history omitted');
+    expect(content).toContain('Recent relevant context');
+    expect(content).toContain('reference=conversation-log://test-artifact');
+    expect(content).toContain(request);
+    expect(content).not.toContain('Old request');
+  });
+
+  it('rejects an oversized latest request before spawning instead of quietly truncating it', async() => {
+    const service = new AntigravityService();
+    const request = '📄'.repeat(33_000);
+    await expect(desktopChatTurn(() => service.chatStream([
+      { role: 'user', content: request },
+    ], { onToken: vi.fn() }, { state }))).rejects.toThrow('cannot send this turn within its input limit');
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
   it('rejects a stream outside a desktop agent conversation without launching the CLI', async() => {
     const service = new AntigravityService();
 

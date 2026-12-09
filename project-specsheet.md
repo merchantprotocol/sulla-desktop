@@ -749,3 +749,5 @@ In AI Models, add the connected CLI's Auto model to Frontier, Standard, Fast or 
 Studio uses the same routing catalog for the agent profile's provider, model and effort controls. The provider picker identifies connected choices that cannot be used as worker pins, including Antigravity's Desktop chat connection.
 
 Role rows can be reordered by dragging their rank handles or using Up and Down on a focused handle. Saving preserves each edited role's order independently. The Agents list retains its separate list-based priority.
+
+Antigravity limits each encoded CLI request to 128 KiB. On a cold provider session in an existing chat, it keeps the latest request and system instructions intact and replays only the recent history that fits. If the latest request cannot fit, Desktop reports it before launching the CLI. Its native shell remains subject to the Google CLI sandbox.

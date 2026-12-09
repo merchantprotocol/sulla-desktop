@@ -59,6 +59,7 @@ export class AntigravityService extends CliAgentService {
       autoModel:                 ANTIGRAVITY_MODEL.id,
       missingMessage:            'Open the Google Antigravity integration in Sulla and choose Connect Google Antigravity.',
       contextWindow:             128_000,
+      maxEncodedPromptBytes:     128 * 1024,
       systemPromptInUserMessage: true,
       useGuestHome:              true,
       avoidReplayAfterTools:     true,

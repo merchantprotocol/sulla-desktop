@@ -15,6 +15,7 @@ import {
   type ProviderTransportContext,
 } from './ProviderExecutionTransport';
 import { buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
+import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild } from './cliFaultRecovery';
 import { legacyProviderFailure } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
@@ -571,26 +572,6 @@ export class CodexService extends BaseLanguageModel {
    * twice.
    */
   private serializeFullTranscript(messages: ChatMessage[], stage?: ImageStager): string {
-    const MAX_TOOL_PAYLOAD_BYTES = 16 * 1024;
-    const TOOL_PAYLOAD_HEAD_BYTES = 8 * 1024;
-
-    const pointerFor = (payload: unknown): string | undefined => {
-      const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload ?? '');
-      const pointer = serialized.match(/(?:sulla-file:\/\/|sulla-artifact:\/\/|conversation-log:\/\/)[^\s<>"']+/)?.[0];
-      return pointer && Buffer.byteLength(pointer, 'utf8') <= 1024 ? pointer : undefined;
-    };
-
-    const truncateToolPayload = (payload: string, source: unknown): string => {
-      const payloadBytes = Buffer.from(payload, 'utf8');
-      if (payloadBytes.byteLength <= MAX_TOOL_PAYLOAD_BYTES) return payload;
-
-      let head = payloadBytes.subarray(0, TOOL_PAYLOAD_HEAD_BYTES).toString('utf8');
-      while (Buffer.byteLength(head, 'utf8') > TOOL_PAYLOAD_HEAD_BYTES) head = head.slice(0, -1);
-      const pointer = pointerFor(source);
-      const reference = pointer ? ` reference=${ pointer }` : '';
-      return `${ head }\n[truncated originalBytes=${ payloadBytes.byteLength }${ reference }]`;
-    };
-
     const blockToText = (b: any): string => {
       if (typeof b === 'string') return b;
       if (!b || typeof b !== 'object') return '';
