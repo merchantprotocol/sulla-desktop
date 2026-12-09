@@ -14,6 +14,7 @@ import { TimedOut } from '../../../languagemodels/failures';
 import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
 import { modelRouter } from '../../../languagemodels/modelRouter';
 import * as toolStepRecorderModule from '../../../services/ToolStepRecorder';
+import { InputProducerId } from '../../../types/InputProducerId';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: { invoke: vi.fn(), send: vi.fn(), sendSync: vi.fn(), on: vi.fn(), removeListener: vi.fn() } }));
@@ -116,6 +117,16 @@ class ReplyRetryProbe extends AgentNode {
     return (this as any).normalizedChat(state, 'fixture system prompt', { disableTools: true, ...options });
   }
 
+  async runStreamingWithoutReplyAttempt(state: any): Promise<any> {
+    return (this as any).callLLMStreaming(
+      state,
+      state.messages,
+      { tools: [] },
+      { runId: state.metadata.runId, turnTiming: { markFirstVisibleText() {}, markPreModelEnd() {} } },
+      this.provider as any,
+    );
+  }
+
   async execute(state: any): Promise<any> { return { state, decision: { type: 'end' } }; }
 
   assistantEvents(): CapturedMessage[] { return this.captured.filter(({ message }) => message.type === 'assistant_message'); }
@@ -140,30 +151,104 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function createState(): any {
+function createState(inputProducerId?: string, runId = 'fixture-run'): any {
   return {
     metadata: {
       threadId: 'retry-identity-thread',
-      runId: 'fixture-run',
+      runId,
       conversationId: 'retry-identity-conversation',
       wsChannel: 'retry-identity-agent',
       agentId: 'agent',
       agent: { tools: ['fixture-tool'] },
       options: {},
     },
-    messages: [{ role: 'user', content: 'Explain the retry identity behavior.' }],
+    messages: [{
+      role: 'user',
+      content: 'Explain the retry identity behavior.',
+      ...(inputProducerId ? { metadata: { inputProducerId } } : {}),
+    }],
     llmTools: [],
   };
 }
 
-function producerIds(events: CapturedMessage[]): any[] {
+function producers(events: CapturedMessage[]): any[] {
   return events.flatMap(({ message }) => {
-    const producerId = message.data?.producerId;
-    return producerId && typeof producerId === 'object' ? [producerId] : [];
+    const producer = message.data?.producer;
+    return producer && typeof producer === 'object' ? [producer] : [];
   });
 }
 
+async function replyIdsForInput(inputProducerId?: string, replyCount = 1): Promise<string[]> {
+  const provider = new ScriptedProvider(async(attempt, callbacks) => {
+    const content = `Logical reply ${ attempt }.`;
+    callbacks.onToken(content);
+    return { content, metadata: { tokens_used: 2, time_spent: 1, model: 'fixture-model' } };
+  });
+  const node = new ReplyRetryProbe(provider);
+  const state = createState(inputProducerId);
+  const replyIds: string[] = [];
+
+  for (let index = 0; index < replyCount; index++) {
+    const reply = await node.runChat(state);
+    replyIds.push((reply?.metadata as any).producer.replyId);
+    // Keep the same user input but remove the last output to exercise another
+    // logical normalizedChat reply within the same input turn.
+    state.messages = state.messages.filter((message: any) => message.role !== 'assistant');
+  }
+
+  return replyIds;
+}
+
 describe('BaseNode provider retry producer identity', () => {
+  // risk: duplicate visible replies after replay — a durable input key must deterministically recreate the same logical reply ID in a fresh node/run.
+  it('re-derives reply ids 1 and 2 for the same input on a fresh BaseNode', async() => {
+    const inputProducerId = InputProducerId.user('replayed-message-42');
+
+    const firstDispatch = await replyIdsForInput(inputProducerId, 2);
+    const replayedDispatch = await replyIdsForInput(inputProducerId, 2);
+
+    expect(firstDispatch).toEqual([`${ inputProducerId }:r1`, `${ inputProducerId }:r2`]);
+    expect(replayedDispatch).toEqual(firstDispatch);
+  });
+
+  // risk: duplicate visible replies — distinct input events must never share a logical reply ID.
+  it('uses different reply ids for different inputs', async() => {
+    const firstInputReply = await replyIdsForInput(InputProducerId.user('message-one'));
+    const secondInputReply = await replyIdsForInput(InputProducerId.user('message-two'));
+
+    expect(firstInputReply[0]).not.toBe(secondInputReply[0]);
+    expect(firstInputReply[0]).toBe('user:message-one:r1');
+    expect(secondInputReply[0]).toBe('user:message-two:r1');
+  });
+
+  // risk: deterministic identity fallback — turns without a durable input ID use the graph run ID.
+  it('falls back to the run id when the input has no inputProducerId', async() => {
+    const replyIds = await replyIdsForInput();
+
+    expect(replyIds).toEqual(['run:fixture-run:r1']);
+  });
+
+  // risk: duplicate visible replies — direct streaming callers without a preallocated attempt must use the same deterministic reply derivation.
+  it('derives a deterministic reply id in the callLLMStreaming fallback path', async() => {
+    const inputProducerId = InputProducerId.user('direct-stream-input');
+    const node = new ReplyRetryProbe(new ScriptedProvider(async(_attempt, callbacks) => {
+      callbacks.onToken('Direct streaming reply.');
+      return { content: 'Direct streaming reply.', metadata: { tokens_used: 2, time_spent: 1, model: 'fixture-model' } };
+    }));
+
+    const reply = await node.runStreamingWithoutReplyAttempt(createState(inputProducerId));
+
+    expect((reply.metadata as any).producer.replyId).toBe(`${ inputProducerId }:r1`);
+  });
+
+  // risk: data integrity — incorrect prefixes make input replay produce a different reply identity.
+  it('builds stable input producer keys for supported input sources', () => {
+    expect(InputProducerId.user('message')).toBe('user:message');
+    expect(InputProducerId.agentInbox('inbox-message')).toBe('agent-inbox:inbox-message');
+    expect(InputProducerId.completion('job', 4)).toBe('completion:job:4');
+    expect(InputProducerId.relay('conversation', 'client-run')).toBe('relay:conversation:client-run');
+  });
+
   // risk: duplicate visible replies — a streamed partial attempt must be tied to the successful retry and superseded by identity.
   it('keeps one reply id across streamed failure and streamed retry, with unique attempt streams and a final graph identity', async() => {
     const provider = new ScriptedProvider(async(attempt, callbacks) => {
@@ -180,7 +265,7 @@ describe('BaseNode provider retry producer identity', () => {
     const assistantEvents = node.assistantEvents();
     const chunks = assistantEvents.filter(({ message }) => message.data?.kind === 'streaming');
     const completions = assistantEvents.filter(({ message }) => message.data?.kind === 'streaming_complete');
-    const identities = producerIds([...chunks, ...completions]);
+    const identities = producers([...chunks, ...completions]);
     expect(identities.length).toBeGreaterThan(0);
     expect(new Set(identities.map(identity => identity.replyId)).size).toBe(1);
     expect(new Set(identities.map(identity => identity.runId))).toEqual(new Set(['fixture-run']));
@@ -188,8 +273,8 @@ describe('BaseNode provider retry producer identity', () => {
     expect(new Set(identities.map(identity => identity.segment))).toEqual(new Set([0]));
     expect(new Set(identities.map(identity => identity.attempt))).toEqual(new Set([1, 2]));
     expect(new Set(identities.map(identity => identity.streamId)).size).toBe(2);
-    expect(chunks.every(({ message }) => Boolean(message.data?.producerId))).toBe(true);
-    expect(completions.every(({ message }) => Boolean(message.data?.producerId))).toBe(true);
+    expect(chunks.every(({ message }) => Boolean(message.data?.producer))).toBe(true);
+    expect(completions.every(({ message }) => Boolean(message.data?.producer))).toBe(true);
     expect(completions.map(({ message }) => message.data?.replyDisposition)).toEqual(['interim', 'final']);
 
     const [superseded] = node.supersededEvents();
@@ -197,11 +282,12 @@ describe('BaseNode provider retry producer identity', () => {
     expect(superseded?.message.data).toMatchObject({
       replyId: identities[0].replyId,
       producerId: { producerKind: 'assistant_reply', attempt: 1 },
-      supersededBy: { producerKind: 'assistant_reply', attempt: 2 },
+      supersededBy: { producerKind: 'assistant_reply', attempt: 2, streamId: identities.find(identity => identity.attempt === 2)?.streamId },
     });
+    expect(assistantEvents.indexOf(superseded!)).toBeLessThan(assistantEvents.indexOf(chunks.find(({ message }) => (message.data?.producer as any)?.attempt === 2)!));
     const graphReply = state.messages.filter((message: any) => message.role === 'assistant').at(-1);
-    expect(graphReply.metadata.producerId).toMatchObject({ replyId: identities[0].replyId, attempt: 2 });
-    expect((reply.metadata as any).producerId).toEqual(graphReply.metadata.producerId);
+    expect(graphReply.metadata.producer).toMatchObject({ replyId: identities[0].replyId, attempt: 2 });
+    expect((reply.metadata as any).producer).toEqual(graphReply.metadata.producer);
     expect(completions.filter(({ message }) => message.data?.replyDisposition === 'final')).toHaveLength(1);
   });
 
@@ -230,12 +316,12 @@ describe('BaseNode provider retry producer identity', () => {
     expect(assistantMessages).toHaveLength(1);
     expect(assistantMessages[0]?.message.data).toMatchObject({
       standaloneReply: true,
-      producerId: { runId: 'fixture-run', replyId: superseded?.replyId, attempt: 2, segment: 0, producerKind: 'assistant_reply' },
+      producer: { runId: 'fixture-run', replyId: superseded?.replyId, attempt: 2, segment: 0, producerKind: 'assistant_reply' },
     });
-    expect(assistantMessages[0]?.message.data?.producerId).toEqual(superseded?.supersededBy);
+    expect(assistantMessages[0]?.message.data?.producer).toEqual(superseded?.supersededBy);
     const graphReply = state.messages.filter((message: any) => message.role === 'assistant').at(-1);
-    expect(graphReply.metadata.producerId).toEqual(assistantMessages[0]?.message.data?.producerId);
-    expect(node.conversationLogs.at(-1)?.metadata).toEqual({ producerId: graphReply.metadata.producerId });
+    expect(graphReply.metadata.producer).toEqual(assistantMessages[0]?.message.data?.producer);
+    expect(node.conversationLogs.at(-1)?.metadata).toEqual({ producer: graphReply.metadata.producer });
   });
 
   // risk: data accuracy — the last partial must stay interim if no retry succeeds, and must not claim a later producer superseded it.
@@ -253,7 +339,7 @@ describe('BaseNode provider retry producer identity', () => {
     const completions = node.assistantEvents().filter(({ message }) => message.data?.kind === 'streaming_complete');
     expect(completions).toHaveLength(3);
     expect(completions.map(({ message }) => message.data?.replyDisposition)).toEqual(['interim', 'interim', 'interim']);
-    const lastProducerId = completions.at(-1)?.message.data?.producerId as any;
+    const lastProducerId = completions.at(-1)?.message.data?.producer as any;
     expect(lastProducerId).toMatchObject({ runId: 'fixture-run', replyId: expect.any(String), attempt: 3, segment: 0, producerKind: 'assistant_reply' });
     expect(node.supersededEvents()).toHaveLength(2);
     expect(node.supersededEvents().some(({ message }) => (message.data?.producerId as any)?.attempt === lastProducerId.attempt)).toBe(false);

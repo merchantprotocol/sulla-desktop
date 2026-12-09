@@ -12,11 +12,11 @@ export interface ProducerIdentity {
   readonly segment: number;
 }
 
-/** Payload carried when a visible provider attempt is superseded by its retry. */
+/** Payload emitted once per visible failed attempt; it supersedes every segment with the same replyId, attempt, and streamId. Consumers match by replyId + attempt/streamId and ignore segment. */
 export interface ReplyAttemptSupersededEventPayload {
   /** Stable logical reply shared by the failed and replacement attempts. */
   readonly replyId: string;
-  /** Identity of the failed attempt whose partial output is no longer active. */
+  /** Identity of the failed attempt whose every segment is no longer active. */
   readonly producerId: ProducerIdentity;
   /** Identity of the attempt that replaces the failed attempt. */
   readonly supersededBy: ProducerIdentity;

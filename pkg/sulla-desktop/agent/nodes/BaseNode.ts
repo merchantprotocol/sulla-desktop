@@ -512,7 +512,7 @@ export const routingRetryDelays = { firstMs: 1_000, laterMs: 3_000 };
 
 /** One provider invocation within a logical assistant reply. */
 class ReplyAttemptIdentity {
-  private lastVisibleProducerId?: ProducerIdentity;
+  private lastVisibleProducer?: ProducerIdentity;
 
   constructor(
     readonly runId: string,
@@ -521,7 +521,7 @@ class ReplyAttemptIdentity {
     readonly streamId: string = randomUUID(),
   ) {}
 
-  producerId(segment: number): ProducerIdentity {
+  producer(segment: number): ProducerIdentity {
     return {
       producerKind: 'assistant_reply',
       runId: this.runId,
@@ -533,39 +533,47 @@ class ReplyAttemptIdentity {
   }
 
   markVisible(segment: number): void {
-    this.lastVisibleProducerId = this.producerId(segment);
+    this.lastVisibleProducer = this.producer(segment);
   }
 
-  get visibleProducerId(): ProducerIdentity | undefined { return this.lastVisibleProducerId; }
+  get visibleProducer(): ProducerIdentity | undefined { return this.lastVisibleProducer; }
 }
 
 /** Allocates one logical reply ID and monotonic attempt/stream identities per normalizedChat call. */
 class ReplyIdentitySequence {
   private attemptCount = 0;
-  private failedVisibleProducerId?: ProducerIdentity;
+  private failedVisibleProducer?: ProducerIdentity;
+  readonly replyId: string;
 
-  constructor(private readonly runId: string, readonly replyId = randomUUID()) {}
+  constructor(private readonly runId: string, turnKey: string, stateMetadata: Record<string, any>) {
+    const previousSequence = stateMetadata.__assistantReplySequence;
+    const replySeq = previousSequence?.turnKey === turnKey && Number.isSafeInteger(previousSequence.replySeq) && previousSequence.replySeq > 0
+      ? previousSequence.replySeq + 1
+      : 1;
+    stateMetadata.__assistantReplySequence = { turnKey, replySeq };
+    this.replyId = `${ turnKey }:r${ replySeq }`;
+  }
 
   beginAttempt(): { attempt: ReplyAttemptIdentity; superseded?: ReplyAttemptSupersededEvent } {
     const attempt = new ReplyAttemptIdentity(this.runId, this.replyId, ++this.attemptCount);
-    const superseded = this.failedVisibleProducerId
+    const superseded = this.failedVisibleProducer
       ? {
         type: 'reply_attempt_superseded' as const,
         replyId: this.replyId,
-        producerId: this.failedVisibleProducerId,
-        supersededBy: attempt.producerId(0),
+        producerId: this.failedVisibleProducer,
+        supersededBy: attempt.producer(0),
       }
       : undefined;
-    this.failedVisibleProducerId = undefined;
+    this.failedVisibleProducer = undefined;
 
     return { attempt, ...(superseded ? { superseded } : {}) };
   }
 
   markFailed(attempt: ReplyAttemptIdentity): void {
-    this.failedVisibleProducerId = attempt.visibleProducerId;
+    this.failedVisibleProducer = attempt.visibleProducer;
   }
 
-  markSucceeded(): void { this.failedVisibleProducerId = undefined; }
+  markSucceeded(): void { this.failedVisibleProducer = undefined; }
 }
 
 export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
@@ -1406,7 +1414,11 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const logicalRunId = typeof (state.metadata as any).runId === 'string' && (state.metadata as any).runId
       ? (state.metadata as any).runId as string
       : nodeRunContext.runId;
-    const replyIdentitySequence = new ReplyIdentitySequence(logicalRunId);
+    const replyIdentitySequence = new ReplyIdentitySequence(
+      logicalRunId,
+      this.replyTurnKey(state, logicalRunId),
+      state.metadata as any,
+    );
     let replyAttemptIdentity: ReplyAttemptIdentity | undefined;
     const primaryAttemptEpoch = modelRouter.attemptToken?.(this.routingCandidates[0]?.provider || this.llm.getProviderName());
     // Hoisted so the VaultUnreachable replay in the catch can use the same controller and mode.
@@ -1467,7 +1479,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       }
 
       // Append to state — stores native tool_use content arrays when present
-      this.appendResponse(state, reply.content, reply.metadata.rawProviderContent, (reply.metadata as any).producerId);
+      this.appendResponse(state, reply.content, reply.metadata.rawProviderContent, (reply.metadata as any).producer);
 
       // Send token information to AgentPersona
       this.dispatchTokenInfoToAgentPersona(state, reply);
@@ -1515,7 +1527,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           throw new Error(`LLM returned empty response (provider=${ this.llm.getProviderName() }, model=${ this.llm.getModel() })`);
         }
         if (chatMode === 'text') controller.processNonVoiceSpeak(replay, controller.buildContext(state));
-        this.appendResponse(state, replay.content, replay.metadata.rawProviderContent, (replay.metadata as any).producerId);
+        this.appendResponse(state, replay.content, replay.metadata.rawProviderContent, (replay.metadata as any).producer);
         this.dispatchTokenInfoToAgentPersona(state, replay);
         await extensionHooks.runAction('after_model_response', { response: replay, model: this.llm.getModel(), threadId: state.metadata.threadId });
         await modelRouter.markSuccess(this.routingCandidates[0]?.provider || this.llm.getProviderName());
@@ -1606,7 +1618,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
               (reply.metadata as any).retry_provider = candidate.provider;
               (reply.metadata as any).retry_model = candidate.model;
             }
-            this.appendResponse(state, reply.content, reply.metadata.rawProviderContent, (reply.metadata as any).producerId);
+            this.appendResponse(state, reply.content, reply.metadata.rawProviderContent, (reply.metadata as any).producer);
             await modelRouter.markSuccess(candidate.provider);
             replyIdentitySequence.markSucceeded();
             replyAttemptIdentity = undefined;
@@ -1652,6 +1664,18 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     }
 
     return attempt;
+  }
+
+  /** Uses the latest input identity for this turn, falling back to the run's deterministic key. */
+  private replyTurnKey(state: BaseThreadState, runId: string): string {
+    for (let index = state.messages.length - 1; index >= 0; index--) {
+      const message = state.messages[index];
+      if (message?.role !== 'user') continue;
+      const inputProducerId = message.metadata?.inputProducerId;
+      if (typeof inputProducerId === 'string' && inputProducerId.length > 0) return inputProducerId;
+    }
+
+    return `run:${ runId }`;
   }
 
   private buildReducedRetryMessages(messages: ChatMessage[]): ChatMessage[] {
@@ -1758,7 +1782,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
      * When present and containing tool_use blocks, the native content array is stored directly
      * so buildRequestBody can pass it through as-is on subsequent turns.
      */
-  protected appendResponse(state: BaseThreadState, content: string, rawProviderContent?: any, producerId?: ProducerIdentity): void {
+  protected appendResponse(state: BaseThreadState, content: string, rawProviderContent?: any, producer?: ProducerIdentity): void {
     const contentStr = typeof content === 'string' ? content : JSON.stringify(content);
     const normalizedContent = stripProtocolTagsForUi(contentStr);
     const keepPrivateOverheardContext = isOverheardProtocolTurn(contentStr);
@@ -1794,7 +1818,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     const messageMeta: Record<string, any> = {
       nodeId:    this.id,
       timestamp: Date.now(),
-      ...(producerId ? { producerId } : {}),
+      ...(producer ? { producer } : {}),
     };
 
     if (this.currentNodeRunContext) {
@@ -1879,11 +1903,16 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     let wsStreamingSendCount = 0;
     let lastWsStreamingSendAt = 0;
     // Provider boundaries preserve one continuous reply; tool work advances its visible segment.
-    const attemptIdentity = replyAttempt ?? new ReplyAttemptIdentity(
-      typeof (state.metadata as any).runId === 'string' && (state.metadata as any).runId ? (state.metadata as any).runId : randomUUID(),
-      randomUUID(),
-      1,
-    );
+    const identityRunId = typeof (state.metadata as any).runId === 'string' && (state.metadata as any).runId
+      ? (state.metadata as any).runId as string
+      : typeof nodeRunContext?.runId === 'string' && nodeRunContext.runId
+        ? nodeRunContext.runId as string
+        : randomUUID();
+    const attemptIdentity = replyAttempt ?? new ReplyIdentitySequence(
+      identityRunId,
+      this.replyTurnKey(state, identityRunId),
+      state.metadata as any,
+    ).beginAttempt().attempt;
     const replyStreamId = attemptIdentity.streamId;
     const segments = new StreamSegmentPolicy(() => randomUUID());
     const replyAttribution = this.recordedReplyAttribution(state, provider.getModel());
@@ -1898,9 +1927,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       wsStreamingSendCount++;
       lastWsStreamingSendAt = Date.now();
       const segment = currentReplySegment();
-      const producerId = attemptIdentity.producerId(segment);
+      const producer = attemptIdentity.producer(segment);
       if (!(state.metadata as any).subconsciousSilent && !(state.metadata as any)._muteWsChat) attemptIdentity.markVisible(segment);
-      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment: segment, replyAttribution, producerId })
+      this.wsChatMessage(state, content, 'assistant', 'streaming', { replyStreamId, replySegment: segment, replyAttribution, producer })
         .catch(error => console.warn(`[${ this.name }] live reply send failed:`, error));
       segments.markVisible();
       streamingOpen = true;
@@ -1945,7 +1974,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       if (streamingOpen) {
         const segment = currentReplySegment();
         this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
-          replyStreamId, replySegment: segment, replyDisposition: 'interim', producerId: attemptIdentity.producerId(segment),
+          replyStreamId, replySegment: segment, replyDisposition: 'interim', producer: attemptIdentity.producer(segment),
         });
       }
       streamingOpen = false;
@@ -2230,14 +2259,14 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
             replyStreamId, replySegment: segments.finalSegmentIndex,
             replyDisposition: endsTurn ? 'final' : 'interim', reportedModel, agentReporting,
-            producerId: attemptIdentity.producerId(segments.finalSegmentIndex),
+            producer: attemptIdentity.producer(segments.finalSegmentIndex),
           });
           streamingOpen = false;
         } else if (streamingOpen) {
           const segment = currentReplySegment();
           this.wsChatMessage(state, '', 'assistant', 'streaming_complete', {
             replyStreamId, replySegment: segment, replyDisposition: 'interim', reportedModel,
-            producerId: attemptIdentity.producerId(segment),
+            producer: attemptIdentity.producer(segment),
           });
           streamingOpen = false;
         }
@@ -2251,7 +2280,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       return null;
     }
 
-    (reply.metadata as any).producerId = attemptIdentity.producerId(segments.finalSegmentIndex);
+    (reply.metadata as any).producer = attemptIdentity.producer(segments.finalSegmentIndex);
 
     if (reply.content?.trim() || reply.metadata.tool_calls?.length) {
       const used = { model: reply.metadata.reportedModel || provider.getModel(), modelEvidence: reply.metadata.reportedModel ? 'provider' as const : 'unconfirmed' as const, provider: provider.getProviderId?.() || provider.getProviderName?.() || 'unknown', effort: provider.getEffort?.() ?? null, source: 'resolved' as const };
@@ -2442,9 +2471,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     // turn completes, even when it skips re-sending it over the WebSocket
     // because streaming already displayed it — see logConversationMessage).
     if (kind !== 'thinking' && kind !== 'streaming' && content.trim()) {
-      const producerId = extras?.producerId;
+      const producer = extras?.producer;
       this.logConversationMessage(state, role, content,
-        producerId && typeof producerId === 'object' ? { producerId: producerId as ProducerIdentity } : undefined);
+        producer && typeof producer === 'object' ? { producer: producer as ProducerIdentity } : undefined);
     }
 
     if (muted) {

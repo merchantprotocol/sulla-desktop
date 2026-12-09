@@ -409,7 +409,7 @@ export class AgentNode extends BaseNode {
       // causes a second LLM turn that regenerates identical text).
       const agentOutcome = this.extractAgentOutcome(reply.content);
       const userVisibleText = this.toUserVisibleAgentMessage(reply.content, agentOutcome);
-      const producerId = (reply.metadata as any).producerId as ProducerIdentity | undefined;
+      const producer = (reply.metadata as any).producer as ProducerIdentity | undefined;
       if (userVisibleText?.trim()) {
         const isDuplicate = lastAssistantText !== null &&
           lastAssistantText === userVisibleText.trim();
@@ -417,7 +417,7 @@ export class AgentNode extends BaseNode {
         if (!isDuplicate && !alreadyStreamed) {
           await this.wsChatMessage(state, userVisibleText, 'assistant', 'text', {
             standaloneReply: true, // This provider call emitted no UI stream to reconcile.
-            ...(producerId ? { producerId } : {}),
+            ...(producer ? { producer } : {}),
             replyAttribution: this.recordedReplyAttribution(state, reply.metadata.model),
             agentReporting: this.replyReporting(reply.content),
           });
@@ -425,7 +425,7 @@ export class AgentNode extends BaseNode {
           // UI already has this text from streaming chunks (which are
           // excluded from conversation logging as noise) — still persist
           // the assembled text so the conversation log isn't blank.
-          this.logConversationMessage(state, 'assistant', userVisibleText, producerId ? { producerId } : undefined);
+          this.logConversationMessage(state, 'assistant', userVisibleText, producer ? { producer } : undefined);
         }
       }
 
