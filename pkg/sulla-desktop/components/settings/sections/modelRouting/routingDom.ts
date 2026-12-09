@@ -78,6 +78,7 @@ export function startDrag(e: PointerEvent, opts: { list: HTMLElement; selector: 
   row.classList.add('drag'); opts.list.classList.add('dragging');
 
   const move = (ev: PointerEvent) => {
+    if (ev.pointerId !== e.pointerId) return;
     const dy = ev.clientY - y0;
     const cy = Math.max(rects[0].top - rects[from].top, Math.min(rects[rects.length - 1].top - rects[from].top, dy));
     const tilt = Math.max(-1.2, Math.min(1.2, (dy - cy) / 40 + (dy > 0 ? .6 : -.6)));
@@ -94,9 +95,11 @@ export function startDrag(e: PointerEvent, opts: { list: HTMLElement; selector: 
     });
   };
   const end = async(ev: PointerEvent) => {
-    grip.removeEventListener('pointermove', move);
-    grip.removeEventListener('pointerup', end);
-    grip.removeEventListener('pointercancel', end);
+    if (ev.pointerId !== e.pointerId) return;
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', end);
+    document.removeEventListener('pointercancel', end);
+    if (ev.type === 'pointerup') move(ev);
     const key = row.dataset.key ?? ''; const top = row.getBoundingClientRect().top;
     rows.forEach((r) => { r.style.transform = ''; });
     row.classList.remove('drag'); opts.list.classList.remove('dragging');
@@ -104,11 +107,11 @@ export function startDrag(e: PointerEvent, opts: { list: HTMLElement; selector: 
     await nextTick();
     const el = rowByKey(opts.list, opts.selector, key);
     if (el && !reducedMotion()) el.animate([{ transform: `translateY(${ top - el.getBoundingClientRect().top }px) scale(1.01)` }, { transform: 'none' }], { duration: 480, easing: EASE_ENTER });
-    el?.querySelector<HTMLElement>('.mr-grip')?.focus({ preventScroll: true });
+    el?.querySelector<HTMLElement>('.mr-grip, .ld-grip')?.focus({ preventScroll: true });
   };
-  grip.addEventListener('pointermove', move);
-  grip.addEventListener('pointerup', end);
-  grip.addEventListener('pointercancel', end);
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', end);
+  document.addEventListener('pointercancel', end);
 }
 
 /** Place a popover (absolutely positioned inside `root`) under its anchor, or above it when there's more room. */

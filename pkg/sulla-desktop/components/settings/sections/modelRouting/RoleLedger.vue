@@ -129,24 +129,25 @@ function setEffort(c: ModelClass, i: number, effort: string | undefined) {
   if (effort) next.effort = effort; else delete next.effort;
   draft.value[c].splice(i, 1, next);
 }
-function move(c: ModelClass, i: number, delta: number) {
-  const lane = draft.value[c];
-  // Move past providers that aren't connected, so the visible order changes with one click.
-  let j = i + delta;
-  while (j >= 0 && j < lane.length && !connected(lane[j].provider)) j += delta;
-  if (j < 0 || j >= lane.length) return;
-  moveTo(c, i, j);
+function move(c: ModelClass, i: number, delta: number, grip?: HTMLElement) {
+  const visible = lines(c);
+  const from = visible.findIndex(row => row.i === i);
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= visible.length) return;
+  reorderVisible(c, visible, from, to);
+  if (grip) void nextTick(() => grip.focus({ preventScroll: true }));
 }
-function moveTo(c: ModelClass, from: number, to: number) {
-  const lane = draft.value[c];
-  const [item] = lane.splice(from, 1);
-  lane.splice(to, 0, item);
+function reorderVisible(c: ModelClass, visible: ReturnType<typeof lines>, from: number, to: number) {
+  const ordered = visible.map(row => row.m);
+  const [item] = ordered.splice(from, 1);
+  ordered.splice(to, 0, item);
+  visible.forEach(({ i }, index) => { draft.value[c][i] = ordered[index] });
 }
 function dragRole(e: PointerEvent, c: ModelClass) {
   const list = (e.currentTarget as HTMLElement).closest<HTMLElement>('.ld-role-rows');
   if (!list) return;
   const visible = lines(c);
-  startDrag(e, { list, selector: '.ld-line[data-key]', onDrop: (from, to) => moveTo(c, visible[from].i, visible[to].i) });
+  startDrag(e, { list, selector: '.ld-line[data-key]', onDrop: (from, to) => reorderVisible(c, visible, from, to) });
 }
 function remove(c: ModelClass, i: number) { draft.value[c].splice(i, 1); open.value = '' }
 function add(c: ModelClass, p: string) { draft.value[c].push({ provider: p, model: firstUsableModel(view.value, p), chosen: true }) }
@@ -296,12 +297,12 @@ function sourceText(c: ModelClass, i: number): string {
           >
             <button
               type="button"
-              class="ld-grip mr-grip"
+              class="ld-grip"
               :aria-label="`Reorder ${providerName(state, m.provider)} in ${CLASS_LABELS[c]}, position ${k + 1}. Use Up or Down to move.`"
               title="Drag to reorder"
               @pointerdown="dragRole($event, c)"
-              @keydown.up.prevent="move(c, i, -1)"
-              @keydown.down.prevent="move(c, i, 1)"
+              @keydown.up.prevent="move(c, i, -1, $event.currentTarget as HTMLElement)"
+              @keydown.down.prevent="move(c, i, 1, $event.currentTarget as HTMLElement)"
             >
               <RoutingIcon name="grip" />
               <span class="ld-ord" aria-hidden="true">{{ k + 1 }}</span>

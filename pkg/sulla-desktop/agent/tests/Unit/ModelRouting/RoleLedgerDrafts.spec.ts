@@ -56,7 +56,8 @@ describe('unsaved model choices are visible and survive leaving the page', () =>
   it('drags a provider to first place in one role and saves only that role’s order', async() => {
     const s = state();
     s.providers.push({ id: 'antigravity', name: 'Google Antigravity', connected: true, models: [{ id: 'antigravity', label: 'Auto (Antigravity default)' }] });
-    const entries = [{ provider: 'codex', model: 'gpt-6-luna' }, { provider: 'antigravity', model: 'antigravity' }];
+    s.agentsList.push({ provider: 'offline', class: 'fast', enabled: false });
+    const entries = [{ provider: 'codex', model: 'gpt-6-luna' }, { provider: 'offline', model: 'saved-model' }, { provider: 'antigravity', model: 'antigravity' }];
     for (const role of ['frontier', 'standard', 'fast', 'coding']) s.classes[role] = [...entries];
     vi.stubGlobal('matchMedia', () => ({ matches: true }));
     const w = mountLedger(s);
