@@ -197,10 +197,10 @@ export class Tray {
     }
 
     // ── Custom panel popover (replaces native context menu on left-click) ──
-    createTrayPanel(this.readDataDiskHealth);
+    createTrayPanel(this.readDataDiskHealth, () => String(this.backendState));
 
     this.trayMenu.on('click', (_event, bounds) => {
-      toggleTrayPanel(bounds, this.readDataDiskHealth);
+      toggleTrayPanel(bounds, this.readDataDiskHealth, () => String(this.backendState));
     });
 
     // Right-click still shows a minimal native fallback menu
