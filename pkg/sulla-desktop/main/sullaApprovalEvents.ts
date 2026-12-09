@@ -76,17 +76,12 @@ export function initSullaApprovalEvents(): void {
   // app was closed is announced once, and that announcement rejects it in Files and tells its asker.
   toolRuntime.start();
   new DecisionExpirySweeper(decisionService, undefined, (message, error) => console.error(message, error)).start();
-  const trusted = (event: Electron.IpcMainInvokeEvent) => {
-    if (!BrowserWindow.fromWebContents(event.sender) || event.senderFrame !== event.sender.mainFrame ||
-        !/^(file:|app:)/.test(event.senderFrame?.url || '')) throw new Error('Only the Desktop application can decide.');
-  };
-  ipcMainProxy.handle('decisions:list', async(event) => { trusted(event); return decisionService.list(); });
-  ipcMainProxy.handle('decisions:conversation', async(event, conversationId, before) => { trusted(event); return decisionService.listForConversation(conversationId, before); });
-  ipcMainProxy.handle('decisions:transcript', (event, conversationId, ids) => { trusted(event); return decisionService.listTranscriptDecisions(conversationId, ids); });
-  ipcMainProxy.handle('decisions:transcript-history', (event, conversationId) => { trusted(event); return decisionService.listTranscriptHistory(conversationId); });
-  ipcMainProxy.handle('decisions:dismiss', async(event, id, conversationId) => { trusted(event); return decisionService.dismiss(id, conversationId) });
-  ipcMainProxy.handle('decisions:resolve', async(event, response) => {
-    trusted(event);
+  ipcMainProxy.handle('decisions:list', async() => decisionService.list());
+  ipcMainProxy.handle('decisions:conversation', async(_event, conversationId, before) => decisionService.listForConversation(conversationId, before));
+  ipcMainProxy.handle('decisions:transcript', (_event, conversationId, ids) => decisionService.listTranscriptDecisions(conversationId, ids));
+  ipcMainProxy.handle('decisions:transcript-history', (_event, conversationId) => decisionService.listTranscriptHistory(conversationId));
+  ipcMainProxy.handle('decisions:dismiss', async(_event, id, conversationId) => decisionService.dismiss(id, conversationId));
+  ipcMainProxy.handle('decisions:resolve', async(_event, response) => {
     if (typeof response?.id === 'string' && response.id.startsWith('teams-publish:')) await batches.authorize(response.id);
     return decisionService.resolve(response, { kind: 'human' });
   });
@@ -105,27 +100,23 @@ export function initSullaApprovalEvents(): void {
     trustedTeams(event);
     return batches.request(items);
   });
-  ipcMainProxy.handle('decisions:retry-publish-batch', async(event, id) => {
-    trusted(event);
+  ipcMainProxy.handle('decisions:retry-publish-batch', async(_event, id) => {
     if (typeof id !== 'string' || !/^teams-publish:[a-f0-9]{64}$/.test(id)) throw new Error('A Teams publish decision is required.');
     await batches.apply(id, true);
   });
-  ipcMainProxy.handle('decisions:policies', async(event) => {
-    trusted(event);
+  ipcMainProxy.handle('decisions:policies', async() => {
     const required = new Set(await decisionService.policies());
     return toolRegistry.getCategories().flatMap(category => toolRegistry.getToolNamesForCategory(category)
       .filter(name => name !== 'ask_user_question')
       .map(name => ({ name, category, description: toolRegistry.getToolDescription(name), required: required.has(name) })));
   });
-  ipcMainProxy.handle('decisions:set-policy', async(event, name, required) => {
-    trusted(event);
+  ipcMainProxy.handle('decisions:set-policy', async(_event, name, required) => {
     if (typeof required !== 'boolean' || name === 'ask_user_question' || !toolRegistry.getCategories().some(c => toolRegistry.getToolNamesForCategory(c).includes(name))) throw new Error('Unknown tool or invalid policy');
     await decisionService.setPolicy(name, required);
     return { saved: true };
   });
 
-  ipcMainProxy.handle('approval:resolve', async(event, payload: { approvalId?: string; decision?: string; note?: string }) => {
-    trusted(event);
+  ipcMainProxy.handle('approval:resolve', async(_event, payload: { approvalId?: string; decision?: string; note?: string }) => {
     const approvalId = typeof payload?.approvalId === 'string' ? payload.approvalId.trim() : '';
     const decision = payload?.decision;
     const note = typeof payload?.note === 'string' ? payload.note : undefined;
@@ -141,8 +132,7 @@ export function initSullaApprovalEvents(): void {
     return { settled };
   });
 
-  ipcMainProxy.handle('question:resolve', async(event, payload: { questionId?: string; answers?: unknown }) => {
-    trusted(event);
+  ipcMainProxy.handle('question:resolve', async(_event, payload: { questionId?: string; answers?: unknown }) => {
     const questionId = typeof payload?.questionId === 'string' ? payload.questionId.trim() : '';
     if (!questionId) return { settled: false, reason: 'missing questionId' };
 

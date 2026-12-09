@@ -16,7 +16,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3
 const PRINCIPAL_TTL_MS = 60_000;
 
 export interface VaultBrokerIdentityContextInput {
-  agentId: string; podId: string; credentialScope: NonNullable<ToolExecutionContext['credential_scope']>;
+  agentId?: string; podId?: string; credentialScope: NonNullable<ToolExecutionContext['credential_scope']>;
   requestId?: string; threadId?: string; jobId?: string; workflowExecutionId?: string; orgId?: string; signal?: AbortSignal;
 }
 
@@ -108,13 +108,10 @@ export class VaultBrokerServiceProvider {
   }
 
   async issueLocalBrokerContext(input: VaultBrokerIdentityContextInput): Promise<ToolExecutionContext> {
-    if (!input.agentId.trim() || !input.podId.trim()) {
-      throw new VaultBrokerError('invalid_caller_identity', 'Broker context requires trusted agent and pod identities', 401);
-    }
     const now = Math.floor(Date.now() / 1000);
     return {
       v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: await this.getLocalVaultPrincipalId(input.signal),
-      org_id: input.orgId, agent_id: input.agentId, pod_id: input.podId, thread_id: input.threadId,
+      org_id: input.orgId, agent_id: input.agentId?.trim() || 'sulla-internal', pod_id: input.podId?.trim() || 'desktop-main', thread_id: input.threadId,
       job_id: input.jobId, workflow_execution_id: input.workflowExecutionId,
       credential_scope: input.credentialScope, scopes: [], iat: now, exp: now + 300,
       jti: crypto.randomUUID(), request_id: input.requestId ?? crypto.randomUUID(),

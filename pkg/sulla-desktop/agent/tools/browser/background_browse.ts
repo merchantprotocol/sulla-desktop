@@ -10,7 +10,7 @@ import { saveScreenshot } from './screenshot_store';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { getChromeApi } from '@pkg/main/chromeApi';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+import { AgentScreenshotMaskingSetting } from '@pkg/agent/services/AgentScreenshotMaskingSetting';
 
 const DEFAULT_PAGE_TEXT_SCRIPT = `(function() {
   var values = [];
@@ -150,12 +150,14 @@ export class BackgroundBrowseWorker extends BaseTool {
 
         const bridge = tabRegistry.bridge(String(input.tabId), caller);
         let redactionApplied = false;
-        const injected = await chrome.scripting.executeScript({
-          target: { tabId: input.tabId },
-          code: `(${ SCREENSHOT_FIELD_REDACTION_SCRIPT })(false)`,
-        }, caller);
-        if (injected[0]?.result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
-        redactionApplied = true;
+        if (await new AgentScreenshotMaskingSetting().isEnabled()) {
+          const injected = await chrome.scripting.executeScript({
+            target: { tabId: input.tabId },
+            code: `(${ SCREENSHOT_FIELD_REDACTION_SCRIPT })(false)`,
+          }, caller);
+          if (injected[0]?.result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
+          redactionApplied = true;
+        }
         let screenshot;
         try {
           screenshot = await chrome.captureHiddenTabScreenshot(input.tabId, {

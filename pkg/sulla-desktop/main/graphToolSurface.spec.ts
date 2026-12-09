@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
+import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import { buildGraphToolHandler, resolveGraphToolSurface } from './graphToolSurface';
 
 function graphState(threadId: string, allowedToolNames: string[]): BaseThreadState {
@@ -50,7 +51,29 @@ describe('graph-bound question tool surface', () => {
     const result = await handler({ tool: 'ask_user_question', args: { questions: [] } }, { signal: new AbortController().signal });
 
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('not in this agent\'s graph-stamped tool surface');
+    expect(result.content[0].text).toContain('not in this agent\'s configured tool surface');
     expect(getTool).not.toHaveBeenCalled();
+  });
+
+  it('allows catalog tools from a container session when exec is listed', async() => {
+    // risk: permissions — an exec-enabled container must retain access to the full catalog.
+    const state = graphState('container-child', ['exec', 'files/search']);
+    const allowed = resolveGraphToolSurface(state.metadata, new AgentAwarenessPolicy())!;
+    const executionContext: ToolExecutionContext = {
+      v: 1, iss: 'sulla-desktop', aud: 'sulla-tools', sub: 'synthetic-user', org_id: 'synthetic-org',
+      agent_id: 'synthetic-agent', pod_id: 'synthetic-pod', thread_id: 'container-child', job_id: 'synthetic-job',
+      device_id: 'synthetic-device', scopes: ['*'], iat: 1, exp: 9999999999,
+      jti: 'synthetic-jti', request_id: 'synthetic-request',
+    };
+    const call = vi.fn(async() => ({ success: true, result: 'docker is available' }));
+    const getTool = vi.fn(async() => ({ name: 'docker/ps', metadata: { category: 'docker' }, call }));
+    const handler = buildGraphToolHandler(allowed, getTool,
+      { state, executionContext, resolveClerkCaller: async() => ({}), executionTarget: () => undefined }, new AgentAwarenessPolicy());
+
+    const result = await handler({ tool: 'docker/ps' }, { signal: new AbortController().signal });
+
+    expect(result).toMatchObject({ content: [{ text: 'docker is available' }] });
+    expect(getTool).toHaveBeenCalledWith('docker/ps');
+    expect(call).toHaveBeenCalledOnce();
   });
 });

@@ -157,22 +157,29 @@ describe('DecisionService', () => {
     expect(h.decisions.settle).not.toHaveBeenCalled();
   });
 
-  it('refuses an agent actor settling a Files publish approval', async() => {
-    // risk: permissions — an agent or tool must never activate a Use Case without a human decision.
+  it('settles a Files publish approval as the recorded agent actor', async() => {
+    // risk: irreversible side effects — the persisted approval actor must flow into the durable Files settlement.
     const record = {
-      id: 'human-only-publish', conversationId: 'child-thread', channel: 'chat-channel',
+      id: 'agent-publish', conversationId: 'child-thread', channel: 'chat-channel',
       kind: 'approval', status: 'pending', createdAt: Date.now(), expiresAt: Date.now() + 60_000,
-      payload: { filesPublishRequestId: 'request-1', fileId: 'file-1', versionId: 'version-1' },
+      payload: { filesPublishRequestId: 'request-1', fileId: 'file-1', versionId: 'version-1', publishApprovalStatus: 'pending' },
     } as any;
-    const settleDurablePublish = vi.fn(async() => true);
+    let stored = record;
+    const settleDurablePublish = vi.fn(async(_id: string, _action: string, next: any) => { stored = next; return true });
+    const findById = vi.fn(async() => stored);
     const service = new DecisionService(undefined, {
-      decisions: { settleDurablePublish } as any,
-      pendingDecisions: { findById: vi.fn(async() => record) } as any,
+      decisions: { findById, settleDurablePublish } as any,
+      pendingDecisions: { findById } as any,
     });
 
-    await expect(service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'agent', agentId: 'agent-1' }))
-      .resolves.toMatchObject({ settled: false, reason: 'Only a human can settle a Files publish approval.' });
-    expect(settleDurablePublish).not.toHaveBeenCalled();
+    await expect(service.resolveAs({ kind: 'agent', agentId: 'agent-1' }, {
+      id: record.id, conversationId: record.conversationId, action: 'approved',
+    })).resolves.toMatchObject({ settled: true, conversationId: record.conversationId });
+    expect(settleDurablePublish).toHaveBeenCalledWith(record.id, 'approved', expect.objectContaining({
+      status: 'approved', answeredBy: { kind: 'agent', agentId: 'agent-1' }, settledBy: 'agent-1',
+      payload: expect.objectContaining({ publishApprovalStatus: 'pending' }),
+    }), expect.any(Number));
+    expect(stored).toMatchObject({ status: 'approved', answeredBy: { kind: 'agent', agentId: 'agent-1' }, settledBy: 'agent-1' });
   });
 
   it('resolves an approval from its persisted record after restart without a waiter', async() => {

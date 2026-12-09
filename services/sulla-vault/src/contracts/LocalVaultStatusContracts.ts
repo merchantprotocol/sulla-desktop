@@ -29,7 +29,6 @@ export type LocalVaultErrorCode =
   | 'method_denied'
   | 'redirect_denied'
   | 'request_too_large'
-  | 'response_too_large'
   | 'invalid_upstream_response'
   | 'upstream_failed'
   | 'upstream_timeout'

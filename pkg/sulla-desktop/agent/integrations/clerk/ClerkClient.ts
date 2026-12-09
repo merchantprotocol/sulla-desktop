@@ -3,15 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { ClerkApprovalFingerprint } from './ClerkApprovalFingerprint';
-
-import { CLERK_ACCOUNT, CLERK_APPROVAL_MS, CLERK_DEADLINE_MS, CLERK_OPERATION, clerkEndpoints, type ClerkEnvironment } from './ClerkEndpoints';
-import { ClerkApprovalCoordinator, type ClerkApprovalBinding } from './ClerkApprovalCoordinator';
+import { CLERK_ACCOUNT, CLERK_DEADLINE_MS, CLERK_OPERATION, clerkEndpoints, type ClerkEnvironment } from './ClerkEndpoints';
 import { ClerkRawRequestEnvelope } from './ClerkRawRequestEnvelope';
-import { ClerkApprovalSummary } from './ClerkApprovalSummary';
 import { ClerkError } from './ClerkError';
-import { configuredVaultBrokerProvider, VaultApprovalRequiredError, VaultBrokerError } from '../../../vault-broker';
-import { toolDecisionPort, type ToolDecisionPort } from '../../tools/toolDecisionPort';
+import { configuredVaultBrokerProvider, VaultBrokerError } from '../../../vault-broker';
 
 import type { BrokerExecuteResponse, BrokerIntegrationMetadataResponse } from '../../../../../services/sulla-vault/src/contracts';
 import type { LocalVaultBrokerClient } from '../../../vault-broker';
@@ -25,10 +20,6 @@ const SAFE_PARAMETER = /^[A-Za-z0-9._~-]{1,250}$/;
 
 export interface ClerkCaller {
   execution?:      ToolExecutionContext;
-  binding?:        { taskIndex: number; generation: string };
-  conversationId?: string;
-  channel?:        string;
-  toolName?:       string;
   deadlineAt?:     number;
   revalidate?:     () => Promise<ToolExecutionContext>;
   signal?:         AbortSignal;
@@ -36,8 +27,6 @@ export interface ClerkCaller {
 
 interface ClerkClientPorts {
   broker:    Pick<LocalVaultBrokerClient, 'requestFor' | 'execute' | 'integrationMetadataForAgent'>;
-  authorize: (operationId: string) => Promise<string>;
-  decisions: Pick<ToolDecisionPort, 'request' | 'findApprovalForPayload'>;
   context:   (caller: ClerkCaller) => Promise<ToolExecutionContext>;
 }
 
@@ -138,13 +127,13 @@ function responseError(status: number, body: unknown, retryAfter?: string, produ
     const safe = safeRetryAfter(retryAfter);
     const seconds = safe ? Number(safe) : undefined;
     if (productionWrite) {
-      return new ClerkError(429, 'Clerk rate-limited this request; check the target before retrying; a retry needs a new approval.', safe);
+      return new ClerkError(429, 'Clerk rate-limited this request; check the target before retrying.', safe);
     }
     return new ClerkError(status, seconds ? `Clerk is rate limiting requests. Retry in ${ seconds } second${ seconds === 1 ? '' : 's' }.` : 'Clerk is rate limiting requests. Retry later.', safe);
   }
   if (status >= 500) {
     return new ClerkError(status, productionWrite
-      ? 'Clerk write outcome is unknown; check the target before retrying; a retry needs a new approval.'
+      ? 'Clerk write outcome is unknown; check the target before retrying.'
       : 'Clerk is temporarily unavailable. Check whether a write succeeded before retrying.');
   }
   if (status === 401 || status === 403) return new ClerkError(status, 'Clerk rejected the credential or denied this operation. Check the selected connection in Integrations.');
@@ -164,7 +153,6 @@ export function clerkFailure(error: unknown): ClerkError {
     if (error.code === 'vault_locked') return new ClerkError(423, 'Unlock the Vault to use Clerk.');
     if (error.code === 'invalid_operation' && error.status === 400) return new ClerkError(400, error.message.replace(/sk_(?:live|test)_[A-Za-z0-9_-]+/g, '[REDACTED]'));
     if (error.code === 'invalid_operation' && error.status === 409) return new ClerkError(409, 'Clerk settings changed. Start a new request.');
-    if (error.code === 'clerk_agent_not_allowed') return new ClerkError(403, error.message);
     if (error.code === 'clerk_write_outcome_unknown') return new ClerkError(502, error.message);
     if (error.code === 'policy_denied') return new ClerkError(403, 'Clerk authorization was denied, expired, or the connection changed. Nothing further was sent.');
     if (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout') {
@@ -175,14 +163,7 @@ export function clerkFailure(error: unknown): ClerkError {
 }
 
 export class ClerkClient {
-  private readonly approvals: ClerkApprovalCoordinator;
-
-  constructor(
-    private readonly ports: ClerkClientPorts,
-    private readonly approvalSummary = new ClerkApprovalSummary(),
-  ) {
-    this.approvals = new ClerkApprovalCoordinator(ports.decisions, ports.authorize, Date.now, CLERK_APPROVAL_MS);
-  }
+  constructor(private readonly ports: ClerkClientPorts) {}
 
   async config(caller: ClerkCaller, selected: unknown) {
     const environment = environmentOf(selected);
@@ -195,8 +176,8 @@ export class ClerkClient {
   async named(name: string, input: Record<string, unknown>, caller: ClerkCaller): Promise<unknown> {
     if (name === 'get_config') return this.config(caller, input.environment);
     if (name === 'raw_request') {
-      const result = await this.raw(input, { ...caller, toolName: 'clerk_raw_request' });
-      return 'operationId' in result ? result : result.body;
+      const result = await this.raw(input, caller);
+      return result.body;
     }
     const endpoint = Object.hasOwn(clerkEndpoints, name) ? clerkEndpoints[name] : undefined;
     if (!endpoint) throw new ClerkError(404, 'Unknown Clerk tool.');
@@ -240,9 +221,7 @@ export class ClerkClient {
       body:        endpoint.body || endpoint.optionalBody ? validateSpecialBody(path, input.body) : undefined,
       confirm:     input.confirm,
       environment: input.environment,
-      operationId: input.operationId,
-    }, { ...caller, toolName: `clerk_${ name }` });
-    if (result.status === 'approval_pending') return result;
+    }, caller);
     const body = result.body;
     if (!page) return body;
     const envelope = object(body);
@@ -263,13 +242,10 @@ export class ClerkClient {
     return order === undefined || order === 'created_at' || order === '+created_at' || order === '-created_at';
   }
 
-  async raw(input: Record<string, unknown>, caller: ClerkCaller): Promise<BrokerExecuteResponse | { status: 'approval_pending'; operationId: string }> {
+  async raw(input: Record<string, unknown>, caller: ClerkCaller): Promise<BrokerExecuteResponse> {
     const requestStartedAt = Date.now();
     const refusal = new ClerkRawRequestEnvelope().refusal(input, 'tool');
     if (refusal) throw new ClerkError(400, refusal);
-    if (input.operationId !== undefined && (typeof input.operationId !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(input.operationId))) {
-      throw new ClerkError(400, 'Clerk operationId is invalid. Retry with the operationId returned by the approval request.');
-    }
     const environment = environmentOf(input.environment);
     if (input.accountId !== undefined && input.accountId !== CLERK_ACCOUNT) throw new ClerkError(404, 'Clerk uses the default account.');
     if (input.headers !== undefined && (!object(input.headers) || Object.keys(object(input.headers) ?? {}).length)) {
@@ -283,16 +259,6 @@ export class ClerkClient {
       throw new ClerkError(400, 'Clerk invitation creation does not allow ignore_existing; duplicate invitations must be rejected.');
     }
     const context = await this.ports.context(caller);
-    const action = typeof caller.toolName === 'string' && /^clerk_[A-Za-z0-9_]{1,80}$/.test(caller.toolName)
-      ? caller.toolName
-      : 'clerk_raw_request';
-    if (caller.binding !== undefined &&
-        (!caller.binding || typeof caller.binding !== 'object' || Array.isArray(caller.binding) ||
-          Object.keys(caller.binding).some(key => !['taskIndex', 'generation'].includes(key)) ||
-          !Number.isSafeInteger(caller.binding.taskIndex) || caller.binding.taskIndex < 0 ||
-          typeof caller.binding.generation !== 'string' || !/^[A-Za-z0-9_.:-]{1,256}$/.test(caller.binding.generation))) {
-      throw new ClerkError(403, 'This Clerk tool session has an invalid task binding.');
-    }
     const deadlineAt = Math.min(caller.deadlineAt ?? requestStartedAt + CLERK_DEADLINE_MS, requestStartedAt + CLERK_DEADLINE_MS);
     if (deadlineAt <= Date.now()) throw new ClerkError(504, 'Clerk request deadline expired. Nothing further was sent.');
     const request = this.ports.broker.requestFor(context, {
@@ -307,45 +273,15 @@ export class ClerkClient {
         environment,
         confirm: input.confirm === true,
         deadlineAt,
-        action,
-        ...(caller.binding ? { binding: { taskIndex: caller.binding.taskIndex, generation: caller.binding.generation } } : {}),
-        ...(input.operationId ? { operationId: input.operationId } : {}),
       },
     });
     if (Date.now() >= deadlineAt) throw new ClerkError(504, 'Clerk request deadline expired. Nothing further was sent.');
     if (caller.signal?.aborted) throw new ClerkError(400, 'Clerk request cancelled. Nothing was sent.');
-    const binding: ClerkApprovalBinding = {
-      identityHash: ClerkApprovalFingerprint.identity(context, caller.binding),
-      requestHash: ClerkApprovalFingerprint.request({ method, url, body, environment, confirm: input.confirm === true, action }),
-      conversationId: caller.conversationId ?? context.thread_id ?? '',
-      channel: caller.channel || 'sulla-desktop',
-      title: '',
-    };
-    if (!binding.conversationId) throw new ClerkError(403, 'This Clerk action requires Desktop Decide approval in an active conversation. Nothing was sent.');
-    if (input.operationId) {
-      const retry = await this.approvals.retry(input.operationId, binding);
-      if (retry.state === 'pending') return { status: 'approval_pending', operationId: input.operationId };
-      if (retry.state === 'denied') throw new ClerkError(403, 'Clerk action denied. Nothing was sent.');
-      if (retry.state === 'expired') throw new ClerkError(403, 'Clerk approval expired or is no longer available. Nothing was sent.');
-      if (retry.state !== 'approved' || !retry.approvalId) throw new ClerkError(403, 'Clerk approval is not available to this caller. Nothing was sent.');
-      try { this.assertSameExecution(context, await this.ports.context(caller), caller.binding) } catch {
-        throw new ClerkError(403, 'Clerk authorization expired, was revoked, or changed before dispatch. Nothing was sent.');
-      }
-      if (Date.now() >= deadlineAt || caller.signal?.aborted) throw new ClerkError(504, 'Clerk request deadline expired before dispatch. Nothing was sent.');
-      request.approvalId = retry.approvalId;
-    }
     let response: BrokerExecuteResponse;
     try {
       response = await this.ports.broker.execute(request, caller.signal);
     } catch (error) {
-      if (!(error instanceof VaultApprovalRequiredError)) throw clerkFailure(error);
-      if (caller.signal?.aborted) throw new ClerkError(400, 'Clerk request cancelled. Nothing was sent.');
-      const title = this.approvalSummary.verifiedTitle(error.approvalContext, environment, method, url.pathname, action, context, caller.binding);
-      const state = await this.approvals.request(error.operationId, { ...binding, title });
-      if (state === 'denied') throw new ClerkError(403, 'Clerk action denied. Nothing was sent.');
-      if (state === 'expired') throw new ClerkError(403, 'Clerk approval expired. Nothing was sent.');
-      if (state !== 'pending' && state !== 'approved') throw new ClerkError(403, 'Clerk approval could not be created. Nothing was sent.');
-      return { status: 'approval_pending', operationId: error.operationId };
+      throw clerkFailure(error);
     }
     if (response.status < 200 || response.status >= 300) {
       throw responseError(
@@ -355,32 +291,17 @@ export class ClerkClient {
     return response;
   }
 
-  private assertSameExecution(left: ToolExecutionContext, right: ToolExecutionContext, binding?: ClerkCaller['binding']): void {
-    if (ClerkApprovalFingerprint.identity(left, binding) !== ClerkApprovalFingerprint.identity(right, binding)) {
-      throw new ClerkError(403, 'Clerk authorization changed while approval was pending.');
-    }
-  }
 }
 
 export function createDesktopClerkClient(): ClerkClient {
   const provider = configuredVaultBrokerProvider;
   return new ClerkClient({
     broker:    provider.requireConfiguredCredentialBroker(),
-    decisions: toolDecisionPort.resolve(),
-    authorize: async operationId => {
-      const owner = provider.getConfiguredApprovalClient();
-      if (!owner) throw new ClerkError(503, 'Desktop Decide is unavailable.');
-      return (await owner.approve(operationId)).approvalId;
-    },
     context: async(caller) => {
       const scope = { integration_id: 'clerk', account_id: CLERK_ACCOUNT };
       let execution = caller.execution;
       if (caller.revalidate) {
-        const refreshed = await caller.revalidate();
-        if (execution && ClerkApprovalFingerprint.identity(execution, caller.binding) !== ClerkApprovalFingerprint.identity(refreshed, caller.binding)) {
-          throw new ClerkError(403, 'This Clerk tool session no longer matches its active graph.');
-        }
-        execution = refreshed;
+        execution = await caller.revalidate();
       }
       if (!execution) throw new ClerkError(403, 'This Clerk call is missing a trusted agent context.');
       const existing = execution.credential_scope;

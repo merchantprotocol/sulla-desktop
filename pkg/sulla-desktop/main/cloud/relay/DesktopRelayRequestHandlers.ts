@@ -24,7 +24,7 @@ export interface DesktopRelayIdentity {
  */
 export class DesktopRelayRequestHandlers {
   private readonly preparing = new Map<string, { id: string; stopped: boolean }>();
-  private readonly claims = new Map<string, { id: string; settled: Promise<void> }>();
+  private readonly claims = new Map<string, Promise<void>>();
 
   private validId(value: unknown): value is string {
     return typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(value);
@@ -227,30 +227,36 @@ export class DesktopRelayRequestHandlers {
     if (scope && turn.files.length) return error('unsupported_attachments');
 
     while (this.claims.has(conversationId)) {
-      const claim = this.claims.get(conversationId)!;
-      if (claim.id !== id) return error('thread_busy');
-      await claim.settled;
+      await this.claims.get(conversationId);
     }
     let settle!: () => void;
     const settled = new Promise<void>(resolve => { settle = resolve });
-    this.claims.set(conversationId, { id, settled });
+    this.claims.set(conversationId, settled);
     try {
-      if (this.chat.admitRelayThread && !await this.chat.admitRelayThread(conversationId, false, scope)) return error('thread_not_authorized');
+      if (this.chat.admitRelayThread && !await this.chat.admitRelayThread(conversationId, false, scope)) {
+        this.log.warn(`[DesktopRelay] Chat admission rejected: thread_not_authorized conversationId=${ conversationId }`);
+        return error('thread_not_authorized');
+      }
       const voiceRoute = voiceTurnRoute(msg);
       const selection = voiceRoute ?? await this.chat.validateSelection(msg);
       if (msg.relayScope && (['providerId', 'modelId', 'agentId'] as const).some(key =>
         msg[key] != null && msg[key] !== (selection as Record<string, unknown>)[key])) return error('selection_unavailable');
-      // Recheck after asynchronous local admission and selection.
+      // A mobile send can race the previous run's terminal frame (the phone
+      // sends cancel, then queues the replacement turn). Wait for that run to
+      // settle instead of rejecting the continuation as thread_busy.
+      await this.outbox.waitForIdle(conversationId);
+      // Recheck scoped access after asynchronous validation and the wait above.
       if (msg.relayScope && (!msg.viewerId || !msg.viewerKey || !await this.chat.approveViewer?.(msg.viewerId, msg.viewerKey))) {
         return error('thread_not_authorized');
       }
-      const active = this.outbox.activeRun(conversationId);
-      if (active && active !== id) return error('thread_busy');
       const binding = scope && msg.viewerId && msg.viewerKey ? { ...scope, viewerId: msg.viewerId, viewerKey: msg.viewerKey } : undefined;
       const delivery = binding && await this.chat.allowScopedHistory?.() === true ? { ...binding, run: id } : undefined;
       enteredCommit = true;
       const acceptance = await this.scribe.acceptUserTurn(conversationId, id, transcriptText(turn), scope, delivery);
-      if (acceptance === 'conflict') return error('message_identity_conflict');
+      if (acceptance === 'conflict') {
+        this.log.warn(`[DesktopRelay] Chat acceptance rejected: message_identity_conflict conversationId=${ conversationId }`);
+        return error('message_identity_conflict');
+      }
       if (acceptance === 'duplicate') {
         respond({ type: 'ack', duplicate: true, ...identity });
         return;
@@ -293,7 +299,7 @@ export class DesktopRelayRequestHandlers {
       error('acceptance_unavailable');
     } finally {
       this.preparing.delete(conversationId);
-      this.claims.delete(conversationId);
+      if (this.claims.get(conversationId) === settled) this.claims.delete(conversationId);
       settle();
     }
   }

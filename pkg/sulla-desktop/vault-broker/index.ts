@@ -70,9 +70,6 @@ export {
   type ProviderCliOpaqueConfig,
 } from './providerCliBridge';
 
-// Sulla Cloud relay events carry a <=1 MiB frame as an escaped JSON string.
-const MAX_RELAY_EVENT_LINE_BYTES = 4 * 1024 * 1024;
-
 export interface VaultRelayEvent {
   sequence: number;
   type:     string;
@@ -269,16 +266,10 @@ export class LocalVaultBrokerClient {
       while (!signal?.aborted) {
         const { done, value } = await reader.read();
         pending += decoder.decode(value, { stream: !done });
-        if (Buffer.byteLength(pending) > MAX_RELAY_EVENT_LINE_BYTES && !pending.includes('\n')) {
-          throw new VaultBrokerError('response_too_large', 'Vault relay event exceeds the client bound', 502);
-        }
         const lines = pending.split('\n');
         pending = lines.pop() ?? '';
         for (const line of lines) {
           if (!line.trim()) continue;
-          if (Buffer.byteLength(line) > MAX_RELAY_EVENT_LINE_BYTES) {
-            throw new VaultBrokerError('response_too_large', 'Vault relay event exceeds the client bound', 502);
-          }
           const event = JSON.parse(line) as Partial<VaultRelayEvent>;
           if (!Number.isSafeInteger(event.sequence) || typeof event.type !== 'string') {
             throw new VaultBrokerError('invalid_response', 'Vault relay returned an invalid event', 502);
@@ -331,11 +322,6 @@ export class LocalVaultBrokerClient {
     path: string, request: BrokerExecuteRequest, signal?: AbortSignal,
     transport = this.transport, bridgeCallId?: string, onRequestSent?: () => void,
   ): Promise<Response> {
-    if (!request.claims?.sub || !request.claims.agent_id || !request.claims.pod_id) {
-      const error = new VaultBrokerError('invalid_caller_identity', 'Vault broker request has incomplete caller claims', 401);
-      this.observeError(error);
-      throw error;
-    }
     try {
       const headers = ProviderCallCorrelation.headersWithBridgeCallId(await this.serviceHeaders(true), bridgeCallId);
       onRequestSent?.();

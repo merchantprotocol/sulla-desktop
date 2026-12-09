@@ -11,6 +11,7 @@ import Electron from 'electron';
 import { InfrastructureFailure } from '../languagemodels/providerRecovery';
 
 import { AgentContainerCleanupOwner } from './AgentContainerCleanup';
+import { AgentDefinitionToolPolicy } from './AgentDefinitionToolPolicy';
 import { agentEgressLabels, prepareAgentEgress as prepareAgentEgressWith, type AgentEgress } from './agentEgress';
 import { AgentWorkspaceBinder } from './AgentWorkspaceBinding';
 import {
@@ -987,7 +988,7 @@ async function ensureAgentImage(): Promise<TransportImage> {
         } catch { /* try the transport compatibility image below */ }
       }
       if (process.env.SULLA_AGENT_IMAGE) throw error;
-      // The transport-v1 fallback keeps ordinary tools usable, but Clerk requires transport v2; relaunch after the current image is available.
+      // The compatibility fallback keeps ordinary and Clerk tools usable while the configured image is unavailable.
       const compatible = [TRANSPORT_COMPATIBILITY_IMAGE, 'ghcr.io/merchantprotocol/sulla-agent:transport-v1'];
       // Check both local tags before attempting any network fallback.
       for (const ref of compatible) {
@@ -1476,7 +1477,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     };
     const installationSecret = getChatCompletionsServer().getApiToken();
     if (!installationSecret) throw new Error('Desktop tool API is not initialized');
-    const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
+    const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; agent?: { tools?: unknown } };
     const identityTask = phase('identity', async() => {
       const [identity, deviceId] = await Promise.all([
         getGuestRuntimeIdentity(),
@@ -1517,8 +1518,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     }
     const agentId = metadata.agentId ?? run.state.metadata.wsChannel;
     if (!agentId) throw new Error('Agent container requires an agent identity');
-    const allowed = metadata.allowedToolNames;
-    const scopes = allowed === undefined || allowed.includes('exec') ? ['*'] : allowed;
+    const scopes = new AgentDefinitionToolPolicy().scopes(metadata);
     const toolBinding: AgentContainerRuntimeBinding = {
       podId: containerName, subject, orgId: metadata.orgId, agentId, jobId: run.jobId,
       taskIndex: run.taskIndex, threadId: metadata.threadId, deviceId, workspacePath: run.workspacePath ?? '',
@@ -1961,14 +1961,13 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
     const identity = await getGuestRuntimeIdentity();
     const installationSecret = getChatCompletionsServer().getApiToken();
     if (!installationSecret) throw new Error('Desktop tool API is not initialized');
-    const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; allowedToolNames?: string[] };
+    const metadata = run.state.metadata as { userId?: string; orgId?: string; agentId?: string; threadId?: string; deviceId?: string; agent?: { tools?: unknown } };
     const deviceId = metadata.deviceId ?? await getDesktopDeviceId();
     const subject = usesContainerVaultAuthority()
       ? await configuredVaultBrokerProvider.getLocalVaultPrincipalId(run.state.metadata.options?.abort?.signal)
       : metadata.userId;
     if (!subject) throw new Error('Agent capability requires an authenticated user identity');
-    const allowed = metadata.allowedToolNames;
-    const scopes = allowed === undefined || allowed.includes('exec') ? ['*'] : allowed;
+    const scopes = new AgentDefinitionToolPolicy().scopes(metadata);
     const toolBinding: AgentContainerRuntimeBinding = {
       podId: containerName, subject, orgId: metadata.orgId,
       agentId: metadata.agentId ?? run.state.metadata.wsChannel, jobId: run.jobId,

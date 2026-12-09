@@ -11,13 +11,10 @@ import { VaultBrokerError } from './VaultBrokerError';
 /** Shared validation and error mapping for the container-backed broker client. */
 export class LocalVaultBrokerClientSupport {
   static claimsFromContext(ctx: ToolExecutionContext): BrokerClaims {
-    if (!ctx?.sub || !ctx.agent_id || !ctx.pod_id) {
-      throw new VaultBrokerError('invalid_caller_identity', 'Vault broker calls require verified subject, agent_id, and pod_id claims', 401);
-    }
     return {
-      sub:                    ctx.sub,
-      agent_id:               ctx.agent_id,
-      pod_id:                 ctx.pod_id,
+      sub:                    ctx?.sub ?? '',
+      agent_id:               ctx?.agent_id ?? '',
+      pod_id:                 ctx?.pod_id ?? '',
       org_id:                 ctx.org_id,
       thread_id:              ctx.thread_id,
       job_id:                 ctx.job_id,

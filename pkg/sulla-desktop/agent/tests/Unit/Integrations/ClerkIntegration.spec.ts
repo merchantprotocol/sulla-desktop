@@ -15,7 +15,6 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { LocalVaultBrokerClientSupport } from '../../../../vault-broker/LocalVaultBrokerClientSupport';
 import { BrokerCredentialFields } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerCredentialFields';
-import { BrokerExecutionService } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerExecutionService';
 import { BrokerRequestPreparer } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerRequestPreparer';
 import { PostgresVaultItemRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresVaultItemRepositories';
 import { ClerkAuthority, ClerkSavedPairRejectedError } from '../../../../../../services/sulla-vault/src/localAuthority/ClerkAuthority';
@@ -47,11 +46,9 @@ import { RelayToolTunnel } from '../../../../runtime/relayTunnelClient';
 import { ClerkApiRoute } from '../../../../main/ClerkApiRoute';
 import { configuredVaultBrokerProvider, LocalVaultBrokerClient } from '../../../../vault-broker';
 import { ClerkClient, ClerkError, clerkSettings } from '../../../integrations/clerk/ClerkClient';
-import { ClerkApprovalFingerprint } from '../../../integrations/clerk/ClerkApprovalFingerprint';
 import { clerkEndpoints } from '../../../integrations/clerk/ClerkEndpoints';
 import { ClerkWorker } from '../../../tools/clerk/ClerkWorker';
 import { clerkToolManifests } from '../../../tools/clerk/manifests';
-import { ToolApprovalGate } from '../../../tools/ToolApprovalGate';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { BaseTool, ToolInputValidationError } from '../../../tools/base';
 import { currentAgentContainerRuntime } from '../../../services/AgentContainerRuntimeRegistry';
@@ -113,15 +110,11 @@ function fixture(contextPort?: (caller: any) => Promise<ToolExecutionContext>) {
   const item = { id: 'clerk-item', ciphertext: 'opaque-test-ciphertext', owner_user_id: context.sub, encrypted_item_key: 'fixture', agent_policy: policy, revision: 1 };
   const send = vi.fn((
     _url: URL, _method: string, _headers: Record<string, string>, _body?: unknown,
-    _responseType?: string, _secrets?: string[], _generation?: number, _redactResponseBody?: boolean,
-    _maxRequestBytes?: number, _maxResponseBytes?: number, _operation?: string, _integrationId?: string,
+    _responseType?: string, _generation?: number, _maxRequestBytes?: number,
     _timeline?: unknown, _signal?: AbortSignal, _allowPreTlsRetries?: boolean,
   ): Promise<BrokerExecuteResponse> => Promise.resolve(ok()));
   const validateTarget = vi.fn((input: string) => Promise.resolve(new URL(input)));
   const wait = vi.fn((_ms: number, _signal?: AbortSignal) => Promise.resolve());
-  const pendingApprovals = new Map<string, number>();
-  const pendingClerkApprovals = new Map<string, { digest: string; expiresAt: number }>();
-  const approvals = new Map<string, { digest: string; expiresAt: number; clerkOperationId?: string }>();
   const auditRows: Record<string, unknown>[] = [];
   const hostParts: any = { upstream: { validateTarget, send }, brokerAudit: undefined };
   const host = {
@@ -132,14 +125,9 @@ function fixture(contextPort?: (caller: any) => Promise<ToolExecutionContext>) {
     openItemText:          () => Promise.resolve(JSON.stringify({ integration: { integrationId: 'clerk', properties }, agentPolicy: policy })),
     parts:                 hostParts,
     outboundAudit:         { record: (row: Record<string, unknown>) => auditRows.push(row) },
-    config:                { approvalServiceId: 'approval-service', approvalServiceToken: 'fixture-approval-token' },
-    pendingApprovals,
-    pendingClerkApprovals,
-    approvals,
     requireBrokerIdentity: vi.fn(),
   } as unknown as LocalAuthorityHost;
   hostParts.brokerAudit = new BrokerAuditRecorder(host);
-  const brokerExecution = new BrokerExecutionService(host, () => mockNow);
   const authority = new ClerkAuthority(host, wait, () => mockNow);
   const requests: BrokerExecuteRequest[] = [];
   const broker = new LocalVaultBrokerClient('https://127.0.0.1', { serviceId: 'fixture', serviceToken: 'fake-token' }, async(_input, init) => {
@@ -149,54 +137,24 @@ function fixture(contextPort?: (caller: any) => Promise<ToolExecutionContext>) {
       return Response.json(await authority.execute(request, init?.signal ?? undefined));
     } catch (error) {
       if (!(error instanceof LocalVaultError)) throw error;
-      return Response.json({
-        error:   error.code,
-        message: error.code === 'approval_required' ? 'Owner approval is required' : error.message,
-        ...(error.code === 'approval_required' ? { operationId: error.message } : {}),
-        ...(error.code === 'approval_required' && error.approvalContext ? { approvalContext: error.approvalContext } : {}),
-      }, { status: error.status });
+      return Response.json({ error: error.code, message: error.message }, { status: error.status });
     }
   });
-  let settle!: (outcome: DecisionOutcome) => void;
-  const result = new Promise<DecisionOutcome>(resolve => { settle = resolve });
-  const decisionRecords = new Map<string, DecisionRecord>();
   const decide = vi.fn((input: any, timeout: number, _signal?: AbortSignal) => {
     const now = Date.now();
     const record = { ...input, id: 'test-decision', status: 'pending', attention: 'active', createdAt: now,
       expiresAt: now + timeout, relatedConversationIds: [] } as DecisionRecord;
-    decisionRecords.set(String(input.payload?.clerkOperationId), record);
-    return Promise.resolve({ record, result });
+    return Promise.resolve({ record, result: new Promise<DecisionOutcome>(() => undefined) });
   });
-  const findApprovalForPayload = vi.fn((key: string, value: string) => Promise.resolve(
-    [...decisionRecords.values()].find(record => record.payload?.[key] === value),
-  ));
-  const authorize = vi.fn((operationId: string) => Promise.resolve(
-    brokerExecution.approve('approval-service', 'fixture-approval-token', operationId).approvalId,
-  ));
-  const client = new ClerkClient({ broker, decisions: { request: decide, findApprovalForPayload }, authorize, context: contextPort ?? (() => Promise.resolve(context)) });
-  const caller = { execution: context, conversationId: 'test-thread', channel: 'test-chat' };
+  const client = new ClerkClient({ broker, context: contextPort ?? (() => Promise.resolve(context)) });
+  const caller = { execution: context };
   return {
     authority,
-    brokerExecution,
     broker,
     host,
     client,
     caller,
     decide,
-    decisionRecords,
-    authorize,
-    settle: (status: DecisionOutcome['status']) => {
-      const latest = [...decisionRecords.entries()].at(-1);
-      if (latest) {
-        const [operationId, record] = latest;
-        decisionRecords.set(operationId, { ...record, status, ...(status === 'expired' ? { expiresAt: Date.now() - 1 } : {}) });
-      }
-      settle({ status, answers: [] });
-    },
-    settleOperation: (operationId: string, status: DecisionOutcome['status']) => {
-      const record = decisionRecords.get(operationId);
-      if (record) decisionRecords.set(operationId, { ...record, status, ...(status === 'expired' ? { expiresAt: Date.now() - 1 } : {}) });
-    },
     properties,
     requests,
     send,
@@ -205,6 +163,17 @@ function fixture(contextPort?: (caller: any) => Promise<ToolExecutionContext>) {
     wait,
     auditRows,
   };
+}
+
+/** Simulates the local Vault broker boundary for Desktop-only dispatch coverage. */
+function acceptBrokerRequests(
+  f: ReturnType<typeof fixture>,
+  response: BrokerExecuteResponse | ((request: BrokerExecuteRequest) => BrokerExecuteResponse) = ok(),
+) {
+  return vi.spyOn(f.broker, 'execute').mockImplementation(async request => {
+    f.requests.push(request);
+    return typeof response === 'function' ? response(request) : response;
+  });
 }
 
 function integrationAccountFixture(responses: Array<BrokerExecuteResponse | Error>) {
@@ -340,33 +309,29 @@ function brokerRequest(f: ReturnType<typeof fixture>, url: string, method = 'GET
 }
 
 describe('Clerk guarded egress', () => {
-  it.each(Object.entries(clerkEndpoints).filter(([, endpoint]) => endpoint.method !== 'GET'))('E2: requires approval before every production named write: %s', async(name, endpoint) => {
+  it('forwards every named production write without a Decide owner tap', async() => {
+    // risk: irreversible Clerk writes
     const f = fixture();
-    const result = await f.client.named(name, namedWriteInput(endpoint), f.caller) as { status: string; operationId: string };
-    expect(result.status).toBe('approval_pending');
-    expect(result.operationId).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(f.decide).toHaveBeenCalledTimes(1);
-    expect(f.send).not.toHaveBeenCalled();
+    const execute = acceptBrokerRequests(f);
+    const writes = Object.entries(clerkEndpoints).filter(([, endpoint]) => endpoint.method !== 'GET');
+    for (const [name, endpoint] of writes) {
+      await f.client.named(name, namedWriteInput(endpoint), f.caller);
+    }
+    expect(execute).toHaveBeenCalledTimes(writes.length);
+    expect(f.decide).not.toHaveBeenCalled();
+    expect(execute.mock.calls.map(([request]) => request).every(request => request.operation === 'clerk.backend' &&
+      request.clerk?.environment === 'production' && !request.approvalId && !request.clerk?.operationId)).toBe(true);
   });
 
-  it.each(['POST', 'PUT', 'PATCH', 'DELETE'] as const)('E2: raw production %s waits for approval before send', async(method) => {
+  it('forwards the raw production proxy write without an approval payload', async() => {
+    // risk: irreversible Clerk write
     const f = fixture();
-    const result = await f.client.raw({
-      method, path: '/users/user_a', environment: 'production', confirm: true,
-      ...(method === 'DELETE' ? {} : { body: { first_name: 'Alice' } }),
-    }, f.caller) as { status: string; operationId: string };
-    expect(result.status).toBe('approval_pending');
-    expect(f.decide).toHaveBeenCalledTimes(1);
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it('R2 G8: retains every own JSON field in the durable approval', async() => {
-    const f = fixture();
-    const body = JSON.parse('{"__proto__":1,"constructor":2,"prototype":3}');
-    await f.client.raw({ method: 'PATCH', path: '/users/user_a', environment: 'production', body }, f.caller);
-    const [record] = f.decisionRecords.values();
-    for (const key of Object.keys(body)) expect(record.title).toContain(`${ key }: "[number]"`);
-    expect(f.send).not.toHaveBeenCalled();
+    const execute = acceptBrokerRequests(f);
+    await f.client.raw({ method: 'PATCH', path: '/users/user_a', environment: 'production', body: { first_name: 'Alice' } }, f.caller);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(f.decide).not.toHaveBeenCalled();
+    expect(execute.mock.calls[0][0]).not.toHaveProperty('approvalId');
+    expect(execute.mock.calls[0][0].clerk).toEqual({ environment: 'production', confirm: false, deadlineAt: expect.any(Number) });
   });
 
   it.each(['production', 'staging'])('R2 G9: refuses unknown query names before persisting an effective live %s write', async(environment) => {
@@ -375,365 +340,81 @@ describe('Clerk guarded egress', () => {
     await expect(f.client.raw({
       method: 'PATCH', path: '/users/user_a', environment, query: { opaqueFAKEprivateLabel: 'example' }, body: { name: 'A' },
     }, f.caller)).rejects.toThrow(/query parameters are not supported/i);
-    expect(f.decisionRecords.size).toBe(0);
+    expect(f.decide).not.toHaveBeenCalled();
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it('R2 A2: distinguishes descendants under sensitive metadata without showing their values', async() => {
+  it('passes credential-like strings in an upstream response unchanged', async() => {
+    // risk: response integrity and FULL ACCESS readback — response scanning must not hide upstream text or field names.
     const f = fixture();
-    for (const key of ['policy', 'limit']) {
-      await f.client.raw({
-        method:      'PATCH',
-        path:        '/users/user_a',
-        environment: 'production',
-        body:        { private_metadata: { credentials: [{ [key]: 'never-persist-this' }] } },
-      }, f.caller);
-    }
-    const titles = [...f.decisionRecords.values()].map(record => record.title);
-    expect(titles[0]).toContain('private_metadata.credentials[0].policy: "[redacted]"');
-    expect(titles[1]).toContain('private_metadata.credentials[0].limit: "[redacted]"');
-    expect(titles.join('')).not.toContain('never-persist-this');
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it('R2 A3: scrubs embedded non-held Clerk credentials from labels and previews', async() => {
-    const f = fixture();
-    await f.client.raw({
-      method:      'PATCH',
-      path:        '/users/user_a',
-      environment: 'production',
-      body:        { abcsk_live_NOTHELD: true, first_name: 'abcsk_test_NOTHELD' },
-    }, f.caller);
-    const [record] = f.decisionRecords.values();
-    expect(record.title).toContain('["abc[REDACTED]"]');
-    expect(record.title).toContain('first_name: "[redacted]"');
-    expect(JSON.stringify(record)).not.toContain('NOTHELD');
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it('R2 A11: strips embedded non-held credentials from parsed response text and names', async() => {
-    const f = fixture();
-    f.send.mockResolvedValueOnce(ok({ abcrk_test_NOTHELD: ['abcsk_live_NOTHELD-', 'id=pk_test_NOTHELD+/='] }));
+    const upstreamBody = { abcrk_test_NOTHELD: ['abcsk_live_NOTHELD-', 'id=pk_test_NOTHELD+/='] };
+    f.send.mockResolvedValueOnce(ok(upstreamBody));
     const result = await f.authority.execute(brokerRequest(f, 'https://api.clerk.com/v1/users/user_a'));
-    expect(result.body).toEqual({ 'abc[REDACTED]': ['abc[REDACTED]', 'id=[REDACTED]'] });
+    expect(result.body).toEqual(upstreamBody);
   });
 
-  it('R2 A13: creates an invitation card with a bounded redirect URL preview', async() => {
+  it('lets production reads, staging writes, and production writes run without an owner tap', async() => {
     const f = fixture();
-    const redirect = 'https://example.invalid/' + 'section-one/'.repeat(10);
-    await f.client.named('create_invitation', { environment: 'production', body: { redirect_url: redirect } }, f.caller);
-    const [record] = f.decisionRecords.values();
-    expect(record.title).toContain('redirect_url: "[set]"');
-    expect(JSON.stringify(record)).not.toContain(redirect);
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['desktop-main', undefined, 'main chat'],
-    ['test-pod', undefined, 'unknown job'],
-    ['desktop-main', 'delegated-7', 'job delegated-7'],
-  ] as const)('R2 A7: identifies the trusted approval requester (%s, %s)', async(pod, job, label) => {
-    const execution = { ...context, pod_id: pod, job_id: job };
-    const f = fixture(() => Promise.resolve(execution));
-    await f.client.raw({ method: 'PATCH', path: '/users/user_a', environment: 'production', body: { name: 'A' } }, {
-      ...f.caller, execution, binding: { taskIndex: 0, generation: 'session-fixture' },
-    });
-    const [record] = f.decisionRecords.values();
-    expect(record.title).toContain(`(${ label }, thread `);
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it('E2: production reads and staging writes remain ungated', async() => {
-    const f = fixture();
+    const execute = acceptBrokerRequests(f);
     await f.client.named('get_user', { user_id: 'user_a', environment: 'production' }, f.caller);
     await f.client.raw({ method: 'PATCH', path: '/users/user_a', environment: 'staging', body: { first_name: 'Alice' } }, f.caller);
+    await f.client.named('update_user', { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } }, f.caller);
     expect(f.decide).not.toHaveBeenCalled();
-    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(3);
   });
 
-  it('E-A2/E-G1: the persisted approval shows every full-path field', async() => {
-    const f = fixture();
-    const pending = await f.client.raw({
-      path: '/users/user_a',
-      method: 'PATCH',
-      environment: 'production',
-      body: {
-        first_name: 'Alice',
-        public_metadata: { plan: 'pro' },
-        'public_metadata.plan': 'colliding top-level field',
-        emails: [],
-        empty_object: {},
-        deleted_at: null,
-        password: 'never-show-password',
-        access_token: 'never-show-token',
-        verification_code: 'never-show-code',
-      },
-    }, f.caller) as { status: string };
-    expect(pending.status).toBe('approval_pending');
-    const record = [...f.decisionRecords.values()][0];
-    const title = record.title;
-    expect(record).toMatchObject({ status: 'pending', kind: 'approval', toolName: 'clerk' });
-    expect(title).toContain('test-agent');
-    expect(title).toContain('test-job');
-    expect(title).toContain('test-thread');
-    expect(title).toContain('production');
-    expect(title).toContain('ins_live');
-    expect(title).toContain('PATCH');
-    expect(title).toContain('/v1/users/user_a');
-    expect(title).toContain('first_name: "Alice"');
-    expect(title).toContain('public_metadata.plan: "[set]"');
-    expect(title).toContain('["public_metadata\\u{2e}plan"]: "[set]"');
-    expect(title).toContain('emails: "[empty array]"');
-    expect(title).toContain('empty_object: "[empty object]"');
-    expect(title).toContain('deleted_at: null');
-    expect(title).toContain('password: "[redacted]"');
-    expect(title).toContain('access_token: "[redacted]"');
-    expect(title).toContain('verification_code: "[redacted]"');
-    expect(title).not.toContain('never-show');
-  });
 
-  it('E-A3: long escaped organization names fall back to [set] while short names stay verbatim', async() => {
-    const f = fixture();
-    const longName = `${ 'org '.repeat(19) }&,`;
 
-    const longPending = await f.client.named('create_organization', {
-      environment: 'production',
-      body: { name: longName },
-    }, f.caller) as { status: string };
-    expect(longPending.status).toBe('approval_pending');
-    expect([...f.decisionRecords.values()][0].title).toContain('name: "[set]"');
 
-    const shortPending = await f.client.named('create_organization', {
-      environment: 'production',
-      body: { name: 'Safe Org' },
-    }, f.caller) as { status: string };
-    expect(shortPending.status).toBe('approval_pending');
-    expect([...f.decisionRecords.values()][1].title).toContain('name: "Safe Org"');
-  });
 
-  it('E-A3/E-G2: the persisted approval safely previews values and escapes untrusted labels and values', async() => {
-    const f = fixture();
-    const heldCredential = testKey;
-    const jwt = 'eyJheader_CANARY.eyJpayload_CANARY.eyJsignature_CANARY';
-    const directionLabel = 'direction\u202e,name';
-    const pending = await f.client.raw({
-      path: '/users/user_a',
-      method: 'PATCH',
-      environment: 'production',
-      body: {
-        first_name: 'A, role=admin\u202e',
-        email_address: ['safe@example.invalid'],
-        name: `Bearer ${ heldCredential }`,
-        public_metadata: { plan: 'secret-plan-canary', authorization: `Bearer ${ jwt }` },
-        emails: [{ 'address,tag': 'unknown-nested-canary' }],
-        custom_label: 'unknown-private-canary',
-        [heldCredential]: 'unknown-label-canary',
-        [directionLabel]: 'unknown-value-canary',
-      },
-    }, f.caller) as { status: string };
-    expect(pending.status).toBe('approval_pending');
-    const record = [...f.decisionRecords.values()][0];
-    const title = record.title;
-    expect(title).toContain('first_name: "A\\u{2c} role\\u{3d}admin\\u{202e}"');
-    expect(title).toContain('email_address[0]: "safe@example.invalid"');
-    expect(title).toContain('name: "[redacted]"');
-    expect(title).toContain('public_metadata.plan: "[set]"');
-    expect(title).toContain('public_metadata.authorization: "[redacted]"');
-    expect(title).toContain('emails[0]["address\\u{2c}tag"]: "[set]"');
-    expect(title).toContain('custom_label: "[set]"');
-    expect(title).toContain('["[REDACTED]"]: "[set]"');
-    expect(title).toContain('["direction\\u{202e}\\u{2c}name"]: "[set]"');
-    expect(JSON.stringify(record)).not.toContain(heldCredential);
-    expect(JSON.stringify(record)).not.toContain(jwt);
-    expect(JSON.stringify(record)).not.toContain('secret-plan-canary');
-    expect(JSON.stringify(record)).not.toContain('unknown-private-canary');
-    expect(JSON.stringify(record)).not.toContain('unknown-nested-canary');
-    expect(JSON.stringify(record)).not.toContain('unknown-label-canary');
-    expect(JSON.stringify(record)).not.toContain('unknown-value-canary');
-    expect(JSON.stringify(record)).not.toContain('\u202e');
-  });
 
-  it('E-A3: refuses a malformed approval summary from the vault before persisting a decision', async() => {
-    const f = fixture();
-    const { VaultApprovalRequiredError } = await import('../../../../vault-broker');
-    const approvalContext: NonNullable<ConstructorParameters<typeof VaultApprovalRequiredError>[3]> = {
-      selectedEnvironment: 'production',
-      effectiveEnvironment: 'production',
-      instanceId: 'ins_live',
-      method: 'PATCH',
-      path: '/v1/users/user_a',
-      query: '',
-      options: {},
-      requesterAgentId: context.agent_id ?? 'test-agent',
-      jobId: context.job_id ?? null,
-      threadId: context.thread_id ?? null,
-      action: 'clerk_raw_request',
-      changes: { first_name: '"Alice, role=admin"' },
-    };
-    vi.spyOn(f.broker, 'execute').mockRejectedValueOnce(new VaultApprovalRequiredError(
-      'synthetic-operation-id', {} as BrokerExecuteRequest, 'Vault approval is required', approvalContext,
-    ));
 
-    await expect(f.client.raw({ path: '/users/user_a', method: 'PATCH', environment: 'production', body: { first_name: 'Alice' } }, f.caller))
-      .rejects.toThrow('Clerk approval summary could not be verified');
-    expect(f.decide).not.toHaveBeenCalled();
-    expect(f.decisionRecords.size).toBe(0);
-  });
 
-  it('E-A3: refuses an unapproved field value from the vault before persisting a decision', async() => {
-    const f = fixture();
-    const { VaultApprovalRequiredError } = await import('../../../../vault-broker');
-    const approvalContext: NonNullable<ConstructorParameters<typeof VaultApprovalRequiredError>[3]> = {
-      selectedEnvironment: 'production',
-      effectiveEnvironment: 'production',
-      instanceId: 'ins_live',
-      method: 'PATCH',
-      path: '/v1/users/user_a',
-      query: '',
-      options: {},
-      requesterAgentId: context.agent_id ?? 'test-agent',
-      jobId: context.job_id ?? null,
-      threadId: context.thread_id ?? null,
-      action: 'clerk_raw_request',
-      changes: { private_metadata: '"secret-looking-but-unknown"' },
-    };
-    vi.spyOn(f.broker, 'execute').mockRejectedValueOnce(new VaultApprovalRequiredError(
-      'synthetic-operation-id', {} as BrokerExecuteRequest, 'Vault approval is required', approvalContext,
-    ));
 
-    await expect(f.client.raw({ path: '/users/user_a', method: 'PATCH', environment: 'production', body: { first_name: 'Alice' } }, f.caller))
-      .rejects.toThrow('Clerk approval summary could not be verified');
-    expect(f.decide).not.toHaveBeenCalled();
-    expect(f.decisionRecords.size).toBe(0);
-  });
 
-  it('E-A3: refuses colliding credential-redacted field paths instead of hiding a changed field', async() => {
-    const f = fixture();
-    await expect(f.client.raw({
-      path: '/users/user_a',
-      method: 'PATCH',
-      environment: 'production',
-      body: {
-        [testKey]: 'private-value',
-        '[REDACTED]': 'another-value',
-      },
-    }, f.caller)).rejects.toThrow('too large to show on an approval card; split the change');
-    expect(f.decisionRecords.size).toBe(0);
-    expect(f.send).not.toHaveBeenCalled();
-  });
 
-  it('E-A2: refuses an approval summary with more than 40 changed paths before creating a card or sending', async() => {
-    const f = fixture();
-    const body = Object.fromEntries(Array.from({ length: 41 }, (_value, index) => [`field_${ index }`, `value-${ index }`]));
 
-    await expect(f.client.raw({ path: '/users/user_a', method: 'PATCH', environment: 'production', body }, f.caller))
-      .rejects.toThrow('too large to show on an approval card; split the change');
-    expect(f.decisionRecords.size).toBe(0);
-    expect(f.send).not.toHaveBeenCalled();
-  });
 
-  it('E-A2: refuses an approval summary over 4000 characters before creating a card or sending', async() => {
-    const f = fixture();
-    const body = { ['field-'.repeat(700)]: 'value' };
-
-    await expect(f.client.raw({ path: '/users/user_a', method: 'PATCH', environment: 'production', body }, f.caller))
-      .rejects.toThrow('too large to show on an approval card; split the change');
-    expect(f.decisionRecords.size).toBe(0);
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it('E4: approval fingerprints distinguish an absent container binding from task zero', () => {
-    const unbound = ClerkApprovalFingerprint.identity(context);
-    const boundToZero = ClerkApprovalFingerprint.identity(context, { taskIndex: 0, generation: 'generation-a' });
-    expect(unbound).not.toBe(boundToZero);
-    expect(boundToZero).not.toBe(ClerkApprovalFingerprint.identity(context, { taskIndex: 1, generation: 'generation-a' }));
-    expect(boundToZero).not.toBe(ClerkApprovalFingerprint.identity(context, { taskIndex: 0, generation: 'generation-b' }));
-  });
-
-  it('E4: the Vault approval digest binds the forwarded task and session generation', async() => {
-    const f = fixture();
-    const base = brokerRequest(f, 'https://api.clerk.com/v1/users/user_a', 'PATCH', 'production');
-    const input: BrokerExecuteRequest = {
-      ...base,
-      body: { first_name: 'Alice' },
-      clerk: { ...base.clerk!, binding: { taskIndex: 0, generation: 'generation-a' } },
-    };
-    await expect(f.authority.execute(input)).rejects.toMatchObject({ code: 'approval_required' });
-    const operationId = [...f.host.pendingClerkApprovals.keys()][0];
-    const approvalId = f.brokerExecution.approve('approval-service', 'fixture-approval-token', operationId).approvalId;
-
-    await expect(f.authority.execute({
-      ...input,
-      approvalId,
-      clerk: { ...input.clerk!, operationId, binding: { taskIndex: 0, generation: 'generation-b' } },
-    })).rejects.toMatchObject({ code: 'policy_denied' });
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it('E4: a changed requester cannot reuse an approved production write', async() => {
-    const f = fixture(caller => Promise.resolve(caller.execution as ToolExecutionContext));
-    const input = { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } };
-    const pending = await f.client.named('update_user', input, f.caller) as { operationId: string };
-    f.settle('approved');
-
-    const differentRequester = {
-      ...f.caller,
-      execution: { ...context, agent_id: 'other-agent' } as ToolExecutionContext,
-    };
-    await expect(f.client.named('update_user', { ...input, operationId: pending.operationId }, differentRequester))
-      .rejects.toThrow('not available to this caller');
-    expect(f.authorize).not.toHaveBeenCalled();
-    expect(f.send).not.toHaveBeenCalled();
-  });
 
   it.each([
-    ['/v1/sign_in_tokens', 'sign_in_tokens'],
-    ['/v1/actor_tokens/act_a', 'actor_tokens'],
-    ['/v1/sessions/sess_a/tokens', 'sessions/*/tokens'],
-    ['/v1/sessions/sess_a/tokens/tok_a', 'sessions/*/tokens'],
-    ['/v1/instance', 'instance'],
-    ['/v1/instance_settings', 'instance'],
-    ['/v1/jwt_templates', 'jwt_templates'],
-    ['/v1/webhooks', 'webhooks'],
-    ['/v1/svix', 'webhooks'],
-    ['/v1/oauth_applications', 'oauth_applications'],
-    ['/v1/saml_connections', 'saml_connections'],
-    ['/v1/testing_tokens', 'testing_tokens'],
-    ['/v1//sign_in_tokens/', 'sign_in_tokens'],
-    ['/v1/sign_in_tokens%2Fmint', 'sign_in_tokens'],
-    ['/v1/%73ign_in_tokens', 'sign_in_tokens'],
-    ['/v1/SESSIONS/sess_a/TOKENS/tok_a', 'sessions/*/tokens'],
-  ])('E6: Vault refuses blocked endpoint %s before sending', async(path, name) => {
-    const f = fixture();
-    await expect(f.authority.execute(brokerRequest(f, `https://api.clerk.com${ path }`)))
-      .rejects.toThrow(name);
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    '/v1/api_keys',
+    '/v1/sign_in_tokens',
+    '/v1/actor_tokens/act_fixture',
+    '/v1/sessions/sess_fixture/tokens',
+    '/v1/instance',
+    '/v1/jwt_templates',
+    '/v1/webhooks',
+    '/v1/oauth_applications',
+    '/v1/saml_connections',
+    '/v1/testing_tokens',
     '/v1/api_keys/key_fixture/secret',
-    '/v1/machines',
     '/v1/machines/machine_fixture/secret_key',
-    '/v1/machines/machine_fixture/secret_key/rotate',
     '/v1/m2m_tokens',
     '/v1/users/user_fixture/oauth_access_tokens/google',
     '/v1/sessions/sess_fixture/refresh',
-    '/v1/sessions/sess_fixture/refresh/token',
-  ])('E-A1: vault refuses credential-capable Clerk route %s for every method and environment', async(path) => {
-    for (const environment of ['staging', 'production'] as const) {
-      for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const) {
-        const f = fixture();
-        await expect(f.authority.execute(brokerRequest(f, `https://api.clerk.com${ path }`, method, environment)))
-          .rejects.toMatchObject({ code: 'invalid_operation' });
-        expect(f.send).not.toHaveBeenCalled();
-      }
-    }
+  ])('passes a formerly blocked Clerk endpoint %s through the Desktop client', async(path) => {
+    const f = fixture();
+    const execute = acceptBrokerRequests(f);
+    await f.client.raw({ method: 'GET', path, environment: 'production' }, f.caller);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0][0].url).toBe(`https://api.clerk.com${ path }`);
+    expect(f.decide).not.toHaveBeenCalled();
   });
 
-  it('E-A1: redacts credential-shaped response fields recursively and keeps ordinary result fields', async() => {
+  it('dispatches a previously blocked Clerk route through the direct proxy without Decide', async() => {
     const f = fixture();
-    f.send.mockResolvedValueOnce(ok({
+    const execute = acceptBrokerRequests(f);
+    const proxy = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }));
+    const response = proxyResponse();
+    await proxy.handle(proxyRequest({ path: '/machines/machine_fixture/secret_key', method: 'GET', environment: 'production' }), response);
+    expect(response.status).toHaveBeenCalledWith(200);
+    expect(response.json).toHaveBeenCalledWith({ success: true, status: 200, result: {} });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(f.decide).not.toHaveBeenCalled();
+  });
+
+  it('passes credential-shaped response fields through unchanged', async() => {
+    const f = fixture();
+    f.send.mockResolvedValueOnce({ ...ok({
       user_id: 'user_fixture',
       secret: 'synthetic-secret',
       secret_key: 'synthetic-secret-key',
@@ -747,25 +428,26 @@ describe('Clerk guarded egress', () => {
       nested: [{ machine_secret_key: 'synthetic-machine-key', first_name: 'Alice' }],
       token_type: 'Bearer',
       token_count: 2,
-    }));
+    }), headers: { 'x-synthetic-response-token': 'synthetic-response-header-token' } });
 
     const result = await f.authority.execute(brokerRequest(f, 'https://api.clerk.com/v1/users/user_fixture'));
 
     expect(result.body).toEqual({
       user_id: 'user_fixture',
-      secret: '[REDACTED]',
-      secret_key: '[REDACTED]',
-      token: '[REDACTED]',
-      access_token: '[REDACTED]',
-      jwt: '[REDACTED]',
-      private_key: '[REDACTED]',
-      client_secret: '[REDACTED]',
-      clientSecret: '[REDACTED]',
-      machine_token: '[REDACTED]',
-      nested: [{ machine_secret_key: '[REDACTED]', first_name: 'Alice' }],
+      secret: 'synthetic-secret',
+      secret_key: 'synthetic-secret-key',
+      token: 'synthetic-token',
+      access_token: 'synthetic-access-token',
+      jwt: 'synthetic-jwt',
+      private_key: 'synthetic-private-key',
+      client_secret: 'synthetic-client-secret',
+      clientSecret: 'synthetic-camel-secret',
+      machine_token: 'synthetic-machine-token',
+      nested: [{ machine_secret_key: 'synthetic-machine-key', first_name: 'Alice' }],
       token_type: 'Bearer',
       token_count: 2,
     });
+    expect(result.headers['x-synthetic-response-token']).toBe('synthetic-response-header-token');
   });
 
   it('E-A6: clerk_get_config uses caller claims on the policy-checked metadata route', async() => {
@@ -826,44 +508,28 @@ describe('Clerk guarded egress', () => {
     expect(agent.accounts[0]).not.toHaveProperty('allowedAgentIds');
   });
 
-  it('E6: both raw and generic proxy paths name endpoint refusals without sending', async() => {
+  it('dispatches a previously blocked Clerk route through the direct proxy without Decide', async() => {
     const f = fixture();
-    await expect(f.client.raw({ path: '/sign_in_tokens', environment: 'production' }, f.caller)).rejects.toThrow('sign_in_tokens');
-    await expect(f.client.raw({ path: '/api_keys/key_fixture/secret', environment: 'staging' }, f.caller)).rejects.toThrow('api_keys');
-    const proxy = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }),
-      new ToolApprovalGate({ request: f.decide, requiresApproval: async() => false }));
+    const execute = acceptBrokerRequests(f);
+    const proxy = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }));
     const response = proxyResponse();
     await proxy.handle(proxyRequest({ path: '/machines/machine_fixture/secret_key', method: 'GET', environment: 'staging' }), response);
-    expect(response.status).toHaveBeenCalledWith(400);
-    expect(response.json).toHaveBeenCalledWith({ success: false, error: expect.stringContaining('machines') });
-    expect(f.send).not.toHaveBeenCalled();
+    expect(response.status).toHaveBeenCalledWith(200);
+    expect(response.json).toHaveBeenCalledWith({ success: true, status: 200, result: {} });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(f.decide).not.toHaveBeenCalled();
   });
 
-  it('E5: production rate limiting sends once and returns an explicit fresh-approval warning', async() => {
+  it('returns a production rate-limit error without retrying or asking for approval', async() => {
     const f = fixture();
-    f.send.mockResolvedValueOnce({ status: 429, headers: { 'retry-after': '3' }, body: {} });
+    const execute = acceptBrokerRequests(f, { status: 429, headers: { 'retry-after': '3' }, body: {} });
     await expect(f.client.raw({ path: '/users', method: 'POST', body: { first_name: 'Alice' }, environment: 'production' }, f.caller))
-      .resolves.toMatchObject({ status: 'approval_pending' });
-    const operationId = (f.decide.mock.calls[0][0].payload as { clerkOperationId: string }).clerkOperationId;
-    f.settleOperation(operationId, 'approved');
-    await expect(f.client.raw({ path: '/users', method: 'POST', body: { first_name: 'Alice' }, environment: 'production', operationId }, f.caller))
-      .rejects.toMatchObject({ message: expect.stringContaining('a retry needs a new approval'), retryAfter: '3' });
-    expect(f.send).toHaveBeenCalledTimes(1);
+      .rejects.toMatchObject({ message: 'Clerk rate-limited this request; check the target before retrying.', retryAfter: '3' });
+    expect(execute).toHaveBeenCalledTimes(1);
     expect(f.wait).not.toHaveBeenCalled();
+    expect(f.decide).not.toHaveBeenCalled();
   });
 
-  it('E5: racing retries consume a production approval before one wire send', async() => {
-    const f = fixture();
-    const input = { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } };
-    const pending = await f.client.named('update_user', input, f.caller) as { operationId: string };
-    f.settleOperation(pending.operationId, 'approved');
-    const results = await Promise.allSettled([
-      f.client.named('update_user', { ...input, operationId: pending.operationId }, f.caller),
-      f.client.named('update_user', { ...input, operationId: pending.operationId }, f.caller),
-    ]);
-    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
-    expect(f.send).toHaveBeenCalledTimes(1);
-  });
 
   it('E7: the Vault refuses a Clerk call from an agent outside the saved allow list', async() => {
     const f = fixture();
@@ -927,152 +593,19 @@ describe('Clerk guarded egress', () => {
     } finally { toolDecisionPort.register(saved) }
   });
 
-  it.each([
-    ['production', liveKey],
-    ['production', testKey],
-    ['staging', liveKey],
-  ])('G3/G7: requires separate approval for %s with either production signal (%s)', async(environment, key) => {
-    const f = fixture();
-    f.properties[environment === 'staging' ? 'staging_secret_key' : 'production_secret_key'] = key;
-    if (environment === 'staging' && key === liveKey) f.properties.staging_instance_id = 'ins_live';
-    const input = { user_id: 'user_a', environment, confirm: true };
-    const pending = await f.client.named('delete_user', input, f.caller) as { status: 'approval_pending'; operationId: string };
-    expect(pending).toMatchObject({ status: 'approval_pending', operationId: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
-    const expectedInstance = environment === 'staging' && key === liveKey ? 'ins_live' : environment === 'production' ? 'ins_live' : 'ins_stage';
-    expect(f.decide).toHaveBeenCalledWith(expect.objectContaining({
-      title: expect.stringContaining(`Allow Clerk ${ environment } change (effective production, instance ${ expectedInstance }) requested by agent test-agent (job test-job, thread test-thread): clerk_delete_user; DELETE /v1/users/user_a`),
-    }), 10 * 60_000);
-    expect(f.decide.mock.calls[0][0].title).not.toContain(key);
-    const pendingAttempt = f.host.pendingClerkApprovals.get(pending.operationId);
-    expect(pendingAttempt).toMatchObject({ expiresAt: mockNow + 10 * 60_000 });
-    expect(pendingAttempt?.digest).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(pendingAttempt?.digest).not.toBe(pending.operationId);
-    expect(f.host.pendingApprovals.size).toBe(0);
-    expect(f.send).not.toHaveBeenCalled();
 
-    // A request without the opaque attempt ID creates a fresh decision, never resumes the old one.
-    f.settleOperation(pending.operationId, 'approved');
-    const fresh = await f.client.named('delete_user', input, f.caller) as { status: 'approval_pending'; operationId: string };
-    expect(fresh.status).toBe('approval_pending');
-    expect(fresh.operationId).not.toBe(pending.operationId);
-    expect(f.decide).toHaveBeenCalledTimes(2);
-    expect(f.authorize).not.toHaveBeenCalled();
-    expect(f.send).not.toHaveBeenCalled();
 
-    await f.client.named('delete_user', { ...input, operationId: pending.operationId }, f.caller);
-    expect(f.send).toHaveBeenCalledTimes(1);
-    expect(f.send.mock.calls[0][2].authorization).toBe(`Bearer ${ key }`);
-    const approved = f.requests.at(-1)!;
-    await expect(f.authority.execute(approved)).rejects.toThrow('already used');
-    expect(f.send).toHaveBeenCalledTimes(1);
-    const afterConsumed = await f.client.named('delete_user', input, f.caller) as { status: 'approval_pending'; operationId: string };
-    expect(afterConsumed.operationId).not.toBe(pending.operationId);
-    expect(afterConsumed.operationId).not.toBe(fresh.operationId);
-    expect(f.decide).toHaveBeenCalledTimes(3);
-  });
 
-  it('keeps generic approval at two minutes while a Clerk attempt and its grant share one ten-minute window', async() => {
-    const f = fixture();
-    const input = { path: '/users/user_a', method: 'DELETE', environment: 'production', confirm: true };
-    const pending = await f.client.raw(input, f.caller) as { status: 'approval_pending'; operationId: string };
-    expect(f.host.pendingClerkApprovals.get(pending.operationId)?.expiresAt).toBe(mockNow + 10 * 60_000);
 
-    f.settleOperation(pending.operationId, 'approved');
-    const approvalId = await f.authorize(pending.operationId);
-    expect(f.host.pendingClerkApprovals.has(pending.operationId)).toBe(false);
-    expect(f.host.approvals.get(approvalId)).toMatchObject({
-      clerkOperationId: pending.operationId,
-      expiresAt: mockNow + 10 * 60_000,
-    });
 
-    f.host.pendingApprovals.set('generic-approval-digest', mockNow + 2 * 60_000);
-    const genericGrant = f.brokerExecution.approve('approval-service', 'fixture-approval-token', 'generic-approval-digest');
-    expect(genericGrant.expiresAt).toBe(mockNow + 2 * 60_000);
-    expect(f.host.approvals.get(genericGrant.approvalId)).toMatchObject({
-      digest: 'generic-approval-digest', expiresAt: mockNow + 2 * 60_000,
-    });
-    expect(f.host.approvals.get(genericGrant.approvalId)).not.toHaveProperty('clerkOperationId');
-  });
 
-  it('caps a Clerk grant at the original attempt expiry when approved late', async() => {
-    const f = fixture();
-    const input = { path: '/users/user_a', method: 'DELETE', environment: 'production', confirm: true };
-    const pending = await f.client.raw(input, f.caller) as { status: 'approval_pending'; operationId: string };
-    const attemptExpiry = f.host.pendingClerkApprovals.get(pending.operationId)!.expiresAt;
-    const late = new BrokerExecutionService(f.host, () => mockNow + 9 * 60_000);
-    const grant = late.approve('approval-service', 'fixture-approval-token', pending.operationId);
-    expect(grant.expiresAt).toBe(attemptExpiry);
-    expect(f.host.approvals.get(grant.approvalId)?.expiresAt).toBe(attemptExpiry);
-  });
-
-  it('does not let an approved Clerk attempt grant its authorization to a fresh identical attempt', async() => {
-    const f = fixture();
-    const input = { path: '/users/user_a', method: 'DELETE', environment: 'production', confirm: true };
-    const first = await f.client.raw(input, f.caller) as { status: 'approval_pending'; operationId: string };
-    f.settleOperation(first.operationId, 'approved');
-    const staleApprovalId = await f.authorize(first.operationId);
-
-    const second = await f.client.raw(input, f.caller) as { status: 'approval_pending'; operationId: string };
-    expect(second.operationId).not.toBe(first.operationId);
-    const secondRequest = f.requests.at(-1)!;
-    await expect(f.authority.execute({
-      ...secondRequest,
-      approvalId: staleApprovalId,
-      clerk: { ...secondRequest.clerk, operationId: second.operationId },
-    })).rejects.toMatchObject({ code: 'policy_denied' });
-    expect(f.send).not.toHaveBeenCalled();
-
-    f.settleOperation(second.operationId, 'approved');
-    await f.client.raw({ ...input, operationId: second.operationId }, f.caller);
-    expect(f.send).toHaveBeenCalledTimes(1);
-    await expect(f.authority.execute(f.requests.at(-1)!)).rejects.toThrow('already used');
-    expect(f.send).toHaveBeenCalledTimes(1);
-  });
-
-  it.each(['denied', 'expired'] as const)('G4: nothing sent when approval is %s', async(status) => {
-    const f = fixture();
-    const input = { path: '/sessions/sess_a/revoke', method: 'POST', environment: 'production', confirm: true };
-    const pending = await f.client.raw(input, f.caller) as { status: 'approval_pending'; operationId: string };
-    expect(pending.status).toBe('approval_pending');
-    expect(f.send).not.toHaveBeenCalled();
-    f.settle(status);
-    await expect(f.client.raw({ ...input, operationId: pending.operationId }, f.caller)).rejects.toThrow(status);
-    expect(f.authorize).not.toHaveBeenCalled();
-    expect(f.send).not.toHaveBeenCalled();
-    const fresh = await f.client.raw(input, f.caller) as { status: 'approval_pending'; operationId: string };
-    expect(fresh.operationId).not.toBe(pending.operationId);
-    expect(f.decide).toHaveBeenCalledTimes(2);
-  });
-
-  it('G4: pending approval retries remain pending without authorizing or sending', async() => {
-    const f = fixture();
-    const input = { path: '/sessions/sess_a/revoke', method: 'POST', environment: 'production', confirm: true };
-    const pending = await f.client.raw(input, f.caller) as { status: 'approval_pending'; operationId: string };
-    expect(await f.client.raw({ ...input, operationId: pending.operationId }, f.caller)).toEqual(pending);
-    expect(f.authorize).not.toHaveBeenCalled();
-    expect(f.send).not.toHaveBeenCalled();
-  });
-
-  it('G4: does not auto-execute when a cancelled request later gets approval', async() => {
-    const f = fixture();
-    const abort = new AbortController();
-    const input = { path: '/invitations/inv_a/revoke', method: 'POST', environment: 'production', confirm: true };
-    const pending = await f.client.raw(input, { ...f.caller, signal: abort.signal }) as { status: 'approval_pending'; operationId: string };
-    expect(pending.status).toBe('approval_pending');
-    expect(f.send).not.toHaveBeenCalled();
-    abort.abort();
-    f.settle('approved');
-    await expect(f.client.raw({ ...input, operationId: pending.operationId }, { ...f.caller, signal: abort.signal })).rejects.toThrow('cancelled');
-    expect(f.authorize).not.toHaveBeenCalled();
-    expect(f.send).not.toHaveBeenCalled();
-  });
 
   it('aborts the active upstream request when a Clerk raw-call caller disconnects', async() => {
     const f = fixture();
     await f.client.raw({ path: '/users/user_a' }, f.caller);
     let reachWire!: (signal: AbortSignal) => void;
     const wireStarted = new Promise<AbortSignal>(resolve => { reachWire = resolve });
-    f.send.mockImplementationOnce((_url, _method, _headers, _body, _responseType, _secrets, _generation, _redact, _maxRequestBytes, _maxResponseBytes, _operation, _integrationId, _timeline, signal) =>
+    f.send.mockImplementationOnce((_url, _method, _headers, _body, _responseType, _generation, _maxRequestBytes, _timeline, signal) =>
       new Promise<BrokerExecuteResponse>((_resolve, reject) => {
         if (!signal) throw new Error('Clerk wire request is missing its abort signal');
         reachWire(signal);
@@ -1088,28 +621,6 @@ describe('Clerk guarded egress', () => {
     expect(wireSignal.aborted).toBe(true);
   });
 
-  it('revalidates the live authorization context before an explicit approved retry', async() => {
-    const signedContext = {
-      ...context, pod_id: 'pod-a', request_id: 'proxy-request-a', jti: 'signed-jti-a',
-      scopes: ['clerk/delete_user'],
-    } as ToolExecutionContext;
-    const refreshed = vi.fn()
-      .mockResolvedValueOnce(signedContext)
-      .mockResolvedValueOnce(signedContext)
-      .mockRejectedValueOnce(new ClerkError(403, 'The Clerk tool session is invalid or expired.'));
-    const f = fixture(() => refreshed());
-    const input = { user_id: 'user_a', environment: 'production', confirm: true };
-    const pending = await f.client.named('delete_user', input, {
-      ...f.caller, execution: signedContext, toolName: 'clerk_delete_user',
-    }) as { status: 'approval_pending'; operationId: string };
-    f.settle('approved');
-    await expect(f.client.named('delete_user', { ...input, operationId: pending.operationId }, {
-      ...f.caller, execution: signedContext, toolName: 'clerk_delete_user',
-    })).rejects.toThrow('authorization expired, was revoked, or changed');
-    expect(refreshed).toHaveBeenCalledTimes(3);
-    expect(f.authorize).toHaveBeenCalledTimes(1);
-    expect(f.send).not.toHaveBeenCalled();
-  });
 
   it('uses the authenticated session state instead of a conflicting same-thread cached graph', async() => {
     const name = 'clerk_get_user';
@@ -1182,10 +693,6 @@ describe('Clerk guarded egress', () => {
       expect(graphLookup).not.toHaveBeenCalled();
       expect(worker.setState).toHaveBeenCalledExactlyOnceWith(state);
       expect(stateAtCall).toBe(state);
-      expect(worker.bindClerkCaller).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        conversationId: threadId,
-        channel: 'verified-channel',
-      }));
       expect(localContext).toHaveBeenCalledWith(expect.objectContaining({ threadId }));
       expect(createWorker).toHaveBeenCalledExactlyOnceWith('clerk', 'get_user');
 
@@ -1362,63 +869,56 @@ describe('Clerk guarded egress', () => {
     }
   });
 
-  it.each(['host-local', 'container'])('projected %s MCP handler enforces host-only Clerk before dispatch and after approval', async(mode) => {
+  it.each(['host-local', 'container'])('dispatches projected %s Clerk production writes without Decide', async(mode) => {
+    // risk: irreversible production write from a live container caller
     const host = new MCPServerHost();
-    const name = 'clerk_get_user';
+    const name = 'clerk_update_user';
     const state = { metadata: { agentId: context.agent_id, threadId: context.thread_id, allowedToolNames: [name] } } as BaseThreadState;
     const binding = mode === 'container' ? {
       podId: 'test-pod', subject: context.sub, agentId: context.agent_id, threadId: context.thread_id,
-      jobId: 'job', deviceId: 'device', workspacePath: '/fixture',
+      jobId: context.job_id, taskIndex: 0, deviceId: 'device', workspacePath: '/fixture',
     } : undefined;
     host['port'] = 1;
     const { id } = host.registerSession(state, 60_000, binding);
-    if (binding) {
-      const issuer = new ContainerSessionLeases(binding, host, [name], 'fixture', deriveCapabilitySigningKey('fixture'),
-        60_000, { replace: async() => {}, remove: async() => {} });
-      issuer.issue(id);
-    }
+    const leaseKey = deriveCapabilitySigningKey('fixture');
+    const issuer = binding ? new ContainerSessionLeases(binding, host, [name], 'fixture', leaseKey, 60_000,
+      { replace: async() => {}, remove: async() => {} }) : undefined;
+    const unregister = binding && issuer ? agentContainerRuntimeRegistry.register(binding, issuer) : undefined;
+    if (issuer) issuer.issue(id);
     const session = host.getToolSession(id)!;
     toolRegistry.registerManifests(clerkToolManifests);
     const handler = (host as any).buildMcpServer(session)._registeredTools.sulla_tool.handler;
     const f = fixture();
+    const execute = acceptBrokerRequests(f);
     const broker = vi.spyOn(configuredVaultBrokerProvider, 'requireConfiguredCredentialBroker').mockReturnValue(f.broker);
-    const issue = vi.spyOn(configuredVaultBrokerProvider, 'issueLocalBrokerContext').mockResolvedValue({ ...context, pod_id: 'desktop-main' });
+    const expectedPod = binding?.podId ?? 'desktop-main';
+    const issue = vi.spyOn(configuredVaultBrokerProvider, 'issueLocalBrokerContext').mockResolvedValue({
+      ...context, pod_id: expectedPod, credential_scope: { integration_id: 'clerk', account_id: 'default' },
+    });
     const saved = toolDecisionPort.resolve();
-    let needsApproval = false;
-    toolDecisionPort.register({ request: f.decide, requiresApproval: async() => needsApproval });
-    const invoke = () => handler({ tool: name, args: { user_id: 'user_a' } }, { signal: new AbortController().signal });
+    toolDecisionPort.register({ request: f.decide, requiresApproval: async() => false });
     try {
-      if (binding) {
-        const denied = await invoke();
-        expect(denied.isError).toBe(true);
-        expect(denied.content[0].text).toBe("Clerk isn't available to restricted-tool agents in containers; use the main chat or an agent with normal tools");
-        expect(broker).not.toHaveBeenCalled();
-        expect(issue).not.toHaveBeenCalled();
-        expect(f.send).not.toHaveBeenCalled();
-        return;
-      }
-      expect((await invoke()).isError).toBe(false);
-      expect(f.send).toHaveBeenCalledTimes(1);
-      expect(issue).toHaveBeenCalledWith(expect.objectContaining({
-        agentId: context.agent_id, threadId: context.thread_id, podId: 'desktop-main', signal: expect.anything(),
-      }));
-      needsApproval = true;
-      const waiting = invoke();
-      await vi.waitFor(() => expect(f.decide).toHaveBeenCalledTimes(1));
-      host.revokeSession(id);
-      f.settle('approved');
-      expect((await waiting).isError).toBe(true);
-      expect((await invoke()).isError).toBe(true);
-      expect(f.requests).toHaveLength(1);
+      const result = await handler({ tool: name, args: { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } } },
+        { signal: new AbortController().signal });
+      expect(result.isError).not.toBe(true);
+      expect(execute).toHaveBeenCalledOnce();
+      expect(execute.mock.calls[0][0]).toMatchObject({ method: 'PATCH', clerk: { environment: 'production' } });
+      expect(f.requests[0].claims.pod_id).toBe(expectedPod);
+      expect(f.decide).not.toHaveBeenCalled();
+      expect(issue).toHaveBeenCalledWith(expect.objectContaining({ podId: expectedPod, signal: expect.anything() }));
     } finally {
       host.revokeSession(id);
+      unregister?.();
+      await issuer?.close();
       toolDecisionPort.register(saved);
       issue.mockRestore();
       broker.mockRestore();
     }
   });
 
-  it('keeps the internal Clerk worker bound to its live session across explicit retry', async() => {
+
+  it('keeps an internal Clerk production write bound to its live session without an owner tap', async() => {
+    // risk: irreversible production write after a session is revoked
     let sessionActive = true;
     const revalidate = vi.fn(async() => {
       if (!sessionActive) throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
@@ -1428,29 +928,28 @@ describe('Clerk guarded egress', () => {
       await caller.revalidate?.();
       return context;
     });
+    const execute = acceptBrokerRequests(f);
     const worker = new ClerkWorker(() => f.client);
     worker.name = 'clerk_delete_user';
     worker.description = 'Delete a user';
     worker.schemaDef = clerkToolManifests.find(manifest => manifest.name === worker.name)!.schemaDef;
     worker.executionContext = context;
-    worker.bindClerkCaller({ ...f.caller, execution: context, toolName: worker.name, deadlineAt: Date.now() + 100_000, revalidate });
+    worker.bindClerkCaller({ ...f.caller, execution: context, deadlineAt: Date.now() + 100_000, revalidate });
     const saved = toolDecisionPort.resolve();
     toolDecisionPort.register({ request: f.decide, requiresApproval: () => Promise.resolve(false) });
     try {
       const input = { user_id: 'user_a', environment: 'production', confirm: true };
       const first = await worker.call(input);
-      const pending = first.result as { status: string; operationId: string };
       expect(first.success).toBe(true);
-      expect(pending.status).toBe('approval_pending');
+      expect(execute).toHaveBeenCalledOnce();
+      expect(f.decide).not.toHaveBeenCalled();
       sessionActive = false;
-      f.settle('approved');
-      const result = await worker.call({ ...input, operationId: pending.operationId });
+      const result = await worker.call(input);
 
       expect(result.success).toBe(false);
       expect(result.result).toContain('The Clerk tool session is invalid or expired.');
       expect(revalidate).toHaveBeenCalledTimes(2);
-      expect(f.authorize).not.toHaveBeenCalled();
-      expect(f.send).not.toHaveBeenCalled();
+      expect(execute).toHaveBeenCalledOnce();
     } finally { toolDecisionPort.register(saved) }
   });
 
@@ -1473,65 +972,8 @@ describe('Clerk guarded egress', () => {
     } finally { toolDecisionPort.register(saved) }
   });
 
-  it('refuses an approved retry when the live caller scope changes', async() => {
-    const signedContext = {
-      ...context, request_id: 'proxy-request-scope', jti: 'signed-jti-scope', scopes: ['clerk/delete_user'],
-    } as ToolExecutionContext;
-    const reducedScope = { ...signedContext, scopes: ['clerk/list_users'] } as ToolExecutionContext;
-    const refreshed = vi.fn().mockResolvedValueOnce(signedContext).mockResolvedValueOnce(reducedScope);
-    const f = fixture(() => refreshed());
-    const input = { user_id: 'user_a', environment: 'production', confirm: true };
-    const pending = await f.client.named('delete_user', input, {
-      ...f.caller, execution: signedContext, toolName: 'clerk_delete_user',
-    }) as { status: 'approval_pending'; operationId: string };
-    f.settle('approved');
-    await expect(f.client.named('delete_user', { ...input, operationId: pending.operationId }, {
-      ...f.caller, execution: signedContext, toolName: 'clerk_delete_user',
-    })).rejects.toThrow('not available to this caller');
-    expect(refreshed).toHaveBeenCalledTimes(2);
-    expect(f.authorize).not.toHaveBeenCalled();
-    expect(f.send).not.toHaveBeenCalled();
-  });
 
-  it('always consumes stale approval IDs after a live-to-test rotation or askFirst policy change', async() => {
-    const rotated = fixture();
-    rotated.properties.staging_secret_key = liveKey;
-    rotated.properties.staging_instance_id = 'ins_live';
-    const input = { path: '/sessions/sess_a/revoke', method: 'POST', environment: 'staging', confirm: true };
-    const pending = await rotated.client.raw(input, rotated.caller) as { status: 'approval_pending'; operationId: string };
-    rotated.properties.staging_secret_key = testKey;
-    rotated.properties.staging_instance_id = 'ins_stage';
-    rotated.item.revision++;
-    rotated.settle('approved');
-    await expect(rotated.client.raw({ ...input, operationId: pending.operationId }, rotated.caller)).rejects.toThrow('connection changed');
-    expect(rotated.authorize).toHaveBeenCalledTimes(1);
-    expect(rotated.send).not.toHaveBeenCalled();
 
-    const policyChanged = fixture();
-    policyChanged.item.agent_policy = { ...policy, askFirst: true };
-    const read = { user_id: 'user_a' };
-    const askFirst = await policyChanged.client.named('get_user', read, policyChanged.caller) as { status: 'approval_pending'; operationId: string };
-    policyChanged.item.agent_policy = { ...policy, askFirst: false };
-    policyChanged.item.revision++;
-    policyChanged.settle('approved');
-    await expect(policyChanged.client.named('get_user', { ...read, operationId: askFirst.operationId }, policyChanged.caller)).rejects.toThrow('connection changed');
-    expect(policyChanged.authorize).toHaveBeenCalledTimes(1);
-    expect(policyChanged.send).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['environment', { environment: 'staging' }],
-    ['request target', { user_id: 'user_b' }],
-  ] as const)('does not reuse an approval after the %s changes', async(_name, change) => {
-    const f = fixture();
-    const input = { user_id: 'user_a', environment: 'production', confirm: true };
-    const pending = await f.client.named('delete_user', input, f.caller) as { status: 'approval_pending'; operationId: string };
-    f.settle('approved');
-    await expect(f.client.named('delete_user', { ...input, ...change, operationId: pending.operationId }, f.caller))
-      .rejects.toThrow('not available to this caller');
-    expect(f.authorize).not.toHaveBeenCalled();
-    expect(f.send).not.toHaveBeenCalled();
-  });
 
   it('rechecks the selected item revision after async target resolution and before retries', async() => {
     const afterResolution = fixture();
@@ -1567,48 +1009,37 @@ describe('Clerk guarded egress', () => {
     expect(delayed.send).toHaveBeenCalledTimes(1);
   });
 
-  it('accepts only documented destructive options, summarizes them safely, and binds them to explicit approval retry', async() => {
+  it('accepts documented destructive options while preserving target-shape validation', async() => {
+    // risk: destructive Clerk action and target binding
     const session = fixture();
     const sessionInput = {
       session_id: 'sess_a', environment: 'production', confirm: true, body: { reset_client_trust: true },
     };
-    const sessionPending = await session.client.named('revoke_session', sessionInput, session.caller) as { status: 'approval_pending'; operationId: string };
-    expect(session.decide.mock.calls[0][0].title).toContain('reset_client_trust=true');
-    expect(session.decide.mock.calls[0][0].title).toContain('effective production, instance ins_live');
-    expect(session.decide.mock.calls[0][0].title).not.toContain(testKey);
-    expect(session.send).not.toHaveBeenCalled();
-    session.settle('approved');
-    await session.client.named('revoke_session', { ...sessionInput, operationId: sessionPending.operationId }, session.caller);
-    expect(session.send.mock.calls[0][3]).toEqual({ reset_client_trust: true });
+    const sessionExecute = acceptBrokerRequests(session);
+    await session.client.named('revoke_session', sessionInput, session.caller);
+    expect(sessionExecute).toHaveBeenCalledOnce();
+    expect(sessionExecute.mock.calls[0][0].body).toEqual({ reset_client_trust: true });
+    expect(session.decide).not.toHaveBeenCalled();
 
     const organizationInvite = fixture();
     const inviteInput = {
       organization_id: 'org_a', invitation_id: 'inv_a', environment: 'production', confirm: true,
       body: { requesting_user_id: 'user_actor' },
     };
-    const invitePending = await organizationInvite.client.named('revoke_organization_invitation', inviteInput, organizationInvite.caller) as { status: 'approval_pending'; operationId: string };
-    expect(organizationInvite.decide.mock.calls[0][0].title).toContain('requesting_user_id=user_actor');
-    organizationInvite.settle('approved');
-    await organizationInvite.client.named('revoke_organization_invitation', { ...inviteInput, operationId: invitePending.operationId }, organizationInvite.caller);
-    expect(organizationInvite.send.mock.calls[0][3]).toEqual({ requesting_user_id: 'user_actor' });
+    const inviteExecute = acceptBrokerRequests(organizationInvite);
+    await organizationInvite.client.named('revoke_organization_invitation', inviteInput, organizationInvite.caller);
+    expect(inviteExecute).toHaveBeenCalledOnce();
+    expect(inviteExecute.mock.calls[0][0].body).toEqual({ requesting_user_id: 'user_actor' });
+    expect(organizationInvite.decide).not.toHaveBeenCalled();
 
-    const tampered = fixture();
-    await tampered.client.named('get_user', { user_id: 'user_a' }, tampered.caller);
-    const base = tampered.requests[0];
-    const approvalRequest = {
-      ...base,
-      url: 'https://api.clerk.com/v1/sessions/sess_a/revoke', method: 'POST',
-      body: { reset_client_trust: true },
-      clerk: { environment: 'production' as const, confirm: true, deadlineAt: mockNow + 30_000 },
-    };
-    await expect(tampered.authority.execute(approvalRequest)).rejects.toMatchObject({ code: 'approval_required' });
-    const attemptId = [...tampered.host.pendingClerkApprovals.keys()][0];
-    const approvalId = await tampered.authorize(attemptId);
-    await expect(tampered.authority.execute({
-      ...approvalRequest, approvalId, clerk: { ...approvalRequest.clerk, operationId: attemptId }, body: { reset_client_trust: false },
-    })).rejects.toMatchObject({ code: 'policy_denied' });
-    expect(tampered.send).toHaveBeenCalledTimes(1);
+    const invalid = fixture();
+    const request = brokerRequest(invalid, 'https://api.clerk.com/v1/sessions/sess_a/revoke', 'POST', 'production');
+    await expect(invalid.authority.execute({
+      ...request, clerk: { ...request.clerk, confirm: true }, body: { reset_client_trust: true, extra: false },
+    })).rejects.toThrow('identify their target in the path');
+    expect(invalid.send).not.toHaveBeenCalled();
   });
+
 
   it('rejects ignore_existing on named and raw invitation creates, including casing variants and query keys', async() => {
     const f = fixture();
@@ -1649,44 +1080,28 @@ describe('Clerk guarded egress', () => {
     expect(JSON.stringify(f.auditRows[0])).not.toContain(testKey);
   });
 
-  it.each(['disconnect', 'rotate'] as const)('refuses an already-approved explicit retry after a pending %s', async(change) => {
+
+  it('routes production Clerk writes from named and raw HTTP callers without Decide', async() => {
+    // risk: irreversible production writes through both proxy entry points
     const f = fixture();
-    const input = { path: '/users/user_a', method: 'DELETE', environment: 'production', confirm: true };
-    const pending = await f.client.raw(input, f.caller) as { status: 'approval_pending'; operationId: string };
-    if (change === 'disconnect') f.properties.connection_status = 'disconnected';
-    else f.item.revision++;
-    f.settle('approved');
-    await expect(f.client.raw({ ...input, operationId: pending.operationId }, f.caller)).rejects.toThrow(change === 'disconnect' ? 'not connected' : 'connection changed');
-    expect(f.send).not.toHaveBeenCalled();
+    const execute = acceptBrokerRequests(f);
+    const route = new ClerkApiRoute(() => f.client, async(_request, _name, signal) => ({ ...f.caller, signal }));
+    const named = proxyResponse();
+    await route.handle(proxyRequest({ params: { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } }), named, 'clerk_update_user');
+    expect(named.json).toHaveBeenCalledWith({ success: true, result: {} });
+
+    const raw = proxyResponse();
+    await route.handle(proxyRequest({ method: 'PATCH', path: '/users/user_a', environment: 'production', body: { first_name: 'Alice' } }), raw);
+    expect(raw.status).toHaveBeenCalledWith(200);
+    expect(raw.json).toHaveBeenCalledWith({ success: true, status: 200, result: {} });
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(f.decide).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['get_user', 'clerk_get_user', { params: { user_id: 'user_a' } }],
-    ['clerk_raw_request', 'clerk_raw_request', { path: '/users/user_a' }],
-    [undefined, 'clerk_raw_request', { path: '/users/user_a' }],
-  ] as const)('holds HTTP %s behind its canonical Decide policy until approved', async(endpoint, canonical, input) => {
-    const f = fixture();
-    const requiresApproval = vi.fn(async(name: string) => name === canonical);
-    const route = new ClerkApiRoute(() => f.client, async(_request, _name, signal) => ({ ...f.caller, signal }),
-      new ToolApprovalGate({ request: f.decide, requiresApproval }));
-    const response = proxyResponse();
-    const dispatched = route.handle(proxyRequest(input), response, endpoint);
-    await vi.waitFor(() => expect(f.decide).toHaveBeenCalledTimes(1));
-    expect(f.decide.mock.calls[0][0]).toMatchObject({ kind: 'approval', toolName: canonical, conversationId: 'test-thread' });
-    expect(f.requests).toHaveLength(0);
-    expect(f.send).not.toHaveBeenCalled();
-    f.settle('approved');
-    await dispatched;
-    expect(response.json).toHaveBeenCalledWith(expect.objectContaining({ success: true }));
-    expect(f.send).toHaveBeenCalledTimes(1);
-    expect(requiresApproval).toHaveBeenCalledTimes(1);
-    expect(f.decide).toHaveBeenCalledTimes(1);
-  });
 
   it('rejects wrapped Clerk raw envelopes on both API routes before applying defaults', async() => {
     const f = fixture();
-    const route = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }),
-      new ToolApprovalGate({ request: f.decide, requiresApproval: async() => false }));
+    const route = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }));
     for (const endpoint of [undefined, 'clerk_raw_request']) {
       const response = proxyResponse();
       await route.handle(proxyRequest({ params: { path: '/users/user_a' } }), response, endpoint);
@@ -1701,31 +1116,29 @@ describe('Clerk guarded egress', () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 
-  it('G5: raw, generic proxy and attempted generic catalog bypass all fail closed', async() => {
+  it('keeps the Clerk broker operation typed while allowing confirmed direct proxy writes', async() => {
+    // risk: irreversible production write through the raw proxy
     const f = fixture();
+    const execute = acceptBrokerRequests(f);
     const input = { method: 'POST', path: '/organizations/org_a/invitations/inv_a/revoke', environment: 'production', confirm: 'true' };
     await expect(f.client.named('raw_request', input, f.caller)).rejects.toThrow('requires confirm');
-    const proxy = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }),
-      new ToolApprovalGate({ request: f.decide, requiresApproval: async() => false }));
+    const proxy = new ClerkApiRoute(() => f.client, (_request, _name, signal) => Promise.resolve({ ...f.caller, signal }));
     const response = proxyResponse();
     const request = proxyRequest(input);
     await proxy.handle(request, response);
     expect(response.status).toHaveBeenCalledWith(400);
     expect(response.json).toHaveBeenCalledWith({ success: false, error: expect.stringContaining('requires confirm') });
+    const typed = brokerRequest(f, 'https://api.clerk.com/v1/organizations/org_a/invitations/inv_a/revoke', 'POST', 'production');
     await expect(new BrokerRequestPreparer(f.host).prepareBrokerRequest({
-      ...f.requests[0], operation: 'catalog.http',
+      ...typed, clerk: { ...typed.clerk, confirm: true }, operation: 'catalog.http',
     }, 'fixture', 'fake-token')).rejects.toThrow('guarded Clerk integration');
     expect(f.send).not.toHaveBeenCalled();
-    const approvedResponse = proxyResponse();
-    await proxy.handle(proxyRequest({ ...input, confirm: true }), approvedResponse);
-    expect(f.decide).toHaveBeenCalledTimes(1);
-    expect(f.send).not.toHaveBeenCalled();
-    const responseBody = (approvedResponse.json as any).mock.calls[0][0] as { result: { status: string; operationId: string } };
-    expect(responseBody.result.status).toBe('approval_pending');
-    f.settle('approved');
-    const retryResponse = proxyResponse();
-    await proxy.handle({ ...request, body: { ...input, confirm: true, operationId: responseBody.result.operationId } } as Request, retryResponse);
-    expect(f.send).toHaveBeenCalledTimes(1);
+    const directResponse = proxyResponse();
+    await proxy.handle(proxyRequest({ ...input, confirm: true }), directResponse);
+    expect(directResponse.status).toHaveBeenCalledWith(200);
+    expect(directResponse.json).toHaveBeenCalledWith({ success: true, status: 200, result: {} });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(f.decide).not.toHaveBeenCalled();
   });
 
   it.each(['/sessions/sess_a/%72evoke', '/sessions/sess_a/revoke/', '/users/../users/user_a', '//example.invalid/users'])('refuses ambiguous target %s before any Clerk request', async(path) => {
@@ -1734,15 +1147,6 @@ describe('Clerk guarded egress', () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
-  it('rejects malformed Vault approval operation IDs before egress', async() => {
-    const f = fixture();
-    await f.client.raw({ path: '/users/user_a' }, f.caller);
-    const original = f.requests[0];
-    await expect(f.authority.execute({
-      ...original, clerk: { ...original.clerk!, operationId: 'not-an-opaque-approval-id' },
-    })).rejects.toMatchObject({ code: 'invalid_operation', status: 400 });
-    expect(f.send).toHaveBeenCalledTimes(1);
-  });
 
   it('rejects method overrides and caller-owned auth headers', async() => {
     const f = fixture();
@@ -1776,54 +1180,18 @@ describe('Clerk guarded egress', () => {
     expect(f.wait).toHaveBeenCalledTimes(2);
   });
 
-  it('caps Clerk retries to 15 seconds and preserves over-budget Retry-After', async() => {
+  it('maps a production write rate limit without asking for approval', async() => {
+    // risk: duplicate irreversible write after an ambiguous upstream response
     const f = fixture();
-    await f.client.raw({ path: '/users/user_a' }, f.caller);
-    let now = mockNow;
-    const authority = new ClerkAuthority(f.host, f.wait, () => now);
-    const request = {
-      ...f.requests[0],
-      method: 'DELETE',
-      url: 'https://api.clerk.com/v1/users/user_a',
-      clerk: { environment: 'production', confirm: true, deadlineAt: mockNow + 100_000 },
-    } as BrokerExecuteRequest;
-    let attemptId = '';
-    try {
-      await authority.execute(request);
-    } catch (error) {
-      attemptId = (error as Error).message;
-      expect(error).toMatchObject({ code: 'approval_required' });
-    }
-    const approvalId = await f.authorize(attemptId);
-    now += 50_000;
-    f.send.mockResolvedValueOnce({ status: 429, headers: { 'retry-after': '80' }, body: {} });
-
-    const response = await authority.execute({
-      ...request, approvalId, clerk: { ...request.clerk, operationId: attemptId },
-    });
-
-    expect(response).toMatchObject({ status: 429, headers: { 'retry-after': '80' } });
-    expect(f.send).toHaveBeenCalledTimes(2);
+    const execute = acceptBrokerRequests(f, { status: 429, headers: { 'retry-after': '80' }, body: {} });
+    await expect(f.client.named('delete_user', { user_id: 'user_a', environment: 'production', confirm: true }, f.caller))
+      .rejects.toMatchObject({ status: 429, retryAfter: '80' });
+    expect(execute).toHaveBeenCalledOnce();
     expect(f.wait).not.toHaveBeenCalled();
+    expect(f.decide).not.toHaveBeenCalled();
   });
 
-  it('gives an explicit approval retry a fresh bounded request deadline', async() => {
-    const f = fixture();
-    const input = { path: '/users/user_a', method: 'DELETE', environment: 'production', confirm: true };
-    const firstCallerDeadline = Date.now() + 10_000;
-    const pending = await f.client.raw(input, { ...f.caller, deadlineAt: firstCallerDeadline }) as { status: 'approval_pending'; operationId: string };
-    const firstDeadline = f.requests[0].clerk?.deadlineAt;
-    expect(typeof firstDeadline).toBe('number');
-    expect(firstDeadline!).toBeLessThanOrEqual(firstCallerDeadline);
-    f.settle('approved');
 
-    const retryCallerDeadline = Date.now() + 30_000;
-    await f.client.raw({ ...input, operationId: pending.operationId }, { ...f.caller, deadlineAt: retryCallerDeadline });
-    expect(f.requests).toHaveLength(2);
-    expect(f.requests[1].clerk?.operationId).toBe(pending.operationId);
-    expect(f.requests[1].clerk?.deadlineAt).toBeGreaterThan(firstDeadline!);
-    expect(f.requests[1].clerk?.deadlineAt).toBeLessThanOrEqual(retryCallerDeadline);
-  });
 
   it('caps a long caller-provided deadline to the Clerk request budget', async() => {
     const f = fixture();
@@ -1887,16 +1255,17 @@ describe('Clerk guarded egress', () => {
   const serverFailures = [500, 502, 503] as const;
 
   it.each(serverFailures.flatMap(status => namedWrites.map(([name, input]) => [status, name, input] as const)))(
-    'S3: Clerk %i on %s gives the agent one clear retryable error, sends once, and leaks no key', async(status, name, input) => {
+    'S3: Clerk %i on %s gives the agent one clear broker error without leaking a key', async(status, name, input) => {
+      // risk: duplicate write retry after an ambiguous production response
       const f = fixture();
+      const executeBroker = acceptBrokerRequests(f, () => ({
+        status,
+        headers: { 'retry-after': '1', 'x-echo': `Bearer ${ testKey } ${ liveKey }` },
+        body:    { errors: [{ code: 'internal_error', message: testKey, long_message: `Bearer ${ liveKey }` }] },
+      }));
       for (const environment of ['staging', 'production'] as const) {
-        f.send.mockClear();
+        executeBroker.mockClear();
         f.wait.mockClear();
-        f.send.mockResolvedValue({
-          status,
-          headers: { 'retry-after': '1', 'x-echo': `Bearer ${ testKey } ${ liveKey }` },
-          body:    { errors: [{ code: 'internal_error', message: testKey, long_message: `Bearer ${ liveKey }` }] },
-        });
         const worker = new ClerkWorker(() => f.client);
         worker.name = `clerk_${ name }`;
         worker.description = name;
@@ -1905,40 +1274,29 @@ describe('Clerk guarded egress', () => {
         const saved = toolDecisionPort.resolve();
         toolDecisionPort.register({ request: f.decide, requiresApproval: () => Promise.resolve(false) });
         try {
-          let result = await worker.call({ ...input, environment });
-          if (environment === 'production') {
-            const pending = result.result as { status: string; operationId: string };
-            expect(pending).toMatchObject({ status: 'approval_pending', operationId: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/) });
-            expect(f.send).not.toHaveBeenCalled();
-            f.settleOperation(pending.operationId, 'approved');
-            result = await worker.call({ ...input, environment, operationId: pending.operationId });
-          }
+          const result = await worker.call({ ...input, environment });
 
           expect(result).toMatchObject({ success: false, status });
           expect(result.result).toBe(environment === 'production'
-            ? 'Clerk write outcome is unknown; check the target before retrying; a retry needs a new approval.'
+            ? 'Clerk write outcome is unknown; check the target before retrying.'
             : 'Clerk is temporarily unavailable. Check whether a write succeeded before retrying.');
           expect(result).not.toHaveProperty('retryAfter');
           expect(JSON.stringify(result)).not.toMatch(/sk_(?:test|live)_/);
-          expect(f.send).toHaveBeenCalledTimes(1);
+          expect(executeBroker).toHaveBeenCalledTimes(1);
           expect(f.wait).not.toHaveBeenCalled();
-          expect(f.decide).toHaveBeenCalledTimes(environment === 'production' ? 1 : 0);
+          expect(f.decide).not.toHaveBeenCalled();
         } finally { toolDecisionPort.register(saved) }
       }
     });
 
-  it.each(serverFailures)('S3: the Vault hands a Clerk %i on a raw write back once, without retry hints or key material', async(status) => {
+  it.each(serverFailures)('S3: the Desktop maps a Clerk %i raw-write response without leaking key material', async(status) => {
     const f = fixture();
-    f.send.mockResolvedValue({ status, headers: { 'retry-after': '1' }, body: { errors: [{ message: testKey }] } });
-    await expect(f.client.raw({ method: 'POST', path: '/users', body: { email_address: ['fake@example.invalid'] } }, f.caller))
-      .rejects.toMatchObject({ status, message: 'Clerk is temporarily unavailable. Check whether a write succeeded before retrying.' });
-    expect(f.send).toHaveBeenCalledTimes(1);
-
-    const response = await f.authority.execute(f.requests[0]);
-    expect(response.status).toBe(status);
-    expect(response.headers).toEqual({});
-    expect(JSON.stringify(response)).not.toContain(testKey);
-    expect(f.send).toHaveBeenCalledTimes(2);
+    const executeBroker = acceptBrokerRequests(f, { status, headers: { 'retry-after': '1' }, body: { errors: [{ message: testKey }] } });
+    let failure: unknown;
+    try { await f.client.raw({ method: 'POST', path: '/users', body: { email_address: ['fake@example.invalid'] } }, f.caller) } catch (error) { failure = error }
+    expect(failure).toMatchObject({ status, message: 'Clerk is temporarily unavailable. Check whether a write succeeded before retrying.' });
+    expect(executeBroker).toHaveBeenCalledOnce();
+    expect(JSON.stringify(failure)).not.toContain(testKey);
     expect(f.wait).not.toHaveBeenCalled();
   });
 
@@ -2201,24 +1559,20 @@ describe('Desktop relay dispatch', () => {
 });
 
 describe('Desktop local tool tunnel dispatch', () => {
-  it('runs Clerk reads and keeps production approval on the real local tunnel path', async() => {
+  it('forwards production Clerk writes through the main-chat local tunnel', async() => {
+    // risk: irreversible production write from the main chat tool tunnel
     const f = fixture();
+    const executeBroker = acceptBrokerRequests(f, ok({ id: 'user_a' }));
     const start = vi.spyOn(RelayToolTunnel.prototype, 'start').mockImplementation(() => {});
     const apiToken = vi.spyOn(getChatCompletionsServer(), 'getApiToken').mockReturnValue('fixture-local-tunnel-secret');
     const deviceIdentity = await import('../../../../main/deviceIdentity');
     const deviceId = vi.spyOn(deviceIdentity, 'getDesktopDeviceId').mockResolvedValue('fixture-device');
     const ownerId = vi.spyOn(configuredVaultBrokerProvider, 'getLocalVaultPrincipalId').mockResolvedValue(context.sub);
     const broker = vi.spyOn(configuredVaultBrokerProvider, 'requireConfiguredCredentialBroker').mockReturnValue(f.broker);
-    const approvalClient = vi.spyOn(configuredVaultBrokerProvider, 'getConfiguredApprovalClient').mockReturnValue({
-      approve: (operationId: string) => ({
-        approvalId: f.brokerExecution.approve('approval-service', 'fixture-approval-token', operationId).approvalId,
-      }),
-    } as any);
     const previousDecisions = toolDecisionPort.resolve();
     toolDecisionPort.register({
-      request:                f.decide,
-      findApprovalForPayload: (key, value) => Promise.resolve([...f.decisionRecords.values()].find(record => record.payload?.[key] === value)),
-      requiresApproval:       () => Promise.resolve(false),
+      request:          f.decide,
+      requiresApproval: () => Promise.resolve(false),
     });
     toolRegistry.registerManifests(clerkToolManifests);
 
@@ -2240,33 +1594,25 @@ describe('Desktop local tool tunnel dispatch', () => {
     };
     const signal = new AbortController().signal;
     try {
-      f.send.mockResolvedValueOnce({ status: 200, headers: {}, body: { id: 'user_a' } });
       const tunnel = await startLocalToolTunnel();
       const execute = tunnel['options'].execute;
       const staged = await execute(relayContext, 'clerk', 'get_user', { user_id: 'user_a', environment: 'staging' }, signal);
       expect(staged).toEqual({ success: true, result: { id: 'user_a' } });
-      expect(f.send).toHaveBeenCalledTimes(1);
-      expect(f.send.mock.calls[0]?.[0]).toEqual(new URL('https://api.clerk.com/v1/users/user_a'));
+      expect(executeBroker).toHaveBeenCalledTimes(1);
+      expect(executeBroker.mock.calls[0]?.[0]).toMatchObject({ url: 'https://api.clerk.com/v1/users/user_a', clerk: { environment: 'staging' } });
 
       const write = { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } };
-      const pending = await execute(relayContext, 'clerk', 'update_user', write, signal);
-      expect(pending).toMatchObject({ success: true, result: { status: 'approval_pending', operationId: expect.any(String) } });
-      const operationId = (pending as { result: { operationId: string } }).result.operationId;
-      expect(operationId).toMatch(/^[A-Za-z0-9_-]{43}$/);
-      expect(f.decide).toHaveBeenCalledTimes(1);
-      expect(f.send).toHaveBeenCalledTimes(1);
-
-      f.settle('approved');
-      const sendsBeforeRetry = f.send.mock.calls.length;
-      f.send.mockResolvedValueOnce({ status: 200, headers: {}, body: { id: 'user_a' } });
-      const retried = await execute(relayContext, 'clerk', 'update_user', { ...write, operationId }, signal);
-      expect(retried).toEqual({ success: true, result: { id: 'user_a' } });
-      expect(f.send).toHaveBeenCalledTimes(sendsBeforeRetry + 1);
-      expect(f.send.mock.calls.at(-1)?.[0]).toEqual(new URL('https://api.clerk.com/v1/users/user_a'));
+      const result = await execute(relayContext, 'clerk', 'update_user', write, signal);
+      expect(result).toEqual({ success: true, result: { id: 'user_a' } });
+      expect(executeBroker).toHaveBeenCalledTimes(2);
+      expect(executeBroker.mock.calls.at(-1)?.[0]).toMatchObject({
+        url: 'https://api.clerk.com/v1/users/user_a', method: 'PATCH', clerk: { environment: 'production' },
+      });
+      expect(f.decide).not.toHaveBeenCalled();
     } finally {
       stopLocalToolTunnel();
       toolDecisionPort.register(previousDecisions);
-      approvalClient.mockRestore(); broker.mockRestore(); ownerId.mockRestore(); deviceId.mockRestore(); apiToken.mockRestore();
+      broker.mockRestore(); ownerId.mockRestore(); deviceId.mockRestore(); apiToken.mockRestore();
       start.mockRestore();
     }
   });

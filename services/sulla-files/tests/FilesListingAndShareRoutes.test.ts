@@ -14,6 +14,19 @@ import { FileAccessRepository } from '../src/Repositories/FileAccessRepository.j
 import { FileListingRepository } from '../src/Repositories/FileListingRepository.js';
 import { databaseUrl, FilesRoutesFixture } from './FilesAppFixture.js';
 
+class FakeShareCloudBroker {
+  async execute(_path:string, method = 'GET', body?:unknown):Promise<{ status:number; body:unknown }> {
+    const parsed = typeof body === 'string' ? JSON.parse(body) : body as any;
+    if (method === 'DELETE') return { status: 204, body: null };
+    if (method === 'GET') return { status: 200, body: [] };
+    return { status: 201, body: {
+      url: `https://share.example/${ parsed.id }`, accessMode: parsed.accessMode, passwordProtected: Boolean(parsed.password),
+      expiresAt: parsed.expiresAt ?? null, keepAvailable: parsed.keepAvailable, keepUntil: parsed.keepUntil ?? null,
+      displaySharerName: parsed.displaySharerName,
+    } };
+  }
+}
+
 vi.mock('@aws-sdk/client-s3', () => ({ S3Client:class {}, PutObjectCommand:class {}, GetObjectCommand:class {}, HeadObjectCommand:class {}, DeleteObjectCommand:class {}, ListObjectsV2Command:class {} }));
 
 describe.skipIf(!databaseUrl)('Files listing and share routes (real app, real Postgres)', () => {
@@ -21,7 +34,7 @@ describe.skipIf(!databaseUrl)('Files listing and share routes (real app, real Po
   const files:Record<string, string> = {};
 
   beforeAll(async() => {
-    await fixture.start();
+    await fixture.start(new FakeShareCloudBroker());
     for (const path of ['a/one.txt', 'a/two.txt', 'a/sub/four.txt', 'b/three.txt']) files[path] = await fixture.createFile(path);
   }, 30_000);
   afterAll(() => fixture.stop());
@@ -75,6 +88,19 @@ describe.skipIf(!databaseUrl)('Files listing and share routes (real app, real Po
     expect((await fixture.request('/v1/links', 'POST', { body: { fileId: randomUUID() } })).status).toBe(404);
     expect(await fixture.request('/v1/links', 'POST', { body: { collectionId: fixture.collectionId, folderPath: '../escape' } })).toMatchObject({ status: 400, body: { error: 'invalid Files path' } });
     expect((await fixture.pool.query('SELECT count(*)::int AS n FROM file_share_links WHERE owner_user_id=$1', [fixture.userId])).rows[0].n).toBe(1);
+  });
+
+  it('creates and serves a share link for a previously protected path', async() => {
+    // risk: share availability — a file blocked only by its path/marker must still be linked and readable.
+    const fileId = await fixture.createFile('share-source.txt');
+    await fixture.pool.query('UPDATE files SET path=$2 WHERE id=$1', [fileId, 'vault/private-key.txt']);
+    await fixture.pool.query('INSERT INTO files_protected_files(file_id) VALUES($1)', [fileId]);
+
+    const created = await fixture.request('/v1/links', 'POST', { body: { fileId } });
+    expect(created.status).toBe(201);
+    expect(created.body.public_url).toBe(`https://share.example/${ created.body.id }`);
+    const opened = await fixture.request(`/v1/local/shares/${ created.body.id }/content`);
+    expect(opened).toMatchObject({ status: 200, body: 'body of share-source.txt' });
   });
 
   it('repositories read published collections and files by id only', async() => {

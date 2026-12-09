@@ -6,12 +6,8 @@
 import type { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 
 /**
- * Which Sulla tools a session-bound CLI call may run.
- *
- * A graph agent's `allowedToolNames` lists its native tool surface. `exec` in
- * that list is the agent's bridge to the whole `sulla` CLI catalog, so a
- * session allowed `exec` may run every catalog tool — including interactive
- * ones like ask_user_question. Every agent gets the same full access.
+ * Which Sulla tools a session-bound CLI call may run from its effective
+ * allowlist. Any list containing `exec` grants the full CLI catalog.
  */
 
 export function sessionAllowsTool(

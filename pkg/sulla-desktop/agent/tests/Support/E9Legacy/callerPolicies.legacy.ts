@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { BrokerInjection } from './contracts.js';
+import type { BrokerInjection } from '../../../../../../services/sulla-vault/src/contracts.js';
 
 export interface CallerOperationPolicy {
   integrations: string[];

@@ -17,7 +17,7 @@ const SETTINGS_RETRY_BUDGET_MS = 15_000;
 /** The bounded, retrying Clerk egress the verifier uses; ClerkAuthority supplies it. */
 export interface ClerkVerificationSender {
   sendWithRetry(
-    url: URL, method: string, body: unknown, secret: string, secrets: string[], generation: number, deadlineAt: number,
+    url: URL, method: string, body: unknown, secret: string, generation: number, deadlineAt: number,
   ): Promise<BrokerExecuteResponse>;
 }
 
@@ -75,13 +75,13 @@ export class ClerkSettingsVerifier {
       let instance: BrokerExecuteResponse;
       let domains: BrokerExecuteResponse;
       try {
-        instance = await this.sender.sendWithRetry(new URL('/v1/instance', ORIGIN), 'GET', undefined, secret, [secret], generation, settingsDeadlineAt);
+        instance = await this.sender.sendWithRetry(new URL('/v1/instance', ORIGIN), 'GET', undefined, secret, generation, settingsDeadlineAt);
         if (instance.status === 429) throw this.retryPolicy.rateLimitError(instance.headers['retry-after']);
         if (instance.status === 401 && this.isSavedPair(environment, publishable, secret, previous)) {
           throw new ClerkSavedPairRejectedError(environment);
         }
         if (instance.status !== 200) throw new ClerkVerificationStatus(instance.status);
-        domains = await this.sender.sendWithRetry(new URL('/v1/domains', ORIGIN), 'GET', undefined, secret, [secret], generation, settingsDeadlineAt);
+        domains = await this.sender.sendWithRetry(new URL('/v1/domains', ORIGIN), 'GET', undefined, secret, generation, settingsDeadlineAt);
         if (domains.status === 429) throw this.retryPolicy.rateLimitError(domains.headers['retry-after']);
         if (domains.status === 401 && this.isSavedPair(environment, publishable, secret, previous)) {
           throw new ClerkSavedPairRejectedError(environment);
