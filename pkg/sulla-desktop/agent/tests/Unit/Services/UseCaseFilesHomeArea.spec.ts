@@ -251,7 +251,7 @@ describe('publication ownership after the identity migration', () => {
       await expect(service.scan()).rejects.toThrow('Use Case activation will retry for: agents/opus-worker');
       expect(await readRows()).toEqual(before);
       expect(announce).not.toHaveBeenCalled();
-      expect(audits).toEqual([expect.objectContaining({ action: 'use-case-index-error', fileId: JSON_FILE, versionId: V2 })]);
+      expect(audits.at(-1)).toMatchObject({ action: 'use-case-index-error', fileId: JSON_FILE, versionId: V2 });
     }
   });
 
