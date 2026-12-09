@@ -125,6 +125,10 @@ class GatedSyntheticUpstreamResponse extends Readable {
     this.push(Buffer.from('second'));
     this.push(null);
   }
+
+  fail(error: Error): void {
+    this.destroy(error);
+  }
 }
 
 class SyntheticUpstreamRequest extends Writable {
@@ -337,6 +341,42 @@ describe('broker streaming and memory admission', () => {
     expect((await completed).toString()).toBe('firstsecond');
   });
 
+  it('rejects the broker call when the upstream stream fails after its first chunk', async() => {
+    // risk: availability — a failed live response must reject immediately instead of leaving the broker call pending.
+    const upstreamResponse = new GatedSyntheticUpstreamResponse();
+    const upstreamFactory = new SyntheticUpstreamRequestFactory(() => undefined, () => upstreamResponse);
+    const target = Object.assign(new URL('https://synthetic.example/stream'), {
+      pinnedAddress: '203.0.113.12', pinnedFamily: 4 as const,
+    });
+    const host = {
+      generation: 4,
+      inFlight: new Set(),
+      requireGeneration: () => undefined,
+      brokerRedirectPolicy: { allowsGitHubLogRedirect: () => false },
+    } as unknown as LocalAuthorityHost;
+    const upstream = new UpstreamHttpClient(host, undefined, undefined, upstreamFactory);
+    const prepared = {
+      target, headers: { accept: 'text/event-stream' }, body: undefined, generation: 4, maxRequestBytes: 1024 * 1024,
+    } as PreparedBrokerRequest;
+    const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    let firstChunkArrived!: () => void;
+    const firstChunk = new Promise<void>(resolve => { firstChunkArrived = resolve });
+    const sink: BrokerStreamSink = {
+      start: () => undefined,
+      write: () => { firstChunkArrived(); return true; },
+      onceDrain: () => () => undefined,
+      end: () => undefined,
+      destroy: () => undefined,
+      onAbort: () => undefined,
+    };
+
+    const call = sender.sendStream(prepared, streamMetadata(), sink);
+    await firstChunk;
+    upstreamResponse.fail(new Error('synthetic upstream response failure'));
+
+    await expect(call).rejects.toBeInstanceOf(Error);
+  });
+
   it('streams an SSE response past the former 25 MiB response limit without rewriting token-like text', async() => {
     // risk: response integrity — long SSE bodies and token-like payloads must pass without a response-size guard.
     const marker = Buffer.from('data: synthetic-token-like-value\n\n');
@@ -416,6 +456,7 @@ describe('broker streaming and memory admission', () => {
       maxRequestBytes: 1024 * 1024,
     } as PreparedBrokerRequest;
     const sender = new BrokerStreamSender({ ...host, parts: { upstream } } as LocalAuthorityHost);
+    let brokerCall: Promise<void> | undefined;
     const authority = {
       requireBrokerIdentity: () => undefined,
       executeStream: async(
@@ -426,7 +467,10 @@ describe('broker streaming and memory admission', () => {
         timeline: Parameters<LocalVaultAuthority['executeStream']>[4],
         requestBody: IncomingMessage,
         signal?: AbortSignal,
-      ) => sender.sendStream(prepared, input, sink, timeline, requestBody, signal),
+      ) => {
+        brokerCall = sender.sendStream(prepared, input, sink, timeline, requestBody, signal);
+        return brokerCall;
+      },
     } as unknown as LocalVaultAuthority;
     const { app, calls } = vaultApp({ admission: new AdmissionController({ budgetBytes: 64 * 1024 * 1024, rssBytes: () => 0 }) });
     new BrokerExecutionRoutes(authority, new VaultRequestInput({} as VaultConfig), calls).register(app);
@@ -460,6 +504,10 @@ describe('broker streaming and memory admission', () => {
     if (!upstreamResponse.destroyed) await new Promise<void>(resolve => upstreamResponse.once('close', () => resolve()));
     expect(upstreamRequest.destroyed).toBe(true);
     expect(upstreamResponse.destroyed).toBe(true);
+    const settledCall = brokerCall;
+    expect(settledCall).toBeDefined();
+    if (!settledCall) throw new Error('Broker stream call was not captured');
+    await expect(settledCall).rejects.toMatchObject({ status: 499 });
   });
 
   it('rejects a new call at the budget, then admits again after the held call finishes', async() => {

@@ -11,7 +11,6 @@ import type { RelaySession, VaultRelayEvent, VaultRelayOperation } from './Relay
 
 export abstract class BaseRelaySession implements RelaySession {
   readonly expiresAt = Date.now() + SESSION_TTL_MS;
-  protected readonly sensitiveValues = new Set<string>();
   protected readonly output: RelayEventQueue;
   protected socket:          WebSocket | null = null;
   protected closed = false;
@@ -27,8 +26,7 @@ export abstract class BaseRelaySession implements RelaySession {
     protected readonly authoritySignal: AbortSignal,
     maxEventBytes = MAX_EVENT_BYTES,
   ) {
-    this.sensitiveValues.add(credential);
-    this.output = new RelayEventQueue(() => this.sensitiveValues, maxEventBytes);
+    this.output = new RelayEventQueue(maxEventBytes);
     this.expiryTimer = setTimeout(() => this.close('expired'), SESSION_TTL_MS);
     this.expiryTimer.unref?.();
     if (authoritySignal.aborted) {
@@ -54,7 +52,6 @@ export abstract class BaseRelaySession implements RelaySession {
     this.socket = null;
     this.credential = '';
     this.output.end(this.drainOnClose);
-    this.sensitiveValues.clear();
   }
 
   protected connect(url: string): WebSocket {

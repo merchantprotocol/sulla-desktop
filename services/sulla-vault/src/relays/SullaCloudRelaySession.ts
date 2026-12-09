@@ -16,7 +16,7 @@ import type { SullaCloudSocketFactory } from './RelayContracts.js';
 
 /**
  * Single upstream socket to the Sulla Cloud mobile relay. Text frames pass
- * through verbatim as `sulla-cloud.frame` events (credential redacted); there
+ * through verbatim as `sulla-cloud.frame` events; there
  * is no in-vault reconnect: an upstream close ends the stream so Desktop opens
  * a new session, which re-runs the vault-side token refresh.
  */
