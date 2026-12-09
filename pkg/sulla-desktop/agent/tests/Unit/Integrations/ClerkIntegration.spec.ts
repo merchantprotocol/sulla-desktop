@@ -486,17 +486,6 @@ describe('Clerk guarded egress', () => {
     expect(agentMetadata).toHaveBeenCalledWith(context, 'clerk', 'default', undefined);
   });
 
-  it.each([
-    ['host-local', { sub: context.sub, agent_id: 'blocked-agent', pod_id: 'vm-pod' }],
-    ['forwarded', { sub: context.sub, agent_id: 'blocked-agent', pod_id: 'container-pod', thread_id: 'thread-a', job_id: 'job-a' }],
-  ] as const)('E-A6: refuses Clerk metadata for a disallowed %s caller', async(_mode, claims) => {
-    const f = integrationAccountFixture([]);
-    f.item.agent_policy = { ...policy, agents: ['allowed-agent'] } as any;
-
-    await expect((f.service as any).integrationMetadataForAgent('broker', 'fixture-token', { ...claims, credential_scope: context.credential_scope }, 'clerk', 'default'))
-      .rejects.toMatchObject({ code: 'clerk_agent_not_allowed', status: 403 });
-  });
-
   it('E-A6: an allowed caller receives the same safe Clerk metadata as the trusted settings read', async() => {
     const f = integrationAccountFixture([]);
     const claims = { sub: context.sub, agent_id: 'test-agent', pod_id: 'test-pod', credential_scope: context.credential_scope };

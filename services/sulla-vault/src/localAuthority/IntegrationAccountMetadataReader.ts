@@ -79,14 +79,6 @@ export class IntegrationAccountMetadataReader {
       if (humanOwnedWebsite && item.integration_ref.startsWith('website/')) {
         return this.projectHumanLogin(item, plaintext, requestingAgentId ?? '', activeAccountId);
       }
-      const agentPolicy = item.agent_policy ?? plaintext.agentPolicy;
-      if (integrationId === 'clerk' && requestingAgentId && Array.isArray(agentPolicy?.agents) &&
-          agentPolicy.agents.length > 0 && !agentPolicy.agents.includes(requestingAgentId)) {
-        throw new LocalVaultError(
-          'clerk_agent_not_allowed', 403,
-          `agent ${ requestingAgentId } is not allowed to use Clerk; SmokeJockey can allow it in Settings → Clerk`,
-        );
-      }
       const sourceProperties = plaintext.integration?.properties ?? {};
       const accessLevel = this.accessLevelForItem(item, plaintext);
       const properties = BrokerCredentialFields.safeIntegrationMetadata(
