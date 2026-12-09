@@ -28,13 +28,9 @@ export class ClerkWorker extends BaseTool {
       const signals: AbortSignal[] = [this.approvalSignal, metadata?.options?.abort?.signal].filter(Boolean);
       const result = await this.client().named(this.name.replace(/^clerk_/, ''), input, {
         ...this.clerkCaller,
-        execution:      this.executionContext,
-        conversationId: metadata?.threadId ?? this.clerkCaller?.conversationId,
-        channel:        metadata?.wsChannel ?? this.clerkCaller?.channel,
-        toolName:       this.name,
-        deadlineAt:     this.deadlineAt ?? this.clerkCaller?.deadlineAt,
-        // DecisionService delivers the approval's one chat card; this tool never emits its own.
-        signal:         signals.length ? AbortSignal.any(signals) : undefined,
+        execution:  this.executionContext,
+        deadlineAt: this.deadlineAt ?? this.clerkCaller?.deadlineAt,
+        signal:     signals.length ? AbortSignal.any(signals) : undefined,
       });
       return { successBoolean: true, responseString: JSON.stringify(result ?? null), result };
     } catch (error) {

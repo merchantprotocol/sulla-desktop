@@ -27,8 +27,11 @@ export class ShareRoutes {
     app.post('/v1/local/shares/:id/authorize', async(request, response, next) => { try { response.json(await this.shares.authorize(request.params.id, { password: typeof request.body.password === 'string' ? request.body.password : undefined, wantsDownload: request.body.download === true })) } catch (error) { next(error) } });
     app.post('/v1/links', async(request:RequestWithIdentity, response, next) => {
       try {
-        if (request.body.fileId) await this.access.requireFile(request, String(request.body.fileId), 'view');
-        else await this.access.requirePath(request, String(request.body.collectionId ?? ''), FilesRequestInput.cleanPath(request.body.folderPath, false), 'view');
+        if (request.body.fileId) await this.access.requireShareFile(request, String(request.body.fileId), 'view');
+        else {
+          FilesRequestInput.cleanPath(request.body.folderPath, false);
+          await this.access.requireCollection(request, String(request.body.collectionId ?? ''), 'view');
+        }
         response.status(201).json(await this.shares.create(this.owner(request), request.body));
       } catch (error) { next(error) }
     });

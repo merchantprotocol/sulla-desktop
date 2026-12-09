@@ -5,7 +5,6 @@
 
 export const CLERK_ACCOUNT = 'default';
 export const CLERK_OPERATION = 'clerk.backend';
-export const CLERK_APPROVAL_MS = 10 * 60_000;
 export const CLERK_DEADLINE_MS = 15_000;
 export const CLERK_ENVIRONMENTS = ['staging', 'production'] as const;
 export type ClerkEnvironment = typeof CLERK_ENVIRONMENTS[number];

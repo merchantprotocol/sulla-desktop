@@ -34,6 +34,10 @@ export class DesktopRelayConversationOutbox {
   // Conversations with an in-flight agent run. Keepalive only runs while the
   // mobile peer is online; peer_offline pauses it so we don't spam the DO.
   private readonly activeConversations = new Set<string>();
+  // New mobile turns wait here while a prior run in the same conversation
+  // settles. The relay response remains unacknowledged until the turn can be
+  // accepted, so the mobile outbox can safely retry the same message id.
+  private readonly idleWaiters = new Map<string, Set<() => void>>();
   // Runs are ordered per thread because an aborted graph can emit its final
   // completion after mobile has already submitted the replacement turn.
   // Keeping the ids in graph-event order prevents that stale completion from
@@ -84,6 +88,16 @@ export class DesktopRelayConversationOutbox {
 
   activeRun(conversationId: string): string | undefined {
     return this.activeConversations.has(conversationId) ? this.oldestRun(conversationId) : undefined;
+  }
+
+  /** Resolve when the current mobile run has completed or been cancelled. */
+  waitForIdle(conversationId: string): Promise<void> {
+    if (!this.activeRun(conversationId)) return Promise.resolve();
+    return new Promise(resolve => {
+      const waiters = this.idleWaiters.get(conversationId) ?? new Set<() => void>();
+      waiters.add(resolve);
+      this.idleWaiters.set(conversationId, waiters);
+    });
   }
 
   /** Relay-room send that refuses conversation frames missing their conversationId. */
@@ -140,6 +154,7 @@ export class DesktopRelayConversationOutbox {
   cancelRun(conversationId: string): void {
     this.stopKeepalive(conversationId);
     this.activeConversations.delete(conversationId);
+    this.resolveIdleWaiters(conversationId);
   }
 
   /**
@@ -156,6 +171,7 @@ export class DesktopRelayConversationOutbox {
     this.scopedRuns.delete(conversationId);
     if (runs?.length) runs.shift();
     if (!runs?.length) this.relayRuns.delete(conversationId);
+    this.resolveIdleWaiters(conversationId);
   }
 
   activeConversationIds(): string[] {
@@ -188,6 +204,8 @@ export class DesktopRelayConversationOutbox {
     this.relayRuns.clear();
     this.scopedRuns.clear();
     this.mobilePeerOnline = true;
+    for (const waiters of this.idleWaiters.values()) for (const resolve of waiters) resolve();
+    this.idleWaiters.clear();
   }
 
   private startKeepalive(conversationId: string): void {
@@ -203,5 +221,13 @@ export class DesktopRelayConversationOutbox {
   private stopKeepalive(conversationId: string): void {
     const t = this.keepaliveTimers.get(conversationId);
     if (t) { this.timers.clearInterval(t); this.keepaliveTimers.delete(conversationId); }
+  }
+
+  private resolveIdleWaiters(conversationId: string): void {
+    if (this.activeRun(conversationId)) return;
+    const waiters = this.idleWaiters.get(conversationId);
+    if (!waiters) return;
+    this.idleWaiters.delete(conversationId);
+    for (const resolve of waiters) resolve();
   }
 }

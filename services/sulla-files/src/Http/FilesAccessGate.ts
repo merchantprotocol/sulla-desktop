@@ -73,6 +73,15 @@ export class FilesAccessGate {
     return row;
   };
 
+  /** A live share link is an explicit grant, so sharing checks collection rights without the path policy. */
+  readonly requireShareFile = async(request:RequestWithIdentity, fileId:string, right:Right, queryable:Queryable = this.db):Promise<any> => {
+    this.identity(request);
+    const file = await this.records.file(fileId, queryable);
+    if (!file) throw new HttpError(404, 'file not found');
+    await this.requireCollection(request, file.collection_id, right, false, false, queryable);
+    return file;
+  };
+
   readonly requireFile = async(request:RequestWithIdentity, fileId:string, right:Right, queryable:Queryable = this.db):Promise<any> => {
     const file = await this.fileRow(fileId, queryable);
     await this.requirePath(request, file.collection_id, file.path, right, queryable);

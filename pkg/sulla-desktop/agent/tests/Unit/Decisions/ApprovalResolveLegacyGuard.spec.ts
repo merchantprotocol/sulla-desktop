@@ -8,18 +8,21 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const harness = vi.hoisted(() => ({
   handlers: new Map<string, (...args: any[]) => any>(),
   find: vi.fn(),
+  list: vi.fn(),
   resolve: vi.fn(),
   legacyResolve: vi.fn(),
+  legacyQuestionResolve: vi.fn(),
+  fromWebContents: vi.fn(() => true),
   applierStart: vi.fn(),
   started: [] as string[],
 }));
 
-vi.mock('electron', () => ({ BrowserWindow: { fromWebContents: () => true, getAllWindows: () => [] } }));
-vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { subscribe: vi.fn(() => () => undefined), find: harness.find, resolve: harness.resolve } }));
+vi.mock('electron', () => ({ BrowserWindow: { fromWebContents: harness.fromWebContents, getAllWindows: () => [] } }));
+vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { subscribe: vi.fn(() => () => undefined), find: harness.find, list: harness.list, resolve: harness.resolve } }));
 vi.mock('@pkg/agent/tools/toolRuntime', () => ({ toolRuntime: { start: () => { harness.started.push('outcome listener') } } }));
 vi.mock('@pkg/agent/services/DecisionExpirySweeper', () => ({ DecisionExpirySweeper: class { start() { harness.started.push('expiry sweep') } } }));
 vi.mock('@pkg/agent/tools', () => ({ toolRegistry: { getCategories: () => [], getToolNamesForCategory: () => [], getToolDescription: () => '' } }));
-vi.mock('@pkg/agent/services/ApprovalService', () => ({ ApprovalService: { getInstance: () => ({ resolve: harness.legacyResolve }) } }));
+vi.mock('@pkg/agent/services/ApprovalService', () => ({ ApprovalService: { getInstance: () => ({ resolve: harness.legacyResolve, resolveQuestion: harness.legacyQuestionResolve }) } }));
 vi.mock('@pkg/main/ipcMain', () => ({ getIpcMainProxy: () => ({ handle: (name: string, handler: (...args: any[]) => any) => harness.handlers.set(name, handler) }) }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { error: vi.fn() } } }));
 vi.mock('@pkg/main/FilesPublishDecisionApplier', () => ({ FilesPublishDecisionApplier: class { start() { harness.applierStart(); harness.started.push('files applier') } } }));
@@ -31,9 +34,12 @@ describe('approval:resolve legacy IPC guard', () => {
     harness.handlers.clear();
     harness.started.length = 0;
     vi.clearAllMocks();
+    harness.fromWebContents.mockReturnValue(true);
     harness.find.mockResolvedValue({ id: 'decision-1', kind: 'approval', conversationId: 'child-thread' });
+    harness.list.mockResolvedValue([{ id: 'decision-1', kind: 'question', conversationId: 'child-thread', status: 'pending' }]);
     harness.resolve.mockResolvedValue({ settled: true });
     harness.legacyResolve.mockReturnValue(true);
+    harness.legacyQuestionResolve.mockReturnValue(true);
     initSullaApprovalEvents();
   });
 
@@ -56,6 +62,31 @@ describe('approval:resolve legacy IPC guard', () => {
 
     await expect(harness.handlers.get('approval:resolve')!(event(), { approvalId: 'legacy-id', decision: 'denied' })).resolves.toEqual({ settled: true });
     expect(harness.legacyResolve).toHaveBeenCalledWith('legacy-id', 'denied', undefined);
+  });
+
+  it.each([
+    ['chat tab', 'app://./agent.html?mode=chat'],
+    ['Welcome tab switched to Chat', 'app://./agent.html?mode=chat'],
+    ['Decide tab', 'app://./decide.html'],
+  ])('lists and accepts a waiting-on-you answer from the %s without BrowserWindow identity', async(_surface, url) => {
+    // risk: availability — all built-in tab surfaces must reach the same human decision endpoint even when their WebContents is not a BrowserWindow.
+    harness.fromWebContents.mockReturnValue(false);
+    const mainFrame = { url };
+    const ipcEvent = { sender: { mainFrame }, senderFrame: mainFrame } as any;
+    const response = {
+      id: 'decision-1', conversationId: 'child-thread', action: 'answered',
+      answers: [{ question: 'Where?', selected: ['Staging'] }],
+    };
+
+    await expect(harness.handlers.get('decisions:list')!(ipcEvent)).resolves.toMatchObject([{ id: 'decision-1', status: 'pending' }]);
+    await expect(harness.handlers.get('decisions:resolve')!(ipcEvent, response)).resolves.toEqual({ settled: true });
+    await expect(harness.handlers.get('question:resolve')!(ipcEvent, {
+      questionId: 'legacy-question', answers: [{ question: 'Where?', selected: ['Staging'] }],
+    })).resolves.toEqual({ settled: true });
+
+    expect(harness.resolve).toHaveBeenCalledWith(response, { kind: 'human' });
+    expect(harness.legacyQuestionResolve).toHaveBeenCalledWith('legacy-question', [{ question: 'Where?', selected: ['Staging'] }]);
+    expect(harness.fromWebContents).not.toHaveBeenCalled();
   });
 
   it('subscribes the Files applier and the outcome listener before the first expiry sweep', () => {

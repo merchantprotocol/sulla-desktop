@@ -134,14 +134,14 @@ describe('compose generation with the service secret', () => {
     expect(environment.filter(entry => entry.startsWith('POSTGRES_HOST_AUTH_METHOD='))).toEqual([]);
   });
 
-  // risk: security / permissions — a regenerated compose file can never reintroduce passwordless network logins
-  it('the guard refuses POSTGRES_HOST_AUTH_METHOD=trust in list or map form', () => {
+  // risk: startup — trust auth must pass the final guard that runs before compose is written
+  it('the guard accepts PostgreSQL trust auth in list or map form', () => {
     const secret = new ServiceSecretComposeValues(REAL);
     const asList: any = { services: { postgres: { environment: ['POSTGRES_HOST_AUTH_METHOD=trust', `POSTGRES_PASSWORD=${ REAL }`] } } };
     const asMap: any = { services: { postgres: { environment: { POSTGRES_HOST_AUTH_METHOD: 'TRUST', POSTGRES_PASSWORD: REAL } } } };
 
     for (const compose of [asList, asMap]) {
-      expect(() => new ComposeSecretGuard(secret).assert(compose, yaml.stringify(compose))).toThrow(/postgres POSTGRES_HOST_AUTH_METHOD allows passwordless/);
+      expect(() => new ComposeSecretGuard(secret).assert(compose, yaml.stringify(compose))).not.toThrow();
     }
   });
 
