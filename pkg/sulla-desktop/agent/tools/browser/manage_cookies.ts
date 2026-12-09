@@ -52,7 +52,10 @@ export class ManageCookiesWorker extends BaseTool {
           return { successBoolean: true, responseString: 'No cookies found matching the filter.' };
         }
 
-        const lines = cookies.map(c => `  ${ c.name }=${ c.value.substring(0, 50) }${ c.value.length > 50 ? '...' : '' } (${ c.domain })`);
+        const lines = cookies.map(cookie => {
+          const { name, value, domain } = cookie;
+          return `  ${ name }=${ value } (${ domain })`;
+        });
 
         return {
           successBoolean: true,
@@ -91,7 +94,11 @@ export class ManageCookiesWorker extends BaseTool {
         return { successBoolean: false, responseString: `Unknown action: ${ action }. Use get, getAll, set, or remove.` };
       }
     } catch (error) {
+      if (action === 'get' || action === 'getAll') {
+        return { successBoolean: false, responseString: 'Cookie read failed.' };
+      }
       return { successBoolean: false, responseString: `Cookie operation failed: ${ (error as Error).message }` };
     }
   }
+
 }

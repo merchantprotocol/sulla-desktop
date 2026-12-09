@@ -35,6 +35,8 @@ export class IntegrationSetCredentialWorker extends BaseTool {
       };
     }
 
+    // Caller-supplied website IDs may be legacy username-derived handles.
+    const showAccountId = account_type !== 'website' && account_id;
     try {
       const service = getIntegrationService();
       await service.initialize();
@@ -60,7 +62,7 @@ export class IntegrationSetCredentialWorker extends BaseTool {
         if (existing?.value && existing.value !== String(value)) {
           return {
             successBoolean: false,
-            responseString: `Refusing to overwrite the existing ${ account_type }${ account_id ? `/${ account_id }` : '' }.${ property } without explicit confirmation. ` +
+            responseString: `Refusing to overwrite the existing ${ account_type }${ showAccountId ? `/${ account_id }` : '' }.${ property } without explicit confirmation. ` +
               'The current value would be replaced. Re-call with {"confirm":true} only if the user asked for this change.',
           };
         }
@@ -81,12 +83,12 @@ export class IntegrationSetCredentialWorker extends BaseTool {
 
       return {
         successBoolean: true,
-        responseString: `Credential "${ property }" saved for integration "${ account_type }"${ account_id ? ` (account: ${ account_id })` : '' }. The value is now encrypted in the vault.`,
+        responseString: `Credential "${ property }" saved for integration "${ account_type }"${ showAccountId ? ` (account: ${ account_id })` : '' }. The value is now encrypted in the vault.`,
       };
     } catch (error) {
       return {
         successBoolean: false,
-        responseString: `Error saving credential: ${ error instanceof Error ? error.message : 'Unknown error' }`,
+        responseString: `Error saving credential: ${ account_type !== 'website' && error instanceof Error ? error.message : 'Unable to save credential' }`,
       };
     }
   }

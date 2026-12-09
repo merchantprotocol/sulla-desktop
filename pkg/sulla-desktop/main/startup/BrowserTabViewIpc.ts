@@ -138,8 +138,10 @@ export class BrowserTabViewIpc implements MainProcessIpcStep {
     });
 
     ipc.handle('browser-tab-view:exec-js', async(event: Electron.IpcMainInvokeEvent, tabId: string, code: string) => {
-      assertOwner(event, tabId);
-      return tabViewManager.executeJavaScript(tabId, code);
+      const owner = assertOwner(event, tabId);
+      const result = await tabViewManager.executeJavaScript(tabId, code);
+      if (!tabViewManager.ownsTab(tabId, owner)) return undefined;
+      return result;
     });
   }
 }

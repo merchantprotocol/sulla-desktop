@@ -10,8 +10,7 @@ import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
 import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 import type { GuestBridge } from '@pkg/main/browserTabs/GuestBridge';
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import type { TabOwner } from '@pkg/main/browserTabs/TabRegistry';
+import { TabCaller, type TabOwner } from '@pkg/main/browserTabs/TabCaller';
 
 export class BrowserTabWorker extends BaseTool {
   name = '';
@@ -30,14 +29,14 @@ export class BrowserTabWorker extends BaseTool {
     if (action === 'remove') {
       const removeId = typeof input.assetId === 'string' ? input.assetId.trim() : '';
       if (!removeId) return { successBoolean: false, responseString: 'assetId is required when action is remove.' };
-      const result = await inlineBrowserSessionService.closeForCaller(caller, removeId);
+      const result = await inlineBrowserSessionService.closeForAgent(removeId);
       return { successBoolean: result.closed, responseString: result.response };
     }
 
     if (action === 'needs_human') {
       const reason = typeof input.reason === 'string' ? input.reason : '';
       const assetId = typeof input.assetId === 'string' ? input.assetId.trim() || undefined : undefined;
-      const result = await inlineBrowserSessionService.needsHuman(caller, reason, assetId);
+      const result = await inlineBrowserSessionService.needsHuman(reason, assetId);
       return { successBoolean: result.success, responseString: result.message };
     }
 
@@ -50,7 +49,7 @@ export class BrowserTabWorker extends BaseTool {
 
     try {
       const opened = await inlineBrowserSessionService.openOrNavigate({ caller, assetId, url, title });
-      const result = await resolveBridge(opened.assetId, caller, opened.snapshot.lastAction);
+      const result = await resolveBridge(opened.snapshot.sessionId, caller, opened.snapshot.lastAction);
       if (!isBridgeResolved(result)) return result;
       return await this.readPageState(result.bridge, result.assetId, result.sessionId, title || url, url);
     } catch (error) {
