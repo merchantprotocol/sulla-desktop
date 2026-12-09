@@ -6,9 +6,8 @@
 import { BaseTool, ToolResponse } from '../base';
 
 import { getChromeApi } from '@pkg/main/chromeApi';
-import { tabRegistry, type TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE, type InlineBrowserSessionService } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 
 interface TabWebContents { id: number }
 
@@ -21,9 +20,7 @@ export class MonitorNetworkWorker extends BaseTool {
 
   constructor(
     private readonly chromeProvider: typeof getChromeApi = getChromeApi,
-    private readonly tabs: Pick<TabRegistry, 'list'> = tabRegistry,
-    private readonly webContentsForTab: (assetId: string) => TabWebContents | null = assetId =>
-      BrowserTabViewManager.getInstance().getWebContents(assetId),
+    private readonly sessions: Pick<InlineBrowserSessionService, 'listForCaller' | 'getWebContents'> = inlineBrowserSessionService,
   ) {
     super();
   }
@@ -33,8 +30,8 @@ export class MonitorNetworkWorker extends BaseTool {
       const chrome = this.chromeProvider();
       const caller = TabCaller.fromToolState(this.state);
       const accessibleWebContentsIds = new Set<number>();
-      for (const tab of this.tabs.list(caller)) {
-        const webContents = this.webContentsForTab(tab.assetId);
+      for (const session of await this.sessions.listForCaller(caller)) {
+        const webContents = this.sessions.getWebContents(session.snapshot.sessionId);
         if (webContents) accessibleWebContentsIds.add(webContents.id);
       }
       const action = input.action as string;
@@ -142,7 +139,8 @@ export class MonitorNetworkWorker extends BaseTool {
         return { successBoolean: false, responseString: `Unknown action: ${ action }. Use capture or watch_errors.` };
       }
     } catch (error) {
-      return { successBoolean: false, responseString: `Network monitor failed: ${ (error as Error).message }` };
+      const message = (error as Error).message;
+      return { successBoolean: false, responseString: message === HUMAN_CLOSED_BROWSER_MESSAGE ? message : `Network monitor failed: ${ message }` };
     }
   }
 }

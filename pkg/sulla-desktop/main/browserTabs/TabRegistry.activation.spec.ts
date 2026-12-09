@@ -12,24 +12,33 @@ vi.mock('./GuestBridge', () => ({ GuestBridge: class {} }));
 import { tabRegistry } from './TabRegistry';
 import { TabCaller } from './TabCaller';
 
-describe('owner-scoped explicit activation', () => {
+describe('TabRegistry agent activation boundary', () => {
   beforeEach(() => {
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     ports.send.mockClear();
   });
-  it('delivers the record only to its owning shell before asynchronous mirroring', () => {
-    // risk: route requested before the renderer knows the new tab
-    const owner = { kind: 'graph' as const, sessionId: 'one' };
-    const record = tabRegistry.open({ assetId: 'owned', url: 'https://example.com', owner });
+
+  it('never changes the selected human tab when an agent opens, activates, or closes an agent tab', () => {
+    // risk: an agent operation steals the user's selected browser tab.
+    tabRegistry.open({ assetId: 'human', url: 'https://human.example.test/', origin: 'user' });
+    const caller = new TabCaller('worker-thread', { kind: 'graph', sessionId: 'graph-one' });
+    const agent = tabRegistry.open({ assetId: 'agent', url: 'https://agent.example.test/', origin: 'agent', active: true, caller });
+
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    tabRegistry.requestActivation('agent', caller);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
     expect(ports.send).not.toHaveBeenCalled();
-    tabRegistry.requestActivation('owned', new TabCaller('thread-one', owner));
-    expect(ports.send).toHaveBeenCalledWith('tabs:request-activation', record);
+    expect(tabRegistry.close('agent', caller)).toBe(true);
+    expect(tabRegistry.getActiveAssetId()).toBe('human');
+    expect(agent.origin).toBe('agent');
   });
-  it('refuses another session and an unbound caller', () => {
-    // risk: another graph hijacking an owned tab
-    tabRegistry.open({ assetId: 'owned', url: 'https://example.com', owner: { kind: 'graph', sessionId: 'one' } });
-    expect(() => tabRegistry.requestActivation('owned', new TabCaller('thread-two', { kind: 'graph', sessionId: 'two' }))).toThrow('Browser tab is not available to this caller.');
-    expect(() => tabRegistry.requestActivation('owned', TabCaller.fromToolState(undefined))).toThrow('Browser tab is not available to this caller.');
-    expect(ports.send).not.toHaveBeenCalled();
+
+  it('keeps normal user-tab activation behavior unchanged', () => {
+    // risk: the activation guard accidentally suppresses explicit user-created browser tabs.
+    tabRegistry.open({ assetId: 'user-one', url: 'https://one.example.test/', origin: 'user' });
+    tabRegistry.open({ assetId: 'user-two', url: 'https://two.example.test/', origin: 'user' });
+    expect(tabRegistry.getActiveAssetId()).toBe('user-two');
+    tabRegistry.close('user-two');
+    expect(tabRegistry.getActiveAssetId()).toBe('user-one');
   });
 });

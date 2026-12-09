@@ -20,15 +20,8 @@ const ports = vi.hoisted(() => {
 });
 
 vi.mock('@pkg/main/chromeApi', () => ({ getChromeApi: () => ports.chrome }));
-vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
-  createView: vi.fn(),
-  destroyView: vi.fn(),
-  getWebContents: (assetId: string) => ports.webContentsByAssetId.get(assetId) ?? null,
-}) } }));
 
-import { TabAccessPolicy } from '@pkg/main/browserTabs/TabAccessPolicy';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import { TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
 import { MonitorNetworkWorker } from '../../../tools/browser/monitor_network';
 
 class MonitorNetworkProbe extends MonitorNetworkWorker {
@@ -36,24 +29,22 @@ class MonitorNetworkProbe extends MonitorNetworkWorker {
 }
 
 describe('monitor_network caller-scoped requests', () => {
-  let registry: TabRegistry;
-
   beforeEach(() => {
     ports.webContentsByAssetId.clear();
-    registry = new TabRegistry(new TabAccessPolicy());
-    const callerA = new TabCaller('network-agent-a');
-    const callerB = new TabCaller('network-agent-b');
     ports.webContentsByAssetId.set('network-a-own', { id: 3101 });
     ports.webContentsByAssetId.set('network-b-private', { id: 3102 });
     ports.webContentsByAssetId.set('network-human', { id: 3103 });
-    registry.open({ assetId: 'network-a-own', url: 'https://own.example.test/', origin: 'agent', caller: callerA });
-    registry.open({ assetId: 'network-b-private', url: 'https://foreign.example.test/', origin: 'agent', caller: callerB });
-    registry.open({ assetId: 'network-human', url: 'https://human.example.test/', origin: 'user' });
   });
 
   it('returns the caller\'s requests but drops foreign, human, and non-tab events in both modes', async() => {
     // risk: tenant isolation — a process-wide observer must not disclose URLs from tabs outside this caller's registry view.
-    const worker = new MonitorNetworkProbe(undefined, registry, assetId => ports.webContentsByAssetId.get(assetId) ?? null);
+    const sessions = {
+      listForCaller: async(caller: TabCaller) => caller.threadId === 'network-agent-a'
+        ? [{ snapshot: { sessionId: 'network-a-own' } } as any]
+        : [],
+      getWebContents: (sessionId: string) => ports.webContentsByAssetId.get(sessionId) ?? null,
+    };
+    const worker = new MonitorNetworkProbe(undefined, sessions);
     worker.setState({ metadata: { threadId: 'network-agent-a' } });
 
     const capturePromise = worker.run({ action: 'capture', durationSeconds: 0.01 });

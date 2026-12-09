@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { BaseTool, ToolResponse } from '../base';
@@ -32,23 +32,25 @@ export class SynthesizeTabsWorker extends BaseTool {
 
     try {
       const caller = TabCaller.fromToolState(this.state);
-      const allTabs = tabRegistry.list(caller);
-      if (allTabs.length === 0) {
-        return { successBoolean: false, responseString: 'No browser tabs are available to this caller.' };
+      const allSessions = await inlineBrowserSessionService.listForCaller(caller);
+      const sessions = allSessions.filter(session => session.snapshot.status !== 'closed');
+      if (sessions.length === 0) {
+        return { successBoolean: false, responseString: 'No inline browser sessions are available to this caller.' };
       }
 
-      const targetTabs = requestedIds.length > 0
-        ? allTabs.filter(t => requestedIds.includes(t.assetId))
-        : allTabs.filter(t => !t.isLoading);
+      const targetSessions = requestedIds.length > 0
+        ? sessions.filter(session => requestedIds.includes(session.assetId) || requestedIds.includes(session.snapshot.sessionId))
+        : sessions.filter(session => session.snapshot.status !== 'loading');
 
-      if (targetTabs.length === 0) {
-        const available = allTabs.map(t => `  - ${ t.assetId }`).join('\n');
-        return { successBoolean: false, responseString: `No matching tabs found. Available:\n${ available }` };
+      if (targetSessions.length === 0) {
+        const available = sessions.map(session => `  - ${ session.assetId } (${ session.snapshot.sessionId })`).join('\n');
+        return { successBoolean: false, responseString: `No matching browser sessions found. Available:\n${ available }` };
       }
 
-      const results = await Promise.all(targetTabs.map(async(asset) => {
-        const bridge = tabRegistry.bridge(asset.assetId, caller);
-        if (!bridge) return { assetId: asset.assetId, title: '[unavailable]', url: '[omitted]', content: '' };
+      const results = await Promise.all(targetSessions.map(async(session) => {
+        const bridgeResult = await inlineBrowserSessionService.bridgeForCaller(caller, session.assetId);
+        if ('error' in bridgeResult) return { assetId: session.assetId, title: '[unavailable]', url: '[omitted]', content: '' };
+        const bridge = bridgeResult.bridge;
         let content = '';
         let title = await bridge.getPageTitle().catch(() => '[unavailable]');
         const url = await bridge.getPageUrl().catch(() => '[omitted]');
@@ -89,7 +91,7 @@ export class SynthesizeTabsWorker extends BaseTool {
           content = content.slice(0, maxCharsPerTab) + '\n\n[...truncated]';
         }
 
-        return { assetId: asset.assetId, title, url, content };
+        return { assetId: session.assetId, title, url, content };
       }));
 
       // Build combined response
@@ -106,12 +108,13 @@ export class SynthesizeTabsWorker extends BaseTool {
 
       return {
         successBoolean: true,
-        responseString: `# Cross-Tab Synthesis (${ tabCount } tabs, ${ withContent } with content)\n\n${ sections.join('\n\n---\n\n') }`,
+        responseString: `# Browser Session Synthesis (${ tabCount } sessions, ${ withContent } with content)\n\n${ sections.join('\n\n---\n\n') }`,
       };
     } catch (error) {
+      const message = (error as Error).message;
       return {
         successBoolean: false,
-        responseString: `Error synthesizing tabs: ${ (error as Error).message }`,
+        responseString: message === HUMAN_CLOSED_BROWSER_MESSAGE ? message : `Error synthesizing tabs: ${ message }`,
       };
     }
   }
