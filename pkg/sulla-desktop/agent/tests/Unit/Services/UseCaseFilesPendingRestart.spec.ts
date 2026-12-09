@@ -30,10 +30,26 @@ vi.mock('@pkg/agent/database/PostgresClient', () => {
   } };
 });
 vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: {
-  get: vi.fn(async(key: string, fallback: unknown) => structuredClone(f.settings.has(key) ? f.settings.get(key) : fallback)),
+  get: vi.fn(async(key: string, fallback: unknown) => {
+    if (!f.settings.has(key) && key === 'modelRouting') f.settings.set(key, structuredClone(fallback));
+    return structuredClone(f.settings.has(key) ? f.settings.get(key) : fallback);
+  }),
   set: vi.fn(async(key: string, value: unknown) => {
     if (f.failSettingsWrites > 0) { f.failSettingsWrites--; throw new Error('settings store temporarily unavailable') }
     f.settings.set(key, structuredClone(value));
+  }),
+  projectModelRouting: vi.fn(async(project: (client: any, current: unknown) => Promise<unknown>) => {
+    const current = structuredClone(f.settings.get('modelRouting'));
+    await f.beforeTransaction?.();
+    await f.db.query('BEGIN');
+    try {
+      const next = await project({ query: run }, current);
+      await f.db.query('COMMIT');
+      f.settings.set('modelRouting', structuredClone(next));
+    } catch (error) {
+      await f.db.query('ROLLBACK');
+      throw error;
+    }
   }),
 } }));
 vi.mock('@pkg/agent/languagemodels/index', () => ({ PROVIDER_FACTORIES: { grok: {}, codex: {}, 'claude-code': {} } }));
@@ -230,8 +246,8 @@ describe('pending registration recovery across an app restart', () => {
     it('is never adopted for the new version, across restarts, and nothing is registered until the owner resolves it', async() => {
       const stale = await interruptedV1();
       publishV2();
-      await expect(restart().scan()).rejects.toThrow('activation will retry');
-      await expect(restart().scan()).rejects.toThrow('activation will retry');
+      await expect(restart().scan()).rejects.toThrow(/different publication/);
+      await expect(restart().scan()).rejects.toThrow(/different publication/);
       expect(audits.at(-1)).toContain('another publication');
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
@@ -261,7 +277,7 @@ describe('pending registration recovery across an app restart', () => {
 
     it('keeps the marker and the mapping, and fails visibly, when the registered definition has different provenance', async() => {
       // The definition with the same id is already registered at V2; the leftover mapping is marked for V1.
-      approveV2();
+      publishV2();
       await f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,source_kind,use_case_file_id,use_case_version_id) VALUES ($1,$2,'QA chat Grok','production',TRUE,'local',$3,$4)`, [AGENT_ID, SLUG, FILE, V2]);
       const v1Mapping = { editToken: 'v1-token', agentId: AGENT_ID, revision: 1, connections: { grok: 'grok-oauth-account' }, candidates: [{ provider: 'grok', model: 'grok-4.7' }], pendingPublication: { fileId: FILE, versionId: V1 } };
       await withWorkerBindingWrite(() => modelRouter.addWorkerBindingIfAbsent(SLUG, v1Mapping as any));
@@ -296,7 +312,7 @@ describe('pending registration recovery across an app restart', () => {
     it('blocks a published V2 without a model pin from registering over the interrupted V1 mapping', async() => {
       const stale = await interruptedV1();
       version = V2; MANIFEST = manifestFor();
-      await expect(restart().scan()).rejects.toThrow('activation will retry');
+      await expect(restart().scan()).rejects.toThrow(/different publication/);
       expect(audits.at(-1)).toContain('another publication');
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
@@ -314,15 +330,15 @@ describe('pending registration recovery across an app restart', () => {
       // The concurrent V1 mapping lands after eligibility but before the definition transaction.
       f.beforeTransaction = async() => {
         f.beforeTransaction = undefined;
-        await seedLegacyMarker({ ...legacyMarker(), editToken: 'v1-token', connections: {} });
+        await seedLegacyMarker({ ...legacyMarker(), editToken: 'v1-token' });
       };
       await expect(restart().scan()).rejects.toThrow('Use Case activation will retry');
       expect(await agent()).toBeUndefined();
       expect(await binding()).toMatchObject({ pendingPublication: { fileId: FILE, versionId: V1 } });
-      await expect(workerModelRouting.newRoute(SLUG)).rejects.toThrow(/still being registered/);
+      await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
       // The next scan reports the publication mismatch instead of adopting the stale mapping.
       await expect(restart().scan()).rejects.toThrow(/different publication/);
-      await expect(workerModelRouting.newRoute(SLUG)).rejects.toThrow(/still being registered/);
+      await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();
     });
 
     it('still reuses an unmarked owner-saved mapping for the same agent', async() => {
@@ -351,6 +367,10 @@ describe('pending registration recovery across an app restart', () => {
     await expect(workerModelRouting.newRoute(SLUG)).resolves.toMatchObject({ agentId: AGENT_ID, candidates: [{ provider: 'grok', model: 'grok-4.7' }] });
   });
 
+  // Story: A desktop owner can use a newly published agent once its mapping and runtime definition commit together.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: a successful registration being treated as pending or exposing a mapping without its definition.
+  // risk: data-integrity
   it('leaves an ordinary successful registration with a plain mapping', async() => {
     await restart().scan();
     const registered = await agent();
