@@ -107,7 +107,8 @@ describe('DecisionService', () => {
 
     await expect(service.resolveAs({ kind: 'human' }, response)).resolves.toMatchObject({ settled: true, conversationId: stored.conversationId });
     expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
-    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: stored.id }), response.answers, expect.stringContaining('Answer: A'), { retainOnly: false });
+    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: stored.id }), response.answers, expect.stringContaining('Answer: A'),
+      { retainOnly: false, originHeaderId: 'restarted-origin', originAgentId: null });
     expect(settle).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledOnce();
     expect(stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers });
@@ -140,7 +141,8 @@ describe('DecisionService', () => {
     await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
     await Promise.resolve();
 
-    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.anything(), h.response.answers, expect.any(String), { retainOnly: true });
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.anything(), h.response.answers, expect.any(String),
+      { retainOnly: true, originHeaderId: 'origin-chat', originAgentId: null });
     expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: h.response.answers });
     expect(h.wake).not.toHaveBeenCalled();
     expect(h.decisions.settle).not.toHaveBeenCalled();
@@ -492,7 +494,7 @@ describe('DecisionService', () => {
 
     expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
     expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: 'crash-window-answer' }), stored.answers,
-      expect.stringContaining('Answer: A'), { retainOnly: false });
+      expect.stringContaining('Answer: A'), { retainOnly: false, originHeaderId: 'child-thread', originAgentId: 'asking-channel' });
     expect(wake.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', expect.objectContaining({ type: 'decision_answer_queued' }));
     expect(jobMessages.send).not.toHaveBeenCalled();
     expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'queued' }));
