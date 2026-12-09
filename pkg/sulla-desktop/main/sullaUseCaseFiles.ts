@@ -534,6 +534,7 @@ export class SullaUseCaseFiles {
     ]);
     let activated = 0;
     let reconciled = false;
+    let projectedSkills = false;
     for (const [key, group] of groups) {
       const published = group.rows.filter(row => activePublishedVersion(row));
       const fallback = published[0];
@@ -615,7 +616,10 @@ export class SullaUseCaseFiles {
       try {
         const didProject = await this.activate(group.type, group.slug, group.rows, undefined,
           renamed ? { ...renamed, checkedRootId: anchor.id } : undefined, pendingRegistration);
-        if (didProject) activated++;
+        if (didProject) {
+          activated++;
+          if (group.type === 'skills') projectedSkills = true;
+        }
         reconciled = true;
         projectedThisScan.set(key, versionKey);
       } catch (error) {
@@ -627,8 +631,10 @@ export class SullaUseCaseFiles {
       }
     }
     if (reconciled) {
-      const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
-      await skillsRegistry.invalidate();
+      if (projectedSkills) {
+        const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry');
+        await skillsRegistry.invalidate();
+      }
       for (const [key, versionKey] of projectedThisScan) this.projectedRuntimePackages.set(key, versionKey);
     }
     if (unresolvedMappings.size) throw new Error(`An unsettled model mapping from a different publication needs the owner's decision in AI Models for: ${ [...unresolvedMappings].join(', ') }`);
