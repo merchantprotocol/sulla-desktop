@@ -86,7 +86,7 @@ export class VaultAutofillWorker extends BaseTool {
       const explicitAccountId = typeof input?.account_id === 'string'
         ? input.account_id.trim()
         : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
-      if (!target && explicitAccountId && reason !== 'origin_mismatch') {
+      if (!target && explicitAccountId && reason !== 'origin_mismatch' && reason !== 'incomplete') {
         const tabUrl = this.tabViewManager.getWebContents(assetId)?.getURL();
         const suppliedSite = typeof input?.origin === 'string' && input.origin.trim() ? input.origin.trim() : undefined;
         const origin = this.websiteLoginMetadata.originFrom(suppliedSite ?? tabUrl);

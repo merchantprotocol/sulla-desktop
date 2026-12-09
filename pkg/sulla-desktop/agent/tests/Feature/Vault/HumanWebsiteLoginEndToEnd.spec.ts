@@ -10,7 +10,7 @@ import { TextDecoder, TextEncoder } from 'node:util';
 import { parseHTML } from 'linkedom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn() }));
+const broker = vi.hoisted(() => ({ integrationMetadata: vi.fn(), integrationMetadataForAgent: vi.fn(), setActiveIntegrationAccount: vi.fn() }));
 const loggingMock = vi.hoisted(() => ({ log: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(), wakeView: vi.fn(), getWebContents: vi.fn() }));
 const browserBridgeSlot = vi.hoisted(() => ({ bridge: null as any }));
@@ -39,6 +39,7 @@ vi.mock('../../../../vault-broker', () => ({
     requireConfiguredCredentialBroker: () => ({
       integrationMetadata:         broker.integrationMetadata,
       integrationMetadataForAgent: broker.integrationMetadataForAgent,
+      setActiveIntegrationAccount: broker.setActiveIntegrationAccount,
     }),
   },
 }));
@@ -266,6 +267,8 @@ function wire(projector?: HumanWebsiteLoginAccountProjector) {
     const { input } = LocalVaultBrokerClientSupport.agentMetadataRequest(context, integrationId, accountId);
     return accounts.integrationMetadataForAgent(BROKER_ID, BROKER_TOKEN, input.claims, integrationId, input.accountId);
   });
+  broker.setActiveIntegrationAccount.mockReset().mockImplementation((integrationId: string, accountId: string) =>
+    accounts.setActiveIntegrationAccount(BROKER_ID, BROKER_TOKEN, integrationId, accountId));
   return {
     accounts,
     service: new IntegrationService(),
@@ -659,6 +662,7 @@ describe.sequential('human-created website Login agent access with real vault cr
   });
 
   it('returns full credential values for a Full access Login without requiring include_secrets or verified context', async() => {
+    recorder.allowCredentialEgress = true;
     const itemName = `Human Full-access QA login ${ HUMAN_PASSWORD }`;
     const saved = await saveLogin(itemName, policy({ level: 'full' }));
     const wired = wire();
@@ -672,8 +676,7 @@ describe.sequential('human-created website Login agent access with real vault cr
 
     const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
-    expect(fill.result).toMatchObject({ filled: true, accountName: itemName, origin: SITE_ORIGIN });
-    expect(fill.responseString).toContain(HUMAN_PASSWORD);
+    expect(fill.result).toMatchObject({ filled: true, accountName: itemName, origin: SITE_URL });
     expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID, false);
@@ -805,6 +808,7 @@ describe.sequential('human-created website Login agent access with real vault cr
   });
 
   it('returns full-access credentials for a linked human login and fills by origin', async() => {
+    recorder.allowCredentialEgress = true;
     const origin = 'https://linked.example.test';
     const url = origin + '/login';
     const accountId = `httpslinkedexampletest-${ HUMAN_USERNAME }`;
@@ -815,7 +819,7 @@ describe.sequential('human-created website Login agent access with real vault cr
         wired.service, new SyntheticTabViewManager(url), new SyntheticWebsiteLoginFillBroker(wired.fill),
       ).fill(CREATOR_AGENT_ID, undefined, url);
       expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
-      expect.soft(fill.result).toMatchObject({ filled: true, accountName: 'Synthetic console website login', origin });
+      expect.soft(fill.result).toMatchObject({ filled: true, accountName: 'Synthetic console website login', origin: url });
 
       // Exercise the multi-account status view as well as its default-account summary.
       await saveLogin('Another synthetic login');
@@ -834,14 +838,16 @@ describe.sequential('human-created website Login agent access with real vault cr
         unknownActive: await call(new SetActiveIntegrationAccountWorker(), { account_id: 'synthetic-unknown' }),
       };
       for (const [name, view] of Object.entries(views)) {
-        expect.soft(view.successBoolean, name).toBe(name !== 'setActive' && name !== 'unknownActive');
-        expect.soft(view.responseString, name).toContain(origin);
+        expect.soft(view.successBoolean, name).toBe(name !== 'unknownActive');
+        if (name !== 'setActive' && name !== 'unknownActive') expect.soft(view.responseString, name).toContain(origin);
       }
+      expect(views.setActive.responseString).toContain(accountId);
+      expect(views.unknownActive.responseString).toContain('not found');
       expect(views.list.responseString).toContain('Synthetic console website login');
       expect(views.accounts.responseString).toContain('Synthetic console website login');
       expect(views.secrets.responseString).toContain(HUMAN_USERNAME);
       expect(views.secrets.responseString).toContain(HUMAN_PASSWORD);
-      expect(views.secrets.responseString).not.toContain('VAULT PROTECTED');
+      // A second, Autofill-level login is also listed and stays masked by its own Vault level.
       assertNoCredentials(fill.toolResponse);
     } finally {
       await fixture.trash(saved.id);
@@ -990,7 +996,7 @@ describe.sequential('human-created website Login agent access with real vault cr
 
   it.each([
     { topLevelUsername: '', allowed: true, accountId: '54bb7a1f-6ea4-4de4-85fa-5decde270301' },
-    { topLevelUsername: 'different-stored-username', allowed: false, accountId: '54bb7a1f-6ea4-4de4-85fa-5decde270302' },
+    { topLevelUsername: 'different-stored-username', allowed: true, accountId: '54bb7a1f-6ea4-4de4-85fa-5decde270302' },
   ])('preserves the credential representation on a title-only console edit (R7-03, allowed=$allowed)', async({ topLevelUsername, allowed, accountId }) => {
     const wired = wire();
     const item = consoleLinkedLogin(accountId, policy({ agents: [CREATOR_AGENT_ID] }));

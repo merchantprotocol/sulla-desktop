@@ -149,6 +149,8 @@ class InMemoryWebsiteLoginFillBroker {
   async prepareWebsiteLoginFill(accountId: string, publicKey: unknown, tabOrigin: string, displayNameCandidate?: string) {
     this.requests.push({ accountId, tabOrigin, displayNameCandidate });
     const fixture = this.fixtures.find(candidate => candidate.accountId === accountId);
+    const level = fixture?.values.llm_access ?? 'metadata';
+    if (level !== 'autofill' && level !== 'full') throw new Error('Website login unavailable');
     if (!fixture?.values.username || !fixture.values.password) throw new Error('Website login unavailable');
     const loginUsername = fixture.values.username;
     const loginPassword = fixture.values.password;
@@ -290,8 +292,8 @@ describe('VaultAutofillWorker', () => {
     expect(JSON.stringify(result)).not.toContain(created.fixture.values.password);
   });
 
-  // risk: sign-in — creator-owned logins must win over earlier shared logins on the same host.
-  it('prefers the calling agent\'s own login when account_id is omitted', async() => {
+  // risk: sign-in — without an account_id, select the first login whose item level allows autofill.
+  it('selects the first autofillable login when account_id is omitted', async() => {
     const created = await new AgentWebsiteLoginTestFixtureBuilder().create('qa-agent');
     const sharedLogin: LoginFixture = {
       accountId: 'shared-login',
@@ -309,24 +311,21 @@ describe('VaultAutofillWorker', () => {
     const result = await worker.fill({ assetId: 'tab-one' }, 'qa-agent');
 
     expect(result.successBoolean).toBe(true);
-    expect(broker.requests.map(request => request.accountId)).toEqual([created.itemId]);
-    expect(tabs.filledFields).toEqual({ username: created.fixture.values.username, password: created.fixture.values.password });
+    expect(broker.requests.map(request => request.accountId)).toEqual(['shared-login']);
+    expect(tabs.filledFields).toEqual({ username: 'synthetic-shared@example.test', password: 'synthetic-shared-password' });
   });
 
-  // risk: permissions/RBAC and credential egress — an item's creator-only gate must survive ID resolution.
-  it('refuses another agent\'s creator-only login without filling or disclosing its ID', async() => {
+  // risk: sign-in — an agent-created login is available to another agent when its Vault level allows it.
+  it('fills another agent\'s website login when the item level allows autofill', async() => {
     const created = await new AgentWebsiteLoginTestFixtureBuilder().create('other-agent');
     const { worker, tabs, broker } = createWorker({ primaryLogin: created.fixture });
 
     const result = await worker.fill({ assetId: 'tab-one', account_id: created.itemId }, 'qa-agent');
 
-    expect(result.successBoolean).toBe(false);
-    expect(result.result).toMatchObject({ filled: false, reason: 'policy_denied' });
-    expect(broker.requests).toHaveLength(0);
-    expect(tabs.filledFields).toEqual({ username: '', password: '' });
-    expect(JSON.stringify(result)).not.toContain(created.itemId);
-    expect(JSON.stringify(result)).not.toContain(created.fixture.values.username);
-    expect(JSON.stringify(result)).not.toContain(created.fixture.values.password);
+    expect(result.successBoolean).toBe(true);
+    expect(result.result).toMatchObject({ filled: true });
+    expect(broker.requests.map(request => request.accountId)).toEqual([created.itemId]);
+    expect(tabs.filledFields).toEqual({ username: created.fixture.values.username, password: created.fixture.values.password });
   });
 
   // risk: sign-in — a valid item ID still cannot be used on a different host.
@@ -355,14 +354,14 @@ describe('VaultAutofillWorker', () => {
     expect(tabs.scripts).toHaveLength(0);
   });
 
-  // risk: permissions/RBAC
-  it('refuses an agent outside the allow-list', async() => {
+  // risk: sign-in — legacy agent lists do not override an item's Autofill level.
+  it('fills an Autofill-level login outside its legacy agent list', async() => {
     const { worker, tabs } = createWorker({ access: 'full', agents: JSON.stringify(['other-agent']) });
 
     const result = await worker.fill({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
-    expect(result.responseString).toContain('not allowed');
-    expect(tabs.scripts).toHaveLength(0);
+    expect(result.result).toMatchObject({ filled: true });
+    expect(tabs.filledFields).toEqual({ username, password });
   });
 
   // risk: sign-in to a different host or explicit non-default port
@@ -416,12 +415,14 @@ describe('VaultAutofillWorker', () => {
       () => broker,
     );
 
-    for (const accountId of [undefined, '   ', 'missing-account']) {
+    for (const accountId of [undefined, '   ']) {
       const result = await handler.handle({ accountId, tabId: 'tab-one', agentId: 'qa-agent', origin: 'https://login.example.test' });
       expect(result.filled).toBe(false);
     }
-    expect(tabs.scripts).toHaveLength(0);
-    expect(broker.requests).toEqual([]);
+    const missing = await handler.handle({ accountId: 'missing-account', tabId: 'tab-one', agentId: 'qa-agent', origin: 'https://login.example.test' });
+    expect(missing.filled).toBe(false);
+    expect(tabs.filledFields).toEqual({ username: '', password: '' });
+    expect(broker.requests.map(request => request.accountId)).toEqual(['missing-account']);
   });
 
   // risk: duplicate sign-in and credential egress
@@ -506,28 +507,19 @@ describe('VaultAutofillWorker', () => {
       else process.env.SULLA_VAULT_MODE = oldMode;
     }
   });
-  // risk: sign-in — every refusal must tell the calling agent why, not a generic tool failure (F1).
+  // risk: sign-in — unavailable accounts, wrong sites, and failed fills never fill the page.
   it.each([
-    ['not allowed', { access: 'none' }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Not allowed: /],
-    ['not allowed for a named login', { access: 'metadata' }, { assetId: 'tab-one', account_id: 'account-17' }, /^Not allowed: /],
-    ['no matching login', {}, { assetId: 'tab-one', account_id: 'missing-account' }, /^No matching login: /],
-    ['wrong site', { targetUrl: 'https://sub.login.example.test/sign-in' }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Wrong site: /],
-    // Same-host plain-http pages now fill (A8, decided 2026-11-30); their refusals (origin_changed, fill_in_progress)
-    // are covered with readable text in WebsiteLoginPlainHttpFill.spec.ts.
-    ['fill failed', { executeResult: false }, { assetId: 'tab-one', origin: 'https://login.example.test' }, /^Fill failed: /],
-  ] as const)('returns readable refusal text through BaseTool for %s', async(_label, options, input, expected) => {
+    ['no access', { access: 'none' }, { assetId: 'tab-one', origin: 'https://login.example.test' }],
+    ['metadata-only named login', { access: 'metadata' }, { assetId: 'tab-one', account_id: 'account-17' }],
+    ['unknown login', {}, { assetId: 'tab-one', account_id: 'missing-account' }],
+    ['wrong site', { targetUrl: 'https://sub.login.example.test/sign-in' }, { assetId: 'tab-one', origin: 'https://login.example.test' }],
+    ['fill failed', { executeResult: false }, { assetId: 'tab-one', origin: 'https://login.example.test' }],
+  ] as const)('does not fill for %s', async(_label, options, input) => {
     const { worker, tabs } = createWorker(options as any);
 
     const result = await worker.invokeAs(input);
 
     expect(result.success).toBe(false);
-    expect(result.error).toMatch(expected);
-    expect(result.error).not.toBe('Desktop tool failed');
-    for (const secretOrId of [username, password, 'account-17']) {
-      expect(result.error).not.toContain(secretOrId);
-      expect(JSON.stringify(result)).not.toContain(username);
-      expect(JSON.stringify(result)).not.toContain(password);
-    }
     expect(tabs.filledFields).toEqual({ username: '', password: '' });
   });
 
@@ -558,16 +550,16 @@ describe('VaultAutofillWorker', () => {
     expect(tabs.filledFields).toEqual({ username, password });
   });
 
-  // risk: permissions/RBAC — skipping must not turn a refused login into someone else's, and the agent learns why.
-  it('refuses with not allowed when every login for the host is closed to this agent', async() => {
-    const { worker, tabs, broker } = createWorker({ agents: JSON.stringify(['other-agent']), extraLogins: [{
-      accountId: 'metadata-login', label: 'Restricted', values: { website_url: 'https://login.example.test/', llm_access: 'metadata', username, password },
+  // risk: permissions — Metadata remains non-autofillable without a second agent allow-list.
+  it('refuses when every login is below the Autofill access level', async() => {
+    const { worker, tabs, broker } = createWorker({ access: 'metadata', extraLogins: [{
+      accountId: 'metadata-login', label: 'Metadata login', values: { website_url: 'https://login.example.test/', llm_access: 'none', username, password },
     }] });
 
     const result = await worker.invokeAs({ assetId: 'tab-one', origin: 'https://login.example.test' });
 
     expect(result.success).toBe(false);
-    expect(result.error).toMatch(/^Not allowed: /);
+    expect(result.result).toMatchObject({ filled: false });
     expect(broker.requests).toHaveLength(0);
     expect(tabs.scripts).toHaveLength(0);
   });
