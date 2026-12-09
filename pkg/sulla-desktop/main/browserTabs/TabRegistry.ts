@@ -170,7 +170,8 @@ export class TabRegistry {
     // Agent calls are never activation candidates, even if they label a view
     // as user-origin or explicitly supply active:true. Trusted UI opens keep
     // the old default behavior.
-    const activate = !input.caller && (input.origin ?? 'agent') === 'user' && input.active !== false;
+    const origin = input.caller ? 'agent' : (input.origin ?? 'agent');
+    const activate = origin === 'user' && input.active !== false;
     const reserved = this.owners.get(input.assetId);
     if (reserved && !this.sameOwner(reserved, input.owner)) {
       throw this.ownershipError();
@@ -205,7 +206,7 @@ export class TabRegistry {
       return existing;
     }
 
-    const evictions = (input.origin ?? 'agent') === 'agent' ? this.planAgentTabEvictions(input.caller) : [];
+    const evictions = origin === 'agent' ? this.planAgentTabEvictions(input.caller) : [];
 
     // Create a new WebContentsView keyed by the SAME assetId as the map.
     // Human renderer callers can supply their current pane bounds; agent opens
@@ -223,7 +224,7 @@ export class TabRegistry {
       title:          input.title ?? input.url,
       url:            input.url,
       isLoading:      true,
-      origin:         input.origin ?? 'agent',
+      origin,
       ...(input.owner ? { owner: { ...input.owner } } : {}),
       createdAt:      Date.now(),
       lastAccessedAt: Date.now(),
@@ -233,7 +234,7 @@ export class TabRegistry {
     this.records.set(input.assetId, record);
     if (activate) this.activeAssetId = input.assetId;
     this.rememberCallerTab(input.caller, input.assetId);
-    if (record.origin === 'agent') this.enforceCap(evictions, input.caller);
+    if (origin === 'agent') this.enforceCap(evictions, input.caller);
     this.notify();
     return record;
   }

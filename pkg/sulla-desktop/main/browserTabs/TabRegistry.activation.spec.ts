@@ -51,8 +51,9 @@ describe('TabRegistry agent activation boundary', () => {
     // risk: an agent relabels its tab to bypass the no-activation boundary.
     const human = tabRegistry.open({ assetId: 'human-origin', url: 'https://human.example.test/', origin: 'user' });
     const caller = new TabCaller('origin-spoof-worker');
-    tabRegistry.open({ assetId: 'agent-labeled-user', url: 'https://agent.example.test/', origin: 'user', active: true, caller });
+    const agent = tabRegistry.open({ assetId: 'agent-labeled-user', url: 'https://agent.example.test/', origin: 'user', active: true, caller });
 
+    expect(agent.origin).toBe('agent');
     expect(tabRegistry.getActiveAssetId()).toBe(human.assetId);
     expect(ports.send).not.toHaveBeenCalled();
   });
