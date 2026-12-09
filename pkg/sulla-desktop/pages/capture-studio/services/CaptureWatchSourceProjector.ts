@@ -10,6 +10,7 @@ export interface CaptureWatchSourceInput {
   name: string;
   on: boolean;
   isVideo: boolean;
+  errorReason?: string;
 }
 
 export interface CaptureWatchSource {
@@ -20,7 +21,7 @@ export interface CaptureWatchSource {
   isVideo: boolean;
   stream: MediaStream | null;
   level: number;
-  state: 'recording' | 'paused' | 'off';
+  state: 'recording' | 'paused' | 'on' | 'off';
   details: string;
   quality: string;
   screenSourceId: string;
@@ -90,7 +91,7 @@ export class CaptureWatchSourceProjector {
     const details = this.detailsFor(source, { screenDeviceName, cameraDeviceName, qualityLabel, resolution, fps, audioDeviceLabel, qualityMode });
     const state: CaptureWatchSource['state'] = !source.on
       ? 'off'
-      : this.dependencies.pausedSources[source.id] ? 'paused' : this.dependencies.recording.value ? 'recording' : 'off';
+      : this.dependencies.pausedSources[source.id] ? 'paused' : this.dependencies.recording.value ? 'recording' : 'on';
     const trackFile = this.dependencies.trackFiles.value[source.id]
       || (source.type === 'system' ? this.dependencies.trackFiles.value.speaker : undefined);
     const effects = source.type === 'camera' ? { ...this.dependencies.cameraEffects(source.id) } : undefined;
@@ -145,6 +146,7 @@ export class CaptureWatchSourceProjector {
     audioDeviceLabel: string;
     qualityMode: string;
   }): string {
+    if (!source.on && source.errorReason) return source.errorReason;
     if (source.type === 'screen') return [values.screenDeviceName, values.qualityLabel, values.resolution, values.fps].filter(Boolean).join(' · ');
     if (source.type === 'camera') return [values.cameraDeviceName, values.qualityLabel, values.resolution, values.fps].filter(Boolean).join(' · ');
     if (source.type === 'mic') return [values.audioDeviceLabel || source.name, values.qualityMode].filter(Boolean).join(' · ');
