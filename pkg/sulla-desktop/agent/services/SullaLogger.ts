@@ -41,6 +41,7 @@ import { ChatStallTraceRecorder, type ChatStallTraceInput, type ChatStallTraceRe
 import { AgentTranscriptRuntime, type AgentTranscriptRuntimePort } from './AgentTranscriptRuntime';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
+import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '../types/ProducerIdentity';
 
 // ── Types ──
 
@@ -64,6 +65,14 @@ export interface ConversationEvent {
   ts:            string;
   type:          string;
   [key: string]: unknown;
+}
+
+/** Assistant producer or durable input identity plus optional reply lifecycle fields. */
+export interface ConversationMessageProducerMetadata {
+  producer?: ProducerIdentity;
+  disposition?: string;
+  supersededBy?: ProducerIdentity;
+  inputProducerId?: string;
 }
 
 // ── Formatting helpers (conversation) ──
@@ -691,12 +700,18 @@ class SullaLogger extends EventEmitter {
     this.jsonlPaths.delete(conversationId);
   }
 
-  logMessage(conversationId: string, role: 'user' | 'assistant' | 'system', content: string): void {
+  logMessage(
+    conversationId: string,
+    role: 'user' | 'assistant' | 'system',
+    content: string,
+    producer?: ConversationMessageProducerMetadata,
+  ): void {
     this.log(conversationId, {
       ts:   new Date().toISOString(),
       type: 'message',
       role,
       content,
+      ...(producer ?? {}),
     });
 
     // Accumulate messages for auto-title generation
@@ -708,6 +723,16 @@ class SullaLogger extends EventEmitter {
         .then(done => { if (done) this.messageBuffer.delete(conversationId); })
         .catch(err => globalThis.console.error('[SullaLogger] Auto-title failed:', err));
     }
+  }
+
+  /** Record a superseded provider attempt without repeating its message content. */
+  logReplyAttemptSuperseded(conversationId: string, attempt: ReplyAttemptSupersededEventPayload): void {
+    this.log(conversationId, {
+      ts: new Date().toISOString(),
+      type: 'reply_attempt_superseded',
+      ...attempt,
+      disposition: 'superseded',
+    });
   }
 
   logToolCall(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): Promise<boolean> { return this.toolCallLogWriter.write(conversationId, toolName, args, result, toolCallId) }
