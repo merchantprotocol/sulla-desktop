@@ -91,8 +91,8 @@ const STATUS_REPORT_RE = /<\/?STATUS_REPORT>/gi;
 const STATUS_MESSAGE_RE = /<\/?STATUS_MESSAGE>/gi;
 
 /**
- * Strip all agent-protocol XML tags from a string.
- * Returns the cleaned text (trimmed).  If the input is falsy, returns ''.
+ * Strip all agent-protocol XML tags from a string without altering producer
+ * whitespace. If the input is falsy, returns ''.
  */
 export function stripProtocolTags(text: string | null | undefined): string {
   if (!text) return '';
@@ -110,7 +110,6 @@ export function stripProtocolTags(text: string | null | undefined): string {
     .replace(STATUS_REPORT_RE, '')
     .replace(STATUS_MESSAGE_RE, '')
     .replace(A2A_MARKER_RE, marker => a2aMarkersToText(marker))
-    .trim();
 }
 
 /** Protocol tags that wrap the "end of turn" — everything after the opening

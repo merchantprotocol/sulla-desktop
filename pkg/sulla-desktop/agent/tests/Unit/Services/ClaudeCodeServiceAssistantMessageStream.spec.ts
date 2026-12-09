@@ -56,7 +56,11 @@ class FixtureCliProcess extends EventEmitter {
   unref(): this { return this }
 }
 
-async function replayCapturedFixture(filename: string, callbacks: Record<string, (...args: any[]) => void> = {}): Promise<{ tokens: string[]; text: string }> {
+async function replayCapturedFixture(
+  filename: string,
+  callbacks: Record<string, (...args: any[]) => void> = {},
+  throughChatStream = false,
+): Promise<{ tokens: string[]; text: string }> {
   const fixture = readFileSync(new URL(`./fixtures/${ filename }`, import.meta.url), 'utf8').trim().split('\n');
   const process = new FixtureCliProcess(fixture);
   const configRef = 'synthetic-claude-fixture';
@@ -89,17 +93,21 @@ async function replayCapturedFixture(filename: string, callbacks: Record<string,
   service.buildUserMessageContextPrefix = async() => '';
   service.usageRecorder.recordClaude = () => {};
   const tokens: string[] = [];
-  const response = await withProviderExecutionTransport(transport, () => service.runClaude([
-    { role: 'system', content: 'Synthetic stream-json test.' },
-    { role: 'user', content: 'hi' },
-  ], {
+  const messages = [
+    { role: 'system' as const, content: 'Synthetic stream-json test.' },
+    { role: 'user' as const, content: 'hi' },
+  ];
+  const streamCallbacks = {
     ...callbacks,
     onToken: (token: string) => {
       tokens.push(token);
       callbacks.onToken?.(token);
     },
-  }, { conversationId: 'synthetic-thread' }));
-  return { tokens, text: response.text };
+  };
+  const response = await withProviderExecutionTransport(transport, () => throughChatStream
+    ? service.chatStream(messages, streamCallbacks as any, { conversationId: 'synthetic-thread' })
+    : service.runClaude(messages, streamCallbacks, { conversationId: 'synthetic-thread' }));
+  return { tokens, text: 'content' in response ? response.content : response.text };
 }
 
 function savedAssistantHistory(text: string): string[] {
@@ -187,7 +195,7 @@ describe('ClaudeCodeService assistant message stream reconciliation', () => {
       onModelRequestStart: () => { requestStartText = visibleText; },
       onStreamReset: () => { visibleText = requestStartText; },
       onToken: token => { visibleText += token; },
-    });
+    }, true);
 
     expect(tokens.join('')).toBe('Ready.Ready.');
     expect(visibleText).toBe('Ready.');
@@ -203,7 +211,9 @@ describe('ClaudeCodeService assistant message stream reconciliation', () => {
   });
 
   it('preserves outer whitespace in durable text history', () => {
-    expect(stripProtocolTags('  Ready.  \n')).toBe('  Ready.  \n');
+    const producerText = '  Ready.  \n';
+    expect(stripProtocolTags(producerText)).toBe(producerText);
+    expect(savedAssistantHistory(producerText)).toEqual([producerText]);
   });
 
   it('adds a post-tool paragraph break only when the next block does not supply one', async() => {
