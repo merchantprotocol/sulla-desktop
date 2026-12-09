@@ -232,6 +232,9 @@ class Desktop {
     if (channel === 'decisions:resolve') return clone(await this.service.resolve(args[0] as DecisionResponse, { kind: 'human' }));
     if (channel === 'decisions:dismiss') return clone(await this.service.dismiss(args[0], args[1]));
     if (channel === 'decisions:list') return clone(await this.service.list());
+    if (channel === 'sulla-files:metadata') return { id: args[0]?.fileId, path: 'Use Cases/skills/matrix/SKILL.md' };
+    if (channel === 'sulla-files:history') return [{ id: 'version-1', deleted: false }];
+    if (channel === 'files-ui:reference-content') return { mime: 'text/markdown', data: new TextEncoder().encode('# matrix') };
     return undefined;
   }
 
@@ -450,10 +453,10 @@ const KINDS: Kind[] = [
   {
     name: 'Files publish approval', component: ToolApproval,
     ask: (desktop, asker) => new PublishHarness(desktop.service, { threadId: asker, wsChannel: DESKTOP }).run(),
-    answerInChat: async card => { await card.get('button.approve').trigger('click') },
+    answerInChat: async card => { await card.get('button[data-primary]').trigger('click') },
     answerInDecide: (decide, record) => decide.submit(record, 'approved'),
     settled: { status: 'approved', attention: 'answered' },
-    open: card => card.find('button.approve').exists(),
+    open: card => card.find('button[data-primary]:not([aria-disabled="true"])').exists(),
   },
 ];
 
@@ -522,6 +525,12 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
 
   await chat.wrapper!.vm.$nextTick();
   const cards = chat.cards(row.id);
+  if (kind.name === 'Files publish approval') {
+    // ToolApproval intentionally lazy-loads the large publish-card viewer.
+    const loadCard = (cards[0]?.vm as any)?.$?.subTree?.type?.__asyncLoader;
+    if (typeof loadCard === 'function') await loadCard();
+    await flushPromises();
+  }
   expect(cards).toHaveLength(1);
   expect(chat.wrapper!.findAllComponents(kind.component as any).some(card => card.element === cards[0].element)).toBe(true);
   expect(kind.open(cards[0])).toBe(true);

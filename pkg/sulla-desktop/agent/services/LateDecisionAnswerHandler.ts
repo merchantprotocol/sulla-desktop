@@ -120,9 +120,16 @@ export class LateDecisionAnswerHandler {
       }
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
-    if (asker && (asker.jobId !== jobId || asker.taskIndex !== taskIndex || !['running', 'parked'].includes(asker.jobStatus) || !['running', 'parked'].includes(asker.taskStatus))) {
+    const exactAsker = asker && asker.threadId === record.conversationId && asker.jobId === jobId && asker.taskIndex === taskIndex ? asker : undefined;
+    if (!exactAsker) {
       await this.decisions.markJobAnswerUnavailable?.(record.id);
-      return { settled: true, conversationId: record.conversationId, late: true, reason: 'The answer is recorded, but the asker has finished or stopped; its task cannot be woken.' };
+      return { settled: true, conversationId: record.conversationId, late: true,
+        reason: 'The answer is recorded, but the exact asker task could not be verified; no other task was messaged.' };
+    }
+    if (!['running', 'parked'].includes(exactAsker.jobStatus) || !['running', 'parked'].includes(exactAsker.taskStatus)) {
+      await this.decisions.markJobAnswerUnavailable?.(record.id);
+      return { settled: true, conversationId: record.conversationId, late: true,
+        reason: 'The answer is recorded, but the asker has finished or stopped; its task cannot be woken.' };
     }
     if (!await this.jobMessages.send(jobId, taskIndex, body)) {
       await this.decisions.markJobAnswerUnavailable?.(record.id);

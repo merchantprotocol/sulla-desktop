@@ -126,7 +126,7 @@ describe('durable late answers', () => {
       answeredBy: { kind: 'agent' as const, agentId: 'root-agent', threadId: 'root-thread', label: 'Product Owner' } };
     const decisions = {
       recordJobAnswer: vi.fn(async() => ({ ...delegated, status: 'answered' as const, answerDelivery: 'queued' as const, answers: response.answers })),
-      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' })),
+      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, threadId: 'thread-1', jobStatus: 'running', taskStatus: 'parked' })),
       markJobAnswerDelivered: vi.fn(async() => true),
     };
     const jobMessages = { send: vi.fn(async() => true) };
@@ -156,7 +156,7 @@ describe('durable late answers', () => {
     const decisions = {
       recordJobAnswer: vi.fn(async() => ({ ...delegated, status: 'answered' as const, answerDelivery: 'queued' as const })),
       findById: vi.fn(),
-      taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' })),
+      taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, threadId: 'thread-1', jobStatus: 'running', taskStatus: 'parked' })),
       markJobAnswerDelivered: vi.fn(async() => true),
     };
     const jobMessages = { send: vi.fn(async() => true) };
@@ -175,7 +175,7 @@ describe('durable late answers', () => {
     const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'human' as const } };
     const decisions = {
       recordJobAnswer: vi.fn(async(_record: any, answers: any[]) => ({ ...delegated, status: 'answered' as const, attention: 'answered' as const, answerDelivery: 'queued' as const, answers })),
-      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'stopped', taskStatus: 'stopped' })),
+      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, threadId: 'thread-1', jobStatus: 'stopped', taskStatus: 'stopped' })),
       markJobAnswerUnavailable: vi.fn(async() => undefined), markJobAnswerDelivered: vi.fn(async() => true),
     };
     const jobMessages = { send: vi.fn(async() => true) };
@@ -189,12 +189,32 @@ describe('durable late answers', () => {
     expect(sender.send).not.toHaveBeenCalled();
   });
 
+  it('never delivers a saved answer to a different or unverified task', async() => {
+    // risk: data accuracy — stale task custody must not send one worker's answer into another task mailbox.
+    const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'human' as const } };
+    const f = fixture();
+    f.decisions.recordJobAnswer = vi.fn().mockResolvedValue({ ...delegated, status: 'answered', answerDelivery: 'queued', answers: response.answers });
+    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-other', taskIndex: 0, threadId: 'other-thread', jobStatus: 'running', taskStatus: 'running' }));
+    f.decisions.markJobAnswerUnavailable = vi.fn(async() => undefined);
+    const jobMessages = { send: vi.fn(async() => true) };
+    const handler = new LateDecisionAnswerHandler(f.decisions as any, f.send as any, jobMessages);
+
+    await expect(handler.handle(delegated, response)).resolves.toMatchObject({
+      settled: true, reason: expect.stringContaining('exact asker task could not be verified'),
+    });
+
+    expect(f.decisions.recordJobAnswer).toHaveBeenCalledOnce();
+    expect(f.decisions.markJobAnswerUnavailable).toHaveBeenCalledExactlyOnceWith(record.id);
+    expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
   it('delivers a delegated human answer from Decide to the exact worker mailbox without a chat lookup', async() => {
     // risk: delegated answer delivery — a hidden live worker receives its parent's answer even when no chat header exists.
     const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'human' as const } };
     const f = fixture();
     f.decisions.recordJobAnswer = vi.fn().mockResolvedValue({ ...delegated, status: 'answered', attention: 'answered', answerDelivery: 'queued', answers: response.answers });
-    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' }));
+    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, threadId: 'thread-1', jobStatus: 'running', taskStatus: 'parked' }));
     const jobMessages = { send: vi.fn(async() => true) };
     const handler = new LateDecisionAnswerHandler(f.decisions as any, f.send as any, jobMessages);
 
@@ -212,7 +232,7 @@ describe('durable late answers', () => {
     const decisions = {
       recordJobAnswer: vi.fn(async() => ({ ...delegated, status: 'answered' as const, attention: 'answered' as const,
         answerDelivery: 'queued' as const, answers: response.answers })),
-      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' })),
+      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, threadId: 'thread-1', jobStatus: 'running', taskStatus: 'parked' })),
       markJobAnswerDelivered: vi.fn(async() => true),
     };
     const handler = new LateDecisionAnswerHandler(decisions as any, { send: vi.fn(async() => true) });
@@ -229,7 +249,7 @@ describe('durable late answers', () => {
     const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'human' as const } };
     const f = fixture();
     f.decisions.recordJobAnswer = vi.fn().mockResolvedValue({ ...delegated, status: 'answered', attention: 'answered', answerDelivery: 'queued', answers: response.answers });
-    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'completed', taskStatus: 'completed' }));
+    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, threadId: 'thread-1', jobStatus: 'completed', taskStatus: 'completed' }));
     const jobMessages = { send: vi.fn(async() => true) };
     const handler = new LateDecisionAnswerHandler(f.decisions as any, f.send as any, jobMessages);
 
