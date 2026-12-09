@@ -514,7 +514,7 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       },
     }));
     publish(OTHER, skillFile, skillVersion,
-      `---\nslug: ${ skillSlug }\ntitle: Published skill\ndescription: From Files\ntags: [runtime, files]\ntrigger_phrases: [use published skill]\nversion: 2.0\n---\n# Published skill body`);
+      `---\nslug: ${ skillSlug }\ntitle: Published skill\ndescription: From Files\ntags: [runtime, files]\ntriggers: [use published skill]\nversion: 2.0\n---\n# Published skill body`);
 
     await service.scan();
 

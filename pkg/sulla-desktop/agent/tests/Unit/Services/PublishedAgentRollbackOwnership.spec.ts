@@ -23,7 +23,7 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
     query: async(sql: string) => {
       if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
       if (sql.includes('pg_advisory_unlock')) return { rows: [{ unlocked: true }] };
-      throw new Error(`Unexpected scan-lock query: ${ sql }`);
+      throw new Error('Unexpected scan-lock query');
     },
     release: vi.fn(),
   })),

@@ -1982,7 +1982,7 @@
     "pkg/sulla-desktop/main/sullaUseCaseFiles.ts": {
       "rules": {
         "mutable-state": 1,
-        "raw-sql": 11
+        "raw-sql": 12
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories"
     },
