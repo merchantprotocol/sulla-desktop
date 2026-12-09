@@ -602,11 +602,12 @@ export class SullaUseCaseFiles {
         // Pending mode is projection-only: do not run the legacy export or completed-path cleanup.
         const signature = `pending|${ rows.filter(row => !row.deleted_at && (row.path.startsWith(`${ ROOT }/agents/`) || row.path.startsWith(`${ ROOT }/skills/`)) && activePublishedVersion(row))
           .map(row => `${ row.id }:${ activePublishedVersion(row) }:${ row.path }`).sort().join('|') }`;
-        if (signature === this.lastSignature) {
+        const pendingRegistrations = await this.settlePendingRegistrations();
+        if (signature === this.lastSignature && pendingRegistrations.length === 0) {
           await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
           return;
         }
-        await this.projectPublishedRuntimePackages(rows);
+        await this.projectPublishedRuntimePackages(rows, pendingRegistrations);
         await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
         this.lastSignature = signature;
         return;
