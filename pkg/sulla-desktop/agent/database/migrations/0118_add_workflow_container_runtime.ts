@@ -38,8 +38,6 @@ export const up = `
   CREATE TABLE IF NOT EXISTS workflow_run_tokens (
     token_hash TEXT PRIMARY KEY,
     execution_id TEXT NOT NULL,
-    allowed_tools JSONB NOT NULL DEFAULT '[]'::jsonb,
-    expires_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 `;

@@ -203,7 +203,7 @@ export class FunctionBrowserRequestHandler {
       writeJson(res, 404, { error: 'not_found' });
     } catch (err) {
       if (err instanceof FunctionBrowserCapabilityError) {
-        const status = ['origin-not-allowed', 'foreign-tab', 'unsafe-network-target'].includes(err.outcome) ? 403 : err.outcome === 'invalid-url' ? 400 : 401;
+        const status = ['origin-not-allowed', 'foreign-tab'].includes(err.outcome) ? 403 : err.outcome === 'invalid-url' ? 400 : 401;
         writeJson(res, status, { error: err.outcome }); return;
       }
       console.warn('[SullaSecretsServer] browser request failed:', (err as Error).message);

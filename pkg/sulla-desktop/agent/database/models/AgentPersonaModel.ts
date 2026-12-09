@@ -6,7 +6,7 @@
 // AgentPersonaService.ts
 import { computed, reactive, ref } from 'vue';
 
-import { createMessageDispatcher, type DispatchContext, type SpeakListener } from './MessageDispatcher';
+import { createMessageDispatcher, type DispatchContext, type ProducerAwareChatMessage, type SpeakListener } from './MessageDispatcher';
 import { AgentPersonaRegistry } from '../registry/AgentPersonaRegistry';
 
 import { getWebSocketClientService, type WebSocketMessage } from '@pkg/agent/services/WebSocketClientService';
@@ -87,7 +87,7 @@ export class AgentPersonaService {
   private readonly dispatcher = createMessageDispatcher();
   private readonly sendRetryDelays = [250, 750, 1500];
 
-  readonly messages:     ChatMessage[] = reactive([]);
+  readonly messages:     ProducerAwareChatMessage[] = reactive([]);
   /**
    * Monotonic signal for renderer consumers. Watching this scalar avoids a
    * deep traversal of the entire reactive transcript on every stream delta.

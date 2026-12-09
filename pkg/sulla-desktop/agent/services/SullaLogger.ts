@@ -38,8 +38,10 @@ import { TitleMessageBuffer } from './TitleMessageBuffer';
 import { FileConversationEventAppender, OrderedDiagnosticAppendQueue, type ConversationEventAppender } from './ConversationEventAppender';
 import { ToolCallLogWriter } from './ToolCallLogWriter';
 import { ChatStallTraceRecorder, type ChatStallTraceInput, type ChatStallTraceResult } from './ChatStallTraceRecorder';
+import { AgentTranscriptRuntime, type AgentTranscriptRuntimePort } from './AgentTranscriptRuntime';
 import { ConversationHistoryModel, type GraphHistoryOrigin } from '../database/models/ConversationHistoryModel';
 import { resolveSullaLogsDir } from '../utils/sullaPaths';
+import type { ProducerIdentity, ReplyAttemptSupersededEventPayload } from '../types/ProducerIdentity';
 
 // ── Types ──
 
@@ -63,6 +65,14 @@ export interface ConversationEvent {
   ts:            string;
   type:          string;
   [key: string]: unknown;
+}
+
+/** Assistant producer or durable input identity plus optional reply lifecycle fields. */
+export interface ConversationMessageProducerMetadata {
+  producer?: ProducerIdentity;
+  disposition?: string;
+  supersededBy?: ProducerIdentity;
+  inputProducerId?: string;
 }
 
 // ── Formatting helpers (conversation) ──
@@ -388,10 +398,8 @@ export class TopicLog {
 class SullaLogger extends EventEmitter {
   private readonly chatStallTraceRecorder: ChatStallTraceRecorder;
   private readonly diagnosticAppendQueue: OrderedDiagnosticAppendQueue;
-  private readonly toolCallLogWriter = new ToolCallLogWriter(
-    (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
-    id => ConversationHistoryModel.getFileAssociations(id),
-    (name, args) => redactToolArgs(name.replace(/^mcp__.*?__|^[^/]+\//, ''), args));
+  private readonly agentTranscriptRuntime: AgentTranscriptRuntimePort | null;
+  private readonly toolCallLogWriter: ToolCallLogWriter;
   private readonly dir:            string;
   private readonly indexPath:      string;
   private readonly indexJsonlPath: string;
@@ -408,10 +416,21 @@ class SullaLogger extends EventEmitter {
   // ── Topic log cache (static, shared across all callers) ──
   private static topics = new Map<string, TopicLog>();
 
-  constructor(private readonly eventAppender: ConversationEventAppender = new FileConversationEventAppender()) {
+  constructor(
+    private readonly eventAppender: ConversationEventAppender = new FileConversationEventAppender(),
+    transcriptRuntime: AgentTranscriptRuntimePort | null = null,
+  ) {
     super();
     this.setMaxListeners(20);
     this.dir = resolveSullaLogsDir();
+    this.agentTranscriptRuntime = transcriptRuntime;
+    this.toolCallLogWriter = new ToolCallLogWriter(
+      (id, event) => this.log(id, event), id => this.resolveJsonlPath(id),
+      (name, args) => redactToolArgs(name.replace(/^mcp__.*?__|^[^/]+\//, ''), args),
+      // `start()` primes the association before tools run. A resumed thread
+      // resolves its history mapping in the background on a cache miss, so
+      // Postgres latency never blocks tool-result logging.
+      id => ConversationHistoryModel.getFileAssociations(id));
     this.indexPath = path.join(this.dir, 'index.log');
     this.indexJsonlPath = path.join(this.dir, 'index.jsonl');
     this.diagnosticAppendQueue = new OrderedDiagnosticAppendQueue(
@@ -485,7 +504,7 @@ class SullaLogger extends EventEmitter {
    * ConversationHistory activity, either of which could alter UI/run state.
    */
   private appendDiagnosticOnly(conversationId: string, event: ConversationEvent): boolean {
-    if (isSubconsciousConversationId(conversationId) || event.type !== 'chat_stall_trace') return false;
+    if (event.type !== 'chat_stall_trace') return false;
     try {
       const filePath = this.resolveFilePath(conversationId, 'sulla-desktop');
       const jsonlPath = this.resolveJsonlPath(conversationId);
@@ -494,7 +513,7 @@ class SullaLogger extends EventEmitter {
       return this.diagnosticAppendQueue.enqueue([
         { filePath, contents: formatEvent(event) },
         { filePath: jsonlPath, contents: JSON.stringify(event) + '\n' },
-      ]);
+      ], () => this.agentTranscriptRuntime?.notify(conversationId, jsonlPath));
     } catch (err) {
       globalThis.console.error('[SullaLogger] Failed to write chat stall trace:', err);
       return false;
@@ -503,20 +522,31 @@ class SullaLogger extends EventEmitter {
 
   /** Start a new conversation — writes an entry to the index. */
   start(meta: ConversationMeta, graphOrigin?: GraphHistoryOrigin): void {
+    const logFile = this.resolveJsonlPath(meta.id);
     // Subconscious agents (memory-recall, V7 memory writer, summarizer,
     // tool-result digester) run as ephemeral `subconscious_*` conversations.
-    // They are internal machinery, never user-facing history — never record
-    // them to the conversation_history DB or the on-disk index/JSONL logs.
-    if (isSubconsciousConversationId(meta.id)) return;
+    // Keep them out of the history UI/index, but retain their transcript.
+    if (isSubconsciousConversationId(meta.id)) {
+      try {
+        this.ensureDir();
+        fs.closeSync(fs.openSync(logFile, 'a'));
+        this.toolCallLogWriter.associate(meta.id, logFile);
+        this.agentTranscriptRuntime?.notify(meta.id, logFile);
+      } catch (err) {
+        globalThis.console.error('[SullaLogger] Failed to initialize subconscious transcript:', err);
+      }
+      return;
+    }
     try {
       this.ensureDir();
       this.resolveFilePath(meta.id, meta.channel);
       fs.appendFileSync(this.indexPath, formatMeta(meta), 'utf-8');
       fs.appendFileSync(this.indexJsonlPath, JSON.stringify(meta) + '\n', 'utf-8');
+      fs.closeSync(fs.openSync(logFile, 'a'));
+      this.toolCallLogWriter.associate(meta.id, logFile);
       this.emit('conversation', { kind: 'start', meta });
 
       // Record to conversation history DB (fire-and-forget)
-      const logFile = this.resolveJsonlPath(meta.id);
       ConversationHistoryModel.recordConversation({
         graphOrigin,
         id:         meta.id,
@@ -528,6 +558,7 @@ class SullaLogger extends EventEmitter {
         status:     'active',
         log_file:   logFile,
       }).catch(err => globalThis.console.error('[SullaLogger] Failed to record conversation to history:', err));
+      this.agentTranscriptRuntime?.notify(meta.id, logFile);
     } catch (err) {
       // Use globalThis.console to avoid circular reference
       globalThis.console.error('[SullaLogger] Failed to write index entry:', err);
@@ -554,23 +585,27 @@ class SullaLogger extends EventEmitter {
 
   /** Append an event to a conversation's event log. */
   log(conversationId: string, event: ConversationEvent): boolean {
-    // Never persist subconscious machinery to history/logs (see start()).
-    if (isSubconsciousConversationId(conversationId)) return false;
+    const isSubconscious = isSubconsciousConversationId(conversationId);
     try {
       this.ensureDir();
-      const filePath = this.resolveFilePath(conversationId);
-      this.eventAppender.append(filePath, formatEvent(event));
       const jsonlPath = this.resolveJsonlPath(conversationId);
+      if (!isSubconscious) {
+        const filePath = this.resolveFilePath(conversationId);
+        this.eventAppender.append(filePath, formatEvent(event));
+      }
       this.eventAppender.append(jsonlPath, JSON.stringify(event) + '\n');
-      this.emit('event', { conversationId, event });
+      this.agentTranscriptRuntime?.notify(conversationId, jsonlPath);
+      if (!isSubconscious) this.emit('event', { conversationId, event });
 
       // Throttled activity update to history DB (max once per 30s per conversation)
-      const now = Date.now();
-      const lastUpdate = this.lastActivityUpdate.get(conversationId) ?? 0;
-      if (now - lastUpdate >= SullaLogger.ACTIVITY_THROTTLE_MS) {
-        this.lastActivityUpdate.set(conversationId, now);
-        ConversationHistoryModel.updateActivity(conversationId)
-          .catch(err => globalThis.console.error('[SullaLogger] Failed to update activity in history:', err));
+      if (!isSubconscious) {
+        const now = Date.now();
+        const lastUpdate = this.lastActivityUpdate.get(conversationId) ?? 0;
+        if (now - lastUpdate >= SullaLogger.ACTIVITY_THROTTLE_MS) {
+          this.lastActivityUpdate.set(conversationId, now);
+          ConversationHistoryModel.updateActivity(conversationId)
+            .catch(err => globalThis.console.error('[SullaLogger] Failed to update activity in history:', err));
+        }
       }
       return true;
     } catch (err) {
@@ -665,12 +700,18 @@ class SullaLogger extends EventEmitter {
     this.jsonlPaths.delete(conversationId);
   }
 
-  logMessage(conversationId: string, role: 'user' | 'assistant' | 'system', content: string): void {
+  logMessage(
+    conversationId: string,
+    role: 'user' | 'assistant' | 'system',
+    content: string,
+    producer?: ConversationMessageProducerMetadata,
+  ): void {
     this.log(conversationId, {
       ts:   new Date().toISOString(),
       type: 'message',
       role,
       content,
+      ...(producer ?? {}),
     });
 
     // Accumulate messages for auto-title generation
@@ -684,7 +725,31 @@ class SullaLogger extends EventEmitter {
     }
   }
 
+  /** Record a superseded provider attempt without repeating its message content. */
+  logReplyAttemptSuperseded(conversationId: string, attempt: ReplyAttemptSupersededEventPayload): void {
+    this.log(conversationId, {
+      ts: new Date().toISOString(),
+      type: 'reply_attempt_superseded',
+      ...attempt,
+      disposition: 'superseded',
+    });
+  }
+
   logToolCall(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): Promise<boolean> { return this.toolCallLogWriter.write(conversationId, toolName, args, result, toolCallId) }
+
+  async backfillAgentTranscripts(days = 30): Promise<{ files: number; lines: number; inserted: number; skipped: number; malformed: number; errors: number }> {
+    if (!this.agentTranscriptRuntime) throw new Error('Agent transcript runtime is not available');
+    return this.agentTranscriptRuntime.backfill(days);
+  }
+
+  async drainTranscriptBeforeDelete(threadId: string, logFile: string, waitMs = 2000): Promise<void> {
+    await this.agentTranscriptRuntime?.drainBeforeDelete(threadId, logFile, waitMs);
+  }
+
+  forgetTranscriptAssociation(conversationId: string): void {
+    this.toolCallLogWriter.disassociate(conversationId);
+    this.agentTranscriptRuntime?.cancel(conversationId);
+  }
 
   /** Persist only allowlisted, payload-free chat diagnostics in the existing thread log. */
   recordChatStallTrace(input: ChatStallTraceInput, resolvedRunId?: unknown): ChatStallTraceResult {
@@ -707,7 +772,8 @@ let instance: SullaLogger | null = null;
 
 export function getSullaLogger(): SullaLogger {
   if (!instance) {
-    instance = new SullaLogger();
+    const runtime = new AgentTranscriptRuntime(resolveSullaLogsDir());
+    instance = new SullaLogger(new FileConversationEventAppender(), runtime);
   }
   return instance;
 }

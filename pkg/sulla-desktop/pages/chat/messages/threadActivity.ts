@@ -5,6 +5,7 @@
 
 import { AgentStallClassification } from '@pkg/shared/agentState/AgentStallClassification';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
+import type { ChatTabBrowserActivityState } from '@pkg/shared/ChatTabActivity';
 
 import type { Message } from '../models/Message';
 
@@ -34,6 +35,8 @@ export interface ThreadActivity {
   items:           ThreadActivityItem[];
   /** Latest activity across the thread's running work, for the "last activity" age. */
   lastActivityAt?: number;
+  /** Browser status remains separate so an off-tab browser dot has its own color/state. */
+  browserActivity?: ChatTabBrowserActivityState;
 }
 
 export interface ThreadActivityInput {
@@ -41,6 +44,7 @@ export interface ThreadActivityInput {
   messages:         readonly Message[];
   agents:           readonly AgentStateRow[];
   heartbeatMinutes: number | null;
+  browserActivity?: ChatTabBrowserActivityState;
 }
 
 const LEAD: Record<ThreadActivityState, string> = {
@@ -190,7 +194,7 @@ export function deriveThreadActivity(input: ThreadActivityInput): ThreadActivity
     parts = [idleAgents ? `${ plural(idleAgents, 'agent') } idle, waiting for a message` : 'nothing running or scheduled'];
   }
 
-  return { state, lead: LEAD[state], parts, items, lastActivityAt };
+  return { state, lead: LEAD[state], parts, items, lastActivityAt, ...(input.browserActivity ? { browserActivity: input.browserActivity } : {}) };
 }
 
 /**

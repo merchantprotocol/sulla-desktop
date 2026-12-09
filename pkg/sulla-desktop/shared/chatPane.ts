@@ -10,7 +10,8 @@
 export type ChatPaneItem =
   | { kind: 'file'; fileId: string; path: string; name: string }
   | { kind: 'url'; url: string; title?: string }
-  | { kind: 'artifact'; artifactId: string; title?: string };
+  | { kind: 'artifact'; artifactId: string; title?: string }
+  | { kind: 'inline-browser'; sessionId: string; title?: string };
 
 export interface ChatPaneShowEvent {
   /** Stable id for this show request; repeats with the same id are ignored. */
