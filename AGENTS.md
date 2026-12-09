@@ -11,6 +11,12 @@ Sulla Desktop is free software under **GPL-2.0-or-later** (`LICENSE`). Original,
 
 The GPL covers code, not the Sulla name or logo. Follow `TRADEMARK.md` for branding.
 
+## Project context and pre-submit checks
+
+- Read `docs/PROJECT_HANDOFF.md` for product scope, code map, local dev/verification steps, and architecture pointers. Keep open bugs and work in progress in issues or task notes rather than in the handoff guide.
+- Follow `ARCHITECTURE-GUARD.md` for production code structure (class-based services/repositories, no new module-scope mutable state, no raw SQL outside `Repositories/`/`Models/`/`migrations/`, shrinking allowlist).
+- Before submitting changes, run `node scripts/check-license-headers.mjs`, `node scripts/architecture-guard/guard.mjs`, and `yarn test:pr` (plus relevant focused Vitest specs or typecheck gates for the area you changed).
+
 ## Local builds target this machine only
 
 - Build container images locally for the host architecture only (linux/arm64 on Apple Silicon). Use `scripts/build-service-image.sh <service>`; it defaults to the host platform.
