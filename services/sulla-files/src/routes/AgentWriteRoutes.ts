@@ -19,12 +19,11 @@ import type { AgentWriteRepository } from '../Repositories/AgentWriteRepository.
 import type { VersionWriter } from '../Services/VersionWriter.js';
 import type { Store } from '../store.js';
 import { lockStoredNamespace } from '../storedNamespace.js';
-import { isSullaWritablePath } from '../systemPaths.js';
 
 const { cleanPath, idempotencyUuid } = FilesRequestInput;
 
 /**
- * Agent artifact writes (moved from app.ts): POST /v1/agent-files (idempotent, creator-checked,
+ * Agent artifact writes (moved from app.ts): POST /v1/agent-files (idempotent,
  * derived-from edges) and /v1/agent-files/ensure. Sources are authorized and the content staged
  * before the short metadata transaction; an idempotent replay compares content after it.
  */
@@ -44,7 +43,6 @@ export class AgentWriteRoutes {
     app.post('/v1/agent-files', async(request:RequestWithIdentity, response, next) => { try {
       const actor = this.access.identity(request);
       const path = cleanPath(request.body.path, false); const collection = await this.ensureCollection(request, request.body.collectionId);
-      if (collection.system_area === 'sulla' && !isSullaWritablePath(path)) throw new HttpError(403, 'Agent writes to the Sulla system collection are limited to Use Cases drafts, durable Memory and Projects');
       await this.access.requirePath(request, collection.id, path, 'edit');
       const bytes = request.body.contentBase64 !== undefined
         ? Buffer.from(String(request.body.contentBase64), 'base64')
@@ -75,10 +73,6 @@ export class AgentWriteRoutes {
       if (requestedFile && (requestedFile.collection_id !== collection.id || requestedFile.path !== path)) throw new HttpError(409, 'fileId does not match the requested collection and path');
       if (requestedFile && pathFile && requestedFile.id !== pathFile.id) throw new HttpError(409, 'artifact path belongs to another file');
       const existing = requestedFile ?? pathFile;
-      const sharedSullaPath = (collection.system_area === 'sulla' || collection.system_area === null) && isSullaWritablePath(path);
-      if (existing && !sharedSullaPath && (existing.created_by_type !== 'agent-run' || existing.created_by_id !== creatorId)) {
-        throw new HttpError(409, 'artifact path belongs to another creator');
-      }
       if (versionId) {
         const prior = await this.writes.priorVersion(client, versionId);
         if (prior) {
@@ -141,10 +135,6 @@ export class AgentWriteRoutes {
       if (base.deleted_at || base.path !== originalPath || base.collection_id !== originalCollection)
         throw new HttpError(409, 'The append destination moved or was deleted');
       if (Number(base.size) + suffix.length > limit) throw new HttpError(413, 'Append would exceed the 12 MiB tool limit');
-      const collection = await this.access.collectionRow(base.collection_id);
-      const shared = (collection.system_area === 'sulla' || collection.system_area === null) && isSullaWritablePath(base.path);
-      if (!shared && (collection.system_area === 'sulla' || !['agent','agent-run'].includes(base.created_by_type) ||
-          base.created_by_id !== (actor.jobId ?? actor.agentId))) throw new HttpError(403, 'Agent cannot append to this path');
       const loaded = await loadFileContent(this.db, this.config, this.store, fileId, base.current_version_id);
       if (!loaded || !isUtf8(loaded.buffer) || loaded.buffer.includes(0)) throw new HttpError(409, 'Append requires readable UTF-8 text');
       const bytes = Buffer.concat([loaded.buffer, suffix]);

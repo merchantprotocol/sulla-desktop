@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 name: Publish sulla-files image
 on:
+  workflow_dispatch:
   pull_request:
     paths: ['services/sulla-files/**', 'pkg/sulla-desktop/pages/files/**', 'pkg/sulla-desktop/shared/**', 'pkg/sulla-desktop/pages/chat/messages/markdown.ts', 'packages/vault-crypto/**', '.github/workflows/sulla-files-image.yml']
   push:
