@@ -26,6 +26,7 @@ describe('DecisionService', () => {
       findById: vi.fn(async() => stored),
       taskForThread: vi.fn(async() => task ?? null),
       queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string, options?: { retainOnly?: boolean }) => {
+        if (stored?.status === 'answered' && stored.answerDelivery) return undefined;
         stored = { ...record, status: 'answered', attention: 'answered',
           answerDelivery: options?.retainOnly ? 'unavailable' : 'queued', answeredBy: record.answeredBy ?? { kind: 'human' }, answers };
         return stored;
@@ -66,6 +67,18 @@ describe('DecisionService', () => {
     expect(h.decisions.settle).not.toHaveBeenCalled();
     expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answers: h.response.answers });
     expect(h.wake).toHaveBeenCalledOnce();
+  });
+
+  it('accepts an identical Chat/Decide retry without emitting a second durable wake', async() => {
+    // risk: duplicate user input — a retried card submit must resolve to the saved answer without a second wake.
+    const h = await activeInboxAnswer();
+
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+    await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
+
+    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledTimes(2);
+    expect(h.wake).toHaveBeenCalledOnce();
+    await expect(h.result).resolves.toMatchObject({ status: 'answered', answers: h.response.answers, answeredBy: { kind: 'human' } });
   });
 
   it('retains a stopped-origin answer without waking its live waiter', async() => {

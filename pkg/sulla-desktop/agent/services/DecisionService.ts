@@ -538,7 +538,6 @@ export class DecisionService {
       return { settled: false, reason: 'Only a human can settle a Files publish approval.' };
     }
     const agentHolder = record.kind === 'question' && record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
-    if (record.kind === 'question' && record.attention === 'answered') return { settled: false, reason: 'This question was already answered.' };
     const agentAction: DecisionAgentAction | undefined = response.action === 'answered' ? 'answer' : response.action === 'passed' ? 'pass' : undefined;
     if (actor.kind === 'agent' && (!agentHolder || !agentAction || !await this.escalation.authorize(record, actor, agentAction))) {
       return { settled: false, reason: 'Only the authorized holder may take that action.' };

@@ -186,6 +186,36 @@ postgresSuite('LateDecisionAnswerHandler delegated graph origin against PostgreS
       }
     });
 
+    it('accepts an identical human retry with exactly one transcript and inbox row', async() => {
+      // risk: duplicate communication — retrying Decide must return the saved answer without duplicating either durable destination.
+      const id = `graph-identical-retry-${ randomUUID() }`;
+      const threadId = `${ id }-thread`;
+      const jobId = `${ id }-job`;
+      const record = makeRoutedRecord(id, threadId, jobId);
+      const response = answer(record);
+      const { handler, sender } = makeHandler();
+      const service = makeService(handler);
+
+      try {
+        await seedJob({ jobId, threadId, taskStatus: 'parked' });
+        await seedGraphHeader(threadId);
+        await seedDecision(record);
+
+        await expect(service.resolve(response, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+        await expect(service.resolve(response, { kind: 'human' })).resolves.toMatchObject({ settled: true });
+        await expect(repository.findById(id)).resolves.toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued',
+          answeredBy: { kind: 'human' }, answers: response.answers });
+        const transcript = await database.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ threadId }:user_decision-answer:${ id }`]);
+        const inbox = await database.query<{ message_id: string; receiver_agent_id: string; receiver_thread_id: string }>(
+          'SELECT message_id,receiver_agent_id,receiver_thread_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ id }`]);
+        expect(transcript).toHaveLength(1);
+        expect(inbox).toEqual([{ message_id: `decision-answer:${ id }`, receiver_agent_id: 'asking-agent', receiver_thread_id: threadId }]);
+        expect(sender.send).toHaveBeenCalledOnce();
+      } finally {
+        await cleanup(record, [threadId], [jobId]);
+      }
+    });
+
     it('retains a stopped graph task answer without waking it', async() => {
       // risk: data loss — a stopped asker cannot receive a wake, but the human answer must still be retained.
       const id = `graph-stopped-${ randomUUID() }`;
