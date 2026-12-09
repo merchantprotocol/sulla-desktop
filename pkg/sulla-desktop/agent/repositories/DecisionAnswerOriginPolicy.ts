@@ -74,10 +74,17 @@ export class DecisionAnswerOriginPolicy {
         AND ${ originAlias }.thread_id=${ parameters.conversationId }
         AND ${ requestingTaskAgrees }
         AND EXISTS (
-          SELECT 1 FROM agent_job_tasks asker_task
-          WHERE asker_task.job_id=${ askerJob }
-            AND asker_task.task_index::text=${ askerTaskIndex }
-            AND asker_task.thread_id=${ decisionAlias }.record->>'conversationId'
+          SELECT 1 FROM (
+            SELECT current_task.job_id, current_task.task_index,
+              rank() OVER (ORDER BY current_job.created_at DESC, current_task.task_index ASC) AS owner_rank,
+              count(*) OVER (PARTITION BY current_job.created_at, current_task.task_index) AS owner_tie_count
+            FROM agent_job_tasks current_task
+            JOIN agent_jobs current_job ON current_job.job_id=current_task.job_id
+            WHERE current_task.thread_id=${ decisionAlias }.record->>'conversationId'
+          ) current_owner
+          WHERE current_owner.owner_rank=1 AND current_owner.owner_tie_count=1
+            AND current_owner.job_id=${ askerJob }
+            AND current_owner.task_index::text=${ askerTaskIndex }
         )
       )
     )`;
