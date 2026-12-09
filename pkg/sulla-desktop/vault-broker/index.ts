@@ -120,7 +120,10 @@ export class LocalVaultBrokerClient {
       throw new Error('Vault broker service identity is not configured');
     }
     this.streamResponseHandler = new BrokerStreamResponseHandler(
-      (request, signal, bridgeCallId, onRequestSent) => this.send('/v1/broker/execute-stream', request, signal, this.streamTransport, bridgeCallId, onRequestSent),
+      (request, signal, bridgeCallId, onRequestSent) => this.send(
+        '/v1/broker/execute-stream', request, signal, this.streamTransport, bridgeCallId, onRequestSent,
+        this.exposesGitHubJobLogRedirect(request) ? 'manual' : undefined,
+      ),
       (response, request) => this.throwResponse(response, request),
     );
   }
@@ -321,6 +324,7 @@ export class LocalVaultBrokerClient {
   private async send(
     path: string, request: BrokerExecuteRequest, signal?: AbortSignal,
     transport = this.transport, bridgeCallId?: string, onRequestSent?: () => void,
+    redirect?: RequestRedirect,
   ): Promise<Response> {
     try {
       const headers = ProviderCallCorrelation.headersWithBridgeCallId(await this.serviceHeaders(true), bridgeCallId);
@@ -330,6 +334,7 @@ export class LocalVaultBrokerClient {
         headers,
         body:    JSON.stringify(request),
         signal,
+        ...(redirect ? { redirect } : {}),
       });
       this.observeResponse(response);
       return response;
@@ -337,6 +342,13 @@ export class LocalVaultBrokerClient {
       this.observeError(error);
       throw error;
     }
+  }
+
+  /** The GitHub job-log URL returns a signed cross-host URL; surface that redirect to its consumer. */
+  private exposesGitHubJobLogRedirect(request: BrokerExecuteRequest): boolean {
+    if (request.operation !== 'github.api' || request.ref.integrationId !== 'github') return false;
+    const url = new URL(request.url);
+    return url.hostname === 'api.github.com' && /^\/repos\/[^/]+\/[^/]+\/actions\/jobs\/\d+\/logs$/.test(url.pathname);
   }
 
   private observeResponse(response: Response): void {
