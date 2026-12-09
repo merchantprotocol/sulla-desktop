@@ -5,7 +5,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vites
 const db = new PGlite();
 
 const f = vi.hoisted(() => ({
-  disableBeforeWrite: false,
   failRegistrations: 1,
   insertParams: [] as any[][],
   insertSql: [] as string[],
@@ -28,7 +27,6 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
       f.failRegistrations--;
       throw new Error('temporary projection failure');
     }
-    if (f.disableBeforeWrite) await db.exec('UPDATE agent_definitions SET enabled=FALSE');
     return db.query(sql, params);
   } })),
 } }));
@@ -40,13 +38,22 @@ vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill
 vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: { invalidate: vi.fn() } }));
 vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
   reconcilePublishedPackageBinding: vi.fn(async(...args: any[]) => {
+    const options = (args[4] ?? {}) as {
+      pending?: boolean;
+      settlePending?: { editToken: string; revision: number };
+      verifyVersion?: () => Promise<void>;
+      project?: (client: any) => Promise<void>;
+    };
     f.initializedRoutes.push(args);
     if (f.routeCreated) return { outcome: 'unchanged' };
-    const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
-    await postgresClient.transaction(args[4].project);
+    if (options.project) {
+      const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
+      await postgresClient.transaction(options.project);
+    }
     f.routeCreated = true;
     return { outcome: 'written', written: { editToken: 'created-token', revision: 1 } };
   }),
+  pendingPublicationBindings: vi.fn(async(): Promise<{ slug: string; agentId: string; editToken: string; revision: number; fileId: string; versionId: string }[]> => []),
 } }));
 
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';
@@ -91,7 +98,6 @@ describe('published legacy agent registration retry', () => {
 
   beforeEach(async() => {
     await db.exec('TRUNCATE agent_definitions');
-    f.disableBeforeWrite = false;
     f.failRegistrations = 1;
     f.insertParams = [];
     f.insertSql = [];
@@ -129,8 +135,11 @@ describe('published legacy agent registration retry', () => {
     expect(f.insertParams).toHaveLength(2);
   });
 
+  // Story: An owner’s awareness opt-out survives publishing a newer agent package that omits the field.
+  // Asked: 2026-12-09 · Source: published-agents epic CI test-fix brief
+  // Catches: an omitted manifest value resetting the stored awareness choice on republish.
   it('leaves omitted awareness unset so SQL defaults new agents and preserves existing user settings', async() => {
-    // risk: every package rescan runs the upsert, which can silently undo a user's opt-out.
+    // risk: a new package version silently undoing a user's opt-out.
     currentPackageText = JSON.stringify({
       apiVersion: 'sulla/v3', kind: 'Agent', manifestVersion: 1,
       metadata: { slug: 'grok-pr-reviewer', title: 'Grok PR Reviewer', description: 'Reviews PRs.', version: '1.0.0' },
@@ -145,21 +154,31 @@ describe('published legacy agent registration retry', () => {
     expect(f.insertSql[0]).toContain('COALESCE($24,TRUE)');
     expect(f.insertSql[0]).toContain('ON CONFLICT DO NOTHING');
 
-    // A fresh scanner observes the stored definition and takes the guarded update branch.
+    await db.exec("UPDATE agent_definitions SET agent_awareness=FALSE WHERE slug='grok-pr-reviewer'");
+    packageRows[0].published_version_id = 'published-v2';
+    versions.set('published-v2', currentPackageText);
     await new SullaUseCaseFiles(request).scan();
     expect(f.insertParams).toHaveLength(2);
     expect(f.insertParams[1][23]).toBeNull();
     expect(f.insertSql[1]).toContain('agent_awareness=COALESCE($24,agent_definitions.agent_awareness)');
+    expect((await db.query('SELECT agent_awareness,use_case_version_id FROM agent_definitions')).rows)
+      .toEqual([{ agent_awareness: false, use_case_version_id: 'published-v2' }]);
   });
 
+  // Story: An owner can keep a linked agent disabled when a newer published package omits enabled.
+  // Asked: 2026-12-09 · Source: published-agents epic CI test-fix brief
+  // Catches: republishing an omitted enabled field turning an owner-disabled agent back on.
   it('defaults an omitted enabled field on insert and preserves the current disabled value on republish', async() => {
     // risk: a legacy manifest must not silently re-enable an agent.
     f.failRegistrations = 0;
     await new SullaUseCaseFiles(request).scan();
     expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: true }]);
-    f.disableBeforeWrite = true;
+    await db.exec("UPDATE agent_definitions SET enabled=FALSE WHERE slug='grok-pr-reviewer'");
+    packageRows[0].published_version_id = 'published-v2';
+    versions.set('published-v2', packageText);
     await new SullaUseCaseFiles(request).scan();
-    expect((await db.query('SELECT enabled FROM agent_definitions')).rows).toEqual([{ enabled: false }]);
+    expect((await db.query('SELECT enabled,use_case_version_id FROM agent_definitions')).rows)
+      .toEqual([{ enabled: false, use_case_version_id: 'published-v2' }]);
   });
 
   it('projects explicit false on insert and explicit true on a later approved version, not a draft', async() => {

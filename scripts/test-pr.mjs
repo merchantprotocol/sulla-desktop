@@ -4,8 +4,35 @@
 
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
+import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { AgentRelatedPlan } from './agent-related-plan.mjs';
+
+const MAX_DIAGNOSTIC_BYTES = 32 * 1024;
+
+function captureText(target, chunk) {
+  const remaining = MAX_DIAGNOSTIC_BYTES - Buffer.byteLength(target.text);
+  if (remaining <= 0) return { ...target, truncated: true };
+  const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  if (bytes.length <= remaining) return { text: target.text + bytes.toString('utf8'), truncated: target.truncated };
+  return { text: target.text + bytes.subarray(0, remaining).toString('utf8'), truncated: true };
+}
+
+function diagnosticFrom(error) {
+  const parts = [error instanceof Error ? error.message : String(error)];
+  for (const [label, text] of [['stdout', error?.stdout], ['stderr', error?.stderr]]) {
+    if (text) parts.push(`${label}:\n${text}${error?.[`${label}Truncated`] ? '\n[output truncated]' : ''}`);
+  }
+  return parts.join('\n\n').slice(0, MAX_DIAGNOSTIC_BYTES);
+}
+
+function escapeWorkflowCommand(value) {
+  return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
+}
+
+function escapeHtml(value) {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
 
 class ProcessRunner {
   constructor({ spawnProcess = spawn, clock = performance, output = console } = {}) {
@@ -18,20 +45,30 @@ class ProcessRunner {
     const remaining = deadline - this.clock.now();
     if (remaining <= 0) throw new Error('TEST_BUDGET_EXCEEDED');
     await new Promise((resolve, reject) => {
-      const child = this.spawnProcess(command, args, { detached: true, stdio: 'inherit' });
+      const child = this.spawnProcess(command, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = { text: '', truncated: false };
+      let stderr = { text: '', truncated: false };
+      child.stdout?.on('data', chunk => { process.stdout.write(chunk); stdout = captureText(stdout, chunk) });
+      child.stderr?.on('data', chunk => { process.stderr.write(chunk); stderr = captureText(stderr, chunk) });
+      const withOutput = error => Object.assign(error, {
+        stdout: stdout.text,
+        stderr: stderr.text,
+        stdoutTruncated: stdout.truncated,
+        stderrTruncated: stderr.truncated,
+      });
       let finished = false;
       const timer = setTimeout(() => {
         if (finished) return;
         try { process.kill(-child.pid, 'SIGTERM') } catch {}
         setTimeout(() => { try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 250).unref();
-        reject(new Error('TEST_BUDGET_EXCEEDED'));
+        reject(withOutput(new Error('TEST_BUDGET_EXCEEDED')));
       }, remaining);
-      child.once('error', error => { finished = true; clearTimeout(timer); reject(error) });
-      child.once('exit', (code, signal) => {
+      child.once('error', error => { finished = true; clearTimeout(timer); reject(withOutput(error)) });
+      child.once('close', (code, signal) => {
         finished = true;
         clearTimeout(timer);
         if (code === 0) resolve();
-        else reject(new Error(`${ command } exited ${ code ?? signal }`));
+        else reject(withOutput(new Error(`${ command } exited ${ code ?? signal }`)));
       });
     });
   }
@@ -41,32 +78,40 @@ class ProcessRunner {
     if (remaining <= 0) return Promise.reject(new Error('TEST_BUDGET_EXCEEDED'));
     return new Promise((resolve, reject) => {
       let stdout = '';
+      let stderr = { text: '', truncated: false };
       let finished = false;
       let killTimer;
-      const child = this.spawnProcess(command, args, { stdio: ['ignore', 'pipe', 'inherit'] });
+      const child = this.spawnProcess(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const withOutput = error => Object.assign(error, {
+        stdout: stdout.slice(0, MAX_DIAGNOSTIC_BYTES),
+        stderr: stderr.text,
+        stdoutTruncated: Buffer.byteLength(stdout) > MAX_DIAGNOSTIC_BYTES,
+        stderrTruncated: stderr.truncated,
+      });
       const timer = setTimeout(() => {
         if (finished) return;
         finished = true;
         try { child.kill('SIGTERM') } catch {}
         killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 250);
         killTimer.unref();
-        reject(new Error('TEST_BUDGET_EXCEEDED'));
+        reject(withOutput(new Error('TEST_BUDGET_EXCEEDED')));
       }, remaining);
       child.stdout.on('data', chunk => { stdout += chunk });
+      child.stderr?.on('data', chunk => { process.stderr.write(chunk); stderr = captureText(stderr, chunk) });
       child.once('error', error => {
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
         if (finished) return;
         finished = true;
-        reject(error);
+        reject(withOutput(error));
       });
-      child.once('exit', code => {
+      child.once('close', code => {
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
         if (finished) return;
         finished = true;
         if (code === 0) resolve(stdout.trim());
-        else reject(new Error(`${ command } exited ${ code }`));
+        else reject(withOutput(new Error(`${ command } exited ${ code }`)));
       });
     });
   }
@@ -208,6 +253,18 @@ export class PerPrTestRunner {
       }
       this.output.log(`Per-PR tests completed in ${ ((this.clock.now() - started) / 1_000).toFixed(2) }s (budget: 60s).`);
     } catch (error) {
+      if (this.currentPhase !== 'vitest') {
+        const diagnostic = diagnosticFrom(error);
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        const outputDetail = [error?.stderr, error?.stdout].find(Boolean)?.split(/\r?\n/).filter(Boolean).join(' | ').slice(0, 500);
+        const annotation = `${this.currentPhase}: ${errorMessage}${outputDetail ? ` — ${outputDetail}` : ''}`;
+        this.output.error(`::error title=Agent-tests setup failed before Vitest::${escapeWorkflowCommand(annotation)}`);
+        const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+        if (summaryPath) {
+          appendFileSync(summaryPath,
+            `### Agent-tests setup failed before Vitest\n\nPhase: \`${this.currentPhase}\`\n\n<pre>${escapeHtml(diagnostic)}</pre>\n`);
+        }
+      }
       if (error instanceof Error && error.message === 'TEST_BUDGET_EXCEEDED') {
         const elapsedMs = Math.max(0, Math.floor(this.clock.now() - started));
         const remainingMs = Math.max(0, Math.floor(deadline - this.clock.now()));
