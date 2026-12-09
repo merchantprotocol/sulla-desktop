@@ -79,18 +79,78 @@ export class DesktopAgentLauncher {
 
     while (true) {
       const snapshot = await this.tools.call('check_agent_jobs', { jobId }, 'agents');
-      const job = findJob(snapshot, jobId) ?? snapshot;
-      const status = String(job?.status ?? '').toLowerCase();
-      if (['completed', 'done', 'succeeded'].includes(status)) {
+      const job = this.jobRecord(snapshot, jobId, label);
+      const status = this.terminalStatus(job);
+      if (['completed', 'done', 'succeeded', 'returned'].includes(status)) {
         return {
-          output: job.result?.output ?? job.output ?? job.result ?? job.summary ?? snapshot,
-          threadId: job.threadId ?? job.conversationId,
+          output: job.result?.output ?? job.output ?? job.result ?? job.summary ?? this.taskResult(job)?.output ?? snapshot,
+          threadId: job.threadId ?? job.conversationId ?? this.taskResult(job)?.threadId,
         };
       }
-      if (['failed', 'blocked', 'stopped', 'cancelled'].includes(status)) {
-        throw new Error(`Agent ${ label } ended ${ status }: ${ job.error ?? job.summary ?? 'no detail' }`);
+      if (['failed', 'blocked', 'stopped', 'cancelled', 'error', 'lost'].includes(status)) {
+        throw new Error(`Agent ${ label } ended ${ status }: ${ job.error ?? job.summary ?? this.taskResult(job)?.output ?? 'no detail' }`);
       }
       await this.wait(2_000);
     }
+  }
+
+  private jobRecord(snapshot: any, jobId: string, label: string): any {
+    const job = findJob(snapshot, jobId);
+    if (job) return job;
+
+    if (this.isJobNotFound(snapshot, jobId)) {
+      throw new Error(`Agent ${ label } job ${ jobId } was not found`);
+    }
+
+    // A direct by-id lookup may return the single record without an id field.
+    // Do not mistake a list response or a record for a different id for that job.
+    if (snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) && typeof snapshot.status === 'string') {
+      const snapshotId = snapshot.jobId ?? snapshot.id;
+      if (snapshotId === undefined) return snapshot;
+    }
+
+    throw new Error(`Agent ${ label } job ${ jobId } was not found`);
+  }
+
+  private isJobNotFound(snapshot: any, jobId: string): boolean {
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+      return typeof snapshot === 'string' && snapshot.toLowerCase().includes(jobId.toLowerCase()) && snapshot.toLowerCase().includes('not found');
+    }
+    const status = String(snapshot.status ?? '').toLowerCase().replace(/[_\s]+/g, '-');
+    if (['not-found', 'notfound'].includes(status)) return true;
+    const details = [snapshot.error, snapshot.message, snapshot.responseString]
+      .filter((value): value is string => typeof value === 'string')
+      .join('\n');
+    return details.toLowerCase().includes(jobId.toLowerCase()) && details.toLowerCase().includes('not found');
+  }
+
+  private terminalStatus(job: any): string {
+    const status = String(job?.status ?? '').toLowerCase();
+    if (this.isTerminalStatus(status)) return status;
+
+    const taskStatuses = [
+      ...(Array.isArray(job?.tasks) ? job.tasks.map((task: any) => String(task?.status ?? '').toLowerCase()) : []),
+      ...(Array.isArray(job?.results) ? job.results.map((result: any) => String(result?.status ?? '').toLowerCase()) : []),
+    ].filter(value => value.length > 0);
+    if (taskStatuses.length > 0 && taskStatuses.every(taskStatus => this.isTerminalStatus(taskStatus))) {
+      return taskStatuses.find(taskStatus => ['failed', 'blocked', 'stopped', 'cancelled', 'error', 'lost'].includes(taskStatus))
+        ?? taskStatuses[0];
+    }
+    return status;
+  }
+
+  private isTerminalStatus(status: string): boolean {
+    return ['completed', 'done', 'succeeded', 'returned', 'failed', 'blocked', 'stopped', 'cancelled', 'error', 'lost'].includes(status);
+  }
+
+  private taskResult(job: any): { output?: unknown; threadId?: string } | undefined {
+    const task = Array.isArray(job?.tasks) ? job.tasks[0] : undefined;
+    const result = Array.isArray(job?.results) ? job.results[0] : undefined;
+    const completion = task?.completion ?? result;
+    if (!task && !result) return undefined;
+    return {
+      output: completion?.output ?? task?.result,
+      threadId: completion?.threadId ?? task?.threadId,
+    };
   }
 }
