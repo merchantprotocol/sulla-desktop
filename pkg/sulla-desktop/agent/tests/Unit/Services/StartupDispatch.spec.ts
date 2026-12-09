@@ -98,7 +98,8 @@ describe('startup-only dispatch guard', () => {
     finish(); await Promise.all([...service.dispatchedRuns]);
   });
 
-  it('dispatches each interrupted sibling once as decisions expire without reclaiming the job or starting new work', async() => {
+  it.each([['container absent', false], ['container rehydrated', true]] as const)(
+    'dispatches each interrupted sibling once as decisions expire without reclaiming the job or starting new work (%s)', async(_runtime, runtimeBound) => {
     vi.useFakeTimers(); runtime.ready = true;
     const service = await fixture(); service.recoveryAbort = new AbortController();
     service.recoveryCutoff = Date.now(); service.agentInbox = { replayPending: vi.fn() };
@@ -111,7 +112,7 @@ describe('startup-only dispatch guard', () => {
     const registry = await import('../../../services/AgentContainerRuntimeRegistry');
     const pause = await import('../../../services/AgentLaunchPauseService');
     vi.spyOn(pause.agentLaunchPauseService, 'isPaused').mockResolvedValue(false);
-    vi.spyOn(registry, 'probeAgentContainerRuntime').mockReturnValue(false);
+    vi.spyOn(registry, 'probeAgentContainerRuntime').mockReturnValue(runtimeBound);
     vi.spyOn(agentWaitProvider.scheduler, 'start').mockResolvedValue(undefined);
     vi.spyOn(completion, 'recoverPendingAgentCompletions').mockResolvedValue(undefined);
     vi.spyOn(lifecycle.returnedTaskSettlement, 'settleStranded').mockResolvedValue(0);

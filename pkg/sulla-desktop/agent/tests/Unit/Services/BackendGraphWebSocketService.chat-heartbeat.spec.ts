@@ -96,6 +96,19 @@ describe('backend chat-heartbeat dispatch', () => {
     vi.useRealTimers();
   });
 
+  it('does not report a parked delegated runner as an active heartbeat owner', async() => {
+    // risk: a parent waiting on child results stays heartbeat-paused until its 6-hour expiry.
+    const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    const { GraphRegistry } = await import('../../../services/GraphRegistry');
+    const { agentJobLifecycle } = await import('../../../services/AgentJobLifecycleService');
+    vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state: {
+      metadata: { runtimeRunnerActive: true, delegatedRunActive: false },
+    } } as any);
+    vi.spyOn(agentJobLifecycle, 'hasLiveWaiter').mockReturnValue(true);
+
+    expect(BackendGraphWebSocketService.isThreadExecutionOwned(threadId)).toBe(false);
+  });
+
   it.each(['empty', 'mismatched'] as const)('runs the first due wake once after restart with %s graph state', async cache => {
     // risk: allocation leaves cycleComplete=false before ownership, self-fencing every beat.
     const saved = cache === 'mismatched' ? {
