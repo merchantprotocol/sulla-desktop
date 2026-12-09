@@ -164,15 +164,18 @@ export function contractReturnStatus(contract: AgentContractSpec, result: unknow
 export function formatContractResult(contract: AgentContractSpec, result: any, summary?: string): string {
   const lines: string[] = [];
   if (!contract.schema && result && typeof result === 'object') {
-    // The default contract has one content-bearing field: output. Its summary
-    // is metadata/fallback, not another body to concatenate. Prefer output by
-    // field identity rather than comparing text, so equal summary/output
-    // values are rendered once while identical text from separate jobs stays
-    // independent.
-    if (result.output !== undefined && result.output !== null && result.output !== '') {
-      lines.push(typeof result.output === 'string' ? result.output : JSON.stringify(result.output, null, 2));
+    // A string output is the body, so the summary is only its fallback. A
+    // structured output is a separate deliverable, so preserve both fields.
+    // Keep this field/type based: identical text from separate jobs stays
+    // independent and is never deduplicated by content.
+    const fallbackSummary = summary?.trim() || (typeof result.summary === 'string' ? result.summary.trim() : '');
+    if (typeof result.output === 'string') {
+      if (result.output.length > 0) lines.push(result.output);
+      else if (fallbackSummary) lines.push(fallbackSummary);
+    } else if (result.output !== undefined && result.output !== null) {
+      if (fallbackSummary) lines.push(fallbackSummary);
+      lines.push(JSON.stringify(result.output, null, 2));
     } else {
-      const fallbackSummary = summary?.trim() || (typeof result.summary === 'string' ? result.summary.trim() : '');
       if (fallbackSummary) lines.push(fallbackSummary);
     }
   } else if (contract.name === 'ui-test-issues' && result && typeof result === 'object') {

@@ -38,6 +38,16 @@ describe('orphaned child job delivery', () => {
     const summaryOnly = returnedJobResult({ ...task, result: { status: 'completed', summary: marker }, summary: marker }, 'worker', 'child-thread');
     expect(summaryOnly.output).toBe(marker);
 
+    const structuredTask: any = {
+      ...task,
+      summary: 'Fixed X in PR #1',
+      result: { status: 'completed', summary: 'Fixed X in PR #1', output: { pr: '#1' } },
+    };
+    const structuredResult = returnedJobResult(structuredTask, 'worker', 'child-thread');
+    const structuredParentInput = buildWakeContent('structured-child-job', [structuredResult]);
+    expect(structuredParentInput).toContain('Fixed X in PR #1');
+    expect(structuredParentInput).toContain('"pr": "#1"');
+
     // Identical text from two task identities is still two valid results; no text-based dedupe is allowed.
     const secondChildResult = { ...result, label: 'second worker' };
     const twoParentInputs = buildWakeContent('two-child-job', [result, secondChildResult]);
