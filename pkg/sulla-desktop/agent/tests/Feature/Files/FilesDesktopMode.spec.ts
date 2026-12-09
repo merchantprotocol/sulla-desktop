@@ -30,8 +30,19 @@ class DesktopFilesHttpServer {
   }
 
   async health(): Promise<{ status: number; json: unknown }> {
-    const response = await fetch(`${this.baseUrl}/healthz`);
-    return { status: response.status, json: await response.json() };
+    return new Promise((resolve, reject) => {
+      const request = http.get(new URL('/healthz', this.baseUrl), response => {
+        let text = '';
+        response.setEncoding('utf8');
+        response.on('data', chunk => text += chunk);
+        response.on('end', () => {
+          let json: unknown = text;
+          try { json = JSON.parse(text) } catch { /* non-JSON body */ }
+          resolve({ status: response.statusCode ?? 0, json });
+        });
+      });
+      request.on('error', reject);
+    });
   }
 
   async stop(): Promise<void> {
