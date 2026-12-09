@@ -11,6 +11,7 @@ import * as path from 'path';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
+import { truncateToolPayload } from './cliTranscriptToolPayload';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
@@ -71,6 +72,7 @@ export interface CliAgentSpec {
   buildArgs(context: CliAgentRunContext): string[];
   buildEnv?(context: CliAgentRunContext): Record<string, string>;
   encodePrompt?(prompt: string): string;
+  maxEncodedPromptBytes?:     number;
   parseEvent(event: any): CliAgentEventResult;
   writeMcpConfig?(session: RegisteredSession): string;
   isResumeFailure?(message: string): boolean;
@@ -80,29 +82,58 @@ function shq(value: string): string {
   return `'${ value.replace(/'/g, "'\\''") }'`;
 }
 
-function contentText(content: ChatMessage['content']): string {
+function contentText(content: ChatMessage['content'], boundToolPayloads = false): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return String(content ?? '');
   return content.map((block: any) => {
     if (block?.type === 'text') return String(block.text ?? '');
-    if (block?.type === 'tool_result') return typeof block.content === 'string' ? block.content : contentText(block.content);
-    if (block?.type === 'tool_use') return `[tool_use ${ block.name ?? 'tool' } ${ JSON.stringify(block.input ?? {}) }]`;
+    if (block?.type === 'tool_result') {
+      const text = typeof block.content === 'string' ? block.content : contentText(block.content, boundToolPayloads);
+      return boundToolPayloads ? truncateToolPayload(text, block) : text;
+    }
+    if (block?.type === 'tool_use') {
+      const text = JSON.stringify(block.input ?? {});
+      return `[tool_use ${ block.name ?? 'tool' } ${ boundToolPayloads ? truncateToolPayload(text, block.input) : text }]`;
+    }
     if (block?.type === 'image') return '[Image attachment is present in the Sulla conversation.]';
     return '';
   }).filter(Boolean).join('\n');
 }
 
+function transcriptEntry(message: ChatMessage, boundToolPayloads = false): string {
+  if (message.role === 'system') return '';
+  let text = contentText(message.content, boundToolPayloads).trim();
+  if (message.role === 'tool' && boundToolPayloads) text = truncateToolPayload(text, message.content);
+  if (!text) return '';
+  const label = message.role === 'assistant' ? 'Assistant' : message.role === 'user' ? 'User' : 'Tool';
+  return `${ label }:\n${ text }`;
+}
+
 function fullTranscript(messages: ChatMessage[]): string {
-  return messages
-    .filter(message => message.role !== 'system')
-    .map(message => {
-      const text = contentText(message.content).trim();
-      if (!text) return '';
-      const label = message.role === 'assistant' ? 'Assistant' : message.role === 'user' ? 'User' : 'Tool';
-      return `${ label }:\n${ text }`;
-    })
-    .filter(Boolean)
-    .join('\n\n');
+  return messages.map(message => transcriptEntry(message)).filter(Boolean).join('\n\n');
+}
+
+/** Keep the complete current request and replay only the recent history that fits the provider input. */
+function boundedTranscript(messages: ChatMessage[], fits: (prompt: string) => boolean): string {
+  const omitted = '[Earlier Sulla conversation history omitted for this provider session.]';
+  const entries = messages.map(message => transcriptEntry(message, true));
+  const full = entries.filter(Boolean).join('\n\n');
+  if (fits(full)) return full;
+  const latest = messages.findLastIndex((message, index) => message.role === 'user' && entries[index]);
+  if (latest < 0) return '';
+  const request = entries[latest];
+  let prompt = request;
+  for (let i = latest - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry) continue;
+    const next = `${ entry }\n\n${ prompt }`;
+    if (!fits(`${ omitted }\n\n${ next }`)) {
+      const notice = `${ omitted }\n\n${ prompt }`;
+      return fits(notice) ? notice : prompt;
+    }
+    prompt = next;
+  }
+  return prompt;
 }
 
 function latestTurn(messages: ChatMessage[]): string {
@@ -281,19 +312,28 @@ export class CliAgentService extends BaseLanguageModel {
 
     const conversationId = options.conversationId ?? '__default__';
     const existingSession = retryWithoutSession ? undefined : await this.getSession(conversationId);
-    const rawPrompt = existingSession ? latestTurn(messages) : fullTranscript(messages);
+    const systemPrompt = systemPromptFromMessages(messages);
+    const format = (text: string) => this.spec.systemPromptInUserMessage && systemPrompt
+      ? `<system_instructions>\n${ systemPrompt }\n</system_instructions>\n\n${ text }`
+      : text;
+    const encode = (text: string) => this.spec.encodePrompt?.(format(text)) ?? format(text);
+    const maxPromptBytes = this.spec.maxEncodedPromptBytes;
+    const fits = (text: string) => !maxPromptBytes || Buffer.byteLength(encode(text), 'utf8') <= maxPromptBytes;
+    const rawPrompt = existingSession ? latestTurn(messages)
+      : maxPromptBytes ? boundedTranscript(messages, fits) : fullTranscript(messages);
     if (!rawPrompt.trim()) throw new Error(`${ this.spec.name } received no extractable prompt.`);
 
-    const systemPrompt = systemPromptFromMessages(messages);
     const workerPrompt = await prepareWorkerTurnPrompt(options.state, rawPrompt);
     if (options.signal?.aborted) {
       const error = new Error(`${ this.spec.name } run aborted`);
       error.name = 'AbortError';
       throw error;
     }
-    const prompt = this.spec.systemPromptInUserMessage && systemPrompt
-      ? `<system_instructions>\n${ systemPrompt }\n</system_instructions>\n\n${ workerPrompt }`
-      : workerPrompt;
+    const prompt = encode(workerPrompt);
+    if (maxPromptBytes && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+      const { InfrastructureFailure } = await import('./providerRecovery');
+      throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
+    }
     const mcpSession = this.spec.buildEnv || this.spec.writeMcpConfig ? this.registerMcpSession(options.state) : null;
     const context: CliAgentRunContext = {
       existingSession,
@@ -477,7 +517,7 @@ export class CliAgentService extends BaseLanguageModel {
         stderrBuffer += chunk.toString('utf8');
       });
       proc.stdin.on('error', () => { /* early CLI exit */ });
-      proc.stdin.end(this.spec.encodePrompt?.(prompt) ?? prompt);
+      proc.stdin.end(prompt);
 
       proc.on('error', async(err) => {
         if (sessionId) {
