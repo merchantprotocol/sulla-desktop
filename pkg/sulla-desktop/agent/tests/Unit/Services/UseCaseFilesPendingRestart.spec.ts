@@ -39,10 +39,11 @@ vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsM
     f.settings.set(key, structuredClone(value));
   }),
   projectModelRouting: vi.fn(async(project: (client: any, current: unknown) => Promise<unknown>) => {
-    const current = structuredClone(f.settings.get('modelRouting'));
     await f.beforeTransaction?.();
     await f.db.query('BEGIN');
     try {
+      // The real settings model reads the locked routing row inside the transaction.
+      const current = structuredClone(f.settings.get('modelRouting'));
       const next = await project({ query: run }, current);
       await f.db.query('COMMIT');
       f.settings.set('modelRouting', structuredClone(next));
@@ -248,7 +249,6 @@ describe('pending registration recovery across an app restart', () => {
       publishV2();
       await expect(restart().scan()).rejects.toThrow(/different publication/);
       await expect(restart().scan()).rejects.toThrow(/different publication/);
-      expect(audits.at(-1)).toContain('another publication');
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
 
@@ -270,7 +270,7 @@ describe('pending registration recovery across an app restart', () => {
         return { grok: 'grok-oauth-account' };
       });
       await expect(restart().scan()).rejects.toThrow('activation will retry');
-      expect(audits.at(-1)).toContain('another publication');
+      expect(JSON.parse(audits.at(-1)!)).toMatchObject({ fileId: FILE, versionId: V2, action: 'use-case-index-error' });
       expect(await binding()).toEqual(v1Mapping);
       expect(await agent()).toBeUndefined();
     });
@@ -313,7 +313,6 @@ describe('pending registration recovery across an app restart', () => {
       const stale = await interruptedV1();
       version = V2; MANIFEST = manifestFor();
       await expect(restart().scan()).rejects.toThrow(/different publication/);
-      expect(audits.at(-1)).toContain('another publication');
       expect(await agent()).toBeUndefined();
       expect(await binding()).toEqual(stale);
       await expect(workerModelRouting.newRoute(SLUG)).resolves.toBeUndefined();

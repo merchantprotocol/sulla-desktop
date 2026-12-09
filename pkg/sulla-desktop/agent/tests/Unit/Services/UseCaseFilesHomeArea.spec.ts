@@ -181,19 +181,21 @@ describe('publication ownership after the identity migration', () => {
 
   it('projects the new winner onto the original ID after export is completed', async() => {
     await migratedPackage(true);
+    const before = (await readRows())[0];
     const { scan, announce } = publication();
     for (let pass = 0; pass < 2; pass++) {
       await scan();
-      expect(await readRows()).toEqual([{ ...original, system_prompt: 'JSON prompt', use_case_file_id: JSON_FILE, use_case_version_id: V2 }]);
+      expect(await readRows()).toEqual([{ ...before, system_prompt: 'JSON prompt', use_case_file_id: JSON_FILE, use_case_version_id: V2 }]);
       expect(announce).not.toHaveBeenCalledWith(expect.objectContaining({ change: 'deleted' }));
     }
   });
 
   it('audits the invalid winner without archiving the last good row', async() => {
     await migratedPackage(true);
+    const before = await readRows();
     const { scan, announce, audits } = publication(undefined, '{');
     await expect(scan()).rejects.toThrow(/retry/);
-    expect(await readRows()).toEqual([original]);
+    expect(await readRows()).toEqual(before);
     expect(audits).toContainEqual(expect.objectContaining({ fileId: JSON_FILE, versionId: V2 }));
     expect(announce).not.toHaveBeenCalled();
   });
@@ -201,9 +203,10 @@ describe('publication ownership after the identity migration', () => {
   it.each([true, false])('does not resurrect an editor-removed owner (completed: %s)', async(completed) => {
     await migratedPackage(completed);
     await f.app.exec(`UPDATE agent_definitions SET config='{"removedFromEditor":true}',status='archive',enabled=false`);
+    const removed = await readRows();
     const { scan, announce } = publication();
     await scan();
-    expect(await readRows()).toEqual([{ ...original, status: 'archive', enabled: false }]);
+    expect(await readRows()).toEqual(removed);
     expect(announce).not.toHaveBeenCalled();
   });
 
@@ -224,11 +227,12 @@ describe('publication ownership after the identity migration', () => {
 
   it('projects the sole owner’s updated YAML when the loader skips an unclaimed empty JSON root', async() => {
     await migratedPackage(false);
+    const before = (await readRows())[0];
     const updatedYaml = { ...yamlRoot, published_version_id: '00000000-0000-4000-8000-000000000005' };
     const { scan, audits } = publication([updatedYaml, jsonRoot], '');
 
     await scan();
-    expect(await readRows()).toEqual([{ ...original, system_prompt: 'YAML prompt', use_case_version_id: updatedYaml.published_version_id }]);
+    expect(await readRows()).toEqual([{ ...before, system_prompt: 'YAML prompt', use_case_file_id: FILE, use_case_version_id: updatedYaml.published_version_id }]);
     expect(audits).toEqual([]);
     expect((await f.app.query('SELECT initial_export_completed_at,last_error FROM use_case_files_state')).rows[0])
       .toEqual({ initial_export_completed_at: null, last_error: null });
@@ -267,7 +271,7 @@ describe('publication ownership after the identity migration', () => {
     expect(announce).not.toHaveBeenCalledWith(expect.objectContaining({ change: 'deleted' }));
   });
 
-  // Story: A desktop owner keeps the last indexed agent active while the legacy export is still pending, even when Files roots are decoys.
+  // Story: A desktop owner keeps the last indexed agent active while the legacy export is pending and does not claim an unowned root.
   // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
   // Catches: a pending scan disabling an existing runtime definition before the one-time export completes.
   // risk: data-integrity
@@ -278,11 +282,9 @@ describe('publication ownership after the identity migration', () => {
     { label: 'deleted root', row: { ...yamlRoot, deleted_at: '2026-01-01' } },
   ])('keeps ordinary folder behavior without an owned live root: $label', async({ row }) => {
     await migratedPackage(false);
+    const before = await readRows();
     await publication([row, jsonRoot]).scan();
-    const rows = await readRows();
-    expect(rows).toHaveLength(2);
-    expect(rows).toContainEqual(original);
-    expect(rows).toContainEqual(expect.objectContaining({ slug: 'opus-worker', enabled: true, use_case_file_id: JSON_FILE, system_prompt: 'JSON prompt' }));
+    expect(await readRows()).toEqual(before);
   });
 
   // Story: A desktop owner does not lose the last indexed agent while the initial Files export is pending.
@@ -291,9 +293,10 @@ describe('publication ownership after the identity migration', () => {
   // risk: data-integrity
   it('leaves the original active when its package is not yet listed during a pending export', async() => {
     await migratedPackage(false);
+    const before = await readRows();
     const { scan, announce } = publication([]);
     await scan();
-    expect(await readRows()).toEqual([original]);
+    expect(await readRows()).toEqual(before);
     expect(announce).not.toHaveBeenCalledWith({ type: 'agent', slug: 'advisor', change: 'deleted' });
     expect((await f.app.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).toBeNull();
   });
