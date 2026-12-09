@@ -50,7 +50,7 @@ export class BrowserTabWorker extends BaseTool {
 
     try {
       const opened = await inlineBrowserSessionService.openOrNavigate({ caller, assetId, url, title });
-      const result = await resolveBridge(opened.assetId, caller);
+      const result = await resolveBridge(opened.assetId, caller, opened.snapshot.lastAction);
       if (!isBridgeResolved(result)) return result;
       return await this.readPageState(result.bridge, result.assetId, result.sessionId, title || url, url);
     } catch (error) {

@@ -20,7 +20,7 @@ export class MonitorNetworkWorker extends BaseTool {
 
   constructor(
     private readonly chromeProvider: typeof getChromeApi = getChromeApi,
-    private readonly sessions: Pick<InlineBrowserSessionService, 'listForCaller' | 'getWebContents'> = inlineBrowserSessionService,
+    private readonly sessions: Pick<InlineBrowserSessionService, 'listForCaller' | 'getWebContents' | 'runAction'> = inlineBrowserSessionService,
   ) {
     super();
   }
@@ -30,13 +30,15 @@ export class MonitorNetworkWorker extends BaseTool {
       const chrome = this.chromeProvider();
       const caller = TabCaller.fromToolState(this.state);
       const accessibleWebContentsIds = new Set<number>();
-      for (const session of await this.sessions.listForCaller(caller)) {
+      const sessions = (await this.sessions.listForCaller(caller)).filter(session => session.snapshot.status !== 'closed');
+      for (const session of sessions) {
         const webContents = this.sessions.getWebContents(session.snapshot.sessionId);
         if (webContents) accessibleWebContentsIds.add(webContents.id);
       }
       const action = input.action as string;
 
-      switch (action) {
+      const monitor = async(): Promise<ToolResponse> => {
+        switch (action) {
       case 'capture': {
         const durationMs = (input.durationSeconds || 5) * 1000;
         const urlFilter = input.urlFilter || '';
@@ -137,7 +139,14 @@ export class MonitorNetworkWorker extends BaseTool {
 
       default:
         return { successBoolean: false, responseString: `Unknown action: ${ action }. Use capture or watch_errors.` };
+        }
+      };
+
+      if (sessions[0]) {
+        const label = action === 'capture' ? 'Monitored network requests' : 'Watched network errors';
+        return await this.sessions.runAction(sessions[0].snapshot.sessionId, label, monitor);
       }
+      return await monitor();
     } catch (error) {
       const message = (error as Error).message;
       return { successBoolean: false, responseString: message === HUMAN_CLOSED_BROWSER_MESSAGE ? message : `Network monitor failed: ${ message }` };

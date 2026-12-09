@@ -8,6 +8,7 @@ import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 import { BaseTool, ToolResponse } from '../base';
 import { extractReadableContent } from './readability-extract';
+import { isBridgeResolved, resolveBridge } from './resolve_bridge';
 
 /**
  * Synthesize Tabs Tool — extracts reader-mode content from multiple open
@@ -48,8 +49,8 @@ export class SynthesizeTabsWorker extends BaseTool {
       }
 
       const results = await Promise.all(targetSessions.map(async(session) => {
-        const bridgeResult = await inlineBrowserSessionService.bridgeForCaller(caller, session.assetId);
-        if ('error' in bridgeResult) return { assetId: session.assetId, title: '[unavailable]', url: '[omitted]', content: '' };
+        const bridgeResult = await resolveBridge(session.assetId, caller, 'Read page content');
+        if (!isBridgeResolved(bridgeResult)) return { assetId: session.assetId, title: '[unavailable]', url: '[omitted]', content: '' };
         const bridge = bridgeResult.bridge;
         let content = '';
         let title = await bridge.getPageTitle().catch(() => '[unavailable]');

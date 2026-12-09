@@ -40,9 +40,10 @@ describe('monitor_network caller-scoped requests', () => {
     // risk: tenant isolation — a process-wide observer must not disclose URLs from tabs outside this caller's registry view.
     const sessions = {
       listForCaller: async(caller: TabCaller) => caller.threadId === 'network-agent-a'
-        ? [{ snapshot: { sessionId: 'network-a-own' } } as any]
+        ? [{ snapshot: { sessionId: 'network-a-own', status: 'idle' } } as any]
         : [],
       getWebContents: (sessionId: string) => ports.webContentsByAssetId.get(sessionId) ?? null,
+      runAction: async(_sessionId: string, _description: string, operation: () => Promise<unknown>) => operation(),
     };
     const worker = new MonitorNetworkProbe(undefined, sessions);
     worker.setState({ metadata: { threadId: 'network-agent-a' } });
