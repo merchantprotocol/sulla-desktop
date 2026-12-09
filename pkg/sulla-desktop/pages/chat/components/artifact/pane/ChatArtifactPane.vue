@@ -38,9 +38,11 @@
           :location="header.location"
           :updated-label="updatedLabel"
           :can-open-in-tab="header.canOpenInTab"
+          :back-label="item?.kind === 'inline-browser' ? 'Back in chat' : 'Back to chat'"
+          :close-label="item?.kind === 'inline-browser' ? 'Close browser' : 'Close pane'"
           :full-width="state.fullWidth"
-          @back="close"
-          @close="close"
+          @back="onBack"
+          @close="item?.kind === 'inline-browser' ? closeBrowser() : close()"
           @full-width="controller?.toggleFullWidth()"
           @open-in-tab="openInTab"
         />
@@ -63,12 +65,18 @@
             @open-in-tab="openInTab"
           />
           <ChatPaneArtifactBody
-            v-else
+            v-else-if="item.kind === 'artifact'"
             :key="itemKey"
             :thread-id="threadId"
             :artifact-id="item.artifactId"
             :title="item.title"
             :services="paneServices"
+            @meta="onMeta"
+          />
+          <ChatPaneAgentBrowserBody
+            v-else
+            :key="itemKey"
+            :session="browserSession"
             @meta="onMeta"
           />
         </div>
@@ -78,9 +86,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, shallowRef, watch } from 'vue';
 
 import type { ChatPaneItem, ChatPaneShowEvent } from '@pkg/shared/chatPane';
+import type { InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import type { ChatPaneBodyMeta, ChatPaneIconName } from '@pkg/pages/chat/services/pane/ChatPaneBodyMeta';
 import type { ChatPaneController, ChatPaneShowOutcome, ChatPaneViewState } from '@pkg/pages/chat/services/pane/ChatPaneController';
 import { CHAT_PANE_CONTROLLER_KEY } from '@pkg/pages/chat/services/pane/ChatPaneInjection';
@@ -88,12 +97,16 @@ import { ChatPaneRendererServices } from '@pkg/pages/chat/services/pane/ChatPane
 import type { ChatPaneServices } from '@pkg/pages/chat/services/pane/ChatPaneServices';
 import type { ChatPaneShowListener } from '@pkg/pages/chat/services/pane/ChatPaneShowListener';
 import { ChatPaneStateStore } from '@pkg/pages/chat/services/pane/ChatPaneStateStore';
+import { INLINE_BROWSER_SESSION_STORE_KEY } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
+import { InlineBrowserPanePlacementCoordinator } from '@pkg/pages/chat/services/InlineBrowserPanePlacementCoordinator';
+import { CHAT_ACTION_TOAST_KEY } from '@pkg/pages/chat/services/browser/ChatActionToastController';
 
 import ChatPaneArtifactBody from './ChatPaneArtifactBody.vue';
 import ChatPaneDivider from './ChatPaneDivider.vue';
 import ChatPaneFileBody from './ChatPaneFileBody.vue';
 import ChatPaneHeader from './ChatPaneHeader.vue';
 import ChatPaneWebBody from './ChatPaneWebBody.vue';
+import ChatPaneAgentBrowserBody from './ChatPaneAgentBrowserBody.vue';
 
 const props = defineProps<{ threadId: string; services?: ChatPaneServices; drawerOpen?: boolean }>();
 const emit = defineEmits<{
@@ -103,6 +116,9 @@ const emit = defineEmits<{
 }>();
 
 const paneServices = props.services ?? new ChatPaneRendererServices().create();
+const inlineBrowserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY, null);
+const toast = inject(CHAT_ACTION_TOAST_KEY, undefined);
+const browserPlacementCoordinator = new InlineBrowserPanePlacementCoordinator();
 const controller = shallowRef<ChatPaneController | null>(null);
 const state = shallowRef<ChatPaneViewState>({ ...ChatPaneStateStore.defaults(), threadId: '', fullWidth: false, showCount: 0 });
 const body = ref<HTMLElement | null>(null);
@@ -116,6 +132,10 @@ let listener: ChatPaneShowListener | null = null;
 let unsubscribe: () => void = () => undefined;
 
 const item = computed(() => state.value.item);
+const browserSession = computed<InlineBrowserSessionSnapshot | null>(() => {
+  if (item.value?.kind !== 'inline-browser' || !inlineBrowserSessions) return null;
+  return inlineBrowserSessions.forThread(props.threadId).find(session => session.sessionId === item.value?.sessionId) ?? null;
+});
 const isOpen = computed(() => state.value.open && !!state.value.item);
 const itemKey = computed(() => (item.value ? `${ paneServices.identity.key(item.value) }#${ state.value.showCount }` : ''));
 const updatedLabel = computed(() => paneServices.clock.label(meta.updatedAt ?? state.value.shownAt));
@@ -123,23 +143,31 @@ const header = computed(() => ({
   name:         meta.name || fallbackName(item.value),
   location:     meta.location || fallbackLocation(item.value),
   icon:         meta.icon,
-  canOpenInTab: meta.canOpenInTab,
+  canOpenInTab: meta.canOpenInTab || (item.value?.kind === 'inline-browser' && browserSession.value !== null && browserSession.value.status !== 'closed'),
 }));
 
 function fallbackName(value: ChatPaneItem | null): string {
   if (!value) return '';
   if (value.kind === 'file') return value.name;
   if (value.kind === 'url') return value.title || paneServices.address.display(value.url);
+  if (value.kind === 'inline-browser') return value.title || browserSession.value?.title || 'Agent browser';
   return value.title || 'Artifact';
 }
 function fallbackLocation(value: ChatPaneItem | null): string {
   if (!value) return '';
   if (value.kind === 'file') return value.path;
   if (value.kind === 'url') return paneServices.address.display(value.url);
+  if (value.kind === 'inline-browser') return browserSession.value?.url || 'Agent browser';
   return 'Chat artifact';
 }
 function resetMeta(value: ChatPaneItem | null): void {
-  Object.assign(meta, { name: '', location: '', updatedAt: null, icon: value?.kind === 'url' ? 'browser' : 'document', canOpenInTab: false, address: value?.kind === 'url' ? value.url : '' });
+  const isBrowser = value?.kind === 'inline-browser';
+  Object.assign(meta, {
+    name: '', location: '', updatedAt: null,
+    icon: value?.kind === 'url' || isBrowser ? 'browser' : 'document',
+    canOpenInTab: false,
+    address: value?.kind === 'url' ? value.url : isBrowser ? browserSession.value?.url ?? '' : '',
+  });
 }
 function onMeta(next: ChatPaneBodyMeta): void {
   Object.assign(meta, Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined)));
@@ -165,6 +193,19 @@ function bind(threadId: string): void {
   });
   listener = paneServices.createListener(next, (outcome, event) => emit('shown', outcome, event));
   listener.start();
+  reconcileBrowserPlacements();
+}
+
+function reconcileBrowserPlacements(): void {
+  const activeController = controller.value;
+  const threadId = props.threadId;
+  if (!activeController || !threadId) return;
+  for (const session of inlineBrowserSessions?.forThread(threadId) ?? []) {
+    const current = activeController.snapshot();
+    const action = browserPlacementCoordinator.observe(session, current.item, current.userClosed, threadId);
+    if (action?.kind === 'show') activeController.apply(action.event);
+    else if (action?.kind === 'close') activeController.close();
+  }
 }
 
 function close(): void {
@@ -173,9 +214,47 @@ function close(): void {
   emit('closed', shown);
 }
 
+function onBack(): void {
+  if (item.value?.kind === 'inline-browser') void backInChat();
+  else close();
+}
+
+async function backInChat(): Promise<void> {
+  const session = browserSession.value;
+  if (!session || !inlineBrowserSessions) { close(); return; }
+  try {
+    await inlineBrowserSessions.setPlacement(session.sessionId, 'chat');
+    controller.value?.close();
+  } catch {
+    toast?.show('Could not move the browser back into chat.');
+  }
+}
+
+async function closeBrowser(): Promise<void> {
+  const session = browserSession.value;
+  if (!session || !inlineBrowserSessions) return;
+  try {
+    await inlineBrowserSessions.close(session.sessionId);
+    controller.value?.close();
+  } catch {
+    toast?.show('Could not close the browser.');
+  }
+}
+
 async function openInTab(): Promise<void> {
   const value = item.value;
   if (!value) return;
+  if (value.kind === 'inline-browser') {
+    const session = browserSession.value;
+    if (!session || !inlineBrowserSessions) return;
+    try {
+      await inlineBrowserSessions.openInTab(session.sessionId);
+      toast?.show('Opened in a browser tab. Sulla keeps working there; this card links to it.');
+    } catch {
+      toast?.show('Could not open the browser in a tab.');
+    }
+    return;
+  }
   if (value.kind === 'file') await paneServices.tabs.openFile(value.fileId);
   else if (value.kind === 'url') await paneServices.tabs.openUrl(meta.address || value.url);
   else {
@@ -183,6 +262,9 @@ async function openInTab(): Promise<void> {
     if (loaded.status === 'ready' && loaded.record.filesFileId) await paneServices.tabs.openFile(loaded.record.filesFileId);
   }
 }
+
+watch(() => props.threadId, () => { browserPlacementCoordinator.reset(); }, { flush: 'sync' });
+watch(() => inlineBrowserSessions?.forThread(props.threadId) ?? [], reconcileBrowserPlacements, { immediate: true });
 
 /** Chip clicks (S3) call this with origin 'user'; it also focuses Open in tab like the mockup. */
 async function show(event: ChatPaneShowEvent): Promise<ChatPaneShowOutcome> {

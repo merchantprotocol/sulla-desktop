@@ -100,6 +100,7 @@
         @enter="controller.cancelTooltipClose()"
         @leave="controller.scheduleTooltipClose()"
         @open="agentId => controller.openAgent(agentId)"
+        @open-browser="identity => emit('open-browser', identity)"
         @register-element="element => controller.registerPopover(element)"
       />
     </Teleport>
@@ -133,7 +134,10 @@ const props = defineProps<{
   now?: () => number;
 }>();
 
-const emit = defineEmits<{ 'open-agent': [payload: { agentId: string }] }>();
+const emit = defineEmits<{
+  'open-agent': [payload: { agentId: string }];
+  'open-browser': [identity: { jobId: string; taskIndex: number }];
+}>();
 const sources: WorkerChartControllerSources = {
   root: computed(() => props.root),
   chatColumnWidth: computed(() => props.chatColumnWidth),

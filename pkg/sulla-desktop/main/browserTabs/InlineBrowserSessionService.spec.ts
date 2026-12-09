@@ -16,13 +16,21 @@ class InlineSessionHarness implements InlineBrowserSessionViewPort {
   readonly views = new Map<string, WebContentsView>();
   readonly contents = new Map<string, any>();
   readonly window = { id: 27, isDestroyed: () => false, webContents: { isDestroyed: () => false } } as unknown as BrowserWindow;
+  readonly createdWithOwner: (BrowserWindow | null)[] = [];
+  readonly ownerThreadIds: string[] = [];
   readonly destroyView = vi.fn((sessionId: string) => {
     this.views.delete(sessionId);
     this.contents.delete(sessionId);
   });
   readonly resetHumanInput = vi.fn();
 
-  createView(sessionId: string, url: string): WebContentsView {
+  async ownerWindowForThread(rootThreadId: string): Promise<BrowserWindow | null> {
+    this.ownerThreadIds.push(rootThreadId);
+    return this.window;
+  }
+
+  createView(sessionId: string, url: string, ownerWindow: BrowserWindow | null): WebContentsView {
+    this.createdWithOwner.push(ownerWindow);
     const webContents = new EventEmitter() as any;
     webContents.url = url;
     webContents.title = 'Example';
@@ -70,6 +78,14 @@ describe('InlineBrowserSessionService', () => {
     expect(service.findForCaller(unownedCaller)).toBeNull();
     expect(await service.bridgeForCaller(unownedCaller)).toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
     expect(service.listForThread('root-chat').map(session => session.sessionId)).toEqual([first.snapshot.sessionId, second.snapshot.sessionId]);
+  });
+
+  it('binds the native session view to the window resolved for its root chat thread', async() => { // risk: native browser view appears in the focused window instead of its chat's window
+    const opened = await service.openOrNavigate({ caller: caller({ rootThreadId: 'second-window-chat' }), assetId: 'owner-check', url: 'https://owner.example.test/' });
+
+    expect(views.ownerThreadIds).toEqual(['second-window-chat']);
+    expect(views.createdWithOwner).toEqual([views.window]);
+    expect(service.ownerWindowId(opened.snapshot.sessionId)).toBe(views.window.id);
   });
 
   it('restores a loading state after page-state reads instead of marking a pending navigation idle', async() => {
