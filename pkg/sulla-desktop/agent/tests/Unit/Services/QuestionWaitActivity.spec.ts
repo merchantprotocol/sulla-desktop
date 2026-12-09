@@ -34,7 +34,7 @@ vi.mock('@pkg/agent/database/models/AgentJobMessagingModel', () => ({
 }));
 vi.mock('@pkg/agent/app/Providers/AgentJobServiceProvider', () => ({
   agentJobProvider: {
-    states: { touch: progress.touch },
+    states: { touch: progress.touch, notifyPresentationChange: vi.fn() },
     reviewItems: { itemsForTask: progress.itemsForTask },
   },
 }));
@@ -140,10 +140,10 @@ class QuestionWaitFixture {
     return (new MCPServerHost() as any).buildMcpServer(session)._registeredTools.ask_user_question;
   }
 
-  async askInProcess(threadId: string, channel = DESKTOP): Promise<any> {
+  async askInProcess(threadId: string, channel = DESKTOP, input: unknown = QUESTION): Promise<any> {
     const worker = new AskUserQuestionWorker() as any;
     worker.state = { metadata: { threadId, wsChannel: channel } };
-    return worker._validatedCall(QUESTION);
+    return worker._validatedCall(input);
   }
 }
 
@@ -219,16 +219,18 @@ describe('question receipts and check-in trace projection', () => {
     // risk: question liveness — multiple durable cards must coexist while the delegated task stays runnable.
     const park = await trackQuestionParking();
     const fixture = new QuestionWaitFixture('concurrent-cards');
-    const handler = fixture.mcpQuestionTool(CHILD_THREAD, 'fixture-child-channel').handler;
     const firstQuestion = QUESTION;
     const secondQuestion = { questions: [{ question: 'Which route?', options: [{ label: 'North' }, { label: 'South' }] }] };
-    const [firstReply, secondReply] = await Promise.all([handler(firstQuestion, {}), handler(secondQuestion, {})]);
-    const receiptId = (reply: any) => reply.content?.[0]?.text?.match(/\(request ([^)]+)\)/)?.[1];
+    const [firstReply, secondReply] = await Promise.all([
+      fixture.askInProcess(CHILD_THREAD, 'fixture-child-channel', firstQuestion),
+      fixture.askInProcess(CHILD_THREAD, 'fixture-child-channel', secondQuestion),
+    ]);
+    const receiptId = (reply: any) => reply.responseString?.match(/\(request ([^)]+)\)/)?.[1];
     const firstReceiptId = receiptId(firstReply);
     const secondReceiptId = receiptId(secondReply);
 
-    expect(firstReply.isError).toBeFalsy();
-    expect(secondReply.isError).toBeFalsy();
+    expect(firstReply.successBoolean).toBe(true);
+    expect(secondReply.successBoolean).toBe(true);
     expect(firstReceiptId).toBeTruthy();
     expect(secondReceiptId).toBeTruthy();
     expect(firstReceiptId).not.toBe(secondReceiptId);
@@ -251,8 +253,8 @@ describe('question receipts and check-in trace projection', () => {
       expect.objectContaining({ status: 'pending', conversationId: CHILD_THREAD }),
       expect.objectContaining({ status: 'pending', conversationId: CHILD_THREAD }),
     ]));
-    const firstReplyIds = records.filter(record => firstReply.content[0].text.includes(record.id)).map(record => record.id);
-    const secondReplyIds = records.filter(record => secondReply.content[0].text.includes(record.id)).map(record => record.id);
+    const firstReplyIds = records.filter(record => firstReply.responseString.includes(record.id)).map(record => record.id);
+    const secondReplyIds = records.filter(record => secondReply.responseString.includes(record.id)).map(record => record.id);
     expect(firstReplyIds).toHaveLength(1);
     expect(secondReplyIds).toHaveLength(1);
     expect(firstReplyIds[0]).not.toBe(secondReplyIds[0]);
@@ -274,8 +276,6 @@ describe('question receipts and check-in trace projection', () => {
       savedCheckins.push(checkin);
       return { target, checkin, blockersChanged: true };
     });
-    progress.publish.mockResolvedValue(undefined);
-
     const progressReply = await new ReportProgressHarness().run(target.threadId, {
       step: 'progress', summary: CHECKIN_PROGRESS, percent: 40,
     });

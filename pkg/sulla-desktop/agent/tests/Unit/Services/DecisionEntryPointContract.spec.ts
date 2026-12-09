@@ -19,6 +19,8 @@
  *       the duplicate is refused; ancestor authorization is covered by route-focused specs.
  */
 
+import '../../Support/TestHomeEnv';
+
 import fs from 'node:fs';
 import path from 'node:path';
 

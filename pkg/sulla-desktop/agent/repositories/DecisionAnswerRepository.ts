@@ -49,8 +49,8 @@ export class DecisionAnswerRepository {
           -- attention to answered and delivery to queued, so a concurrent second retry no longer matches.
           OR (status='answered' AND record->>'answerDelivery'='interrupted' AND record->>'attention'='active' AND $8::jsonb->>'kind'='human'))
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
-        AND ($8::jsonb->>'kind'='human' OR ($11::text<>$2 AND (
-          EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(record#>'{route,chain}','[]'::jsonb)) ancestor
+        AND ($8::jsonb->>'kind'='human' OR ($11::text<>$2 AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(COALESCE(record#>'{route,chain}','[]'::jsonb)) ancestor
             WHERE ancestor->>'kind'='agent' AND ancestor->>'threadId'=$11)))
         AND COALESCE(record#>>'{payload,lateAnswerDelivered}','false') <> 'true'
       RETURNING record
@@ -128,8 +128,8 @@ export class DecisionAnswerRepository {
         AND (status='expired' OR status IN ('pending','deferred')
           OR (status='answered' AND record->>'answerDelivery' IS NULL AND record->'answeredBy'=$3::jsonb AND record->'answers'=$2::jsonb))
         AND (status='answered' OR COALESCE(record->>'attention','') NOT IN ('answered','dismissed'))
-        AND ($3::jsonb->>'kind'='human' OR ($5::text<>$4 AND (
-          EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(record#>'{route,chain}','[]'::jsonb)) ancestor
+        AND ($3::jsonb->>'kind'='human' OR ($5::text<>$4 AND EXISTS (
+          SELECT 1 FROM jsonb_array_elements(COALESCE(record#>'{route,chain}','[]'::jsonb)) ancestor
             WHERE ancestor->>'kind'='agent' AND ancestor->>'threadId'=$5))) RETURNING record`,
     [record.id, JSON.stringify(answers), JSON.stringify(actor), record.conversationId,
       actor.kind === 'agent' ? actor.threadId ?? '' : '', JSON.stringify(history)]);

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import '../../../Support/TestHomeEnv';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocked = vi.hoisted(() => ({ answerAsAgent: vi.fn(async(..._args: unknown[]) => ({ settled: true })) }));
