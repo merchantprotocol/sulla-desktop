@@ -189,4 +189,38 @@ describe('AgentCompletionRecoveryService', () => {
     expect(inbox.format(entries)).toContain('[job state: parked]');
     recovery.dispose();
   });
+
+  it('recovers a returned result before the dispatcher starts, then acknowledges it only after parent consumption', async() => {
+    // risk: startup recovery must survive graph startup ordering without marking an unseen result delivered.
+    const completion = result('parent-restart');
+    const task: any = { completion, returnedAt: 10, completionDeliveredAt: undefined };
+    const job: any = {
+      jobId: 'job-parent-restart', status: 'parked', createdAt: 1, finishedAt: 10, taskCount: 1,
+      tasks: [task], results: [completion], parentChannel: 'parent', parentThreadId: 'thread',
+    };
+    const source = {
+      getPendingCompletions: vi.fn(async() => task.completionDeliveredAt ? [] : [job]),
+    };
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const recovery = new AgentCompletionRecoveryService(source, inbox, undefined, () => 100);
+    const dispatch = vi.fn();
+
+    await recovery.recover();
+    expect(inbox.pendingCount()).toBe(1);
+    expect(task.completionDeliveredAt).toBeUndefined();
+
+    inbox.registerIdleDispatcher(dispatch);
+    expect(dispatch).toHaveBeenCalledOnce();
+    const [received] = inbox.take('parent', 'thread');
+    const acknowledgements = new CompletionAcknowledgementService({
+      markTaskCompletionDelivered: async() => { task.completionDeliveredAt = 100; },
+      releaseTaskCompletion: async() => { task.completionDeliveredAt = undefined; },
+    }, { markDelivered: async() => {} } as any, inbox);
+    await acknowledgements.acknowledge(received);
+
+    expect(task.completionDeliveredAt).toBe(100);
+    const restartedInbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    await new AgentCompletionRecoveryService(source, restartedInbox).recover();
+    expect(restartedInbox.pendingCount()).toBe(0);
+  });
 });

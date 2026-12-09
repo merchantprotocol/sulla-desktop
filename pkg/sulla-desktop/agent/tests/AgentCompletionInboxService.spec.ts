@@ -35,6 +35,18 @@ describe('AgentCompletionInboxService', () => {
     expect(inbox.take('parent', 'thread').map(entry => entry.taskIndex)).toEqual([0, 1]);
   });
 
+  it('wakes queued completions when the graph dispatcher registers after startup recovery', () => {
+    // risk: a durable completion recovered before graph startup can remain queued forever without a wake.
+    const { inbox } = createInbox();
+    const dispatch = vi.fn();
+    inbox.enqueue('parent', 'thread', completion('recovered-before-dispatcher', 0));
+
+    inbox.registerIdleDispatcher(dispatch);
+
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(inbox.take('parent', 'thread')).toEqual([expect.objectContaining({ jobId: 'recovered-before-dispatcher', taskIndex: 0 })]);
+  });
+
   it('stamps the original completion enqueue time used by parent wait measurement', () => {
     // risk: parent-input dwell reports must use the real completion queue time.
     const { inbox } = createInbox(() => 1234);

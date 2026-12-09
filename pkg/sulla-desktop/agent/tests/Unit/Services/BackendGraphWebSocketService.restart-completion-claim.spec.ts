@@ -51,4 +51,59 @@ describe('restart completion claim ownership', () => {
 
     expect(takeAgentCompletions(channel, threadId)).toEqual([expect.objectContaining({ jobId: completion.jobId, taskIndex: 0 })]);
   });
+
+  it('requeues a returned result when an idle parked parent wake is deferred, then suppresses duplicates after receipt', async() => {
+    const channel = 'parked-parent-retry';
+    const threadId = 'parked-parent-retry-thread';
+    const entry = { jobId: 'parked-child', taskIndex: 0, results: [{ label: 'worker', status: 'completed', output: 'done', threadId: 'child' }] } as any;
+    const inbox = await import('../../../services/AgentCompletionInbox');
+    const { agentCompletionProvider } = await import('../../../app/Providers/AgentCompletionServiceProvider');
+    inbox.clearCompletionInboxes();
+    const wakeHints = vi.fn();
+    inbox.registerCompletionIdleDispatcher(wakeHints);
+    const pendingRetries: Array<() => void> = [];
+    const inboxService = agentCompletionProvider.inbox as any;
+    const originalBackoff = inboxService.backoff;
+    inboxService.backoff = {
+      isWaiting: () => false,
+      schedule: (_key: string, retry: () => void) => { pendingRetries.push(retry); return 1_000; },
+      clear: () => undefined,
+    };
+
+    try {
+      const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+      const { GraphRegistry } = await import('../../../services/GraphRegistry');
+      const { parkedAgentRehydrator } = await import('../../../services/ParkedAgentRehydrator');
+      vi.spyOn(GraphRegistry, 'get').mockReturnValue(undefined);
+      vi.spyOn(parkedAgentRehydrator, 'isTerminalDelegatedThread').mockResolvedValue(false);
+      vi.spyOn(parkedAgentRehydrator, 'resolve').mockResolvedValue(null);
+      inbox.enqueueAgentCompletion(channel, threadId, entry);
+
+      const service = Object.create(BackendGraphWebSocketService.prototype);
+      const dispatch = vi.fn().mockResolvedValueOnce('deferred').mockResolvedValueOnce('accepted');
+      Object.assign(service, {
+        recoveryAbort: new AbortController(),
+        completionHandoff: { deliver: vi.fn(async() => false) },
+        hasActiveRun: vi.fn(() => false),
+        dispatchToAgent: dispatch,
+      });
+
+      await service.handleCompletionWake(channel, threadId);
+      await vi.waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(pendingRetries).toHaveLength(1));
+      expect(inbox.takeAgentCompletions(channel, threadId)).toEqual([]);
+
+      pendingRetries[0]();
+      expect(wakeHints).toHaveBeenCalledTimes(2);
+      expect(inbox.takeAgentCompletions(channel, threadId)).toEqual([entry]);
+      await service.handleCompletionWake(channel, threadId);
+      await vi.waitFor(() => expect(dispatch).toHaveBeenCalledTimes(2));
+      inbox.completionInboxStore.acknowledge(entry);
+
+      expect(inbox.enqueueAgentCompletion(channel, threadId, entry)).toBe(false);
+      expect(wakeHints).toHaveBeenCalledTimes(2);
+    } finally {
+      inboxService.backoff = originalBackoff;
+    }
+  });
 });
