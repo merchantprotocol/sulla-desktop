@@ -66,10 +66,12 @@ export interface ConversationEvent {
   [key: string]: unknown;
 }
 
-/** Producer identity plus the optional lifecycle fields stored with a message. */
-export interface ConversationMessageProducerMetadata extends ProducerIdentity {
+/** Assistant producer or durable input identity plus optional reply lifecycle fields. */
+export interface ConversationMessageProducerMetadata {
+  producer?: ProducerIdentity;
   disposition?: string;
   supersededBy?: ProducerIdentity;
+  inputProducerId?: string;
 }
 
 // ── Formatting helpers (conversation) ──

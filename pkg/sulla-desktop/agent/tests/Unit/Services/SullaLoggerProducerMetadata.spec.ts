@@ -42,7 +42,7 @@ describe('SullaLogger producer metadata', () => {
     vi.spyOn(ConversationHistoryModel, 'updateActivity').mockResolvedValue(undefined);
 
     logger.logMessage('thread-producer-test', 'assistant', 'partial attempt content', {
-      ...firstAttempt,
+      producer: firstAttempt,
       disposition: 'interim',
       supersededBy: secondAttempt,
     });
@@ -52,9 +52,10 @@ describe('SullaLogger producer metadata', () => {
       supersededBy: secondAttempt,
     });
     logger.logMessage('thread-producer-test', 'assistant', 'final answer content', {
-      ...secondAttempt,
+      producer: secondAttempt,
       disposition: 'final',
     });
+    logger.logMessage('thread-producer-test', 'user', 'input question', { inputProducerId: 'user:stable-id' });
     logger.logMessage('thread-producer-test', 'user', 'legacy question');
 
     const records = appender.writes
@@ -63,19 +64,20 @@ describe('SullaLogger producer metadata', () => {
     const messages = records.filter(record => record.type === 'message');
     const partial = messages.find(record => record.content === 'partial attempt content');
     const final = messages.find(record => record.content === 'final answer content');
+    const input = messages.find(record => record.content === 'input question');
     const legacy = messages.find(record => record.content === 'legacy question');
     const superseded = records.find(record => record.type === 'reply_attempt_superseded');
 
     expect(partial).toMatchObject({
-      producerKind: 'assistant_reply', runId: firstAttempt.runId, replyId: firstAttempt.replyId,
-      attempt: 1, streamId: firstAttempt.streamId, segment: 0,
-      disposition: 'interim', supersededBy: secondAttempt,
+      producer: firstAttempt, disposition: 'interim', supersededBy: secondAttempt,
     });
+    expect(partial).not.toHaveProperty('producerKind');
+    expect(partial).not.toHaveProperty('runId');
     expect(final).toMatchObject({
-      producerKind: 'assistant_reply', runId: secondAttempt.runId, replyId: secondAttempt.replyId,
-      attempt: 2, streamId: secondAttempt.streamId, segment: 0, disposition: 'final',
-      content: 'final answer content',
+      producer: secondAttempt, disposition: 'final', content: 'final answer content',
     });
+    expect(final).not.toHaveProperty('producerKind');
+    expect(input).toMatchObject({ inputProducerId: 'user:stable-id' });
     expect(superseded).toMatchObject({
       type: 'reply_attempt_superseded', disposition: 'superseded',
       replyId: firstAttempt.replyId, producerId: firstAttempt, supersededBy: secondAttempt,
