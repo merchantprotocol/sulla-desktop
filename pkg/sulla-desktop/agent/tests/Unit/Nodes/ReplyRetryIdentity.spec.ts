@@ -228,6 +228,23 @@ describe('BaseNode provider retry producer identity', () => {
     expect(replyIds).toEqual(['run:fixture-run:r1']);
   });
 
+  // risk: duplicate visible replies — a new turn without an input key must not reuse an older turn's producer identity.
+  it('uses only the latest user message when deriving a turn key', async() => {
+    const provider = new ScriptedProvider(async(_attempt, callbacks) => {
+      callbacks.onToken('Reply for the new turn.');
+      return { content: 'Reply for the new turn.', metadata: { tokens_used: 2, time_spent: 1, model: 'fixture-model' } };
+    });
+    const node = new ReplyRetryProbe(provider);
+    const state = createState('relay:c1:r1');
+    state.messages.push({ role: 'assistant', content: 'Reply from the earlier turn.' });
+    state.messages.push({ role: 'user', content: 'A new turn without a producer ID.' });
+
+    const reply = await node.runChat(state);
+    const replyId = (reply.metadata as any).producer.replyId as string;
+
+    expect(replyId).toBe('run:fixture-run:r1');
+  });
+
   // risk: duplicate visible replies — direct streaming callers without a preallocated attempt must use the same deterministic reply derivation.
   it('derives a deterministic reply id in the callLLMStreaming fallback path', async() => {
     const inputProducerId = InputProducerId.user('direct-stream-input');

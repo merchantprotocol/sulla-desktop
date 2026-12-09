@@ -1673,6 +1673,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       if (message?.role !== 'user') continue;
       const inputProducerId = message.metadata?.inputProducerId;
       if (typeof inputProducerId === 'string' && inputProducerId.length > 0) return inputProducerId;
+      return `run:${ runId }`;
     }
 
     return `run:${ runId }`;
