@@ -80,6 +80,8 @@ import ToolTask from '@pkg/pages/chat/components/tool/ToolTask.vue';
 import { ChatDecisions } from '@pkg/pages/chat/composables/useChatDecisions';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from '@pkg/pages/chat/services/browser/ChatActionToastController';
+import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
 import { ChatDecisionScope, type ChatDecisionScopeInput } from '@pkg/pages/chat/decisions/ChatDecisionScope';
 import { DecideAnswerPanelController } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
@@ -207,8 +209,6 @@ class Desktop {
     this.service = new DecisionService(lateAnswers, {
       decisions:         this.db.decisions as any,
       pendingDecisions:  this.db.pending as any,
-      parentFyiNotifier: { notify: async() => undefined } as any,
-      askerWaiter:       { park: async() => {}, parkQuestionAsker: async() => false },
       // Agent-first routing is a separate policy; these requests wait on the human.
       routeResolver:     { resolve: async() => [] } as any,
       cardWriter:        writer,
@@ -263,6 +263,8 @@ class ChatTab {
   private readonly dispatcher = createMessageDispatcher();
   private readonly adapter = Object.create(PersonaAdapter.prototype);
   private readonly scope = new ChatDecisionScope();
+  private readonly browserSessions = createInlineBrowserSessionStore();
+  private readonly actionToasts = new ChatActionToastController();
   wrapper?: VueWrapper;
 
   constructor(readonly threadId: string, private readonly input: ChatDecisionScopeInput = {}) {
@@ -284,7 +286,7 @@ class ChatTab {
   }
 
   mount(level: ReportingLevel = 'info'): VueWrapper {
-    const { controller, scope, input } = this;
+    const { controller, scope, input, browserSessions, actionToasts } = this;
     const thread = ref<string | undefined>(this.threadId);
     if (!Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo')) {
       Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value() {} });
@@ -294,6 +296,8 @@ class ChatTab {
         const answersInline = computed(() => scope.answersInline(input));
         const ids = computed(() => scope.transcriptDecisionIds(controller.messages.value, answersInline.value));
         provide(ChatControllerKey, controller);
+        provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
+        provide(CHAT_ACTION_TOAST_KEY, actionToasts);
         provide('chat:main-decision-transcript', answersInline);
         provide('chat:activity-context', { backendThreadId: thread });
         ChatDecisions.provide(thread, ids, answersInline);
@@ -316,6 +320,8 @@ class ChatTab {
 
   dispose(): void {
     this.wrapper?.unmount();
+    this.browserSessions.dispose();
+    this.actionToasts.dispose();
     this.controller.dispose();
   }
 }

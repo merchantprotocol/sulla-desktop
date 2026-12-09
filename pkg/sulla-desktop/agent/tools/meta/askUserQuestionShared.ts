@@ -130,13 +130,17 @@ export function formatQuestionResolution(
 }
 
 /** A question receipt contains no inferred choice and never asks the model to keep a tool connection open. */
-export function formatQuestionReceipt(id: string, answerSaved = false, _parentMayAnswer = false): string {
+export function formatQuestionReceipt(id: string, answerSaved = false, parentMayAnswer = false): string {
   const state = answerSaved
     ? `The answer is already saved and queued (request ${ id }).`
-    : `The question is saved as a card in this chat and in Decide (request ${ id }); it remains open until answered or dismissed.`;
+    : parentMayAnswer
+      ? `The question is saved as a card in the direct parent’s chat and in Decide (request ${ id }); it remains open until answered or dismissed.`
+      : `The question is saved as a card in this chat and in Decide (request ${ id }); it remains open until answered or dismissed.`;
   const answerer = answerSaved
     ? 'The answer identifies who answered.'
-    : 'Any ancestor agent in the asker’s parent chain or the human may answer; replies identify who answered.';
+    : parentMayAnswer
+      ? 'Any ancestor agent in the asker’s parent chain or the human may answer; replies identify who answered.'
+      : 'There is no agent ancestor in the saved route, so the human is the available answerer; replies identify who answered.';
   return `${ state } ${ answerer } This request does not park you or keep this tool call open. The answer arrives as ordinary later input in this conversation. You may continue independent work or end the turn naturally; don’t re-ask or infer an answer or consent, and don’t do decision-dependent work until that input arrives.`;
 }
 

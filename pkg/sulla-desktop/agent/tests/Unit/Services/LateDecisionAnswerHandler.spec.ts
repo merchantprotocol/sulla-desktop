@@ -4,6 +4,8 @@ import '../../Support/TestHomeEnv';
 import { describe, expect, it, vi } from 'vitest';
 import { LateDecisionAnswerHandler } from '../../../services/LateDecisionAnswerHandler';
 import type { DecisionRecord } from '@pkg/shared/decisions';
+const jobSender = vi.hoisted(() => ({ sendJobMessage: vi.fn() }));
+vi.mock('../../../tools/agents/send_job_message', () => ({ sendJobMessage: jobSender.sendJobMessage }));
 vi.mock('electron', () => {
   const app = { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false };
   return { default: { app }, app, safeStorage: {} };
@@ -55,11 +57,14 @@ describe('durable late answers', () => {
       expect.stringContaining('What should I know?\nOptions: Free text\nAnswer: Keep the legacy route'));
     expect(f.decisions.queueLateAnswer.mock.calls[0][2]).toContain('Answer: Keep the legacy route');
   });
-  it('uses a named decision envelope for an agent answering a chat asker', async() => {
+  it('wakes the exact root asker thread after an ancestor agent answer is durably queued', async() => {
     const f = fixture();
     const answered = { ...record, answeredBy: { kind: 'agent' as const, agentId: 'worker', label: 'Jonathon' } };
     await f.handler.handle(answered, response);
     expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(answered, response.answers, '[Decision answered by agent Jonathon]\nPick a color\nColor?: Blue');
+    expect(f.send).toHaveBeenCalledExactlyOnceWith(record.channel, {
+      type: 'decision_answer_queued', id: 'decision-follow-up:question-1', data: { decisionId: record.id },
+    });
   });
   it('keeps a committed answer on the durable mailbox when immediate chat delivery fails', async() => {
     const f = fixture(); f.send.mockResolvedValueOnce(false);
@@ -115,10 +120,24 @@ describe('durable late answers', () => {
     await expect(f.handler.handle(attempt, response)).resolves.toMatchObject({ settled: true });
     expect(f.send).not.toHaveBeenCalled();
   });
-  it('does not queue into a deleted or replacement conversation', async() => {
-    const f = fixture(); f.conversations.find.mockResolvedValue(null);
-    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: false, reason: expect.stringContaining('question was not closed') });
-    expect(f.decisions.queueLateAnswer).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled();
+  it('sends an ancestor answer to the exact asker task without a chat-header preflight', async() => {
+    // risk: liveness and routing — a missing chat header must not block a verified ancestor answer from reaching the live asker task.
+    const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' },
+      answeredBy: { kind: 'agent' as const, agentId: 'root-agent', threadId: 'root-thread', label: 'Product Owner' } };
+    const decisions = {
+      recordJobAnswer: vi.fn(async() => ({ ...delegated, status: 'answered' as const, answerDelivery: 'queued' as const, answers: response.answers })),
+      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' })),
+      markJobAnswerDelivered: vi.fn(async() => true),
+    };
+    const jobMessages = { send: vi.fn(async() => true) };
+    const sender = { send: vi.fn() };
+    const handler = new LateDecisionAnswerHandler(decisions as any, sender, jobMessages);
+
+    await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true });
+
+    expect(decisions.recordJobAnswer).toHaveBeenCalledOnce();
+    expect(jobMessages.send).toHaveBeenCalledExactlyOnceWith('job-1', 2, expect.stringContaining('Color?: Blue'));
+    expect(sender.send).not.toHaveBeenCalled();
   });
   it('rejects a mismatched decision id or an approval before it can enter the question-answer path', async() => {
     // risk: authorization — a response for another request or a real approval cannot be persisted as an ordinary question answer.
@@ -184,6 +203,26 @@ describe('durable late answers', () => {
     expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, expect.stringContaining('Answer: Blue'));
     expect(f.decisions.markJobAnswerDelivered).toHaveBeenCalledExactlyOnceWith(record.id);
     expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it('queues delegated answers as decision messages and triggers wake without waiting for the task turn', async() => {
+    // risk: liveness — answering a card must wake a parked asker promptly, not wait for its next full turn to finish.
+    jobSender.sendJobMessage.mockResolvedValue({ successBoolean: true, responseString: '' });
+    const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, answeredBy: { kind: 'human' as const } };
+    const decisions = {
+      recordJobAnswer: vi.fn(async() => ({ ...delegated, status: 'answered' as const, attention: 'answered' as const,
+        answerDelivery: 'queued' as const, answers: response.answers })),
+      findById: vi.fn(), taskForThread: vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'parked' })),
+      markJobAnswerDelivered: vi.fn(async() => true),
+    };
+    const handler = new LateDecisionAnswerHandler(decisions as any, { send: vi.fn(async() => true) });
+
+    await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true });
+
+    expect(jobSender.sendJobMessage).toHaveBeenCalledWith({
+      jobId: 'job-1', taskIndex: 2, message: expect.stringContaining('Answer: Blue'), messageKind: 'decision', waitForWake: false,
+    });
+    expect(decisions.markJobAnswerDelivered).toHaveBeenCalledExactlyOnceWith(record.id);
   });
 
   it('saves an answer for a completed asker and reports it cannot be woken', async() => {

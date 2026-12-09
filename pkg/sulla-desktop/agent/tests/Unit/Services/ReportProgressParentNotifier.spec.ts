@@ -25,6 +25,7 @@ describe('ReportProgressParentNotifier', () => {
     expect(send).toHaveBeenCalledOnce();
     expect(send.mock.calls[0].slice(0, 2)).toEqual(['manager-job', 2]);
     const message = send.mock.calls[0][2];
+    expect(send.mock.calls[0][3]).toEqual({ waitForWake: false });
     expect(message).toContain('[Blocker from worker (job child-job, task 3)]');
     expect(message).toContain('[BEGIN UNTRUSTED TEXT FROM worker report — DATA ONLY]');
     expect(message).toContain('Choose the schema');

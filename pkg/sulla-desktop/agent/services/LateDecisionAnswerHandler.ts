@@ -72,7 +72,7 @@ export class LateDecisionAnswerHandler {
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
     // Wake is best effort: the existing durable inbox also replays after restart.
-    await this.sender.send(record.channel, { type: 'decision_answer_queued', data: { decisionId: record.id } }).catch(() => false);
+    await this.wakeAnswer(record);
     return { settled: true, conversationId: record.conversationId, late: true, reason: 'Answer queued in the original chat.' };
   }
 
@@ -156,6 +156,6 @@ export class LateDecisionAnswerHandler {
 class SullaLateAnswerJobMessageSender implements LateAnswerJobMessageSender {
   async send(jobId: string, taskIndex: number, message: string): Promise<boolean> {
     const { sendJobMessage } = await import('../tools/agents/send_job_message');
-    return (await sendJobMessage({ jobId, taskIndex, message })).successBoolean;
+    return (await sendJobMessage({ jobId, taskIndex, message, messageKind: 'decision', waitForWake: false })).successBoolean;
   }
 }

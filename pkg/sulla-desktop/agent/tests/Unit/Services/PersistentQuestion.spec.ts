@@ -5,7 +5,6 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: { query: 
 vi.mock('@pkg/agent/services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: () => Promise.resolve(true) }) }));
 
 import { DecisionService } from '@pkg/agent/services/DecisionService';
-import { DecisionAskerWaiter } from '@pkg/agent/services/DecisionAskerWaiter';
 import { LateDecisionAnswerHandler } from '@pkg/agent/services/LateDecisionAnswerHandler';
 
 const input = { conversationId: 'thread-a', channel: 'sulla-desktop', title: 'Choose a scope', questions: [{ question: 'Which scope?', options: [{ label: 'A' }, { label: 'B' }] }] };
@@ -22,7 +21,7 @@ function fixture() {
   };
   const decisions = { insert: vi.fn(async(record: any) => { await Promise.resolve(); records.push(structuredClone(record)) }) };
   const late = { handle: vi.fn(() => Promise.resolve({ settled: true, late: true, conversationId: 'thread-a' })) };
-  const make = (askerWaiter?: DecisionAskerWaiter) => new DecisionService(late as any, { decisions, pendingDecisions: pending, askerWaiter } as any);
+  const make = () => new DecisionService(late as any, { decisions, pendingDecisions: pending } as any);
   return { records, pending, decisions, late, make, service: make() };
 }
 beforeEach(() => vi.useRealTimers());
@@ -58,8 +57,6 @@ describe('persistent questions', () => {
     const service = new DecisionService(f.late as any, {
       decisions: f.decisions as any, pendingDecisions: f.pending as any,
       routeResolver: { resolve: async() => chain } as any,
-      askerWaiter: { park: async() => undefined, parkQuestionAsker: async() => false } as any,
-      parentFyiNotifier: { notify: async() => undefined } as any,
       escalation: escalation as any,
     });
 
@@ -90,8 +87,6 @@ describe('persistent questions', () => {
     service = new DecisionService(f.late as any, {
       decisions: f.decisions as any, pendingDecisions: f.pending as any,
       routeResolver: { resolve: async() => chain } as any,
-      askerWaiter: { park: async() => undefined, parkQuestionAsker: async() => false } as any,
-      parentFyiNotifier: { notify: async() => undefined } as any,
       escalation: escalation as any,
     });
 
@@ -128,80 +123,65 @@ describe('persistent questions', () => {
     expect(await f.service.resolve({ id: first.record.id, conversationId: 'thread-a', action: 'answered', answers: [{ question: 'Which scope?', selected: ['A'] }] }, { kind: 'human' })).toMatchObject({ settled: true, late: true });
     expect(f.late.handle).toHaveBeenCalledOnce();
   });
-  it('parks a delegated asker on a durable wait tied to its decision id', async() => {
-    const f = fixture(); const park = vi.fn(async(..._args: any[]) => undefined);
-    f.pending.taskForThread.mockImplementation(async(threadId: string) => threadId === 'thread-a' ? {
-      jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
-    } : null);
-    const service = f.make(new DecisionAskerWaiter({ park } as any));
-    const receipt = await service.requestQuestion(input);
-    expect(receipt.parked).toBe(true);
-    expect(receipt.record.route).toBeUndefined();
-    expect(f.pending.findById).not.toHaveBeenCalled();
-    expect(receipt.record.payload).toMatchObject({ askerJobId: 'job-1', askerTaskIndex: '2' });
-    expect(park).toHaveBeenCalledOnce();
-    expect(park.mock.calls[0][0]).toBe('job-1');
-    expect(park.mock.calls[0][1]).toBe(2);
-    expect(park.mock.calls[0][2].reason).toContain(receipt.record.id);
+  it('returns the question receipt while parent delivery is still pending', async() => {
+    // risk: liveness — a slow parent turn must not hold the asking task inside ask_user_question.
+    const f = fixture();
+    f.pending.taskForThread.mockResolvedValue({ jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'thread-a' } as any);
+    const chain = [
+      { threadId: 'parent-thread', channel: 'sulla-desktop', agentId: 'manager', jobId: 'parent-job', taskIndex: 0, kind: 'agent' as const },
+      { threadId: 'root-thread', channel: 'sulla-desktop', agentId: 'human', kind: 'human' as const },
+    ];
+    let releaseParent!: () => void;
+    const parentTurn = new Promise<void>(resolve => { releaseParent = resolve });
+    const escalation = { start: vi.fn(() => parentTurn) };
+    const service = new DecisionService(f.late as any, {
+      decisions: f.decisions as any, pendingDecisions: f.pending as any,
+      routeResolver: { resolve: async() => chain } as any, escalation: escalation as any,
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const within100ms = async<T>(promise: Promise<T>): Promise<T | null> => {
+      try { return await Promise.race([promise, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 100) })]) }
+      finally { if (timer) clearTimeout(timer) }
+    };
+    const first = await within100ms(service.requestQuestion(input));
+    expect(first).not.toBeNull();
+    if (!first) throw new Error('The saved question receipt was delayed.');
+    expect(first).toMatchObject({ reused: false, record: { status: 'pending', payload: { askerJobId: 'job-1', askerTaskIndex: '2' }, route: { authority: 'any' } } });
+    expect(escalation.start).toHaveBeenCalledOnce();
+    expect(f.records).toHaveLength(1);
+    releaseParent();
   });
-  it('delivers a Decide answer as ordinary input in the parked delegated asking thread', async() => {
-    // risk: delegated task liveness — the human answer must wake the original hidden thread rather than only updating a side mailbox.
-    const f = fixture(); let taskStatus = 'running'; let waitReason = '';
+  it('delivers a human answer as a new message to the exact delegated asker without parking it', async() => {
+    // risk: delegated task liveness — a human answer must be sent to the asking task, not only saved to a side mailbox.
+    const f = fixture(); let taskStatus = 'running';
     f.pending.taskForThread.mockImplementation(async(threadId: string) => threadId === 'thread-a' ? {
       jobId: 'job-1', taskIndex: 2, jobStatus: taskStatus, taskStatus, threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
     } : null);
-    const parking = vi.fn(async(_jobId: string, _taskIndex: number, request: { reason: string }) => { waitReason = request.reason; taskStatus = 'parked' });
     const jobMessages = { send: vi.fn(async() => true) };
     const repository = {
       ...f.pending,
-      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string) => {
+      recordJobAnswer: vi.fn(async(record: any, answers: any[]) => {
         const stored = f.records.find(item => item.id === record.id)!;
         Object.assign(stored, { status: 'answered', attention: 'answered', answerDelivery: 'queued', answers, answeredBy: record.answeredBy });
         return stored;
       }),
-      markQuestionAnswerDelivered: vi.fn(async() => true),
-      markQuestionAnswerUnavailable: vi.fn(async() => undefined),
+      markJobAnswerDelivered: vi.fn(async() => true),
+      markJobAnswerUnavailable: vi.fn(async() => undefined),
     };
     const sender = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(repository as any, { find: vi.fn().mockResolvedValue({ id: 'thread-a' }) }, sender, jobMessages);
+    const handler = new LateDecisionAnswerHandler(repository as any, sender, jobMessages);
     const service = new DecisionService(handler, { decisions: f.decisions as any, pendingDecisions: repository as any,
-      askerWaiter: new DecisionAskerWaiter({ park: parking } as any) });
+      routeResolver: { resolve: async() => [] } as any, escalation: { start: async() => undefined } as any });
     const request = await service.requestQuestion(input);
 
     expect(request.record.route).toBeUndefined();
-    expect(waitReason).toContain(request.record.id);
+    expect(taskStatus).toBe('running');
     await expect(service.resolveAs({ kind: 'human' }, { id: request.record.id, conversationId: 'thread-a', action: 'answered', answers: [{ question: 'Which scope?', selected: ['A'] }] }))
       .resolves.toMatchObject({ settled: true, conversationId: 'thread-a' });
-    expect(repository.queueLateAnswer).toHaveBeenCalledOnce();
-    expect(sender.send).toHaveBeenCalledWith('sulla-desktop', expect.objectContaining({
-      type: 'decision_answer_queued', id: `decision-follow-up:${ request.record.id }`,
-      data: { decisionId: request.record.id },
-    }));
-    expect(repository.markQuestionAnswerDelivered).not.toHaveBeenCalled();
-    expect(jobMessages.send).not.toHaveBeenCalled();
-  });
-  it('keeps a saved question and emits changes when parking fails for new and reused asks', async() => {
-    // risk: user communication — a task ending between question persistence and parking must not lose the saved question or its UI update.
-    const f = fixture();
-    f.pending.taskForThread.mockResolvedValue({
-      jobId: 'job-1', taskIndex: 2, jobStatus: 'running', taskStatus: 'running', threadId: 'thread-a', parentThreadId: 'root', parentChannel: 'sulla-desktop',
-    } as any);
-    const park = vi.fn(async() => { throw new Error('task already ended') });
-    const service = f.make(new DecisionAskerWaiter({ park } as any));
-    const changed: any[] = [];
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    service.subscribe(record => changed.push(record));
-    try {
-      const first = await service.requestQuestion(input);
-      const reused = await service.requestQuestion(input);
-      expect(first).toMatchObject({ reused: false });
-      expect(first.parked).toBeUndefined();
-      expect(reused).toMatchObject({ reused: true, record: { id: first.record.id } });
-      expect(reused.parked).toBeUndefined();
-      expect(changed.map(record => record.id)).toEqual([first.record.id, first.record.id]);
-      expect(park).toHaveBeenCalledTimes(2);
-      expect(warn).toHaveBeenCalledTimes(2);
-    } finally { warn.mockRestore() }
+    expect(repository.recordJobAnswer).toHaveBeenCalledOnce();
+    expect(jobMessages.send).toHaveBeenCalledWith('job-1', 2, expect.stringContaining('Answer: A'));
+    expect(repository.markJobAnswerDelivered).toHaveBeenCalledExactlyOnceWith(request.record.id);
+    expect(sender.send).not.toHaveBeenCalled();
   });
   it('does not create a question for an already-cancelled request', async() => {
     const f = fixture(); const stop = new AbortController(); stop.abort();

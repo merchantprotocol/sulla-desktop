@@ -85,7 +85,7 @@ export class PendingDecisionRepository {
         AND ((status = 'approved' AND (record#>>'{payload,publishApprovalStatus}' = 'pending'
               OR (record#>>'{payload,publishApprovalStatus}' = 'failed' AND record#>>'{payload,publishOutcome,retryable}' = 'true')))
           OR (status IN ('denied', 'expired') AND record#>>'{payload,filesRejectedAt}' IS NULL)))
-        OR (status = 'approved' AND record#>>'{answeredBy,kind}' = 'human' AND EXISTS (
+        OR (status = 'approved' AND EXISTS (
           SELECT 1 FROM jsonb_array_elements(record#>'{payload,publishBatch,items}') item
           WHERE record#>'{payload,publishBatch,results}'->(item->>'fileId') IS NULL)))
       ORDER BY (record->>'createdAt')::bigint ASC, id ASC LIMIT $1`, [limit]);

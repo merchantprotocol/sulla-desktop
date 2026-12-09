@@ -25,20 +25,32 @@ describe('DecisionService', () => {
       ancestry: vi.fn(async() => []),
       findById: vi.fn(async() => stored),
       taskForThread: vi.fn(async() => task ?? null),
-      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string, options?: { retainOnly?: boolean }) => {
+      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string) => {
         if (stored?.status === 'answered' && stored.answerDelivery) return undefined;
         stored = { ...record, status: 'answered', attention: 'answered',
-          answerDelivery: options?.retainOnly ? 'unavailable' : 'queued', answeredBy: record.answeredBy ?? { kind: 'human' }, answers };
+          answerDelivery: 'queued', answeredBy: record.answeredBy ?? { kind: 'human' }, answers };
         return stored;
+      }),
+      recordJobAnswer: vi.fn(async(record: any, answers: any[]) => {
+        if (stored?.status === 'answered' && stored.answerDelivery) return undefined;
+        stored = { ...record, status: 'answered', attention: 'answered', answerDelivery: 'queued',
+          answeredBy: record.answeredBy ?? { kind: 'human' }, answers };
+        return stored;
+      }),
+      markJobAnswerUnavailable: vi.fn(async(id: string) => {
+        if (stored?.id === id && stored.answerDelivery === 'queued') stored = { ...stored, answerDelivery: 'unavailable' };
+      }),
+      markJobAnswerDelivered: vi.fn(async(id: string) => {
+        if (stored?.id !== id || stored.answerDelivery !== 'queued') return false;
+        stored = { ...stored, answerDelivery: 'delivered' };
+        return true;
       }),
     };
     const wake = vi.fn(async() => true);
-    const handler = new LateDecisionAnswerHandler(pendingDecisions as any,
-      { find: vi.fn(async() => ({ id: 'origin-chat' })) }, { send: wake });
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { send: wake });
     const service = new DecisionService(handler, {
       decisions: decisions as any,
       pendingDecisions: pendingDecisions as any,
-      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
       cardTargets: { resolve: vi.fn(async(record: any) => ({ threadId: record.conversationId, channel: record.channel })) } as any,
       cardWriter: { deliver: vi.fn(async() => true) } as any,
     });
@@ -97,7 +109,7 @@ describe('DecisionService', () => {
       }),
     };
     const send = vi.fn(async() => true);
-    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { find: vi.fn(async() => ({ id: 'restarted-chat' })) }, { send });
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, { send });
     const settle = vi.fn(async() => true);
     const service = new DecisionService(handler, { decisions: { settle } as any, pendingDecisions: pendingDecisions as any });
     const response = { id: stored.id, conversationId: stored.conversationId, action: 'answered' as const,
@@ -105,7 +117,7 @@ describe('DecisionService', () => {
 
     await expect(service.resolveAs({ kind: 'human' }, response)).resolves.toMatchObject({ settled: true, conversationId: stored.conversationId });
     expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
-    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: stored.id }), response.answers, expect.stringContaining('Answer: A'), { retainOnly: false });
+    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: stored.id }), response.answers, expect.stringContaining('Answer: A'));
     expect(settle).not.toHaveBeenCalled();
     expect(send).toHaveBeenCalledOnce();
     expect(stored).toMatchObject({ status: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers });
@@ -116,7 +128,7 @@ describe('DecisionService', () => {
     const approval = { id: 'approval-answer-attempt', conversationId: 'approval-origin', channel: 'chat', title: 'Publish?', kind: 'approval',
       status: 'pending', attention: 'active', createdAt: 1, expiresAt: 2, payload: { toolName: 'publish_preview' } } as any;
     const queueLateAnswer = vi.fn();
-    const lateAnswer = new LateDecisionAnswerHandler({ queueLateAnswer } as any, { find: vi.fn(async() => ({ id: 'approval-chat' })) }, { send: vi.fn() });
+    const lateAnswer = new LateDecisionAnswerHandler({ queueLateAnswer } as any, { send: vi.fn() });
     const expirePending = vi.fn(async() => undefined);
     const service = new DecisionService(lateAnswer, {
       decisions: { expirePending } as any, pendingDecisions: { findById: vi.fn(async() => approval) } as any,
@@ -138,7 +150,8 @@ describe('DecisionService', () => {
     await expect(h.service.resolveAs({ kind: 'human' }, h.response)).resolves.toMatchObject({ settled: true });
     await Promise.resolve();
 
-    expect(h.pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.anything(), h.response.answers, expect.any(String), { retainOnly: true });
+    expect(h.pendingDecisions.recordJobAnswer).toHaveBeenCalledWith(expect.anything(), h.response.answers);
+    expect(h.pendingDecisions.markJobAnswerUnavailable).toHaveBeenCalledExactlyOnceWith(h.record.id);
     expect(h.stored).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: h.response.answers });
     expect(h.wake).not.toHaveBeenCalled();
     expect(h.decisions.settle).not.toHaveBeenCalled();
@@ -162,6 +175,10 @@ describe('DecisionService', () => {
     const record = {
       id: 'agent-publish', conversationId: 'child-thread', channel: 'chat-channel',
       kind: 'approval', status: 'pending', createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+      route: { authority: 'any', chain: [
+        { threadId: 'parent-thread', channel: 'parent-channel', agentId: 'agent-1', jobId: 'parent-job', taskIndex: 0, kind: 'agent' },
+        { threadId: 'root-thread', channel: 'chat-channel', agentId: 'human', kind: 'human' },
+      ], holderIndex: 0, holderSince: Date.now(), history: [] },
       payload: { filesPublishRequestId: 'request-1', fileId: 'file-1', versionId: 'version-1', publishApprovalStatus: 'pending' },
     } as any;
     let stored = record;
@@ -172,14 +189,14 @@ describe('DecisionService', () => {
       pendingDecisions: { findById } as any,
     });
 
-    await expect(service.resolveAs({ kind: 'agent', agentId: 'agent-1' }, {
+    await expect(service.resolveAs({ kind: 'agent', agentId: 'agent-1', threadId: 'parent-thread' }, {
       id: record.id, conversationId: record.conversationId, action: 'approved',
     })).resolves.toMatchObject({ settled: true, conversationId: record.conversationId });
     expect(settleDurablePublish).toHaveBeenCalledWith(record.id, 'approved', expect.objectContaining({
-      status: 'approved', answeredBy: { kind: 'agent', agentId: 'agent-1' }, settledBy: 'agent-1',
+      status: 'approved', answeredBy: { kind: 'agent', agentId: 'agent-1', threadId: 'parent-thread' }, settledBy: 'agent-1',
       payload: expect.objectContaining({ publishApprovalStatus: 'pending' }),
     }), expect.any(Number));
-    expect(stored).toMatchObject({ status: 'approved', answeredBy: { kind: 'agent', agentId: 'agent-1' }, settledBy: 'agent-1' });
+    expect(stored).toMatchObject({ status: 'approved', answeredBy: { kind: 'agent', agentId: 'agent-1', threadId: 'parent-thread' }, settledBy: 'agent-1' });
   });
 
   it('resolves an approval from its persisted record after restart without a waiter', async() => {
@@ -233,7 +250,6 @@ describe('DecisionService', () => {
     const service = new DecisionService(undefined, {
       decisions: decisions as any,
       pendingDecisions: pendingDecisions as any,
-      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
       escalation: escalation as any,
       cardWriter: cardWriter as any,
     });
@@ -277,7 +293,6 @@ describe('DecisionService', () => {
     const dependencies = {
       decisions: decisions as any,
       pendingDecisions: pendingDecisions as any,
-      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
       escalation: { reconcile: vi.fn(async() => undefined) } as any,
     };
     const originalBackend = new DecisionService(undefined, dependencies);
@@ -384,52 +399,6 @@ describe('DecisionService', () => {
     expect(changed).toEqual([expect.objectContaining({ id: record.id, status: 'expired' })]);
   });
 
-  it('keeps a live waiter through a concurrent transcript refresh while it is registering', async() => {
-    // risk: irreversible side effects — an in-flight approval must not expire between persistence and waiter registration during renderer reload/concurrent read.
-    let releaseNotify!: () => void;
-    let notifyStarted!: () => void;
-    const notifyGate = new Promise<void>(resolve => { releaseNotify = resolve });
-    const notificationStarted = new Promise<void>(resolve => { notifyStarted = resolve });
-    let stored: any;
-    const decisions = {
-      insert: vi.fn(async(record: any) => { stored = record; }),
-      expireUnavailableApprovals: vi.fn(async(_session: string, ids: string[], waiterIds: string[]) => {
-        if (stored && ids.includes(stored.id) && !waiterIds.includes(stored.id)) {
-          stored = { ...stored, status: 'expired' };
-          return [stored];
-        }
-        return [];
-      }),
-      settle: vi.fn(async(_id: string, _status: string, next: any) => { stored = next; return true; }),
-    };
-    const pendingDecisions = {
-      ancestry: vi.fn(async() => []),
-      listTranscriptDecisions: vi.fn(async(_conversationId: string, ids: string[]) => stored && ids.includes(stored.id) ? [stored] : []),
-    };
-    const parentFyiNotifier = { notify: vi.fn(async() => { notifyStarted(); await notifyGate }) };
-    const service = new DecisionService(undefined, {
-      decisions: decisions as any,
-      pendingDecisions: pendingDecisions as any,
-      parentFyiNotifier: parentFyiNotifier as any,
-      escalation: { reconcile: vi.fn(async() => undefined) } as any,
-    });
-    const requesting = service.request({ kind: 'approval', title: 'Run?', toolName: 'write', conversationId: 'root-thread', channel: 'chat' }, 60_000);
-    await notificationStarted;
-    const id = stored.id;
-    const listing = service.listTranscriptDecisions('root-thread', [id]);
-    await Promise.resolve();
-    expect(pendingDecisions.listTranscriptDecisions).toHaveBeenCalledOnce();
-    expect(decisions.expireUnavailableApprovals).not.toHaveBeenCalled();
-
-    releaseNotify();
-    const { record, result } = await requesting;
-    const rows = await listing;
-    expect(rows).toEqual([record]);
-    expect(decisions.expireUnavailableApprovals).toHaveBeenCalledWith(expect.any(String), [id], expect.arrayContaining([id]));
-    await expect(service.resolve({ id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
-    await expect(result).resolves.toMatchObject({ status: 'approved' });
-  });
-
   it('expires a visible durable approval, emits the Files event, and fetches the new top 500', async() => {
     // risk: irreversible side effects and data accuracy — expiry must reach Files, and a pending
     // row promoted across the limit must not be lost by patching the old array in place.
@@ -478,29 +447,30 @@ describe('DecisionService', () => {
     const pendingDecisions = {
       expireOpenDecisions: vi.fn(async() => []),
       answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => [stored]),
-      queueLateAnswer: vi.fn(async(record: any, answers: any[], _body: string, options?: { retainOnly?: boolean }) => {
-        stored = { ...record, status: 'answered', attention: 'answered',
-          answerDelivery: options?.retainOnly ? 'unavailable' : 'queued', answers };
+      recordJobAnswer: vi.fn(async(record: any, answers: any[]) => {
+        stored = { ...record, status: 'answered', attention: 'answered', answerDelivery: 'queued', answers };
         return stored;
       }),
       taskForThread: vi.fn(async(threadId: string) => threadId === asker.threadId ? asker : null),
       findById: vi.fn(async() => stored),
       openRoutedQuestions: vi.fn(async() => []),
+      markJobAnswerDelivered: vi.fn(async(id: string) => {
+        if (stored.id !== id || stored.answerDelivery !== 'queued') return false;
+        stored = { ...stored, answerDelivery: 'delivered' };
+        return true;
+      }),
     };
-    const handler = new LateDecisionAnswerHandler(pendingDecisions as any,
-      { find: vi.fn(async() => ({ id: 'child-thread' })) }, wake, jobMessages);
+    const handler = new LateDecisionAnswerHandler(pendingDecisions as any, wake, jobMessages);
     const service = new DecisionService(handler, { pendingDecisions: pendingDecisions as any, decisions: { listRecent: vi.fn() } as any });
     const changed: any[] = [];
     service.subscribe(record => changed.push(record));
 
     await service.reconcileExpired();
 
-    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledOnce();
-    expect(pendingDecisions.queueLateAnswer).toHaveBeenCalledWith(expect.objectContaining({ id: 'crash-window-answer' }), stored.answers,
-      expect.stringContaining('Answer: A'), { retainOnly: false });
-    expect(wake.send).toHaveBeenCalledExactlyOnceWith('sulla-desktop', expect.objectContaining({ type: 'decision_answer_queued' }));
-    expect(jobMessages.send).not.toHaveBeenCalled();
-    expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'queued' }));
+    expect(pendingDecisions.recordJobAnswer).toHaveBeenCalledOnce();
+    expect(jobMessages.send).toHaveBeenCalledExactlyOnceWith('asker-job', 0, expect.stringContaining('Answer: A'));
+    expect(wake.send).not.toHaveBeenCalled();
+    expect(changed).toContainEqual(expect.objectContaining({ id: 'crash-window-answer', answerDelivery: 'delivered' }));
   });
 
   it('requires an actor and resolveAs settles the same waiting outcome with attribution', async() => {
@@ -602,7 +572,6 @@ describe('generic approval waiters during worker shutdown', () => {
     const service = new DecisionService(undefined, {
       decisions: decisions as any,
       pendingDecisions: pendingDecisions as any,
-      parentFyiNotifier: { notify: vi.fn(async() => undefined) } as any,
     });
     const stopped = new AbortController();
     const { record, result } = await service.request({

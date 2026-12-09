@@ -14,8 +14,8 @@ const chain: DecisionRouteEntry[] = [
 ];
 
 describe('decision route creation', () => {
-  it('routes only agent-held questions and leaves approvals and chat questions on the legacy settle path', async() => {
-    // risk: authorization — only plain questions with an agent ancestor may leave the legacy human decision path.
+  it('routes approvals and all questions through the persisted ancestor chain when one exists', async() => {
+    // risk: authorization — task labels and legacy human-only metadata must not hide a verified ancestor route.
     const stored: DecisionRecord[] = [];
     const pending = {
       ancestry: vi.fn(async() => ['asker-thread', 'root-thread']),
@@ -39,8 +39,7 @@ describe('decision route creation', () => {
       start: vi.fn(async() => undefined), reconcile: vi.fn(async() => undefined), answerAsAgent: vi.fn(),
       authorize: vi.fn(async() => true), passFromResolveAs: vi.fn(async() => true), historyForAction: vi.fn(() => []),
     };
-    const parentFyiNotifier = { notify: vi.fn(async(_record: DecisionRecord) => undefined) };
-    const service = new DecisionService(undefined, { pendingDecisions: pending as any, decisions: decisions as any, routeResolver: routeResolver as any, escalation: escalation as any, parentFyiNotifier: parentFyiNotifier as any });
+    const service = new DecisionService(undefined, { pendingDecisions: pending as any, decisions: decisions as any, routeResolver: routeResolver as any, escalation: escalation as any });
     const approval = await service.request({ kind: 'approval', conversationId: 'asker-thread', channel: 'child-channel', title: 'Approve?' });
     const plain = await service.requestQuestion({
       conversationId: 'asker-thread', channel: 'child-channel', title: 'Choose?', questions: [{ question: 'Which?', options: [{ label: 'A' }] }],
@@ -55,14 +54,13 @@ describe('decision route creation', () => {
       kind: 'question', conversationId: 'asker-thread', channel: 'child-channel', title: 'First contact', payload: { decisionAuthority: 'human' },
     });
 
-    expect(approval.record.route).toBeUndefined();
+    expect(approval.record.route).toMatchObject({ authority: 'any', chain, holderIndex: 0, history: [] });
     expect(plain.record.route).toMatchObject({ authority: 'any', chain, holderIndex: 0, history: [] });
-    expect(task.record.route).toBeUndefined();
+    expect(task.record.route).toMatchObject({ authority: 'any', chain, holderIndex: 0, history: [] });
     expect(chatQuestion.record.route).toBeUndefined();
-    expect(consent.record.route).toBeUndefined();
-    expect(parentFyiNotifier.notify.mock.calls.some(([record]) => record.kind === 'question' && !record.route)).toBe(true);
-    expect(routeResolver.resolve).toHaveBeenCalledTimes(2);
-    expect(escalation.start).toHaveBeenCalledOnce();
+    expect(consent.record.route).toMatchObject({ authority: 'any', chain, holderIndex: 0, history: [] });
+    expect(routeResolver.resolve).toHaveBeenCalledTimes(5);
+    expect(escalation.start).toHaveBeenCalledTimes(4);
 
     const resultPromise = approval.result;
     await expect(service.resolve({ id: approval.record.id, conversationId: 'asker-thread', action: 'approved' }, { kind: 'human' })).resolves.toMatchObject({ settled: true });

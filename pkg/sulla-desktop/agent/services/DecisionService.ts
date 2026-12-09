@@ -15,7 +15,6 @@ import { LateDecisionAnswerHandler } from './LateDecisionAnswerHandler';
 import { LazyLateAnswerMessageSender } from './LazyLateAnswerMessageSender';
 import { DecisionAuthorityPolicy } from './DecisionAuthorityPolicy';
 import { DecisionRouteResolver } from './DecisionRouteResolver';
-import { DecisionAskerWaiter, type DecisionQuestionAskerWaiter } from './DecisionAskerWaiter';
 import { DecisionEscalationService } from './DecisionEscalationService';
 import { DecisionHolderNotifier } from './DecisionHolderNotifier';
 import { RoutedQuestionAnswerRecovery } from './RoutedQuestionAnswerRecovery';
@@ -53,7 +52,6 @@ export class DecisionService {
   private readonly approvalPolicies: ToolApprovalPolicyRepository;
   private readonly authorityPolicy: DecisionAuthorityPolicy;
   private readonly routeResolver: DecisionRouteResolver;
-  private readonly askerWaiter: DecisionQuestionAskerWaiter;
   private readonly cardTargets: DecisionCardTargetResolver;
   private readonly cardWriter: DecisionChatCardWriter;
   private readonly cardBackfill: DecisionCardBackfill;
@@ -69,7 +67,6 @@ export class DecisionService {
       pendingDecisions?: PendingDecisionRepository;
       authorityPolicy?: DecisionAuthorityPolicy;
       routeResolver?: DecisionRouteResolver;
-      askerWaiter?: DecisionQuestionAskerWaiter;
       escalation?: DecisionService['escalation'];
       holderNotifier?: DecisionHolderNotifier;
       cardTargets?: DecisionCardTargetResolver;
@@ -83,7 +80,6 @@ export class DecisionService {
     this.approvalPolicies = repositories.approvalPolicies ?? new ToolApprovalPolicyRepository(postgresClient);
     this.authorityPolicy = repositories.authorityPolicy ?? new DecisionAuthorityPolicy();
     this.routeResolver = repositories.routeResolver ?? new DecisionRouteResolver(this.pendingDecisions);
-    this.askerWaiter = repositories.askerWaiter ?? new DecisionAskerWaiter();
     this.cardTargets = repositories.cardTargets ?? new DecisionCardTargetResolver(this.pendingDecisions);
     const outbox = new DecisionChatCardOutboxRepository(postgresClient);
     this.cardWriter = repositories.cardWriter ?? new DecisionChatCardWriter(outbox, async() => getWebSocketClientService());
@@ -161,7 +157,7 @@ export class DecisionService {
   private questionWrites = Promise.resolve();
   /** Human questions outlive tool transports; answers always use the durable mailbox. */
   requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>, signal?: AbortSignal,
-    options: { reuseOpenQuestion?: boolean; parkAsker?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean; parked?: boolean }> {
+    options: { reuseOpenQuestion?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean }> {
     const operation = this.questionWrites.then(async() => {
       if (signal?.aborted) throw new Error('Request cancelled');
       if (!input.conversationId || !input.channel || !input.questions?.length) throw new Error('A question requires its original conversation and options.');
@@ -172,11 +168,10 @@ export class DecisionService {
       const asker = await this.pendingDecisions.taskForThread?.(input.conversationId);
       const existing = options.reuseOpenQuestion === false ? undefined : await this.pendingDecisions.findOpenQuestion(input);
       if (existing) {
-        const parked = options.parkAsker !== false && existing.attention !== 'answered' && await this.askerWaiter.parkQuestionAsker(asker, existing.id);
         const startEscalation = existing.kind === 'question' && existing.route?.authority === 'any' && existing.route.chain[existing.route.holderIndex]?.kind === 'agent';
         // A question saved before the card outbox may have no chat card; reusing it must still show it in chat.
         const card = await this.ensureCard(existing);
-        return { record: existing, reused: true, startEscalation, ...(card ? { card } : {}), ...(parked ? { parked: true } : {}) };
+        return { record: existing, reused: true, startEscalation, ...(card ? { card } : {}) };
       }
       const relatedConversationIds = await this.pendingDecisions.ancestry(input.conversationId);
       if (signal?.aborted) throw new Error('Request cancelled');
@@ -200,20 +195,22 @@ export class DecisionService {
       };
       const card = await this.cardFor(record);
       await this.decisions.insert(record, this.session, card);
-      const parked = options.parkAsker === false ? false : await this.askerWaiter.parkQuestionAsker(asker, record.id);
       const startEscalation = record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
-      return { record, reused: false, startEscalation, card, ...(parked ? { parked: true } : {}) };
+      return { record, reused: false, startEscalation, card };
     });
     this.questionWrites = operation.then(() => undefined, () => undefined);
-    return operation.then(async({ record, reused, startEscalation, parked, card }: { record: DecisionRecord; reused: boolean; startEscalation: boolean; parked?: boolean; card?: DecisionChatCard }) => {
-      let current = record;
+    return operation.then(async({ record, reused, startEscalation, card }: { record: DecisionRecord; reused: boolean; startEscalation: boolean; card?: DecisionChatCard }) => {
       if (startEscalation) {
-        await this.escalation.start(record);
-        current = await this.pendingDecisions.findById(record.id) ?? record;
+        // Persist the question and return its receipt without coupling the asker
+        // to the parent turn. The route notice is already durable before its
+        // best-effort wake, and answer authority comes from the saved ancestry.
+        void this.escalation.start(record).catch(error => {
+          console.warn(`[DecisionService] Could not deliver question ${ record.id } to its parent:`, (error as Error).message);
+        });
       }
-      this.changed(current);
+      this.changed(record);
       if (card) this.deliverCard(card);
-      return { record: current, reused, ...(parked ? { parked: true } : {}) };
+      return { record, reused };
     });
   }
 
@@ -502,6 +499,12 @@ export class DecisionService {
       ? await this.pendingDecisions.findById?.(response.id) ?? entry?.record
       : entry.record;
     if (!record || record.conversationId !== response.conversationId) return { settled: false, reason: 'Request is no longer waiting.' };
+    // A persisted decision is answerable only while it is still open. In
+    // particular, a stale card must not settle an approval after another
+    // answer, dismissal, or expiry won the durable race.
+    if (record.kind === 'approval' && !['pending', 'deferred'].includes(record.status)) {
+      return { settled: false, reason: 'Request is no longer waiting.' };
+    }
     if (entry) entry.record = record;
 
     const agentAction: DecisionAgentAction | undefined = record.kind === 'approval'
@@ -511,6 +514,24 @@ export class DecisionService {
       return { settled: false, reason: 'The answering thread is not in this asker’s parent chain.' };
     }
     if (this.publishApprovals.isPublishApproval(record)) return this.publishApprovals.resolve(record, response, actor);
+    if (record.kind === 'approval' && Date.now() >= record.expiresAt) {
+      if (entry) {
+        entry.busy = false;
+        await this.expire(response.id);
+      } else {
+        const expired = await this.decisions.expirePending(response.id);
+        if (expired) this.changed(expired);
+      }
+      return { settled: false, reason: 'This request expired. Ask for a fresh request in the original conversation.' };
+    }
+    // Generic approvals represent a live operation waiting for its result.
+    // Files publish approvals are durable and handled above; a generic approval
+    // with no operation waiter cannot authorize work after its caller vanished.
+    if (record.kind === 'approval' && !entry) {
+      const expired = await this.decisions.expirePending(response.id);
+      if (expired) this.changed(expired);
+      return { settled: false, reason: 'Request is no longer waiting.' };
+    }
     if (record.kind === 'question' && response.action === 'answered') return this.resolveQuestionAnswer(record, response, actor, entry);
 
     if (response.action === 'passed') {
@@ -532,11 +553,6 @@ export class DecisionService {
     if (entry?.busy) return { settled: false, reason: 'Already answered, unavailable, or not this conversation.' };
     if (entry) entry.busy = true;
     try {
-      if (Date.now() >= record.expiresAt) {
-        if (entry) entry.busy = false;
-        await this.expire(response.id);
-        return { settled: false, reason: 'This request expired. Ask for a fresh request in the original conversation.' };
-      }
       const action = response.action;
       const routeHistory = action === 'deferred' || !record.route ? [] : this.escalation.historyForAction(record, actor, action, response.note);
       const next: DecisionRecord = {

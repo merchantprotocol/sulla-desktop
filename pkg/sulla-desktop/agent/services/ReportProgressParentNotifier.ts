@@ -10,7 +10,7 @@ export interface ProgressParentTaskReader {
 }
 
 export interface ProgressParentMessageSender {
-  send(jobId: string, taskIndex: number, message: string): Promise<boolean>;
+  send(jobId: string, taskIndex: number, message: string, options?: { waitForWake?: boolean }): Promise<boolean>;
 }
 
 export type ParentCheckinAlert = 'not_needed' | 'checkin_only' | 'sent' | 'failed';
@@ -29,7 +29,7 @@ export class ReportProgressParentNotifier {
     try {
       const parent = await this.tasks.taskForThread(parentThreadId);
       if (!parent) return 'checkin_only';
-      const sent = await this.messages.send(parent.jobId, parent.taskIndex, this.message(receipt));
+      const sent = await this.messages.send(parent.jobId, parent.taskIndex, this.message(receipt), { waitForWake: false });
       return sent ? 'sent' : 'failed';
     } catch { return 'failed' }
   }
@@ -61,8 +61,8 @@ class RuntimeProgressParentTaskReader implements ProgressParentTaskReader {
 }
 
 class RuntimeProgressParentMessageSender implements ProgressParentMessageSender {
-  async send(jobId: string, taskIndex: number, message: string): Promise<boolean> {
+  async send(jobId: string, taskIndex: number, message: string, options?: { waitForWake?: boolean }): Promise<boolean> {
     const { sendJobMessage } = await import('../tools/agents/send_job_message');
-    return (await sendJobMessage({ jobId, taskIndex, message })).successBoolean;
+    return (await sendJobMessage({ jobId, taskIndex, message, ...options })).successBoolean;
   }
 }

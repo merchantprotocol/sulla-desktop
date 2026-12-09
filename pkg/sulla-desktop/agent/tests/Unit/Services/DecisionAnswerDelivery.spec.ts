@@ -146,10 +146,10 @@ it('uses the saved chat identity for legacy human rows with no recorded receiver
   expect(service.dispatchToAgent.mock.calls[0][5]).toBe('saved-original-agent');
 });
 
-it('dispatches an agent decision envelope as a system turn, never keyboard or a human mapping', async() => {
+it('dispatches an agent answer into the idle root asker thread when no chat tab is open', async() => {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
   const service: any = Object.create(BackendGraphWebSocketService.prototype);
-  service.inboxThread = () => undefined;
+  service.inboxThread = vi.fn(() => undefined);
   service.deliveringDecisionThreads = new Set();
   service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
   const entry: any = {
@@ -157,8 +157,12 @@ it('dispatches an agent decision envelope as a system turn, never keyboard or a 
     envelope: { kind: 'decision', from: 'system:decision', body: '[Decision answered by agent Coding Manager]\nColor?: Blue', ids: { messageId: 'decision-answer:q', answerAttempt: 'attempt' } },
   };
 
-  await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'asker' }, entry.envelope.body, [entry]);
+  const target = { channel: 'sulla-desktop', threadId: 'root-asker-thread', agentId: 'root-agent' };
+  await service.wakeInbox(target, entry.envelope.body, [entry]);
   const dispatch = service.dispatchToAgent.mock.calls[0];
+  expect(service.inboxThread).toHaveBeenCalledWith(target);
+  expect(dispatch[3]).toBe('root-asker-thread');
+  expect(dispatch[5]).toBe('root-agent');
   expect(dispatch[6]).toBe('system');
   expect(dispatch[7].workerMappingNewHumanTurn).toBe(false);
   expect(dispatch[8]).toEqual([{ id: 'decision-answer:q', attempt: 'attempt', body: entry.envelope.body }]);
