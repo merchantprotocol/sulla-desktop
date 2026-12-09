@@ -53,7 +53,10 @@ vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
     if (owner && owner.agentId !== agentId) throw new Error('A different agent already owns this worker mapping; it was preserved.');
     if (owner) return { outcome: 'unchanged' };
     const binding = { editToken: `token-${ agentId }`, revision: 1 };
-    if (options.project) await f.db.transaction(options.project);
+    if (options.project) {
+      const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
+      await postgresClient.transaction(options.project);
+    }
     f.owned.set(slug, { agentId, editToken: binding.editToken, ...(options.pending ? { pendingPublication: publication } : {}) });
     return { outcome: 'written', written: binding };
   }),
@@ -169,7 +172,7 @@ beforeEach(async() => {
 describe('Use Cases scan while the one-time migration is pending', () => {
   // Story: Jonathon can publish agent and skill definitions in Files so runtime behavior uses the approved package instead of stale database copies.
   // Asked: 2026-12-08 · Source: published-agents-runtime-sync bug brief
-  // Catches: a scan leaving an older local agent or skill active, or loading an unpublished draft.
+  // Catches: a scan leaving an older local agent or skill active, loading an unpublished draft, or dropping a published skill's triggers.
   // risk: data-integrity
   it('projects published agent and skill packages over existing rows and ignores an unpublished draft', async() => {
     const skillSlug = 'published-files-skill';
@@ -196,7 +199,7 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       },
     }));
     publish(OTHER, skillFile, skillVersion,
-      `---\nslug: ${ skillSlug }\ntitle: Published skill\ndescription: From Files\ntags: [runtime, files]\ntrigger_phrases: [use published skill]\nversion: 2.0\n---\n# Published skill body`);
+      `---\nslug: ${ skillSlug }\ntitle: Published skill\ndescription: From Files\ntags: [runtime, files]\ntriggers: [use published skill]\nversion: 2.0\n---\n# Published skill body`);
 
     await service.scan();
 
