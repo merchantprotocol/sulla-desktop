@@ -165,7 +165,6 @@ export class EnterpriseGatewayRelaySession extends BaseRelaySession {
     this.sessionSocket?.close(1000, 'session_replaced');
     const url = this.websocketUrl(`/ws/listener/${ encodeURIComponent(sessionId) }`);
     url.searchParams.set('apiKey', this.credential);
-    this.sensitiveValues.add(url.toString());
     const socket = new NodeWebSocket(url, { agent: this.gatewayAgent });
     this.sessionSocket = socket;
     await this.awaitOpen(socket);

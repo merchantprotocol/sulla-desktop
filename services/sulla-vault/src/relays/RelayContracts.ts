@@ -12,7 +12,7 @@ export type VaultRelayOperation = 'discord.gateway' | 'enterprise.gateway' | 'su
 export interface VaultRelayOpenRequest {
   relayId:     string;
   operation:   VaultRelayOperation;
-  /** Plaintext is accepted only inside the vault process and is never emitted or logged. */
+  /** Plaintext is accepted only inside the vault process to authenticate the upstream relay. */
   credential:  string;
   /** Decrypted routing metadata accepted only for the typed enterprise relay. */
   gatewayUrl?: string;
