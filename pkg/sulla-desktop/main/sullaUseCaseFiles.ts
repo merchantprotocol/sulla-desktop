@@ -15,6 +15,7 @@ import { BUILTIN_AGENT_RENAMES } from '@pkg/shared/agentJobNames';
 import { AgentModelCategoryPolicy } from '@pkg/agent/languagemodels/AgentModelCategoryPolicy';
 import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { UseCaseRemovalRepository } from '@pkg/agent/database/repositories/UseCaseRemovalRepository';
+import { UseCaseFilesStateRepository } from '@pkg/agent/database/repositories/UseCaseFilesStateRepository';
 import { isRetiredCodingManagerSlug, RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
 import { hashSkillContent, parseSkillMarkdown } from '@pkg/agent/services/SkillDefinitionService';
 import { installMemoryPackForSkill, listPacks, uninstallPack } from '@pkg/agent/memory/MemoryPackLoader';
@@ -92,7 +93,8 @@ export class SullaUseCaseFiles {
   private readonly projectedRuntimePackages = new Map<string,string>();
 
   constructor(private readonly request:Request, private readonly notifier?:UseCaseChangePublisher,
-    private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient)) {}
+    private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient),
+    private readonly useCaseFilesState = new UseCaseFilesStateRepository(postgresClient)) {}
 
   start():void {
     activeUseCaseFiles = this;
@@ -230,7 +232,7 @@ export class SullaUseCaseFiles {
 
   /** Legacy migration only; marker-pending scans project Files packages and never call this. */
   private async initialExport(collectionId:string, existing:FilesRow[]):Promise<void> {
-    const state = await postgresClient.queryOne('SELECT initial_export_completed_at FROM use_case_files_state WHERE singleton=TRUE');
+    const state = await this.useCaseFilesState.readMarker();
     if (state?.initial_export_completed_at) return;
     const definitions:{ kind:InstallableKind; slug:string }[] = [];
     for (const [kind, table, column, where] of [
@@ -263,7 +265,7 @@ export class SullaUseCaseFiles {
         await this.ingestPublished(collectionId, path, bytes(stored), existing.find(file => file.path === path)?.current_version_id);
       }
     }
-    await postgresClient.query('UPDATE use_case_files_state SET initial_export_completed_at=NOW(),last_error=NULL WHERE singleton=TRUE');
+    await this.useCaseFilesState.recordInitialExportCompleted();
     this.lastSignature = '';
   }
 
@@ -592,23 +594,75 @@ export class SullaUseCaseFiles {
     return { active, activated };
   }
 
+  private groupPublishedPackages(rows:FilesRow[]):Map<string,FilesRow[]> {
+    const groups = new Map<string,FilesRow[]>();
+    for (const row of rows) {
+      const key = this.packageKey(row.path);
+      if (!key) continue;
+      groups.set(key, [...(groups.get(key) ?? []), row]);
+    }
+    return groups;
+  }
+
+  /** Project workflows, functions, and recipes through one activation path in both scan modes. */
+  private async projectPublishedDefinitions(groups:Map<string,FilesRow[]>):Promise<{ active:Set<string>; activated:number; failedPackages:string[]; workflowsActivated:boolean }> {
+    const active = new Set<string>();
+    const failedPackages:string[] = [];
+    let activated = 0;
+    let workflowsActivated = false;
+    for (const [key, packageRows] of groups) {
+      const [type, slug] = key.split('/') as [UseCaseType,string];
+      if (type === 'agents' || type === 'skills') continue;
+      if (!packageRows.some(row => activePublishedVersion(row))) {
+        this.logPackageOutcome(type, slug, 'skipped', undefined, 'no published file version; drafts are ignored');
+        continue;
+      }
+      active.add(key);
+      const anchor = packageRows.find(row => activePublishedVersion(row));
+      try {
+        if (await this.activate(type, slug, packageRows)) {
+          activated++;
+          if (type === 'workflows') workflowsActivated = true;
+        }
+      } catch (error) {
+        failedPackages.push(key);
+        const message = error instanceof Error ? error.message : String(error);
+        this.logPackageOutcome(type, slug, 'skipped', anchor, `activation failed: ${ message }`);
+        await this.auditError(anchor, anchor ? String(activePublishedVersion(anchor)) : undefined, `${ key }: ${ message }`);
+      }
+    }
+    return { active, activated, failedPackages, workflowsActivated };
+  }
+
+  private async refreshWorkflowSchedules():Promise<void> {
+    try {
+      const { getWorkflowSchedulerService } = await import('@pkg/agent/services/WorkflowSchedulerService');
+      await getWorkflowSchedulerService().refresh();
+    } catch (error) {
+      console.warn('[UseCases] workflow schedule refresh failed: ' + (error instanceof Error ? error.message : String(error)));
+    }
+  }
+
   async scan():Promise<void> {
     if (this.running) return; this.running = true;
     try {
       const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA); if (!area) throw new Error('Files reported no owner home area for Use Cases');
-      const state = await postgresClient.queryOne('SELECT initial_export_completed_at FROM use_case_files_state WHERE singleton=TRUE');
+      const state = await this.useCaseFilesState.readMarker();
       const rows = await this.list(area.id);
       if (!state?.initial_export_completed_at) {
         // Pending mode is projection-only: do not run the legacy export or completed-path cleanup.
-        const signature = `pending|${ rows.filter(row => !row.deleted_at && (row.path.startsWith(`${ ROOT }/agents/`) || row.path.startsWith(`${ ROOT }/skills/`)) && activePublishedVersion(row))
+        const signature = `pending|${ rows.filter(row => !row.deleted_at && activePublishedVersion(row) && this.packageKey(row.path))
           .map(row => `${ row.id }:${ activePublishedVersion(row) }:${ row.path }`).sort().join('|') }`;
         const pendingRegistrations = await this.settlePendingRegistrations();
         if (signature === this.lastSignature && pendingRegistrations.length === 0) {
-          await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
+          await this.useCaseFilesState.recordScanSuccess();
           return;
         }
         await this.projectPublishedRuntimePackages(rows, pendingRegistrations);
-        await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
+        const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)));
+        if (definitions.workflowsActivated) await this.refreshWorkflowSchedules();
+        if (definitions.failedPackages.length) throw new Error(`Use Case activation will retry for: ${ definitions.failedPackages.join(', ') }`);
+        await this.useCaseFilesState.recordScanSuccess();
         this.lastSignature = signature;
         return;
       }
@@ -616,71 +670,25 @@ export class SullaUseCaseFiles {
       const relevant = rows.filter(row => !(row.deleted_at && row.path.startsWith(`${ ROOT }/agents/`)) && row.path.startsWith(`${ ROOT }/`) && !row.path.startsWith(`${ ROOT }/_legacy-import/`));
       const signature = `completed|${ relevant.map(row => `${ row.id }:${ activePublishedVersion(row) ?? '-' }:${ row.path }`).sort().join('|') }`;
       if (signature === this.lastSignature) {
-        await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
+        await this.useCaseFilesState.recordScanSuccess();
         return;
       }
-      const groups = new Map<string,FilesRow[]>();
-      for (const row of relevant) { const [type,slug] = row.path.slice(`${ROOT}/`.length).split('/'); if (!(TYPES as readonly string[]).includes(type) || !slug) continue; const key=`${type}/${slug}`; groups.set(key,[...(groups.get(key)??[]),row]) }
-      const active = new Set<string>(runtime.active);
-      let activated = runtime.activated;
-      const failedPackages:string[] = [];
-      for (const [key, packageRows] of groups) {
-        const [type,slug]=key.split('/') as [UseCaseType,string];
-        if (type === 'agents' || type === 'skills') continue;
-        if (!packageRows.some(row => activePublishedVersion(row))) {
-          this.logPackageOutcome(type, slug, 'skipped', undefined, 'no published file version; drafts are ignored');
-          continue;
-        }
-        if (type === 'agents' && isRetiredCodingManagerSlug(slug)) continue;
-        // An invalid newly-published version never disables the last valid index row.
-        const roots = type === 'agents' ? SullaUseCaseFiles.rootAgentAnchors(slug, packageRows) : [];
-        const renamed = roots.length ? await this.renamedPublications.find(slug, roots.map(row => row.id)) : null;
-        active.add(renamed ? `agents/${ renamed.slug }` : key);
-        if (renamed?.split) {
-          active.add(key); // Both proven owners keep their current enabled/archived state.
-          failedPackages.push(key);
-          await this.auditError(roots[0], String(activePublishedVersion(roots[0])), `${ key }: root manifests have different owners`);
-          continue;
-        }
-        if (type === 'skills') {
-          const existing = await postgresClient.queryOne<{enabled:boolean;deleted_at:string|null;use_case_file_id:string|null}>('SELECT enabled,deleted_at,use_case_file_id FROM skill_definitions WHERE slug=$1',[slug]);
-          if (existing?.use_case_file_id && (!existing.enabled || existing.deleted_at)) continue;
-        }
-        try {
-          await this.activate(type, slug, packageRows, undefined, renamed ? { ...renamed, checkedRootId: roots[0].id } : undefined);
-          activated++;
-        } catch (error) {
-          failedPackages.push(key);
-          const message = error instanceof Error ? error.message : String(error);
-          if (error instanceof RenamedRootMismatch) {
-            active.add(key); // The canonical key is already active; keep the folder row too.
-            const version = String(activePublishedVersion(error.selected));
-            const auditKey = `${ key }\0${ error.selected.id }\0${ version }`;
-            if (!SullaUseCaseFiles.reportedRootMismatches.has(auditKey)) {
-              SullaUseCaseFiles.reportedRootMismatches.add(auditKey);
-              const message = `${ key }: ${ error.message }`;
-              console.warn(message);
-              await this.auditError(error.selected, version, message);
-            }
-            this.logPackageOutcome(type, slug, 'skipped', error.selected, `activation deferred: ${ error.message }`);
-            continue;
-          }
-          const anchor = type === 'agents' ? roots[0] : packageRows.find(row => activePublishedVersion(row));
-          this.logPackageOutcome(type, slug, 'skipped', anchor, `activation failed: ${ message }`);
-          await this.auditError(anchor, anchor ? String(activePublishedVersion(anchor)) : undefined, `${ key }: ${ message }`);
-        }
-      }
+      const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(relevant));
+      if (definitions.workflowsActivated) await this.refreshWorkflowSchedules();
+      const active = new Set<string>([...runtime.active, ...definitions.active]);
+      let activated = runtime.activated + definitions.activated;
+      const failedPackages = definitions.failedPackages;
       await this.disableMissing(active);
       const enabledPackSkills = await postgresClient.query<{slug:string}>(`SELECT slug FROM skill_definitions WHERE enabled=TRUE AND deleted_at IS NULL AND use_case_version_id IS NOT NULL AND frontmatter->>'memory_pack'='true'`);
       const activePackSlugs = new Set(enabledPackSkills.map(row => row.slug));
       for (const pack of await listPacks()) if (!activePackSlugs.has(String(pack.slug))) await uninstallPack(String(pack.slug));
       const { skillsRegistry } = await import('@pkg/agent/database/registry/SkillsRegistry'); await skillsRegistry.invalidate();
       if (failedPackages.length) throw new Error(`Use Case activation will retry for: ${ failedPackages.join(', ') }`);
-      await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
+      await this.useCaseFilesState.recordScanSuccess();
       this.lastSignature = signature;
       console.info(`[UseCases] scan ok: ${ activated } activated`);
     } catch(error) {
-      await postgresClient.query('UPDATE use_case_files_state SET last_error=$1 WHERE singleton=TRUE',[error instanceof Error?error.message:String(error)]).catch(()=>undefined);
+      await this.useCaseFilesState.recordScanError(error instanceof Error?error.message:String(error)).catch(()=>undefined);
       throw error;
     } finally { this.running=false }
   }
