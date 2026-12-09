@@ -6,7 +6,7 @@
 import { createHash } from 'node:crypto';
 
 import { PGlite } from '@electric-sql/pglite';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const f = vi.hoisted(() => ({
   db: undefined as any,
@@ -145,7 +145,16 @@ async function files(endpoint: string, init: RequestInit = {}): Promise<Response
 
 const binding = async() => (await modelRouter.getEditableState()).workerBindings?.[SLUG] as any;
 const agent = async() => (await f.db.query('SELECT * FROM agent_definitions WHERE slug=$1', [SLUG])).rows[0];
-const restart = () => new SullaUseCaseFiles(files);
+const scanners: SullaUseCaseFiles[] = [];
+const workflowSchedule = {
+  archiveWorkflow: async(_workflowId: string): Promise<void> => {},
+  refresh: async(): Promise<void> => {},
+};
+const restart = () => {
+  const service = new SullaUseCaseFiles(files, undefined, undefined, undefined, undefined, workflowSchedule);
+  scanners.push(service);
+  return service;
+};
 const insertRacer = () => f.db.query(`INSERT INTO agent_definitions(id,slug,name,status,enabled,model,source_kind) VALUES ('agent-racer','${ SLUG }','Racer','draft',FALSE,'grok-4.5','local')`);
 
 beforeAll(async() => { f.db = new PGlite() }, 60_000);
@@ -158,6 +167,11 @@ beforeEach(async() => {
   vi.spyOn(workerModelRouting, 'subscriptionConnections').mockResolvedValue({ grok: 'grok-oauth-account' });
   // Definition lookup for new routes reads the same SQL rows.
   vi.spyOn(agentDefinitionService, 'findBySlug').mockImplementation(async(slug: string) => (await f.db.query('SELECT * FROM agent_definitions WHERE slug=$1', [slug])).rows[0] ?? null);
+});
+afterEach(() => {
+  for (const scanner of scanners) scanner.stop();
+  scanners.length = 0;
+  vi.restoreAllMocks();
 });
 
 describe('pending registration recovery across an app restart', () => {
