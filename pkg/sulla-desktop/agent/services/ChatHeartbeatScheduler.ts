@@ -81,6 +81,7 @@ export interface ChatHeartbeatSchedulerDeps {
 }
 
 export class ChatHeartbeatScheduler {
+  private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
   private readonly runtimes = new Map<string, ChatHeartbeatRuntime>();
   private readonly expiry: ChatHeartbeatExpiryService;
   private readonly watchdog: ChatHeartbeatBusyWatchdog;
@@ -301,14 +302,27 @@ export class ChatHeartbeatScheduler {
       return;
     }
     const delay = delayMs ?? runtime.config.intervalMinutes * 60_000;
-    runtime.nextAt = runtime.pending ? null : this.now() + delay;
-    runtime.timer = this.setTimer(() => {
+    const dueAt = this.now() + delay;
+    runtime.nextAt = runtime.pending ? null : dueAt;
+    this.arm(runtime, dueAt);
+  }
+
+  private arm(runtime: ChatHeartbeatRuntime, dueAt: number): void {
+    const remaining = Math.max(0, dueAt - this.now());
+    const delay = Math.min(remaining, ChatHeartbeatScheduler.MAX_TIMER_DELAY_MS);
+    const timer = this.setTimer(() => {
+      if (runtime.timer !== timer) return;
+      if (dueAt > this.now()) {
+        this.arm(runtime, dueAt);
+        return;
+      }
       runtime.timer = null;
       runtime.nextAt = null;
       if (!this.isCurrent(runtime)) return;
       this.attempt(runtime).catch(() => undefined);
     }, delay);
-    runtime.timer.unref?.();
+    runtime.timer = timer;
+    timer.unref?.();
   }
 
   private clearRuntimeTimers(runtime: ChatHeartbeatRuntime): void {

@@ -53,7 +53,7 @@ export function defaultChatHeartbeatConfig(): ChatHeartbeatConfig {
 export function normalizeChatHeartbeatConfig(input?: Partial<ChatHeartbeatConfig> | null): ChatHeartbeatConfig {
   const rawInterval = Number(input?.intervalMinutes);
   const intervalMinutes = Number.isFinite(rawInterval) && rawInterval > 0
-    ? Math.min(rawInterval, 24 * 60)
+    ? rawInterval
     : null;
   const message = typeof input?.message === 'string' && input.message.trim()
     ? input.message.trim()

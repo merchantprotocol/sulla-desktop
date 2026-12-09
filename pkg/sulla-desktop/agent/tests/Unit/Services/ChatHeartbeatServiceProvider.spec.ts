@@ -4,8 +4,9 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import '../../Support/TestHomeEnv';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { rmSync } from 'node:fs';
+import { chatHeartbeatProviderTestHome } from '../../Support/ChatHeartbeatProviderTestHome';
 import { ChatHeartbeatServiceProvider, chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatServiceProvider';
 import type { AgentJob } from '@pkg/agent/tools/agents/jobRegistry';
 import type { ChatHeartbeatJobRecord } from '@pkg/agent/app/Repositories/ChatHeartbeatJobRepository';
@@ -23,6 +24,7 @@ vi.mock('@pkg/agent/services/BackendGraphWebSocketService', () => ({
 }));
 
 describe('Desktop heartbeat composition', () => {
+  afterAll(() => { rmSync(chatHeartbeatProviderTestHome, { recursive: true, force: true }) });
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(10_000); mocks.wake.mockClear(); mocks.wakeChat.mockClear() });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers() });
 

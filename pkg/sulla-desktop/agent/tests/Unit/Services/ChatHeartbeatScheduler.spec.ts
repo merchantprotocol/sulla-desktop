@@ -7,14 +7,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatHeartbeatScheduler } from '../../../services/ChatHeartbeatScheduler';
 import { ChatHeartbeatDeliveryService } from '../../../services/ChatHeartbeatDeliveryService';
 import { HeartbeatNoticeBuilder } from '../../../services/HeartbeatNoticeBuilder';
+import { NodeTimeoutHarness } from '../../Support/NodeTimeoutHarness';
 
 const MINUTE = 60_000;
 const SIX_HOURS_MS = 6 * 60 * 60_000;
 const START = Date.UTC(2026, 10, 24, 20, 0, 0);
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 function schedulerHarness(
   hasPendingWait?: (target: { jobId: string; taskIndex: number }) => Promise<boolean>,
   deliver: any = vi.fn(async() => true),
+  timers?: NodeTimeoutHarness,
 ) {
   const beats: any[] = [];
   const configs: any[] = [];
@@ -24,6 +27,8 @@ function schedulerHarness(
     now:         () => Date.now(), // Injected clock; Vitest advances it with the timers.
     isGraphBusy: () => false,
     deliver,
+    setTimer: timers?.setTimer,
+    clearTimer: timers?.clearTimer,
     noticeBuilder: new HeartbeatNoticeBuilder('America/Los_Angeles'),
     hasPendingWait,
     jobHeartbeatChanged,
@@ -137,7 +142,8 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     await vi.advanceTimersByTimeAsync(SIX_HOURS_MS);
 
     expect(scheduler.status('chat-expire')).toMatchObject({ enabled: true, intervalMinutes: 360, startedAt: START, expiresAt: null });
-    expect(configs).toHaveLength(0);
+    expect(configs).toHaveLength(1);
+    expect(configs[0]).toMatchObject({ intervalMinutes: 360, expiresAt: null });
     expect(beats.filter(beat => beat.autoOff)).toHaveLength(0);
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(statuses.at(-1)?.enabled).toBe(true);
@@ -376,6 +382,28 @@ describe('ChatHeartbeatScheduler lifecycle', () => {
     // A chat heartbeat has no durable record to keep in step.
     scheduler.register({ threadId: 'plain', channel: 'sulla-desktop', config: { intervalMinutes: null, message: 'Check.' } });
     scheduler.configure('plain', { intervalMinutes: 60, message: 'Check.' });
-    expect(jobHeartbeatChanged).toHaveBeenCalledTimes(2);
+    expect(jobHeartbeatChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for a very long configured interval instead of letting Node overflow it', async() => {
+    // risk: Node's oversized setTimeout clamp turns a distant heartbeat into an immediate wake.
+    const timers = new NodeTimeoutHarness(() => Date.now(), time => vi.setSystemTime(time));
+    const { scheduler, deliver } = schedulerHarness(undefined, undefined, timers);
+    const intervalMinutes = Math.floor(MAX_TIMER_DELAY_MS / MINUTE) + 1;
+    const dueAt = START + intervalMinutes * MINUTE;
+    scheduler.register({ threadId: 'long-interval', channel: 'sulla-desktop', config: { intervalMinutes, message: 'Check later.' } });
+
+    expect(scheduler.status('long-interval')).toMatchObject({ enabled: true, intervalMinutes, nextAt: dueAt });
+    expect(timers.requestedDelays[0]).toBe(MAX_TIMER_DELAY_MS);
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(START + MAX_TIMER_DELAY_MS);
+    expect(scheduler.status('long-interval')?.enabled).toBe(true);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(timers.requestedDelays[1]).toBe(dueAt - Date.now());
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(dueAt);
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
   });
 });

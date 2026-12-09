@@ -10,6 +10,8 @@ import { HeartbeatNoticeBuilder } from './HeartbeatNoticeBuilder';
 
 /** Owns explicit heartbeat expiries and their final delivery. */
 export class ChatHeartbeatExpiryService {
+  private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
   constructor(private readonly deps: {
     now: () => number;
     setTimer: typeof setTimeout;
@@ -46,16 +48,28 @@ export class ChatHeartbeatExpiryService {
     runtime.expiryTimer = null;
     if (runtime.config.intervalMinutes === null || runtime.expiresAt === null) return;
     const generation = runtime.generation;
-    runtime.expiryTimer = this.deps.setTimer(() => {
+    this.arm(runtime, generation, runtime.expiresAt);
+  }
+
+  private arm(runtime: ChatHeartbeatRuntime, generation: number, expiresAt: number): void {
+    const remaining = Math.max(0, expiresAt - this.deps.now());
+    const delay = Math.min(remaining, ChatHeartbeatExpiryService.MAX_TIMER_DELAY_MS);
+    const timer = this.deps.setTimer(() => {
+      if (runtime.expiryTimer !== timer) return;
       runtime.expiryTimer = null;
-      if (runtime.generation !== generation || !this.deps.isCurrent(runtime)) return;
+      if (runtime.generation !== generation || runtime.expiresAt !== expiresAt || !this.deps.isCurrent(runtime)) return;
+      if (expiresAt > this.deps.now()) {
+        this.arm(runtime, generation, expiresAt);
+        return;
+      }
       if (runtime.delivering) {
         runtime.expirationPending = true;
         return;
       }
       this.expire(runtime).catch(error => console.warn(`[ChatHeartbeat] auto-off failed for thread ${ runtime.threadId }:`, error));
-    }, Math.max(0, runtime.expiresAt - this.deps.now()));
-    runtime.expiryTimer.unref?.();
+    }, delay);
+    runtime.expiryTimer = timer;
+    timer.unref?.();
   }
 
   async expire(runtime: ChatHeartbeatRuntime): Promise<void> {

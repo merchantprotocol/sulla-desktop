@@ -8,9 +8,11 @@ import { ChatHeartbeatAuthority } from '@pkg/agent/services/ChatHeartbeatAuthori
 import type { ChatHeartbeatDeliver, ChatHeartbeatJobTarget } from '@pkg/agent/services/ChatHeartbeatScheduler';
 import type { ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
 import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore';
+import { NodeTimeoutHarness } from '../../Support/NodeTimeoutHarness';
 
 const MINUTE = 60_000;
 const START = 1_000_000;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 class Fixture {
   readonly store = new MemoryChatHeartbeatStore();
@@ -18,11 +20,16 @@ class Fixture {
   readonly legacy = vi.fn(async() => [] as Awaited<ReturnType<MemoryChatHeartbeatStore['all']>>);
   busy = false;
   waitingOnChildren = false;
-  service = this.restart();
+  service: ChatHeartbeatAuthority;
+
+  constructor(private readonly timers?: NodeTimeoutHarness) {
+    this.service = this.restart();
+  }
 
   restart(): ChatHeartbeatAuthority {
     return new ChatHeartbeatAuthority(this.store, {
-      now: Date.now, isBusy: () => this.busy || this.waitingOnChildren, deliver: this.deliver, legacy: this.legacy,
+      now: Date.now, setTimer: this.timers?.setTimer, clearTimer: this.timers?.clearTimer,
+      isBusy: () => this.busy || this.waitingOnChildren, deliver: this.deliver, legacy: this.legacy,
       pendingWait: async() => false, setActive: () => undefined,
     });
   }
@@ -67,6 +74,7 @@ describe('durable chat heartbeat', () => {
     await vi.advanceTimersByTimeAsync(4 * MINUTE);
     const restartedAt = Date.now();
     vi.clearAllTimers();
+    vi.setSystemTime(restartedAt);
     f.service = f.restart();
     expect(await f.service.read('a')).toMatchObject({ nextAt: initial.nextAt, expiresAt: null });
     await vi.advanceTimersByTimeAsync(6 * MINUTE);
@@ -103,6 +111,11 @@ describe('durable chat heartbeat', () => {
   it('configures a busy thread with a future deadline and delivers when that deadline arrives', async() => {
     // risk: a running graph suppresses a heartbeat indefinitely or resets its interval when idle.
     const f = new Fixture();
+    let dispatchAllowedAtDelivery = false;
+    f.deliver.mockImplementation(async(_channel, _threadId, _message, _interval, _target, options) => {
+      dispatchAllowedAtDelivery = options?.canDispatch?.() ?? false;
+      return true;
+    });
     f.busy = true;
     const status = await f.write('agent', 2);
     expect(status).toMatchObject({ enabled: true, paused: false, nextAt: START + 2 * MINUTE, expiresAt: null });
@@ -111,7 +124,7 @@ describe('durable chat heartbeat', () => {
 
     expect(f.deliver).toHaveBeenCalledTimes(1);
     expect(f.deliver.mock.calls[0]?.[5]).toMatchObject({ busy: true });
-    expect(f.deliver.mock.calls[0]?.[5]?.canDispatch?.()).toBe(true);
+    expect(dispatchAllowedAtDelivery).toBe(true);
     expect(await f.service.read('a')).toMatchObject({ enabled: true, paused: false, nextAt: START + 4 * MINUTE });
   });
 
@@ -206,14 +219,33 @@ describe('durable chat heartbeat', () => {
     const initial = await f.service.configure('a', { intervalMinutes: 60, setBy: 'human', expiresAt: expiry },
       async() => ({ channel: 'sulla-desktop' }));
     const before = await f.store.all();
-    const timerCount = vi.getTimerCount();
     expect(initial).toMatchObject({ expiresAt: expiry, enabled: true });
-    vi.setSystemTime(expiry);
-    expect(await f.service.read('a')).toMatchObject({ enabled: false, intervalMinutes: null, revision: initial.revision, nextAt: null });
+    await vi.advanceTimersByTimeAsync(expiry - START - 1);
+    expect(await f.service.read('a')).toMatchObject({ enabled: true, intervalMinutes: 60, revision: initial.revision });
     expect(await f.store.all()).toEqual(before);
-    expect(vi.getTimerCount()).toBe(timerCount);
-    await vi.advanceTimersByTimeAsync(MINUTE);
+    await vi.advanceTimersByTimeAsync(1);
     expect(await f.service.read('a')).toMatchObject({ enabled: false, revision: initial.revision + 1, actor: 'system' });
+  });
+
+  it('waits for a very long configured interval instead of letting Node overflow it', async() => {
+    // risk: an oversized interval is converted to a 1 ms wake by Node's setTimeout limit.
+    const timers = new NodeTimeoutHarness(() => Date.now(), time => vi.setSystemTime(time));
+    const f = new Fixture(timers);
+    const intervalMinutes = Math.floor(MAX_TIMER_DELAY_MS / MINUTE) + 1;
+    const dueAt = START + intervalMinutes * MINUTE;
+    const status = await f.write('agent', intervalMinutes);
+
+    expect(status).toMatchObject({ enabled: true, intervalMinutes, nextAt: dueAt });
+    expect(timers.requestedDelays[0]).toBe(MAX_TIMER_DELAY_MS);
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(START + MAX_TIMER_DELAY_MS);
+    expect(f.deliver).not.toHaveBeenCalled();
+    expect(timers.requestedDelays[1]).toBe(dueAt - Date.now());
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(dueAt);
+    await vi.waitFor(() => expect(f.deliver).toHaveBeenCalledOnce());
   });
 
   it('does not report an uncommitted human write and accepts a later retry', async() => {

@@ -37,19 +37,27 @@ const RETRY_MS = 5_000;
 
 /** The Desktop scheduler. Renderer attachment never starts, replaces or cancels a countdown. */
 export class ChatHeartbeatAuthority {
+  private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
   private readonly threads = new Map<string, Runtime>();
   private readonly operations = new Map<string, Promise<unknown>>();
   private readonly listeners = new Map<string, Set<HeartbeatListener>>();
   private hydration?: Promise<void>;
+  private readonly setTimer: typeof setTimeout;
+  private readonly clearTimer: typeof clearTimeout;
 
   constructor(private readonly store: ChatHeartbeatRecordStore, private readonly ports: {
     now(): number;
+    setTimer?: typeof setTimeout;
+    clearTimer?: typeof clearTimeout;
     isBusy(threadId: string): boolean;
     deliver: ChatHeartbeatDeliver;
     legacy(): Promise<ChatHeartbeatRecord[]>;
     setActive(threadId: string, active: boolean): void;
     pendingWait(target: ChatHeartbeatJobTarget): Promise<boolean>;
-  }, private readonly notices = new HeartbeatNoticeBuilder()) {}
+  }, private readonly notices = new HeartbeatNoticeBuilder()) {
+    this.setTimer = ports.setTimer ?? setTimeout;
+    this.clearTimer = ports.clearTimer ?? clearTimeout;
+  }
 
   hydrate(): Promise<void> {
     this.hydration ??= this.load().catch(error => {
@@ -216,19 +224,26 @@ export class ChatHeartbeatAuthority {
   }
 
   private arm(id: string, runtime: Runtime, retryMs?: number): void {
-    if (runtime.timer) clearTimeout(runtime.timer);
+    if (runtime.timer) this.clearTimer(runtime.timer);
     runtime.timer = undefined;
     const state = runtime.state;
     if (!state?.enabled || state.intervalMinutes === null) return;
     const now = this.ports.now();
     const due = retryMs !== undefined ? now + retryMs
       : Math.min(state.expiresAt ?? Infinity, state.nextAt ?? now + state.intervalMinutes * 60_000);
-    runtime.timer = setTimeout(() => {
+    const delay = Math.min(Math.max(0, due - now), ChatHeartbeatAuthority.MAX_TIMER_DELAY_MS);
+    const timer = this.setTimer(() => {
+      if (runtime.timer !== timer) return;
       runtime.timer = undefined;
+      if (due > this.ports.now()) {
+        this.arm(id, runtime);
+        return;
+      }
       void this.serial(id, current => this.advance(id, current, true))
         .catch(error => this.retry(id, runtime, error));
-    }, Math.max(0, due - now));
-    runtime.timer.unref?.();
+    }, delay);
+    runtime.timer = timer;
+    timer.unref?.();
   }
 
   private retry(id: string, runtime: Runtime, error: unknown): void {

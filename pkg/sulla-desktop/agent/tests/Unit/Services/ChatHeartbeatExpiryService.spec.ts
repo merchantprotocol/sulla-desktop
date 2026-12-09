@@ -10,30 +10,38 @@ import { ChatHeartbeatExpiryService } from '@pkg/agent/services/ChatHeartbeatExp
 import { ChatHeartbeatRuntimeFactory } from '@pkg/agent/services/ChatHeartbeatRuntimeFactory';
 import type { ChatHeartbeatDeliver, ChatHeartbeatRuntime } from '@pkg/agent/services/ChatHeartbeatScheduler';
 import { HeartbeatNoticeBuilder } from '@pkg/agent/services/HeartbeatNoticeBuilder';
+import { NodeTimeoutHarness } from '../../Support/NodeTimeoutHarness';
 
 const MINUTE = 60_000;
 const START = 1_000_000;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 class Fixture {
-  readonly setTimer = vi.fn<typeof setTimeout>(setTimeout);
-  readonly clearTimer = vi.fn<typeof clearTimeout>(clearTimeout);
+  readonly setTimer: ReturnType<typeof vi.fn<typeof setTimeout>>;
+  readonly clearTimer: ReturnType<typeof vi.fn<typeof clearTimeout>>;
   readonly deliver = vi.fn<ChatHeartbeatDeliver>(async() => true);
   readonly emitStatus = vi.fn(() => ({} as ChatHeartbeatStatus));
   readonly runtimeFactory = new ChatHeartbeatRuntimeFactory();
-  readonly service = new ChatHeartbeatExpiryService({
-    now: Date.now,
-    setTimer: this.setTimer,
-    clearTimer: this.clearTimer,
-    deliver: this.deliver,
-    isCurrent: () => true,
-    clearTimers: (runtime) => {
-      if (runtime.expiryTimer) this.clearTimer(runtime.expiryTimer);
-      runtime.expiryTimer = null;
-    },
-    unregisterJobTask: vi.fn(),
-    emitStatus: this.emitStatus,
-    noticeBuilder: new HeartbeatNoticeBuilder('UTC'),
-  });
+  readonly service: ChatHeartbeatExpiryService;
+
+  constructor(timers?: NodeTimeoutHarness) {
+    this.setTimer = vi.fn(timers?.setTimer ?? setTimeout);
+    this.clearTimer = vi.fn(timers?.clearTimer ?? clearTimeout);
+    this.service = new ChatHeartbeatExpiryService({
+      now: Date.now,
+      setTimer: this.setTimer,
+      clearTimer: this.clearTimer,
+      deliver: this.deliver,
+      isCurrent: () => true,
+      clearTimers: (runtime) => {
+        if (runtime.expiryTimer) this.clearTimer(runtime.expiryTimer);
+        runtime.expiryTimer = null;
+      },
+      unregisterJobTask: vi.fn(),
+      emitStatus: this.emitStatus,
+      noticeBuilder: new HeartbeatNoticeBuilder('UTC'),
+    });
+  }
 
   runtime(expiresAt: number | null = null): ChatHeartbeatRuntime {
     const config = normalizeChatHeartbeatConfig({
@@ -83,5 +91,31 @@ describe('ChatHeartbeatExpiryService', () => {
     expect(f.deliver).toHaveBeenCalledOnce();
     expect(f.deliver.mock.calls[0]?.[5]).toMatchObject({ final: true });
     expect(runtime.onBeat).toHaveBeenCalledOnce();
+  });
+
+  it('rechecks an explicit expiry beyond Node timer range and expires only at its deadline', async() => {
+    // risk: Node clamps oversized setTimeout delays to 1 ms and disables a long-lived heartbeat early.
+    const timers = new NodeTimeoutHarness(() => Date.now(), time => vi.setSystemTime(time));
+    const f = new Fixture(timers);
+    const expiresAt = START + MAX_TIMER_DELAY_MS + 30 * MINUTE;
+    const runtime = f.runtime(expiresAt);
+    runtime.onBeat = vi.fn();
+
+    f.service.schedule(runtime);
+    expect(timers.requestedDelays[0]).toBe(MAX_TIMER_DELAY_MS);
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(START + MAX_TIMER_DELAY_MS);
+    expect(runtime.config.intervalMinutes).toBe(1);
+    expect(f.deliver).not.toHaveBeenCalled();
+    expect(timers.requestedDelays[1]).toBe(expiresAt - Date.now());
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(expiresAt);
+    expect(runtime.config.intervalMinutes).toBeNull();
+    await vi.waitFor(() => {
+      expect(f.deliver).toHaveBeenCalledOnce();
+      expect(runtime.onBeat).toHaveBeenCalledOnce();
+    });
   });
 });
