@@ -8,6 +8,12 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
+import {
+  getProviderExecutionTransport,
+  requireBrokeredContainerAuth,
+  requireContainerToolConfig,
+  type ProviderName,
+} from './ProviderExecutionTransport';
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
 import { buildRemoteKillCommand, buildRemotePidRecordCommand, newRemotePidFile } from './claudeLaunchCommand';
 import { CliFaultError, isPermanentCliFailure, recoveryMessages, runWithCliFaultRecovery, terminateCliChild, waitForKillHelper } from './cliFaultRecovery';
@@ -55,11 +61,16 @@ export interface CliAgentEventResult {
 }
 
 export interface CliAgentRunContext {
-  existingSession?: string;
-  mcpSession:       RegisteredSession | null;
-  mcpConfigPath?:   string;
-  systemPrompt:     string;
-  model?:           string;
+  existingSession?:  string;
+  mcpSession:        RegisteredSession | null;
+  mcpConfigPath?:    string;
+  systemPrompt:      string;
+  model?:            string;
+  containerRuntime?: {
+    workspaceRoot: string;
+    bridgeBaseUrl: string;
+    mcpUrl?:       string;
+  };
 }
 
 export interface CliTurnProtocol {
@@ -79,6 +90,8 @@ export interface CliAgentSpec {
   accumulateUsage?:           boolean;
   useGuestHome?:              boolean;
   avoidReplayAfterTools?:     boolean;
+  containerProvider?:         ProviderName;
+  containerBinary?:           string;
   buildArgs(context: CliAgentRunContext): string[];
   createToolProtocol?(context: CliAgentRunContext, prompt: string, send: (message: object) => void, end: () => void): CliTurnProtocol;
   buildEnv?(context: CliAgentRunContext): Record<string, string>;
@@ -357,6 +370,8 @@ export class CliAgentService extends BaseLanguageModel {
       throw new InfrastructureFailure(`${ this.spec.name } cannot send this turn within its input limit. Shorten the latest message or start a new chat with less context.`);
     }
     const mcpSession = this.spec.buildEnv || this.spec.writeMcpConfig || this.spec.createToolProtocol ? this.registerMcpSession(options.state) : null;
+    const transport = this.spec.containerProvider && this.spec.containerBinary ? getProviderExecutionTransport() : null;
+    const useContainerTransport = transport?.runtime === 'container';
     const context: CliAgentRunContext = {
       existingSession,
       mcpSession,
@@ -364,29 +379,79 @@ export class CliAgentService extends BaseLanguageModel {
       model: this.model && this.model !== this.spec.autoModel ? this.model : undefined,
     };
     let mcpConfigPath: string | null = null;
-    if (mcpSession && this.spec.writeMcpConfig) {
-      mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
-      context.mcpConfigPath = mcpConfigPath;
-    }
-
-    const args = this.spec.buildArgs(context).map(shq).join(' ');
-    const env = {
-      HOME:               this.spec.useGuestHome ? '' : os.homedir(),
-      PATH:               '$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH',
-      SULLA_TOOL_SESSION: this.spec.createToolProtocol ? '' : mcpSession?.id ?? '',
-      ...(this.spec.buildEnv?.(context) ?? {}),
-    };
-    const envAssignments = Object.entries(env).filter(([, value]) => value !== '').map(([key, value]) => {
-      if (key === 'PATH') return `${ key }=${ value }`;
-      return `${ key }=${ shq(value) }`;
-    }).join(' ');
+    let transportContext: Awaited<ReturnType<NonNullable<typeof transport>['context']>> | null = null;
+    let proc: childProcess.ChildProcessWithoutNullStreams;
     const pidFile = newRemotePidFile(`sulla-${ this.spec.id }`);
-    const innerCommand = `${ buildRemotePidRecordCommand(pidFile) }; export ${ envAssignments }; exec ${ args }`;
-    const proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
-      env: { ...process.env, TERM: 'dumb' },
-    });
+    try {
+      if (useContainerTransport && transport && this.spec.containerProvider && this.spec.containerBinary) {
+        transportContext = await transport.context({
+          provider:          this.spec.containerProvider,
+          model:             context.model,
+          conversationId,
+          state:             options.state,
+          providerSessionId: existingSession,
+          toolSessionId:     mcpSession?.id,
+        });
+        const providerConfig = requireBrokeredContainerAuth(transportContext);
+        const toolConfig = mcpSession ? requireContainerToolConfig(transportContext) : undefined;
+        if (!providerConfig?.baseUrl || !transportContext.workspaceRoot) {
+          throw new Error(`${ this.spec.name } container transport is missing a brokered endpoint or workspace.`);
+        }
+        context.containerRuntime = {
+          workspaceRoot: transportContext.workspaceRoot,
+          bridgeBaseUrl: providerConfig.baseUrl,
+          mcpUrl:        toolConfig?.mcpUrl,
+        };
+        const containerEnv: Record<string, string> = {
+          ...providerConfig.environment,
+          ...toolConfig?.environment,
+          ...(this.spec.buildEnv?.(context) ?? {}),
+        };
+        proc = transport.spawn({
+          context:         transportContext,
+          providerCommand: {
+            executable: this.spec.containerBinary,
+            args:       this.spec.buildArgs(context),
+            env:        containerEnv,
+            cwd:        transportContext.workspaceRoot,
+          },
+        });
+      } else {
+        if (mcpSession && this.spec.writeMcpConfig) {
+          mcpConfigPath = this.spec.writeMcpConfig(mcpSession);
+          context.mcpConfigPath = mcpConfigPath;
+        }
+
+        const args = this.spec.buildArgs(context).map(shq).join(' ');
+        const env = {
+          HOME:               this.spec.useGuestHome ? '' : os.homedir(),
+          PATH:               '$HOME/.local/bin:/mnt/data/npm-global/bin:$PATH',
+          SULLA_TOOL_SESSION: this.spec.createToolProtocol ? '' : mcpSession?.id ?? '',
+          ...(this.spec.buildEnv?.(context) ?? {}),
+        };
+        const envAssignments = Object.entries(env).filter(([, value]) => value !== '').map(([key, value]) => {
+          if (key === 'PATH') return `${ key }=${ value }`;
+          return `${ key }=${ shq(value) }`;
+        }).join(' ');
+        const innerCommand = `${ buildRemotePidRecordCommand(pidFile) }; export ${ envAssignments }; exec ${ args }`;
+        proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', innerCommand], {
+          env: { ...process.env, TERM: 'dumb' },
+        });
+      }
+    } catch (error) {
+      try { mcpSession?.revoke() } catch { /* already revoked */ }
+      if (mcpConfigPath) {
+        try {
+          const stat = fs.statSync(mcpConfigPath);
+          if (stat.isDirectory()) fs.rmSync(mcpConfigPath, { recursive: true });
+          else fs.unlinkSync(mcpConfigPath);
+        } catch { /* already gone */ }
+      }
+      throw error;
+    }
     proc.once('spawn', () => {
       options.diagnosticRun?.runtimeExecStarted();
+      callbacks.onModelRequestStart?.();
     });
 
     return await new Promise((resolve, reject) => {
@@ -422,6 +487,10 @@ export class CliAgentService extends BaseLanguageModel {
         if (watchdog) clearInterval(watchdog);
       };
       const remoteKill = async(signal: 'TERM' | 'KILL') => {
+        if (useContainerTransport && transport && transportContext) {
+          await transport.terminate({ context: transportContext, process: proc, signal });
+          return;
+        }
         const killer = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-c', buildRemoteKillCommand(pidFile, signal)], {
           env: { ...process.env, TERM: 'dumb' }, stdio: 'ignore', detached: true,
         });
@@ -612,7 +681,7 @@ export class CliAgentService extends BaseLanguageModel {
             return;
           }
         }
-        if (existingSession && !retryWithoutSession && !sawToolExecution && !text && code !== 0 && this.spec.isResumeFailure?.(combinedError)) {
+        if (existingSession && !retryWithoutSession && !sawToolExecution && !text && (code !== 0 || Boolean(errorMessage)) && this.spec.isResumeFailure?.(combinedError)) {
           options.diagnosticRun?.retry(new CliFaultError('process_exit', 'CLI session resume retry'));
           void this.deleteSession(conversationId).then(() => this.runCli(messages, callbacks, options, true)).then(resolve, reject);
           return;

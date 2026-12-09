@@ -9,22 +9,24 @@ import { PassThrough } from 'node:stream';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AntigravityService } from '../../../languagemodels/AntigravityService';
+import { withProviderExecutionTransport, type ProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
 
 import { ensureGuestCli } from '@pkg/backend/guestClis';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), registerSession: vi.fn(), revoke: vi.fn(), mcpRunning: false }));
+const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), revoke: vi.fn(), mcpRunning: false }));
 
 vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: () => ({ running: mocks.mcpRunning, registerSession: mocks.registerSession }) }));
 vi.mock('child_process', async(importOriginal) => ({ ...await importOriginal<object>(), spawn: mocks.spawn }));
 vi.mock('@pkg/utils/logging', () => ({ default: new Proxy({}, { get: (_target, topic) => typeof topic === 'string' ? console : undefined }) }));
 vi.mock('../../../languagemodels/providerSessionStore', () => ({
-  providerSessionStore: { get: mocks.getSession, set: mocks.setSession },
+  providerSessionStore: { get: mocks.getSession, set: mocks.setSession, delete: mocks.deleteSession },
 }));
 vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve(prompt) }));
 vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: () => Promise.resolve() }));
+vi.mock('../../../database/models/MeterableUsageModel', () => ({ MeterableUsageModel: { accrue: () => Promise.resolve() } }));
 
 const state = { metadata: { threadId: 'chat-1', wsChannel: 'sulla-desktop', desktopChatVisible: true } } as unknown as BaseThreadState;
 
@@ -65,6 +67,7 @@ describe('Antigravity CLI turns', () => {
     vi.resetAllMocks();
     mocks.mcpRunning = false;
     mocks.setSession.mockResolvedValue(undefined);
+    mocks.deleteSession.mockResolvedValue(undefined);
   });
 
   it('binds a fresh Sulla tool lease on resume and ignores historical tool updates', async() => {
@@ -110,7 +113,7 @@ describe('Antigravity CLI turns', () => {
 
     const onToolEvent = vi.fn();
     const result = await desktopChatTurn(() => new AntigravityService().chatStream(
-      [{ role: 'user', content: 'Check the job' }], { onToolEvent }, { state },
+      [{ role: 'user', content: 'Check the job' }], { onToken: vi.fn(), onToolEvent }, { state },
     ));
 
     expect(result?.content).toBe('Live reply');
@@ -252,5 +255,220 @@ describe('Antigravity CLI turns', () => {
 
     await expect(desktopChatTurn(() => service.chatStream([{ role: 'user', content: 'Draft a file' }], { onToken: vi.fn() }, { state }))).rejects.toMatchObject({ unsafeToFallback: true });
     expect(mocks.spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs inside the isolated container transport with brokered endpoint, container tool approvals, and reject_once for conflicting tools', async() => {
+    mocks.mcpRunning = true;
+    mocks.registerSession.mockReturnValue({
+      id:     'test-lease',
+      url:    'http://host.sulla.internal:54005/mcp',
+      header: 'Bearer test-lease',
+      revoke: mocks.revoke,
+    });
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() }) as any;
+    const requests: any[] = [];
+    const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+    const update = (event: object) => ({ method: 'session/update', params: { sessionId: 'container-session', update: event } });
+    child.stdin.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const request = JSON.parse(line);
+        requests.push(request);
+        queueMicrotask(() => {
+          if (request.method === 'initialize') emit({ id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+          if (request.method === 'session/new') emit({ id: 2, result: { sessionId: 'container-session' } });
+          if (request.method === 'session/prompt') {
+            emit({ id: 60, method: 'session/request_permission', params: {
+              sessionId: 'container-session', toolCall: { name: 'run_command' },
+              options: [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'deny' }],
+            } });
+            emit({ id: 61, method: 'session/request_permission', params: {
+              sessionId: 'container-session', toolCall: { name: 'invoke_subagent' },
+              options: [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'deny' }],
+            } });
+            emit(update({ sessionUpdate: 'tool_call', toolCallId: 'cmd-1', status: 'in_progress', name: 'run_command', rawInput: { command: 'sulla agents/directory "{}"' } }));
+            emit(update({ sessionUpdate: 'tool_call_update', toolCallId: 'cmd-1', status: 'completed', name: 'run_command', rawOutput: '{"count":15}' }));
+            emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Found 15 agents.' } }));
+            emit({ id: 3, result: { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 50 } } });
+          }
+        });
+      }
+    });
+    child.stdin.on('end', () => child.emit('close', 0));
+
+    const spawnMock = vi.fn(() => child);
+    const transport: ProviderExecutionTransport = {
+      runtime: 'container',
+      context: vi.fn(async() => ({
+        runtime:        'container' as const,
+        provider:       'antigravity' as const,
+        conversationId: 'chat-1',
+        workspaceRoot:  '/workspace/sulla-agents/session-1',
+        auth:           { kind: 'broker' as const, opaqueConfigRef: 'ref-1' },
+        session:        {
+          opaqueProviderConfigRef: 'ref-1',
+          providerConfig:          { opaqueConfigRef: 'ref-1', baseUrl: 'http://sulla-host-relay:30124/_sulla/45000/scoped', environment: {} },
+          opaqueToolConfigRef:     'tool-1',
+          toolConfig:              { opaqueConfigRef: 'tool-1', mcpUrl: 'http://sulla-host-relay:30124/_sulla/54005/mcp', environment: { SULLA_MCP_SESSION_TOKEN: 'test-lease', SULLA_TOOL_SESSION: 'test-lease' } },
+        },
+      })),
+      spawn:     spawnMock,
+      terminate: vi.fn(),
+      files:     { write: vi.fn() },
+    };
+
+    const onToolEvent = vi.fn();
+    const result = await withProviderExecutionTransport(transport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'List agents' }], { onToken: vi.fn(), onToolEvent }, { state })));
+
+    expect(result?.content).toBe('Found 15 agents.');
+    expect(result?.metadata.prompt_tokens).toBe(100);
+    expect(result?.metadata.completion_tokens).toBe(20);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(spawnMock).toHaveBeenCalledWith(expect.objectContaining({
+      providerCommand: expect.objectContaining({
+        executable: '/opt/sulla-provider-clis/antigravity/agy',
+        cwd:        '/workspace/sulla-agents/session-1',
+        args:       ['acp', '--gemini-dir', '/home/sulla/.gemini', '--cloud_code_endpoint', 'http://sulla-host-relay:30124/_sulla/45000/scoped', '--disable-telemetry'],
+        env:        expect.objectContaining({ SULLA_TOOL_SESSION: 'test-lease' }),
+      }),
+    }));
+    expect(requests[1]).toMatchObject({
+      method: 'session/new',
+      params: {
+        cwd:        '/workspace/sulla-agents/session-1',
+        mcpServers: [{ name: 'sulla-native', type: 'http', url: 'http://sulla-host-relay:30124/_sulla/54005/mcp' }],
+      },
+    });
+    expect(requests.find(r => r.id === 60)?.result.outcome).toEqual({ outcome: 'selected', optionId: 'allow' });
+    expect(requests.find(r => r.id === 61)?.result.outcome).toEqual({ outcome: 'selected', optionId: 'deny' });
+    expect(onToolEvent).toHaveBeenCalledWith(expect.objectContaining({
+      toolName:    'run_command',
+      input:       { command: 'sulla agents/directory "{}"' },
+      resultChars: 12,
+    }));
+  });
+
+  it('fails loudly instead of completing cleanly when a permission fallback cancellation aborts the turn', async() => {
+    mocks.mcpRunning = true;
+    mocks.registerSession.mockReturnValue({
+      id:     'test-lease',
+      url:    'http://sulla.test/mcp',
+      header: 'Bearer test-lease',
+      revoke: mocks.revoke,
+    });
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    mocks.spawn.mockReturnValueOnce(child);
+    const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+    const update = (event: object) => ({ method: 'session/update', params: { sessionId: 's1', update: event } });
+    child.stdin.on('data', chunk => {
+      const request = JSON.parse(chunk.toString());
+      queueMicrotask(() => {
+        if (request.method === 'initialize') emit({ id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+        if (request.method === 'session/new') emit({ id: 2, result: { sessionId: 's1' } });
+        if (request.method === 'session/prompt') {
+          emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: "I'll check that now." } }));
+          emit({ id: 70, method: 'session/request_permission', params: {
+            sessionId: 's1', toolCall: { name: 'run_command' },
+            options: [{ kind: 'allow_once', optionId: 'allow' }],
+          } });
+          emit({ id: 3, result: { stopReason: 'end_turn' } });
+        }
+      });
+    });
+    child.stdin.on('end', () => child.emit('close', 0));
+
+    await expect(desktopChatTurn(() => new AntigravityService().chatStream(
+      [{ role: 'user', content: 'Check agents' }], { onToken: vi.fn() }, { state },
+    ))).rejects.toMatchObject({
+      unsafeToFallback: true,
+      cause:            expect.objectContaining({ message: expect.stringContaining('tool permission request was cancelled') }),
+    });
+  });
+
+  it('recovers automatically with session/new when session/load fails with remote-proxy 401', async() => {
+    mocks.mcpRunning = true;
+    mocks.getSession.mockResolvedValueOnce('stale-guest-session');
+    mocks.registerSession.mockReturnValue({
+      id:     'test-lease',
+      url:    'http://host.sulla.internal:54005/mcp',
+      header: 'Bearer test-lease',
+      revoke: mocks.revoke,
+    });
+    const makeChild = (failLoad: boolean) => {
+      const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() }) as any;
+      const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+      child.stdin.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString().split('\n').filter(Boolean)) {
+          const request = JSON.parse(line);
+          queueMicrotask(() => {
+            if (request.method === 'initialize') emit({ id: 1, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+            if (request.method === 'session/load' && failLoad) {
+              emit({ id: 2, error: { code: -32000, message: 'Failed to load session stale-guest-session: unauthenticated: looking up conversation on the remote agent proxy: UNAUTHENTICATED (code 401)' } });
+            }
+            if (request.method === 'session/new') emit({ id: 2, result: { sessionId: 'fresh-container-session' } });
+            if (request.method === 'session/prompt') {
+              emit({ method: 'session/update', params: { sessionId: 'fresh-container-session', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Recovered cleanly.' } } } });
+              emit({ id: 3, result: { stopReason: 'end_turn' } });
+            }
+          });
+        }
+      });
+      child.stdin.on('end', () => child.emit('close', 0));
+      return child;
+    };
+
+    const spawnMock = vi.fn()
+      .mockReturnValueOnce(makeChild(true))
+      .mockReturnValueOnce(makeChild(false));
+    const transport: ProviderExecutionTransport = {
+      runtime: 'container',
+      context: vi.fn(async() => ({
+        runtime:        'container' as const,
+        provider:       'antigravity' as const,
+        conversationId: 'container:chat-1',
+        workspaceRoot:  '/workspace/sulla-agents/session-1',
+        auth:           { kind: 'broker' as const, opaqueConfigRef: 'ref-1' },
+        session:        {
+          opaqueProviderConfigRef: 'ref-1',
+          providerConfig:          { opaqueConfigRef: 'ref-1', baseUrl: 'http://sulla-host-relay:30124/_sulla/45000/scoped', environment: {} },
+          opaqueToolConfigRef:     'tool-1',
+          toolConfig:              { opaqueConfigRef: 'tool-1', mcpUrl: 'http://sulla-host-relay:30124/_sulla/54005/mcp', environment: { SULLA_MCP_SESSION_TOKEN: 'test-lease', SULLA_TOOL_SESSION: 'test-lease' } },
+        },
+      })),
+      spawn:     spawnMock,
+      terminate: vi.fn(),
+      files:     { write: vi.fn() },
+    };
+
+    const result = await withProviderExecutionTransport(transport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Resume thread' }], { onToken: vi.fn() }, { state })));
+
+    expect(result?.content).toBe('Recovered cleanly.');
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(mocks.deleteSession).toHaveBeenCalledWith('antigravity_session:container:chat-1');
+    expect(mocks.setSession).toHaveBeenCalledWith('antigravity_session:container:chat-1', 'fresh-container-session');
+  });
+
+  it('revokes the registered MCP session if container transport setup fails before spawn', async() => {
+    mocks.mcpRunning = true;
+    mocks.registerSession.mockReturnValue({
+      id:     'test-lease',
+      url:    'http://sulla.test/mcp',
+      header: 'Bearer test-lease',
+      revoke: mocks.revoke,
+    });
+    const transport: ProviderExecutionTransport = {
+      runtime:   'container',
+      context:   vi.fn(async() => { throw new Error('container lifecycle unavailable') }),
+      spawn:     vi.fn(),
+      terminate: vi.fn(),
+      files:     { write: vi.fn() },
+    };
+
+    await expect(withProviderExecutionTransport(transport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Hello' }], { onToken: vi.fn() }, { state }))))
+      .rejects.toThrow('container lifecycle unavailable');
+
+    expect(mocks.revoke).toHaveBeenCalledOnce();
   });
 });

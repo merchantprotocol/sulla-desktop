@@ -4,7 +4,15 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { CliAgentService, type CliAgentEventResult, type CliAgentRunContext } from './CliAgentService';
-import { ANTIGRAVITY_COMMAND, ANTIGRAVITY_MODEL, isDesktopAntigravityThread, withAntigravityProfile } from './antigravityCliConfig';
+import { getProviderExecutionTransport } from './ProviderExecutionTransport';
+import {
+  ANTIGRAVITY_COMMAND,
+  ANTIGRAVITY_CONTAINER_BIN,
+  ANTIGRAVITY_CONTAINER_GEMINI_DIR,
+  ANTIGRAVITY_MODEL,
+  isDesktopAntigravityThread,
+  withAntigravityProfile,
+} from './antigravityCliConfig';
 import { antigravityConversationKey } from './antigravityProfile';
 import { antigravityToolProtocol } from './antigravityToolProtocol';
 import { InfrastructureFailure } from './providerRecovery';
@@ -12,7 +20,15 @@ import { agentContainerRuntimeRegistry } from '../services/AgentContainerRuntime
 
 import type { ChatMessage, StreamCallbacks } from './BaseLanguageModel';
 
-function antigravityArgs({ existingSession, model, mcpSession }: CliAgentRunContext): string[] {
+function antigravityArgs({ existingSession, model, mcpSession, containerRuntime }: CliAgentRunContext): string[] {
+  if (containerRuntime) {
+    return [
+      'acp',
+      '--gemini-dir', ANTIGRAVITY_CONTAINER_GEMINI_DIR,
+      '--cloud_code_endpoint', containerRuntime.bridgeBaseUrl,
+      '--disable-telemetry',
+    ];
+  }
   if (mcpSession) return [...ANTIGRAVITY_COMMAND, 'acp', '--sandbox'];
   const args = [...ANTIGRAVITY_COMMAND, '--input-format', 'stream-json', '--output-format', 'stream-json', '--sandbox'];
   if (existingSession) args.push('--conversation', existingSession);
@@ -66,11 +82,13 @@ export class AntigravityService extends CliAgentService {
       systemPromptInUserMessage: true,
       useGuestHome:              true,
       avoidReplayAfterTools:     true,
+      containerProvider:         'antigravity',
+      containerBinary:           ANTIGRAVITY_CONTAINER_BIN,
       buildArgs:                 antigravityArgs,
       createToolProtocol:        antigravityToolProtocol,
       encodePrompt:              prompt => `${ JSON.stringify({ event: 'user', message: { content: prompt } }) }\n`,
       parseEvent:                parseAntigravityEvent,
-      isResumeFailure:           message => /(?:no|unknown) conversation|conversation.*(?:not found|does not exist)/i.test(message),
+      isResumeFailure:           message => /(?:no|unknown) conversation|conversation.*(?:not found|does not exist)|could not open the conversation|failed to load session|session.*not found/i.test(message),
     });
     if (model) this.setModel(model);
   }
@@ -87,10 +105,13 @@ export class AntigravityService extends CliAgentService {
         !agentContainerRuntimeRegistry.ownsCurrentDesktopChat(metadata.threadId)) {
       throw new InfrastructureFailure('Google Antigravity is available in Sulla Desktop chat.');
     }
-    // Desktop launches the sandboxed CLI in the VM. The chat container never
-    // receives the Google profile, a credential mount, or a generic guest command.
+    // Container runs execute `agy acp` inside the isolated agent container using
+    // an opaque bridge capability; the real Google OAuth token stays on the host/VM.
     return withAntigravityProfile(async() => {
-      const conversationId = await antigravityConversationKey(metadata.threadId);
+      const baseKey = await antigravityConversationKey(metadata.threadId);
+      const conversationId = getProviderExecutionTransport().runtime === 'container'
+        ? `container:${ baseKey }`
+        : baseKey;
       return super.chatStream(messages, callbacks, { ...options, conversationId });
     });
   }
