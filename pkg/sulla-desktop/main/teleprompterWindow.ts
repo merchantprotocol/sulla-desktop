@@ -20,8 +20,6 @@ import { BrowserWindow, ipcMain, screen, app } from 'electron';
 
 import Logging from '@pkg/utils/logging';
 
-import { WindowContentProtection } from './WindowContentProtection';
-
 const console = Logging.background;
 
 let prompterWindow: BrowserWindow | null = null;
@@ -81,7 +79,7 @@ export function openTeleprompterWindow(): BrowserWindow {
   console.log('[TeleprompterWindow] Loading HTML from:', htmlPath);
 
   // Exclude this window from screen capture so it doesn't appear in recordings
-  WindowContentProtection.processWide().acquire(prompterWindow, prompterWindow);
+  prompterWindow.setContentProtection(true);
 
   prompterWindow.webContents.on('did-finish-load', () => {
     if (!prompterWindow || prompterWindow.isDestroyed()) return;
