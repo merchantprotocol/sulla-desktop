@@ -895,6 +895,10 @@ describe('foreground authority for visible browser tabs', () => {
       const { assetId } = tabRegistry.open({ assetId: 'human-context-menu-tab', url: 'https://human-context.example.test', origin: 'user', ownerWindow: owner, active: true });
       tabRegistry.setActive(assetId);
       manager.setFocusedTab(assetId, undefined, undefined, owner);
+      expect(manager.getWebContents(assetId)).toBe(webContents);
+      expect(edge.listenerCount('context-menu')).toBeGreaterThan(0);
+      expect(webContents.ipc.listenerCount('browser-tab-view:bridge-event')).toBeGreaterThan(0);
+      expect(manager.getFocusedTab(owner)).toBe(assetId);
 
       const context = {
         x: 24, y: 32, selectionText: '', linkURL: 'https://link.example.test', srcURL: '', mediaType: '', isEditable: false,
@@ -904,20 +908,31 @@ describe('foreground authority for visible browser tabs', () => {
         webContents.ipc.emit('browser-tab-view:bridge-event', {}, { type: 'context-menu-action', data: { action, ...data } });
         await new Promise<void>(resolve => setImmediate(resolve));
       };
+      const armNativeContextMenu = async() => {
+        edge.emit('input-event', {}, { type: 'mouseDown', button: 'right', x: context.x, y: context.y });
+        edge.emit('context-menu', {}, context);
+        expect(webContents.executeJavaScript).toHaveBeenCalled();
+        ownerContents.send.mockClear(); // disregard the regular human-input notification from the right-click
+        await new Promise<void>(resolve => setImmediate(resolve));
+        vi.mocked(webContents.executeJavaScript).mockClear();
+      };
 
       // This is a real, user-selected tab and native right-click, so the menu is genuinely armed.
-      edge.emit('input-event', {}, { type: 'mouseDown', button: 'right', x: context.x, y: context.y });
-      edge.emit('context-menu', {}, context);
-      ownerContents.send.mockClear(); // disregard the regular human-input notification from the right-click
+      await armNativeContextMenu();
       // The guest page tries to substitute actions without a human selecting a menu item.
       await sendPageAction('view-source');
+      expect(webContents.executeJavaScript).not.toHaveBeenCalledWith('document.documentElement.outerHTML', true);
+
+      await armNativeContextMenu();
       await sendPageAction('inspect', { x: context.x, y: context.y });
-      await sendPageAction('open-link-tab', { url: context.linkURL });
-      expect(BrowserWindow).not.toHaveBeenCalled();
       expect(webContents.inspectElement).not.toHaveBeenCalled();
+
+      await armNativeContextMenu();
+      await sendPageAction('open-link-tab', { url: context.linkURL });
       expect(ownerContents.send).not.toHaveBeenCalled();
 
       // A native left click is the trusted human selection that keeps the actual menu usable.
+      await armNativeContextMenu();
       edge.emit('input-event', {}, { type: 'mouseDown', button: 'left', x: context.x + 12, y: context.y + 20 });
       await sendPageAction('open-link-tab', { url: context.linkURL });
       expect(ownerContents.send).toHaveBeenCalledWith('browser-context-menu:ai-action', expect.objectContaining({
