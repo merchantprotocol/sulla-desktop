@@ -29,30 +29,36 @@ vi.mock('@pkg/agent/database/PostgresClient', () => {
     },
   } };
 });
-vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => ({ SullaSettingsModel: {
-  get: vi.fn(async(key: string, fallback: unknown) => {
-    if (!f.settings.has(key) && key === 'modelRouting') f.settings.set(key, structuredClone(fallback));
-    return structuredClone(f.settings.has(key) ? f.settings.get(key) : fallback);
-  }),
-  set: vi.fn(async(key: string, value: unknown) => {
-    if (f.failSettingsWrites > 0) { f.failSettingsWrites--; throw new Error('settings store temporarily unavailable') }
-    f.settings.set(key, structuredClone(value));
-  }),
-  projectModelRouting: vi.fn(async(project: (client: any, current: unknown) => Promise<unknown>) => {
-    await f.beforeTransaction?.();
-    await f.db.query('BEGIN');
-    try {
-      // The real settings model reads the locked routing row inside the transaction.
-      const current = structuredClone(f.settings.get('modelRouting'));
-      const next = await project({ query: run }, current);
-      await f.db.query('COMMIT');
-      f.settings.set('modelRouting', structuredClone(next));
-    } catch (error) {
-      await f.db.query('ROLLBACK');
-      throw error;
-    }
-  }),
-} }));
+vi.mock('@pkg/agent/database/models/SullaSettingsModel', () => {
+  const routingQuery = async(text: string, params: any[] = []) => {
+    const result = await f.db.query(text, params);
+    return { rows: result.rows, rowCount: result.affectedRows ?? null };
+  };
+  return { SullaSettingsModel: {
+    get: vi.fn(async(key: string, fallback: unknown) => {
+      if (!f.settings.has(key) && key === 'modelRouting') f.settings.set(key, structuredClone(fallback));
+      return structuredClone(f.settings.has(key) ? f.settings.get(key) : fallback);
+    }),
+    set: vi.fn(async(key: string, value: unknown) => {
+      if (f.failSettingsWrites > 0) { f.failSettingsWrites--; throw new Error('settings store temporarily unavailable') }
+      f.settings.set(key, structuredClone(value));
+    }),
+    projectModelRouting: vi.fn(async(project: (client: any, current: unknown) => Promise<unknown>) => {
+      await f.beforeTransaction?.();
+      await f.db.query('BEGIN');
+      try {
+        // The real settings model reads the locked routing row inside the transaction.
+        const current = structuredClone(f.settings.get('modelRouting'));
+        const next = await project({ query: routingQuery }, current);
+        await f.db.query('COMMIT');
+        f.settings.set('modelRouting', structuredClone(next));
+      } catch (error) {
+        await f.db.query('ROLLBACK');
+        throw error;
+      }
+    }),
+  } };
+});
 vi.mock('@pkg/agent/languagemodels/index', () => ({ PROVIDER_FACTORIES: { grok: {}, codex: {}, 'claude-code': {} } }));
 vi.mock('@pkg/agent/services/IntegrationService', () => ({ getIntegrationService: () => ({ onValueChange: vi.fn() }) }));
 vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill: vi.fn(), listPacks: vi.fn(async() => []), uninstallPack: vi.fn() }));
@@ -340,9 +346,10 @@ describe('pending registration recovery across an app restart', () => {
     });
 
     it('a V1 marker racing the atomic projection prevents the V2 definition from registering or running', async() => {
-      version = V2; MANIFEST = manifestFor();
+      version = V2; MANIFEST = manifestFor('grok-4.5');
       const v1Mapping = { ...legacyMarker(), editToken: 'v1-token' };
-      // The concurrent V1 mapping lands after eligibility but before the definition transaction.
+      // A durable V1 marker appears at the serialized settings-write boundary, after the read-only
+      // eligibility check but before the V2 definition projection is committed.
       f.beforeTransaction = async() => {
         f.beforeTransaction = undefined;
         const current = structuredClone(f.settings.get('modelRouting') as Record<string, any>);

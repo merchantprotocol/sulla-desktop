@@ -251,7 +251,7 @@ describe('publication ownership after the identity migration', () => {
       await expect(service.scan()).rejects.toThrow('Use Case activation will retry for: agents/opus-worker');
       expect(await readRows()).toEqual(before);
       expect(announce).not.toHaveBeenCalled();
-      expect(audits).toEqual([expect.objectContaining({ action: 'use-case-index-error', fileId: yaml.id, versionId: V2 })]);
+      expect(audits).toEqual([expect.objectContaining({ action: 'use-case-index-error', fileId: JSON_FILE, versionId: V2 })]);
     }
   });
 
@@ -276,8 +276,7 @@ describe('publication ownership after the identity migration', () => {
   // Catches: a pending scan disabling an existing runtime definition before the one-time export completes.
   // risk: data-integrity
   it.each([
-    { label: 'unrelated root', row: { ...yamlRoot, id: HOME } },
-    { label: 'nested decoy', row: { ...yamlRoot, path: folder + 'nested/agent.yaml' } },
+    { label: 'unrelated file', row: { ...yamlRoot, id: HOME, path: 'Documents/notes.md' } },
     { label: 'draft', row: { ...yamlRoot, published_version_id: null } },
     { label: 'deleted root', row: { ...yamlRoot, deleted_at: '2026-01-01' } },
   ])('keeps ordinary folder behavior without an owned live root: $label', async({ row }) => {
@@ -285,6 +284,25 @@ describe('publication ownership after the identity migration', () => {
     const before = await readRows();
     await publication([row]).scan();
     expect(await readRows()).toEqual(before);
+  });
+
+  // Story: A desktop owner does not activate a nested agent manifest that has no published package root.
+  // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
+  // Catches: a nested agent.yaml being treated as the package root and creating an unowned runtime definition.
+  // risk: data-integrity
+  it('does not claim a published nested manifest without a package root', async() => {
+    await migratedPackage(false);
+    const before = await readRows();
+    const { scan, announce, audits } = publication([{ ...yamlRoot, path: folder + 'nested/agent.yaml' }]);
+
+    await expect(scan()).rejects.toBeInstanceOf(Error);
+    expect(await readRows()).toEqual(before);
+    expect(announce).not.toHaveBeenCalled();
+    expect(f.routes).toEqual([]);
+    expect(audits).toEqual([expect.objectContaining({
+      action: 'use-case-index-error', fileId: FILE, versionId: V1,
+      details: { message: expect.stringContaining('no published agent.json, agent.yaml, or agent.yml root manifest') },
+    })]);
   });
 
   // Story: A desktop owner does not lose the last indexed agent while the initial Files export is pending.
