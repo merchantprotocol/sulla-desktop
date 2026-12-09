@@ -48,6 +48,7 @@
                 :session="entry.session"
                 :expanded="entry.expanded"
                 :store="browserSessions"
+                :toast-controller="actionToasts"
                 @toggle="browserExpansion.toggle(entry.session.sessionId)"
               />
             </div>
@@ -109,16 +110,14 @@
       standard
       @jump="scrollToBottom"
     />
-    <ChatActionToast :controller="actionToasts" />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
-import ChatActionToast from '../ChatActionToast.vue';
 import MessageRouter from './MessageRouter.vue';
 import DetailedTimeline from './DetailedTimeline.vue';
 import CitationRow from '../citation/CitationRow.vue';
@@ -145,18 +144,18 @@ import type { UserMessage } from '../../models/Message';
 import { TypingIndicatorState } from './TypingIndicatorState';
 import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
-import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from '../../services/browser/ChatActionToastController';
-import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
+import { CHAT_ACTION_TOAST_KEY } from '../../services/browser/ChatActionToastController';
+import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
 import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from '../../services/browser/InlineBrowserTranscriptProjection';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
-const browserSessions = createInlineBrowserSessionStore();
+const browserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY);
+if (!browserSessions) throw new Error('Transcript requires the ChatPage inline browser session store.');
+const actionToasts = inject(CHAT_ACTION_TOAST_KEY);
+if (!actionToasts) throw new Error('Transcript requires the ChatPage chat action toast controller.');
 const browserExpansion = new InlineBrowserCardExpansionState();
 const browserProjection = new InlineBrowserTranscriptProjection();
-const actionToasts = new ChatActionToastController();
-provide(CHAT_ACTION_TOAST_KEY, actionToasts);
-provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
 const rootThreadId = computed(() => controller.thread.value.backendThreadId ?? controller.thread.value.id);
 const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadId.value));
 watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
@@ -260,8 +259,6 @@ onBeforeUnmount(() => {
   pageEpoch++;
   window.removeEventListener('chat:jump-to-message', onJump);
   scroller.value?.removeEventListener('scroll', loadOlderOnScroll);
-  browserSessions.dispose();
-  actionToasts.dispose();
 });
 
 // Sent but nothing back yet: show a live "working" row instead of nothing.

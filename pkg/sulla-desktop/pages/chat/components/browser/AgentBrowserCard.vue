@@ -136,23 +136,23 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject } from 'vue';
+import { computed } from 'vue';
 
 import type { InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import InlineBrowserView from './InlineBrowserView.vue';
 import { InlineBrowserCardPresenter } from '../../services/browser/InlineBrowserCardPresenter';
 import type { InlineBrowserSessionStore } from '../../services/browser/InlineBrowserSessionStore';
-import { CHAT_ACTION_TOAST_KEY } from '../../services/browser/ChatActionToastController';
+import type { ChatActionToastController } from '../../services/browser/ChatActionToastController';
 
 const props = defineProps<{
   session: InlineBrowserSessionSnapshot;
   expanded: boolean;
   store: InlineBrowserSessionStore;
+  toastController: ChatActionToastController;
 }>();
 defineEmits<{ toggle: [] }>();
 
 const presenter = new InlineBrowserCardPresenter();
-const toast = inject(CHAT_ACTION_TOAST_KEY, undefined);
 const visualState = computed(() => presenter.state(props.session.status));
 const address = computed(() => presenter.address(props.session));
 const showLivePage = computed(() => props.expanded && props.session.placement === 'chat' &&
@@ -187,14 +187,14 @@ async function setPlacement(placement: 'chat' | 'pane'): Promise<void> {
 
 async function openInTab(): Promise<void> {
   const result = await runAction(() => props.store.openInTab(props.session.sessionId), 'Could not open the browser in a tab.');
-  if (result) toast?.show('Opened in a browser tab. Sulla keeps working there; this card links to it.');
+  if (result) props.toastController.show('Opened in a browser tab. Sulla keeps working there; this card links to it.');
 }
 
 async function runAction<T>(action: () => Promise<T>, failureMessage: string): Promise<T | undefined> {
   try {
     return await action();
   } catch {
-    toast?.show(failureMessage);
+    props.toastController.show(failureMessage);
     return undefined;
   }
 }
