@@ -13,7 +13,7 @@ interface ContactQuestion {
 
 /**
  * The slice of DecisionService the prompter needs; injected so the trust decision is testable.
- * DecisionService saves the human-only question with its one chat card (same id) and
+ * DecisionService saves the question with its one chat card (same id) and
  * delivers/replays that card itself, so the prompter never emits a card.
  */
 export interface ContactDecisionStore {
