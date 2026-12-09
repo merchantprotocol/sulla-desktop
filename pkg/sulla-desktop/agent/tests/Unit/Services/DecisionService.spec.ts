@@ -310,34 +310,42 @@ describe('DecisionService', () => {
     expect(decisions.settle).not.toHaveBeenCalled();
   });
 
-  it('marks a no-waiter generic approval unavailable instead of leaving a dead action', async() => {
-    // risk: irreversible side effects — a stale projected button must never approve work after its specific operation has disappeared.
+  it('allows any routed ancestor to approve a durable generic approval without a live waiter; first answer wins', async() => {
+    // risk: authorization and idempotency — an ancestor must not be blocked by the vanished waiter, and a later answer cannot replace the winner.
     const record = {
       id: 'approval-without-waiter', conversationId: 'child-thread', kind: 'approval', status: 'pending', attention: 'active',
       createdAt: Date.now(), expiresAt: Date.now() + 60_000, payload: { operation: 'publish' },
+      route: { authority: 'any', holderIndex: 0, holderSince: 1, history: [], chain: [
+        { threadId: 'manager-thread', channel: 'codex', agentId: 'manager', jobId: 'manager-job', taskIndex: 0, kind: 'agent' },
+        { threadId: 'root-agent-thread', channel: 'sulla-desktop', agentId: 'root-agent', jobId: 'root-job', taskIndex: 0, kind: 'agent' },
+        { threadId: 'human-root', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
+      ] },
     } as any;
     let stored = record;
     const decisions = {
-      expirePending: vi.fn(async(id: string) => {
-        if (id !== stored.id || !['pending', 'deferred'].includes(stored.status)) return undefined;
-        stored = { ...stored, status: 'expired' };
-        return stored;
+      settleAs: vi.fn(async(id: string, _holder: number, _actor: any, status: string, patch: any, history: any[]) => {
+        if (id !== stored.id || !['pending', 'deferred'].includes(stored.status)) return false;
+        stored = { ...stored, ...patch, status, route: { ...stored.route, history: [...stored.route.history, ...history] } };
+        return true;
       }),
-      settle: vi.fn(async() => true),
-      settleDurablePublish: vi.fn(async() => true),
+      settle: vi.fn(),
+      expirePending: vi.fn(),
     };
     const pendingDecisions = { findById: vi.fn(async() => stored) };
     const service = new DecisionService(undefined, { decisions: decisions as any, pendingDecisions: pendingDecisions as any });
-    const changed: any[] = [];
-    service.subscribe(next => changed.push(next));
+    const ancestor = { kind: 'agent' as const, agentId: 'root-agent', threadId: 'root-agent-thread' };
 
-    await expect(service.resolve({ id: record.id, conversationId: record.conversationId, action: 'approved' }, { kind: 'human' }))
-      .resolves.toMatchObject({ settled: false, reason: 'Request is no longer waiting.' });
-    expect(stored.status).toBe('expired');
-    expect(decisions.expirePending).toHaveBeenCalledOnce();
-    expect(decisions.settle).not.toHaveBeenCalled();
-    expect(decisions.settleDurablePublish).not.toHaveBeenCalled();
-    expect(changed).toEqual([expect.objectContaining({ id: record.id, status: 'expired' })]);
+    await expect(service.resolveAs(ancestor, { id: record.id, conversationId: record.conversationId, action: 'approved' }))
+      .resolves.toMatchObject({ settled: true });
+    expect(stored).toMatchObject({ status: 'approved', answeredBy: ancestor });
+    expect(decisions.settleAs).toHaveBeenCalledTimes(1);
+    expect(decisions.settleAs.mock.calls[0]).toMatchObject([record.id, 0, ancestor, 'approved']);
+    await expect(service.resolveAs({ kind: 'agent', agentId: 'manager', threadId: 'manager-thread' }, {
+      id: record.id, conversationId: record.conversationId, action: 'denied',
+    })).resolves.toMatchObject({ settled: false });
+    expect(stored.status).toBe('approved');
+    expect(decisions.settleAs).toHaveBeenCalledOnce();
+    expect(decisions.expirePending).not.toHaveBeenCalled();
   });
 
   it('loads a child approval into the root transcript and resolves the child record using its stored owner', async() => {

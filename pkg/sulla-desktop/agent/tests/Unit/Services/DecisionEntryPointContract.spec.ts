@@ -73,6 +73,7 @@ const REGISTRY: RegisteredSite[] = [
   // Producers: each hands its request to DecisionService and returns a receipt.
   { file: 'agent/tools/meta/ask_user_question.ts', scope: 'AskUserQuestionWorker._validatedCall', signal: 'create:requestQuestion', why: 'ask_user_question (graph, CLI, tab, hidden sub-agent, task:true).' },
   { file: 'main/MCPServerHost.ts', scope: 'MCPServerHost.buildMcpServer', signal: 'create:requestQuestion', why: 'mcp__sulla-native__ask_user_question.' },
+  { file: 'main/browserTabs/InlineBrowserSessionService.ts', scope: 'InlineBrowserSessionService.needsHuman', signal: 'create:requestQuestion', why: 'Inline-browser human hand-back decision for login/2FA.' },
   { file: 'agent/tools/base.ts', scope: 'BaseTool.call', signal: 'create:request', why: 'Tool-approval policy and relayed-write gates through the registered DecisionService port.' },
   { file: 'agent/tools/files/request_publish.ts', scope: 'FilesRequestPublishWorker._validatedCall', signal: 'create:request', why: 'files/request_publish durable approval.' },
   { file: 'agent/services/OrgContactRequestDecisionPrompter.ts', scope: 'OrgContactRequestDecisionPrompter.ask', signal: 'create:request', why: 'Cross-Desktop first contact (human-only question with a waiter for held-message trust).' },
@@ -282,7 +283,7 @@ class DecisionStore {
     queueLateAnswer: vi.fn(async(record: DecisionRecord, answers: DecisionRecord['answers']) => {
       const row = this.rows.get(record.id);
       if (!row || row.attention === 'answered') return undefined;
-      const next = { ...row, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: 'queued' as const };
+      const next = { ...row, status: 'answered' as const, attention: 'answered' as const, answers, answeredBy: record.answeredBy, answerDelivery: 'queued' as const };
       this.rows.set(record.id, next);
       return next;
     }),
@@ -416,7 +417,7 @@ const ENTRY_POINTS: EntryPoint[] = [
     run: store => askWorker(store, 'grandchild', 'worker-channel').call({ questions: plain }),
   },
   {
-    name: 'ask_user_question from an agent tab', thread: 'tab-thread', channel: 'tab-channel', kind: 'tool_question',
+    name: 'ask_user_question from an agent tab routes to its direct parent', thread: 'root-chat', channel: 'sulla-desktop', kind: 'tool_question',
     hops: { 'tab-thread': { visible: true, parentThreadId: 'root-chat', parentChannel: 'sulla-desktop' } },
     run: store => askWorker(store, 'tab-thread', 'tab-channel').call({ questions: plain }),
   },
@@ -609,7 +610,7 @@ describe('decision entry-point contract — (c) answering a workflow decision re
     await Promise.all(handled);
 
     expect(fromChat.settled).toBe(true);
-    expect(fromDecide.settled).toBe(false);
+    expect(fromDecide.settled).toBe(true);
     expect(resumes).toBe(1);
   });
 });

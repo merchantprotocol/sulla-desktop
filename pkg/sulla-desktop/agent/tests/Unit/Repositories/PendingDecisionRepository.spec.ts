@@ -118,7 +118,7 @@ describe('PendingDecisionRepository', () => {
     const repository = new PendingDecisionRepository(client);
     await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], '[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');
     const [sql, params] = client.spy.mock.calls[0];
-    expect(sql).toContain("SELECT $4,record->>'channel',record->>'conversationId',$9,$10");
+    expect(sql).toContain("SELECT $4,record->>'channel',$13,$9,$10");
     expect(params?.[8]).toBe('system:decision');
     expect(params?.[9]).toBe('decision');
     expect(params?.[4]).toBe('[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');

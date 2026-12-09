@@ -16,8 +16,8 @@ describe('Human request attention lifetime', () => {
     expect(DecisionAttention.active({ ...question, payload: undefined, attention: undefined }, 1000)).toBe(false);
     expect(DecisionAttention.active({ ...question, payload: undefined, expiresAt: 2000, attention: undefined }, 1000)).toBe(true);
   });
-  it('does not mark an agent-held ask actionable by the human, but keeps human-authority approval scopes available', () => {
-    // risk: permissions — task and approval cards must not expose human actions while any-authority routing is held by an agent.
+  it('keeps agent-notified questions and approvals actionable by the human', () => {
+    // risk: answerability — notifications may target an ancestor, but an open decision remains available to Jonathon.
     const agentHeld = {
       id: 'agent-held-task', conversationId: 'child', kind: 'question', status: 'pending', attention: 'active', expiresAt: 10_000,
       questions: [{ question: 'Finish setup', task: true, options: [{ label: 'Done' }] }],
@@ -25,12 +25,11 @@ describe('Human request attention lifetime', () => {
     } as any;
     expect(DecisionAttention.active(agentHeld, 1)).toBe(true);
     expect(DecisionAttention.heldByAgent(agentHeld, 1)).toBe(true);
-    expect(DecisionAttention.humanActionable(agentHeld, 1)).toBe(false);
-    expect(DecisionAttention.label(agentHeld, 1)).toBe('With an agent');
-    expect(DecisionAttention.humanActionable({ ...agentHeld, route: { ...agentHeld.route, holderIndex: 1 } }, 1)).toBe(true);
-    expect(DecisionAttention.humanActionable({ ...agentHeld, route: { ...agentHeld.route, authority: 'human' } }, 1)).toBe(true);
-    expect(DecisionAttention.humanActionable({ ...agentHeld, kind: 'approval', questions: undefined }, 1)).toBe(false);
+    expect(DecisionAttention.humanActionable(agentHeld, 1)).toBe(true);
+    expect(DecisionAttention.label(agentHeld, 1)).toBe('Needs your answer');
+    expect(DecisionAttention.humanActionable({ ...agentHeld, kind: 'approval', questions: undefined }, 1)).toBe(true);
   });
+
   it('moves only an older expired exact copy behind a newer saved answer without mutating records', () => {
     const older: any = {
       ...question,

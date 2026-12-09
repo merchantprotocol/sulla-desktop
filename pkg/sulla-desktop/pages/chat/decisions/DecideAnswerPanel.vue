@@ -85,7 +85,7 @@
     </template>
     <template v-else>
       <p v-if="panel.agentHold(record)" class="decision-route-hold">
-        With {{ panel.agentHold(record)!.agent }}<template v-if="panel.agentHold(record)!.until"> until {{ new Date(panel.agentHold(record)!.until!).toLocaleTimeString() }}</template>
+        Notified {{ panel.agentHold(record)!.agent }}; this request is still open to your answer.
       </p>
       <p v-else-if="panel.isExpired(record)"><strong>Expired.</strong> This request can no longer be answered.</p>
       <p v-else><strong>Outcome:</strong> {{ record.status }}</p>

@@ -475,7 +475,7 @@ export class MCPServerHost {
           title: normalized[0].question, questions: normalized,
           conversationId: session.state.metadata.threadId,
           channel: session.state.metadata.wsChannel || 'sulla-desktop',
-        }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined, { parkAsker: false });
+        }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined);
         // DecisionService saved and delivers this decision's one chat card; MCP returns the receipt only.
         return {
           content: [{ type: 'text' as const, text: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), new QuestionReceiptPolicy().parentMayAnswer(record)) }],

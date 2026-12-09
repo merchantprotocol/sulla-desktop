@@ -524,14 +524,6 @@ export class DecisionService {
       }
       return { settled: false, reason: 'This request expired. Ask for a fresh request in the original conversation.' };
     }
-    // Generic approvals represent a live operation waiting for its result.
-    // Files publish approvals are durable and handled above; a generic approval
-    // with no operation waiter cannot authorize work after its caller vanished.
-    if (record.kind === 'approval' && !entry) {
-      const expired = await this.decisions.expirePending(response.id);
-      if (expired) this.changed(expired);
-      return { settled: false, reason: 'Request is no longer waiting.' };
-    }
     if (record.kind === 'question' && response.action === 'answered') return this.resolveQuestionAnswer(record, response, actor, entry);
 
     if (response.action === 'passed') {

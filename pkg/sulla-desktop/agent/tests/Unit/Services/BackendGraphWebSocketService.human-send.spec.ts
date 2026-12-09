@@ -5,6 +5,8 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import '../../Support/TestHomeEnv';
+
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 const channelId = 'sulla-desktop';

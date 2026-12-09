@@ -134,6 +134,7 @@ class InMemoryDecisionDatabase {
     findOpenQuestion: async() => undefined,
     findById: async(id: string) => structuredClone(this.rows.get(id)),
     findApproval: async() => undefined,
+    openPublishApprovalsForFile: async() => [],
     findConversation: async(id: string) => ({ id }),
     preserveAncestry: async() => undefined,
     expireOpenDecisions: async() => [],
@@ -204,7 +205,7 @@ class Desktop {
     const writer = new DecisionChatCardWriter(this.db.outbox, async() => ({
       send: async(channel: string, message: unknown) => { this.sent.push({ channel, message }); return true },
     }));
-    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true },
+    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { send: async() => true },
       { send: async(jobId: string, taskIndex: number, body: string) => { this.db.mailbox.push({ jobId, taskIndex, body }); return true } });
     this.service = new DecisionService(lateAnswers, {
       decisions:         this.db.decisions as any,
@@ -596,10 +597,10 @@ describe('a visible agent tab rebuilds its own request when the live card never 
     await world.settle();
 
     const row = await world.desktop.decideRow();
-    expect(row.cardConversationId).toBe('tab');
-    const [card] = world.tab.cards(row.id);
-    expect(world.tab.cards(row.id)).toHaveLength(1);
-    expect(world.root.cards(row.id)).toHaveLength(0);
+    expect(row.cardConversationId).toBe('root');
+    const [card] = world.root.cards(row.id);
+    expect(world.root.cards(row.id)).toHaveLength(1);
+    expect(world.tab.cards(row.id)).toHaveLength(0);
     await KINDS[0].answerInChat(card);
     await world.settle();
     expect(world.desktop.db.rows.get(row.id)).toMatchObject(KINDS[0].settled);

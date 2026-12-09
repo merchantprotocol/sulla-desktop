@@ -66,7 +66,7 @@ describe('decision route creation', () => {
     await expect(service.resolve({ id: approval.record.id, conversationId: 'asker-thread', action: 'approved' }, { kind: 'human' })).resolves.toMatchObject({ settled: true });
     await expect(resultPromise).resolves.toMatchObject({ status: 'approved', answeredBy: { kind: 'human' } });
     expect(decisions.settle).toHaveBeenCalledWith(approval.record.id, 'approved', expect.objectContaining({ answeredBy: { kind: 'human' } }), expect.any(String));
-    expect(decisions.settle.mock.calls[0][2]).not.toHaveProperty('route');
-    expect(escalation.historyForAction).not.toHaveBeenCalled();
+    expect(decisions.settle.mock.calls[0][2]).toMatchObject({ route: { authority: 'any', chain, holderIndex: 0 } });
+    expect(escalation.historyForAction).toHaveBeenCalledOnce();
   });
 });

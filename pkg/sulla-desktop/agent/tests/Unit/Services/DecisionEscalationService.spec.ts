@@ -258,7 +258,7 @@ describe('DecisionEscalationService', () => {
       .resolves.toMatchObject({ settled: true, conversationId: 'child-thread', late: true });
     expect(await harness.store.findById(requested.record.id)).toMatchObject({ status: 'answered', answerDelivery: 'delivered',
       answeredBy: { kind: 'agent', threadId: 'parent-thread' }, answers: [{ question: 'Which route?', selected: ['B'] }] });
-    expect(harness.askerMessages).toEqual([{ jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('Answer: B') }]);
+    expect(harness.askerMessages).toEqual([{ jobId: 'child-job', taskIndex: 3, message: expect.stringContaining('Which route?: B') }]);
     expect(harness.chatAnswerWakes).toEqual([]);
   });
 
@@ -282,8 +282,8 @@ describe('DecisionEscalationService', () => {
     expect(harness.askerMessages).toHaveLength(1);
   });
 
-  it('lets an ancestor approve an approval despite its human-only label', async() => {
-    // risk: authorization — an ancestor can approve or deny a saved approval; authority is the persisted route, not a human-only flag.
+  it('lets an ancestor approve an approval without a live waiter despite its human-only label', async() => {
+    // risk: authorization — any persisted ancestor can settle a saved approval; authority is the route, not a human-only flag or local waiter.
     const chain = [agent('parent-thread', 'manager', 'parent-job'), agent('root-thread', 'root-agent', 'root-job'), human];
     const harness = new EscalationHarness(new FixedRouteResolver(chain));
     const approval: DecisionRecord = { id: 'approval-1', conversationId: 'asker', channel: 'chat', title: 'Allow action?', kind: 'approval',
