@@ -20,6 +20,7 @@ import type { AgentResultItem, SavedOutcomeReport } from '../../../shared/agentR
 import { ChatPaneReferenceHydrator } from '../../../shared/chatPaneReference';
 import { postgresClient } from '../PostgresClient';
 import { StoredThreadSettings } from './StoredThreadSettings';
+import type { ProducerIdentity } from '../../types/ProducerIdentity';
 
 export interface Queryable {
   query(text: string, params?: any[]): Promise<{ rows: any[]; rowCount?: number | null }>;
@@ -35,6 +36,15 @@ export interface ChatThreadState {
   [key: string]: any;
 }
 
+/** Optional renderer identity fields; kept local so storage does not depend on the renderer Message type. */
+interface ProducerAwareThreadMessage {
+  producer?: ProducerIdentity;
+  disposition?: string;
+  replyDisposition?: string;
+  superseded?: boolean;
+  supersededBy?: ProducerIdentity;
+}
+
 export interface ConversationMessageRow {
   id:           string;
   position:     number;
@@ -48,8 +58,16 @@ export interface ConversationMessageRow {
   tool_result:  Record<string, any> | null;
   model:        string | null;
   status:       string | null;
+  meta:         Record<string, unknown>;
   created_ms:   number | null;
   payload:      any;
+}
+
+export interface ProducerAttributedConversationRow {
+  id:             string;
+  conversation_id: string;
+  meta:            Record<string, unknown>;
+  payload:         any;
 }
 
 const ASSISTANT_KINDS = new Set(['sulla', 'streaming', 'html', 'proactive', 'thinking']);
@@ -129,6 +147,28 @@ export function threadStateToRows(threadId: string, state: ChatThreadState | nul
       toolCalls = Array.isArray(m.tool_calls) ? m.tool_calls : null;
     }
 
+    const producerFields = m as ProducerAwareThreadMessage;
+    const candidate = producerFields.producer;
+    const producer = candidate && typeof candidate === 'object'
+      && candidate.producerKind === 'assistant_reply'
+      && typeof candidate.runId === 'string'
+      && typeof candidate.replyId === 'string'
+      && Number.isInteger(candidate.attempt)
+      && typeof candidate.streamId === 'string'
+      && Number.isInteger(candidate.segment)
+      ? candidate as ProducerIdentity
+      : null;
+    const disposition = typeof producerFields.disposition === 'string' ? producerFields.disposition : str(producerFields.replyDisposition);
+    const supersededBy = producerFields.supersededBy && typeof producerFields.supersededBy === 'object'
+      ? producerFields.supersededBy
+      : null;
+    const meta: Record<string, unknown> = producer ? {
+      ...producer,
+      ...(disposition ? { disposition } : {}),
+      ...(supersededBy ? { supersededBy } : {}),
+      ...(producerFields.superseded === true ? { superseded: true } : {}),
+    } : {};
+
     rows.push({
       id,
       position:     index,
@@ -142,6 +182,7 @@ export function threadStateToRows(threadId: string, state: ChatThreadState | nul
       tool_result:  toolResult,
       model:        str(m.model),
       status:       str(m.status),
+      meta,
       created_ms:   typeof m.createdAt === 'number' && Number.isFinite(m.createdAt) ? m.createdAt : null,
       payload:      m,
     });
@@ -295,19 +336,19 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
       await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-          model, status, kind, turn_id, position, payload, created_at, updated_at
+          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
         )
         SELECT r.id, $2, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
                r.model, r.status, r.kind, r.turn_id,
                (SELECT COALESCE(MAX(m.position), -1) FROM conversation_messages m WHERE m.conversation_id = $2)
                  + ROW_NUMBER() OVER (ORDER BY r.position),
-               r.payload,
+               r.meta, r.payload,
                CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
                now()
         FROM jsonb_to_recordset($1::jsonb) AS r(
           id text, role text, content text, tool_calls jsonb, tool_call_id text, tool_name text,
           tool_result jsonb, model text, status text, kind text, turn_id text, position integer,
-          payload jsonb, created_ms double precision
+          meta jsonb, payload jsonb, created_ms double precision
         )
         WHERE NOT EXISTS (SELECT 1 FROM conversation_messages m WHERE m.id = r.id)
         ON CONFLICT (id) DO NOTHING
@@ -317,16 +358,16 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
     await db.query(`
       INSERT INTO conversation_messages (
         id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-        model, status, kind, turn_id, position, payload, created_at, updated_at
+        model, status, kind, turn_id, position, meta, payload, created_at, updated_at
       )
       SELECT r.id, $2, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
-             r.model, r.status, r.kind, r.turn_id, r.position, r.payload,
+             r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
              CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
              now()
       FROM jsonb_to_recordset($1::jsonb) AS r(
         id text, role text, content text, tool_calls jsonb, tool_call_id text, tool_name text,
         tool_result jsonb, model text, status text, kind text, turn_id text, position integer,
-        payload jsonb, created_ms double precision
+        meta jsonb, payload jsonb, created_ms double precision
       )
       ON CONFLICT (id) DO UPDATE SET
         conversation_id = EXCLUDED.conversation_id,
@@ -341,11 +382,13 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         kind            = EXCLUDED.kind,
         turn_id         = EXCLUDED.turn_id,
         position        = EXCLUDED.position,
+        meta            = EXCLUDED.meta,
         created_at      = CASE WHEN $3 THEN EXCLUDED.created_at ELSE conversation_messages.created_at END,
         payload         = EXCLUDED.payload,
         deleted_at      = NULL,
         updated_at      = now()
       WHERE conversation_messages.payload IS DISTINCT FROM EXCLUDED.payload
+         OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
          OR conversation_messages.position IS DISTINCT FROM EXCLUDED.position
          OR conversation_messages.conversation_id IS DISTINCT FROM EXCLUDED.conversation_id
          OR conversation_messages.deleted_at IS NOT NULL
@@ -454,6 +497,22 @@ export async function loadMessagesBeforeWith(
   return chips.messages(result.rows.reverse().map(row => row.payload));
 }
 
+/** Returns every persisted row for one logical assistant reply with a single metadata query. */
+export async function findRowsByReplyWith(
+  db: Queryable,
+  runId: string,
+  replyId: string,
+): Promise<ProducerAttributedConversationRow[]> {
+  if (!runId || !replyId) return [];
+  const result = await db.query(`
+    SELECT id, conversation_id, meta, payload
+    FROM conversation_messages
+    WHERE meta->>'runId' = $1 AND meta->>'replyId' = $2
+    ORDER BY conversation_id, position, seq
+  `, [runId, replyId]);
+  return result.rows;
+}
+
 export async function deleteThreadStateWith(db: Queryable, idOrThreadId: string): Promise<void> {
   const headerId = await resolveHeaderId(db, idOrThreadId);
   if (!headerId) return;
@@ -555,6 +614,10 @@ export class ConversationThreadStore {
 
   static loadMessagesBefore(idOrThreadId: string, beforeMessageId: string, limit = 50): Promise<any[]> {
     return postgresClient.transaction(client => loadMessagesBeforeWith(client, idOrThreadId, beforeMessageId, limit));
+  }
+
+  static findRowsByReply(runId: string, replyId: string): Promise<ProducerAttributedConversationRow[]> {
+    return postgresClient.transaction(client => findRowsByReplyWith(client, runId, replyId));
   }
 
   static deleteThreadState(idOrThreadId: string): Promise<void> {
