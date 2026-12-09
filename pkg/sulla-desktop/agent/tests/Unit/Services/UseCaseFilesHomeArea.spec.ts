@@ -17,6 +17,14 @@ vi.mock('@pkg/agent/database/PostgresClient', () => {
   return { postgresClient: {
     query:    async(text: string, params?: any[]) => (await run(text, params)).rows,
     queryOne: async(text: string, params?: any[]) => (await run(text, params)).rows[0] ?? null,
+    getClient: async() => ({
+      query: async(text: string) => {
+        if (text.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+        if (text.includes('pg_advisory_unlock')) return { rows: [{ unlocked: true }] };
+        throw new Error('Unexpected scan-lock query');
+      },
+      release: () => undefined,
+    }),
     transaction: async(work: (client: any) => Promise<unknown>) => {
       await f.app.query('BEGIN');
       try { const result = await work({ query: run }); await f.app.query('COMMIT'); return result } catch (error) { await f.app.query('ROLLBACK'); throw error }
@@ -73,6 +81,24 @@ const FILES_SCHEMA = `
 const APP_SCHEMA = `
   CREATE TABLE use_case_files_state (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), initial_export_completed_at TIMESTAMPTZ, last_scan_at TIMESTAMPTZ, last_error TEXT);
   INSERT INTO use_case_files_state(singleton, last_error) VALUES (TRUE, 'Files system areas unavailable (401)');
+  CREATE TABLE use_case_files_export_ledger (
+    package_key TEXT PRIMARY KEY, artifact_hash TEXT NOT NULL, anchor_file_id UUID, anchor_version_id UUID,
+    completed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+  CREATE TABLE skill_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, deleted_at TIMESTAMPTZ, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    use_case_file_id UUID, use_case_version_id UUID, frontmatter JSONB NOT NULL DEFAULT '{}'::jsonb
+  );
+  CREATE TABLE workflows (
+    id TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, status TEXT NOT NULL DEFAULT 'draft', updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    use_case_file_id UUID, use_case_version_id UUID
+  );
+  CREATE TABLE function_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), use_case_file_id UUID, use_case_version_id UUID
+  );
+  CREATE TABLE recipe_definitions (
+    slug TEXT PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT TRUE, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), use_case_file_id UUID, use_case_version_id UUID
+  );
   CREATE TABLE agent_definitions (
     id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', system_prompt TEXT NOT NULL DEFAULT '',
     soul_content TEXT NOT NULL DEFAULT '', allowed_tools TEXT[] NOT NULL DEFAULT '{}', skill_refs TEXT[] NOT NULL DEFAULT '{}', routine_refs TEXT[] NOT NULL DEFAULT '{}',
@@ -113,7 +139,7 @@ beforeAll(async() => { filesDb = new PGlite(); f.app = new PGlite() }, 60_000);
 afterAll(async() => { await filesDb?.close(); await f.app?.close() });
 beforeEach(async() => {
   await filesDb.exec('DROP TABLE IF EXISTS collections, file_roots, collection_acl;'); await filesDb.exec(FILES_SCHEMA);
-  await f.app.exec('DROP TABLE IF EXISTS use_case_files_state, agent_definitions, agent_builtin_seed_ledger, agent_builtin_identity_0174_provenance, sulla_settings, skill_definitions, workflows, function_definitions, recipe_definitions;'); await f.app.exec(APP_SCHEMA);
+  await f.app.exec('DROP TABLE IF EXISTS use_case_files_export_ledger, use_case_files_state, agent_definitions, agent_builtin_seed_ledger, agent_builtin_identity_0174_provenance, sulla_settings, skill_definitions, workflows, function_definitions, recipe_definitions;'); await f.app.exec(APP_SCHEMA);
   calls = []; areas = []; f.routes = [];
 });
 
@@ -122,10 +148,10 @@ async function migratedPackage(completed: boolean) {
     ALTER TABLE agent_definitions ADD COLUMN is_builtin boolean DEFAULT false, ADD COLUMN builtin_hash text;
     CREATE TABLE agent_builtin_seed_ledger(slug text PRIMARY KEY);
     CREATE TABLE sulla_settings(property text PRIMARY KEY,value text);
-    CREATE TABLE skill_definitions(slug text, enabled boolean, deleted_at timestamptz, updated_at timestamptz, use_case_file_id uuid, use_case_version_id uuid, frontmatter jsonb);
-    CREATE TABLE workflows(id text,enabled boolean,status text,updated_at timestamptz,use_case_file_id uuid);
-    CREATE TABLE function_definitions(slug text,enabled boolean,updated_at timestamptz,use_case_file_id uuid,use_case_version_id uuid);
-    CREATE TABLE recipe_definitions(LIKE function_definitions);
+    CREATE TABLE IF NOT EXISTS skill_definitions(slug text, enabled boolean, deleted_at timestamptz, updated_at timestamptz, use_case_file_id uuid, use_case_version_id uuid, frontmatter jsonb);
+    CREATE TABLE IF NOT EXISTS workflows(id text,enabled boolean,status text,updated_at timestamptz,use_case_file_id uuid);
+    CREATE TABLE IF NOT EXISTS function_definitions(slug text,enabled boolean,updated_at timestamptz,use_case_file_id uuid,use_case_version_id uuid);
+    CREATE TABLE IF NOT EXISTS recipe_definitions(LIKE function_definitions);
   `);
   if (completed) await f.app.exec('UPDATE use_case_files_state SET initial_export_completed_at=now()');
   await f.app.query(`INSERT INTO agent_definitions(id,slug,name,is_builtin,use_case_file_id,use_case_version_id,status,system_prompt)
@@ -161,18 +187,20 @@ function publication(rows: Root[] = [yamlRoot, jsonRoot], content = winner) {
 }
 
 describe('publication ownership after the identity migration', () => {
-  // Story: A desktop owner can use a published Use Case agent before the legacy export completes, so the runtime does not stay stale.
+  // Story: A desktop owner can use a published Use Case agent during the first migration scan, so the runtime does not stay stale.
   // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
   // Catches: a pending scan postponing a published version instead of projecting it into the runtime.
   // risk: data-integrity
-  it('projects a new published winner beside the owned root while export is pending', async() => {
+  it('projects a new published winner beside the owned root during the first migration scan', async() => {
     await migratedPackage(false);
+    expect((await f.app.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).toBeNull();
     const { scan, announce } = publication();
     for (let pass = 0; pass < 2; pass++) {
       await scan();
       expect(await readRows()).toEqual([{ ...original, system_prompt: 'JSON prompt', use_case_file_id: JSON_FILE, use_case_version_id: V2 }]);
       const state = (await f.app.query('SELECT initial_export_completed_at,last_scan_at,last_error FROM use_case_files_state')).rows[0];
-      expect(state.initial_export_completed_at).toBeNull();
+      // The first clean pending scan projects the winner, then intentionally completes the one-time export.
+      expect(state.initial_export_completed_at).not.toBeNull();
       expect(state.last_scan_at).not.toBeNull();
       expect(state.last_error).toBeNull();
     }
@@ -234,8 +262,10 @@ describe('publication ownership after the identity migration', () => {
     await scan();
     expect(await readRows()).toEqual([{ ...before, system_prompt: 'YAML prompt', use_case_file_id: FILE, use_case_version_id: updatedYaml.published_version_id }]);
     expect(audits).toEqual([]);
-    expect((await f.app.query('SELECT initial_export_completed_at,last_error FROM use_case_files_state')).rows[0])
-      .toEqual({ initial_export_completed_at: null, last_error: null });
+    // The loader skipped the empty JSON root, but a clean pending scan still completes the one-time export.
+    const state = (await f.app.query('SELECT initial_export_completed_at,last_error FROM use_case_files_state')).rows[0];
+    expect(state.initial_export_completed_at).not.toBeNull();
+    expect(state.last_error).toBeNull();
   });
 
   it('preserves both published rows when the loader skips the checked root', async() => {
@@ -305,18 +335,25 @@ describe('publication ownership after the identity migration', () => {
     })]);
   });
 
-  // Story: A desktop owner does not lose the last indexed agent while the initial Files export is pending.
+  // Story: A desktop owner does not lose the last indexed agent while an initial Files export is still failing.
   // Asked: 2026-12-08 · Source: published-agents-runtime-sync task brief
-  // Catches: a pending scan running completed-path disableMissing and archiving a still-recoverable runtime row.
+  // Catches: a failed export being treated as complete and running completed-path disableMissing too early.
   // risk: data-integrity
-  it('leaves the original active when its package is not yet listed during a pending export', async() => {
+  it('leaves the original active while a deliberately failing export keeps migration pending', async() => {
     await migratedPackage(false);
+    // This DB-only workflow forces a real migration failure through the mocked artifact reader;
+    // unlike a clean scan, this pending-path test must not complete the marker.
+    await f.app.query(`INSERT INTO workflows(id,enabled,status,updated_at,use_case_file_id)
+      VALUES ('legacy-export-failure',TRUE,'production',now(),NULL)`);
     const before = await readRows();
     const { scan, announce } = publication([]);
-    await scan();
+    await expect(scan()).rejects.toThrow('migration: Use Case initial export will retry for: workflows/legacy-export-failure: legacy export must not run');
     expect(await readRows()).toEqual(before);
     expect(announce).not.toHaveBeenCalledWith({ type: 'agent', slug: 'advisor', change: 'deleted' });
-    expect((await f.app.query('SELECT initial_export_completed_at FROM use_case_files_state')).rows[0].initial_export_completed_at).toBeNull();
+    expect((await f.app.query('SELECT initial_export_completed_at,last_error FROM use_case_files_state')).rows[0]).toEqual({
+      initial_export_completed_at: null,
+      last_error: expect.stringContaining('workflows/legacy-export-failure: legacy export must not run'),
+    });
   });
 });
 

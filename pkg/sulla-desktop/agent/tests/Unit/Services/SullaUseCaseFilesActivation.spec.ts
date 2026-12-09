@@ -15,10 +15,20 @@ const f = vi.hoisted(() => ({
 vi.mock('electron', () => ({ Notification: { isSupported: () => false } }));
 vi.mock('@pkg/utils/logging', () => ({ default: { background: { warn: vi.fn(), info: vi.fn(), debug: vi.fn() } } }));
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
-  queryOne: vi.fn(async(sql: string) => sql.includes('initial_export_completed_at')
-    ? { initial_export_completed_at: 'done' }
-    : (await db.query(sql, ['grok-pr-reviewer'])).rows[0]),
+  queryOne: vi.fn(async(sql: string, params: any[] = []) => {
+    if (sql.includes('initial_export_completed_at')) return { initial_export_completed_at: 'done' };
+    if (sql.includes('use_case_files_export_ledger')) return null;
+    return (await db.query(sql, params)).rows[0];
+  }),
   query: vi.fn(async() => []),
+  getClient: vi.fn(async() => ({
+    query: async(sql: string) => {
+      if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+      if (sql.includes('pg_advisory_unlock')) return { rows: [{ unlocked: true }] };
+      throw new Error('Unexpected scan-lock query');
+    },
+    release: vi.fn(),
+  })),
   transaction: vi.fn(async(work: (client: any) => Promise<unknown>) => work({ query: async(sql: string, params: any[] = []) => {
     if (!sql.includes('INSERT INTO agent_definitions')) return { rows: [] };
     f.insertParams.push(params);
@@ -84,6 +94,10 @@ function request(endpoint: string): Promise<Response> {
 
 describe('published legacy agent registration retry', () => {
   beforeAll(async() => {
+    await db.exec(`CREATE TABLE use_case_files_export_ledger (
+      package_key text PRIMARY KEY, artifact_hash text NOT NULL, anchor_file_id uuid, anchor_version_id uuid,
+      completed_at timestamptz, created_at timestamptz NOT NULL DEFAULT NOW(), updated_at timestamptz NOT NULL DEFAULT NOW()
+    )`);
     await db.exec(`CREATE TABLE agent_definitions (
       id text PRIMARY KEY, slug text UNIQUE, name text, description text, system_prompt text,
       soul_content text, allowed_tools text[], skill_refs text[], routine_refs text[], model_priority jsonb,
