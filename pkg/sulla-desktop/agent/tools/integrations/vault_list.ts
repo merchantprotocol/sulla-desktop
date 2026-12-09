@@ -6,6 +6,7 @@
 import { getIntegrationService } from '../../services/IntegrationService';
 import type { IntegrationService } from '../../services/IntegrationService';
 import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import { HumanWebsiteLoginPolicy } from '../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 import { BaseTool, ToolResponse } from '../base';
 import { WebsiteAccountVisibility } from './WebsiteAccountVisibility';
@@ -14,7 +15,7 @@ type VaultListIntegrationService = Pick<IntegrationService, 'initialize' | 'getA
 
 /**
  * Vault List Tool — lists website logins the caller may know about by name and origin.
- * Credential values are never returned. The safe account ID is included as the autofill handle.
+ * Full-access human Logins keep their saved title and URL; the safe account ID is included as the autofill handle.
  */
 export class VaultListWorker extends BaseTool {
   name = '';
@@ -24,6 +25,7 @@ export class VaultListWorker extends BaseTool {
     private readonly serviceProvider: () => VaultListIntegrationService = getIntegrationService,
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
     private readonly websiteAccounts: WebsiteAccountVisibility = new WebsiteAccountVisibility(credentialAccess, websiteLoginMetadata),
   ) {
     super();
@@ -39,23 +41,24 @@ export class VaultListWorker extends BaseTool {
       const visibleAccounts: Array<{ accountId: string | undefined; name: string; origin: string }> = [];
 
       for (const acct of accounts) {
-        const formValues = await service.getFormValues('website', acct.account_id, { strict: true, agentContext: this.executionContext });
+        const formValues = await service.getFormValues('website', acct.account_id, { agentContext: this.executionContext });
         const storedValues: Record<string, string> = {};
         for (const fv of formValues) {
           storedValues[fv.property] = fv.value;
         }
 
-        const agents = this.websiteLoginMetadata.agentAllowListFrom(storedValues['agents']);
         const websiteUrl = storedValues['website_url'];
         const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
         if (!origin) continue;
 
+        const humanAccessLevel = acct.humanItem === true
+          ? this.humanWebsiteLoginPolicy.levelForListing(storedValues['agent_policy'], agentId)
+          : undefined;
         const llmAccess = acct.humanItem === true
-          ? this.credentialAccess.levelFor({ storedLevel: storedValues['llm_access'], agentId })
+          ? humanAccessLevel!
           : this.credentialAccess.levelFor({
-            storedLevel: agents === null ? 'none' : storedValues['llm_access'],
+            storedLevel: storedValues['llm_access'],
             agentId,
-            agents,
           });
 
         if (llmAccess !== 'autofill' && llmAccess !== 'full') {
@@ -64,8 +67,10 @@ export class VaultListWorker extends BaseTool {
 
         visibleAccounts.push({
           accountId: this.safeAccountIdFrom(acct),
-          name: acct.humanItem === true ? 'Saved login' : this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
-          origin,
+          name: acct.humanItem === true
+            ? humanAccessLevel === 'full' ? acct.label : 'Saved login'
+            : this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
+          origin: acct.humanItem === true && humanAccessLevel === 'full' ? websiteUrl! : origin,
         });
       }
 

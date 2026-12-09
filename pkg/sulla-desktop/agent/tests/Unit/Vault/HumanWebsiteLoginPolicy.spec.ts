@@ -19,13 +19,29 @@ describe('human website-login routing policy', () => {
   const access = new HumanWebsiteLoginPolicy();
   const metadata = new WebsiteLoginMetadata();
 
-  it('uses the encrypted item AI-access level instead of intersecting the database copy', () => {
-    const held = policy({ mode: 'only_me', level: 'metadata' });
-    const proposed = policy({ level: 'full' });
+  it('uses the encrypted item access setting and ignores the database policy copy', () => {
+    const resolver = new HumanWebsiteLoginResolver(metadata, access);
+    const row = {
+      id: '11111111-1111-4111-8111-111111111111',
+      agent_policy: policy({ mode: 'only_me', level: 'metadata' }),
+      item_type: 'login',
+      integration_ref: null,
+    } as any;
+    const item = {
+      type: 'login',
+      username: 'synthetic-user',
+      password: 'synthetic-password',
+      uris: [{ uri: 'https://bank.example.test/login' }],
+      agentPolicy: policy({ level: 'full' }),
+    } as any;
 
-    expect(access.levelForListingFromCopies(held, proposed, 'qa-agent')).toBe('full');
-    expect(access.levelForFillFromCopies(held, proposed, 'qa-agent', 'https://bank.example.test')).toBe('full');
-    expect(access.levelForListingFromCopies(proposed, held, 'qa-agent')).toBe('metadata');
+    expect(resolver.forListing(row, item, 'qa-agent')?.policy.level).toBe('full');
+    expect(resolver.forFill(row, item, 'qa-agent', 'https://bank.example.test')?.policy.level).toBe('full');
+
+    item.agentPolicy = policy({ level: 'metadata' });
+    row.agent_policy = policy({ level: 'full' });
+    expect(resolver.forListing(row, item, 'qa-agent')?.policy.level).toBe('metadata');
+    expect(resolver.forFill(row, item, 'qa-agent', 'https://bank.example.test')).toBeNull();
   });
 
   it('ignores legacy member, expiry, and ask-first fields when the item grants Autofill', () => {
@@ -34,8 +50,11 @@ describe('human website-login routing policy', () => {
     const origin = 'https://bank.example.test';
 
     expect(access.levelForListing(itemPolicy, 'qa-agent')).toBe('autofill');
-    expect(access.levelForListingFromCopies(disagreeingDatabaseCopy, itemPolicy, 'qa-agent')).toBe('autofill');
-    expect(access.levelForFillFromCopies(disagreeingDatabaseCopy, itemPolicy, 'qa-agent', origin)).toBe('autofill');
+    const resolver = new HumanWebsiteLoginResolver(metadata, access);
+    const row = { id: '11111111-1111-4111-8111-111111111111', agent_policy: disagreeingDatabaseCopy, item_type: 'login', integration_ref: null } as any;
+    const item = { type: 'login', username: 'synthetic-user', password: 'synthetic-password', uris: [{ uri: origin }], agentPolicy: itemPolicy } as any;
+    expect(resolver.forListing(row, item, 'qa-agent')?.policy.level).toBe('autofill');
+    expect(resolver.forFill(row, item, 'qa-agent', origin)?.policy.level).toBe('autofill');
   });
 
   it('keeps the Vault metadata default when a policy level is missing and ignores unrelated mode values', () => {

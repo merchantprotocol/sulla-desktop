@@ -7,7 +7,7 @@ import type { ItemRow } from './LocalAuthorityTypes.js';
 import type { HumanWebsiteLoginListing } from './HumanWebsiteLoginResolver.js';
 import { WebsiteLoginMetadata } from './WebsiteLoginMetadata.js';
 
-/** Projects a personal human Login into only the metadata needed for website routing. */
+/** Projects a human Login using its Vault access level; Full also exposes the saved title, URL, and credentials. */
 export class HumanWebsiteLoginAccountProjector {
   constructor(
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
@@ -15,7 +15,7 @@ export class HumanWebsiteLoginAccountProjector {
 
   project(
     item: ItemRow,
-    { origins, policy, connected, username, password }: HumanWebsiteLoginListing,
+    { origins, policy, connected, name, url, username, password }: HumanWebsiteLoginListing,
     activeAccountId?: string,
   ): BrokerIntegrationMetadataResponse['accounts'][number] | null {
     const linkedAccountId = typeof item.integration_ref === 'string' && item.integration_ref.startsWith('website/')
@@ -24,8 +24,8 @@ export class HumanWebsiteLoginAccountProjector {
     const accountId = linkedAccountId || this.websiteLoginMetadata.accountIdForHumanItem(item.id);
     if (!accountId || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)) return null;
     const properties: Record<string, string> = {
-      account_label: 'Saved login',
-      website_url: origins[0],
+      account_label: policy.level === 'full' && typeof name === 'string' ? name : 'Saved login',
+      website_url: policy.level === 'full' && typeof url === 'string' ? url : origins[0],
       website_urls: JSON.stringify(origins),
       agent_policy: JSON.stringify(policy),
       llm_access: policy.level,

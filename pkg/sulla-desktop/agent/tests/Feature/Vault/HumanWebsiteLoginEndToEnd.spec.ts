@@ -597,7 +597,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const tabs = new SyntheticTabViewManager(SITE_URL);
     const fill = await new TestVaultAutofillWorker(wired.service, tabs, new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
-    expect(fill.result).toMatchObject({ filled: true, origin: SITE_ORIGIN });
+    expect(fill.result).toMatchObject({ filled: true, accountName: 'Saved login', origin: SITE_ORIGIN });
     expect(fill.responseString).not.toContain(HUMAN_PASSWORD);
     expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
     expect(fill.tabs.scripts.length).toBeGreaterThanOrEqual(2);
@@ -655,29 +655,30 @@ describe.sequential('human-created website Login agent access with real vault cr
   });
 
   it('returns full credential values for a Full access Login without requiring include_secrets or verified context', async() => {
-    const itemName = 'Human Full-access QA login';
+    const itemName = `Human Full-access QA login ${ HUMAN_PASSWORD }`;
     const saved = await saveLogin(itemName, policy({ level: 'full' }));
     const wired = wire();
     recorder.allowCredentialEgress = true;
 
     const listed = recorder.record(await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID));
     expect(listed.responseString).toContain(saved.accountId);
-    expect(listed.responseString).toContain(SITE_ORIGIN);
+    expect(listed.responseString).toContain(itemName);
+    expect(listed.responseString).toContain(SITE_URL);
     expect(listed.responseString).toContain('account_id: ' + saved.accountId);
 
     const fill = await new TestVaultAutofillWorker(wired.service, new SyntheticTabViewManager(SITE_URL), new SyntheticWebsiteLoginFillBroker(wired.fill))
       .fill(CREATOR_AGENT_ID, saved.accountId, SITE_URL);
-    expect(fill.result).toMatchObject({ filled: true, origin: SITE_ORIGIN });
+    expect(fill.result).toMatchObject({ filled: true, accountName: itemName, origin: SITE_ORIGIN });
+    expect(fill.responseString).toContain(HUMAN_PASSWORD);
     expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
     const views = await agentCredentialViews(CREATOR_AGENT_ID, false);
     expect(views.accounts.responseString).toContain(saved.accountId);
+    expect(views.accounts.responseString).toContain(itemName);
+    expect(views.accounts.responseString).toContain(SITE_URL);
     expect(views.secrets.responseString).toContain(HUMAN_USERNAME);
     expect(views.secrets.responseString).toContain(HUMAN_PASSWORD);
     expect(views.secrets.responseString).not.toContain('VAULT PROTECTED');
-    assertNoCredentials(listed);
-    assertNoCredentials(fill.toolResponse);
-    assertNoCredentials(views.accounts);
   });
 
   it('hides None / Only me Logins from list and refuses an explicit account_id autofill', async() => {
@@ -817,7 +818,7 @@ describe.sequential('human-created website Login agent access with real vault cr
         wired.service, new SyntheticTabViewManager(url), new SyntheticWebsiteLoginFillBroker(wired.fill),
       ).fill(CREATOR_AGENT_ID, undefined, url);
       expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
-      expect.soft(fill.result).toMatchObject({ filled: true, accountName: 'Saved login', origin });
+      expect.soft(fill.result).toMatchObject({ filled: true, accountName: 'Synthetic console website login', origin });
 
       // Exercise the multi-account status view as well as its default-account summary.
       await saveLogin('Another synthetic login');
@@ -839,6 +840,8 @@ describe.sequential('human-created website Login agent access with real vault cr
         expect.soft(view.successBoolean, name).toBe(name !== 'setActive' && name !== 'unknownActive');
         expect.soft(view.responseString, name).toContain(origin);
       }
+      expect(views.list.responseString).toContain('Synthetic console website login');
+      expect(views.accounts.responseString).toContain('Synthetic console website login');
       expect(views.secrets.responseString).toContain(HUMAN_USERNAME);
       expect(views.secrets.responseString).toContain(HUMAN_PASSWORD);
       expect(views.secrets.responseString).not.toContain('VAULT PROTECTED');

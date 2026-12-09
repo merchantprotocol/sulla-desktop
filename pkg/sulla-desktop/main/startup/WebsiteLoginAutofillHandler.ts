@@ -9,7 +9,6 @@ import Logging from '@pkg/utils/logging';
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
-import { HumanWebsiteLoginPolicy } from '../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy.js';
 import { HumanWebsiteLoginAutofillMetadata } from './HumanWebsiteLoginAutofillMetadata.js';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
@@ -51,8 +50,8 @@ type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'ex
 
 /**
  * Shared implementation for the existing vault:autofill IPC handler and the
- * in-process agent tool. Metadata policy stays in the main process; Desktop
- * and Vault both recheck the shared site matcher before a page-encrypted fill.
+ * in-process agent tool. The Vault item's access level is the permission gate;
+ * Desktop and Vault both recheck the saved site before a page-encrypted fill.
  */
 export class WebsiteLoginAutofillHandler {
   constructor(
@@ -65,8 +64,7 @@ export class WebsiteLoginAutofillHandler {
     private readonly singleFlight: TabFillSingleFlight<WebsiteLoginAutofillResult> = TabFillSingleFlight.processWide(),
     private readonly isolatedFiller: IsolatedWorldLoginFiller = new IsolatedWorldLoginFiller(websiteLoginMetadata),
     private readonly fillKeyFactory: () => Promise<MainProcessFillKey> = () => MainProcessFillKey.create(),
-    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
-    private readonly humanLoginMetadata: HumanWebsiteLoginAutofillMetadata = new HumanWebsiteLoginAutofillMetadata(websiteLoginMetadata, humanWebsiteLoginPolicy),
+    private readonly humanLoginMetadata: HumanWebsiteLoginAutofillMetadata = new HumanWebsiteLoginAutofillMetadata(websiteLoginMetadata),
     private readonly pageScripts: WebsiteLoginPageScripts = new WebsiteLoginPageScripts(websiteLoginMetadata),
   ) {}
 
@@ -87,7 +85,9 @@ export class WebsiteLoginAutofillHandler {
 
   private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal): Promise<WebsiteLoginAutofillResult> {
     const humanLogin = input.humanItem === true;
-    const agentId = typeof input.agentId === 'string' ? input.agentId.trim() : '';
+    const agentId = typeof input.agentId === 'string' && input.agentId.trim()
+      ? input.agentId.trim()
+      : this.credentialAccess.agentIdFrom(null, input.executionContext);
     const matchesSavedSite = (savedSite: unknown, target: unknown) => humanLogin
       ? this.websiteLoginMetadata.matchesHumanLoginSite(savedSite, target)
       : this.websiteLoginMetadata.matchesSite(savedSite, target);
@@ -95,23 +95,22 @@ export class WebsiteLoginAutofillHandler {
       const service = this.serviceProvider();
       await service.initialize();
 
-      let websiteUrl: IntegrationValue | null;
-      try {
-        websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId, { strict: true });
-      } catch {
-        return this.finish(accountId, false, false, false, 'metadata_unavailable');
-      }
+      const webContents = this.tabViewManager.getWebContents(tabId);
+      if (!webContents) return this.finish(accountId, true, false, false, 'tab_unavailable');
+      const targetUrl = webContents.getURL();
+      let websiteUrl: IntegrationValue | null = null;
+      try { websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId, { agentContext: input.executionContext }); }
+      catch { /* The Vault validates the item URL when it prepares the fill envelope. */ }
       let savedSites = [websiteUrl?.value].filter((value): value is string => Boolean(value));
-      let humanPolicyValue: string | undefined;
       if (humanLogin) {
         try {
-          const metadata = await this.humanLoginMetadata.forAccount(service, accountId, websiteUrl?.value);
+          const metadata = await this.humanLoginMetadata.forAccount(service, accountId, websiteUrl?.value ?? targetUrl, input.executionContext);
           savedSites = metadata.savedSites;
-          humanPolicyValue = metadata.policyValue;
         } catch {
-          return this.finish(accountId, false, false, false, 'metadata_unavailable');
+          savedSites = [targetUrl];
         }
       }
+      if (!savedSites.length && targetUrl) savedSites = [targetUrl];
       savedSites = savedSites.filter(value => this.websiteLoginMetadata.originFrom(value) !== null);
       if (!savedSites.length) return this.finish(accountId, false, false, false, 'missing_url');
 
@@ -122,42 +121,16 @@ export class WebsiteLoginAutofillHandler {
       }
 
       if (humanLogin) {
-        const currentUrl = this.tabViewManager.getWebContents(tabId)?.getURL();
-        if (!currentUrl) return this.finish(accountId, true, false, false, 'tab_unavailable');
-        if (!savedSites.some(savedSite => matchesSavedSite(savedSite, currentUrl))) {
+        if (!savedSites.some(savedSite => matchesSavedSite(savedSite, targetUrl))) {
           return this.finish(accountId, false, false, false, 'origin_mismatch');
         }
-        if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, currentUrl)) {
-          return this.finish(accountId, false, false, false, 'policy_denied');
-        }
-      } else {
-        let accessValue: IntegrationValue | null;
-        try {
-          accessValue = await service.getIntegrationValue('website', 'llm_access', accountId, { strict: true });
-        } catch {
-          return this.finish(accountId, false, false, false, 'metadata_unavailable');
-        }
-        const level = this.credentialAccess.levelFor({
-          storedLevel: accessValue?.value,
-          agentId:     agentId || 'sulla',
-        });
-        if (level !== 'autofill' && level !== 'full') return this.finish(accountId, false, false, false, 'policy_denied');
       }
       if (!this.vaultIsUnlocked()) return this.finish(accountId, true, false, false, 'vault_locked');
 
       // The supplied assetId must identify an existing tab exactly. No active-tab or fuzzy fallback.
-      const webContents = this.tabViewManager.getWebContents(tabId);
-      if (!webContents) return this.finish(accountId, true, false, false, 'tab_unavailable');
-
-      const targetUrl = webContents.getURL();
       const targetOrigin = this.websiteLoginMetadata.originFrom(targetUrl);
       const savedSite = savedSites.find(value => matchesSavedSite(value, targetUrl));
       if (!targetOrigin || !savedSite) return this.finish(accountId, false, false, false, 'origin_mismatch');
-      if (humanLogin) {
-        if (!this.humanLoginMetadata.canFill(humanPolicyValue, agentId, targetUrl)) {
-          return this.finish(accountId, false, false, false, 'policy_denied');
-        }
-      }
       const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
       if (!savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
       // Plain-http pages have no WebCrypto, so the page-key exchange below cannot run there.

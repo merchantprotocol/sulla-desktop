@@ -18,6 +18,8 @@ export interface HumanWebsiteLoginListing {
   origins: string[];
   policy: AgentPolicy;
   connected: boolean;
+  name?: string;
+  url?: string;
   username?: string;
   password?: string;
 }
@@ -38,6 +40,9 @@ export class HumanWebsiteLoginResolver {
       connected: this.isComplete(resolved),
     };
     if (resolved.policy.level === 'full') {
+      if (typeof item.name === 'string') listing.name = item.name;
+      const url = this.fullUrlFrom(item);
+      if (url) listing.url = url;
       listing.username = resolved.username;
       listing.password = resolved.password;
     }
@@ -52,11 +57,10 @@ export class HumanWebsiteLoginResolver {
   }
 
   private resolve(row: ItemRow, item: VaultItemPlaintext, _agentId: string) {
-    const itemSetting = item.agentPolicy !== undefined
-      ? item.agentPolicy
-      : row.agent_policy !== undefined ? row.agent_policy : item.integration?.properties?.llm_access;
+    // The encrypted item's setting is the only access policy. The database copy
+    // and legacy integration fields are not additional policy authorities.
+    const itemSetting = item.agentPolicy;
     const policy = this.policy.parse(itemSetting);
-    if (!policy) return null;
     const source = this.resolveSource(row.integration_ref, item);
     return source ? { ...source, policy } : null;
   }
@@ -96,6 +100,17 @@ export class HumanWebsiteLoginResolver {
   private hasPair(fields: LoginFields): fields is { username: string; password: string } {
     return typeof fields.username === 'string' && !!fields.username &&
       typeof fields.password === 'string' && !!fields.password;
+  }
+
+  private fullUrlFrom(item: VaultItemPlaintext): string | undefined {
+    const linkedUrl = item.integration?.properties?.website_url;
+    if (typeof linkedUrl === 'string' && this.metadata.originFrom(linkedUrl)) return linkedUrl;
+    if (!Array.isArray(item.uris)) return undefined;
+    for (const entry of item.uris) {
+      const uri = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).uri : undefined;
+      if (typeof uri === 'string' && this.metadata.originFrom(uri)) return uri;
+    }
+    return undefined;
   }
 
 }

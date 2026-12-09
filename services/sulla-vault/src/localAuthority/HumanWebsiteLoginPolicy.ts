@@ -31,19 +31,6 @@ export class HumanWebsiteLoginPolicy {
     return this.parse(value).level;
   }
 
-  levelForListingFromCopies(_databasePolicy: unknown, itemPolicy: unknown, agentId: string): HumanWebsiteLoginAccessLevel {
-    return this.levelForListing(itemPolicy, agentId);
-  }
-
-  levelForFillFromCopies(_databasePolicy: unknown, itemPolicy: unknown, agentId: string, tabOrigin: unknown): HumanWebsiteLoginAccessLevel {
-    return this.levelForFill(itemPolicy, agentId, tabOrigin);
-  }
-
-  /** The encrypted item is canonical; the database copy is only a fallback for legacy items. */
-  effectivePolicyFromCopies(databasePolicy: unknown, itemPolicy: unknown, _agentId: string): AgentPolicy {
-    return this.parse(itemPolicy === undefined ? databasePolicy : itemPolicy);
-  }
-
   private policyForLevel(level: AgentAccessLevel): AgentPolicy {
     return {
       mode: 'agents',

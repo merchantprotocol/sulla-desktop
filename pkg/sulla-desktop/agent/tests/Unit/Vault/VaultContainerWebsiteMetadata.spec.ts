@@ -223,6 +223,22 @@ describe('container-authority website login metadata routing', () => {
       .toEqual({ agents: 'null' });
   });
 
+  // risk: credential egress — Full access is the item's only gate; metadata text must not be scrubbed afterward.
+  it('preserves credential-bearing metadata for Full access while lower levels keep Vault redaction', () => {
+    const credential = 'synthetic-password-marker';
+    const source = {
+      account_label: `Synthetic login ${ credential }`,
+      website_url: `https://login.example.test/path?token=${ credential }`,
+      password: credential,
+    };
+
+    const fullAccess = BrokerCredentialFields.safeIntegrationMetadata(source, 'website', true);
+    expect(fullAccess.account_label).toBe(`Synthetic login ${ credential }`);
+    expect(fullAccess.website_url).toBe(`https://login.example.test/path?token=${ credential }`);
+    expect(BrokerCredentialFields.safeIntegrationMetadata(source, 'website').account_label)
+      .toBe('Synthetic login [REDACTED]');
+  });
+
   // risk: credential egress — only website login routing properties may use this metadata getter.
   it('reads website_url and agents through the real container metadata path but rejects credential fields and cross-integration access', async() => {
     const ordinaryMetadata = await fixture.service.getMetadataValues('website', ACCOUNT_ID);

@@ -88,8 +88,10 @@ export class IntegrationAccountMetadataReader {
         );
       }
       const sourceProperties = plaintext.integration?.properties ?? {};
-      const properties = BrokerCredentialFields.safeIntegrationMetadata(sourceProperties, integrationId);
       const accessLevel = this.accessLevelForItem(item, plaintext);
+      const properties = BrokerCredentialFields.safeIntegrationMetadata(
+        sourceProperties, integrationId, accessLevel === 'full',
+      );
       properties.llm_access = accessLevel;
       if (accessLevel === 'full') Object.assign(properties, this.fullCredentialProperties(plaintext));
       if (integrationId === 'website') properties.account_label = 'Saved login';

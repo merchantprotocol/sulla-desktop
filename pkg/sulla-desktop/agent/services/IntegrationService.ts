@@ -310,12 +310,11 @@ export class IntegrationService {
   }
 
   /**
-   * List all accounts for an integration. Agent tools use strict Vault metadata;
-   * the Vault item's AI-access level controls which values the tool can read.
+   * List accounts. The item's Vault AI-access level controls agent visibility;
+   * strict only controls whether unavailable or invalid metadata is surfaced.
    */
   async getAccounts(integrationId: string, options: AccountListOptions = {}): Promise<IntegrationAccount[]> {
-    const agentWebsiteRead = options.audience === 'agent' && integrationId === 'website';
-    const strict = options.strict || agentWebsiteRead;
+    const strict = options.strict === true;
     if (usesContainerVaultAuthority()) {
       const metadata = strict
         ? await this.getLocalMetadata(integrationId, undefined, options.agentContext)
@@ -636,9 +635,9 @@ export class IntegrationService {
       return entries
         .filter(([property]) => {
           if (property === 'website_urls' || property === 'agent_policy') {
-            return integrationId === 'website' && options.strict === true && account.humanItem === true;
+            return integrationId === 'website' && account.humanItem === true;
           }
-          if (property === 'website_url' || property === 'agents') return integrationId === 'website' && options.strict === true;
+          if (property === 'website_url' || property === 'agents') return integrationId === 'website';
           return true;
         })
         .map(([property, value], index) => ({
@@ -696,9 +695,9 @@ export class IntegrationService {
     options: MetadataReadOptions = {},
   ): Promise<IntegrationValue | null> {
     if (usesContainerVaultAuthority()) {
-      const isHumanWebsiteMetadata = integrationId === 'website' && options.strict === true &&
+      const isHumanWebsiteMetadata = integrationId === 'website' &&
         (property === 'website_urls' || property === 'agent_policy');
-      const isWebsiteLoginMetadata = integrationId === 'website' && options.strict === true &&
+      const isWebsiteLoginMetadata = integrationId === 'website' &&
         (property === 'website_url' || property === 'agents');
       if (!LOCAL_METADATA_PROPERTIES.has(property) && !isWebsiteLoginMetadata && !isHumanWebsiteMetadata) {
         throw new Error('unsupported_secret_egress: use an authenticated outbound vault broker operation');

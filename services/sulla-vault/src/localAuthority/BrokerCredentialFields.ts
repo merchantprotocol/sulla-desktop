@@ -44,9 +44,11 @@ export class BrokerCredentialFields {
     return undefined;
   }
 
+  /** Full-access items skip value redaction and URL canonicalization after the field allowlist. */
   static safeIntegrationMetadata(
     source: Record<string, unknown>,
     integrationId = '',
+    allowUnredacted = false,
   ): Record<string, string> {
     const secrets = Object.entries(source)
       .filter(([name, value]) => CREDENTIAL_PROPERTY_PATTERN.test(name) && typeof value === 'string' && value.length > 0)
@@ -56,6 +58,10 @@ export class BrokerCredentialFields {
       const clerkMetadata = integrationId === 'clerk' && /^(staging|production)_(publishable_key|instance_id|warning)$/.test(name);
       if ((!clerkMetadata && !BrokerCredentialFields.SAFE_INTEGRATION_METADATA_FIELDS.has(name)) ||
           ((name === 'website_url' || name === 'agents') && integrationId !== 'website')) continue;
+      if (allowUnredacted) {
+        if (typeof value === 'string') output[name] = value;
+        continue;
+      }
       if (name === 'agents') {
         if (typeof value !== 'string') {
           // Preserve malformed-present as a value the Desktop policy parser rejects.

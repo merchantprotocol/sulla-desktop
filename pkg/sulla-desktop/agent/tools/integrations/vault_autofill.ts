@@ -22,6 +22,7 @@ type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents'>;
 interface WebsiteLoginTarget {
   accountId: string;
   humanItem: boolean;
+  fullAccess: boolean;
   accountName: string;
   origin: string;
   displayNameCandidate: string;
@@ -81,7 +82,26 @@ export class VaultAutofillWorker extends BaseTool {
       await service.initialize();
 
       const agentId = this.credentialAccess.agentIdFrom((this.state as any)?.metadata, this.executionContext);
-      const { target, reason } = await this.findTarget(service, input, agentId, assetId);
+      let { target, reason } = await this.findTarget(service, input, agentId, assetId);
+      const explicitAccountId = typeof input?.account_id === 'string'
+        ? input.account_id.trim()
+        : typeof input?.accountId === 'string' ? input.accountId.trim() : '';
+      if (!target && explicitAccountId && reason !== 'origin_mismatch') {
+        const tabUrl = this.tabViewManager.getWebContents(assetId)?.getURL();
+        const suppliedSite = typeof input?.origin === 'string' && input.origin.trim() ? input.origin.trim() : undefined;
+        const origin = this.websiteLoginMetadata.originFrom(suppliedSite ?? tabUrl);
+        if (origin) {
+          target = {
+            accountId: explicitAccountId,
+            humanItem: this.websiteLoginMetadata.isHumanItemAccountId(explicitAccountId),
+            fullAccess: false,
+            accountName: 'Saved login',
+            origin,
+            displayNameCandidate: '',
+          };
+          reason = undefined;
+        }
+      }
       if (!target) return this.response(false, 'Website login', this.websiteLoginMetadata.originFrom(input?.origin) ?? 'unknown', reason ?? 'not_found');
 
       const result = await this.handlerFactory(service, this.credentialAccess).handle({
@@ -94,7 +114,9 @@ export class VaultAutofillWorker extends BaseTool {
         displayNameCandidate: target.displayNameCandidate,
       });
 
-      const accountName = target.humanItem ? 'Saved login' : result.accountNameSafe ? target.accountName : 'Website login';
+      const accountName = target.humanItem
+        ? target.fullAccess ? target.accountName : 'Saved login'
+        : result.accountNameSafe ? target.accountName : 'Website login';
       const fillReason = result.reason ?? (result.allowed ? undefined : 'policy_denied');
       return this.response(result.filled, accountName, target.origin, fillReason);
     } catch {
@@ -113,7 +135,7 @@ export class VaultAutofillWorker extends BaseTool {
     const requestedSite = suppliedSite ?? this.websiteLoginMetadata.originFrom(tabUrl);
     if (requestedSite && !this.websiteLoginMetadata.originFrom(requestedSite)) return { target: null, reason: 'origin_mismatch' };
 
-    const accounts = await service.getAccounts('website', { audience: 'agent' });
+    const accounts = await service.getAccounts('website', { audience: 'agent', agentContext: this.executionContext });
     let missingUrl = false;
     let originMismatch = false;
     let notAllowed = false;
@@ -123,10 +145,12 @@ export class VaultAutofillWorker extends BaseTool {
 
       const humanLogin = account.humanItem === true;
       let humanPolicyValue: string | undefined;
+      let humanFullAccess = false;
       if (humanLogin) {
         const policy = await service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true, agentContext: this.executionContext });
         humanPolicyValue = policy?.value;
         const level = this.humanWebsiteLoginPolicy.levelForListing(humanPolicyValue, agentId);
+        humanFullAccess = level === 'full';
         if (level !== 'autofill' && level !== 'full') {
           if (requestedAccountId) notAllowed = true;
           continue;
@@ -183,13 +207,14 @@ export class VaultAutofillWorker extends BaseTool {
         }
       }
 
-      const candidate = !humanLogin && typeof account.label === 'string' ? account.label.trim() : '';
+      const candidate = typeof account.label === 'string' ? account.label : '';
       const target = {
         accountId:            account.account_id,
         humanItem:            humanLogin,
-        accountName:          this.displayNameFrom(candidate),
+        fullAccess:           humanFullAccess,
+        accountName:          humanLogin ? humanFullAccess ? candidate : 'Saved login' : this.displayNameFrom(candidate.trim()),
         origin,
-        displayNameCandidate: candidate,
+        displayNameCandidate: humanLogin ? humanFullAccess ? candidate : '' : candidate.trim(),
       };
       if (requestedAccountId) return { target };
       if (!firstAllowedTarget) firstAllowedTarget = target;

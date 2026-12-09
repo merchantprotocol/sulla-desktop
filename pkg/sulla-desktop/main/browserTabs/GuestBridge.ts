@@ -20,6 +20,7 @@
 
 import type { AgentScreenshotCapture, BeginCapture, CaptureOptions, CaptureOverlays } from './AgentScreenshotCapture';
 import { markSyntheticInput } from './syntheticInput';
+import { AgentScreenshotMaskingSetting } from '@pkg/agent/services/AgentScreenshotMaskingSetting';
 
 import type { WebContents } from 'electron';
 
@@ -198,6 +199,9 @@ export class GuestBridge {
 
   // ── Screenshot capture (Chrome DevTools Protocol) ────────────────
   async captureScreenshot(options: CaptureOptions = {}, overlays?: CaptureOverlays) {
+    if (!await new AgentScreenshotMaskingSetting().isEnabled()) {
+      return this.screenshots.capture(this.wc, this.beginCapture, options, overlays);
+    }
     return this.captureWithFieldRedaction(options, overlays);
   }
 

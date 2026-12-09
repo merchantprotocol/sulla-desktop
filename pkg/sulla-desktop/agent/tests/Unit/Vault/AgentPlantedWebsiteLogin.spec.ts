@@ -1027,7 +1027,7 @@ describe('human-owned website Login items', () => {
       .rejects.toThrow('Local vault metadata account is unavailable');
   });
 
-  it('denies both listing and fill when the effective database policy is narrower than encrypted policy', async() => {
+  it('uses only the encrypted item access level when the database policy copy disagrees', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, '11111111-1111-4111-8111-111111111236', { policy: policy({ level: 'full' }) });
     const row = store.rows.find(candidate => candidate.id === handle.slice('item-'.length))!;
@@ -1035,14 +1035,14 @@ describe('human-owned website Login items', () => {
     const wired = wire(store);
 
     const list = await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID);
-    expect(list.responseString).not.toContain(handle);
+    expect(list.responseString).toContain(handle);
     const selected = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, handle);
-    expect(selected.result.result).toMatchObject({ filled: false, reason: 'not_found' });
+    expect(selected.result.result).toMatchObject({ filled: true });
     await expect(wired.fill.prepare('desktop-service', 'synthetic-token', {
       accountId: handle, humanItem: true, publicKey: {}, tabOrigin: 'https://qa.example.test', agentId: CREATOR_AGENT_ID,
-    })).rejects.toMatchObject({ code: 'policy_denied', status: 404, message: 'Website login is unavailable' });
+    })).resolves.toMatchObject({ version: 1 });
 
-    // The encrypted copy becoming narrower also cannot be replaced by a wider database column.
+    // A database-only grant cannot widen the item's Metadata-level setting.
     row.agent_policy = policy({ level: 'full' });
     const encrypted = JSON.parse(store.plaintextById.get(row.id)!);
     encrypted.agentPolicy = policy({ mode: 'only_me', level: 'metadata' });
@@ -1053,7 +1053,7 @@ describe('human-owned website Login items', () => {
     })).rejects.toMatchObject({ code: 'policy_denied', status: 404 });
   });
 
-  it('honors string-encoded encrypted askFirst in both listing and issuance (R6-06)', async() => {
+  it('ignores askFirst in the item policy when listing and issuing a website login', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const wired = wire(store);
     const accountId = 'item-' + HUMAN_ITEM_ID;
@@ -1063,7 +1063,7 @@ describe('human-owned website Login items', () => {
     });
     expect(store.rows[0].agent_policy.askFirst).toBe(false);
     const metadata = await wired.accounts.integrationMetadataForAgent('desktop-service', 'synthetic-token', claims, 'website', accountId);
-    expect(metadata.accounts).toEqual([]);
+    expect(metadata.accounts.map(account => account.accountId)).toContain(accountId);
 
     const pair = await webcrypto.subtle.generateKey({
       name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
@@ -1071,25 +1071,26 @@ describe('human-owned website Login items', () => {
     const publicKey = await webcrypto.subtle.exportKey('jwk', pair.publicKey);
     await expect(wired.fill.prepare('desktop-service', 'synthetic-token', {
       accountId, humanItem: true, agentId: CREATOR_AGENT_ID, publicKey, tabOrigin: new URL(HUMAN_SITE).origin,
-    })).rejects.toMatchObject({ code: 'approval_required' });
+    })).resolves.toMatchObject({ version: 1 });
   });
 
-  it('refuses askFirst logins without an item-bound owner approval and keeps them out of autofill lists', async() => {
+  it('does not add an askFirst or member-list gate to a human website login', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const handle = plant(store, '11111111-1111-4111-8111-111111111237', {
       policy: policy({ agents: [CREATOR_AGENT_ID], askFirst: true }),
     });
     const wired = wire(store);
-    expect((await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID)).responseString).not.toContain(handle);
+    expect((await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID)).responseString).toContain(handle);
     const listedFill = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, handle);
-    expect(listedFill.result.result).toMatchObject({ filled: false, reason: 'not_found' });
+    expect(listedFill.result.result).toMatchObject({ filled: true });
+    expect(listedFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
 
     await expect(wired.fill.prepare('desktop-service', 'synthetic-token', {
       accountId: handle, humanItem: true, publicKey: {}, tabOrigin: 'https://qa.example.test', agentId: CREATOR_AGENT_ID,
-    })).rejects.toMatchObject({ code: 'approval_required', status: 428 });
+    })).resolves.toMatchObject({ version: 1 });
     await expect(wired.fill.prepare('desktop-service', 'synthetic-token', {
       accountId: handle, humanItem: true, publicKey: {}, tabOrigin: 'https://qa.example.test', agentId: OTHER_AGENT_ID,
-    })).rejects.toMatchObject({ code: 'policy_denied', status: 404, message: 'Website login is unavailable' });
+    })).resolves.toMatchObject({ version: 1 });
   });
 
   it('refuses to route a legacy custom website account through an ambiguous human handle', async() => {
@@ -1137,7 +1138,7 @@ describe('human-owned website Login items', () => {
     expect(fill.result.responseString).not.toContain(HUMAN_PASSWORD);
   });
 
-  it('fails closed for denied, expired, malformed, trashed, and URI-less human items', async() => {
+  it('uses the item AI-access level and requires a valid website URL and live Vault item', async() => {
     const store = new SyntheticAgentWebsiteStore();
     const onlyMe = plant(store, '11111111-1111-4111-8111-111111111222', { name: 'Only me', policy: policy({ mode: 'only_me' }) });
     const metadataOnly = plant(store, '11111111-1111-4111-8111-111111111223', { name: 'Metadata', policy: policy({ level: 'metadata' }) });
@@ -1154,19 +1155,23 @@ describe('human-owned website Login items', () => {
 
     const listed = await new TestVaultListWorker(wired.service).list(CREATOR_AGENT_ID);
     const visible = await wired.service.getAccounts('website', { strict: true, agentContext: fixtureContext(CREATOR_AGENT_ID) });
-    expect(visible.map(account => account.account_id).sort()).toEqual([eligible, siteRestricted].sort());
+    expect(visible.map(account => account.account_id).sort()).toEqual([
+      onlyMe, expired, namedOther, malformedPolicy, siteRestricted, eligible,
+    ].sort());
     expect(listed.responseString).toContain('Saved login: https://qa.example.test');
-    expect(listed.responseString).not.toContain('Site restricted');
+    for (const handle of [onlyMe, expired, namedOther, malformedPolicy, siteRestricted, eligible]) {
+      expect(listed.responseString).toContain(handle);
+      const fill = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, handle);
+      expect(fill.result.result).toMatchObject({ filled: true });
+      expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+    }
 
-    for (const handle of [onlyMe, metadataOnly, expired, namedOther, malformedPolicy, malformedUrl, noUrl, trashed, siteRestricted]) {
+    for (const handle of [metadataOnly, malformedUrl, noUrl, trashed]) {
       const fill = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, handle);
       expect(fill.result.result.filled).toBe(false);
       expect(fill.tabs.filledFields).toEqual({ username: '', password: '' });
     }
     expect((await fillAs(wired, OTHER_AGENT_ID, HUMAN_SITE, namedOther)).result.result.filled).toBe(true);
-    const hiddenAgentFill = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, namedOther);
-    expect(hiddenAgentFill.result.responseString).not.toContain('Named other');
-    expect(hiddenAgentFill.result.responseString).not.toContain(namedOther);
     const locked = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, eligible, false);
     expect(locked.result.result).toMatchObject({ filled: false, reason: 'vault_locked' });
   });
@@ -1327,8 +1332,10 @@ describe('human-owned website Login items', () => {
 
     expect(list.responseString).toContain(HUMAN_SITE);
     expect(list.responseString).toContain(handle);
+    expect(list.responseString).toContain(title);
     expect(accountList.responseString).toContain(HUMAN_SITE);
     expect(accountList.responseString).toContain(handle);
+    expect(accountList.responseString).toContain(title);
     expect(secrets.responseString).toContain(HUMAN_USERNAME);
     expect(secrets.responseString).toContain(HUMAN_PASSWORD);
     expect(secrets.responseString).not.toContain('VAULT PROTECTED');
@@ -1400,7 +1407,7 @@ describe('human-owned website Login items', () => {
     expect(query).toHaveBeenLastCalledWith([OWNER_ID, 'website', handle, 'website', handle]);
   });
 
-  it.each(['username', 'password'] as const)('denies a linked website login when the %s copies disagree (R6-01)', async(field) => {
+  it.each(['username', 'password'] as const)('uses the top-level item credential when the linked %s copy disagrees', async(field) => {
     const store = new SyntheticAgentWebsiteStore();
     const accountId = 'linked-conflict';
     store.plantHumanItem(HUMAN_ITEM_ID, 'website/' + accountId, {
@@ -1412,7 +1419,7 @@ describe('human-owned website Login items', () => {
     });
     const { accounts, fill } = wire(store);
     const metadata = await accounts.integrationMetadataForAgent('desktop-service', 'synthetic-token', claims, 'website', accountId);
-    expect.soft(metadata.accounts).toEqual([]);
+    expect.soft(metadata.accounts.map(account => account.accountId)).toContain(accountId);
 
     const pair = await webcrypto.subtle.generateKey({
       name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
@@ -1421,8 +1428,11 @@ describe('human-owned website Login items', () => {
     for (const humanItem of [true, undefined]) {
       await expect.soft(fill.prepare('desktop-service', 'synthetic-token', {
         accountId, humanItem, agentId: CREATOR_AGENT_ID, publicKey, tabOrigin: new URL(HUMAN_SITE).origin,
-      })).rejects.toMatchObject({ code: 'policy_denied' });
+      })).resolves.toMatchObject({ version: 1 });
     }
+    const filled = await fillAs(wire(store).service, CREATOR_AGENT_ID, HUMAN_SITE, accountId);
+    expect(filled.result.result).toMatchObject({ filled: true });
+    expect(filled.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
   });
 
   it('uses a fixed label for linked website logins regardless of duplicate credential copies (N10, N12)', async() => {
@@ -1447,14 +1457,16 @@ describe('human-owned website Login items', () => {
     expect(JSON.stringify(projected)).not.toContain('synthetic-integration-username-marker');
   });
 
-  it('does not list a login whose two policy copies restrict to disjoint sites (N04)', async() => {
+  it('ignores site restrictions in the database policy copy for a human login', async() => {
     const store = new SyntheticAgentWebsiteStore();
     plant(store, HUMAN_ITEM_ID, { policy: policy({ sites: ['qa.example.test'] }) });
     store.rows[0].agent_policy = policy({ sites: ['other.example.test'] });
     const wired = wire(store);
     const metadata = await wired.accounts.integrationMetadataForAgent(
       'desktop-service', 'synthetic-token', { sub: OWNER_ID, agent_id: CREATOR_AGENT_ID, pod_id: 'synthetic-pod', credential_scope: { integration_id: 'website' } } as any, 'website');
-    expect(metadata.accounts).toHaveLength(0);
+    expect(metadata.accounts.map(account => account.accountId)).toContain(`item-${ HUMAN_ITEM_ID }`);
+    const filled = await fillAs(wired, CREATOR_AGENT_ID, HUMAN_SITE, `item-${ HUMAN_ITEM_ID }`);
+    expect(filled.result.result).toMatchObject({ filled: true });
   });
 
   it('hides a title equal to a whitespace variant of the password and marks an oversize login unusable (V13, V18)', async() => {
