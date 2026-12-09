@@ -41,6 +41,9 @@ const page = new ConversationsPageController(new ConversationsDesktopDeps(ipcRen
 const { store, inbox, servers, session, discovery, ui } = page;
 const { layout, rail, dmSidebar, people, dmPane, agentDmPane, channelSidebar, channelPane, threadPane, side, createChannelDialog, profileDialog } = page;
 const secretaryOpen = ref(false);
+const settingsTransitionPending = ref(false);
+const notificationTransitionPending = ref(false);
+const decisionSurfaceReplacementRequested = ref(false);
 
 function openSecretary(start = false): void {
   secretaryOpen.value = true;
@@ -62,15 +65,59 @@ async function revokeBeforeSubview(): Promise<boolean> {
   try { return await (props.revokeBeforeSubview?.() ?? Promise.resolve(true)); } catch { return false; }
 }
 async function returnToDecisionSurface(): Promise<boolean> {
-  try { return await (props.replaceBeforeDecisionSurface?.() ?? Promise.resolve(false)); } catch { return true; }
+  if (decisionSurfaceReplacementRequested.value) return true;
+  try {
+    const requested = await (props.replaceBeforeDecisionSurface?.() ?? Promise.resolve(false));
+    if (requested) decisionSurfaceReplacementRequested.value = true;
+    return requested;
+  } catch { return true; }
 }
 async function toggleServerSettings(): Promise<void> {
-  if (page.ui.serverSettingsOpen) {
-    if (!await returnToDecisionSurface()) page.toggleServerSettings();
-  } else if (await revokeBeforeSubview()) page.toggleServerSettings();
+  if (settingsTransitionPending.value) return;
+  settingsTransitionPending.value = true;
+  try {
+    if (page.ui.serverSettingsOpen) {
+      if (!await returnToDecisionSurface()) page.toggleServerSettings();
+    } else {
+      const serverId = page.servers.state.selectedServerId;
+      if (await revokeBeforeSubview()) {
+        const stillOnTarget = page.ui.destination === 'server'
+          && !!serverId
+          && page.servers.state.selectedServerId === serverId;
+        if (stillOnTarget) page.toggleServerSettings();
+        else await returnToDecisionSurface();
+      }
+    }
+  } finally { settingsTransitionPending.value = false; }
+}
+async function toggleChannelNotifications(channelId: string): Promise<void> {
+  if (!channelId || notificationTransitionPending.value) return;
+  notificationTransitionPending.value = true;
+  try {
+    const openChannelId = page.ui.notifyMenuChannelId;
+    if (openChannelId) {
+      if (openChannelId === channelId && await returnToDecisionSurface()) return;
+      page.toggleNotifyMenu(channelId);
+      return;
+    }
+
+    const serverId = page.servers.state.selectedServerId;
+    if (!await revokeBeforeSubview()) return;
+    const stillOnTarget = page.ui.destination === 'server'
+      && page.servers.state.selectedServerId === serverId
+      && page.servers.state.channels.some(channel => channel.id === channelId);
+    if (!stillOnTarget) {
+      await returnToDecisionSurface();
+      return;
+    }
+    page.toggleNotifyMenu(channelId);
+  } finally { notificationTransitionPending.value = false; }
 }
 async function openProfileEditor(): Promise<void> {
-  if (await revokeBeforeSubview()) page.openProfileEditor();
+  const serverId = page.servers.state.selectedServerId;
+  if (!await revokeBeforeSubview()) return;
+  if (page.ui.destination === 'server' && serverId && page.servers.state.selectedServerId === serverId) page.openProfileEditor();
+  else await returnToDecisionSurface();
 }
 async function closeProfileEditor(): Promise<void> {
   if (!await returnToDecisionSurface()) page.closeProfileEditor();
@@ -78,6 +125,10 @@ async function closeProfileEditor(): Promise<void> {
 async function saveProfile(changes: Parameters<typeof page.saveProfile>[0]): Promise<void> {
   if (await page.saveProfile(changes) && !await returnToDecisionSurface()) page.closeProfileEditor();
 }
+watch(() => page.ui.serverSettingsOpen || page.ui.notifyMenuChannelId !== '' || !!page.profileDialog.value, (open, wasOpen) => {
+  // If navigation or a notification choice closes a subview indirectly, restore trust only by replacing the host.
+  if (wasOpen && !open) void returnToDecisionSurface();
+});
 // Presence leases run only while this page is on screen: window focused, document visible and its tab shown.
 const onWindowFocus = (): void => page.setWindowFocused(document.hasFocus() && document.visibilityState !== 'hidden' && props.isVisible);
 // The page is going away (window close, reload): release the lease now rather than waiting for the TTL.
@@ -137,7 +188,7 @@ onBeforeUnmount(() => {
           @create-channel="page.openDialog('channel')"
           @toggle-server-settings="toggleServerSettings"
           @set-server-notification="page.setServerDefault($event)"
-          @toggle-channel-notifications="page.toggleNotifyMenu($event)"
+          @toggle-channel-notifications="toggleChannelNotifications($event)"
           @set-channel-notification="page.setChannelNotification($event)"
           @set-channel-default="page.setChannelDefault($event)"
           @edit-server-profile="openProfileEditor"
@@ -168,7 +219,7 @@ onBeforeUnmount(() => {
             @open-thread="session.openThread($event)"
             @reaction="session.toggleReaction($event.messageId, $event.emoji, $event.add)"
             @pin="session.togglePin($event.messageId, $event.pin)"
-            @notifications="page.openChannelNotifications()"
+            @notifications="toggleChannelNotifications(page.servers.state.selectedChannelId)"
             @toggle-members="page.toggleMembers()"
             @locked-action="page.joinOpenServer()"
           />

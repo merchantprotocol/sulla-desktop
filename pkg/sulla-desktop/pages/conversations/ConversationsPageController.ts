@@ -265,7 +265,7 @@ export class ConversationsPageController {
   setWindowFocused(focused: boolean): void { this.presence.setFocused(focused); }
 
   // Navigation
-  showHome(): void { this.ui.destination = 'home'; this.servers.showHome(); }
+  showHome(): void { this.ui.destination = 'home'; this.ui.serverSettingsOpen = false; this.ui.notifyMenuChannelId = ''; this.servers.showHome(); }
   showSection(section: ConversationDmSection): void { this.showHome(); this.ui.section = section; this.store.setListTab(section === 'people' ? 'people' : section === 'agent-threads' ? 'agents' : 'threads'); }
   openConversation(id: string): void { this.ui.section = 'dms'; this.agentDms.close(); this.store.openThread(id); }
   /** Opens a read-only agent DM from the Agent threads list or a server's "Agent messages". */
@@ -282,8 +282,8 @@ export class ConversationsPageController {
     else void this.agentDms.load();
   }
   messagePerson(personId: string): void { this.ui.section = 'dms'; this.store.openDirect(personId); }
-  openServer(serverId: string): void { this.ui.destination = 'server'; this.ui.serverSettingsOpen = false; this.servers.dismissNotice(); this.servers.selectServer(serverId); }
-  openDiscover(): void { this.ui.destination = 'discover'; this.ui.dialog = null; void this.discovery.load(); }
+  openServer(serverId: string): void { this.ui.destination = 'server'; this.ui.serverSettingsOpen = false; this.ui.notifyMenuChannelId = ''; this.servers.dismissNotice(); this.servers.selectServer(serverId); }
+  openDiscover(): void { this.ui.destination = 'discover'; this.ui.serverSettingsOpen = false; this.ui.notifyMenuChannelId = ''; this.ui.dialog = null; void this.discovery.load(); }
   openDialog(dialog: ConversationDialogDestination): void {
     if (dialog === 'discover') this.openDiscover();
     else this.ui.dialog = dialog === 'channel' && this.canManage.value ? 'channel' : 'server';

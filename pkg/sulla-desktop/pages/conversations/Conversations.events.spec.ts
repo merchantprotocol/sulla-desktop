@@ -140,6 +140,23 @@ describe('Conversations page wiring (component events → controllers → IPC)',
     expect(wrapper.find('.srv-notify').exists()).toBe(true);
   });
 
+  it('does not open server settings on a new server when navigation wins the pending revoke race', async () => {
+    // risk: stale async intent; an acknowledgement for the old view must not open settings after a server switch
+    let acknowledge!: (value: boolean) => void;
+    const revoke = vi.fn(() => new Promise<boolean>(resolve => { acknowledge = resolve; }));
+    const replace = vi.fn(async () => true);
+    wrapper = mount(Conversations, { props: { tabId: 'tab-1', revokeBeforeSubview: revoke, replaceBeforeDecisionSurface: replace }, attachTo: document.body });
+    await openServer(wrapper, 'Open Community · Public');
+
+    await wrapper.get('[aria-label="Server settings"]').trigger('click');
+    await wrapper.get('[aria-label="Open Acme HQ · Organization"]').trigger('click');
+    acknowledge(true);
+    await flushPromises();
+
+    expect(wrapper.find('.srv-notify').exists()).toBe(false);
+    expect(replace).toHaveBeenCalledOnce();
+  });
+
   it('creates exactly one channel from the dialog\'s Create channel button, even on a double click', async () => {
     // risk: duplicate side effect; a double submit must not create two channels in Cloud
     wrapper = mount(Conversations, { props: { tabId: 'tab-1' }, attachTo: document.body });

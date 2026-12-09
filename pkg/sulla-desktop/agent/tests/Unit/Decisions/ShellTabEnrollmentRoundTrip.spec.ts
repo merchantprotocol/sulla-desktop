@@ -104,7 +104,7 @@ function mountModeProbe(store: ReturnType<typeof useBrowserTabs>, tabId: string,
     },
   });
   const components = {
-    secretary: component('secretary'), preferences: component('preferences'), paper: component('paper'), chat: component('chat'),
+    secretary: component('secretary'), preferences: component('preferences'), paper: component('paper'), chat: component('chat'), decide: component('decide'),
   };
   const root = document.body.appendChild(document.createElement('div'));
   const app = createApp({ setup: () => () => h(components[renderedMode.value as keyof typeof components], { key: renderedMode.value }) });
@@ -244,6 +244,41 @@ describe('shell-driven internal tab decision enrollment', () => {
     expect(probe.renderedMode.value).toBe(mode);
     expect(probe.mounted).toEqual([mode]);
     expect(order).toEqual(['main-revoked', `mount:${ mode }`]);
+    probe.stop();
+    probe.app.unmount();
+    probe.root.remove();
+    store.releaseTab(tab.id);
+  });
+
+  it.each(['chat', 'decide'] as const)('keeps the %s host on its decision surface while a non-decision transition has a deferred negative acknowledgement', async mode => {
+    // risk: a delayed or negative main acknowledgement must leave the existing decision host mounted and usable
+    const store = useBrowserTabs();
+    const tab = store.createTab('about:blank', { mode });
+    const owner = shellWindow();
+    const shellEvent = ipcEvent(owner.webContents);
+    const activate = state.handlers.get('internal-tab-view:activate')!;
+    activate(shellEvent, tab.id, 'main', bounds, { id: tab.id, mode, title: mode });
+    const manager = InternalTabViewManager.getInstance() as any;
+    const sender = manager.tabs.get(tab.id).view.webContents;
+    const pendingAcks: ((acknowledged: boolean) => void)[] = [];
+    const gate = new InternalTabDecisionModeGate(tab.id, () => new Promise(resolve => pendingAcks.push(resolve)), true);
+    const probe = mountModeProbe(store, tab.id, gate);
+    await nextTick();
+    probe.mounted.splice(0);
+
+    store.updateTab(tab.id, { mode: 'preferences', title: 'Preferences' });
+    await vi.waitFor(() => expect(pendingAcks).toHaveLength(1));
+    expect(probe.renderedMode.value).toBe(mode);
+    expect(probe.mounted).not.toContain('preferences');
+    expect(manager.isDecisionSurface(sender)).toBe(true);
+
+    pendingAcks[0]!(false);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await nextTick();
+    expect(probe.renderedMode.value).toBe(mode);
+    expect(probe.mounted).not.toContain('preferences');
+    expect(manager.isDecisionSurface(sender)).toBe(true);
+
     probe.stop();
     probe.app.unmount();
     probe.root.remove();
