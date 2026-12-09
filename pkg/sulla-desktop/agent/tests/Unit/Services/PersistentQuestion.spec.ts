@@ -99,8 +99,8 @@ describe('persistent questions', () => {
     if (timeout) clearTimeout(timeout);
 
     expect(finished).toBe(true);
-    expect(parentQuestionId).toBeTruthy();
     await child;
+    await vi.waitFor(() => expect(parentQuestionId).toBeTruthy());
     expect(f.decisions.insert).toHaveBeenCalledTimes(2);
   });
   it('keeps different questions and conversations separate and allows an intentionally fresh answered question', async() => {
@@ -120,6 +120,13 @@ describe('persistent questions', () => {
   });
   it('routes the answer through the durable delivery path even without a live waiter', async() => {
     const f = fixture(); const first = await f.service.requestQuestion(input);
+    f.late.handle.mockImplementation(async(record: any, response: any) => {
+      Object.assign(f.records[0], {
+        status: 'answered', attention: 'answered', answerDelivery: 'queued',
+        answers: response.answers, answeredBy: record.answeredBy,
+      });
+      return { settled: true, late: true, conversationId: record.conversationId };
+    });
     expect(await f.service.resolve({ id: first.record.id, conversationId: 'thread-a', action: 'answered', answers: [{ question: 'Which scope?', selected: ['A'] }] }, { kind: 'human' })).toMatchObject({ settled: true, late: true });
     expect(f.late.handle).toHaveBeenCalledOnce();
   });

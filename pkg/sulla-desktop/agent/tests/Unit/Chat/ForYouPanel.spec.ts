@@ -173,7 +173,7 @@ describe('For You decision behavior', () => {
   });
 
   it('lets the human answer an open task while an ancestor is notified', async() => {
-    f.records = [question('held-task', { status: 'pending', expiresAt: Date.now() + 60_000, route: { authority: 'any', holderIndex: 0, chain: [
+    f.records = [question('held-task', { status: 'pending', expiresAt: Date.now() + 60_000, route: { authority: 'any', holderIndex: 0, history: [], chain: [
       { threadId: 'agent-thread', channel: 'channel', agentId: 'worker', kind: 'agent' },
       { threadId: 'a', channel: 'sulla-desktop', agentId: 'human', kind: 'human' },
     ] } })];

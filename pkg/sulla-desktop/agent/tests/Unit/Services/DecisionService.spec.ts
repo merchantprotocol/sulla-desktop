@@ -339,7 +339,7 @@ describe('DecisionService', () => {
       .resolves.toMatchObject({ settled: true });
     expect(stored).toMatchObject({ status: 'approved', answeredBy: ancestor });
     expect(decisions.settleAs).toHaveBeenCalledTimes(1);
-    expect(decisions.settleAs.mock.calls[0]).toMatchObject([record.id, 0, ancestor, 'approved']);
+    expect(decisions.settleAs.mock.calls[0].slice(0, 4)).toEqual([record.id, 0, ancestor, 'approved']);
     await expect(service.resolveAs({ kind: 'agent', agentId: 'manager', threadId: 'manager-thread' }, {
       id: record.id, conversationId: record.conversationId, action: 'denied',
     })).resolves.toMatchObject({ settled: false });

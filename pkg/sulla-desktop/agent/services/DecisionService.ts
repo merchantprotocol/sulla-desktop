@@ -176,7 +176,6 @@ export class DecisionService {
       const relatedConversationIds = await this.pendingDecisions.ancestry(input.conversationId);
       if (signal?.aborted) throw new Error('Request cancelled');
       const now = Date.now();
-      const candidate = { ...input, kind: 'question' as const };
       const chain = await this.routeResolver.resolve(input.conversationId, input.channel);
       const route = chain.some(entry => entry.kind === 'agent')
         ? { authority: 'any' as const, chain, holderIndex: 0, holderSince: now, history: [] }
