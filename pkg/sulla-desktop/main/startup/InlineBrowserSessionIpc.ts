@@ -26,6 +26,7 @@ export interface InlineBrowserSessionWindowLookup {
 /** Chat-owned controls for inline agent browser sessions. No handler changes window or tab focus. */
 export class InlineBrowserSessionIpc implements MainProcessIpcStep {
   readonly name = 'inline-browser-sessions';
+  private readonly threadByChatHost = new WeakMap<Electron.WebContents, string>();
 
   constructor(
     private readonly sessions: InlineBrowserSessionServicePort = inlineBrowserSessionService,
@@ -45,9 +46,17 @@ export class InlineBrowserSessionIpc implements MainProcessIpcStep {
       if (!owner || owner.isDestroyed()) throw new Error('Inline browser session owner window is closed');
     };
 
-    ctx.ipc.handle(InlineBrowserChannels.list, async(_event: Electron.IpcMainInvokeEvent, rootThreadId: string) => {
+    ctx.ipc.handle(InlineBrowserChannels.list, async(event: Electron.IpcMainInvokeEvent, rootThreadId: string) => {
       if (typeof rootThreadId !== 'string' || !rootThreadId.trim()) return [];
-      return this.sessions.listForThread(rootThreadId.trim());
+      const threadId = rootThreadId.trim();
+      const chatHost = this.hosts.chatTabHosts().find(host => host.contents === event.sender && !host.contents.isDestroyed());
+      if (chatHost) {
+        // The transcript knows its live thread before the shell descriptor or history row
+        // necessarily does (notably for a new chat). Use that exact renderer registration
+        // instead of broadcasting a session update to every unindexed chat in the window.
+        this.threadByChatHost.set(chatHost.contents, threadId);
+      }
+      return this.sessions.listForThread(threadId);
     });
     ctx.ipc.handle(InlineBrowserChannels.takeControl, async(_event: Electron.IpcMainInvokeEvent, sessionId: string) => {
       assertSessionAvailable(sessionId);
@@ -76,9 +85,15 @@ export class InlineBrowserSessionIpc implements MainProcessIpcStep {
 
     const unsubscribe = this.sessions.onUpdated(snapshot => {
       const ownerId = this.sessions.ownerWindowId(snapshot.sessionId);
-      if (ownerId === null) return;
+      if (ownerId === null) {
+        console.debug(`[InlineBrowserSessionIpc] dropped session update without owner window session=${ snapshot.sessionId } root=${ snapshot.rootThreadId }`);
+        return;
+      }
       const owner = this.windows.fromId(ownerId);
-      if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) return;
+      if (!owner || owner.isDestroyed() || owner.webContents.isDestroyed()) {
+        console.debug(`[InlineBrowserSessionIpc] dropped session update for unavailable owner window=${ ownerId } session=${ snapshot.sessionId } root=${ snapshot.rootThreadId }`);
+        return;
+      }
       owner.webContents.send(InlineBrowserChannels.sessionUpdated, snapshot);
       void this.broadcastToChatHosts(snapshot, ownerId);
     });
@@ -87,13 +102,29 @@ export class InlineBrowserSessionIpc implements MainProcessIpcStep {
 
   private async broadcastToChatHosts(snapshot: InlineBrowserSessionSnapshot, ownerWindowId: number): Promise<void> {
     for (const host of this.hosts.chatTabHosts()) {
-      if (host.contents.isDestroyed() || this.senderWindow(host.contents)?.id !== ownerWindowId) continue;
-      if (await this.rootThreadIdForHost(host) !== snapshot.rootThreadId || host.contents.isDestroyed()) continue;
+      if (host.contents.isDestroyed()) continue;
+      const hostOwner = this.senderWindow(host.contents);
+      if (hostOwner?.id !== ownerWindowId) {
+        console.debug(`[InlineBrowserSessionIpc] skipped host outside owner window session=${ snapshot.sessionId } root=${ snapshot.rootThreadId } tab=${ host.tabId } hostWindow=${ hostOwner?.id ?? 'unknown' } ownerWindow=${ ownerWindowId }`);
+        continue;
+      }
+      const hostThreadId = await this.rootThreadIdForHost(host);
+      if (!hostThreadId) {
+        console.debug(`[InlineBrowserSessionIpc] dropped session update for unindexed chat host session=${ snapshot.sessionId } root=${ snapshot.rootThreadId } tab=${ host.tabId }`);
+        continue;
+      }
+      if (hostThreadId !== snapshot.rootThreadId) {
+        console.debug(`[InlineBrowserSessionIpc] dropped session update for thread mismatch session=${ snapshot.sessionId } root=${ snapshot.rootThreadId } tab=${ host.tabId } hostThread=${ hostThreadId }`);
+        continue;
+      }
+      if (host.contents.isDestroyed()) continue;
       host.contents.send(InlineBrowserChannels.sessionUpdated, snapshot);
     }
   }
 
-  private async rootThreadIdForHost(host: { tabId: string; descriptor: unknown }): Promise<string> {
+  private async rootThreadIdForHost(host: { tabId: string; contents: Electron.WebContents; descriptor: unknown }): Promise<string> {
+    const registeredThreadId = this.threadByChatHost.get(host.contents);
+    if (registeredThreadId) return registeredThreadId;
     if (host.descriptor && typeof host.descriptor === 'object') {
       const threadId = (host.descriptor as { agentChat?: { threadId?: unknown } }).agentChat?.threadId;
       if (typeof threadId === 'string' && threadId.trim()) return threadId.trim();
