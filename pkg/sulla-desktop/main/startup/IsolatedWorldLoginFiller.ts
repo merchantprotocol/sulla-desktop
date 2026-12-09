@@ -4,10 +4,16 @@
 
 import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 import type { WebsiteLoginSiteParts } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import { WebsiteLoginDomFill } from './WebsiteLoginDomFill';
 import type { WebsiteLoginFillCredentials } from './MainProcessFillKey';
 
 /** Outcome codes only; the renderer never returns field values. */
 export type IsolatedWorldFillOutcome = 'filled' | 'origin_changed' | 'no_form' | 'failed';
+
+export interface IsolatedWorldLoginFillResult {
+  status: IsolatedWorldFillOutcome;
+  fields: { username: boolean; password: boolean };
+}
 
 /** The subset of Electron.WebContents the filler needs. */
 export interface IsolatedWorldFillTarget {
@@ -43,22 +49,63 @@ export class IsolatedWorldLoginFiller {
     credentials: WebsiteLoginFillCredentials,
     humanItem = false,
   ): Promise<IsolatedWorldFillOutcome> {
-    if (!this.frameStillMatches(target, savedSite, humanItem)) return 'origin_changed';
+    return (await this.fillFields(target, savedSite, credentials, humanItem)).status;
+  }
 
-    let code = this.buildScript(savedSite, credentials, humanItem);
+  async fillFields(
+    target: IsolatedWorldFillTarget,
+    savedSite: WebsiteLoginSiteParts,
+    credentials: WebsiteLoginFillCredentials,
+    _humanItem = false,
+    deadline = Number.POSITIVE_INFINITY,
+    attemptKey = '',
+  ): Promise<IsolatedWorldLoginFillResult> {
+    const empty = { status: 'failed' as IsolatedWorldFillOutcome, fields: { username: false, password: false } };
+    if (!this.frameStillMatches(target, savedSite)) return { ...empty, status: 'origin_changed' };
+
+    let code = this.buildScript(savedSite, credentials, deadline, attemptKey);
     try {
       const outcome = await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code }], false);
-      return outcome === 'filled' || outcome === 'origin_changed' || outcome === 'no_form' ? outcome : 'failed';
+      if (outcome === 'filled') return { status: 'filled', fields: { username: true, password: true } };
+      if (outcome === 'origin_changed' || outcome === 'no_form') return { status: outcome, fields: { username: false, password: false } };
+      if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) return empty;
+      const value = outcome as Record<string, unknown>;
+      const rawFields = value.fields && typeof value.fields === 'object' && !Array.isArray(value.fields)
+        ? value.fields as Record<string, unknown>
+        : {};
+      const status = value.status === 'filled' || value.status === 'origin_changed' || value.status === 'no_form'
+        ? value.status
+        : 'failed';
+      return {
+        status,
+        fields: { username: rawFields.username === true, password: rawFields.password === true },
+      };
     } catch {
       // The script source holds the credential; never log or rethrow the error.
-      return 'failed';
+      return empty;
     } finally {
       code = '';
     }
   }
 
+  async submit(target: IsolatedWorldFillTarget, attemptKey: string, deadline = Number.POSITIVE_INFINITY): Promise<unknown> {
+    try {
+      return await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code: WebsiteLoginDomFill.submitSource(attemptKey, deadline) }], false);
+    } catch {
+      return false;
+    }
+  }
+
+  async clearAttempt(target: IsolatedWorldFillTarget, attemptKey: string): Promise<void> {
+    try {
+      await target.executeJavaScriptInIsolatedWorld(this.worldId, [{ code: WebsiteLoginDomFill.clearAttemptSource(attemptKey) }], false);
+    } catch {
+      // A document may navigate while its autofill attempt is being cleaned up.
+    }
+  }
+
   /** Both the committed URL and the main frame's security origin must match the saved site. */
-  private frameStillMatches(target: IsolatedWorldFillTarget, savedSite: WebsiteLoginSiteParts, humanItem: boolean): boolean {
+  private frameStillMatches(target: IsolatedWorldFillTarget, savedSite: WebsiteLoginSiteParts): boolean {
     try {
       const url = target.getURL();
       const frameOrigin = target.mainFrame?.origin;
@@ -66,8 +113,8 @@ export class IsolatedWorldLoginFiller {
       // This filler is only for plain-http pages; a page that went https uses the page-key path.
       return typeof frameOrigin === 'string' &&
         new URL(url).protocol === 'http:' &&
-        (humanItem ? this.websiteLoginMetadata.matchesHumanLoginSite(saved, url) : this.websiteLoginMetadata.matchesSite(saved, url)) &&
-        (humanItem ? this.websiteLoginMetadata.matchesHumanLoginSite(saved, frameOrigin) : this.websiteLoginMetadata.matchesSite(saved, frameOrigin));
+        this.websiteLoginMetadata.concreteOriginFrom(url) === saved &&
+        this.websiteLoginMetadata.concreteOriginFrom(frameOrigin) === saved;
     } catch {
       return false;
     }
@@ -78,7 +125,7 @@ export class IsolatedWorldLoginFiller {
    * window.sullaBridge (the page world can replace it while context isolation is off).
    * Field detection mirrors GuestBridgePreload.detectLoginForm.
    */
-  private buildScript(savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials, humanItem: boolean): string {
+  private buildScript(savedSite: WebsiteLoginSiteParts, credentials: WebsiteLoginFillCredentials, deadline: number, attemptKey: string): string {
     const matchesSiteSource = this.websiteLoginMetadata.browserMatcherSource();
     const payload = JSON.stringify({ username: credentials.username, password: credentials.password });
     return `
@@ -86,56 +133,17 @@ export class IsolatedWorldLoginFiller {
         var matchesSite = ${ matchesSiteSource };
         var savedSite = ${ JSON.stringify(savedSite) };
         var credentials = ${ payload };
+        var deadline = ${ deadline };
+        var result = { status: 'failed', fields: { username: false, password: false } };
         try {
           if (location.protocol !== 'http:' ||
-              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port }, ${ humanItem })) return 'origin_changed';
-          var isVisible = function(el) {
-            if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
-            var style = getComputedStyle(el);
-            return !style || (style.visibility !== 'hidden' && style.display !== 'none');
-          };
-          var inputsOfType = function(root, types) {
-            var all = root.querySelectorAll('input');
-            var found = [];
-            for (var i = 0; i < all.length; i++) {
-              var type = String(all[i].type || 'text').toLowerCase();
-              if (types.indexOf(type) !== -1 && isVisible(all[i])) found.push(all[i]);
-            }
-            return found;
-          };
-          var passwordField = null;
-          var usernameField = null;
-          var passwords = inputsOfType(document, ['password']);
-          for (var p = 0; p < passwords.length && !usernameField; p++) {
-            var candidate = passwords[p];
-            if (String(candidate.getAttribute('autocomplete') || '').toLowerCase().indexOf('cc-') === 0) continue;
-            var form = candidate.closest ? candidate.closest('form') : null;
-            var root = form || (candidate.parentElement && candidate.parentElement.parentElement) || document.body || document;
-            var users = inputsOfType(root, ['email', 'text', 'tel']);
-            for (var u = 0; u < users.length; u++) {
-              var hint = ((users[u].name || '') + ' ' + (users[u].id || '') + ' ' + (users[u].getAttribute('autocomplete') || '') + ' ' + (users[u].placeholder || '')).toLowerCase();
-              if (/user|email|login|account|phone|ident/.test(hint)) { usernameField = users[u]; break; }
-            }
-            if (!usernameField) {
-              var plain = inputsOfType(root, ['email', 'text']);
-              usernameField = plain.length ? plain[0] : null;
-            }
-            if (usernameField) passwordField = candidate;
+              !matchesSite(savedSite, { protocol: location.protocol, hostname: location.hostname, port: location.port })) {
+            result.status = 'origin_changed';
+            return result;
           }
-          if (!passwordField || !usernameField) return 'no_form';
-          var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-          var write = function(el, value) {
-            setter.call(el, value);
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-          };
-          usernameField.setAttribute('data-sulla-credential-field', '1');
-          passwordField.setAttribute('data-sulla-credential-field', '1');
-          write(usernameField, credentials.username);
-          write(passwordField, credentials.password);
-          return 'filled';
+          ${ WebsiteLoginDomFill.source(attemptKey) }
         } catch (error) {
-          return 'failed';
+          return result;
         } finally {
           credentials.username = '';
           credentials.password = '';

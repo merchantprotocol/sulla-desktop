@@ -70,7 +70,7 @@ export class WebsiteAccountVisibility {
     const name = value('account_label');
     const site = fullAccess ? websiteUrl : origin;
     const id = this.humanAccountId(account);
-    return `${ name ?? 'Saved login' }${ site ? `: ${ site }` : '' }${ id ? ` (account_id: "${ id }")` : '' }`;
+    return `${ name ?? account.account_id }${ site ? `: ${ site }` : '' }${ id ? ` (account_id: "${ id }")` : '' }`;
   }
 
 }

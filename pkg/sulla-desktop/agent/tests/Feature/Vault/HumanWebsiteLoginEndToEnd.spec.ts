@@ -310,6 +310,7 @@ function consoleLinkedLogin(accountId: string, agentPolicy: LoginPolicy, siteUrl
 class SyntheticTabViewManager {
   readonly scripts: string[] = [];
   readonly isolatedScripts: string[] = [];
+  submissions = 0;
   continueClicked = false;
   private readonly usernameInput: HTMLInputElement;
   private readonly passwordInput: HTMLInputElement;
@@ -323,6 +324,8 @@ class SyntheticTabViewManager {
       <input id="password" name="password" type="password">
       <button type="button">Continue</button>
     </form></body></html>`);
+    const form = document.querySelector('form')!;
+    Object.assign(form, { requestSubmit: () => { this.submissions++; } });
     this.usernameInput = document.querySelector<HTMLInputElement>('#username')!;
     this.passwordInput = document.querySelector<HTMLInputElement>('#password')!;
     for (const element of document.querySelectorAll('input, button')) {
@@ -383,6 +386,11 @@ class SyntheticTabViewManager {
         if (!context) {
           const world = {
             document, location, HTMLInputElement: window.HTMLInputElement, Event: window.Event,
+            crypto: location.protocol === 'https:' ? webcrypto : {},
+            atob: globalThis.atob,
+            TextEncoder: globalThis.TextEncoder,
+            TextDecoder: globalThis.TextDecoder,
+            URL,
             getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
           };
           context = createContext(Object.assign(world, { window: world }));
@@ -606,8 +614,9 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(fill.result).toMatchObject({ filled: true, accountName: itemName, origin: SITE_ORIGIN });
     expect(fill.responseString).not.toContain(HUMAN_PASSWORD);
     expect(fill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
-    expect(fill.tabs.scripts.length).toBeGreaterThanOrEqual(2);
-    expect(fill.tabs.isolatedScripts).toHaveLength(0);
+    expect(fill.tabs.submissions).toBe(1);
+    expect(fill.tabs.scripts).toHaveLength(0);
+    expect(fill.tabs.isolatedScripts).toHaveLength(3);
 
     // The item setting permits autofill. A fill does not put a second lockdown around the tab.
     const assetId = `synthetic-tab-${ assetSequence }`;
@@ -658,6 +667,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(importedFill.result).toMatchObject({ filled: true, origin: SITE_ORIGIN });
     expect(importedFill.responseString).not.toContain(HUMAN_PASSWORD);
     expect(importedFill.tabs.filledFields).toEqual({ username: HUMAN_USERNAME, password: HUMAN_PASSWORD });
+    expect(importedFill.tabs.submissions).toBe(1);
   });
 
   it('returns full credential values for a Full access Login without requiring include_secrets or verified context', async() => {

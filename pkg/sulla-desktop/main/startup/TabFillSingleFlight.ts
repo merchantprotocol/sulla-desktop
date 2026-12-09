@@ -48,7 +48,7 @@ export class TabFillSingleFlight<T> {
     return TabFillSingleFlight.processInstance as TabFillSingleFlight<R>;
   }
 
-  async run(tabId: string, requestKey: string, work: (signal: AbortSignal) => Promise<T>): Promise<SingleFlightOutcome<T>> {
+  async run(tabId: string, requestKey: string, work: (signal: AbortSignal, expiresAt: number) => Promise<T>): Promise<SingleFlightOutcome<T>> {
     const running = this.inFlight.get(tabId);
     if (running) {
       if (running.requestKey !== requestKey) return { busy: true };
@@ -57,6 +57,7 @@ export class TabFillSingleFlight<T> {
     }
 
     const abort = new AbortController();
+    const expiresAt = Date.now() + this.deadlineMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<SettledFill<T>>((resolve) => {
       timer = setTimeout(() => {
@@ -65,7 +66,7 @@ export class TabFillSingleFlight<T> {
       }, this.deadlineMs);
     });
     const finished = Promise.resolve()
-      .then(() => work(abort.signal))
+      .then(() => work(abort.signal, expiresAt))
       .then(result => ({ timedOut: false as const, result }));
     const entry: InFlightFill<T> = { requestKey, settled: Promise.race([finished, deadline]) };
     this.inFlight.set(tabId, entry);
