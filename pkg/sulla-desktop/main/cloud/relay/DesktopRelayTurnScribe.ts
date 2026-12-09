@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DesktopRelayHistoryPorts, DesktopRelayLog, ScopedRelayBinding, ScopedRelayRunBinding } from './DesktopRelayPorts';
+import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 
 export type RelayTurnRole = 'user' | 'assistant' | 'tool';
 
@@ -25,6 +26,32 @@ export class DesktopRelayTurnScribe {
     await this.history.scribe({
       conversationId, role, content, ts: opts?.ts ?? new Date().toISOString(), id: opts?.id, ...(opts?.delivery ? { delivery: opts.delivery } : {}),
     });
+  }
+
+  /** The durable key carried by a mobile-originated graph input. */
+  inputProducerId(conversationId: string, clientRunId: string): string {
+    return `relay:${ conversationId }:${ clientRunId }`;
+  }
+
+  /** Read the producer envelope from a graph event without trusting untyped event data. */
+  readProducerIdentity(value: unknown): ProducerIdentity | undefined {
+    if (!value || typeof value !== 'object') return undefined;
+    const event = value as Record<string, unknown>;
+    const candidate = event.producerIdentity && typeof event.producerIdentity === 'object'
+      ? event.producerIdentity as Record<string, unknown>
+      : event;
+    if (candidate.producerKind !== 'assistant_reply'
+      || typeof candidate.runId !== 'string' || !candidate.runId
+      || typeof candidate.replyId !== 'string' || !candidate.replyId
+      || !Number.isSafeInteger(candidate.attempt) || (candidate.attempt as number) < 0
+      || typeof candidate.streamId !== 'string' || !candidate.streamId
+      || !Number.isSafeInteger(candidate.segment) || (candidate.segment as number) < 0) return undefined;
+    return candidate as unknown as ProducerIdentity;
+  }
+
+  /** Stable frame ID for a logical assistant segment, independent of attempt timestamps. */
+  deriveProducerId(conversationId: string, clientRunId: string, identity: ProducerIdentity): string {
+    return `relay-reply:${ encodeURIComponent(conversationId) }:${ encodeURIComponent(clientRunId) }:${ encodeURIComponent(identity.replyId) }:s${ identity.segment }`;
   }
 
   deriveId(conversationId: string, role: RelayTurnRole, content: string, ts: string): string {

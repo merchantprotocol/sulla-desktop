@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { DesktopRelayTerminalDelivery } from './DesktopRelayTerminalDelivery';
+import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 import { stripProtocolTags } from '@pkg/agent/utils/stripProtocolTags';
 import { logVoiceSpan } from '@pkg/agent/utils/voiceTurn';
 
@@ -49,6 +50,7 @@ export class DesktopRelayAgentBridge {
   private readonly lastCommittedIdByThread = new Map<string, string>();
   private readonly graphOutcome = new Map<string, string>();
   private readonly commitFailed = new Set<string>();
+  private readonly producerIdentityByThread = new Map<string, ProducerIdentity>();
   private readonly queues = new Map<string, Promise<void>>();
 
   constructor(
@@ -108,10 +110,12 @@ export class DesktopRelayAgentBridge {
    * the WS send; the id is derived here so mobile persists under this SAME id.
    * `spoken` marks a <speak> sentence mobile reads aloud on arrival.
    */
-  private async commitAssistantText(threadId: string, text: string, spoken = false): Promise<void> {
+  private async commitAssistantText(threadId: string, text: string, spoken = false, producerIdentity?: ProducerIdentity): Promise<void> {
     const ts = new Date().toISOString();
-    const id = this.scribe.deriveId(threadId, 'assistant', text, ts);
     const run = this.outbox.activeRun(threadId);
+    const id = run && producerIdentity
+      ? this.scribe.deriveProducerId(threadId, run, producerIdentity)
+      : this.scribe.deriveId(threadId, 'assistant', text, ts);
     const binding = run ? this.outbox.scopedBinding(threadId, run) : undefined;
     if (threadId.startsWith('remote_') && !binding) return;
     const delivery = binding && run && await this.cards.allowScopedHistory?.() === true ? { ...binding, run } : undefined;
@@ -120,6 +124,7 @@ export class DesktopRelayAgentBridge {
     this.finalTextByThread.set(threadId, text);
     this.streamedByThread.delete(threadId);
     this.lastCommittedIdByThread.set(threadId, id);
+    this.producerIdentityByThread.delete(threadId);
     this.outbox.sendChatFrame(threadId, { type: 'message', content: text, id, ...(spoken ? { spoken: true } : {}) });
   }
 
@@ -134,7 +139,8 @@ export class DesktopRelayAgentBridge {
     const threadId = typeof data.thread_id === 'string' ? data.thread_id : '';
     const text = typeof data.text === 'string' ? data.text.trim() : '';
     if (threadId && text) {
-      await this.commitAssistantText(threadId, text, true);
+      const identity = this.scribe.readProducerIdentity(data);
+      await this.commitAssistantText(threadId, text, true, identity);
       logVoiceSpan(data.voiceTurnId, 'desktop.speak_relayed', { size: text.length });
     }
   }
@@ -153,6 +159,8 @@ export class DesktopRelayAgentBridge {
     const data = (raw && typeof raw === 'object') ? (raw as any) : {};
     const kind = typeof data.kind === 'string' ? data.kind : '';
     const threadId = typeof data.thread_id === 'string' ? data.thread_id : '';
+    const producerIdentity = this.scribe.readProducerIdentity(data);
+    if (threadId && producerIdentity && (kind === 'streaming' || kind === 'streaming_complete')) this.producerIdentityByThread.set(threadId, producerIdentity);
     if (threadId && RICH_CARD_KINDS.includes(kind)) {
       if (threadId.startsWith('remote_')) return;
       await this.cards.registerMobileCard(threadId, kind, data);
@@ -169,7 +177,7 @@ export class DesktopRelayAgentBridge {
       // never send a `progress` for these, so without this only the run's
       // last segment ever reached mobile's thread.
       const segment = threadId ? this.streamedByThread.get(threadId) : undefined;
-      if (threadId && segment) await this.commitAssistantText(threadId, segment);
+      if (threadId && segment) await this.commitAssistantText(threadId, segment, false, producerIdentity ?? this.producerIdentityByThread.get(threadId));
       return;
     }
     const content = typeof data.content === 'string' ? data.content : '';
@@ -201,13 +209,8 @@ export class DesktopRelayAgentBridge {
       return;
     }
     if (kind === 'progress' || kind === '') {
-      // Authoritative text for this iteration, committed immediately. Skip it
-      // when the same text was already committed at its streaming_complete boundary.
-      if (stripped.trim() === this.finalTextByThread.get(threadId)?.trim()) {
-        this.streamedByThread.delete(threadId);
-        return;
-      }
-      await this.commitAssistantText(threadId, stripped);
+      // Identity, never text, determines whether two outputs are the same reply.
+      await this.commitAssistantText(threadId, stripped, false, producerIdentity);
     }
     // Any other kind (e.g. thinking_complete) — intentionally ignored.
   }
@@ -240,7 +243,7 @@ export class DesktopRelayAgentBridge {
       // store remains the only source for recovery.
       if (this.commitFailed.has(threadId)) throw new Error('relay_history_unavailable');
       const trailing = this.streamedByThread.get(threadId);
-      if (outcome !== 'stopped' && trailing) await this.commitAssistantText(threadId, trailing);
+      if (outcome !== 'stopped' && trailing) await this.commitAssistantText(threadId, trailing, false, this.producerIdentityByThread.get(threadId));
       const finalText = this.finalTextByThread.get(threadId) ?? '';
       const id = this.lastCommittedIdByThread.get(threadId);
       if (threadId.startsWith('remote_') && outcome !== 'unknown' && !statusCommitted) throw new Error('relay_history_unavailable');
@@ -258,6 +261,7 @@ export class DesktopRelayAgentBridge {
     this.finalTextByThread.delete(threadId);
     this.lastActivityByThread.delete(threadId);
     this.lastCommittedIdByThread.delete(threadId);
+    this.producerIdentityByThread.delete(threadId);
     this.graphOutcome.delete(threadId);
     this.commitFailed.delete(threadId);
     this.outbox.completeRun(threadId, terminal);
