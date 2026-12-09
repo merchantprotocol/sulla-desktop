@@ -10,6 +10,7 @@ vi.mock('@pkg/agent/services/DecisionService', () => ({ decisionService: { reque
 vi.mock('./GuestBridge', () => ({ GuestBridge: class {} }));
 
 import type { BrowserWindow, WebContents, WebContentsView } from 'electron';
+import { InlineSurfaceManager } from '@pkg/window/InlineSurfaceManager';
 import type { InlineBrowserSessionViewPort } from './InlineBrowserSessionService';
 import { InlineBrowserSessionService } from './InlineBrowserSessionService';
 import { TabCaller } from './TabCaller';
@@ -40,6 +41,7 @@ class InlineSessionHarness implements InlineBrowserSessionViewPort {
     const webContents = new EventEmitter() as any;
     webContents.url = url;
     webContents.title = 'Example';
+    webContents.isDestroyed = () => false;
     webContents.getURL = () => webContents.url;
     webContents.getTitle = () => webContents.title;
     const view = { webContents, setBounds: vi.fn() } as unknown as WebContentsView;
@@ -128,6 +130,43 @@ describe('InlineBrowserSessionService', () => {
     expect(views.rehomeView).toHaveBeenCalledWith(opened.snapshot.sessionId, movedWindow);
   });
 
+  it('re-homes through the real inline surface manager without re-entering owner resolution', async() => {
+    // risk: hiding a live surface during a window move recursively re-enters owner lookup and crashes main.
+    const oldOwner = Object.assign(new EventEmitter(), {
+      id: 27,
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      isDestroyed: () => false,
+    }) as unknown as BrowserWindow;
+    const movedWindow = Object.assign(new EventEmitter(), {
+      id: 88,
+      contentView: { addChildView: vi.fn(), removeChildView: vi.fn() },
+      isDestroyed: () => false,
+    }) as unknown as BrowserWindow;
+    views.currentOwner = oldOwner;
+    const opened = await service.openOrNavigate({ caller: caller(), assetId: 'surface-move', url: 'https://move.example.test/' });
+    const owners = new Map([[oldOwner.id, oldOwner], [movedWindow.id, movedWindow]]);
+    const surfaces = new InlineSurfaceManager(
+      service,
+      { onHumanInput: sessionId => service.onHumanInput(sessionId) },
+      { fromId: id => owners.get(id) ?? null },
+      () => false,
+    );
+    surfaces.setBounds(opened.snapshot.sessionId, { x: 10, y: 10, width: 300, height: 200 }, true);
+    views.rehomeView.mockImplementation((sessionId, owner) => {
+      const detached = surfaces.setBounds(sessionId, { x: 0, y: 0, width: 0, height: 0 }, false);
+      views.currentOwner = owner;
+      return detached;
+    });
+    views.currentOwner = movedWindow;
+
+    expect(service.ownerWindowId(opened.snapshot.sessionId)).toBe(movedWindow.id);
+    expect(views.rehomeView).toHaveBeenCalledTimes(1);
+    expect(surfaces.ownsView(views.getView(opened.snapshot.sessionId)!)).toBe(false);
+    expect(oldOwner.contentView.removeChildView).toHaveBeenCalledWith(views.getView(opened.snapshot.sessionId));
+
+    surfaces.closeAll();
+  });
+
   it('re-resolves a fallback-owned session after its root chat mounts later', async() => {
     // risk: a chat that appears after the agent opens a page remains stranded in the main-agent window.
     views.currentWindowAvailable = false;
@@ -177,16 +216,35 @@ describe('InlineBrowserSessionService', () => {
     const waiting = service.waitForAgent(opened.snapshot.sessionId);
     expect(service.close(opened.snapshot.sessionId, true)).toBe(true);
     await expect(waiting).resolves.toBe(false);
-    await expect(service.bridgeForCaller(caller(), 'closed')).resolves.toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
+    await expect(service.bridgeForCaller(caller(), 'closed')).resolves.toEqual({ error: 'The human closed the browser card.' });
     await expect(service.bridgeForCaller(caller())).resolves.toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
     expect(closedSnapshot).toMatchObject({ status: 'closed', lastAction: 'Closed by you' });
-    expect(service.snapshot(opened.snapshot.sessionId)).toBeNull();
+    expect(service.snapshot(opened.snapshot.sessionId)).toMatchObject({ status: 'closed', lastAction: 'Closed by you' });
+    expect(service.listForThread('root-chat')).toContainEqual(expect.objectContaining({ sessionId: opened.snapshot.sessionId, status: 'closed' }));
     expect(views.destroyView).toHaveBeenCalledWith(opened.snapshot.sessionId);
     await expect(service.closeForCaller(caller(), 'closed')).resolves.toEqual({ closed: false, response: 'Browser session "closed" not found.' });
 
     const reopened = await service.openOrNavigate({ caller: caller(), assetId: 'closed', url: 'https://example.test/' });
     expect(reopened.snapshot.sessionId).not.toBe(opened.snapshot.sessionId);
     expect(reopened.snapshot.status).toBe('loading');
+  });
+
+  it('tells an unparked caller once that its browser was closed while retaining the transcript row and allowing upsert', async() => {
+    // risk: an unparked agent reopens a human-closed card because it received only a missing-session error.
+    const opened = await service.openOrNavigate({ caller: caller(), assetId: 'closed-unparked', url: 'https://example.test/' });
+    expect(service.close(opened.snapshot.sessionId, 'human')).toBe(true);
+
+    await expect(service.bridgeForCaller(caller(), 'closed-unparked')).resolves.toEqual({ error: 'The human closed the browser card.' });
+    await expect(service.bridgeForCaller(caller(), 'closed-unparked')).resolves.toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
+    expect(service.listForThread('root-chat')).toContainEqual(expect.objectContaining({ sessionId: opened.snapshot.sessionId, status: 'closed' }));
+    await expect(service.listForCaller(caller())).resolves.toContainEqual(expect.objectContaining({
+      snapshot: expect.objectContaining({ sessionId: opened.snapshot.sessionId, status: 'closed' }),
+      assetId: 'closed-unparked',
+    }));
+
+    const reopened = await service.openOrNavigate({ caller: caller(), assetId: 'closed-unparked', url: 'https://example.test/new' });
+    expect(reopened.snapshot.sessionId).not.toBe(opened.snapshot.sessionId);
+    expect(service.findForCaller(caller(), 'closed-unparked')?.snapshot.sessionId).toBe(reopened.snapshot.sessionId);
   });
 
   it('creates a durable task question for needs-you and binds it to the chat thread', async() => {
