@@ -15,7 +15,7 @@ import { getWebSocketClientService } from '../../services/WebSocketClientService
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { postgresClient } from '../../database/PostgresClient';
 import {
-  CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES, CHAT_HEARTBEAT_MAX_DURATION_MS, normalizeChatHeartbeatConfig,
+  normalizeChatHeartbeatConfig,
 } from '@pkg/shared/chatHeartbeat';
 import type { AgentJob } from '../../tools/agents/jobRegistry';
 
@@ -139,13 +139,17 @@ export class ChatHeartbeatServiceProvider {
     const records: ChatHeartbeatRecord[] = [];
     const byThread = new Map<string, number>();
     const legacy = await this.jobHeartbeats.all();
+    // Older delegated records encoded the former automatic six-hour cutoff as a deadline.
+    const legacyAutoExpiryMs = 6 * 60 * 60_000;
+    const now = this.now();
     for (const row of legacy) byThread.set(row.threadId, (byThread.get(row.threadId) ?? 0) + 1);
     // Only a durable, unambiguous, exact task snapshot is trusted. Browser
     // caches have no authoritative history and cannot distinguish stale ON.
     for (const row of legacy) {
+      const legacyAutoExpiry = row.expiresAt === row.startedAt + legacyAutoExpiryMs;
       if (byThread.get(row.threadId) !== 1 || !Number.isFinite(row.startedAt)
-          || !Number.isFinite(row.expiresAt) || row.startedAt > this.now() || row.expiresAt <= this.now()
-          || row.expiresAt !== row.startedAt + CHAT_HEARTBEAT_MAX_DURATION_MS) continue;
+          || !Number.isFinite(row.expiresAt) || row.startedAt > now
+          || (row.expiresAt <= now && !legacyAutoExpiry)) continue;
       const job = await this.getJob(row.jobId).catch(error => {
         console.warn('[ChatHeartbeat] legacy task lookup failed:', error);
         return undefined;
@@ -154,11 +158,11 @@ export class ChatHeartbeatServiceProvider {
           || !this.isOpen(job.status) || !this.isNonterminalTask(job.tasks[row.taskIndex])) continue;
       const config = normalizeChatHeartbeatConfig({ ...row.config, setBy: row.setBy });
       if (config.intervalMinutes === null) continue;
-      const intervalMinutes = Math.max(config.intervalMinutes, CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES);
       records.push({
         ...config, threadId: row.threadId, channel: job.parentChannel || row.channel || 'sulla-desktop',
-        target: { jobId: row.jobId, taskIndex: row.taskIndex }, enabled: true, intervalMinutes,
-        startedAt: row.startedAt, expiresAt: row.expiresAt, nextAt: this.now() + intervalMinutes * 60_000,
+        target: { jobId: row.jobId, taskIndex: row.taskIndex }, enabled: true, intervalMinutes: config.intervalMinutes,
+        startedAt: row.startedAt, expiresAt: legacyAutoExpiry ? null : row.expiresAt,
+        nextAt: now + config.intervalMinutes * 60_000,
         pending: false, revision: 1, actor: row.setBy, changedAt: row.startedAt,
       });
     }

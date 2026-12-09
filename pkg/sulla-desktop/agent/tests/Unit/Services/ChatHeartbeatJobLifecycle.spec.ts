@@ -88,12 +88,12 @@ describe('delegated job heartbeat lifecycle', () => {
     // risk: sending a delegated heartbeat as a plain user turn or losing the exact target after restart.
     const { configure, records } = harness([job('tab-job', [task({ threadId: 'other' }), task({ threadId: 'tab-thread' })], { visibility: 'tab' })]);
     const status = await configure('tab-thread', { intervalMinutes: 1, message: 'Check in.', setBy: 'human' });
-    expect(status).toMatchObject({ enabled: true, intervalMinutes: 5, setBy: 'human', expiresAt: START + SIX_HOURS_MS });
+    expect(status).toMatchObject({ enabled: true, intervalMinutes: 1, setBy: 'human', expiresAt: null });
     expect(await records.all()).toEqual([expect.objectContaining({
-      threadId: 'tab-thread', target: { jobId: 'tab-job', taskIndex: 1 }, enabled: true, intervalMinutes: 5,
+      threadId: 'tab-thread', target: { jobId: 'tab-job', taskIndex: 1 }, enabled: true, intervalMinutes: 1,
     })]);
 
-    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    await vi.advanceTimersByTimeAsync(MINUTE);
     expect(network.wake).toHaveBeenCalledTimes(1);
     expect(network.wake.mock.calls[0]?.[1]).toBe('tab-thread');
     expect(network.wakeChat).not.toHaveBeenCalled();
@@ -104,8 +104,8 @@ describe('delegated job heartbeat lifecycle', () => {
     })]);
   });
 
-  it('rehydrates the exact canonical job target and original deadline on restart', async() => {
-    // risk: restart binds a task heartbeat as chat or silently resets its six-hour deadline.
+  it('rehydrates the exact job target and delivers one overdue beat on restart', async() => {
+    // risk: restart loses a due beat, bursts old intervals, or keeps the former six-hour cutoff.
     const jobs = [job('restarted-job', [task({ threadId: 'restarted-thread' })], { visibility: 'tab' })];
     const { configure, records } = harness(jobs);
     const initial = await configure('restarted-thread', { intervalMinutes: 2, message: 'Keep going.' });
@@ -113,9 +113,15 @@ describe('delegated job heartbeat lifecycle', () => {
     vi.setSystemTime(START + 2 * MINUTE);
 
     const { authority } = harness(jobs, new MemoryHeartbeatStore(), records);
-    expect(await authority.read('restarted-thread')).toEqual(initial);
+    expect(await authority.read('restarted-thread')).toMatchObject({
+      enabled: true, intervalMinutes: 2, startedAt: initial.startedAt, expiresAt: null,
+      nextAt: START + 2 * MINUTE,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(network.wake).toHaveBeenCalledTimes(1);
+    expect(await authority.read('restarted-thread')).toMatchObject({ nextAt: START + 4 * MINUTE });
     expect(await records.all()).toEqual([expect.objectContaining({
-      target: { jobId: 'restarted-job', taskIndex: 0 }, intervalMinutes: 5, startedAt: START, expiresAt: START + SIX_HOURS_MS,
+      target: { jobId: 'restarted-job', taskIndex: 0 }, intervalMinutes: 2, startedAt: START, expiresAt: null,
     })]);
   });
 
@@ -131,7 +137,7 @@ describe('delegated job heartbeat lifecycle', () => {
 
     const initial = await authority.read('raced-thread');
     await provider.rehydrateJobHeartbeats();
-    expect(initial).toMatchObject({ enabled: true, intervalMinutes: 10, expiresAt: record.expiresAt });
+    expect(initial).toMatchObject({ enabled: true, intervalMinutes: 10, expiresAt: null });
     expect(await authority.read('raced-thread')).toEqual(initial);
     expect(await records.all()).toHaveLength(1);
     expect(legacy.records).toEqual([record]);
@@ -197,7 +203,7 @@ describe('delegated job heartbeat lifecycle', () => {
     await provider.rehydrateJobHeartbeats();
     const claimed = await states.claimInterruptedJobs();
     expect(claimed.resumable.map(entry => entry.jobId)).toEqual(['resumed-job']);
-    expect(await authority.read('resumed-thread')).toMatchObject({ enabled: true, intervalMinutes: 15, startedAt, expiresAt });
+    expect(await authority.read('resumed-thread')).toMatchObject({ enabled: true, intervalMinutes: 15, startedAt, expiresAt: null });
     expect((await records.all())[0]?.target).toEqual({ jobId: 'resumed-job', taskIndex: 0 });
   });
 });
