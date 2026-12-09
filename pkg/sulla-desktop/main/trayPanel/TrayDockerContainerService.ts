@@ -25,6 +25,7 @@ type DockerCliClientReader = () => DockerCliClient | undefined | Promise<DockerC
 export class TrayDockerContainerService {
   private activeProcess: ReturnType<DockerCliClient['runClient']> | undefined;
   private killTimer: ReturnType<typeof setTimeout> | undefined;
+  private inFlightList: Promise<TrayDockerSnapshot> | undefined;
 
   constructor(
     private readonly getClient: DockerCliClientReader,
@@ -33,6 +34,18 @@ export class TrayDockerContainerService {
   ) {}
 
   async list(): Promise<TrayDockerSnapshot> {
+    if (this.inFlightList) return this.inFlightList;
+
+    const request = this.readSnapshot();
+    this.inFlightList = request;
+    try {
+      return await request;
+    } finally {
+      if (this.inFlightList === request) this.inFlightList = undefined;
+    }
+  }
+
+  private async readSnapshot(): Promise<TrayDockerSnapshot> {
     const state = this.readState(this.getBackendState());
     if (state !== 'running') return { state, containers: [] };
 

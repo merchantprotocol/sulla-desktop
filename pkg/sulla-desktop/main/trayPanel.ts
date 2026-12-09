@@ -431,10 +431,6 @@ function registerPanelIpc(readDataDiskHealth:DataDiskHealthReader, readDockerSta
   const menuController = new TrayMenuController({
     showMainWindow: () => { ensureAgentWindow(); },
     sendAgentCommand,
-    openCaptureStudio: async() => {
-      const { openCaptureStudio } = await import('@pkg/window');
-      openCaptureStudio();
-    },
     closePanel: () => panelWindow?.hide(),
   });
 
@@ -487,12 +483,7 @@ function registerPanelIpc(readDataDiskHealth:DataDiskHealthReader, readDockerSta
     panelWindow?.hide();
   });
 
-  ipcMain.on('tray-panel:open-capture-studio', async() => {
-    panelWindow?.hide();
-    const { openCaptureStudio } = await import('@pkg/window');
-
-    openCaptureStudio();
-  });
+  ipcMain.on('tray-panel:open-capture-studio', () => { void menuController.open({ type: 'capture-studio' }); });
 
   ipcMain.handle('tray-panel:files-status', (event) => { requireTrayRenderer(event); return getSullaFilesWatcher().status() });
   ipcMain.handle('tray-panel:data-disk-health', async(event) => {

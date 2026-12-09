@@ -12,7 +12,6 @@ export type TrayMenuAction =
 export interface TrayMenuControllerDependencies {
   showMainWindow(): void;
   sendAgentCommand(command: Record<string, unknown>): Promise<void>;
-  openCaptureStudio(): void | Promise<void>;
   closePanel(): void;
 }
 
@@ -37,13 +36,13 @@ export class TrayMenuController {
       if (action.type === 'open-sulla') {
         this.dependencies.showMainWindow();
       } else if (action.type === 'capture-studio') {
-        await this.dependencies.openCaptureStudio();
+        await this.dependencies.sendAgentCommand({ command: 'open-tab', mode: 'capture-studio' });
       } else if (action.type === 'bookmarks') {
         await this.dependencies.sendAgentCommand({ command: 'open-bookmarks' });
       } else if (action.type === 'secretary') {
         await this.dependencies.sendAgentCommand({ command: 'new-secretary-tab' });
       } else if (action.mode === 'capture-studio') {
-        await this.dependencies.openCaptureStudio();
+        await this.dependencies.sendAgentCommand({ command: 'open-tab', mode: 'capture-studio' });
       } else {
         await this.dependencies.sendAgentCommand({
           command: 'open-tab',

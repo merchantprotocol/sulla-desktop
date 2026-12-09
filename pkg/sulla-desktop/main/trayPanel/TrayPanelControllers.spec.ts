@@ -111,7 +111,7 @@ describe('tray Docker container polling', () => {
       queueMicrotask(() => {
         process.stdout.end(rows);
         process.stderr.end();
-        process.emit('close', 0, null);
+        setImmediate(() => process.emit('close', 0, null));
       });
       return process;
     });
@@ -127,6 +127,33 @@ describe('tray Docker container polling', () => {
     expect(runClient).toHaveBeenCalledWith(['ps', '-a', '--no-trunc', '--format={{json .}}'], 'stream');
   });
 
+  it('shares an in-flight listing instead of returning a false Docker error', async() => {
+    // risk: availability — a duplicate refresh must not flash a false Docker error or launch a second CLI process.
+    const process = new EventEmitter() as any;
+    process.stdout = new PassThrough();
+    process.stderr = new PassThrough();
+    process.kill = vi.fn();
+    const runClient = vi.fn(() => process);
+    const service = new TrayDockerContainerService(() => ({ runClient } as any), () => 'STARTED');
+
+    const first = service.list();
+    const second = service.list();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(runClient).toHaveBeenCalledTimes(1);
+
+    process.stdout.end(JSON.stringify({ Names: 'web', Image: 'nginx:1', State: 'running', Status: 'Up 10 minutes' }));
+    process.stderr.end();
+    await new Promise(resolve => setImmediate(() => {
+      process.emit('close', 0, null);
+      resolve(undefined);
+    }));
+    const results = await Promise.all([first, second]);
+    expect(results).toEqual([
+      { state: 'running', containers: [{ name: 'web', image: 'nginx:1', state: 'running', status: 'Up 10 minutes' }] },
+      { state: 'running', containers: [{ name: 'web', image: 'nginx:1', state: 'running', status: 'Up 10 minutes' }] },
+    ]);
+  });
+
   it('turns Docker CLI failures into a plain error state instead of exposing stderr', async() => {
     // risk: availability/privacy — transient Docker diagnostics should not be rendered as panel content.
     const process = new EventEmitter() as any;
@@ -136,7 +163,7 @@ describe('tray Docker container polling', () => {
     const runClient = vi.fn(() => {
       queueMicrotask(() => {
         process.stderr.end('cannot connect to Docker');
-        process.emit('close', 1, null);
+        setImmediate(() => process.emit('close', 1, null));
       });
       return process;
     });
@@ -153,7 +180,7 @@ describe('tray section actions', () => {
     const sendAgentCommand = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
     const closePanel = vi.fn();
     const controller = new TrayMenuController({
-      showMainWindow: vi.fn(), sendAgentCommand, openCaptureStudio: vi.fn(), closePanel,
+      showMainWindow: vi.fn(), sendAgentCommand, closePanel,
     });
 
     const first = controller.open({ type: 'section', mode: 'chat' });
@@ -177,5 +204,16 @@ describe('tray section actions', () => {
     expect(setOpen).toHaveBeenNthCalledWith(1, true);
     expect(setOpen).toHaveBeenNthCalledWith(2, true);
     expect(open).toBe(true);
+  });
+
+  it('routes Capture Studio through the existing AgentRouter open command', async() => {
+    // risk: navigation — tray activation should reuse the app's deduped Capture Studio tab.
+    const sendAgentCommand = vi.fn(async() => undefined);
+    const controller = new TrayMenuController({
+      showMainWindow: vi.fn(), sendAgentCommand, closePanel: vi.fn(),
+    });
+
+    await expect(controller.open({ type: 'capture-studio' })).resolves.toBe(true);
+    expect(sendAgentCommand).toHaveBeenCalledWith({ command: 'open-tab', mode: 'capture-studio' });
   });
 });
