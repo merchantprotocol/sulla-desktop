@@ -38,10 +38,22 @@
           @resend="resend"
         />
         <template v-else>
-          <template v-for="(entry, index) in transcriptEntries" :key="entry.id">
+          <template v-for="(entry, index) in renderedEntries" :key="entry.id">
             <div
+              v-if="entry.kind === 'browser'"
               :ref="el => jumper.register(entry.id, el)"
-              v-if="!replyCitations.attached.has(entry.id)"
+              class="report-entry browser-report-entry"
+            >
+              <AgentBrowserCard
+                :session="entry.session"
+                :expanded="entry.expanded"
+                :store="browserSessions"
+                @toggle="browserExpansion.toggle(entry.session.sessionId)"
+              />
+            </div>
+            <div
+              v-else-if="!replyCitations.attached.has(entry.id)"
+              :ref="el => jumper.register(entry.id, el)"
               class="report-entry"
             >
               <span
@@ -52,7 +64,7 @@
               <MessageRouter
                 v-if="entry.kind === 'card'"
                 :msg="entry.message"
-                :streaming-paragraph-break="reporting.isStreamingContinuation(transcriptEntries, index)"
+                :streaming-paragraph-break="reporting.isStreamingContinuation(transcriptEntries, transcriptEntries.findIndex(candidate => candidate.id === entry.id))"
               >
                 <template v-if="replyCitations.byReply.has(entry.id)" #sources>
                   <div
@@ -97,6 +109,7 @@
       standard
       @jump="scrollToBottom"
     />
+    <ChatActionToast :controller="actionToasts" />
   </div>
 </template>
 
@@ -104,6 +117,8 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
+import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
+import ChatActionToast from '../ChatActionToast.vue';
 import MessageRouter from './MessageRouter.vue';
 import DetailedTimeline from './DetailedTimeline.vue';
 import CitationRow from '../citation/CitationRow.vue';
@@ -130,9 +145,22 @@ import type { UserMessage } from '../../models/Message';
 import { TypingIndicatorState } from './TypingIndicatorState';
 import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
+import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from '../../services/browser/ChatActionToastController';
+import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
+import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from '../../services/browser/InlineBrowserTranscriptProjection';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
+const browserSessions = createInlineBrowserSessionStore();
+const browserExpansion = new InlineBrowserCardExpansionState();
+const browserProjection = new InlineBrowserTranscriptProjection();
+const actionToasts = new ChatActionToastController();
+provide(CHAT_ACTION_TOAST_KEY, actionToasts);
+provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
+const rootThreadId = computed(() => controller.thread.value.backendThreadId ?? controller.thread.value.id);
+const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadId.value));
+watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
+watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
 const reporting = new TranscriptReporting();
 const decisions = ChatDecisions.useChatDecisions();
@@ -162,6 +190,12 @@ const transcriptEntries = computed(() => reporting.standardEntries(
   item => !!resultActivity(item).decision,
   transcriptDecisionRecords.value,
   controller.isRunning.value,
+));
+const renderedEntries = computed(() => browserProjection.project(
+  transcriptEntries.value,
+  chatBrowserSessions.value,
+  rootThreadId.value,
+  browserExpansion,
 ));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
@@ -222,7 +256,13 @@ async function loadOlderOnScroll(): Promise<void> {
   } finally { if (epoch === pageEpoch) loadingOlder = false; }
 }
 onMounted(() => { window.addEventListener('chat:jump-to-message', onJump); scroller.value?.addEventListener('scroll', loadOlderOnScroll, { passive: true }); });
-onBeforeUnmount(() => { pageEpoch++; window.removeEventListener('chat:jump-to-message', onJump); scroller.value?.removeEventListener('scroll', loadOlderOnScroll); });
+onBeforeUnmount(() => {
+  pageEpoch++;
+  window.removeEventListener('chat:jump-to-message', onJump);
+  scroller.value?.removeEventListener('scroll', loadOlderOnScroll);
+  browserSessions.dispose();
+  actionToasts.dispose();
+});
 
 // Sent but nothing back yet: show a live "working" row instead of nothing.
 const waiting = computed(() => waitingOn(controller.messages.value, controller.isRunning.value));
