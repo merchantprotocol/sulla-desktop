@@ -228,7 +228,7 @@ export class SullaUseCaseFiles {
     }
   }
 
-/** Exactly-once migration of old DB definitions. Published Files packages remain authoritative. */
+  /** Legacy migration only; marker-pending scans project Files packages and never call this. */
   private async initialExport(collectionId:string, existing:FilesRow[]):Promise<void> {
     const state = await postgresClient.queryOne('SELECT initial_export_completed_at FROM use_case_files_state WHERE singleton=TRUE');
     if (state?.initial_export_completed_at) return;
@@ -570,11 +570,9 @@ export class SullaUseCaseFiles {
         }
       }
       try {
-        const wasAlreadyProjected = this.projectedRuntimePackages.get(key) === versionKey;
         const didProject = await this.activate(group.type, group.slug, group.rows, undefined,
           renamed ? { ...renamed, checkedRootId: anchor.id } : undefined);
         if (didProject) activated++;
-        else if (!wasAlreadyProjected) this.notifier?.announce({ type: group.type === 'agents' ? 'agent' : 'skill', slug: runtimeSlug, change: 'published' });
         reconciled = true;
         projectedThisScan.set(key, versionKey);
       } catch (error) {
@@ -599,15 +597,21 @@ export class SullaUseCaseFiles {
     try {
       const area = (await this.areas()).find(item => item.systemArea === OWNER_HOME_AREA); if (!area) throw new Error('Files reported no owner home area for Use Cases');
       const state = await postgresClient.queryOne('SELECT initial_export_completed_at FROM use_case_files_state WHERE singleton=TRUE');
-      let rows = await this.list(area.id);
-      let runtime = await this.projectPublishedRuntimePackages(rows, await this.settlePendingRegistrations());
+      const rows = await this.list(area.id);
       if (!state?.initial_export_completed_at) {
-        // Runtime projection is Files → Postgres and runs first. The legacy Postgres → Files
-        // migration skips whole packages that already contain a published Files version.
-        await this.initialExport(area.id, rows);
-        rows = await this.list(area.id);
-        runtime = await this.projectPublishedRuntimePackages(rows, await this.settlePendingRegistrations());
+        // Pending mode is projection-only: do not run the legacy export or completed-path cleanup.
+        const signature = `pending|${ rows.filter(row => !row.deleted_at && (row.path.startsWith(`${ ROOT }/agents/`) || row.path.startsWith(`${ ROOT }/skills/`)) && activePublishedVersion(row))
+          .map(row => `${ row.id }:${ activePublishedVersion(row) }:${ row.path }`).sort().join('|') }`;
+        if (signature === this.lastSignature) {
+          await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
+          return;
+        }
+        await this.projectPublishedRuntimePackages(rows);
+        await postgresClient.query('UPDATE use_case_files_state SET last_scan_at=NOW(),last_error=NULL WHERE singleton=TRUE');
+        this.lastSignature = signature;
+        return;
       }
+      const runtime = await this.projectPublishedRuntimePackages(rows, await this.settlePendingRegistrations());
       const relevant = rows.filter(row => !(row.deleted_at && row.path.startsWith(`${ ROOT }/agents/`)) && row.path.startsWith(`${ ROOT }/`) && !row.path.startsWith(`${ ROOT }/_legacy-import/`));
       const signature = `completed|${ relevant.map(row => `${ row.id }:${ activePublishedVersion(row) ?? '-' }:${ row.path }`).sort().join('|') }`;
       if (signature === this.lastSignature) {
