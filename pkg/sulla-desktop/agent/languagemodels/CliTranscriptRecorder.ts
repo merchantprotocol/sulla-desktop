@@ -22,7 +22,7 @@ export interface CliTranscriptLogger {
   log(conversationId: string, event: ConversationEvent): unknown;
 }
 
-/** Appends lossless CLI turn records off the provider's stdout/stderr callback path. */
+/** Records lossless CLI turn snapshots using the logger's existing synchronous JSONL append. */
 export class CliTranscriptRecorder {
   private sequence = 0;
   private cliSessionId?: string;
@@ -79,8 +79,8 @@ export class CliTranscriptRecorder {
       event,
     };
 
-    // SullaLogger.log performs a synchronous append. Deferring it to a FIFO
-    // microtask keeps CLI event dispatch/parsing independent of disk latency.
+    // SullaLogger.log still appends synchronously; this only defers the append
+    // until the current callback stack returns and does not hide disk latency.
     queueMicrotask(() => {
       try {
         const result = this.logger.log(this.conversationId, entry);

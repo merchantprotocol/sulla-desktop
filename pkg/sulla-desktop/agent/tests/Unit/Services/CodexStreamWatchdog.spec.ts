@@ -307,7 +307,7 @@ describe('Codex quiet stream watchdog', () => {
     const logger = new FixtureTranscriptLogger();
     const run = await launch('container', new RecordingEvidenceWriter(), logger);
     emit(run, { id: 'session', msg: { type: 'session_configured', session_id: 'legacy-codex-thread' } });
-    emit(run, { id: 'delta', msg: { type: 'agent_message_delta', delta: 'ignored incremental text' } });
+    emit(run, { id: 'delta', msg: { type: 'agent_message_delta', delta: 'legacy final reply' } });
     emit(run, { id: 'message', msg: { type: 'agent_message', message: 'legacy final reply' } });
     emit(run, { id: 'complete', msg: { type: 'task_complete', last_agent_message: 'legacy final reply' } });
     run.proc.exitCode = 0;
