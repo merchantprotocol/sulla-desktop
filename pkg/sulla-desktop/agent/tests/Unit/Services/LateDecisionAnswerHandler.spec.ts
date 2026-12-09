@@ -14,7 +14,10 @@ const response = { id: record.id, conversationId: record.conversationId, action:
 function fixture() {
   const decisions = { queueLateAnswer: vi.fn().mockResolvedValue({ ...record, status: 'answered', attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers }), findById: vi.fn(), taskForThread: vi.fn(),
     markQuestionAnswerUnavailable: vi.fn(), markQuestionAnswerDelivered: vi.fn().mockResolvedValue(true), markJobAnswerDelivered: vi.fn().mockResolvedValue(true) };
-  const send = vi.fn().mockResolvedValue(true); const conversations = { find: vi.fn().mockResolvedValue({ id: 'thread-1' }) };
+  const send = vi.fn().mockResolvedValue(true); const conversations = { find: vi.fn(async(record: DecisionRecord) => {
+    const graph = Boolean(record.payload?.askerJobId);
+    return { id: record.conversationId, agentId: graph ? 'asking-channel' : null, type: graph ? 'graph' as const : 'chat' as const };
+  }) };
   return { decisions, send, conversations, handler: new LateDecisionAnswerHandler(decisions, conversations, { send }) };
 }
 describe('durable late answers', () => {
@@ -22,7 +25,8 @@ describe('durable late answers', () => {
     // risk: user communication — the accepted choice must be durable, attributable and visible in the asking chat.
     const f = fixture(); await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true, late: true });
     expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(record, response.answers,
-      '[Decision answered by your human]\n\nPick a color\n\nColor?\nOptions:\n1. Blue\nAnswer: Blue', { retainOnly: false });
+      '[Decision answered by your human]\n\nPick a color\n\nColor?\nOptions:\n1. Blue\nAnswer: Blue',
+      { retainOnly: false, originHeaderId: 'thread-1', originAgentId: null });
     const event = f.send.mock.calls[0][1];
     expect(event).toMatchObject({ type: 'decision_answer_queued', id: 'decision-follow-up:question-1', data: { decisionId: 'question-1' } });
     expect(f.decisions.queueLateAnswer.mock.invocationCallOrder[0]).toBeLessThan(f.send.mock.invocationCallOrder[0]);
@@ -38,14 +42,16 @@ describe('durable late answers', () => {
     await f.handler.handle(freeTextRecord, freeTextResponse);
 
     expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(freeTextRecord, freeTextResponse.answers,
-      expect.stringContaining('What should I know?\nOptions: Free text\nAnswer: Keep the legacy route'), { retainOnly: false });
+      expect.stringContaining('What should I know?\nOptions: Free text\nAnswer: Keep the legacy route'),
+      { retainOnly: false, originHeaderId: 'thread-1', originAgentId: null });
     expect(f.decisions.queueLateAnswer.mock.calls[0][2]).toContain('Answer: Keep the legacy route');
   });
   it('uses a named decision envelope for an agent answering a chat asker', async() => {
     const f = fixture();
     const answered = { ...record, answeredBy: { kind: 'agent' as const, agentId: 'worker', label: 'Jonathon' } };
     await f.handler.handle(answered, response);
-    expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(answered, response.answers, '[Decision answered by agent Jonathon]\nPick a color\nColor?: Blue');
+    expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(answered, response.answers, '[Decision answered by agent Jonathon]\nPick a color\nColor?: Blue',
+      { originHeaderId: 'thread-1', originAgentId: null });
   });
   it('keeps a committed answer on the durable mailbox when immediate chat delivery fails', async() => {
     const f = fixture(); f.send.mockResolvedValueOnce(false);
@@ -54,9 +60,15 @@ describe('durable late answers', () => {
     expect(f.send.mock.calls.map(call => call[1].type)).toEqual(['decision_answer_queued']);
     expect(f.decisions.markQuestionAnswerDelivered).not.toHaveBeenCalled();
   });
-  it('re-wakes the same durable claim after a lost notification without replacing the saved answer', async() => {
-    const f = fixture(); f.decisions.queueLateAnswer.mockResolvedValue(undefined); f.decisions.findById.mockResolvedValue({ ...record, attention: 'answered', answerDelivery: 'queued', answeredBy: { kind: 'human' }, answers: response.answers });
+  it('does not emit a second wake when the same durable answer is retried', async() => {
+    const f = fixture();
+    const saved = { ...record, status: 'answered' as const, attention: 'answered' as const, answerDelivery: 'queued' as const,
+      answeredBy: { kind: 'human' as const }, answers: response.answers };
+    f.decisions.queueLateAnswer.mockResolvedValueOnce(saved).mockResolvedValueOnce(undefined);
+    f.decisions.findById.mockResolvedValue(saved);
     await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true });
+    await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true });
+    expect(f.decisions.queueLateAnswer).toHaveBeenCalledTimes(2);
     expect(f.send).toHaveBeenCalledExactlyOnceWith(record.channel, expect.objectContaining({ type: 'decision_answer_queued', data: { decisionId: record.id } }));
   });
   it('does not report a conflicting or dismissed request as answered', async() => {
@@ -119,11 +131,13 @@ describe('durable late answers', () => {
     };
     const jobMessages = { send: vi.fn(async() => true) };
     const sender = { send: vi.fn() };
-    const handler = new LateDecisionAnswerHandler(decisions as any, { find: vi.fn().mockResolvedValue({ id: 'thread-1' }) }, sender, jobMessages);
+    const handler = new LateDecisionAnswerHandler(decisions as any,
+      { find: vi.fn().mockResolvedValue({ id: 'thread-1', agentId: 'asking-channel', type: 'graph' as const }) }, sender, jobMessages);
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true, reason: expect.stringContaining('retained in the original chat') });
     expect(decisions.queueLateAnswer).toHaveBeenCalledOnce();
-    expect(decisions.queueLateAnswer).toHaveBeenCalledWith(delegated, response.answers, expect.any(String), { retainOnly: true });
+    expect(decisions.queueLateAnswer).toHaveBeenCalledWith(delegated, response.answers, expect.any(String),
+      { retainOnly: true, originHeaderId: 'thread-1', originAgentId: 'asking-channel' });
     expect(decisions.markQuestionAnswerUnavailable).not.toHaveBeenCalled();
     expect(jobMessages.send).not.toHaveBeenCalled();
     expect(sender.send).not.toHaveBeenCalled();
@@ -138,7 +152,8 @@ describe('durable late answers', () => {
     const handler = new LateDecisionAnswerHandler(f.decisions as any, f.conversations, { send: f.send });
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true });
-    expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(delegated, response.answers, expect.any(String), { retainOnly: false });
+    expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(delegated, response.answers, expect.any(String),
+      { retainOnly: false, originHeaderId: 'thread-1', originAgentId: 'asking-channel' });
     expect(f.send).toHaveBeenCalledWith('sulla-desktop', expect.objectContaining({ type: 'decision_answer_queued', data: { decisionId: record.id } }));
     expect(f.decisions.markQuestionAnswerDelivered).not.toHaveBeenCalled();
   });
@@ -148,10 +163,12 @@ describe('durable late answers', () => {
     const f = fixture();
     f.decisions.queueLateAnswer.mockResolvedValue({ ...delegated, status: 'answered', attention: 'answered', answerDelivery: 'queued', answers: response.answers });
     f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, jobStatus: 'completed', taskStatus: 'completed' }));
+    f.conversations.find.mockResolvedValue({ id: 'thread-1', agentId: null, type: 'chat' });
     const handler = new LateDecisionAnswerHandler(f.decisions as any, f.conversations, { send: f.send });
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({ settled: true });
-    expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(delegated, response.answers, expect.any(String), { retainOnly: false });
+    expect(f.decisions.queueLateAnswer).toHaveBeenCalledWith(delegated, response.answers, expect.any(String),
+      { retainOnly: false, originHeaderId: 'thread-1', originAgentId: null });
     expect(f.send).toHaveBeenCalledExactlyOnceWith(record.channel, expect.objectContaining({ type: 'decision_answer_queued' }));
   });
 });

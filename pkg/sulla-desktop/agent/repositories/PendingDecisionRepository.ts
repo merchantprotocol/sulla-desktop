@@ -331,7 +331,8 @@ export class PendingDecisionRepository {
   }
 
   /** The answer, exact-thread transcript entry, and durable inbox message commit together. */
-  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string, options: { retainOnly?: boolean } = {}): Promise<DecisionRecord | undefined> {
+  async queueLateAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
+    options: { retainOnly?: boolean; originHeaderId?: string; originAgentId?: string | null; note?: string } = {}): Promise<DecisionRecord | undefined> {
     return this.answerPersistence.queueLateAnswer(record, answers, body, options);
   }
 
