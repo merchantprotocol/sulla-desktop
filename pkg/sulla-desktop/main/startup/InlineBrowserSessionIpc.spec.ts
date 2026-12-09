@@ -29,16 +29,19 @@ const snapshot = (sessionId: string, rootThreadId: string): InlineBrowserSession
 });
 
 function harness() {
-  const owner = { id: 12, isDestroyed: () => false, webContents: { isDestroyed: () => false, send: vi.fn() } };
+  let ownerDestroyed = false;
+  const owner = { id: 12, isDestroyed: () => ownerDestroyed, webContents: { isDestroyed: () => false, send: vi.fn() } };
+  const otherWindow = { id: 13, isDestroyed: () => false, webContents: { isDestroyed: () => false, send: vi.fn() } };
   const shellSender = owner.webContents;
   const firstHost = { isDestroyed: () => false, send: vi.fn() };
   const secondHost = { isDestroyed: () => false, send: vi.fn() };
   const utilityHost = { isDestroyed: () => false, send: vi.fn() };
+  const unlistedSender = { isDestroyed: () => false, send: vi.fn() };
   const sessionsList = [snapshot('session-1', 'root-1'), snapshot('session-2', 'root-2')];
   let updated: ((value: InlineBrowserSessionSnapshot) => void) | undefined;
   const sessions = {
     snapshot: (sessionId: string) => sessionsList.find(item => item.sessionId === sessionId) ?? null,
-    ownerWindowId: () => owner.id,
+    ownerWindowId: (sessionId: string) => sessionsList.some(item => item.sessionId === sessionId) ? owner.id : null,
     listForThread: (threadId: string) => sessionsList.filter(item => item.rootThreadId === threadId),
     onUpdated: (listener: typeof updated) => { updated = listener; return vi.fn(); },
     takeControl: vi.fn(() => true), handBack: vi.fn(() => true), close: vi.fn(() => true),
@@ -52,37 +55,98 @@ function harness() {
   };
   const handlers = new Map<string, (...args: any[]) => unknown>();
   const context = { ipc: { handle: (channel: string, handler: (...args: any[]) => unknown) => handlers.set(channel, handler) } } as never;
-  const senderWindow = (sender: unknown) => [shellSender, firstHost, secondHost, utilityHost].includes(sender as never) ? owner as never : null;
-  const ipc = new InlineBrowserSessionIpc(sessions, hosts as never, { getByIds: async() => new Map() }, senderWindow, { fromId: () => owner as never });
+  const senderWindow = (sender: unknown) => {
+    if ([shellSender, firstHost, secondHost, utilityHost].includes(sender as never)) return owner as never;
+    if (sender === otherWindow.webContents) return otherWindow as never;
+    return null;
+  };
+  const windows = { fromId: (id: number) => id === owner.id ? owner as never : id === otherWindow.id ? otherWindow as never : null };
+  const ipc = new InlineBrowserSessionIpc(sessions, hosts as never, { getByIds: async() => new Map() }, senderWindow, windows);
 
-  return { owner, shellSender, firstHost, secondHost, utilityHost, sessions, sessionsList, handlers, context, ipc, getUpdated: () => updated };
+  return {
+    owner,
+    otherWindow,
+    shellSender,
+    firstHost,
+    secondHost,
+    utilityHost,
+    unlistedSender,
+    sessions,
+    sessionsList,
+    handlers,
+    context,
+    ipc,
+    destroyOwner: () => { ownerDestroyed = true; },
+    getUpdated: () => updated,
+  };
 }
 
 describe('InlineBrowserSessionIpc', () => {
-  it('limits chat-host list and control requests to the host thread while retaining shell window ownership', async() => { // risk: one chat tab reads or takes control of another chat's browser session
+  it('lets another window and chat control a session by id', async() => { // risk: session controls are needlessly unavailable outside the owner chat/window
     const state = harness();
     await state.ipc.register(state.context);
-    const list = state.handlers.get('inline-browser:list')!;
     const takeControl = state.handlers.get('inline-browser:take-control')!;
+    const handBack = state.handlers.get('inline-browser:hand-back')!;
+    const close = state.handlers.get('inline-browser:close')!;
+    const setPlacement = state.handlers.get('inline-browser:set-placement')!;
 
-    await expect(list({ sender: state.firstHost }, 'root-1')).resolves.toEqual([state.sessionsList[0]]);
-    await expect(list({ sender: state.firstHost }, 'root-2')).resolves.toEqual([]);
-    await expect(takeControl({ sender: state.firstHost }, 'session-2')).rejects.toThrow('not owned by this chat');
-    expect(state.sessions.takeControl).not.toHaveBeenCalled();
+    await expect(takeControl({ sender: state.otherWindow.webContents }, 'session-1')).resolves.toBe(true);
+    await expect(handBack({ sender: state.secondHost }, 'session-1')).resolves.toBe(true);
+    await expect(setPlacement({ sender: state.secondHost }, 'session-1', 'pane')).resolves.toBe(true);
+    await expect(close({ sender: state.otherWindow.webContents }, 'session-1')).resolves.toBe(true);
 
-    await expect(takeControl({ sender: state.shellSender }, 'session-2')).resolves.toBe(true);
-    expect(state.sessions.takeControl).toHaveBeenCalledWith('session-2');
+    expect(state.sessions.takeControl).toHaveBeenCalledWith('session-1');
+    expect(state.sessions.handBack).toHaveBeenCalledWith('session-1');
+    expect(state.sessions.setPlacement).toHaveBeenCalledWith('session-1', 'pane');
+    expect(state.sessions.close).toHaveBeenCalledWith('session-1', true);
   });
 
-  it('rejects non-chat tab hosts even when they share the owner window', async() => { // risk: a utility tab controls a browser owned by a different chat in the same window
+  it('lists a thread’s sessions for any caller and returns an empty list for an empty thread id', async() => { // risk: list results are hidden based on the caller window or chat
     const state = harness();
     await state.ipc.register(state.context);
     const list = state.handlers.get('inline-browser:list')!;
+
+    await expect(list({ sender: state.secondHost }, 'root-1')).resolves.toEqual([state.sessionsList[0]]);
+    await expect(list({ sender: state.unlistedSender }, 'root-2')).resolves.toEqual([state.sessionsList[1]]);
+    await expect(list({ sender: state.unlistedSender }, '   ')).resolves.toEqual([]);
+    await expect(list({ sender: state.unlistedSender }, 42 as unknown as string)).resolves.toEqual([]);
+  });
+
+  it('reports missing or closed sessions before running a control action', async() => {
+    const state = harness();
+    state.sessionsList.push({ ...snapshot('session-closed', 'root-closed'), status: 'closed' });
+    await state.ipc.register(state.context);
+    const takeControl = state.handlers.get('inline-browser:take-control')!;
+    const openInTab = state.handlers.get('inline-browser:open-in-tab')!;
+
+    await expect(takeControl({ sender: state.unlistedSender }, 'missing-session')).rejects.toThrow('Inline browser session not found');
+    await expect(takeControl({ sender: state.unlistedSender }, 'session-closed')).rejects.toThrow('Inline browser session is closed');
+    await expect(openInTab({ sender: state.unlistedSender }, 'session-closed')).rejects.toThrow('Inline browser session is closed');
+    expect(state.sessions.takeControl).not.toHaveBeenCalled();
+    expect(state.sessions.openInTab).not.toHaveBeenCalled();
+
+    state.sessions.openInTab = vi.fn(async() => null);
+    await expect(openInTab({ sender: state.unlistedSender }, 'session-1')).rejects.toThrow('Inline browser session is closed');
+    expect(state.sessions.openInTab).toHaveBeenCalledWith('session-1');
+  });
+
+  it('reports when the session owner window has been destroyed', async() => {
+    const state = harness();
+    state.destroyOwner();
+    await state.ipc.register(state.context);
     const takeControl = state.handlers.get('inline-browser:take-control')!;
 
-    await expect(list({ sender: state.utilityHost }, 'root-1')).resolves.toEqual([]);
-    await expect(takeControl({ sender: state.utilityHost }, 'session-1')).rejects.toThrow('Untrusted inline browser caller');
+    await expect(takeControl({ sender: state.unlistedSender }, 'session-1')).rejects.toThrow('Inline browser session owner window is closed');
     expect(state.sessions.takeControl).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid placement values without changing the session', async() => {
+    const state = harness();
+    await state.ipc.register(state.context);
+    const setPlacement = state.handlers.get('inline-browser:set-placement')!;
+
+    await expect(setPlacement({ sender: state.unlistedSender }, 'session-1', 'sidecar')).rejects.toThrow('Invalid inline browser placement');
+    expect(state.sessions.setPlacement).not.toHaveBeenCalled();
   });
 
   it('broadcasts a session update to its owning shell and only the matching chat tab host', async() => { // risk: default per-tab-process chat never receives live session changes or another chat's state
