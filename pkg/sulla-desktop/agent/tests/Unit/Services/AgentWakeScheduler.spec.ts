@@ -36,6 +36,55 @@ describe('AgentWakeScheduler', () => {
     await scheduler.start(); await vi.runAllTimersAsync(); await vi.runAllTimersAsync();
     expect(wake).toHaveBeenCalledTimes(1); vi.useRealTimers();
   });
+
+  it('does not wake a 30-day wait before its deadline and wakes it at the deadline', async() => {
+    // risk: a long wait wakes immediately when Node clamps an oversized timeout to 1ms
+    vi.useFakeTimers();
+    try {
+      const startAt = new Date('2026-12-08T00:00:00.000Z');
+      const delayMs = 30 * 24 * 60 * 60 * 1_000;
+      vi.setSystemTime(startAt);
+      const wait: AgentTaskWait = {
+        jobId: 'job-long-wait', taskIndex: 0,
+        wakeAt: new Date(startAt.getTime() + delayMs), reason: 'long wait', state: 'scheduled',
+      };
+      const wake = vi.fn(async() => undefined);
+      const scheduler = new AgentWakeScheduler(new MemoryWaitRepository(wait) as any, wake);
+
+      scheduler.schedule(wait);
+      await vi.advanceTimersByTimeAsync(delayMs - 1);
+      expect(wake).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(wake).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cancels a long wait after its first timer chunk is re-armed', async() => {
+    // risk: cancelling after the first max-delay chunk leaves a later timer that wakes the worker
+    vi.useFakeTimers();
+    try {
+      const startAt = new Date('2026-12-08T00:00:00.000Z');
+      const delayMs = 30 * 24 * 60 * 60 * 1_000;
+      vi.setSystemTime(startAt);
+      const wait: AgentTaskWait = {
+        jobId: 'job-long-cancel', taskIndex: 0,
+        wakeAt: new Date(startAt.getTime() + delayMs), reason: 'long wait', state: 'scheduled',
+      };
+      const wake = vi.fn(async() => undefined);
+      const scheduler = new AgentWakeScheduler(new MemoryWaitRepository(wait) as any, wake);
+
+      scheduler.schedule(wait);
+      await vi.advanceTimersByTimeAsync(2 ** 31 - 1);
+      scheduler.cancel(wait.jobId, wait.taskIndex);
+      await vi.advanceTimersByTimeAsync(delayMs);
+      expect(wake).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does nothing when a manager message cancels the durable wait before the old timer fires', async() => {
     // risk: a manager message wakes now, then the old timer wakes the same thread again
     vi.useFakeTimers();
