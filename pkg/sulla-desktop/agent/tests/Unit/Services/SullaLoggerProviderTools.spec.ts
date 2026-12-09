@@ -21,7 +21,7 @@ it('normalizes MCP and server-prefixed provider names before redacting logged ar
   const previousHome = process.env.SULLA_HOME_DIR;
   const updateActivity = vi.spyOn(ConversationHistoryModel, 'updateActivity').mockResolvedValue(undefined);
   const recordConversation = vi.spyOn(ConversationHistoryModel, 'recordConversation').mockResolvedValue(undefined as never);
-  const getFileAssociations = vi.spyOn(ConversationHistoryModel, 'getFileAssociations');
+  const getFileAssociations = vi.spyOn(ConversationHistoryModel, 'getFileAssociations').mockResolvedValue({ log_file: null });
   try {
     process.env.SULLA_HOME_DIR = home;
     const logger = new SullaLogger();
@@ -49,12 +49,12 @@ it('normalizes MCP and server-prefixed provider names before redacting logged ar
 });
 
 // risk: agent latency — tool logging must not wait on a Postgres association read.
-it('uses the in-memory start association and reports false only for missing association or failed append', async() => {
+it('returns false for an unknown association without waiting, but preserves start associations and append failures', async() => {
   const home = await mkdtemp(path.join(tmpdir(), 'sulla-provider-log-confirmation-'));
   const previousHome = process.env.SULLA_HOME_DIR;
   const updateActivity = vi.spyOn(ConversationHistoryModel, 'updateActivity').mockResolvedValue(undefined);
   const recordConversation = vi.spyOn(ConversationHistoryModel, 'recordConversation').mockResolvedValue(undefined as never);
-  const getFileAssociations = vi.spyOn(ConversationHistoryModel, 'getFileAssociations');
+  const getFileAssociations = vi.spyOn(ConversationHistoryModel, 'getFileAssociations').mockResolvedValue({ log_file: null });
   const loggerErrors = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     process.env.SULLA_HOME_DIR = home;
@@ -66,13 +66,14 @@ it('uses the in-memory start association and reports false only for missing asso
     };
     const logger = new SullaLogger(appender);
     expect(await logger.logToolCall('no-association', 'exec', { command: 'echo safe' }, 'full result', 'call-no-association')).toBe(false);
+    expect(getFileAssociations).toHaveBeenCalledWith('no-association');
 
     logger.start({ id: 'write-fail', type: 'graph', name: 'test', startedAt: new Date().toISOString() });
     expect(await logger.logToolCall('write-fail', 'exec', { command: 'echo safe' }, 'full result', 'call-write-fail')).toBe(false);
 
     logger.start({ id: 'associated', type: 'graph', name: 'test', startedAt: new Date().toISOString() });
     expect(await logger.logToolCall('associated', 'exec', { command: 'echo safe' }, 'full result', 'call-associated')).toBe(true);
-    expect(getFileAssociations).not.toHaveBeenCalled();
+    expect(getFileAssociations).toHaveBeenCalledTimes(1);
   } finally {
     loggerErrors.mockRestore();
     updateActivity.mockRestore();

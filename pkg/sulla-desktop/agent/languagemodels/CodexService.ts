@@ -61,7 +61,6 @@ export class CodexAssistantMessageStream {
   private awaitingCompletedMessage = false;
   private hasCompletedMessage = false;
   private messageStarted = false;
-  private currentMessageStart = 0;
 
   constructor(private readonly callbacks: Partial<StreamCallbacks>) {}
 
@@ -79,11 +78,6 @@ export class CodexAssistantMessageStream {
     if (!text && !this.awaitingCompletedMessage) return;
     if (text) markFirstText();
     if (this.awaitingCompletedMessage) {
-      // The final item is canonical if the CLI's delta stream was partial or
-      // stale. Keep only one copy of the message in the returned completion.
-      if (text && this.collectedText.slice(this.currentMessageStart) !== text) {
-        this.collectedText = this.collectedText.slice(0, this.currentMessageStart) + text;
-      }
       this.awaitingCompletedMessage = false;
       this.finishBoundary();
       return;
@@ -111,7 +105,6 @@ export class CodexAssistantMessageStream {
     if (this.messageStarted) return;
     if (this.hasCompletedMessage && this.collectedText.trim()) this.collectedText += '\n\n';
     this.messageStarted = true;
-    this.currentMessageStart = this.collectedText.length;
   }
 }
 

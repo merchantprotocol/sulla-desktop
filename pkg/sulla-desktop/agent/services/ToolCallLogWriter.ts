@@ -8,7 +8,7 @@ import type { ConversationEvent } from './SullaLogger';
 
 export class ToolCallLogWriter {
   private readonly fileAssociations = new Map<string, string | null>();
-  private readonly associationLookups = new Map<string, Promise<string | null>>();
+  private readonly associationLookups = new Map<string, Promise<void>>();
   private readonly maxAssociations = 2000;
 
   constructor(
@@ -29,7 +29,8 @@ export class ToolCallLogWriter {
 
   /**
    * The JSONL append is the durable outbox. Associations are normally primed by
-   * start(); resumed threads resolve the old history mapping once on cache miss.
+   * start(); resumed threads resolve the old history mapping in the background
+   * on cache miss so the tool path never waits on Postgres.
    */
   async write(conversationId: string, toolName: string, args: unknown, result?: unknown, toolCallId?: string): Promise<boolean> {
     const written = this.append(conversationId, {
@@ -50,19 +51,27 @@ export class ToolCallLogWriter {
       return cached;
     }
 
-    let lookup = this.associationLookups.get(conversationId);
-    if (!lookup) {
-      lookup = this.lookupFileAssociation(conversationId)
-        .then(association => association.log_file)
-        .catch(() => null);
-      this.associationLookups.set(conversationId, lookup);
-    }
-    const logFile = await lookup;
-    if (this.associationLookups.get(conversationId) === lookup) {
-      this.associationLookups.delete(conversationId);
-      if (!this.fileAssociations.has(conversationId)) this.cacheAssociation(conversationId, logFile);
-    }
-    return this.fileAssociations.get(conversationId) ?? logFile;
+    this.lookupAssociationInBackground(conversationId);
+    return null;
+  }
+
+  private lookupAssociationInBackground(conversationId: string): void {
+    if (this.associationLookups.has(conversationId)) return;
+
+    const lookup = Promise.resolve()
+      .then(() => this.lookupFileAssociation(conversationId))
+      .then(
+        association => {
+          if (this.associationLookups.get(conversationId) !== lookup) return;
+          this.associationLookups.delete(conversationId);
+          if (!this.fileAssociations.has(conversationId)) this.cacheAssociation(conversationId, association.log_file);
+        },
+        () => {
+          // A failed lookup is not a negative association; let a later tool call retry.
+          if (this.associationLookups.get(conversationId) === lookup) this.associationLookups.delete(conversationId);
+        },
+      );
+    this.associationLookups.set(conversationId, lookup);
   }
 
   private cacheAssociation(conversationId: string, logFile: string | null): void {
