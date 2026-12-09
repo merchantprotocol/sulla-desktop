@@ -45,6 +45,27 @@ function setup(load: () => Promise<ThreadState | null>, adopt?: (chat: ChatContr
 afterEach(() => { vi.useRealTimers() });
 
 describe('ThreadDbRestore', () => {
+  // risk: duplicate replies after restart — the real restore path must replace a persisted partial with the live final.
+  it('reconciles the restored partial and resumed live final by producer identity', async() => {
+    const stored = storedThread();
+    stored.thread.messages = [{
+      id: asMessageId('reply-partial'), kind: 'sulla', createdAt: 1, text: 'partial', replyDisposition: 'interim',
+      producerIdentity: { producerKind: 'assistant_reply', runId: 'run-1', replyId: 'R', attempt: 1, streamId: 'stream-1', segment: 1 },
+    } as any];
+    const { saves, chat, restore } = setup(async() => stored);
+    chat.appendMessage({
+      id: asMessageId('reply-final'), kind: 'sulla', createdAt: 2, text: 'final answer', replyDisposition: 'final',
+      producerIdentity: { producerKind: 'assistant_reply', runId: 'run-1', replyId: 'R', attempt: 2, streamId: 'stream-2', segment: 1 },
+    } as any);
+
+    await restore.run();
+
+    expect(chat.thread.value.messages).toHaveLength(1);
+    expect(chat.thread.value.messages[0]).toMatchObject({ id: asMessageId('reply-final'), text: 'final answer', replyDisposition: 'final' });
+    expect(saves.at(-1)?.thread.messages).toHaveLength(1);
+    expect(saves.at(-1)?.thread.messages[0].id).toBe(asMessageId('reply-final'));
+  });
+
   // risk: data integrity — a model the human picked during the read produced two identical saves.
   it('saves exactly once when the human picked a model during the read', async() => {
     const { saves, chat, restore } = setup(async() => storedThread());

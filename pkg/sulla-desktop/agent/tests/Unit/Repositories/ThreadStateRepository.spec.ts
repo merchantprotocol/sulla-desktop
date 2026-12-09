@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 import { describe, expect, it, vi } from 'vitest';
 
 import {
   FallbackThreadStateRepository,
+  LogRecoveryThreadStateRepository,
   MemoryThreadStateRepository,
   RedisThreadStateRepository,
   type ThreadStateRepository,
@@ -28,6 +33,37 @@ const redisClient = () => {
 };
 
 describe('ThreadStateRepository strategies', () => {
+  // risk: duplicate replies after recovery — JSONL producer identity and input identity must survive reconstruction.
+  it('keeps JSONL producer fields and still reads legacy records', async() => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'thread-state-jsonl-'));
+    const log = path.join(directory, 'conversation.jsonl');
+    const producerIdentity = {
+      producerKind: 'assistant_reply', runId: 'run-1', replyId: 'R', attempt: 1, streamId: 'stream-1', segment: 1,
+    };
+    const records = [
+      { type: 'message', role: 'assistant', content: 'partial', ts: '2026-12-09T01:00:00.000Z', id: 'assistant-a', ...producerIdentity, disposition: 'interim' },
+      { type: 'message', role: 'user', content: 'input', inputProducerId: 'user:input-1' },
+      { type: 'message', role: 'user', content: 'legacy without producer fields' },
+    ];
+    fs.writeFileSync(log, records.map(record => JSON.stringify(record)).join('\n'));
+
+    try {
+      const repository = new LogRecoveryThreadStateRepository({
+        getByThread: async() => ({ id: 'conversation', log_file: log, channel_id: 'test-channel' } as any),
+      }, () => 1234);
+      const restored = await repository.load('thread-1');
+
+      expect(restored?.messages[0]).toMatchObject({
+        id: 'assistant-a', role: 'assistant', content: 'partial', producerIdentity, disposition: 'interim',
+      });
+      expect(restored?.messages[1]).toMatchObject({ role: 'user', content: 'input', metadata: { inputProducerId: 'user:input-1' } });
+      expect(restored?.messages[2]).toMatchObject({ role: 'user', content: 'legacy without producer fields', metadata: { timestamp: 1234 } });
+      expect(restored?.messages[2]).not.toHaveProperty('producerIdentity');
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('keeps memory repository instances isolated and returns deep copies', async() => {
     // risk: cross-agent thread leakage
     const first = new MemoryThreadStateRepository();
