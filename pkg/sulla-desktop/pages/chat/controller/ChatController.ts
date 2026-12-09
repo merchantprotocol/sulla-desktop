@@ -52,6 +52,7 @@ import type {
 
 import { type ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
 import { newHumanSendId, type HumanSendPath, type HumanSendReceipt, type HumanSendRoute } from '@pkg/shared/HumanSend';
+import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 
 // ─── Defaults ─────────────────────────────────────────────────────
 const DEFAULT_MODEL: ModelDescriptor = {
@@ -203,7 +204,8 @@ export class ChatController {
 
     const initial: ThreadState = opts.hydrateFrom ?? this.fresh(opts.threadId);
 
-    const initialMessages = initial.partialHistory ? initial.thread.messages : new MessageWindow().trim(initial.thread.messages);
+    const mergedInitialMessages = this.mergeMessagesByProducerKey(initial.thread.messages, initial.thread.messages);
+    const initialMessages = initial.partialHistory ? mergedInitialMessages : new MessageWindow().trim(mergedInitialMessages);
     this.thread = ref(initialMessages.length === initial.thread.messages.length
       ? initial.thread
       : { ...initial.thread, messages: initialMessages });
@@ -227,7 +229,7 @@ export class ChatController {
     this.usage = ref(emptyTokenUsage());
     this.heartbeat = ref(null);
 
-    this.messages = computed(() => this.thread.value.messages);
+    this.messages = computed(() => this.thread.value.messages.filter(message => message.superseded !== true));
     this.isRunning = computed(() => isRunning(this.runState.value));
     this.hasQueue = computed(() => this.queue.value.length > 0);
     this.visibleQueue = computed(() => this.queue.value.filter(message => message.deliveryStatus === 'pending'));
@@ -624,6 +626,29 @@ export class ChatController {
     this.bus.emit({ kind: 'messageAppended', threadId: this.thread.value.id, message: m });
   }
 
+  /** Insert a retry's active row beside its retired audit row, keeping the visible reply in place. */
+  appendMessageAtProducerPosition(message: Message): void {
+    const producer = message.producer;
+    if (!producer || producer.producerKind !== 'assistant_reply') {
+      this.appendMessage(message);
+      return;
+    }
+    const messages = this.thread.value.messages;
+    const retiredIndex = messages.findLastIndex(candidate => candidate.superseded === true &&
+      candidate.producer?.replyId === producer.replyId && candidate.producer.segment === producer.segment);
+    if (retiredIndex < 0) {
+      this.appendMessage(message);
+      return;
+    }
+
+    const stamped = this.stampAuthor(message);
+    const next = [...messages];
+    next.splice(retiredIndex + 1, 0, stamped);
+    const bounded = this.olderPagesLoaded ? next : new MessageWindow().trim(next);
+    this.thread.value = { ...this.thread.value, messages: bounded, updatedAt: Date.now() };
+    this.bus.emit({ kind: 'messageAppended', threadId: this.thread.value.id, message: stamped });
+  }
+
   /**
    * Record which agent and model produced a work block as it arrives, so the
    * label stays true after a later model switch. Only live arrivals are
@@ -675,6 +700,36 @@ export class ChatController {
     next[idx] = { ...next[idx], ...patch } as Message;
     this.thread.value = { ...this.thread.value, messages: next, updatedAt: Date.now() };
     this.bus.emit({ kind: 'messageUpdated', threadId: this.thread.value.id, messageId: id, patch });
+  }
+
+  /** Mark every transcript segment from one provider attempt as inactive, retaining its audit row. */
+  supersedeProducerAttempt(producerId: ProducerIdentity, supersededBy: ProducerIdentity): number {
+    let updated = 0;
+    const messages = this.thread.value.messages;
+    for (let index = 0; index < messages.length; index++) {
+      const message = messages[index];
+      const producer = message.producer;
+      if (!producer || producer.producerKind !== producerId.producerKind || producer.runId !== producerId.runId ||
+        producer.replyId !== producerId.replyId || producer.attempt !== producerId.attempt || producer.streamId !== producerId.streamId) continue;
+      if (message.superseded === true && this.sameProducerIdentity(message.supersededBy, supersededBy)) continue;
+      this.updateMessage(message.id, { superseded: true, supersededBy }, index);
+      updated++;
+    }
+    return updated;
+  }
+
+  isProducerAttemptSuperseded(producerId: ProducerIdentity): boolean {
+    return this.thread.value.messages.some(message => message.superseded === true &&
+      this.sameProducerAttempt(message.producer, producerId));
+  }
+
+  private sameProducerAttempt(left: ProducerIdentity | undefined, right: ProducerIdentity): boolean {
+    return !!left && left.producerKind === right.producerKind && left.runId === right.runId && left.replyId === right.replyId &&
+      left.attempt === right.attempt && left.streamId === right.streamId;
+  }
+
+  private sameProducerIdentity(left: ProducerIdentity | undefined, right: ProducerIdentity): boolean {
+    return this.sameProducerAttempt(left, right) && left?.segment === right.segment;
   }
 
   /**
@@ -1164,8 +1219,11 @@ export class ChatController {
 
   private snapshot(): ThreadState {
     const thread = this.thread.value;
+    const messages = thread.remote
+      ? thread.messages.filter(message => message.kind !== 'streaming' || message.superseded === true)
+      : thread.messages;
     const state: ThreadState = {
-      thread:           thread.remote ? { ...thread, messages: thread.messages.filter(message => message.kind !== 'streaming') } : thread,
+      thread:           { ...thread, messages: this.mergeMessagesByProducerKey(messages, messages) },
       runState:         this.runState.value,
       queue:            [...this.queue.value],
       staged:           [...this.staged.value],
@@ -1190,11 +1248,12 @@ export class ChatController {
    */
   mergeCanonicalHistory(canonical: readonly Message[]): void {
     const current = this.thread.value.messages;
-    const merged = new RestoredThreadMerger(this.removedBeforeMerge).list(canonical, current);
+    const byId = new RestoredThreadMerger(this.removedBeforeMerge).list(canonical, current);
+    const merged = this.mergeMessagesByProducerKey(byId, current);
     // The full history is now known, so later saves are complete snapshots again.
     this.partialHistory = false;
     this.removedBeforeMerge.clear();
-    if (merged.length === current.length) return;
+    if (merged.length === current.length && merged.every((message, index) => message === current[index])) return;
     this.thread.value = { ...this.thread.value, messages: merged };
   }
 
@@ -1252,7 +1311,13 @@ export class ChatController {
   adoptRestoredState(state: ThreadState): void {
     // The backend owns the run, so the live run state stays.
     const runState = this.runState.value;
-    this.hydrate(new RestoredThreadMerger(this.removedBeforeMerge).state(state, this.snapshot()));
+    const snapshot = this.snapshot();
+    const live = { ...snapshot, thread: { ...snapshot.thread, messages: this.thread.value.messages } };
+    const merged = new RestoredThreadMerger(this.removedBeforeMerge).state(state, live);
+    this.hydrate({
+      ...merged,
+      thread: { ...merged.thread, messages: this.mergeMessagesByProducerKey(merged.thread.messages, live.thread.messages) },
+    });
     this.runState.value = runState;
     this.removedBeforeMerge.clear();
   }
@@ -1277,7 +1342,8 @@ export class ChatController {
     // DB-restored blobs often lack it; dropping it left per-chat features
     // (heartbeat, sub-agent cards) unable to find their backend thread.
     const backendThreadId = this.thread.value.backendThreadId ?? state.thread.backendThreadId;
-    const bounded = new MessageWindow().trim(state.thread.messages);
+    const mergedMessages = this.mergeMessagesByProducerKey(state.thread.messages, state.thread.messages);
+    const bounded = new MessageWindow().trim(mergedMessages);
     const messagesChanged = bounded.length !== state.thread.messages.length ||
       bounded.some((message, index) => message !== state.thread.messages[index]);
     const restored = messagesChanged ? { ...state.thread, messages: bounded } : state.thread;
@@ -1302,6 +1368,51 @@ export class ChatController {
     this.liveEdits.end();
     if (this.heartbeat.value?.threadId !== state.thread.backendThreadId) this.heartbeat.value = null;
     this.bus.emit({ kind: 'threadHydrated', threadId: state.thread.id });
+  }
+
+  /** Merge replayed/restored producer rows by logical segment identity, with live rows winning. */
+  private mergeMessagesByProducerKey(messages: readonly Message[], preferred: readonly Message[]): Message[] {
+    const preferredByProducer = new Map<string, Message>();
+    const latestByProducer = new Map<string, Message>();
+    const preferredById = new Map<MessageId, Message>();
+    const latestById = new Map<MessageId, Message>();
+    for (const message of preferred) {
+      preferredById.set(message.id, message);
+      const key = this.producerKey(message);
+      if (key) preferredByProducer.set(key, message);
+    }
+    for (const message of messages) {
+      latestById.set(message.id, message);
+      const key = this.producerKey(message);
+      if (key) latestByProducer.set(key, message);
+    }
+
+    const result: Message[] = [];
+    const seenProducerKeys = new Set<string>();
+    const seenIds = new Set<MessageId>();
+    for (const message of messages) {
+      const key = this.producerKey(message);
+      if (key && seenProducerKeys.has(key)) continue;
+      const selected = key
+        ? preferredByProducer.get(key) ?? latestByProducer.get(key) ?? message
+        : preferredById.get(message.id) ?? latestById.get(message.id) ?? message;
+      if (key) seenProducerKeys.add(key);
+      if (seenIds.has(selected.id)) continue;
+      seenIds.add(selected.id);
+      result.push(selected);
+    }
+    return result;
+  }
+
+  private producerKey(message: Message): string | undefined {
+    const producer = message.producer;
+    if (!producer || producer.producerKind !== 'assistant_reply' || typeof producer.replyId !== 'string' ||
+      !producer.replyId || !Number.isInteger(producer.segment) || producer.segment < 0) return undefined;
+    if (message.superseded === true) {
+      if (!producer.runId || !Number.isInteger(producer.attempt) || !producer.streamId) return undefined;
+      return JSON.stringify(['superseded', producer.runId, producer.replyId, producer.attempt, producer.streamId, producer.segment]);
+    }
+    return JSON.stringify(['active', producer.replyId, producer.segment]);
   }
 
   private restoreArtifacts(state: ThreadState): { list: Artifact[]; activeId: ArtifactId | null } {

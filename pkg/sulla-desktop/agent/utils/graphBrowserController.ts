@@ -60,7 +60,7 @@ export function normalizeGraphBrowserArgs(
 ): Record<string, unknown> {
   const normalized = { ...args };
 
-  if (tool === 'tab' && normalized.action !== 'remove') {
+  if (tool === 'tab' && (normalized.action ?? 'upsert') === 'upsert') {
     // Never trust a caller-provided assetId. Derive ownership from the bound
     // graph session so a scheduled turn cannot attach to a user/chat tab.
     normalized.assetId = browserAssetId(threadId, String(normalized.url ?? ''));

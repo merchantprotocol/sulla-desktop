@@ -5,12 +5,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLaunchModelPrecedence } from '@pkg/agent/languagemodels/modelPrecedence';
 import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
-import { SpawnAgentWorker, taskGraphAgentChannel } from '@pkg/agent/tools/agents/spawn_agent';
+import { SpawnAgentBrowserIdentity, SpawnAgentWorker, taskGraphAgentChannel } from '@pkg/agent/tools/agents/spawn_agent';
+import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
 
 const f = vi.hoisted(() => ({ captured: [] as string[], bindings:{} as Record<string,any>, account:'approved', create:vi.fn(async(tasks: any[]) => ({ jobId:'existing', tasks, deduplicated:true })), resolve: vi.fn(async() => [{ provider: 'codex', model: 'gpt-6-luna' }]) }));
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/agent/services/AgentDefinitionService', () => ({ agentDefinitionService: { findBySlug: async(slug: string) => ['luna', 'pinned', 'pending'].includes(slug) ? { id: `${ slug }-id`, slug, model_choice: slug === 'pinned' ? { mode: 'pin', provider: 'codex', model: 'gpt-6-pinned' } : undefined } : null } }));
 vi.mock('@pkg/agent/services/AgentLaunchPauseService', () => ({ agentLaunchPauseService: { isPaused: () => Promise.resolve(false) } }));
+vi.mock('@pkg/agent/app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: {
+  service: new Proxy({}, { get: (_target, key) => key === 'createJob' ? f.create : key === 'resolveAgentDepth' ? async() => 0 : async() => 0 }),
+  states: { onJobChange: () => () => undefined },
+  workSleepPrevention: { taskRunnerStarted: vi.fn(), taskRunnerEnded: vi.fn() },
+} }));
 vi.mock('@pkg/agent/languagemodels/modelRouter', () => ({ modelRouter: {
   resolve:f.resolve, getEditableState:async() => ({ workerBindings:f.bindings, neverUse:[] }),
   providerInfo:async() => [{ id:'codex', connected:true, models:[{ id:'listed', efforts:[{ id:'high' }] },{ id:'outside' }] }],
@@ -51,6 +57,26 @@ function harness() {
 afterEach(() => { vi.restoreAllMocks(); f.captured = []; f.resolve.mockClear() });
 
 describe('spawn_agent worker mapping identity', () => {
+  it('writes lineage identity that TabCaller resolves back to the root chat', async() => {
+    // risk: delegated sessions and needs-you tasks bind to a worker thread instead of the visible root chat.
+    const childMetadata: Record<string, unknown> = { threadId: 'child-thread' };
+    const findTask = vi.fn(async(threadId: string) => threadId === 'worker-thread'
+      ? { job: { parentThreadId: 'manager-thread' }, taskIndex: 3 }
+      : threadId === 'manager-thread' ? { job: { parentThreadId: 'root-chat' }, taskIndex: 1 } : undefined);
+    await new SpawnAgentBrowserIdentity().apply({ threadId: 'worker-thread', managerThreadId: 'root-chat' }, childMetadata,
+      { parentThreadId: 'worker-thread', executionThreadId: 'child-thread', jobId: 'job-child', taskIndex: 4 }, findTask);
+
+    const caller = TabCaller.fromToolState({ metadata: childMetadata });
+    expect(caller).toMatchObject({ rootThreadId: 'root-chat', executionThreadId: 'child-thread', jobId: 'job-child', taskIndex: 4 });
+    expect(findTask).toHaveBeenCalledWith('worker-thread');
+    expect(findTask).toHaveBeenCalledWith('manager-thread');
+
+    const legacyChildMetadata: Record<string, unknown> = { threadId: 'legacy-child' };
+    await new SpawnAgentBrowserIdentity().apply({ threadId: 'legacy-worker', managerThreadId: 'root-chat' }, legacyChildMetadata,
+      { parentThreadId: 'legacy-worker', executionThreadId: 'legacy-child', jobId: 'job-legacy', taskIndex: 0 }, vi.fn(async() => undefined));
+    expect(TabCaller.fromToolState({ metadata: legacyChildMetadata }).rootThreadId).toBe('root-chat');
+  });
+
   it('uses an explicit launch model without reading or attaching a saved mapping', async() => {
     const { worker, launch, routeFor } = harness();
     const result = await worker.call({ tasks: [{ prompt: 'synthetic work', model: 'gpt-6-luna' }] });

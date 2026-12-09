@@ -585,7 +585,7 @@ export class ConversationHistoryModel {
       return row ?? { log_file: null };
     } catch (err) {
       console.error('[ConversationHistoryModel] Failed to get file associations:', err);
-      return { log_file: null };
+      throw err;
     }
   }
 }

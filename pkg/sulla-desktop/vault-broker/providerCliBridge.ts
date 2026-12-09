@@ -17,10 +17,15 @@ import type { TurnTimingProviderRequestSink } from '../agent/services/TurnTiming
 const console = globalThis.console;
 
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
-const HOP_BY_HOP_REQUEST_HEADERS = new Set([
-  'connection', 'content-length', 'host', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-  'te', 'trailer', 'transfer-encoding', 'upgrade',
-]);
+class ProviderCliBridgeState {
+  readonly hopByHopRequestHeaders = new Set([
+    'connection', 'content-length', 'host', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+    'te', 'trailer', 'transfer-encoding', 'upgrade',
+  ]);
+}
+
+const PROVIDER_CLI_BRIDGE_STATE = new ProviderCliBridgeState();
+
 const BLOCKED_RESPONSE_HEADERS = Object.freeze([
   'authorization',
   'connection',
@@ -172,7 +177,7 @@ static requestCapability(request: http.IncomingMessage): string | undefined {
 static requestHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
   return Object.fromEntries(Object.entries(headers).flatMap(([name, value]) => {
     const normalized = name.toLowerCase();
-    if (HOP_BY_HOP_REQUEST_HEADERS.has(normalized) || typeof value !== 'string') return [];
+    if (PROVIDER_CLI_BRIDGE_STATE.hopByHopRequestHeaders.has(normalized) || typeof value !== 'string') return [];
     return [[normalized, value]];
   }));
 }

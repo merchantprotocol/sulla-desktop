@@ -125,9 +125,11 @@ export interface PermissionRequest {
   details?:     { mediaTypes?: string[] };
   /** Whether the requesting page is on screen right now (focused tab / popup). */
   userVisible:  boolean;
+  /** Owner window for a visible inline surface's permission prompt. */
+  promptParent?: unknown;
 }
 
-export type PromptFn = (origin: string, description: string) => Promise<boolean>;
+export type PromptFn = (origin: string, description: string, promptParent?: unknown) => Promise<boolean>;
 
 export class BrowserPermissionPolicy {
   private readonly inFlight = new Map<string, Promise<boolean>>();
@@ -159,7 +161,7 @@ export class BrowserPermissionPolicy {
     const pending = this.inFlight.get(flightKey);
     if (pending) return pending;
 
-    const decision = this.prompt(origin, describePermission(permission, details))
+    const decision = this.prompt(origin, describePermission(permission, details), req.promptParent)
       .catch(() => false)
       .then((allowed) => {
         this.store.set(origin, key, allowed ? 'allow' : 'deny');

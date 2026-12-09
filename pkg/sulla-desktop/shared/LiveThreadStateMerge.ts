@@ -3,7 +3,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-type Identified = { id: string };
+type Identified = {
+  id: string;
+  kind?: unknown;
+  role?: unknown;
+  producer?: unknown;
+  producerKind?: unknown;
+  replyId?: unknown;
+  segment?: unknown;
+  attempt?: unknown;
+  disposition?: unknown;
+  replyDisposition?: unknown;
+  metadata?: unknown;
+};
+
+type ProducerKey = { key: string; attempt: number; disposition: number };
 
 /** Collection item ids the live chat removed while the stored copy was unknown. */
 export interface LiveThreadRemovals {
@@ -49,9 +63,10 @@ const THREAD_FIELDS = ['title', 'providerId', 'agentId', 'runLocation', 'remote'
  *
  * - Settings are the stored ones, except every field the live chat deliberately
  *   set (`live.settingsPatch`), which wins.
- * - Collections (messages, queue, staged, artifacts) merge by id: stored first,
- *   a live item with the same id wins, live-only items follow, and an id the
- *   live chat removed meanwhile never comes back from the stored copy.
+ * - Collections merge by producer identity when present: assistant replies use
+ *   replyId + segment, inputs use metadata.inputProducerId. Higher attempts
+ *   win, then a final disposition; live wins a tie. Legacy items still merge by
+ *   id, stored first, with live-only items following and live removals retained.
  *
  * Pure: no I/O, no state beyond the removed message ids it is built with.
  */
@@ -60,9 +75,120 @@ export class LiveThreadStateMerge<S extends MergeableThreadState = MergeableThre
 
   list<T extends Identified>(stored: readonly T[], live: readonly T[], removed: ReadonlySet<string> = this.removedMessages): T[] {
     const liveById = new Map(live.map(item => [item.id, item]));
-    const kept = stored.filter(item => liveById.has(item.id) || !removed.has(item.id));
-    const storedIds = new Set(kept.map(item => item.id));
-    return [...kept.map(item => liveById.get(item.id) ?? item), ...live.filter(item => !storedIds.has(item.id))];
+    const storedByProducer = this.latestByProducer(stored);
+    const liveByProducer = this.latestByProducer(live);
+    const removedProducers = new Set<string>();
+    for (const item of stored) {
+      const producer = this.producerKey(item);
+      if (producer && removed.has(item.id)) removedProducers.add(producer.key);
+    }
+    const merged: T[] = [];
+    const storedIds = new Set<string>();
+    const handledProducers = new Set<string>();
+
+    for (const item of stored) {
+      const producer = this.producerKey(item);
+      if (producer) {
+        if (handledProducers.has(producer.key)) continue;
+        handledProducers.add(producer.key);
+
+        const liveItem = liveByProducer.get(producer.key);
+        if (liveItem) {
+          merged.push(this.preferredProducer(storedByProducer.get(producer.key)!, liveItem));
+          storedIds.add(item.id);
+          continue;
+        }
+
+        // If exactly one side has producer metadata, preserve the old id-based
+        // behavior for that legacy representation. Two different producer keys
+        // must never collapse merely because their UI ids happen to match.
+        const liveLegacy = liveById.get(item.id);
+        if (liveLegacy && !this.producerKey(liveLegacy)) {
+          merged.push(liveLegacy);
+          storedIds.add(item.id);
+          continue;
+        }
+        if (removedProducers.has(producer.key)) continue;
+        merged.push(storedByProducer.get(producer.key)!);
+        storedIds.add(item.id);
+        continue;
+      }
+
+      const liveItem = liveById.get(item.id);
+      if (liveItem) {
+        merged.push(liveItem);
+        const liveProducer = this.producerKey(liveItem);
+        if (liveProducer) handledProducers.add(liveProducer.key);
+        storedIds.add(item.id);
+      } else if (!removed.has(item.id)) {
+        merged.push(item);
+        storedIds.add(item.id);
+      }
+    }
+
+    for (const item of live) {
+      const producer = this.producerKey(item);
+      if (producer) {
+        if (handledProducers.has(producer.key)) continue;
+        handledProducers.add(producer.key);
+        merged.push(liveByProducer.get(producer.key)!);
+      } else if (!storedIds.has(item.id)) {
+        merged.push(item);
+      }
+    }
+    return merged;
+  }
+
+  private latestByProducer<T extends Identified>(items: readonly T[]): Map<string, T> {
+    const latest = new Map<string, T>();
+    for (const item of items) {
+      const producer = this.producerKey(item);
+      if (!producer) continue;
+      const previous = latest.get(producer.key);
+      if (!previous || this.preferredProducer(previous, item) === item) latest.set(producer.key, item);
+    }
+    return latest;
+  }
+
+  /** The later attempt wins; on the same attempt final beats interim, then the later collection entry wins. */
+  private preferredProducer<T extends Identified>(current: T, candidate: T): T {
+    const currentIdentity = this.producerKey(current)!;
+    const candidateIdentity = this.producerKey(candidate)!;
+    if (candidateIdentity.attempt !== currentIdentity.attempt) {
+      return candidateIdentity.attempt > currentIdentity.attempt ? candidate : current;
+    }
+    if (candidateIdentity.disposition !== currentIdentity.disposition) {
+      return candidateIdentity.disposition > currentIdentity.disposition ? candidate : current;
+    }
+    return candidate;
+  }
+
+  private producerKey(item: Identified): ProducerKey | undefined {
+    const metadata = this.asRecord(item.metadata);
+    const identity = this.asRecord(item.producer) ?? this.asRecord(metadata?.producer);
+    const producerKind = identity?.producerKind ?? item.producerKind ?? metadata?.producerKind;
+    const replyId = identity?.replyId ?? item.replyId ?? metadata?.replyId;
+    const segment = identity?.segment ?? item.segment ?? metadata?.segment;
+    if (producerKind === 'assistant_reply' && typeof replyId === 'string' &&
+        typeof segment === 'number' && Number.isInteger(segment)) {
+      const attemptValue = identity?.attempt ?? item.attempt ?? metadata?.attempt;
+      const attempt = typeof attemptValue === 'number' && Number.isFinite(attemptValue) ? attemptValue : 0;
+      const dispositionValue = identity?.disposition ?? item.disposition ?? item.replyDisposition ?? metadata?.disposition ?? metadata?.replyDisposition;
+      const disposition = dispositionValue === 'final' ? 2
+        : dispositionValue === 'interim' || dispositionValue === 'partial' ? 1
+          : dispositionValue === 'superseded' ? -1 : 0;
+      return { key: `assistant_reply:${ JSON.stringify([replyId, segment]) }`, attempt, disposition };
+    }
+
+    const inputProducerId = metadata?.inputProducerId;
+    const isInput = item.kind === 'user' || item.role === 'user' || (item.kind === undefined && item.role === undefined);
+    if (isInput && typeof inputProducerId === 'string' && inputProducerId.length > 0) {
+      return { key: `input:${ JSON.stringify(inputProducerId) }`, attempt: 0, disposition: 0 };
+    }
+  }
+
+  private asRecord(value: unknown): Record<string, unknown> | undefined {
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
   }
 
   /** `stored` with the live chat's deliberate settings and collections merged in; `settingsPatch` is consumed. */
