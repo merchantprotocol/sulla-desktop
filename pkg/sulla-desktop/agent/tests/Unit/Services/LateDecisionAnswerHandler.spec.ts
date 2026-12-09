@@ -197,7 +197,7 @@ describe('durable late answers', () => {
     f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-other', taskIndex: 0, threadId: 'other-thread', jobStatus: 'running', taskStatus: 'running' }));
     f.decisions.markJobAnswerUnavailable = vi.fn(async() => undefined);
     const jobMessages = { send: vi.fn(async() => true) };
-    const handler = new LateDecisionAnswerHandler(f.decisions as any, f.send as any, jobMessages);
+    const handler = new LateDecisionAnswerHandler(f.decisions as any, { send: f.send }, jobMessages);
 
     await expect(handler.handle(delegated, response)).resolves.toMatchObject({
       settled: true, reason: expect.stringContaining('exact asker task could not be verified'),
@@ -206,6 +206,27 @@ describe('durable late answers', () => {
     expect(f.decisions.recordJobAnswer).toHaveBeenCalledOnce();
     expect(f.decisions.markJobAnswerUnavailable).toHaveBeenCalledExactlyOnceWith(record.id);
     expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it('never falls back to a chat when a stored delegated task target is malformed', async() => {
+    // risk: data accuracy — a corrupt asker index must not route a worker answer into the root chat instead.
+    const delegated = { ...record, payload: { askerJobId: 'job-1', askerTaskIndex: 'not-an-index' }, answeredBy: { kind: 'human' as const } };
+    const f = fixture();
+    f.decisions.recordJobAnswer = vi.fn().mockResolvedValue({ ...delegated, status: 'answered', answerDelivery: 'queued', answers: response.answers });
+    f.decisions.taskForThread = vi.fn(async() => ({ jobId: 'job-1', taskIndex: 2, threadId: 'thread-1', jobStatus: 'running', taskStatus: 'parked' }));
+    f.decisions.markJobAnswerUnavailable = vi.fn(async() => undefined);
+    const jobMessages = { send: vi.fn(async() => true) };
+    const handler = new LateDecisionAnswerHandler(f.decisions as any, { send: f.send }, jobMessages);
+
+    await expect(handler.handle(delegated, response)).resolves.toMatchObject({
+      settled: true, reason: expect.stringContaining('exact asker task could not be verified'),
+    });
+
+    expect(f.decisions.recordJobAnswer).toHaveBeenCalledOnce();
+    expect(f.decisions.markJobAnswerUnavailable).toHaveBeenCalledOnce();
+    expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(f.decisions.queueLateAnswer).not.toHaveBeenCalled();
     expect(f.send).not.toHaveBeenCalled();
   });
 

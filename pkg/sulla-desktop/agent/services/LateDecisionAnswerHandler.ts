@@ -55,9 +55,11 @@ export class LateDecisionAnswerHandler {
     const asker = await this.decisions.taskForThread?.(record.conversationId);
     const jobId = record.payload?.askerJobId ?? asker?.jobId;
     const taskIndex = Number(record.payload?.askerTaskIndex ?? asker?.taskIndex);
+    const hasStoredTaskTarget = !!record.payload && typeof record.payload === 'object' &&
+      ('askerJobId' in record.payload || 'askerTaskIndex' in record.payload);
     // The task mailbox is the durable receiver for a delegated asker. Do not
     // make that route conditional on a chat header or hidden placeholder.
-    if (jobId && Number.isSafeInteger(taskIndex) && taskIndex >= 0) {
+    if (asker || hasStoredTaskTarget) {
       return this.handleJobAnswer(record, answers, actor.kind === 'human' ? this.humanMessage(record, answers) : envelope,
         jobId, taskIndex, asker);
     }
@@ -109,7 +111,7 @@ export class LateDecisionAnswerHandler {
   }
 
   private async handleJobAnswer(record: DecisionRecord, answers: { question: string; selected: string[] }[], body: string,
-    jobId: string, taskIndex: number, asker: AgentJobTaskTarget | null | undefined): Promise<LateAnswerReceipt> {
+    jobId: string | undefined, taskIndex: number, asker: AgentJobTaskTarget | null | undefined): Promise<LateAnswerReceipt> {
     if (!this.decisions.recordJobAnswer) throw new Error('Decision repository cannot record delegated answers.');
     const saved = await this.decisions.recordJobAnswer(record, answers);
     if (!saved) {
@@ -120,7 +122,8 @@ export class LateDecisionAnswerHandler {
       }
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
-    const exactAsker = asker && asker.threadId === record.conversationId && asker.jobId === jobId && asker.taskIndex === taskIndex ? asker : undefined;
+    const exactAsker = asker && asker.threadId === record.conversationId && jobId === asker.jobId &&
+      Number.isSafeInteger(taskIndex) && taskIndex >= 0 && asker.taskIndex === taskIndex ? asker : undefined;
     if (!exactAsker) {
       await this.decisions.markJobAnswerUnavailable?.(record.id);
       return { settled: true, conversationId: record.conversationId, late: true,
