@@ -50,9 +50,11 @@ describe('InlineSurfaceManager', () => {
     const manager = new InlineSurfaceManager(source, sink, { fromId: () => owner as never }, () => false);
 
     expect(manager.setBounds('session-a', { x: 12, y: 30, width: 420, height: 260 }, true)).toBe(true);
+    expect(manager.ownsView(view as never)).toBe(true);
     expect(manager.setBounds('session-a', { x: 20, y: 40, width: 460, height: 300 }, true)).toBe(true);
     expect(manager.setBounds('session-a', { x: 20, y: 40, width: 460, height: 300 }, false)).toBe(true);
 
+    expect(manager.ownsView(view as never)).toBe(false);
     expect(owner.operations).toEqual(['attach:surface-a', 'detach:surface-a']);
     expect(view.operations).toEqual(['bounds:12,30,420,260', 'bounds:20,40,460,300']);
     expect(owner.operations).not.toContain('show-window');

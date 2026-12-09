@@ -109,7 +109,10 @@ export class InlineSurfaceManager {
   }
 
   ownsView(view: WebContentsView): boolean {
-    return [...this.surfaces.values()].some(record => record.view === view);
+    // Once detached, the view belongs to BrowserTabViewManager's normal
+    // offscreen parking path so its renderer remains drawable like any
+    // other background agent tab.
+    return [...this.surfaces.values()].some(record => record.view === view && record.attached);
   }
 
   /** Remove all surfaces owned by a closing BrowserWindow. */

@@ -213,7 +213,18 @@ export class BrowserTabViewManager {
   }
 
   setInlineSurfaceBounds(sessionId: string, rect: InlineBrowserRect, visible: boolean): boolean {
-    return this.inlineSurfaceManager?.setBounds(sessionId, rect, visible) ?? false;
+    const updated = this.inlineSurfaceManager?.setBounds(sessionId, rect, visible) ?? false;
+    if (updated && visible) {
+      const view = this.views.get(sessionId);
+      if (view && this.inlineSurfaceManager?.ownsView(view)) this.parkedEmulation.clear(view.webContents);
+    }
+    if (updated && !visible) {
+      // The inline manager has detached the surface. Reconcile this session
+      // through the same attached, offscreen path used by background tabs.
+      const owner = this.ownerFor(sessionId);
+      if (owner) this.reconcileVisibility(owner, sessionId);
+    }
+    return updated;
   }
 
   resetInlineSurfaceHumanInput(sessionId: string): void {
