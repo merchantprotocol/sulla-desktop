@@ -31,10 +31,10 @@ import {
 
 import { makeLoginVerifier } from '../../../../../../services/sulla-vault/src/auth.js';
 import { BitwardenExportImporter, type BitwardenExportUpload, type BitwardenImportPreview } from '../../../../../../services/sulla-vault/src/bitwarden/BitwardenExportImporter.js';
-import { validateCatalogRequest } from '../../../../../../services/sulla-vault/src/catalogPolicy.js';
-import { enterpriseGatewayOrigin, validateEnterpriseGatewayHttp } from '../../../../../../services/sulla-vault/src/gatewayPolicy.js';
+import { validateCatalogRequest } from './catalogPolicy.legacy.js';
+import { enterpriseGatewayOrigin, validateEnterpriseGatewayHttp } from './gatewayPolicy.legacy.js';
 import { brokerTransferLimits, FILES_SYNC_OPERATION, isTrustedFilesCloudCall, trustedOriginsForIntegration, validateItemHttpOperation, validateOperation } from './operationPolicy.legacy.js';
-import { isNativeOAuthIntegration, validateOAuthDestination } from '../../../../../../services/sulla-vault/src/oauthPolicy.js';
+import { isNativeOAuthIntegration, validateOAuthDestination } from './oauthPolicy.legacy.js';
 import { pinnedAddressesLookup, pinnedLookup, type PinnedAddress } from '../../../../../../services/sulla-vault/src/pinnedLookup.js';
 import {
   describeUpstreamError, familySummary, formatUpstreamFailureLog, isReconnectableUpstreamError, retryAddressOrder,

@@ -9,7 +9,7 @@ import type { AgentPolicy } from '@sulla/vault-crypto';
 
 import type { BrokerExecuteRequest, BrokerInjection } from '../../../../../../services/sulla-vault/src/contracts';
 import { CALLER_OPERATION_POLICIES } from './callerPolicies.legacy.js';
-import { ENTERPRISE_GATEWAY_INJECTION } from '../../../../../../services/sulla-vault/src/gatewayPolicy';
+import { ENTERPRISE_GATEWAY_INJECTION } from './gatewayPolicy.legacy.js';
 
 export interface BrokerOperationPolicy {
   integrations?:   string[];
