@@ -5,6 +5,7 @@
 
 import type { BaseLanguageModel } from './BaseLanguageModel';
 import type { ModelDispatchService, RoutedModelService } from './ModelDispatchService';
+import type { ModelRouteTarget } from './modelRouter';
 import type { AgentModelChoice } from './modelRoutingTypes';
 
 /** Owns every production model-choice entry point after candidate resolution. */
@@ -16,7 +17,7 @@ export class ModelRouteService {
     private readonly trace: (category: string, event: string, details: Record<string, unknown>) => void,
   ) {}
 
-  resolve(target: 'agents'|'subconscious', choice: AgentModelChoice): Promise<RoutedModelService | null> {
+  resolve(target: ModelRouteTarget, choice: AgentModelChoice): Promise<RoutedModelService | null> {
     return this.dispatch.resolve(target, choice);
   }
 

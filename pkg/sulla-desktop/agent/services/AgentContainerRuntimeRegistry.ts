@@ -43,6 +43,8 @@ export interface AgentContainerRuntimeBinding {
   workspacePath: string;
   /** Inventory protects files from cleanup but has no live Desktop-owned capability bridge. */
   origin?: 'desktop' | 'inventory';
+  /** Set only for ordinary chat containers launched by Desktop. */
+  desktopChat?: true;
 }
 export interface AgentContainerRuntimeSupervisor {
   liveBindings(): Promise<AgentContainerRuntimeBinding[]>;
@@ -52,6 +54,7 @@ export interface AgentContainerRuntimeSupervisor {
 /** Injectible owner of container bindings and fail-closed boot rehydration. */
 export class AgentContainerRuntimeRegistry {
   private readonly bindings = new Map<string, AgentContainerRuntimeBinding>();
+  private readonly launchedBindings = new WeakMap<AgentContainerRuntimeBinding, AgentContainerRuntimeBinding>();
   private readonly invalidationListeners = new WeakMap<AgentContainerRuntimeBinding, Set<() => void>>();
   // Keep signing authority out of serializable runtime bindings and snapshots.
   private readonly leases = new WeakMap<AgentContainerRuntimeBinding, ContainerSessionLeases>();
@@ -114,14 +117,25 @@ export class AgentContainerRuntimeRegistry {
       (!threadId || binding.threadId === threadId) && (!origin || (binding.origin ?? 'desktop') === origin));
   }
   current(): AgentContainerRuntimeBinding | undefined { return this.activeRuntime.getStore(); }
+
+  ownsCurrentDesktopChat(threadId: string): boolean {
+    const binding = this.current();
+    if (!binding) return false;
+    const registration = this.launchedBindings.get(binding);
+    return Boolean(registration && binding.desktopChat && binding.threadId === threadId && binding.jobId === `chat-${ threadId }` &&
+      this.bindings.get(binding.podId) === registration);
+  }
+
   register(binding: AgentContainerRuntimeBinding, leases?: ContainerSessionLeases): () => void {
     const owned = { ...binding, origin: 'desktop' as const };
     const previous = this.bindings.get(owned.podId);
     if (previous) this.invalidate(previous);
     this.bindings.set(owned.podId, owned);
+    this.launchedBindings.set(binding, owned);
     // The launcher enters its own object; dispatch enters the registered copy. Both resolve the same leases.
     if (leases) { this.leases.set(binding, leases); this.leases.set(owned, leases); }
     return () => {
+      this.launchedBindings.delete(binding);
       this.leases.delete(binding); this.leases.delete(owned);
       if (this.bindings.get(owned.podId) === owned) {
         this.bindings.delete(owned.podId);

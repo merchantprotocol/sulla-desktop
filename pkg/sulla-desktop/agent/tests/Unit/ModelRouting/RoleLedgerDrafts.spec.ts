@@ -34,6 +34,24 @@ afterEach(() => { document.body.innerHTML = ''; LedgerDrafts.shared.clear() });
 
 describe('unsaved model choices are visible and survive leaving the page', () => {
   // risk: a change made without a visible Save is silently lost
+  it('adds the connected Antigravity CLI default to each cloud role', async() => {
+    const s = state();
+    s.providers.push({
+      id: 'antigravity', name: 'Google Antigravity', connected: true, local: false,
+      models: [{ id: 'antigravity', label: 'Auto (Antigravity default)' }],
+    });
+    const w = mountLedger(s);
+
+    for (const role of ['Frontier', 'Standard', 'Fast', 'Coding']) {
+      await w.get(`[aria-label="Add provider to ${ role }"]`).trigger('click');
+      const add = w.findAll('button').find(button => button.text() === 'Add Google Antigravity')!;
+      await add.trigger('click');
+      expect(w.get(`[aria-label^="Google Antigravity model for ${ role }:"]`).text()).toBe('Auto (Antigravity default)');
+    }
+    expect(w.findAll('.ld-line').filter(line => line.text().includes('CLI account · Desktop chat'))).toHaveLength(4);
+    w.unmount();
+  });
+
   it('shows the save bar as soon as a model or effort changes', async() => {
     const w = mountLedger();
     expect(bar()).toBeNull();

@@ -440,7 +440,7 @@ export class PersonaAdapter {
     hopMarks[paintOutcome === 'painted' ? 'userBubblePainted' : 'paintGateTimedOut'] = performance.now() - hopOrigin;
     const aiStatus = await statusPromise;
     hopMarks.connectionStatusResolved = performance.now() - hopOrigin;
-    if (!aiStatus.loading && !aiStatus.connected) {
+    if (!aiStatus.loading && !aiStatus.connected && this.controller.thread.value.providerId !== 'antigravity') {
       this.showDisconnectedFeedback(optimisticRunMessageId, optimisticText, text, attachments);
       this.writeSendHop(this.controller.thread.value.id, hopMarks, 'sent_fresh');
       if (sendOptions?.sendId) throw new Error('No connected AI provider accepted the message.');

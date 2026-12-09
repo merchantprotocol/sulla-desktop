@@ -5,16 +5,17 @@
 
 /**
  * The Sulla VM guest image ships Node and npm but not the provider CLIs, so a
- * fresh install has no `claude` or `codex`. Install the pinned versions on
- * demand (global npm installs land on the persistent data disk, so this runs
- * once per install). Each CLI installs at most once at a time; a failed
- * install is retried on the next call.
+ * fresh install needs to provision provider CLIs on demand. Claude and Codex
+ * use pinned npm versions. Google supplies Antigravity's installer. Concurrent
+ * calls share the install and retry on the next request after a failure.
  */
 import * as childProcess from 'child_process';
 
-import Logging from '@pkg/utils/logging';
+import { ANTIGRAVITY_GUEST_BIN } from '@pkg/agent/languagemodels/antigravityCliConfig';
 import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
+import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
+
 import { sullaRuntimeDirectory } from './sullaRuntime/artifacts';
 
 const log = Logging.background;
@@ -24,15 +25,36 @@ export const GUEST_CLI_PACKAGES = {
   codex:  '@openai/codex@0.170.0',
 } as const;
 
-export type GuestCli = keyof typeof GUEST_CLI_PACKAGES;
+export type GuestCli = keyof typeof GUEST_CLI_PACKAGES | 'antigravity';
 
 const inflight = new Map<GuestCli, Promise<void>>();
 
 function install(cli: GuestCli): Promise<void> {
-  const packageSpec = GUEST_CLI_PACKAGES[cli];
-  const pinnedVersion = packageSpec.slice(packageSpec.lastIndexOf('@') + 1);
-  const script = `command -v ${ cli } >/dev/null 2>&1 && exit 0; nice -n 10 sudo npm install --global --no-fund --no-audit ${ packageSpec } && command -v ${ cli }`;
-  firstRunTrace(cli === 'codex' ? 'codex' : 'claude', 'CLI version check/install started', { pinnedVersion });
+  const packageSpec = cli === 'antigravity' ? undefined : GUEST_CLI_PACKAGES[cli];
+  const script = packageSpec
+    ? `command -v ${ cli } >/dev/null 2>&1 && exit 0; nice -n 10 sudo npm install --global --no-fund --no-audit ${ packageSpec } && command -v ${ cli }`
+    : [
+      'set -eu',
+      `target="${ ANTIGRAVITY_GUEST_BIN }"`,
+      'supports_streaming() {',
+      '  help=$("$target" --help 2>&1) || return 1',
+      '  printf "%s\\n" "$help" | grep -q -- --input-format && printf "%s\\n" "$help" | grep -q -- --output-format && "$target" acp --help 2>&1 | grep -q -- --login',
+      '}',
+      'if [ -x "$target" ]; then',
+      '  if supports_streaming; then exit 0; fi',
+      '  "$target" update',
+      'else',
+      '  rm -f "$target"',
+      '  installer=$(mktemp)',
+      '  trap \'rm -f "$installer"\' EXIT',
+      '  curl -fsSL --retry 2 --max-time 60 https://antigravity.google/cli/install.sh -o "$installer"',
+      '  bash "$installer" --dir "$(dirname "$target")"',
+      'fi',
+      'supports_streaming',
+    ].join('\n');
+  const traceProvider = cli === 'codex' || cli === 'antigravity' ? cli : 'claude';
+  const pinnedVersion = packageSpec?.slice(packageSpec.lastIndexOf('@') + 1);
+  firstRunTrace(traceProvider, 'CLI version check/install started', { pinnedVersion });
 
   return new Promise<void>((resolve, reject) => {
     const proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', 'sh', '-lc', script], { env: { ...process.env, SULLA_RUNTIME_DIR: sullaRuntimeDirectory() } });
@@ -42,9 +64,9 @@ function install(cli: GuestCli): Promise<void> {
     proc.stderr.on('data', (d) => { output += d.toString() });
     proc.on('close', (code) => {
       clearTimeout(timer);
-      firstRunTrace(cli === 'codex' ? 'codex' : 'claude', 'CLI version check/install completed', { success: code === 0, exitCode: code, outputTail: output.trim().split('\n').slice(-3).join(' ') });
+      firstRunTrace(traceProvider, 'CLI version check/install completed', { success: code === 0, exitCode: code, outputTail: output.trim().split('\n').slice(-3).join(' ') });
       if (code === 0) resolve();
-      else reject(new Error(`npm exited ${ code }: ${ output.trim().split('\n').slice(-3).join(' ') }`));
+      else reject(new Error(`Installing ${ cli } exited ${ code }: ${ output.trim().split('\n').slice(-3).join(' ') }`));
     });
     proc.on('error', (err) => { clearTimeout(timer); reject(err) });
   });
@@ -60,7 +82,7 @@ export function ensureGuestCli(cli: GuestCli): Promise<void> {
   return run;
 }
 
-/** Install every provider CLI in the background once the VM is up. */
+/** Warm the pinned npm provider CLIs once the VM is up. */
 export function prepareGuestClis(): void {
   void (async() => {
     for (const cli of Object.keys(GUEST_CLI_PACKAGES) as GuestCli[]) {
