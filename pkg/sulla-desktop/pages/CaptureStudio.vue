@@ -469,6 +469,7 @@ import { CaptureSourceTileReplacer } from './capture-studio/services/CaptureSour
 import { CaptureWatchDeviceCatalog } from './capture-studio/services/CaptureWatchDeviceCatalog';
 import { CaptureWatchSourceProjector, type CaptureWatchDeviceOption } from './capture-studio/services/CaptureWatchSourceProjector';
 import { CaptureSourceStartup } from './capture-studio/services/CaptureSourceStartup';
+import { CaptureWatchDefaultSourceStartup } from './capture-studio/services/CaptureWatchDefaultSourceStartup';
 import { CaptureContextMenuRouter } from './capture-studio/services/CaptureContextMenuRouter';
 import { PlaybackTileController } from './capture-studio/services/PlaybackTileController';
 import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
@@ -589,6 +590,7 @@ interface Source {
   builtin: boolean;
   on:      boolean;
   isVideo: boolean;
+  errorReason?: string;
 }
 
 const sources = reactive<Source[]>([
@@ -597,6 +599,13 @@ const sources = reactive<Source[]>([
   { id: 'mic', type: 'mic', name: 'Microphone', color: 'mic', status: '—', builtin: true, on: false, isVideo: false },
   { id: 'system', type: 'system', name: 'System Audio', color: 'sys', status: '—', builtin: true, on: false, isVideo: false },
 ]);
+const defaultSourceStartup = new CaptureWatchDefaultSourceStartup({
+  sources,
+  startSource: (source, options) => {
+    const studioSource = sources.find(candidate => candidate.id === source.id);
+    return studioSource ? toggleSrc(studioSource, options) : Promise.resolve();
+  },
+});
 const selectedScreenSourceIds = reactive<Record<string, string>>({});
 const selectedScreenAreas = reactive<Record<string, boolean>>({});
 const contextMenuRouter = new CaptureContextMenuRouter();
@@ -872,7 +881,7 @@ async function disableSystemAudio(): Promise<void> {
 }
 
 // ─── Source toggles (wired to real capture) ───
-async function toggleSrc(src: Source) {
+async function toggleSrc(src: Source, options: { useSystemDefault?: boolean } = {}) {
   return sourceStartup.startSource(async() => {
   if (captureLifecycle.isClosing) return;
   if (src.type === 'camera') {
@@ -883,13 +892,14 @@ async function toggleSrc(src: Source) {
   src.on = !src.on;
 
   if (src.on) {
+    src.errorReason = '';
     try {
       if (src.type === 'screen') {
         await mediaSources.acquireScreenForSource(src.id, deviceIdMap[src.name]);
         console.log('[CaptureStudio] Screen acquired, stream:', mediaSources.screenStream.value ? 'active' : 'null', 'tracks:', mediaSources.screenStream.value?.getVideoTracks().length);
         if (!captureLifecycle.isClosing) updateStreamAssignments();
       } else if (src.type === 'camera') {
-        await mediaSources.acquireCameraForSource(src.id, deviceIdMap[src.name]);
+        await mediaSources.acquireCameraForSource(src.id, options.useSystemDefault ? undefined : deviceIdMap[src.name]);
         const stream = mediaSources.cameraStreams[src.id];
         console.log('[CaptureStudio] Camera acquired:', src.id, stream ? 'active' : 'null', 'tracks:', stream?.getVideoTracks().length);
         if (!captureLifecycle.isClosing) updateStreamAssignments();
@@ -901,8 +911,10 @@ async function toggleSrc(src: Source) {
     } catch (e: any) {
       console.error(`[CaptureStudio] Failed to acquire ${ src.type }:`, e.message || e);
       src.on = false; // revert toggle on failure
+      src.errorReason = defaultSourceStartup.reasonForFailure(src.type, e);
     }
   } else {
+    src.errorReason = '';
     if (src.type === 'screen') {
       mediaSources.releaseScreen(src.id);
     } else if (src.type === 'camera') {
@@ -2303,12 +2315,10 @@ onMounted(async() => {
   watch(() => mediaSources.screenQuality.value, v => { settings.screenQuality.value = v });
   watch(() => mediaSources.cameraQuality.value, v => { settings.cameraQuality.value = v });
 
-  // 4. Auto-enable mic
-  loadingMessage.value = 'Enabling microphone...';
-  const micSrc = sources.find(s => s.id === 'mic');
-  if (micSrc && !micSrc.on) {
-    await toggleSrc(micSrc);
-  }
+  // 4. Auto-enable default camera and mic independently. Leaving the device ID
+  // unset lets the platform choose the current system default at this open.
+  loadingMessage.value = 'Enabling camera and microphone...';
+  await defaultSourceStartup.startDefaults();
 
   // 5. Set initial layout and start meters
   autoAssign();

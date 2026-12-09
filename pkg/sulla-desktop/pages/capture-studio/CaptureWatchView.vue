@@ -233,7 +233,7 @@ function sourceTypeLabel(type: string): string {
   return 'CUSTOM';
 }
 
-function sourceStateLabel(state: CaptureWatchSource['state']): string { return state === 'recording' ? 'Recording' : state === 'paused' ? 'Paused' : 'Off'; }
+function sourceStateLabel(state: CaptureWatchSource['state']): string { return state === 'recording' ? 'Recording' : state === 'paused' ? 'Paused' : state === 'on' ? 'On' : 'Off'; }
 function qualityOptionsFor(type: string): { id: string; label: string }[] { return type === 'screen' ? screenQualityOptions : cameraQualityOptions; }
 
 function showWatchContextMenu(event: MouseEvent, source: CaptureWatchSource): void {
@@ -273,8 +273,8 @@ function mainMeterBars(level: number): number[] {
 </script>
 
 <style scoped>
-.watch-view { position: absolute; inset: 18px 22px 104px; display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 22px; min-width: 0; min-height: 0; color: var(--text-primary); }
-.watch-main, .watch-rail { min-width: 0; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.watch-view { position: absolute; inset: 18px 22px 104px; display: grid; grid-template-columns: minmax(0, 1fr) 360px; align-items: start; gap: 22px; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; scrollbar-width: thin; color: var(--text-primary); }
+.watch-main, .watch-rail { min-width: 0; overflow: visible; }
 .watch-main { padding: 0 2px 18px 0; }
 .watch-player { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 16 / 9; overflow: hidden; border: 1px solid var(--border-default); border-radius: 16px; background: #171a20; box-shadow: 0 12px 34px color-mix(in srgb, var(--shadow) 34%, transparent); }
 .watch-player > video { width: 100%; height: 100%; object-fit: contain; }
@@ -288,10 +288,12 @@ function mainMeterBars(level: number): number[] {
 .watch-player-status i, .watch-heading-state i, .watch-source-state i { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: currentColor; }
 .watch-state-recording { color: var(--status-error); }
 .watch-state-paused { color: var(--status-warning); }
+.watch-state-on { color: var(--status-success); }
 .watch-state-off { color: var(--text-dim); }
-.watch-player-status.watch-state-recording, .watch-player-status.watch-state-paused, .watch-player-status.watch-state-off { color: #fff; }
+.watch-player-status.watch-state-recording, .watch-player-status.watch-state-paused, .watch-player-status.watch-state-on, .watch-player-status.watch-state-off { color: #fff; }
 .watch-player-status.watch-state-recording i { background: var(--status-error); }
 .watch-player-status.watch-state-paused i { background: var(--status-warning); }
+.watch-player-status.watch-state-on i { background: var(--status-success); }
 .watch-player-status.watch-state-off i { background: #aeb6c2; }
 .watch-stream-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 14px; padding: 13px 2px 0; }
 .watch-stream-heading h2 { margin: 0; overflow: hidden; text-overflow: ellipsis; font-size: 20px; font-weight: 650; }
@@ -337,5 +339,5 @@ function mainMeterBars(level: number): number[] {
 .watch-source-state i { width: 6px; height: 6px; flex-basis: 6px; }
 .watch-empty { padding: 12px; color: var(--text-secondary); font-size: 12px; }
 @media (max-width: 1000px) { .watch-view { grid-template-columns: minmax(0, 1fr) minmax(260px, 32%); gap: 14px; inset-inline: 14px; } }
-@media (max-width: 720px) { .watch-view { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; overflow-y: auto; inset: 12px 12px 104px; } .watch-main, .watch-rail { overflow: visible; } .watch-rail { padding-bottom: 20px; } .watch-stream-row { grid-template-columns: 138px minmax(0, 1fr); } }
+@media (max-width: 720px) { .watch-view { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto; inset: 12px 12px 104px; } .watch-rail { padding-bottom: 20px; } .watch-stream-row { grid-template-columns: 138px minmax(0, 1fr); } }
 </style>
