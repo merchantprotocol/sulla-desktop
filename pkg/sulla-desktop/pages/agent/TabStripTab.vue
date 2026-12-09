@@ -101,7 +101,14 @@
         class="tab-favicon-svg"
       ><path :d="tab.iconPath || GENERIC_TAB_ICON_PATH" /></svg>
       <span
-        v-if="tab.activity && tab.activity !== 'idle' && tab.activity !== 'working'"
+        v-if="tab.browserActivity"
+        class="tab-browser-activity-dot"
+        :class="`tab-browser-activity-${tab.browserActivity}`"
+        role="img"
+        :aria-label="browserActivityLabels[tab.browserActivity]"
+      />
+      <span
+        v-else-if="tab.activity && tab.activity !== 'idle' && tab.activity !== 'working'"
         class="tab-activity-dot"
         :class="`tab-activity-${tab.activity}`"
         role="img"
@@ -162,6 +169,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { BrowserTabMode } from '@pkg/composables/useBrowserTabs';
 import { TabNeedsYouIconResolver } from '@pkg/composables/TabNeedsYouIconResolver';
 import type { ThreadActivityState } from '@pkg/pages/chat/messages/threadActivity';
+import type { ChatTabBrowserActivityState } from '@pkg/shared/ChatTabActivity';
 
 interface TabStripTabData {
   id:         string;
@@ -171,6 +179,7 @@ interface TabStripTabData {
   pinned:     boolean;
   working:    boolean;
   activity?:  ThreadActivityState;
+  browserActivity?: ChatTabBrowserActivityState;
   statusLine: string;
   native?:    boolean;
   favicon?:   string;
@@ -213,6 +222,11 @@ const labelElement = ref<HTMLSpanElement | null>(null);
 const labelOverflows = ref(false);
 let labelResizeObserver: ResizeObserver | null = null;
 const GENERIC_TAB_ICON_PATH = 'M4 4h16v16H4zM8 8h8M8 12h8M8 16h5';
+const browserActivityLabels: Record<ChatTabBrowserActivityState, string> = {
+  working: 'Agent browser is working',
+  needs_you: 'Agent browser needs you',
+  error: 'Agent browser page failed to load',
+};
 const needsYouIconResolver = new TabNeedsYouIconResolver();
 const statusIcon = computed(() => needsYouIconResolver.resolve(props.tab.mode, props.tab.activity, props.tab.iconPath || GENERIC_TAB_ICON_PATH));
 function onPointerDown(event: PointerEvent, index: number): void {
@@ -222,6 +236,7 @@ function onPointerDown(event: PointerEvent, index: number): void {
 const accessibleLabel = computed(() => [
   props.tab.label,
   props.tab.activity && props.tab.activity !== 'idle' ? props.activityLabels[props.tab.activity] : '',
+  props.tab.browserActivity ? browserActivityLabels[props.tab.browserActivity] : '',
   props.tab.pinned ? 'Pinned' : '',
 ].filter(Boolean).join(' · '));
 

@@ -33,15 +33,31 @@
         <DetailedTimeline
           v-if="reportingLevel === 'debug'"
           :items="detailedTimeline"
+          :browser-sessions="browserSessions"
+          :toast-controller="actionToasts"
           :register-element="(id, element) => jumper.register(id, element)"
           @stop="controller.stop()"
           @resend="resend"
+          @toggle-browser="browserExpansion.toggle($event)"
         />
         <template v-else>
-          <template v-for="(entry, index) in transcriptEntries" :key="entry.id">
+          <template v-for="(entry, index) in renderedEntries" :key="entry.id">
             <div
+              v-if="entry.kind === 'browser'"
               :ref="el => jumper.register(entry.id, el)"
-              v-if="!replyCitations.attached.has(entry.id)"
+              class="report-entry browser-report-entry"
+            >
+              <AgentBrowserCard
+                :session="entry.session"
+                :expanded="entry.expanded"
+                :store="browserSessions"
+                :toast-controller="actionToasts"
+                @toggle="browserExpansion.toggle(entry.session.sessionId)"
+              />
+            </div>
+            <div
+              v-else-if="!replyCitations.attached.has(entry.id)"
+              :ref="el => jumper.register(entry.id, el)"
               class="report-entry"
             >
               <span
@@ -52,7 +68,7 @@
               <MessageRouter
                 v-if="entry.kind === 'card'"
                 :msg="entry.message"
-                :streaming-paragraph-break="reporting.isStreamingContinuation(transcriptEntries, index)"
+                :streaming-paragraph-break="reporting.isStreamingContinuation(transcriptEntries, transcriptEntries.findIndex(candidate => candidate.id === entry.id))"
               >
                 <template v-if="replyCitations.byReply.has(entry.id)" #sources>
                   <div
@@ -104,6 +120,7 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
+import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
 import MessageRouter from './MessageRouter.vue';
 import DetailedTimeline from './DetailedTimeline.vue';
 import CitationRow from '../citation/CitationRow.vue';
@@ -130,9 +147,22 @@ import type { UserMessage } from '../../models/Message';
 import { TypingIndicatorState } from './TypingIndicatorState';
 import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
+import { CHAT_ACTION_TOAST_KEY } from '../../services/browser/ChatActionToastController';
+import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
+import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from '../../services/browser/InlineBrowserTranscriptProjection';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
+const browserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY);
+if (!browserSessions) throw new Error('Transcript requires the ChatPage inline browser session store.');
+const actionToasts = inject(CHAT_ACTION_TOAST_KEY);
+if (!actionToasts) throw new Error('Transcript requires the ChatPage chat action toast controller.');
+const browserExpansion = new InlineBrowserCardExpansionState();
+const browserProjection = new InlineBrowserTranscriptProjection();
+const rootThreadId = computed(() => controller.thread.value.backendThreadId ?? controller.thread.value.id);
+const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadId.value));
+watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
+watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
 const reporting = new TranscriptReporting();
 const decisions = ChatDecisions.useChatDecisions();
@@ -162,6 +192,12 @@ const transcriptEntries = computed(() => reporting.standardEntries(
   item => !!resultActivity(item).decision,
   transcriptDecisionRecords.value,
   controller.isRunning.value,
+));
+const renderedEntries = computed(() => browserProjection.project(
+  transcriptEntries.value,
+  chatBrowserSessions.value,
+  rootThreadId.value,
+  browserExpansion,
 ));
 const replyCitations = computed(() => citationProjection.project(transcriptEntries.value));
 function reportLabelVisible(entry: TranscriptEntry): boolean {
@@ -222,16 +258,25 @@ async function loadOlderOnScroll(): Promise<void> {
   } finally { if (epoch === pageEpoch) loadingOlder = false; }
 }
 onMounted(() => { window.addEventListener('chat:jump-to-message', onJump); scroller.value?.addEventListener('scroll', loadOlderOnScroll, { passive: true }); });
-onBeforeUnmount(() => { pageEpoch++; window.removeEventListener('chat:jump-to-message', onJump); scroller.value?.removeEventListener('scroll', loadOlderOnScroll); });
+onBeforeUnmount(() => {
+  pageEpoch++;
+  window.removeEventListener('chat:jump-to-message', onJump);
+  scroller.value?.removeEventListener('scroll', loadOlderOnScroll);
+});
 
 // Sent but nothing back yet: show a live "working" row instead of nothing.
 const waiting = computed(() => waitingOn(controller.messages.value, controller.isRunning.value));
-const detailedTimeline = computed(() => timelineProjection.project(
-  transcriptMessages.value,
-  transcriptEntries.value,
-  agentState?.snapshot.value.rows,
-  typingIndicator.waitingFallbackVisible ? waiting.value : null,
-  threadAgentActivity?.traceHistories.value,
+const detailedTimeline = computed(() => browserProjection.projectDetailed(
+  timelineProjection.project(
+    transcriptMessages.value,
+    transcriptEntries.value,
+    agentState?.snapshot.value.rows,
+    typingIndicator.waitingFallbackVisible ? waiting.value : null,
+    threadAgentActivity?.traceHistories.value,
+  ),
+  chatBrowserSessions.value,
+  rootThreadId.value,
+  browserExpansion,
 ));
 function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
   const entries: Array<{ id: string; sourceId?: string }> = [];
@@ -239,7 +284,8 @@ function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
     if (item.kind === 'header') continue;
     if (item.kind === 'trace') entries.push({ id: item.row.id, sourceId: item.row.sourceMessageId });
     else if (item.kind === 'message') entries.push({ id: item.entry.id, sourceId: item.entry.sourceId });
-    else entries.push({ id: item.id, sourceId: String(item.message.id) });
+    else if (item.kind === 'waiting') entries.push({ id: item.id, sourceId: String(item.message.id) });
+    else entries.push({ id: item.id, sourceId: item.id });
   }
   return entries;
 }

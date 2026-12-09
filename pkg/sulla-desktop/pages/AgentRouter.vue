@@ -670,8 +670,9 @@ function onAgentCommand(_event: any, args: any) {
   case 'open-url': {
     const url = args.url || 'about:blank';
     const tab = createTab(url);
-
-    router.push(`/Browser/${ tab.id }`);
+    // New windows requested by an inline agent session are background tabs.
+    // Creating the tab is enough; routing would steal the human's current page.
+    if (args.agentOrigin !== true) router.push(`/Browser/${ tab.id }`);
     break;
   }
   case 'support:open-session': {

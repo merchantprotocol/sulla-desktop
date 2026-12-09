@@ -48,13 +48,15 @@ export class WindowTabStripState {
   readActivity(tabId: string) {
     const snapshot = this.snapshots.get(tabId);
 
-    return { snapshot, working: this.running.has(tabId) || snapshot?.state === 'working' };
+    return { snapshot, working: this.running.has(tabId) || snapshot?.state === 'working', browserActivity: snapshot?.browserActivity };
   }
 
   setSnapshot(tabId: string, activity: ChatTabActivitySnapshot): void {
     const previous = this.snapshots.get(tabId);
 
-    if (previous?.state !== activity.state || previous?.detail !== activity.detail) this.snapshots.set(tabId, activity);
+    if (previous?.state !== activity.state || previous?.detail !== activity.detail || previous?.browserActivity !== activity.browserActivity) {
+      this.snapshots.set(tabId, activity);
+    }
   }
 
   clearSnapshot(tabId: string): void {

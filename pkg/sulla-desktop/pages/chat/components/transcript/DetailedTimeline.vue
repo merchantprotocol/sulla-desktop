@@ -33,6 +33,19 @@
               :row="item.row"
             />
             <li
+              v-else-if="item.kind === 'browser'"
+              :ref="element => registerLine(item.id, element)"
+              class="dtr-browser"
+            >
+              <AgentBrowserCard
+                :session="item.session"
+                :expanded="item.expanded"
+                :store="browserSessions"
+                :toast-controller="toastController"
+                @toggle="$emit('toggle-browser', item.session.sessionId)"
+              />
+            </li>
+            <li
               v-else-if="item.kind === 'waiting'"
               :ref="element => registerLine(item.id, element)"
               class="dtr-waiting"
@@ -78,6 +91,9 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
+import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
+import type { InlineBrowserSessionStore } from '../../services/browser/InlineBrowserSessionStore';
+import type { ChatActionToastController } from '../../services/browser/ChatActionToastController';
 import MessageRouter from './MessageRouter.vue';
 import TraceRow from './TraceRow.vue';
 import TurnWaiting from './TurnWaiting.vue';
@@ -88,8 +104,10 @@ import type { TraceRow as TraceRowModel } from './traceTypes';
 const props = defineProps<{
   items: readonly DetailedTimelineItem[];
   registerElement: (id: string, element: unknown) => void;
+  browserSessions: InlineBrowserSessionStore;
+  toastController: ChatActionToastController;
 }>();
-defineEmits<{ (event: 'stop'): void; (event: 'resend'): void }>();
+defineEmits<{ (event: 'stop'): void; (event: 'resend'): void; (event: 'toggle-browser', sessionId: string): void }>();
 const segmenter = new DetailedTimelineSegmenter();
 const elementRegistrar = new DetailedTimelineElementRegistrar(props.registerElement);
 const segments = computed(() => segmenter.segment(props.items));
@@ -121,6 +139,7 @@ function registerLine(id: string, element: unknown): void { props.registerElemen
 .dtr-th code { font: 11.5px var(--font-mono, ui-monospace, monospace); }
 .dtr-th span { white-space: nowrap; }
 .dtr-message { position: relative; min-width: 0; padding: 2px 0; list-style: none; }
+.dtr-browser { position: relative; min-width: 0; padding: 2px 0; list-style: none; }
 .dtr-message-content { min-width: 0; margin-left: 34px; }
 .dtr-message-content :deep(.chat-body) { overflow-wrap: anywhere; overflow-x: auto; }
 .dtr-message-label { display: block; margin: 0 0 4px; color: var(--text-muted); font: 10px var(--font-mono, ui-monospace, monospace); letter-spacing: .06em; text-transform: uppercase; }
