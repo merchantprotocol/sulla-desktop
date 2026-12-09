@@ -18,7 +18,6 @@ import { DecisionRouteResolver } from './DecisionRouteResolver';
 import { DecisionAskerWaiter, type DecisionQuestionAskerWaiter } from './DecisionAskerWaiter';
 import { DecisionEscalationService } from './DecisionEscalationService';
 import { DecisionHolderNotifier } from './DecisionHolderNotifier';
-import { DecisionParentFyiNotifier } from './DecisionParentFyiNotifier';
 import { RoutedQuestionAnswerRecovery } from './RoutedQuestionAnswerRecovery';
 import { DecisionChatCardComposer, type DecisionChatCard } from './DecisionChatCard';
 import { DecisionCardTargetResolver } from './DecisionCardTargetResolver';
@@ -29,16 +28,6 @@ import { PublishApprovalSettlement, type PublishApprovalSupersededBy, type Publi
 import type { PublishBatch, PublishBatchResult } from '@pkg/shared/publishBatch';
 import type { DecisionActor, DecisionAgentAction, DecisionOutcome, DecisionRecord, DecisionResponse, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
 import type { DecisionSettlementStatus, DecisionTransitionActor } from '../repositories/DecisionRouteTransitionSqlBuilder';
-
-export interface BlockerDecisionInput {
-  conversationId: string;
-  channel: string;
-  jobId: string;
-  taskIndex: number;
-  label: string;
-  blockers: string[];
-  blockersChanged: boolean;
-}
 
 interface DecisionWaitEntry {
   record: DecisionRecord;
@@ -65,7 +54,6 @@ export class DecisionService {
   private readonly authorityPolicy: DecisionAuthorityPolicy;
   private readonly routeResolver: DecisionRouteResolver;
   private readonly askerWaiter: DecisionQuestionAskerWaiter;
-  private readonly parentFyiNotifier: DecisionParentFyiNotifier;
   private readonly cardTargets: DecisionCardTargetResolver;
   private readonly cardWriter: DecisionChatCardWriter;
   private readonly cardBackfill: DecisionCardBackfill;
@@ -84,7 +72,6 @@ export class DecisionService {
       askerWaiter?: DecisionQuestionAskerWaiter;
       escalation?: DecisionService['escalation'];
       holderNotifier?: DecisionHolderNotifier;
-      parentFyiNotifier?: DecisionParentFyiNotifier;
       cardTargets?: DecisionCardTargetResolver;
       cardWriter?: DecisionChatCardWriter;
       /** Where live decisions without a chat card are found and given one; defaults to the card outbox table. */
@@ -97,23 +84,19 @@ export class DecisionService {
     this.authorityPolicy = repositories.authorityPolicy ?? new DecisionAuthorityPolicy();
     this.routeResolver = repositories.routeResolver ?? new DecisionRouteResolver(this.pendingDecisions);
     this.askerWaiter = repositories.askerWaiter ?? new DecisionAskerWaiter();
-    this.parentFyiNotifier = repositories.parentFyiNotifier ?? new DecisionParentFyiNotifier(undefined, this.authorityPolicy);
     this.cardTargets = repositories.cardTargets ?? new DecisionCardTargetResolver(this.pendingDecisions);
     const outbox = new DecisionChatCardOutboxRepository(postgresClient);
     this.cardWriter = repositories.cardWriter ?? new DecisionChatCardWriter(outbox, async() => getWebSocketClientService());
     this.cardBackfill = new DecisionCardBackfill(repositories.cardBackfillStore ?? outbox, this.cardComposer, this.cardTargets);
     this.lateAnswerHandler = lateAnswerHandler ?? new LateDecisionAnswerHandler(
       this.pendingDecisions,
-      { find: (conversationId, options) => this.pendingDecisions.findConversation(conversationId, options) },
       new LazyLateAnswerMessageSender(() => getWebSocketClientService()),
     );
     this.escalation = repositories.escalation ?? new DecisionEscalationService({
       findById: id => this.pendingDecisions.findById(id),
-      openRoutedQuestions: async() => await this.pendingDecisions.openRoutedQuestions?.() ?? [],
       claimHolder: (id, index, actor, patch) => this.pendingDecisions.claimHolder(id, index, actor, patch),
-      advanceHolder: (id, index, actor, patch, history, deadlineNow) => this.pendingDecisions.advanceHolder(id, index, actor, patch, history, deadlineNow),
-      settleAs: (id, index, actor, status, patch, history) => this.pendingDecisions.settleAs(id, index, actor, status, patch, history),
-    }, this.routeResolver, this.authorityPolicy, repositories.holderNotifier ?? new DecisionHolderNotifier(),
+      advanceHolder: (id, index, actor, patch, history) => this.pendingDecisions.advanceHolder(id, index, actor, patch, history),
+    }, this.authorityPolicy, repositories.holderNotifier ?? new DecisionHolderNotifier(),
     (actor, response) => this.resolveAs(actor, response), record => this.changed(record));
     this.publishApprovals = new PublishApprovalSettlement(this.decisions, this.pendingDecisions, {
       create:           (input, timeoutMs, signal) => this.createRequest(input, timeoutMs, signal),
@@ -141,11 +124,7 @@ export class DecisionService {
     return pending;
   }
 
-  /**
-   * The one chat card for a new decision, placed in its nearest human-visible
-   * conversation. The record keeps that chat's id, so every chat (and Decide)
-   * agrees on where the card lives and no other chat rebuilds a second copy.
-   */
+  /** One card per decision, targeted to the asker's direct parent even when that parent is hidden. */
   private async cardFor(record: DecisionRecord): Promise<DecisionChatCard> {
     const card = this.cardComposer.compose(record, await this.cardTargets.resolve(record));
     record.cardConversationId = card.threadId;
@@ -180,71 +159,6 @@ export class DecisionService {
   }
 
   private questionWrites = Promise.resolve();
-  private blockerWrites = Promise.resolve();
-
-  /** Create, keep, or withdraw the one live decision representing a task's latest blocker. */
-  reconcileBlockerDecision(input: BlockerDecisionInput): Promise<void> {
-    const operation = this.blockerWrites.then(() => this.applyBlockerDecision(input));
-    this.blockerWrites = operation.then(() => undefined, () => undefined);
-    return operation;
-  }
-
-  /** Current blocker decisions are the authoritative source for fleet Blocked state. */
-  async openBlockerTaskKeys(jobIds: string[]): Promise<Set<string>> {
-    return await this.pendingDecisions.openBlockerTaskKeys?.(jobIds) ?? new Set();
-  }
-
-  private async applyBlockerDecision(input: BlockerDecisionInput): Promise<void> {
-    const latest = await this.pendingDecisions.latestBlockerForTask?.(input.jobId, input.taskIndex);
-    const isOpen = !!latest && ['pending', 'deferred'].includes(latest.status) &&
-      latest.attention !== 'answered' && latest.attention !== 'dismissed';
-    const text = input.blockers.join('; ');
-
-    if (input.blockers.length === 0) {
-      if (latest && isOpen) {
-        const withdrawn = await this.pendingDecisions.dismissBlockerForTask?.(latest.id, input.jobId, input.taskIndex);
-        if (withdrawn) this.changed(withdrawn);
-      }
-      return;
-    }
-
-    // Retry publication when a prior report persisted its check-in but failed
-    // before its decision row was saved. A matching answered decision is still
-    // terminal: retries must not reopen a question the parent already answered.
-    if (!input.blockersChanged) {
-      if (latest?.payload?.blockerText === text) {
-        if (isOpen && latest.route?.authority === 'any' && latest.route.deliveredAt == null) {
-          await this.escalation.start(latest);
-        }
-        return;
-      }
-    }
-
-    // A changed blocker replaces the old obligation with a fresh decision id.
-    if (latest && isOpen) {
-      const withdrawn = await this.pendingDecisions.dismissBlockerForTask?.(latest.id, input.jobId, input.taskIndex);
-      if (withdrawn) this.changed(withdrawn);
-    }
-
-    const title = `Blocker from ${ input.label } (job ${ input.jobId } task ${ input.taskIndex })`;
-    await this.requestQuestion({
-      conversationId: input.conversationId,
-      channel: input.channel,
-      title,
-      questions: [{
-        question: `${ input.label } reported a blocker for job ${ input.jobId }, task ${ input.taskIndex }: ${ text }\n\nReply with agents/answer_decision; any selected text, including free text, is delivered to the worker.`,
-        header: 'Worker blocker',
-        options: [{ label: 'Acknowledged; continue' }],
-      }],
-      payload: {
-        blockerDecision: 'true',
-        blockerJobId: input.jobId,
-        blockerTaskIndex: String(input.taskIndex),
-        blockerText: text,
-      },
-    }, undefined, { reuseOpenQuestion: false, parkAsker: false });
-  }
-
   /** Human questions outlive tool transports; answers always use the durable mailbox. */
   requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>, signal?: AbortSignal,
     options: { reuseOpenQuestion?: boolean; parkAsker?: boolean } = {}): Promise<{ record: DecisionRecord; reused: boolean; parked?: boolean }> {
@@ -268,10 +182,9 @@ export class DecisionService {
       if (signal?.aborted) throw new Error('Request cancelled');
       const now = Date.now();
       const candidate = { ...input, kind: 'question' as const };
-      const authority = this.authorityPolicy.classify(candidate);
-      const chain = authority === 'any' ? await this.routeResolver.resolve(input.conversationId, input.channel) : [];
-      const route = authority === 'any' && chain.some(entry => entry.kind === 'agent')
-        ? { authority, chain, holderIndex: 0, holderSince: now, history: [] }
+      const chain = await this.routeResolver.resolve(input.conversationId, input.channel);
+      const route = chain.some(entry => entry.kind === 'agent')
+        ? { authority: 'any' as const, chain, holderIndex: 0, holderSince: now, history: [] }
         : undefined;
       const record: DecisionRecord = {
         ...input,
@@ -287,7 +200,6 @@ export class DecisionService {
       };
       const card = await this.cardFor(record);
       await this.decisions.insert(record, this.session, card);
-      await this.parentFyiNotifier.notify(record);
       const parked = options.parkAsker === false ? false : await this.askerWaiter.parkQuestionAsker(asker, record.id);
       const startEscalation = record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
       return { record, reused: false, startEscalation, card, ...(parked ? { parked: true } : {}) };
@@ -316,10 +228,22 @@ export class DecisionService {
     if (signal?.aborted) throw new Error('Request cancelled');
     if (!input.conversationId || !input.channel) throw new Error('Approval requires the original conversation. No action was executed.');
     const now = Date.now();
+    const asker = await this.pendingDecisions.taskForThread?.(input.conversationId);
     const relatedConversationIds = await this.pendingDecisions.ancestry(input.conversationId);
+    const chain = await this.routeResolver.resolve(input.conversationId, input.channel);
+    const route = chain.some(entry => entry.kind === 'agent')
+      ? { authority: 'any' as const, chain, holderIndex: 0, holderSince: now, history: [] }
+      : undefined;
     const record: DecisionRecord = {
-      ...input, relatedConversationIds,
+      ...input,
+      ...(asker ? { requestedBy: { agentId: asker.agentId || asker.label || 'agent', label: asker.label, jobId: asker.jobId, taskIndex: asker.taskIndex } } : {}),
+      relatedConversationIds,
+      ...(route ? { route } : {}),
       id: randomUUID(), status: 'pending', attention: 'active', createdAt: now, expiresAt: now + timeoutMs,
+      payload: {
+        ...input.payload,
+        ...(asker ? { askerJobId: asker.jobId, askerTaskIndex: String(asker.taskIndex) } : {}),
+      },
     };
     let settle!: (value: DecisionOutcome) => void;
     const result = new Promise<DecisionOutcome>(resolve => { settle = resolve });
@@ -327,7 +251,7 @@ export class DecisionService {
     const card = await this.cardFor(record);
     const register = async() => {
       await this.decisions.insert(record, this.session, card);
-      await this.parentFyiNotifier.notify(record);
+      if (record.route) await this.escalation.start(record);
       const timer = setTimeout(() => { this.expire(record.id) }, timeoutMs);
       timer.unref?.();
       this.waiting.set(record.id, { record, settle, timer, busy: false, cleanup: () => signal?.removeEventListener('abort', abort) });
@@ -527,16 +451,16 @@ export class DecisionService {
     return this.escalation.answerAsAgent(threadId, decisionId, action, answers, note);
   }
 
-  /** Persist a human question answer before changing the card or completing a live waiter. */
-  private async resolveHumanQuestionAnswer(record: DecisionRecord, response: DecisionResponse, entry?: DecisionWaitEntry) {
+  /** Persist every question answer before changing the card or completing a live waiter. */
+  private async resolveQuestionAnswer(record: DecisionRecord, response: DecisionResponse, actor: DecisionActor, entry?: DecisionWaitEntry) {
     if (entry?.busy) return { settled: false, conversationId: record.conversationId, reason: 'Already answered, unavailable, or not this conversation.' };
     if (entry) entry.busy = true;
     try {
-      const receipt = await this.lateAnswerHandler.handle({ ...record, answeredBy: { kind: 'human' } }, response);
+      const receipt = await this.lateAnswerHandler.handle({ ...record, answeredBy: actor }, response);
       if (!receipt.settled) return { ...receipt, conversationId: record.conversationId };
 
       const persisted = await this.pendingDecisions.findById(record.id);
-      if (!this.confirmsDurableHumanAnswer(persisted, record, response)) {
+      if (!this.confirmsDurableQuestionAnswer(persisted, record, response, actor)) {
         return { settled: false, conversationId: record.conversationId,
           reason: receipt.reason ?? 'The answer could not be confirmed in the original conversation.' };
       }
@@ -546,9 +470,8 @@ export class DecisionService {
         entry.cleanup();
         clearTimeout(entry.timer);
         this.waiting.delete(response.id);
-        // A stopped/cancelled origin retains the transcript but cannot resume its old waiter.
         if (persisted.answerDelivery !== 'unavailable') {
-          entry.settle({ status: 'answered', answers: persisted.answers ?? [], answeredBy: persisted.answeredBy ?? { kind: 'human' } });
+          entry.settle({ status: 'answered', answers: persisted.answers ?? [], answeredBy: persisted.answeredBy ?? actor });
         }
       }
       this.changed(persisted);
@@ -558,9 +481,10 @@ export class DecisionService {
     }
   }
 
-  private confirmsDurableHumanAnswer(persisted: DecisionRecord | undefined, record: DecisionRecord, response: DecisionResponse): persisted is DecisionRecord {
-    if (!persisted || persisted.kind !== 'question' || persisted.status !== 'answered' || persisted.answeredBy?.kind !== 'human' ||
+  private confirmsDurableQuestionAnswer(persisted: DecisionRecord | undefined, record: DecisionRecord, response: DecisionResponse, actor: DecisionActor): persisted is DecisionRecord {
+    if (!persisted || persisted.kind !== 'question' || persisted.status !== 'answered' || persisted.answeredBy?.kind !== actor.kind ||
       !['queued', 'processing', 'delivered', 'unavailable', 'interrupted'].includes(persisted.answerDelivery ?? '')) return false;
+    if (actor.kind === 'agent' && (persisted.answeredBy?.kind !== 'agent' || persisted.answeredBy.threadId !== actor.threadId)) return false;
     const questions = record.questions ?? [];
     if (!Array.isArray(response.answers) || response.answers.length !== questions.length) return false;
     const submitted = response.answers.map((answer, index) => ({
@@ -579,106 +503,63 @@ export class DecisionService {
       : entry.record;
     if (!record || record.conversationId !== response.conversationId) return { settled: false, reason: 'Request is no longer waiting.' };
     if (entry) entry.record = record;
-    if (this.publishApprovals.isPublishApproval(record)) {
-      return this.publishApprovals.resolve(record, response, actor);
+
+    const agentAction: DecisionAgentAction | undefined = record.kind === 'approval'
+      ? response.action === 'approved' ? 'approve' : response.action === 'denied' ? 'deny' : undefined
+      : response.action === 'answered' ? 'answer' : response.action === 'passed' ? 'pass' : undefined;
+    if (actor.kind === 'agent' && (!agentAction || !await this.escalation.authorize(record, actor, agentAction))) {
+      return { settled: false, reason: 'The answering thread is not in this asker’s parent chain.' };
     }
-    const agentHolder = record.kind === 'question' && record.route?.authority === 'any' && record.route.chain[record.route.holderIndex]?.kind === 'agent';
-    const agentAction: DecisionAgentAction | undefined = response.action === 'answered' ? 'answer' : response.action === 'passed' ? 'pass' : undefined;
-    if (actor.kind === 'agent' && (!agentHolder || !agentAction || !await this.escalation.authorize(record, actor, agentAction))) {
-      return { settled: false, reason: 'Only the authorized holder may take that action.' };
-    }
-    if (actor.kind === 'human' && agentHolder && response.action === 'answered') {
-      // Current creator invariant: requestQuestion() creates routed questions durably and never registers a DecisionWaitEntry.
-      // createRequest() registers timed waiters, and no production caller supplies routed questions through that separate path.
-      if (entry?.busy) return { settled: false, reason: 'Already answered, unavailable, or not this conversation.' };
-      return this.escalation.answerAsHuman(record, response, answered => this.lateAnswerHandler.handle(answered, response));
-    }
+    if (this.publishApprovals.isPublishApproval(record)) return this.publishApprovals.resolve(record, response, actor);
+    if (record.kind === 'question' && response.action === 'answered') return this.resolveQuestionAnswer(record, response, actor, entry);
+
     if (response.action === 'passed') {
       if (entry?.busy) return { settled: false, reason: 'Already answered or unavailable.' };
       if (entry) entry.busy = true;
       try {
-        if (actor.kind !== 'agent' || !agentHolder || !await this.escalation.passFromResolveAs(record, actor, response.note)) return { settled: false, reason: 'Decision is no longer held by this agent.' };
+        if (actor.kind !== 'agent' || !await this.escalation.passFromResolveAs(record, actor, response.note)) {
+          return { settled: false, reason: 'Decision could not be passed to the next ancestor.' };
+        }
         const updated = await this.pendingDecisions.findById?.(record.id);
         if (updated) { if (entry) entry.record = updated; this.changed(updated) }
         return { settled: true, conversationId: record.conversationId };
       } finally { if (entry) entry.busy = false }
     }
-    if (actor.kind === 'human' && record.kind === 'question' && response.action === 'answered') {
-      return this.resolveHumanQuestionAnswer(entry?.record ?? record, response, entry);
-    }
-    if (!entry) {
-      // Generic approvals authorize one live operation. A durable row without its waiter is history, not authority.
-      // Files publish approvals are intentionally durable and remain decidable without an in-memory waiter.
-      if (record.kind === 'approval' && actor.kind === 'human' && !record.payload?.filesPublishRequestId &&
-          ['pending', 'deferred'].includes(record.status)) {
-        const unavailable = await this.decisions.expirePending(record.id);
-        if (unavailable) {
-          this.changed(unavailable);
-          return { settled: false, reason: 'Request is no longer waiting.' };
-        }
-      }
-      if (actor.kind !== 'human' && record.kind === 'question' && (record.status === 'expired' || record.payload?.answerRoute === 'inbox') && response.action === 'answered') {
-        const receipt = await this.lateAnswerHandler.handle({ ...record, answeredBy: actor }, response);
-        const updated = await this.pendingDecisions.findById(record.id);
-        if (updated) this.changed(updated);
-        return receipt;
-      }
+
+    if (record.kind !== 'approval' || !['approved', 'denied', 'deferred'].includes(response.action)) {
       return { settled: false, reason: 'Request is no longer waiting.' };
     }
-    if (entry.busy) {
-      return { settled: false, reason: 'Already answered, unavailable, or not this conversation.' };
-    }
-    entry.busy = true;
+    if (entry?.busy) return { settled: false, reason: 'Already answered, unavailable, or not this conversation.' };
+    if (entry) entry.busy = true;
     try {
-      if (Date.now() >= entry.record.expiresAt) {
-        entry.busy = false;
+      if (Date.now() >= record.expiresAt) {
+        if (entry) entry.busy = false;
         await this.expire(response.id);
-      const expired = entry.record;
-      if (expired?.kind === 'question' && expired.status === 'expired' && response.action === 'answered') {
-        const receipt = await this.lateAnswerHandler.handle({ ...expired, answeredBy: actor }, response);
-        const updated = await this.pendingDecisions.findById?.(expired.id);
-        if (updated) this.changed(updated);
-        return receipt;
-      }
-      return { settled: false, reason: 'This request expired. Ask for a fresh request in the original conversation.' };
+        return { settled: false, reason: 'This request expired. Ask for a fresh request in the original conversation.' };
       }
       const action = response.action;
-      if (!['approved', 'denied', 'answered', 'deferred'].includes(action)) throw new Error('Invalid decision');
-      if (entry.record.kind === 'question' && !['answered', 'deferred'].includes(action)) throw new Error('Answer the questions');
-      if (entry.record.kind === 'approval' && action === 'answered') throw new Error('Choose approve or deny');
-      let answers: DecisionOutcome['answers'] = [];
-      if (action === 'answered') {
-        const questions = entry.record.questions ?? [];
-        if (!Array.isArray(response.answers) || response.answers.length !== questions.length) throw new Error('Answer every question');
-        answers = questions.map((q, i) => {
-          const selected = response.answers![i]?.selected;
-          if (!Array.isArray(selected) || !selected.length || (!q.multiSelect && selected.length !== 1) || selected.some(s => typeof s !== 'string' || !s.trim() || s.length > 10000)) throw new Error('Answer could not be recorded.');
-          return { question: q.question, selected: selected.map(s => s.trim()) };
-        });
-      }
-      const routeHistory = action === 'deferred' || !entry.record.route ? []
-        : this.escalation.historyForAction(entry.record, actor, action, response.note);
+      const routeHistory = action === 'deferred' || !record.route ? [] : this.escalation.historyForAction(record, actor, action, response.note);
       const next: DecisionRecord = {
-        ...entry.record, status: action,
+        ...record, status: action,
         ...(action !== 'deferred' ? { attention: 'answered' as const, answeredBy: actor } : {}),
-        ...(answers.length ? { answers } : {}),
-        ...(routeHistory.length && entry.record.route ? { route: { ...entry.record.route, history: [...entry.record.route.history, ...routeHistory] } } : {}),
+        ...(routeHistory.length && record.route ? { route: { ...record.route, history: [...record.route.history, ...routeHistory] } } : {}),
       };
       const { route: _route, ...patch } = next;
-      const settled = agentHolder
-        ? await this.pendingDecisions.settleAs(response.id, record.route!.holderIndex, actor, action as DecisionSettlementStatus, patch, routeHistory)
-        : actor.kind === 'human' && await this.decisions.settle(response.id, action, next, this.session);
+      const settled = actor.kind === 'agent'
+        ? await this.decisions.settleAs(response.id, record.route?.holderIndex ?? 0, actor, action as DecisionSettlementStatus, patch, routeHistory)
+        : await this.decisions.settle(response.id, action, next, this.session);
       if (!settled) return { settled: false, reason: 'Request is no longer pending.' };
-      entry.record = agentHolder ? await this.pendingDecisions.findById?.(response.id) ?? next : next;
-      this.changed(entry.record);
-      if (action !== 'deferred') {
+      const updated = await this.pendingDecisions.findById?.(response.id) ?? next;
+      if (entry) entry.record = updated;
+      this.changed(updated);
+      if (action !== 'deferred' && entry) {
         entry.cleanup();
         clearTimeout(entry.timer);
         this.waiting.delete(response.id);
-        entry.settle({ status: action, answers, answeredBy: actor, ...(actor.kind === 'agent' && actor.note ? { note: actor.note } : {}) });
+        entry.settle({ status: action, answers: [], answeredBy: actor, ...(actor.kind === 'agent' && actor.note ? { note: actor.note } : {}) });
       }
-      return { settled: true, conversationId: entry.record.conversationId };
-    } finally { entry.busy = false }
+      return { settled: true, conversationId: updated.conversationId };
+    } finally { if (entry) entry.busy = false }
   }
 
   async expire(id: string): Promise<void> {

@@ -26,7 +26,7 @@ import {
 
 export class AskUserQuestionWorker extends BaseTool {
   name = 'ask_user_question';
-  description = 'Save persistent questions as answerable cards in this chat and in Decide and return a receipt immediately without parking the asker or holding this tool call open. The human may answer any time. An agent in the delegation chain may also answer or pass plain questions when one is available; task questions require the human. Replies identify who answered. Continue independent work or end the turn naturally; do not re-ask or infer an answer, and do not do decision-dependent work until the answer arrives as ordinary later chat input.';
+  description = 'Save persistent questions as answerable cards in this chat and in Decide and return a receipt immediately without parking the asker or holding this tool call open. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Continue independent work or end the turn naturally; do not re-ask or infer an answer, and do not do decision-dependent work until the answer arrives as ordinary later chat input.';
 
   schemaDef: InputSchemaDef = {
     questions: {

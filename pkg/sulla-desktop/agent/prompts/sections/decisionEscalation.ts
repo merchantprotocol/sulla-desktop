@@ -11,7 +11,7 @@ type ManagerToolName = 'spawn_agent' | 'agents_directory' | 'list_agents' | 'che
 
 export const DECISION_ESCALATION_GUIDANCE = `## Questions from your sub-agents
 
-A \`[Decision from <agent> (decision <id>)]\` is a question from one of your sub-agents. If your brief or the human's stated rules give the answer, use \`sulla agents/answer_decision\` with that decision id and \`action:"answer"\`; otherwise pass it up with a short note. Never guess for the human, re-ask with \`ask_user_question\`, or approve anything.`;
+A \`[Decision from <agent> (decision <id>)]\` is a question or approval from one of your descendants. Any ancestor in its parent chain may answer; for approvals use \`action:"approve"\` or \`action:"deny"\`, and for questions use \`action:"answer"\` or pass it upward with a short note. Base the choice on your instructions and available facts; never claim the human selected an option or gave consent they did not give.`;
 
 /** Only agents with both network awareness and an agent-management tool need holder guidance. */
 export class DecisionEscalationPromptSection {

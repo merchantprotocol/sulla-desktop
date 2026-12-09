@@ -42,6 +42,15 @@ describe('AnswerDecisionWorker', () => {
     });
   });
 
+  it.each(['approve', 'deny'] as const)('exposes %s for approvals through the authenticated answer path', async action => {
+    // risk: permissions — approved task decisions need the same ancestor/human delivery route as ordinary worker questions.
+    const worker = new AnswerDecisionWorker();
+    worker.name = 'agents/answer_decision';
+    await expect(worker.callWithVerifiedSession('verified-manager', { decisionId: 'approval-1', action }))
+      .resolves.toMatchObject({ success: true });
+    expect(mocked.answerAsAgent).toHaveBeenCalledExactlyOnceWith('verified-manager', 'approval-1', action, undefined, undefined);
+  });
+
   it('keeps concurrent authenticated CLI calls bound to their own verified sessions', async() => {
     // risk: identity integrity — concurrent HTTP dispatches must never exchange the parent identities used for the decision CAS.
     const worker = new AnswerDecisionWorker();

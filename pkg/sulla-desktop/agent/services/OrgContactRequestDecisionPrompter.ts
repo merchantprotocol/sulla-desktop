@@ -19,7 +19,7 @@ interface ContactQuestion {
 export interface ContactDecisionStore {
   request(input: { kind: 'question'; title: string; questions: ContactQuestion[]; channel: string; conversationId: string; payload?: DecisionRecord['payload'] }, timeoutMs: number): Promise<{
     record: { id: string };
-    result: Promise<{ status: string; answers: { selected: string[] }[] }>;
+    result: Promise<{ status: string; answers: { selected: string[] }[]; answeredBy?: { kind: 'human' | 'agent' } }>;
   }>;
 }
 
@@ -87,6 +87,9 @@ export class OrgContactRequestDecisionPrompter implements OrgContactRequestPromp
     // The decision and its chat card were saved together; the held messages are now awaiting this card.
     await prompt.shown();
     const answer = await result;
+    // Answering worker questions is open to ancestors, but releasing messages
+    // to a real person still requires the human's explicit consent.
+    if (answer.answeredBy?.kind !== 'human') return 'unanswered';
     const selected = answer.status === 'answered' ? answer.answers[0]?.selected[0] : undefined;
     const choice = selected ? this.choices[selected] : undefined;
     if (!choice) return 'unanswered';
