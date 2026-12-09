@@ -107,7 +107,7 @@ export class HumanWebsiteLoginResolver {
     if (typeof linkedUrl === 'string' && this.metadata.originFrom(linkedUrl)) return linkedUrl;
     if (!Array.isArray(item.uris)) return undefined;
     for (const entry of item.uris) {
-      const uri = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).uri : undefined;
+      const uri = entry && typeof entry === 'object' && typeof entry.uri === 'string' ? entry.uri : undefined;
       if (typeof uri === 'string' && this.metadata.originFrom(uri)) return uri;
     }
     return undefined;
