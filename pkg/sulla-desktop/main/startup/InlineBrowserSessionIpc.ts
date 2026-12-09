@@ -36,57 +36,40 @@ export class InlineBrowserSessionIpc implements MainProcessIpcStep {
   ) {}
 
   async register(ctx: MainProcessIpcContext): Promise<void> {
-    const ownerWindow = (event: Electron.IpcMainInvokeEvent): Electron.BrowserWindow => {
-      const owner = this.senderWindow(event.sender);
-      if (!owner || owner.isDestroyed()) throw new Error('Untrusted inline browser caller');
-      return owner;
-    };
-    const senderChatHost = (sender: Electron.WebContents) => this.hosts.chatTabHosts()
-      .find(host => host.contents === sender && !host.contents.isDestroyed());
-    const assertSessionOwner = async(event: Electron.IpcMainInvokeEvent, sessionId: string): Promise<Electron.BrowserWindow> => {
-      const owner = ownerWindow(event);
-      if (this.sessions.ownerWindowId(sessionId) !== owner.id) throw new Error('Inline browser session is not owned by this window');
-      const host = senderChatHost(event.sender);
-      if (host) {
-        const threadId = await this.rootThreadIdForHost(host);
-        const snapshot = this.sessions.snapshot(sessionId);
-        if (!threadId || snapshot?.rootThreadId !== threadId) throw new Error('Inline browser session is not owned by this chat');
-      } else if (owner.webContents !== event.sender) {
-        throw new Error('Untrusted inline browser caller');
-      }
-      return owner;
+    const assertSessionAvailable = (sessionId: string): void => {
+      const snapshot = this.sessions.snapshot(sessionId);
+      if (!snapshot) throw new Error('Inline browser session not found');
+      if (snapshot.status === 'closed') throw new Error('Inline browser session is closed');
+      const ownerWindowId = this.sessions.ownerWindowId(sessionId);
+      const owner = ownerWindowId === null ? null : this.windows.fromId(ownerWindowId);
+      if (!owner || owner.isDestroyed()) throw new Error('Inline browser session owner window is closed');
     };
 
-    ctx.ipc.handle(InlineBrowserChannels.list, async(event: Electron.IpcMainInvokeEvent, rootThreadId: string) => {
-      const owner = ownerWindow(event);
+    ctx.ipc.handle(InlineBrowserChannels.list, async(_event: Electron.IpcMainInvokeEvent, rootThreadId: string) => {
       if (typeof rootThreadId !== 'string' || !rootThreadId.trim()) return [];
-      const host = senderChatHost(event.sender);
-      if (host && await this.rootThreadIdForHost(host) !== rootThreadId.trim()) return [];
-      if (!host && owner.webContents !== event.sender) return [];
-      return this.sessions.listForThread(rootThreadId.trim())
-        .filter(snapshot => this.sessions.ownerWindowId(snapshot.sessionId) === owner.id);
+      return this.sessions.listForThread(rootThreadId.trim());
     });
-    ctx.ipc.handle(InlineBrowserChannels.takeControl, async(event: Electron.IpcMainInvokeEvent, sessionId: string) => {
-      await assertSessionOwner(event, sessionId);
+    ctx.ipc.handle(InlineBrowserChannels.takeControl, async(_event: Electron.IpcMainInvokeEvent, sessionId: string) => {
+      assertSessionAvailable(sessionId);
       return this.sessions.takeControl(sessionId);
     });
-    ctx.ipc.handle(InlineBrowserChannels.handBack, async(event: Electron.IpcMainInvokeEvent, sessionId: string) => {
-      await assertSessionOwner(event, sessionId);
+    ctx.ipc.handle(InlineBrowserChannels.handBack, async(_event: Electron.IpcMainInvokeEvent, sessionId: string) => {
+      assertSessionAvailable(sessionId);
       return this.sessions.handBack(sessionId);
     });
-    ctx.ipc.handle(InlineBrowserChannels.close, async(event: Electron.IpcMainInvokeEvent, sessionId: string) => {
-      await assertSessionOwner(event, sessionId);
+    ctx.ipc.handle(InlineBrowserChannels.close, async(_event: Electron.IpcMainInvokeEvent, sessionId: string) => {
+      assertSessionAvailable(sessionId);
       return this.sessions.close(sessionId, true);
     });
-    ctx.ipc.handle(InlineBrowserChannels.openInTab, async(event: Electron.IpcMainInvokeEvent, sessionId: string) => {
-      await assertSessionOwner(event, sessionId);
+    ctx.ipc.handle(InlineBrowserChannels.openInTab, async(_event: Electron.IpcMainInvokeEvent, sessionId: string) => {
+      assertSessionAvailable(sessionId);
       const opened = await this.sessions.openInTab(sessionId);
       if (!opened) throw new Error('Inline browser session is closed');
       return opened;
     });
     ctx.ipc.handle(InlineBrowserChannels.setPlacement,
-      async(event: Electron.IpcMainInvokeEvent, sessionId: string, placement: 'chat' | 'pane') => {
-        await assertSessionOwner(event, sessionId);
+      async(_event: Electron.IpcMainInvokeEvent, sessionId: string, placement: 'chat' | 'pane') => {
+        assertSessionAvailable(sessionId);
         if (placement !== 'chat' && placement !== 'pane') throw new Error('Invalid inline browser placement');
         return this.sessions.setPlacement(sessionId, placement);
       });
