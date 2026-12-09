@@ -113,7 +113,6 @@ class InMemoryDecisionDatabase {
     settleDurablePublish: async(id: string, status: DecisionRecord['status'], next: DecisionRecord) => this.transition(id, { ...next, status }),
     expirePending: async(id: string) => this.transition(id, { ...this.rows.get(id)!, status: 'expired' }) ? this.rows.get(id) : undefined,
     expireUnavailableApprovals: async() => [],
-    openPublishApprovalsForFile: async() => [],
     listRecent: async() => [...this.rows.values()].map(row => structuredClone(row)),
   };
 
@@ -135,6 +134,12 @@ class InMemoryDecisionDatabase {
     findOpenQuestion: async() => undefined,
     findById: async(id: string) => structuredClone(this.rows.get(id)),
     findApproval: async() => undefined,
+    openPublishApprovalsForFile: async(fileId: string) => [...this.rows.values()]
+      .filter(record => record.kind === 'approval' &&
+        (['pending', 'deferred'].includes(record.status) || record.status === 'approved' && record.payload?.publishApprovalStatus === 'failed') &&
+        typeof record.payload?.filesPublishRequestId === 'string' && record.payload.filesPublishRequestId.length > 0 &&
+        record.payload.fileId === fileId)
+      .map(record => structuredClone(record)),
     findConversation: async(id: string) => ({ id }),
     preserveAncestry: async() => undefined,
     expireOpenDecisions: async() => [],
