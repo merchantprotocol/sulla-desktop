@@ -72,6 +72,23 @@ function traceRecord(overrides: Record<string, unknown>): Record<string, unknown
   };
 }
 
+describe('search_conversation_logs matching lines', () => {
+  it('returns a matching log line longer than 500 characters in full', async() => { // risk: data accuracy — diagnostics must not silently lose the remainder of a matching log line
+    const fixture = new ConversationLogsFixture();
+    const line = `prefix ${ 'x'.repeat(700) } needle suffix`;
+    try {
+      fixture.writeThreadLog('thread_1_1', [line]);
+      const response = await fixture.worker.run({ thread_id: 'thread_1_1', keyword: 'needle' });
+
+      expect(response.successBoolean).toBe(true);
+      expect(response.responseString).toContain(`conv_thread_1_1.jsonl: ${ line }`);
+      expect(response.responseString).toHaveLength(`1 matching line(s) for "needle":\nconv_thread_1_1.jsonl: ${ line }`.length);
+    } finally {
+      fixture.dispose();
+    }
+  });
+});
+
 describe('search_conversation_logs chat-stall trace mode', () => {
   it('dispatches through the registered worker with default I/O dependencies', async() => {
     // risk: data accuracy — registry construction must retain production I/O defaults without constructor overrides.

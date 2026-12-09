@@ -36,7 +36,7 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'search_conversation_logs',
-    description: 'Read-only search over ~/sulla/logs/ for the Conversation Reader. Pass thread_id to resolve that conversation\'s specific log file(s) (channel-scoped .log plus the conv_<id>.jsonl event stream); omit it to scan all thread-scoped log files within a recency window (since / days). Add keyword to filter matching content. Set diagnostic_mode to chat_stall_trace to return only validated, payload-free Trace episode metadata from per-thread JSONL records. Excludes global non-thread-scoped infra logs (chat.log, dispatcher.log, index.log, etc).',
+    description: 'Read-only search over ~/sulla/logs/ for the Conversation Reader. Pass thread_id to resolve that conversation\'s specific log file(s) (channel-scoped .log plus the conv_<id>.jsonl event stream); omit it to scan all thread-scoped log files within a recency window (since / days). Add keyword to filter matching content; matching log lines are returned in full. Set diagnostic_mode to chat_stall_trace to return only validated, payload-free Trace episode metadata from per-thread JSONL records. Excludes global non-thread-scoped infra logs (chat.log, dispatcher.log, index.log, etc).',
     category:    'observation',
     schemaDef:   {
       diagnostic_mode: { type: 'enum', optional: true, enum: ['chat_stall_trace'], description: 'Safe structured diagnostic mode. chat_stall_trace reads only validated trace metadata from thread JSONL logs; keyword searches only the projected safe fields.' },

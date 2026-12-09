@@ -235,7 +235,7 @@ export class SearchConversationLogsWorker extends BaseTool {
       for (const line of content.split('\n')) {
         if (matches.length >= limit) break;
         if (line.toLowerCase().includes(keyword)) {
-          matches.push(`${ f }: ${ line.slice(0, 500) }`);
+          matches.push(`${ f }: ${ line }`);
         }
       }
     }
