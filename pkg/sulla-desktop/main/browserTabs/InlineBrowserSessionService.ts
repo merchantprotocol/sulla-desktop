@@ -476,13 +476,13 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
 
 type BrowserTabManagerPort = {
   createView(tabId: string, url: string, bounds: Electron.Rectangle, ownerWindow?: BrowserWindow | null): void;
-  getView?(tabId: string): WebContentsView | null;
+  getView(tabId: string): WebContentsView | null;
   destroyView(tabId: string): void;
   getWebContents(tabId: string): WebContents | null;
   getOwnerWindow(tabId: string): BrowserWindow | null;
   agentScreenshots: import('./AgentScreenshotCapture').AgentScreenshotCapture;
   beginTabCapture(tabId: string, wc: WebContents, once?: import('./AgentViewportPolicy').AgentViewport): import('./AgentScreenshotCapture').CapturePlacement;
-  resetInlineSurfaceHumanInput?(sessionId: string): void;
+  resetInlineSurfaceHumanInput(sessionId: string): void;
 };
 
 /** Adapter keeps view creation and capture attached to the existing browser manager's shared session. */
@@ -494,17 +494,17 @@ class BrowserTabInlineSessionViewPort implements InlineBrowserSessionViewPort {
   createView(sessionId: string, url: string): WebContentsView {
     const manager = this.manager();
     manager.createView(sessionId, url, { x: 0, y: 0, width: 0, height: 0 });
-    const view = manager.getView?.(sessionId);
-    if (!view) throw new Error('The browser view manager does not expose inline session surfaces yet.');
+    const view = manager.getView(sessionId);
+    if (!view) throw new Error('The browser view manager did not create the inline session view.');
     return view;
   }
 
   destroyView(sessionId: string): void { this.manager().destroyView(sessionId); }
-  getView(sessionId: string): WebContentsView | null { return this.manager().getView?.(sessionId) ?? null; }
+  getView(sessionId: string): WebContentsView | null { return this.manager().getView(sessionId); }
   getWebContents(sessionId: string): WebContents | null { return this.manager().getWebContents(sessionId); }
   ownerWindow(sessionId: string): BrowserWindow | null { return this.manager().getOwnerWindow(sessionId); }
   ownerWindowId(sessionId: string): number | null { return this.ownerWindow(sessionId)?.id ?? null; }
-  resetHumanInput(sessionId: string): void { this.manager().resetInlineSurfaceHumanInput?.(sessionId); }
+  resetHumanInput(sessionId: string): void { this.manager().resetInlineSurfaceHumanInput(sessionId); }
 
   createBridge(sessionId: string): GuestBridge | null {
     const manager = this.manager();
