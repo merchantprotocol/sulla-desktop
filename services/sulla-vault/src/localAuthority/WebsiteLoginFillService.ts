@@ -125,7 +125,8 @@ export class WebsiteLoginFillService {
 
         return {
           ...ciphertext,
-          accountNameSafe: this.isAccountNameSafe(input.displayNameCandidate, accountId, username),
+          // Human Login titles are the item's own metadata; only the item's AI-access level gates them.
+          accountNameSafe: humanSavedLogin || this.isAccountNameSafe(input.displayNameCandidate, accountId, username),
         };
       } catch (error) {
         if (error instanceof LocalVaultError) throw error;

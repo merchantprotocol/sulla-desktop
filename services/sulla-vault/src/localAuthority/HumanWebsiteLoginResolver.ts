@@ -39,8 +39,8 @@ export class HumanWebsiteLoginResolver {
       policy: resolved.policy,
       connected: this.isComplete(resolved),
     };
+    if (typeof item.name === 'string') listing.name = item.name;
     if (resolved.policy.level === 'full') {
-      if (typeof item.name === 'string') listing.name = item.name;
       const url = this.fullUrlFrom(item);
       if (url) listing.url = url;
       listing.username = resolved.username;

@@ -25,7 +25,7 @@ export class HumanWebsiteLoginAccountProjector {
     const accountId = linkedAccountId || accountIdOverride || this.websiteLoginMetadata.accountIdForHumanItem(item.id);
     if (!accountId || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)) return null;
     const properties: Record<string, string> = {
-      account_label: policy.level === 'full' && typeof name === 'string' ? name : 'Saved login',
+      account_label: typeof name === 'string' ? name : '',
       website_url: policy.level === 'full' && typeof url === 'string' ? url : origins[0],
       website_urls: JSON.stringify(origins),
       agent_policy: JSON.stringify(policy),

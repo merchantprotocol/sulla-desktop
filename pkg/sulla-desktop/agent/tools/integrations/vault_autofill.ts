@@ -115,7 +115,7 @@ export class VaultAutofillWorker extends BaseTool {
       });
 
       const accountName = target.humanItem
-        ? target.fullAccess ? target.accountName : 'Saved login'
+        ? target.accountName
         : result.accountNameSafe ? target.accountName : 'Website login';
       const fillReason = result.reason ?? (result.allowed ? undefined : 'policy_denied');
       return this.response(result.filled, accountName, target.origin, fillReason);
@@ -219,7 +219,7 @@ export class VaultAutofillWorker extends BaseTool {
         accountId:            account.account_id,
         humanItem:            humanLogin,
         fullAccess:           humanFullAccess,
-        accountName:          humanLogin ? humanFullAccess ? candidate : 'Saved login' : this.displayNameFrom(candidate.trim()),
+        accountName:          humanLogin ? candidate : this.displayNameFrom(candidate.trim()),
         origin,
         displayNameCandidate: humanLogin ? humanFullAccess ? candidate : '' : candidate.trim(),
       };

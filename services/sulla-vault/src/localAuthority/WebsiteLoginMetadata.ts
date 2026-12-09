@@ -84,6 +84,15 @@ export class WebsiteLoginMetadata {
     return origins;
   }
 
+  /** Human logins fill only over https, or plain http to a loopback host (shared by Desktop fill and vault listing). */
+  allowsHumanFillTransport(url: unknown): boolean {
+    const site = this.sitePartsFrom(url);
+    if (!site) return false;
+    if (site.protocol === 'https:') return true;
+    const host = site.hostname.toLowerCase();
+    return host === 'localhost' || host.endsWith('.localhost') || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host);
+  }
+
   sitePartsFrom(value: unknown): WebsiteLoginSiteParts | null {
     if (typeof value !== 'string' || !value) return null;
     try {

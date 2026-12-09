@@ -3,10 +3,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 
-import { HumanWebsiteLoginAccountProjector } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginAccountProjector';
-import { HumanWebsiteLoginResolver } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginResolver';
 import { HumanWebsiteLoginPolicy } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy';
 import { WebsiteLoginMetadata } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata';
+import { HumanWebsiteLoginResolver } from '../../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginResolver';
 import { IsolatedWorldLoginFiller } from '../../../../main/startup/IsolatedWorldLoginFiller';
 import { WebsiteLoginPageScripts } from '../../../../main/startup/WebsiteLoginPageScripts';
 
@@ -115,21 +114,5 @@ describe('human website-login routing policy', () => {
     ]);
   });
 
-  it('checks full and historical credential values before truncating an item title', () => {
-    const projector = new HumanWebsiteLoginAccountProjector(metadata);
-    const resolver = new HumanWebsiteLoginResolver(metadata, access);
-    const account = (name: string, history: string[]) => {
-      const row = { id: '11111111-1111-4111-8111-111111111111', agent_policy: policy(), item_type: 'login', integration_ref: null } as any;
-      const listing = resolver.forListing(row, {
-        type: 'login', name, username: 'synthetic-user@example.test', password: 'current-password-marker',
-        passwordHistory: history.map(password => ({ password })), uris: [{ uri: 'https://login.example.test' }], agentPolicy: policy(),
-      } as any, 'qa-agent');
-      return listing && projector.project(row, listing);
-    };
 
-    const activeSecret = 'current-password-marker';
-    const historicalSecret = 'rotated-secret-marker-804a';
-    expect(account(`${ 'x'.repeat(118) }${ activeSecret }`, [])?.properties.account_label).toBe('Saved login');
-    expect(account(`old ${ historicalSecret }`, [historicalSecret])?.properties.account_label).toBe('Saved login');
-  });
 });

@@ -68,7 +68,7 @@ export class VaultListWorker extends BaseTool {
         visibleAccounts.push({
           accountId: this.safeAccountIdFrom(acct),
           name: acct.humanItem === true
-            ? humanAccessLevel === 'full' ? acct.label : 'Saved login'
+            ? acct.label
             : this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
           origin: acct.humanItem === true && humanAccessLevel === 'full' ? websiteUrl! : origin,
         });
