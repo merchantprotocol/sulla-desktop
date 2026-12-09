@@ -188,7 +188,7 @@ export class DecisionRoutePresenter {
   }
 
   private statusLabel(record: DecisionRecord, turn: DecisionRouteTurn, expired: boolean): string {
-    if (turn === 'with-agent') return 'With an agent';
+    if (turn === 'with-agent') return 'Agent notified · still open';
     if (turn === 'yours') return 'Your turn';
     if (expired) return 'Expired';
     if (record.status === 'answered') return 'Answered';

@@ -2,9 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { createHash, randomUUID } from 'node:crypto';
-
-import Logging from '@pkg/utils/logging';
+import { randomUUID } from 'node:crypto';
 
 import type { IntegrationService, IntegrationValue } from '@pkg/agent/services/IntegrationService';
 import type { ToolExecutionContext } from '@pkg/agent/tools/executionContext';
@@ -15,16 +13,19 @@ import { AgentCredentialAccess } from '@pkg/agent/services/vaultAccessPolicy';
 import type { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { configuredVaultBrokerProvider } from '@pkg/vault-broker/VaultBrokerServiceProvider';
 import type { BrokerWebsiteLoginFillAction, LocalVaultBrokerClient } from '@pkg/vault-broker';
-import { VaultBrokerError } from '@pkg/vault-broker';
 
-import { IsolatedWorldLoginFiller } from './IsolatedWorldLoginFiller';
+import { IsolatedWorldLoginFiller, VAULT_FILL_WORLD_ID } from './IsolatedWorldLoginFiller';
 import type { IsolatedWorldFillTarget } from './IsolatedWorldLoginFiller';
 import { MainProcessFillKey } from './MainProcessFillKey';
 import { TabFillSingleFlight } from './TabFillSingleFlight';
 import { WebsiteLoginPageScripts } from './WebsiteLoginPageScripts';
+import { WebsiteLoginOutcomeContextStore } from './WebsiteLoginOutcomeContextStore';
+import { WebsiteLoginFillOutcomeObserver } from './WebsiteLoginFillOutcomeObserver';
+import type { WebsiteLoginFillObservation } from './WebsiteLoginFillOutcomeObserver';
+import { WebsiteLoginAutofillResultFactory } from './WebsiteLoginAutofillResultFactory';
+import type { WebsiteLoginAutofillResult } from './WebsiteLoginAutofillResultFactory';
 
-
-const console = Logging.sulla;
+export type { WebsiteLoginAutofillResult } from './WebsiteLoginAutofillResultFactory';
 
 export interface WebsiteLoginAutofillInput {
   accountId?:             string;
@@ -36,17 +37,9 @@ export interface WebsiteLoginAutofillInput {
   displayNameCandidate?:  string;
 }
 
-/** The main-process handler exposes only decisions, never a page result or credential. */
-export interface WebsiteLoginAutofillResult {
-  allowed:         boolean;
-  filled:          boolean;
-  accountNameSafe: boolean;
-  reason?:         'policy_denied' | 'missing_url' | 'origin_mismatch' | 'metadata_unavailable' | 'vault_locked' | 'tab_unavailable' | 'fill_failed' | 'origin_changed' | 'fill_in_progress' | 'invalid_request' | 'unavailable';
-}
-
 type WebsiteLoginService = Pick<IntegrationService, 'initialize' | 'getIntegrationValue'>;
 type WebsiteLoginFillBroker = Pick<LocalVaultBrokerClient, 'prepareWebsiteLoginFill'>;
-type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'executeJavaScript' | 'wakeView'>;
+type AutofillTabViewManager = Pick<BrowserTabViewManager, 'getWebContents' | 'wakeView'>;
 
 /**
  * Shared implementation for the existing vault:autofill IPC handler and the
@@ -66,6 +59,8 @@ export class WebsiteLoginAutofillHandler {
     private readonly fillKeyFactory: () => Promise<MainProcessFillKey> = () => MainProcessFillKey.create(),
     private readonly humanLoginMetadata: HumanWebsiteLoginAutofillMetadata = new HumanWebsiteLoginAutofillMetadata(websiteLoginMetadata),
     private readonly pageScripts: WebsiteLoginPageScripts = new WebsiteLoginPageScripts(websiteLoginMetadata),
+    private readonly outcomeObserver: WebsiteLoginFillOutcomeObserver = new WebsiteLoginFillOutcomeObserver(websiteLoginMetadata),
+    private readonly resultFactory: WebsiteLoginAutofillResultFactory = new WebsiteLoginAutofillResultFactory(websiteLoginMetadata),
   ) {}
 
   async handle(input: WebsiteLoginAutofillInput): Promise<WebsiteLoginAutofillResult> {
@@ -73,17 +68,25 @@ export class WebsiteLoginAutofillHandler {
     const tabId = typeof input?.tabId === 'string' ? input.tabId.trim() : '';
     if (!accountId || !tabId) return this.finish(accountId, true, false, false, 'invalid_request');
 
-    // Keep same-tab account writes atomic while leaving all browser and capture
-    // surfaces usable after the fill. Only simultaneous conflicting fills join
-    // or return the existing in-progress result.
+    // Same-tab writes are serialized so a second fill cannot overwrite the first.
     const requestKey = JSON.stringify([accountId, input.humanItem === true, input.agentId?.trim() || 'sulla', input.origin ?? null]);
-    const outcome = await this.singleFlight.run(tabId, requestKey, signal => this.fillOnce(input, accountId, tabId, signal));
+    const outcome = await this.singleFlight.run(tabId, requestKey, (signal, deadline) => this.fillOnce(input, accountId, tabId, signal, deadline));
     if ('busy' in outcome) return this.finish(accountId, true, false, false, 'fill_in_progress');
-    if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed');
+    if ('timedOut' in outcome) return this.finish(accountId, true, false, false, 'fill_failed', this.resultFactory.timedOutObservation());
     return outcome.result;
   }
 
-  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal): Promise<WebsiteLoginAutofillResult> {
+  async inspectOutcome(tabId: string): Promise<WebsiteLoginFillObservation> {
+    const webContents = this.tabViewManager.getWebContents(tabId);
+    if (!webContents) return this.resultFactory.unknownObservation({ username: false, password: false });
+    this.tabViewManager.wakeView(tabId);
+    const contextStore = WebsiteLoginOutcomeContextStore.forWebContents(webContents as any, this.websiteLoginMetadata);
+    const context = contextStore.getLoginOutcomeContext();
+    if (!context) return this.resultFactory.unknownObservation({ username: false, password: false });
+    return this.outcomeObserver.read(webContents as any, contextStore, context);
+  }
+
+  private async fillOnce(input: WebsiteLoginAutofillInput, accountId: string, tabId: string, signal: AbortSignal, deadline: number): Promise<WebsiteLoginAutofillResult> {
     const humanLogin = input.humanItem === true;
     const agentId = typeof input.agentId === 'string' && input.agentId.trim()
       ? input.agentId.trim()
@@ -98,6 +101,8 @@ export class WebsiteLoginAutofillHandler {
       const webContents = this.tabViewManager.getWebContents(tabId);
       if (!webContents) return this.finish(accountId, true, false, false, 'tab_unavailable');
       const targetUrl = webContents.getURL();
+      const outcomeContext = WebsiteLoginOutcomeContextStore.forWebContents(webContents as any, this.websiteLoginMetadata);
+      const fillEpoch = outcomeContext.beginFill();
       let websiteUrl: IntegrationValue | null = null;
       try { websiteUrl = await service.getIntegrationValue('website', 'website_url', accountId, { agentContext: input.executionContext }); }
       catch { /* The Vault validates the item URL when it prepares the fill envelope. */ }
@@ -131,7 +136,9 @@ export class WebsiteLoginAutofillHandler {
       const targetOrigin = this.websiteLoginMetadata.originFrom(targetUrl);
       const savedSite = savedSites.find(value => matchesSavedSite(value, targetUrl));
       if (!targetOrigin || !savedSite) return this.finish(accountId, false, false, false, 'origin_mismatch');
-      const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(savedSite);
+      // Page code receives the concrete tab origin. The saved wildcard is used
+      // for main-process site matching, never serialized as page authority.
+      const savedSiteParts = this.websiteLoginMetadata.sitePartsFrom(targetOrigin);
       if (!savedSiteParts) return this.finish(accountId, false, false, false, 'missing_url');
       // Plain-http pages have no WebCrypto, so the page-key exchange below cannot run there.
       // Those pages are filled from the trusted side instead; https keeps the page-key path.
@@ -140,7 +147,7 @@ export class WebsiteLoginAutofillHandler {
         this.tabViewManager.wakeView(tabId);
         return await this.fillFromTrustedSide(
           webContents as unknown as IsolatedWorldFillTarget, tabId, accountId, savedSite, savedSiteParts, targetOrigin,
-          input.displayNameCandidate, signal, agentId || undefined, humanLogin,
+          input.displayNameCandidate, signal, deadline, outcomeContext, fillEpoch, agentId || undefined, humanLogin,
         );
       }
 
@@ -150,7 +157,8 @@ export class WebsiteLoginAutofillHandler {
       const keySlot = `__sullaVaultFill_${ randomUUID().replace(/-/g, '') }`;
       let keyConsumed = false;
       try {
-        const publicKey = await this.tabViewManager.executeJavaScript(tabId, this.pageScripts.buildKeySetupScript(keySlot, savedSiteParts, humanLogin));
+        const publicKey = await this.executeIsolated(webContents as unknown as IsolatedWorldFillTarget,
+          this.pageScripts.buildKeySetupScript(keySlot, savedSiteParts, humanLogin));
         // Non-loopback http pages never reach this path (filled from the trusted side above),
         // so a missing page key here is a fill failure, not an insecure page.
         if (!this.isPublicKey(publicKey)) return this.finish(accountId, true, false, false, 'fill_failed');
@@ -169,16 +177,22 @@ export class WebsiteLoginAutofillHandler {
         // Past the deadline the caller has been answered and the slot is free: never write late.
         if (signal.aborted) return this.finish(accountId, true, false, false, 'fill_failed');
 
-        const executionResult = await this.tabViewManager.executeJavaScript(
-          tabId,
-          this.pageScripts.buildFillScript(keySlot, savedSiteParts, action, humanLogin),
-        );
+        const fillStartGeneration = outcomeContext.getDocumentGeneration();
+        const attemptKey = `__sullaVaultSubmit_${ randomUUID().replace(/-/g, '') }`;
+        const executionResult = await this.executeIsolated(webContents as unknown as IsolatedWorldFillTarget,
+          this.pageScripts.buildFillScript(keySlot, savedSiteParts, action, humanLogin, deadline, attemptKey));
         keyConsumed = true;
 
-        const filled = executionResult === true;
-        return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed');
+        const fields = this.resultFactory.fieldsFromExecution(executionResult);
+        const filled = fields.username && fields.password;
+        if (!signal.aborted) outcomeContext.rememberLoginOutcomeContext(targetOrigin, fields, fillStartGeneration, fillEpoch);
+        if (filled) {
+          if (!signal.aborted) await this.isolatedFiller.submit(webContents as unknown as IsolatedWorldFillTarget, attemptKey, deadline);
+          else await this.isolatedFiller.clearAttempt(webContents as unknown as IsolatedWorldFillTarget, attemptKey);
+        }
+        return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', this.resultFactory.unknownObservation(fields));
       } finally {
-        if (!keyConsumed) await this.discardPageKey(tabId, keySlot);
+        if (!keyConsumed) await this.discardPageKey(webContents as unknown as IsolatedWorldFillTarget, keySlot);
       }
     } catch (error) {
       // Neither exception messages nor the raw page result are safe to log or return.
@@ -199,11 +213,17 @@ export class WebsiteLoginAutofillHandler {
     tabOrigin: string,
     displayNameCandidate: string | undefined,
     signal: AbortSignal,
+    deadline: number,
+    outcomeContext: WebsiteLoginOutcomeContextStore,
+    fillEpoch: number,
     agentId?: string,
     humanItem = false,
   ): Promise<WebsiteLoginAutofillResult> {
     const fillKey = await this.fillKeyFactory();
     let credentials: { username: string; password: string } | null = null;
+    const matchesSavedSite = (url: unknown) => humanItem
+      ? this.websiteLoginMetadata.matchesHumanLoginSite(savedSite, url)
+      : this.websiteLoginMetadata.matchesSite(savedSite, url);
     try {
       const action = agentId
         ? await this.brokerProvider().prepareWebsiteLoginFill(accountId, fillKey.publicJwk(), tabOrigin, displayNameCandidate, agentId, humanItem)
@@ -211,7 +231,7 @@ export class WebsiteLoginAutofillHandler {
       if (!this.isPreparedAction(action)) return this.finish(accountId, true, false, false, 'fill_failed');
 
       // Navigation while the vault prepared the envelope: drop it unopened.
-      if (!this.websiteLoginMetadata.matchesSite(savedSite, target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
+      if (!matchesSavedSite(target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
       // The page went secure meanwhile (e.g. a same-host redirect to https): plaintext never goes into an https page.
       if (!this.isInsecurePage(target.getURL())) return this.finish(accountId, false, false, false, 'origin_changed');
       // Past the deadline the caller has been answered and the slot is free: drop the envelope unopened.
@@ -220,10 +240,19 @@ export class WebsiteLoginAutofillHandler {
       credentials = fillKey.open(action);
       if (!credentials) return this.finish(accountId, true, false, false, 'fill_failed');
 
-      const outcome = await this.isolatedFiller.fill(target, savedSiteParts, credentials);
-      if (outcome === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
-      const filled = outcome === 'filled';
-      return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed');
+      const attemptKey = `__sullaVaultSubmit_${ randomUUID().replace(/-/g, '') }`;
+      const fillStartGeneration = outcomeContext.getDocumentGeneration();
+      const fillResult = await this.isolatedFiller.fillFields(target, savedSiteParts, credentials, humanItem, deadline, attemptKey);
+      if (fillResult.status === 'origin_changed') return this.finish(accountId, false, false, false, 'origin_changed');
+      const filled = fillResult.fields.username && fillResult.fields.password;
+      if (!signal.aborted) {
+        outcomeContext.rememberLoginOutcomeContext(tabOrigin, fillResult.fields, fillStartGeneration, fillEpoch);
+      }
+      if (filled) {
+        if (!signal.aborted) await this.isolatedFiller.submit(target, attemptKey, deadline);
+        else await this.isolatedFiller.clearAttempt(target, attemptKey);
+      }
+      return this.finish(accountId, true, filled, action.accountNameSafe, filled ? undefined : 'fill_failed', this.resultFactory.unknownObservation(fillResult.fields));
     } finally {
       fillKey.dispose();
       if (credentials) {
@@ -240,14 +269,9 @@ export class WebsiteLoginAutofillHandler {
     filled: boolean,
     accountNameSafe = false,
     reason?: WebsiteLoginAutofillResult['reason'],
+    observation?: WebsiteLoginFillObservation,
   ): WebsiteLoginAutofillResult {
-    if (accountId) {
-      // Legacy account IDs can encode usernames; keep the audit reference opaque.
-      const accountRef = createHash('sha256').update(accountId).digest('hex').slice(0, 12);
-      console.log(`[Vault] Autofill ${ filled ? 'succeeded' : 'failed' } for account ${ accountRef }`);
-    }
-
-    return { allowed, filled, accountNameSafe, ...(reason ? { reason } : {}) };
+    return this.resultFactory.finish(accountId, allowed, filled, accountNameSafe, reason, observation);
   }
 
   /** Plain-http pages outside loopback are not secure contexts, so the page key cannot be created. */
@@ -277,9 +301,13 @@ export class WebsiteLoginAutofillHandler {
       encoded(action.ciphertext, 600_000) && typeof action.accountNameSafe === 'boolean';
   }
 
-  private async discardPageKey(tabId: string, keySlot: string): Promise<void> {
+  private executeIsolated(target: IsolatedWorldFillTarget, code: string): Promise<unknown> {
+    return target.executeJavaScriptInIsolatedWorld(VAULT_FILL_WORLD_ID, [{ code }], false);
+  }
+
+  private async discardPageKey(target: IsolatedWorldFillTarget, keySlot: string): Promise<void> {
     try {
-      await this.tabViewManager.executeJavaScript(tabId, `delete window[${ JSON.stringify(keySlot) }]; true;`);
+      await this.executeIsolated(target, `delete window[${ JSON.stringify(keySlot) }]; true;`);
     } catch {
       // Key disposal must not expose a page result or a potentially sensitive error.
     }

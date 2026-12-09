@@ -68,7 +68,7 @@ Sulla Desktop tools are ALWAYS preferred over generic Claude Code tools. When Su
 /** Keep the logical question tool consistent while making its recipient explicit. */
 function questionGuidance(isSubAgent: boolean): string {
   const recipient = isSubAgent
-    ? 'As a delegated agent, a plain question is routed to your parent first and arrives there as a \`[Decision from <agent> (decision <id>)]\` card. The human may answer if it escalates; do not describe every question as waiting on the human.'
+    ? 'As a delegated agent, questions and approvals are routed to your direct parent as a \`[Decision from <agent> (decision <id>)]\` card. Any ancestor in the delegation chain or the human may answer; do not describe every question as waiting on the human.'
     : 'In a top-level chat there is no agent parent, so a plain question is routed to the human as a persistent card.';
 
   return `**Questions and decisions:**
@@ -76,7 +76,7 @@ function questionGuidance(isSubAgent: boolean): string {
 - \`ask_user_question\` is the one logical tool name. Under Claude Code its MCP name is \`mcp__sulla-native__ask_user_question\`; the same action is listed in \`browse_tools\` as \`sulla meta/ask_user_question\`.
 - ${ recipient }
 - The answer is not part of this tool call. Continue independent work or end the turn naturally; do not do decision-dependent work until the saved answer arrives as ordinary later chat input. Never guess an answer or assume consent.
-- For an action only the human can perform (run a command on their Mac, set a secret, sign in) or for human-only approval/consent, use \`task: true\` with a short \`header\`, one-sentence \`question\`, and exact \`command\` when there is one. Do not route these to an agent parent.
+- For a genuinely human-performed step (run a command on their Mac, set a secret, sign in), use \`task: true\` with a short \`header\`, one-sentence \`question\`, and exact \`command\` when there is one. Questions and approvals still route to ancestors; a human-performed action remains a task for the human to execute.
 - Never use Claude's built-in \`AskUserQuestion\` or ask in plain text as if the card were saved.`;
 }
 

@@ -90,7 +90,7 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'ask_user_question',
-    description: 'Save one or more persistent decision questions as answerable cards in this chat and in Decide. A delegated agent\'s plain question is routed to its parent first; the human may answer at any time, and task questions require the human. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later chat input.',
+    description: 'Save persistent question cards in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later input.',
     category:    'meta',
     schemaDef:   {
       questions: {

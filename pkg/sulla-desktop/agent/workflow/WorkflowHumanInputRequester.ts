@@ -20,7 +20,7 @@ export interface WorkflowHumanInputRequest {
 /** The slice of DecisionService a workflow needs to ask the human and read the answer. */
 export interface WorkflowHumanInputDecisions {
   requestQuestion(input: Pick<DecisionRecord, 'conversationId' | 'channel' | 'title' | 'questions'> & Partial<Pick<DecisionRecord, 'payload'>>,
-    signal?: AbortSignal, options?: { reuseOpenQuestion?: boolean; parkAsker?: boolean }): Promise<{ record: DecisionRecord }>;
+    signal?: AbortSignal, options?: { reuseOpenQuestion?: boolean }): Promise<{ record: DecisionRecord }>;
   find(id: string): Promise<DecisionRecord | undefined>;
 }
 
@@ -67,7 +67,7 @@ export class WorkflowHumanInputRequester {
         workflowNodeId:     request.nodeId,
         ...(request.executionId ? { workflowExecutionId: request.executionId } : {}),
       },
-    }, undefined, { parkAsker: false });
+    });
     return record.id;
   }
 

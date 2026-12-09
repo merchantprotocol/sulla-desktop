@@ -14,8 +14,8 @@ class TaskMap {
 }
 
 describe('DecisionRouteResolver', () => {
-  it('snapshots the parent agent chain in order and ends at the human chat', async() => {
-    // risk: authorization — route holder order must follow child -> parent -> root, not an unordered ancestry set.
+  it('snapshots the direct parent and every ancestor in order, ending at the human chat', async() => {
+    // risk: identity — any answerer must be matched to the asker's persisted parent chain.
     const resolver = new DecisionRouteResolver(new TaskMap(new Map([
       ['child-thread', { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', parentThreadId: 'manager-thread', parentChannel: 'manager-channel' }],
       ['manager-thread', { jobId: 'manager-job', taskIndex: 1, jobStatus: 'parked', taskStatus: 'parked', agentId: 'coding-manager', parentThreadId: 'root-chat', parentChannel: 'root-channel', parentJobId: null }],
@@ -31,41 +31,19 @@ describe('DecisionRouteResolver', () => {
     ]);
   });
 
-  it('rechecks a snapshotted parent at advance time and marks a finished job unavailable', async() => {
-    // risk: availability — a completed or pruned parent must not receive a later escalation.
+  it('retains finished or synchronously blocked ancestors in the answer identity chain', async() => {
+    // risk: authorization — liveness and spawn mode must not erase a verified ancestor from answer authority.
     const resolver = new DecisionRouteResolver(new TaskMap(new Map([
-      ['child-thread', { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', parentThreadId: 'finished-parent', parentChannel: 'parent-channel' }],
-      ['finished-parent', { jobId: 'parent-job', taskIndex: 2, jobStatus: 'completed', taskStatus: 'completed', parentThreadId: 'root-chat' }],
+      ['child-thread', { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', spawnMode: 'sync', parentThreadId: 'manager-thread', parentChannel: 'manager-channel' }],
+      ['manager-thread', { jobId: 'manager-job', taskIndex: 0, jobStatus: 'completed', taskStatus: 'completed', spawnMode: 'sync', parentThreadId: 'root-chat', parentChannel: 'root-channel', parentJobId: null }],
     ])));
     const chain = await resolver.resolve('child-thread', 'child-channel');
 
-    expect(chain[0]).toMatchObject({ threadId: 'finished-parent', kind: 'agent' });
-    await expect(resolver.liveness(chain[0])).resolves.toBe('unavailable');
-    await expect(resolver.liveness(chain[1])).resolves.toBe('available');
-  });
-
-  it('skips a parent blocked in a synchronous spawn', async() => {
-    // risk: liveness — a synchronous child spawn blocks its parent from receiving or answering a new decision.
-    const resolver = new DecisionRouteResolver(new TaskMap(new Map([
-      ['child-thread', { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', spawnMode: 'sync', parentThreadId: 'parent-thread', parentChannel: 'parent-channel' }],
-      ['parent-thread', { jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', parentThreadId: 'root-chat', parentChannel: 'root-channel', parentJobId: null }],
-    ])));
-    const chain = await resolver.resolve('child-thread', 'child-channel');
-
-    await expect(resolver.liveness(chain[0], 'child-thread')).resolves.toBe('unavailable');
-    await expect(resolver.liveness(chain[1], 'child-thread', chain, 1)).resolves.toBe('available');
-  });
-
-  it('skips a grandparent blocked in a synchronous spawn by the child agent below it', async() => {
-    // risk: liveness — every ancestor may be blocked on its own synchronous child, not just the asker's direct parent.
-    const resolver = new DecisionRouteResolver(new TaskMap(new Map([
-      ['child-thread', { jobId: 'child-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', spawnMode: 'async', parentThreadId: 'manager-thread', parentChannel: 'manager-channel' }],
-      ['manager-thread', { jobId: 'manager-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'running', spawnMode: 'sync', parentThreadId: 'root-chat', parentChannel: 'root-channel', parentJobId: null }],
-    ])));
-    const chain = await resolver.resolve('child-thread', 'child-channel');
-
-    expect(chain[0].spawnMode).toBe('sync');
-    await expect(resolver.liveness(chain[1], 'child-thread', chain, 1)).resolves.toBe('unavailable');
+    expect(chain).toEqual([
+      expect.objectContaining({ threadId: 'manager-thread', kind: 'agent', spawnMode: 'sync' }),
+      expect.objectContaining({ threadId: 'root-chat', kind: 'agent' }),
+      expect.objectContaining({ threadId: 'root-chat', kind: 'human' }),
+    ]);
   });
 
   it('does not mistake a pruned parent job for an agent in the root chat', async() => {

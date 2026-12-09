@@ -91,8 +91,8 @@ describe('DecisionActionability', () => {
     }
   });
 
-  it('keeps a live agent-held question neither human-actionable nor late-answerable', () => {
-    // risk: consent integrity — while an agent holds the routed question the human surfaces must not submit or dismiss it.
+  it('keeps a live agent-notified question answerable and dismissible by the human', () => {
+    // risk: answerability — route notification must not lock the human out of an open question.
     const live = record({
       kind: 'question', status: 'pending', attention: 'active', expiresAt: now + 100,
       route: {
@@ -101,10 +101,21 @@ describe('DecisionActionability', () => {
       },
     });
     expect(actionability.isHeldByAgent(live)).toBe(true);
-    expect(actionability.isHumanActionable(live)).toBe(false);
+    expect(actionability.isHumanActionable(live)).toBe(true);
     expect(actionability.acceptsLateAnswer(live)).toBe(false);
-    expect(actionability.acceptsHumanAnswer(live)).toBe(false);
-    expect(actionability.canDismiss(live)).toBe(false);
+    expect(actionability.acceptsHumanAnswer(live)).toBe(true);
+    expect(actionability.canDismiss(live)).toBe(true);
+  });
+
+  it('keeps a live ancestor-routed approval actionable by the human too', () => {
+    // risk: authorization — open approvals are not restricted to the route's current notification target.
+    const approval = record({
+      kind: 'approval', status: 'pending', attention: 'active', expiresAt: now + 100,
+      route: { authority: 'any', holderIndex: 0, holderSince: 0, history: [],
+        chain: [{ threadId: 'manager', channel: 'codex', agentId: 'manager', kind: 'agent' }, { threadId: 'root', channel: 'sulla', agentId: 'human', kind: 'human' }] },
+    });
+    expect(actionability.isHeldByAgent(approval)).toBe(true);
+    expect(actionability.isHumanActionable(approval)).toBe(true);
   });
 
   it('closes an expired Files publish approval', () => {

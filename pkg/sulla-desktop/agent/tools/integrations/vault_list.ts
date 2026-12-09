@@ -50,6 +50,9 @@ export class VaultListWorker extends BaseTool {
         const websiteUrl = storedValues['website_url'];
         const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
         if (!origin) continue;
+        const humanOrigins = acct.humanItem === true
+          ? this.websiteLoginMetadata.originsFromMetadata(storedValues['website_urls'])
+          : [];
 
         const humanAccessLevel = acct.humanItem === true
           ? this.humanWebsiteLoginPolicy.levelForListing(storedValues['agent_policy'], agentId)
@@ -65,13 +68,16 @@ export class VaultListWorker extends BaseTool {
           continue;
         }
 
-        visibleAccounts.push({
-          accountId: this.safeAccountIdFrom(acct),
-          name: acct.humanItem === true
-            ? acct.label
-            : this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
-          origin: acct.humanItem === true && humanAccessLevel === 'full' ? websiteUrl! : origin,
-        });
+        const origins = humanOrigins.length ? humanOrigins : [origin];
+        for (const listedOrigin of origins) {
+          visibleAccounts.push({
+            accountId: this.safeAccountIdFrom(acct),
+            name: acct.humanItem === true
+              ? acct.label
+              : this.accountNameFrom(acct.label, acct.account_id, storedValues['username']),
+            origin: acct.humanItem === true && humanAccessLevel === 'full' && listedOrigin === origins[0] ? websiteUrl! : listedOrigin,
+          });
+        }
       }
 
       if (visibleAccounts.length === 0) {

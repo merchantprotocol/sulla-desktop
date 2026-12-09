@@ -10,14 +10,14 @@ export interface WebsiteLoginSiteParts {
 }
 
 export class WebsiteLoginMetadata {
-  /** Base namespaced handle for a human Login; collision variants append a stable item-id suffix. */
+  /** Namespaced human Login handle; metadata projection suppresses an occupied custom agent ID. */
   accountIdForHumanItem(itemId: unknown): string | null {
     return typeof itemId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(itemId)
       ? `item-${ itemId.toLowerCase() }`
       : null;
   }
 
-  /** Returns a stable alternate handle if an integration account already occupies the default one. */
+  /** Returns a stable alternate handle if an integration account occupies the default one. */
   uniqueAccountIdForHumanItem(itemId: unknown, occupiedAccountIds: ReadonlySet<string>): string | null {
     const accountId = this.accountIdForHumanItem(itemId);
     if (!accountId || !occupiedAccountIds.has(accountId)) return accountId;
@@ -29,7 +29,7 @@ export class WebsiteLoginMetadata {
     return `${ candidate }-${ sequence }`;
   }
 
-  /** Returns the UUID for a base or collision-safe human Login handle. */
+  /** Returns the UUID for a base or collision-safe handle minted for a human Login. */
   humanItemIdFromAccountId(accountId: unknown): string | null {
     if (typeof accountId !== 'string') return null;
     const match = /^item-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:-h([0-9a-f]{32})(?:-(?:[2-9]|[1-9][0-9]+))?)?$/i.exec(accountId);
@@ -47,8 +47,10 @@ export class WebsiteLoginMetadata {
 
   /**
    * Canonical, unique http(s) origins from encrypted Login URIs whose saved
-   * matcher can be enforced with origin-only metadata. Path-based, `never`,
-   * and unknown rules are excluded rather than widened to an origin grant.
+   * matcher can be enforced with origin-only metadata. A Bitwarden `domain`
+   * matcher is represented as its exact origin plus a wildcard directly
+   * below that host. Path-based, `never`, and unknown rules are excluded rather
+   * than widened.
    */
   originsFromItemUris(value: unknown): string[] {
     if (!Array.isArray(value)) return [];
@@ -60,6 +62,10 @@ export class WebsiteLoginMetadata {
       const uri = uriEntry?.uri;
       const origin = this.originFrom(uri);
       if (origin && !origins.includes(origin)) origins.push(origin);
+      if (match === 'domain') {
+        const wildcard = this.domainWildcardOrigin(uri);
+        if (wildcard && !origins.includes(wildcard)) origins.push(wildcard);
+      }
     }
     return origins;
   }
@@ -98,39 +104,64 @@ export class WebsiteLoginMetadata {
     try {
       const url = new URL(value);
       if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-      return { protocol: url.protocol, hostname: url.hostname, port: url.port };
+      // Keep the trailing dot: URL host matching intentionally fails closed
+      // between `example.test` and `example.test.`.
+      return { protocol: url.protocol, hostname: url.hostname.toLowerCase(), port: url.port };
     } catch {
       return null;
     }
   }
 
   originFrom(value: unknown): string | null {
-    if (typeof value !== 'string' || !value) return null;
-    try {
-      const url = new URL(value);
-      return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : null;
-    } catch {
-      return null;
-    }
+    const site = this.sitePartsFrom(value);
+    return site ? `${ site.protocol }//${ site.hostname }${ site.port ? `:${ site.port }` : '' }` : null;
   }
 
   /** Same canonical host and effective port; HTTPS grants never downgrade to HTTP. */
   matchesSite(savedValue: unknown, tabValue: unknown): boolean {
-    const savedSite = this.sitePartsFrom(savedValue);
-    const tabSite = this.sitePartsFrom(tabValue);
-    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite, false);
+    return this.siteMatchFailureReason(savedValue, tabValue) === null;
   }
 
   /** Human-owned credentials never downgrade from a saved HTTPS URI to HTTP. */
   matchesHumanLoginSite(savedValue: unknown, tabValue: unknown): boolean {
-    const savedSite = this.sitePartsFrom(savedValue);
-    const tabSite = this.sitePartsFrom(tabValue);
-    return savedSite !== null && tabSite !== null && this.matchesSiteParts(savedSite, tabSite, true);
+    return this.siteMatchFailureReason(savedValue, tabValue, true) === null;
   }
 
-  /** The method is closure-free so the page-side location guard uses this exact rule. */
+  /** A human-readable refusal for the saved rule itself, used by vault/list. */
+  savedSiteIssue(value: unknown): string | null {
+    const saved = this.sitePartsFrom(value);
+    if (!saved) return 'invalid saved site';
+    const host = saved.hostname;
+    if (!host.includes('*')) return this.isConcreteHost(host) ? null : 'invalid saved site';
+    if (!host.startsWith('*.') || !this.isConcreteHost(host.slice(2), false)) return 'invalid wildcard pattern';
+    return null;
+  }
+
+  /** Explain the same fail-closed decision made by matchesSite/matchesHumanLoginSite. */
+  siteMatchFailureReason(savedValue: unknown, tabValue: unknown, prohibitHttpsDowngrade = false): string | null {
+    const issue = this.savedSiteIssue(savedValue);
+    if (issue) return issue;
+    const saved = this.sitePartsFrom(savedValue)!;
+    const tab = this.sitePartsFrom(tabValue);
+    if (!tab || !this.isConcreteHost(tab.hostname)) return 'different host';
+    if (prohibitHttpsDowngrade && saved.protocol === 'https:' && tab.protocol === 'http:') return 'http not allowed';
+    if (saved.hostname.startsWith('*.')) {
+      const base = saved.hostname.slice(2);
+      if (!tab.hostname.endsWith(`.${ base }`)) return 'different host';
+    } else {
+      if (saved.hostname !== tab.hostname) return 'different host';
+    }
+    return saved.port === tab.port ? null : 'port differs';
+  }
+
+  concreteOriginFrom(value: unknown): string | null {
+    const parts = this.sitePartsFrom(value);
+    return parts && this.isConcreteHost(parts.hostname) ? this.originFrom(value) : null;
+  }
+
+  /** Page guards receive concrete origins only. Never serialize wildcard authority. */
   browserMatcherSource(): string {
-    return `({${ Function.prototype.toString.call(this.matchesSiteParts) }}).matchesSiteParts`;
+    return `({${ Function.prototype.toString.call(this.matchesConcreteParts) }}).matchesConcreteParts`;
   }
 
   /** Missing and empty lists preserve legacy behavior; malformed values fail closed. */
@@ -147,16 +178,24 @@ export class WebsiteLoginMetadata {
     }
   }
 
-  /** Host and normalized port are compared identically in main and the page. */
-  private matchesSiteParts(savedValue: unknown, tabValue: unknown, prohibitHttpsDowngrade: boolean): boolean {
-    if (!savedValue || typeof savedValue !== 'object' || !tabValue || typeof tabValue !== 'object') return false;
-    const saved = savedValue as Record<string, unknown>;
-    const tab = tabValue as Record<string, unknown>;
-    const savedIsWeb = saved.protocol === 'http:' || saved.protocol === 'https:';
-    const tabIsWeb = tab.protocol === 'http:' || tab.protocol === 'https:';
-    const downgrade = prohibitHttpsDowngrade && saved.protocol === 'https:' && tab.protocol === 'http:';
-    return !downgrade && savedIsWeb && tabIsWeb && typeof saved.hostname === 'string' && typeof tab.hostname === 'string' &&
-      typeof saved.port === 'string' && typeof tab.port === 'string' &&
+  private isConcreteHost(host: string, allowTrailingDot = true): boolean {
+    const name = allowTrailingDot && host.endsWith('.') ? host.slice(0, -1) : host;
+    return !name.includes('*') && name.split('.').every(Boolean);
+  }
+
+  /** Closure-free: browser callers require matching host/port and the same scheme or an HTTP-to-HTTPS upgrade. */
+  private matchesConcreteParts(saved: WebsiteLoginSiteParts | null, tab: WebsiteLoginSiteParts | null): boolean {
+    const protocolMatches = !!saved && !!tab && (saved.protocol === tab.protocol || (saved.protocol === 'http:' && tab.protocol === 'https:'));
+    return protocolMatches && !!saved && !!tab && (saved.protocol === 'https:' || saved.protocol === 'http:') &&
+      typeof saved.hostname === 'string' && !saved.hostname.includes('*') &&
+      saved.hostname.replace(/\.$/, '').split('.').every(Boolean) &&
       saved.hostname === tab.hostname && saved.port === tab.port;
+  }
+
+  private domainWildcardOrigin(value: unknown): string | null {
+    const site = this.sitePartsFrom(value);
+    if (!site || site.hostname.includes('*')) return null;
+    const candidate = `${ site.protocol }//*.${ site.hostname }${ site.port ? `:${ site.port }` : '' }`;
+    return this.savedSiteIssue(candidate) ? null : candidate;
   }
 }
