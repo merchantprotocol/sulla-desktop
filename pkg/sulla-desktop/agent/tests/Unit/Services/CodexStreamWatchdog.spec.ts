@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import '../../Support/TestHomeEnv';
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createCodexService } from '../../../languagemodels/CodexService';
+import type { CliTranscriptLogger } from '../../../languagemodels/CliTranscriptRecorder';
 import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
 import { providerBridgeActivity } from '../../../../vault-broker/ProviderBridgeActivity';
 import { LONG_TOOL_CEILING_MS } from '../../../services/RunLivenessClock';
 import { SuspendAwareClockFactory } from '../../../services/SuspendAwareClock';
 import type { CliStallEvidenceWriter } from '../../../services/CliStallEvidenceRecorder';
 import type { AgentCliStallEvidence } from '../../../tools/agents/jobRegistry';
+import type { ConversationEvent } from '../../../services/SullaLogger';
 
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('../../../languagemodels/ProviderExecutionTransport', () => ({
@@ -51,11 +54,20 @@ class RecordingEvidenceWriter implements CliStallEvidenceWriter {
   }
 }
 
+class FixtureTranscriptLogger implements CliTranscriptLogger {
+  readonly records: Array<{ conversationId: string; event: ConversationEvent }> = [];
+
+  log(conversationId: string, event: ConversationEvent): boolean {
+    this.records.push({ conversationId, event });
+    return true;
+  }
+}
+
 // Both time sources read the faked Date, so fake-timer advances are never mistaken for system sleep
 // (whether or not the runner fakes process.hrtime).
 const fakeTimeClocks = () => new SuspendAwareClockFactory({ wallTime: () => Date.now(), monotonicTime: () => Date.now() });
 
-async function launch(runtime: 'container' | 'guest' = 'container', evidenceWriter = new RecordingEvidenceWriter()) {
+async function launch(runtime: 'container' | 'guest' = 'container', evidenceWriter = new RecordingEvidenceWriter(), transcriptLogger: CliTranscriptLogger = new FixtureTranscriptLogger()) {
   if (runtime === 'guest') runtimePod.id = undefined;
   const proc = Object.assign(new EventEmitter(), {
     stdin:    new PassThrough(),
@@ -73,7 +85,7 @@ async function launch(runtime: 'container' | 'guest' = 'container', evidenceWrit
     spawn:     vi.fn(() => proc),
     terminate: vi.fn(async() => {}),
   } as any);
-  const service = createCodexService('gpt-6-luna', 'max', evidenceWriter, fakeTimeClocks()) as any;
+  const service = createCodexService('gpt-6-luna', 'max', evidenceWriter, fakeTimeClocks(), transcriptLogger) as any;
   vi.spyOn(service, 'buildUserMessageContextPrefix').mockResolvedValue({ prefix: '', stableHash: '' });
   const abortController = new AbortController();
   let outcome: any;
@@ -82,11 +94,11 @@ async function launch(runtime: 'container' | 'guest' = 'container', evidenceWrit
   const tokens: string[] = [];
   const finished = service.runCodex([
     { role: 'system', content: 'A synthetic watchdog test.' }, { role: 'user', content: 'Test only.' },
-  ], { onToken: (token: string) => tokens.push(token), onActivity: (message: string, reportingActivity?: string) => activities.push({ message, reportingActivity }), onLiveness: liveness }, { conversationId: 'watchdog-test', signal: abortController.signal, state: { metadata: { modelDecisionTask: { jobId: 'evidence-job', taskIndex: 2, threadId: 'evidence-thread' } } } })
+  ], { onToken: (token: string) => tokens.push(token), onActivity: (message: string, reportingActivity?: string) => activities.push({ message, reportingActivity }), onLiveness: liveness }, { conversationId: 'watchdog-test', signal: abortController.signal, state: { metadata: { agentId: 'fixture-codex-agent', modelDecisionTask: { jobId: 'evidence-job', taskIndex: 2, threadId: 'evidence-thread' } } } })
     .then((value: unknown) => { outcome = value }, (error: Error) => { outcome = error });
   await vi.advanceTimersByTimeAsync(0);
   proc.emit('spawn');
-  return { proc, finished, outcome: () => outcome, activities, tokens, liveness, abortController, evidence: evidenceWriter.records };
+  return { proc, finished, outcome: () => outcome, activities, tokens, liveness, abortController, evidence: evidenceWriter.records, transcriptLogger };
 }
 
 describe('Codex quiet stream watchdog', () => {
@@ -234,6 +246,82 @@ describe('Codex quiet stream watchdog', () => {
 
   // Jonathon (2026-11-24): an agent is stalled only when its WHOLE loop is idle.
   const emit = (run: Awaited<ReturnType<typeof launch>>, event: unknown) => run.proc.stdout.write(JSON.stringify(event) + '\n');
+
+  it('builds the recorder without throwing, records the prompt, and preserves the Codex --json fixture turn', async() => {
+    // risk: worker audit logs lose Codex prompts, reasoning, tool arguments/results, or terminal completion.
+    const logger = new FixtureTranscriptLogger();
+    const run = await launch('container', new RecordingEvidenceWriter(), logger);
+    const sample = readFileSync(new URL('./fixtures/CodexTranscript-tool-turn.jsonl', import.meta.url), 'utf8').trim().split('\n');
+    for (const line of sample) emit(run, JSON.parse(line));
+    await vi.advanceTimersByTimeAsync(0);
+    run.proc.stderr.write('synthetic Codex diagnostic');
+    run.proc.exitCode = 0;
+    run.proc.emit('close', 0, null);
+    await run.finished;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(run.outcome()).not.toBeInstanceOf(Error);
+
+    const transcript = logger.records.map(record => record.event).filter(event => event.type === 'cli_event') as any[];
+    const tool = transcript.find(event => event.direction === 'stdout' && event.event.type === 'item.completed' && event.event.item?.type === 'mcp_tool_call');
+    const reasoning = transcript.find(event => event.direction === 'stdout' && event.event.item?.type === 'reasoning');
+    const assistant = transcript.find(event => event.direction === 'stdout' && event.event.item?.type === 'agent_message');
+    const prompt = transcript.find(event => event.direction === 'prompt');
+
+    expect(run.outcome()).toMatchObject({ text: 'The fixture is complete.' });
+    expect(prompt).toBeDefined();
+    expect(transcript.map(event => event.direction)).toEqual([
+      'prompt', 'stdout', 'stdout', 'stdout', 'stdout', 'stdout', 'stdout', 'stdout', 'stderr', 'exit',
+    ]);
+    expect(prompt).toMatchObject({
+      provider: 'codex', job_id: 'evidence-job', task_index: 2, agent_id: 'fixture-codex-agent',
+      event: { type: 'prompt', stdin: 'User: Test only.', prompt: 'User: Test only.', system_prompt: 'A synthetic watchdog test.' },
+    });
+    expect(tool.event.item).toMatchObject({ arguments: { query: 'synthetic fixture question' }, result: { matches: ['fixture result'] } });
+    expect(reasoning.event.item.text).toBe('The tool returned one fixture result.');
+    expect(assistant.event.item.text).toBe('The fixture is complete.');
+    expect(transcript.find(event => event.event.type === 'turn.completed')?.event.type).toBe('turn.completed');
+    expect(transcript.map(event => event.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    expect(transcript.find(event => event.event.type === 'thread.started')?.cli_session_id).toBe('codex-fixture-thread');
+  });
+
+  it('keeps Codex parsing and completion intact when transcript logging fails', async() => {
+    // risk: a transcript sink failure masks a valid CLI reply or changes provider control flow.
+    const log = vi.fn(() => { throw new Error('synthetic transcript write failure') });
+    const failingLogger: CliTranscriptLogger = { log };
+    const run = await launch('container', new RecordingEvidenceWriter(), failingLogger);
+    emit(run, { type: 'thread.started', thread_id: 'codex-failing-log-thread' });
+    emit(run, { type: 'item.completed', item: { id: 'message', type: 'agent_message', text: 'still parsed' } });
+    emit(run, { type: 'turn.completed' });
+    run.proc.exitCode = 0;
+    run.proc.emit('close', 0, null);
+    await run.finished;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(run.outcome()).toMatchObject({ text: 'still parsed' });
+    expect(run.tokens).toContain('still parsed');
+    expect(log).toHaveBeenCalled();
+  });
+
+  it('records legacy Codex {id,msg} events while coalescing legacy message deltas', async() => {
+    // risk: older Codex CLI output silently loses worker messages when it uses the retained legacy protocol.
+    const logger = new FixtureTranscriptLogger();
+    const run = await launch('container', new RecordingEvidenceWriter(), logger);
+    emit(run, { id: 'session', msg: { type: 'session_configured', session_id: 'legacy-codex-thread' } });
+    emit(run, { id: 'delta', msg: { type: 'agent_message_delta', delta: 'ignored incremental text' } });
+    emit(run, { id: 'message', msg: { type: 'agent_message', message: 'legacy final reply' } });
+    emit(run, { id: 'complete', msg: { type: 'task_complete', last_agent_message: 'legacy final reply' } });
+    run.proc.exitCode = 0;
+    run.proc.emit('close', 0, null);
+    await run.finished;
+    await vi.advanceTimersByTimeAsync(0);
+
+    const transcript = logger.records.map(record => record.event).filter(event => event.type === 'cli_event') as any[];
+    expect(run.outcome()).toMatchObject({ text: 'legacy final reply' });
+    expect(transcript.map(event => event.direction)).toEqual(['prompt', 'stdout', 'stdout', 'stdout', 'exit']);
+    expect(transcript.some(event => event.event.msg?.type === 'agent_message_delta')).toBe(false);
+    expect(transcript.find(event => event.event.msg?.type === 'session_configured')?.cli_session_id).toBe('legacy-codex-thread');
+    expect(transcript.find(event => event.event.msg?.type === 'agent_message')?.event.msg.message).toBe('legacy final reply');
+  });
 
   it('does not kill a run that is silent in chat but keeps running long tool calls', async() => {
     // risk: a working agent is killed as "stalled" because it sent no chat message
