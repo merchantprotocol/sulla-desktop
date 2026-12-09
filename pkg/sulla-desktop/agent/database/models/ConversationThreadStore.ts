@@ -390,10 +390,10 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   // A tab row linked after the placeholder was written: fold the placeholder in.
   if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
   const inputRows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
-  const storedRows = inputRows.length > 0 ? await db.query<StoredProducerMessage>(`
+  const storedRows = inputRows.length > 0 ? await db.query(`
     SELECT id, position, producer_id, meta FROM conversation_messages
     WHERE conversation_id = $1 AND payload IS NOT NULL
-  `, [headerId]) : { rows: [] as StoredProducerMessage[] };
+  `, [headerId]) as { rows: StoredProducerMessage[] } : { rows: [] as StoredProducerMessage[] };
   const nextPosition = storedRows.rows.reduce((max, row) => Math.max(max, Number(row.position) || 0), -1) + 1;
   const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
   const rows = producerReconciler.reconcile(inputRows, nextPosition);
