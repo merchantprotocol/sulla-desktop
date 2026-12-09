@@ -6,9 +6,10 @@
 /// <reference path="../../../../typings/shims-vue.d.ts" />
 
 import { mount } from '@vue/test-utils';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 
+import type { ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 import RoleLedger from '@pkg/components/settings/sections/modelRouting/RoleLedger.vue';
 import { LedgerDrafts } from '@pkg/components/settings/sections/modelRouting/ledgerDraft';
 
@@ -30,7 +31,7 @@ function state(): any {
 const mountLedger = (s = state()) => mount(RoleLedger, { props: { state: s, now: Date.now(), refreshing: false }, attachTo: document.body });
 const bar = () => document.body.querySelector('.ld-bar');
 
-afterEach(() => { document.body.innerHTML = ''; LedgerDrafts.shared.clear() });
+afterEach(() => { document.body.innerHTML = ''; LedgerDrafts.shared.clear(); vi.unstubAllGlobals() });
 
 describe('unsaved model choices are visible and survive leaving the page', () => {
   // risk: a change made without a visible Save is silently lost
@@ -49,6 +50,37 @@ describe('unsaved model choices are visible and survive leaving the page', () =>
       expect(w.get(`[aria-label^="Google Antigravity model for ${ role }:"]`).text()).toBe('Auto (Antigravity default)');
     }
     expect(w.findAll('.ld-line').filter(line => line.text().includes('CLI account · Desktop chat'))).toHaveLength(4);
+    w.unmount();
+  });
+
+  it('drags a provider to first place in one role and saves only that role’s order', async() => {
+    const s = state();
+    s.providers.push({ id: 'antigravity', name: 'Google Antigravity', connected: true, models: [{ id: 'antigravity', label: 'Auto (Antigravity default)' }] });
+    const entries = [{ provider: 'codex', model: 'gpt-6-luna' }, { provider: 'antigravity', model: 'antigravity' }];
+    for (const role of ['frontier', 'standard', 'fast', 'coding']) s.classes[role] = [...entries];
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    const w = mountLedger(s);
+    const rows = w.findAll('[aria-label="Fast provider order"] [data-key]');
+    rows.forEach((row, index) => {
+      const top = index * 50;
+      vi.spyOn(row.element, 'getBoundingClientRect').mockReturnValue({ top, height: 50 } as DOMRect);
+    });
+    const grip = rows[1].get('button[title="Drag to reorder"]');
+    Object.defineProperty(grip.element, 'setPointerCapture', { value: vi.fn() });
+
+    await grip.trigger('pointerdown', { button: 0, pointerId: 1, clientY: 75 });
+    await grip.trigger('pointermove', { pointerId: 1, clientY: 25 });
+    await grip.trigger('pointerup', { pointerId: 1, clientY: 25 });
+    await nextTick();
+
+    const save = bar()?.querySelector<HTMLButtonElement>('.ld-btn-pri');
+    expect(save).toBeTruthy();
+    save!.click();
+    await nextTick();
+    const [patch] = w.emitted('save')![0] as [ModelRoutingState];
+    expect(patch.classes.fast).toEqual([...entries].reverse());
+    for (const role of ['frontier', 'standard', 'coding'] as const) expect(patch.classes[role]).toEqual(entries);
+    expect(patch.followProviderOrder).toEqual({ ...s.followProviderOrder, fast: false });
     w.unmount();
   });
 

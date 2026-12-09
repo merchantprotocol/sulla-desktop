@@ -82,9 +82,9 @@ export function startDrag(e: PointerEvent, opts: { list: HTMLElement; selector: 
     const cy = Math.max(rects[0].top - rects[from].top, Math.min(rects[rects.length - 1].top - rects[from].top, dy));
     const tilt = Math.max(-1.2, Math.min(1.2, (dy - cy) / 40 + (dy > 0 ? .6 : -.6)));
     row.style.transform = `translateY(${ cy }px) rotate(${ tilt }deg) scale(1.01)`;
-    const mid = rects[from].top + h / 2 + cy;
+    const mid = rects[from].top + h / 2 + dy;
     to = from;
-    rects.forEach((r, i) => { if (i < from && mid < r.top + r.height / 2) to = Math.min(to, i); if (i > from && mid > r.top + r.height / 2) to = i; });
+    rects.forEach((r, i) => { if (i < from && mid <= r.top + r.height / 2) to = Math.min(to, i); if (i > from && mid >= r.top + r.height / 2) to = i; });
     rows.forEach((r, i) => {
       if (i === from) return;
       let shift = 0;
@@ -93,14 +93,14 @@ export function startDrag(e: PointerEvent, opts: { list: HTMLElement; selector: 
       r.style.transform = shift ? `translateY(${ shift }px)` : '';
     });
   };
-  const end = async() => {
+  const end = async(ev: PointerEvent) => {
     grip.removeEventListener('pointermove', move);
     grip.removeEventListener('pointerup', end);
     grip.removeEventListener('pointercancel', end);
     const key = row.dataset.key ?? ''; const top = row.getBoundingClientRect().top;
     rows.forEach((r) => { r.style.transform = ''; });
     row.classList.remove('drag'); opts.list.classList.remove('dragging');
-    if (from !== to) opts.onDrop(from, to);
+    if (ev.type === 'pointerup' && from !== to) opts.onDrop(from, to);
     await nextTick();
     const el = rowByKey(opts.list, opts.selector, key);
     if (el && !reducedMotion()) el.animate([{ transform: `translateY(${ top - el.getBoundingClientRect().top }px) scale(1.01)` }, { transform: 'none' }], { duration: 480, easing: EASE_ENTER });
