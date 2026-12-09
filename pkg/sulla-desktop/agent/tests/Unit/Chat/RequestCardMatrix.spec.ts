@@ -239,6 +239,9 @@ class Desktop {
     if (channel === 'decisions:resolve') return clone(await this.service.resolve(args[0] as DecisionResponse, { kind: 'human' }));
     if (channel === 'decisions:dismiss') return clone(await this.service.dismiss(args[0], args[1]));
     if (channel === 'decisions:list') return clone(await this.service.list());
+    if (channel === 'sulla-files:metadata') return { id: args[0].fileId, path: 'Use Cases/skills/matrix/SKILL.md' };
+    if (channel === 'sulla-files:history') return [{ id: 'version-1', deleted: false }];
+    if (channel === 'files-ui:reference-content') return { mime: 'text/markdown', data: new TextEncoder().encode('# Synthetic publish draft') };
     return undefined;
   }
 
@@ -458,10 +461,13 @@ const KINDS: Kind[] = [
   {
     name: 'Files publish approval', component: ToolApproval,
     ask: (desktop, asker) => new PublishHarness(desktop.service, { threadId: asker, wsChannel: DESKTOP }).run(),
-    answerInChat: async card => { await card.get('button.approve').trigger('click') },
+    answerInChat: async card => { await card.get('button[data-primary]').trigger('click') },
     answerInDecide: (decide, record) => decide.submit(record, 'approved'),
     settled: { status: 'approved', attention: 'answered' },
-    open: card => card.find('button.approve').exists(),
+    open: card => {
+      const approve = card.find('button[data-primary]');
+      return approve.exists() && !(approve.element as HTMLButtonElement).disabled;
+    },
   },
 ];
 
