@@ -187,7 +187,7 @@ export class SullaUseCaseFiles {
     return rows;
   }
 
-  private async content(file:FilesRow, versionId:string):Promise<Buffer> {
+  private async content(file:Pick<FilesRow, 'id'|'path'>, versionId:string):Promise<Buffer> {
     const endpoint = `/v1/files/${ encodeURIComponent(file.id) }/preview?versionId=${ encodeURIComponent(versionId) }`;
     const response = await this.requestFiles(endpoint);
     if (!response.ok) throw new Error(`Files request ${ endpoint } failed (${ response.status }); ${ file.path } published content unavailable`);

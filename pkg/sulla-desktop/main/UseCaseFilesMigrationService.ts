@@ -35,7 +35,7 @@ export interface UseCaseMigrationFilesGateway {
 
 interface DatabaseArtifact {
   kind: InstallableKind;
-  manifest: Record<string, unknown>;
+  manifest: object;
   files: Record<string, StoredFile>;
 }
 
