@@ -5,13 +5,14 @@ import { computed } from 'vue';
 import { CLASS_LABELS, modelName, providerName, resolveChoice } from '../settings/sections/modelRouting/routingLogic';
 
 import type { ModelCandidate } from '@pkg/agent/languagemodels/modelRouter';
+import { supportsWorkerSubscription } from '@pkg/shared/providerAccess';
 import { MODEL_CLASSES, type AgentModelChoice, type ModelRoutingState } from '@pkg/agent/languagemodels/modelRoutingTypes';
 
 const props = defineProps<{ modelValue: AgentModelChoice; baseChoice: AgentModelChoice; fallbacks: ModelCandidate[]; state: ModelRoutingState | null }>();
 const emit = defineEmits<{ (event: 'update:modelValue', choice: AgentModelChoice): void; (event: 'update:fallbacks', candidates: ModelCandidate[]): void }>();
 const pin = computed(() => props.modelValue.mode === 'pin' ? props.modelValue : null);
 const providers = computed(() => {
-  const connected = (props.state?.providers ?? []).filter(provider => provider.connected && ['codex', 'claude-code', 'grok'].includes(provider.id));
+  const connected = (props.state?.providers ?? []).filter(provider => provider.connected);
   const retainedIds = new Set([
     ...(pin.value ? [pin.value.provider] : []),
     ...props.fallbacks.map(candidate => candidate.provider),
@@ -19,12 +20,28 @@ const providers = computed(() => {
   const retained = (props.state?.providers ?? []).filter(provider => retainedIds.has(provider.id));
   return [...connected, ...retained.filter(provider => !connected.some(row => row.id === provider.id))];
 });
-const subscriptionPin = computed(() => !!pin.value && ['codex', 'claude-code', 'grok'].includes(pin.value.provider));
-const fallbackProviders = computed(() => providers.value.filter(provider => ['codex', 'claude-code', 'grok'].includes(provider.id)));
+const providerCanPin = (id: string) => {
+  const provider = props.state?.providers.find(row => row.id === id);
+  return !!provider?.connected && supportsWorkerSubscription(id, provider.accessMethod) &&
+    provider.models.some(model => !model.unverified);
+};
+const availableProviders = computed(() => providers.value.filter(provider => providerCanPin(provider.id)));
+const subscriptionPin = computed(() => !!pin.value && providerCanPin(pin.value.provider));
+
+function providerOptionLabel(id: string): string {
+  const name = providerName(props.state, id);
+  if (providerCanPin(id)) return name;
+  if (!props.state?.providers.find(provider => provider.id === id)?.connected) return `${ name } · Disconnected`;
+  if (id === 'antigravity') return `${ name } · Desktop chat only`;
+  return `${ name } · Unavailable for worker pins`;
+}
 const current = computed(() => props.state ? resolveChoice(props.state, props.modelValue) : null);
 function models(provider: string, selected = '') {
   const rows = props.state?.providers.find(item => item.id === provider)?.models ?? [];
-  return selected && !rows.some(row => row.id === selected) ? [{ id: selected, label: `${ selected } · not listed` }, ...rows] : rows;
+  const verified = rows.filter(model => !model.unverified || model.id === selected);
+  return selected && !rows.some(row => row.id === selected)
+    ? [{ id: selected, label: `${ selected } · not listed`, unverified: true }, ...verified]
+    : verified;
 }
 function efforts(provider: string, model: string) { return props.state?.providers.find(item => item.id === provider)?.models.find(item => item.id === model)?.efforts ?? [] }
 function base(value: string) { emit('update:modelValue', value === 'list' ? { mode: 'list' } : { mode: 'class', class: value as typeof MODEL_CLASSES[number] }) }
@@ -73,6 +90,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
     <div class="mc-set">
       <div class="mc-l">
         <b>Choose a specific model</b><small>Set the version and effort for this agent. Running work keeps its launch settings.</small>
+        <small v-if="!pin && providers.length && !availableProviders.length">Connect a supported worker subscription to pin a model.</small>
       </div>
       <button
         type="button"
@@ -81,7 +99,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
         role="switch"
         :aria-checked="!!pin"
         aria-label="Pin a specific model"
-        :disabled="!pin && !providers.length"
+        :disabled="!pin && !availableProviders.length"
         @click="toggle"
       />
     </div>
@@ -106,8 +124,9 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
               v-for="provider in providers"
               :key="provider.id"
               :value="provider.id"
+              :disabled="!providerCanPin(provider.id)"
             >
-              {{ providerName(state, provider.id) }}
+              {{ providerOptionLabel(provider.id) }}
             </option>
           </select>
           <select
@@ -121,8 +140,9 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
               v-for="model in models(pin.provider, pin.model)"
               :key="model.id"
               :value="model.id"
+              :disabled="!!model.unverified"
             >
-              {{ state ? modelName(state, pin.provider, model.id) : model.label }}
+              {{ model.unverified ? model.label : state ? modelName(state, pin.provider, model.id) : model.label }}
             </option>
           </select>
         </div>
@@ -182,13 +202,13 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
             @change="updateFallback(index, { provider: ($event.target as HTMLSelectElement).value, model: '', effort: undefined })"
           >
             <option
-              v-if="!fallbackProviders.some(provider => provider.id === row.provider)"
+              v-if="!availableProviders.some(provider => provider.id === row.provider)"
               :value="row.provider"
             >
               {{ row.provider }} · not listed
             </option>
             <option
-              v-for="provider in fallbackProviders"
+              v-for="provider in availableProviders"
               :key="provider.id"
               :value="provider.id"
             >
@@ -204,6 +224,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
               v-for="model in models(row.provider, row.model)"
               :key="model.id"
               :value="model.id"
+              :disabled="!!model.unverified"
             >
               {{ model.label }}
             </option>
@@ -254,7 +275,7 @@ function move(index: number, delta: number) { const rows = [...props.fallbacks];
         <button
           type="button"
           class="btn sm"
-          :disabled="!subscriptionPin || !fallbackProviders.length || fallbacks.length >= 9"
+          :disabled="!subscriptionPin || !availableProviders.length || fallbacks.length >= 9"
           @click="add"
         >
           Add fallback

@@ -745,3 +745,7 @@ Connect through Integrations and complete Google's browser sign-in. Sulla instal
 The connection path is `main/integrationOAuth.ts` and `backend/guestClis.ts`. Chat authorization and streaming are in `agent/services/AgentContainerRuntimeRegistry.ts` and `agent/languagemodels/AntigravityService.ts`. Run the Antigravity service and login specs with `vitest.agent.config.mts`. For live acceptance, select **Auto (Antigravity default)** in a fresh chat and check that two turns reuse the same provider session.
 
 In AI Models, add the connected CLI's Auto model to Frontier, Standard, Fast or Coding and save. Add the corresponding role to the Agents provider order to use it for Desktop chat. Background and delegated routes skip Antigravity.
+
+Studio uses the same routing catalog for the agent profile's provider, model and effort controls. The provider picker identifies connected choices that cannot be used as worker pins, including Antigravity's Desktop chat connection.
+
+Role rows can be reordered by dragging their rank handles or using Up and Down on a focused handle. Saving preserves each edited role's order independently. The Agents list retains its separate list-based priority.
