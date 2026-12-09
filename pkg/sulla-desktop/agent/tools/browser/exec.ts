@@ -169,7 +169,7 @@ export class ExecInPageWorker extends BaseTool {
       return { successBoolean: false, responseString: 'code parameter is required.' };
     }
 
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Ran JavaScript on the page');
     if (!isBridgeResolved(result)) return result;
 
     // Pre-validate syntax in the main process. A compile error in the page

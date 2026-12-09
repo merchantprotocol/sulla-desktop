@@ -68,6 +68,8 @@ import type { ToolApprovalMessage, ToolQuestionAnswerItem, ToolQuestionMessage }
 import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
+import { InlineBrowserNeedsYouInbox } from '../../services/InlineBrowserNeedsYouInbox';
 const store = ChatDecisions.useChatDecisions();
 const actionability = new DecisionActionability({ now: () => store.now.value });
 const root = ref<HTMLElement>();
@@ -75,19 +77,29 @@ const actions = AgentResultActions.useAgentResultActions();
 const controller = useChatController();
 const context = inject<{ backendThreadId: Ref<string | undefined> }>('chat:activity-context', { backendThreadId: ref(undefined) });
 const owner = context.backendThreadId;
+const inlineBrowserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY, null);
+const browserNeedsYouInbox = new InlineBrowserNeedsYouInbox();
 const active = computed(() => actionability.filterHumanActionable(store.decisions.value));
 // Expired questions the main process still accepts stay answerable and dismissible, but never inflate the Active count.
 const late = computed(() => actionability.filterLateAnswerable(store.decisions.value));
 const waitingItems = computed(() => {
   if (store.loading.value) return [];
-  // Durable decisions are presented only by the Active/Late cards below. This
-  // jump-only list is reserved for transcript requests with no durable record.
+  // Durable decisions stay the single source of action forms below; browser challenges get
+  // one compact jump row per live session so they also appear in Waiting on you.
   const durableIds = new Set(store.decisions.value.map(record => record.id));
-  return controller.messages.value.filter((message): message is ToolQuestionMessage | ToolApprovalMessage => {
+  const transcriptItems = controller.messages.value.filter((message): message is ToolQuestionMessage | ToolApprovalMessage => {
     const id = message.kind === 'tool_question' ? message.questionId : message.kind === 'tool_approval' ? message.approvalId : undefined;
     if (!id || durableIds.has(id)) return false;
     return message.kind === 'tool_question' ? message.status === 'pending' : message.decision === 'pending';
   });
+  const threadId = owner.value ?? '';
+  const browserItems = browserNeedsYouInbox.forThread(
+    threadId,
+    inlineBrowserSessions?.forThread(threadId) ?? [],
+    store.decisions.value,
+    store.now.value,
+  );
+  return [...transcriptItems, ...browserItems];
 });
 const requestGroups = computed(() => [
   { key: 'active', label: 'Active', records: active.value },

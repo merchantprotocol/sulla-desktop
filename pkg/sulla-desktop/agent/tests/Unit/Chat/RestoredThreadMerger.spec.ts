@@ -13,13 +13,57 @@ import { asMessageId, asThreadId } from '@pkg/pages/chat/types/chat';
 
 const message = (id: string, text = id) => ({ id: asMessageId(id), kind: 'user', createdAt: 1, text }) as any;
 const ids = (items: readonly { id: string }[]) => items.map(item => String(item.id));
+const assistant = (id: string, text: string, replyId: string, attempt: number, disposition: 'interim' | 'final' = 'interim') => ({
+  id: asMessageId(id), kind: 'sulla', createdAt: 1, text, replyDisposition: disposition,
+  producer: { producerKind: 'assistant_reply', runId: 'run-1', replyId, attempt, streamId: `stream-${ attempt }`, segment: 1 },
+}) as any;
 
 describe('RestoredThreadMerger', () => {
-  // risk: data loss — live edits, live-only items and stored items must all survive the merge.
-  it('keeps stored order, lets the live copy win by id and appends live-only items', () => {
+  // risk: data integrity — legacy rows still reconcile by id, with live edits and live-only items retained.
+  it('keeps stored order, lets the live copy win by id for legacy items, and appends live-only items', () => {
     const merged = new RestoredThreadMerger().list([message('a'), message('b', 'stored b')], [message('b', 'live b'), message('c')]);
     expect(ids(merged)).toEqual(['a', 'b', 'c']);
     expect(merged[1].text).toBe('live b');
+  });
+
+  // risk: duplicate replies — restored partial and live final share reply identity but have distinct UI ids.
+  it('keeps the later assistant attempt when restored and live ids differ', () => {
+    const restoredPartial = assistant('A', 'partial', 'R', 1);
+    restoredPartial.metadata = { producer: restoredPartial.producer };
+    delete restoredPartial.producer;
+    const merged = new RestoredThreadMerger().list(
+      [restoredPartial],
+      [assistant('B', 'final answer', 'R', 2, 'final')],
+    );
+
+    expect(ids(merged)).toEqual(['B']);
+    expect(merged[0]).toMatchObject({ text: 'final answer', replyDisposition: 'final' });
+  });
+
+  // risk: duplicate interim output — the final disposition wins when both rows belong to the same attempt.
+  it('prefers final disposition over interim for the same assistant attempt', () => {
+    const merged = new RestoredThreadMerger().list(
+      [assistant('A', 'partial', 'R', 1)],
+      [assistant('B', 'completed answer', 'R', 1, 'final')],
+    );
+
+    expect(ids(merged)).toEqual(['B']);
+    expect(merged[0].text).toBe('completed answer');
+  });
+
+  // risk: identity collision/data loss — input IDs reconcile user messages without overriding assistant reply identities.
+  it('merges input identities and keeps different assistant replies even when their text and input match', () => {
+    const sameInput = new RestoredThreadMerger().list(
+      [{ ...message('input-old', 'same prompt'), metadata: { inputProducerId: 'user:input-1' } }],
+      [{ ...message('input-new', 'same prompt'), metadata: { inputProducerId: 'user:input-1' } }],
+    );
+    const differentReplies = new RestoredThreadMerger().list(
+      [{ ...assistant('reply-1', 'same visible text', 'reply-one', 1), metadata: { inputProducerId: 'user:input-1' } }],
+      [{ ...assistant('reply-2', 'same visible text', 'reply-two', 1), metadata: { inputProducerId: 'user:input-1' } }],
+    );
+
+    expect(ids(sameInput)).toEqual(['input-new']);
+    expect(ids(differentReplies)).toEqual(['reply-1', 'reply-2']);
   });
 
   // risk: data integrity — an id removed live must not come back from an older stored copy.

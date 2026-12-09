@@ -82,6 +82,12 @@
         <div v-else class="worker-chart__tokens-empty"><b>No usage yet</b><span>0 sessions</span></div>
       </section>
       <ActivityBars :values="activityBuckets" />
+      <button
+        v-if="browserSessionAvailable"
+        class="worker-chart__open"
+        type="button"
+        @click.stop="openWorkerBrowser"
+      >Browser</button>
       <button class="worker-chart__open" type="button" @click.stop="$emit('open', agent.id)">
         {{ openLabel }}
       </button>
@@ -90,7 +96,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import ActivityBars from './ActivityBars.vue';
 import WorkerChartMarker from './WorkerChartMarker.vue';
@@ -98,6 +104,7 @@ import { WorkerChartActivityBuckets, type WorkerChartAgent, type WorkerChartStat
 import { WorkerChartTimeFormatter } from './WorkerChartTimeFormatter';
 import { AGENT_THREAD_TOKEN_USAGE_CHANNEL, type AgentThreadTokenUsageSummary } from '@pkg/shared/agentThreadTokenUsage';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
+import { INLINE_BROWSER_PANE_ACTION_KEY } from '../../services/InlineBrowserPaneAction';
 
 const props = defineProps<{
   id: string;
@@ -117,9 +124,11 @@ const emit = defineEmits<{
   enter: [];
   leave: [];
   open: [agentId: string];
+  'open-browser': [identity: { jobId: string; taskIndex: number }];
   'register-element': [element: HTMLElement | null];
 }>();
 const root = ref<HTMLElement | null>(null);
+const browserPaneAction = inject(INLINE_BROWSER_PANE_ACTION_KEY, undefined);
 const tokenUsage = ref<AgentThreadTokenUsageSummary | null>(null);
 let usageRefreshTimer: ReturnType<typeof setInterval> | undefined;
 let usageRequestVersion = 0;
@@ -129,6 +138,7 @@ const currentNow = (): number => props.now?.() ?? Date.now();
 const elapsed = computed(() => props.elapsed ?? (props.agent ? timeFormatter.elapsed(props.agent, currentNow()) : ''));
 const lastCheckInTime = computed(() => props.lastCheckInTime ?? (props.agent ? timeFormatter.lastCheckIn(props.agent, currentNow()) : ''));
 const activityBuckets = computed(() => props.activityBuckets ?? buckets.values(props.agent?.activity, currentNow()));
+const browserSessionAvailable = computed(() => !!browserPaneAction?.sessionForWorker(props.agent?.jobId, props.agent?.taskIndex));
 const emptyUsage = computed(() => ({
   threadId: props.usageThreadId ?? '', provider: null, turns: 0, inputTokens: 0, freshInputTokens: 0,
   cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0,
@@ -162,6 +172,12 @@ const openLabel = computed(() => {
 
 function formatTokens(value: number): string {
   return new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(value);
+}
+
+function openWorkerBrowser(): void {
+  const agent = props.agent;
+  if (!agent?.jobId || !Number.isSafeInteger(agent.taskIndex) || (agent.taskIndex ?? -1) < 0 || !browserPaneAction) return;
+  emit('open-browser', { jobId: agent.jobId, taskIndex: agent.taskIndex! });
 }
 
 function safeSummary(value: unknown, threadId: string): AgentThreadTokenUsageSummary {

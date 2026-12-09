@@ -15,6 +15,7 @@ import semver from 'semver';
 
 import { SnapshotDialog, SnapshotEvent } from '@pkg/main/snapshots/types';
 import type { ChatTabActivityArgs } from '@pkg/shared/ChatTabActivity';
+import type { InlineBrowserBoundsRequest, InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import type { ModeRailTooltipRequest } from '@pkg/shared/ModeRailTooltip';
 import type { TabContextMenuRequest, TabGroupPopoverChange, TabGroupPopoverRequest, TabHoverRequest } from '@pkg/shared/TabStripPopup';
 import type { UseCaseSuggestionResponse } from '@pkg/shared/useCaseSuggestions';
@@ -277,6 +278,8 @@ export interface IpcMainEvents {
   'more-menu:resize':          (dims: { width: number; height: number }) => void;
   'more-menu:push-history':    (entries: unknown[]) => void;
   // #endregion
+  // Inline agent browser placement; this does not activate a browser tab.
+  'inline-browser:set-bounds': (request: InlineBrowserBoundsRequest) => void;
 }
 
 /**
@@ -284,6 +287,14 @@ export interface IpcMainEvents {
  * invoke on the main process, i.e. ipcRenderer.invoke() -> ipcMain.handle()
  */
 export interface IpcMainInvokeEvents {
+  // Inline browser session controls; main validates the session's window ownership.
+  'inline-browser:list':          (rootThreadId: string) => InlineBrowserSessionSnapshot[];
+  'inline-browser:take-control':  (sessionId: string) => void;
+  'inline-browser:hand-back':     (sessionId: string) => void;
+  'inline-browser:close':         (sessionId: string) => void;
+  'inline-browser:open-in-tab':   (sessionId: string) => { tabId: string };
+  'inline-browser:set-placement': (sessionId: string, placement: 'chat' | 'pane') => void;
+
   'tray-panel:data-disk-health': () => import('@pkg/backend/sullaRuntime/DataDiskHealthService').DataDiskHealthStatus;
   // chat-heartbeat:* handlers live in main/chatHeartbeatIpc.ts (ChatHeartbeatIpcController.register).
   'chat-heartbeat:register': (input: { threadId: string; viewId: string }) =>
@@ -1441,6 +1452,7 @@ export interface IpcMainInvokeEvents {
  * process, i.e. webContents.send() -> ipcRenderer.on().
  */
 export interface IpcRendererEvents {
+  'inline-browser:session-updated': (snapshot: InlineBrowserSessionSnapshot) => void;
   'remote-chat:frame': (frame: Record<string, unknown>) => void;
   'sulla:theme-changed': (theme: string) => void;
   'sulla:chat-drawer-setting-changed': (enabled: boolean) => void;
@@ -1643,4 +1655,9 @@ export interface IpcRendererEvents {
   'recipe-start-output': (sessionId: string, chunk: string) => void;
   'recipe-start-done':   (sessionId: string, exitCode: number) => void;
   // #endregion
+}
+
+/** In-process main-process events are typed separately; they are not renderer IPC. */
+export interface IpcMainInternalEvents {
+  'inline-browser:human-input': (sessionId: string) => void;
 }

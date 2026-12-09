@@ -16,10 +16,32 @@ import { randomUUID } from 'node:crypto';
 
 export class TabCaller {
   readonly owner?: TabOwner;
+  readonly rootThreadId: string;
+  readonly executionThreadId: string;
+  readonly agentId: string;
+  readonly jobId?: string;
+  readonly taskIndex?: number;
+  readonly runId?: string;
+  readonly channel: string;
   private readonly callId = randomUUID();
 
-  constructor(readonly threadId: string, owner?: TabOwner) {
+  constructor(readonly threadId: string, owner?: TabOwner, identity?: {
+    rootThreadId?: string;
+    executionThreadId?: string;
+    agentId?: string;
+    jobId?: string;
+    taskIndex?: number;
+    runId?: string;
+    channel?: string;
+  }) {
     if (owner) this.owner = { ...owner };
+    this.rootThreadId = identity?.rootThreadId || threadId;
+    this.executionThreadId = identity?.executionThreadId || threadId;
+    this.agentId = identity?.agentId || 'agent';
+    this.jobId = identity?.jobId;
+    this.taskIndex = identity?.taskIndex;
+    this.runId = identity?.runId;
+    this.channel = identity?.channel || '';
   }
 
   /** Build the caller from a tool's graph state, plus its graph owner binding when it has one. */
@@ -37,10 +59,27 @@ export class TabCaller {
         ? contextualOwner as TabOwner
         : undefined
     );
-    return new TabCaller(threadId, boundOwner);
+    const workerTask = metadata.workerModelTask && typeof metadata.workerModelTask === 'object'
+      ? metadata.workerModelTask as Record<string, unknown>
+      : {};
+    const jobId = metadata.delegatedJobId ?? metadata.jobId ?? workerTask.jobId;
+    const rawTaskIndex = metadata.delegatedTaskIndex ?? metadata.taskIndex ?? workerTask.taskIndex;
+    const taskIndex = Number.isInteger(rawTaskIndex) ? Number(rawTaskIndex) : undefined;
+    const rootThread = metadata.rootThreadId ?? metadata.parentConversationId;
+    const asString = (value: unknown): string | undefined =>
+      typeof value === 'string' || typeof value === 'number' ? String(value).trim() || undefined : undefined;
+    return new TabCaller(threadId, boundOwner, {
+      rootThreadId: asString(rootThread) || threadId,
+      executionThreadId: asString(metadata.executionThreadId) || threadId,
+      agentId: asString(metadata.agentId) || asString(metadata.wsChannel) || 'agent',
+      jobId: asString(jobId),
+      taskIndex,
+      runId: asString(metadata.runId),
+      channel: asString(metadata.wsChannel) || '',
+    });
   }
 
-  /** A sessionless caller gets a per-invocation key, never a cross-call identity. */
+  /** Anonymous callers share a browser identity only across calls with the same run ID. */
   get anonymous(): boolean {
     return !this.owner && this.threadId === 'default';
   }
@@ -48,6 +87,7 @@ export class TabCaller {
   /** Stable identity: the graph owner when bound, otherwise the thread. */
   get key(): string {
     if (this.owner) return `${ this.owner.kind }:${ this.owner.sessionId }`;
-    return this.anonymous ? `call:${ this.callId }` : `thread:${ this.threadId }`;
+    if (this.anonymous) return this.runId ? `run:${ this.runId }` : `call:${ this.callId }`;
+    return `thread:${ this.threadId }`;
   }
 }

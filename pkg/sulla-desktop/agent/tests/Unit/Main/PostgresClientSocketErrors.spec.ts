@@ -67,6 +67,21 @@ describe('PostgresClient pooled socket errors', () => {
     expect(warn.mock.calls.filter(call => String(call[0]).includes('Database connection lost'))).toHaveLength(1);
   });
 
+  // risk: agent availability — new physical pool sockets must not enqueue repeated recovery scans.
+  it('publishes once on an outage-to-available transition, not on every pool connect', async() => {
+    const dropped = connectStandInClient();
+    dropped.emit('error', new Error('Connection terminated unexpectedly'));
+    const available = vi.fn();
+    client.onAvailable(available);
+    connectStandInClient();
+    await Promise.resolve();
+    expect(available).toHaveBeenCalledTimes(1);
+
+    for (let index = 0; index < 8; index += 1) connectStandInClient();
+    await Promise.resolve();
+    expect(available).toHaveBeenCalledTimes(1);
+  });
+
   // risk: hiding real failures — a socket error that is not an outage is still reported as an error
   it('still reports unexpected socket errors loudly', () => {
     const pooled = connectStandInClient();

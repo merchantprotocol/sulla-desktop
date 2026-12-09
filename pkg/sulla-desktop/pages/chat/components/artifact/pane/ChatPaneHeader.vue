@@ -6,7 +6,7 @@
 -->
 <template>
   <header class="cpane-header">
-    <button class="cpane-btn cpane-back" type="button" @click="emit('back')">← Back to chat</button>
+    <button class="cpane-btn cpane-back" type="button" @click="emit('back')">← {{ backLabel }}</button>
     <span class="cpane-kind"><ChatPaneIcon :name="icon" /></span>
     <div class="cpane-id">
       <b :title="name">{{ name }}</b>
@@ -27,27 +27,31 @@
     <button class="cpane-btn" type="button" title="Full width" aria-label="Full width" :aria-pressed="fullWidth" @click="emit('full-width')">
       <ChatPaneIcon name="expand" />
     </button>
-    <button class="cpane-btn" type="button" title="Close" aria-label="Close" @click="emit('close')">
+    <button class="cpane-btn" type="button" :title="closeLabel" :aria-label="closeLabel" @click="emit('close')">
       <ChatPaneIcon name="close" />
     </button>
   </header>
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 
 import ChatPaneIcon from './ChatPaneIcon.vue';
 
-defineProps<{
+const props = defineProps<{
   icon:         'document' | 'browser' | 'pdf' | 'image' | 'media';
   name:         string;
   location:     string;
   updatedLabel: string;
   canOpenInTab: boolean;
   fullWidth:    boolean;
+  backLabel?:   string;
+  closeLabel?:  string;
 }>();
 const emit = defineEmits<{ back: []; 'open-in-tab': []; 'full-width': []; close: [] }>();
 const openButton = ref<HTMLButtonElement | null>(null);
+const backLabel = computed(() => props.backLabel ?? 'Back to chat');
+const closeLabel = computed(() => props.closeLabel ?? 'Close');
 
 defineExpose({ focusOpenInTab: () => openButton.value?.focus({ preventScroll: true }) });
 </script>

@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 
 import { config } from './config.js';
 import { pool } from './db.js';
+import { PostgresWorkflowRunTokenRepository, WorkflowRunCredentials } from './WorkflowRunCredentials.js';
 
 import type { NextFunction, Request, Response as ExpressResponse } from 'express';
 
@@ -19,7 +20,6 @@ export interface RequestIdentity {
   roles:          string[];
   groups:         string[];
   executionId?:   string;
-  allowedTools?:  string[];
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -32,30 +32,10 @@ function equalSecret(left: string, right: string): boolean {
   return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
 }
 
-async function runnerIdentity(token: string): Promise<RequestIdentity | null> {
-  if (!token) return null;
-  const found = await pool.query(
-    `SELECT e.execution_id,e.owner_issuer,e.owner_subject,e.authority_id,e.organization_id,t.allowed_tools
-       FROM workflow_run_tokens t
-       JOIN workflow_executions e ON e.execution_id=t.execution_id
-      WHERE t.token_hash=$1 AND t.expires_at > NOW() AND e.status='running'`,
-    [crypto.createHash('sha256').update(token).digest('hex')],
-  );
-  const row = found.rows[0];
-  if (!row?.owner_issuer || !row?.owner_subject || !Array.isArray(row.allowed_tools) ||
-      row.allowed_tools.some((scope: unknown) => typeof scope !== 'string' || !scope)) return null;
-  return {
-    kind:           'runner',
-    issuer:         row.owner_issuer,
-    subject:        row.owner_subject,
-    authorityId:    row.authority_id ?? null,
-    organizationId: row.organization_id ?? null,
-    roles:          [],
-    groups:         [],
-    executionId:    row.execution_id,
-    allowedTools:   row.allowed_tools,
-  };
-}
+export const workflowRunCredentials = new WorkflowRunCredentials(
+  new PostgresWorkflowRunTokenRepository(pool),
+  config.capabilitySigningKey,
+);
 
 async function ownerIdentity(token: string): Promise<RequestIdentity> {
   if (!equalSecret(token, config.localToken)) throw new Error('invalid local credential');
@@ -68,7 +48,10 @@ async function ownerIdentity(token: string): Promise<RequestIdentity> {
 export function authenticateRequest(request: AuthenticatedRequest, response: ExpressResponse, next: NextFunction): void {
   const token = request.header('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1] ?? '';
   (async() => {
-    request.identity = await runnerIdentity(token) ?? await ownerIdentity(token);
+    const runner = await workflowRunCredentials.authenticateRunner(token);
+    request.identity = runner
+      ? { ...runner, kind: 'runner', roles: [], groups: [] }
+      : await ownerIdentity(token);
     next();
   })().catch(error => {
     const status = Number(error?.status) === 403 ? 403 : 401;
