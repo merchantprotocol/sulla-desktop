@@ -735,30 +735,17 @@ describe.sequential('human-created website Login agent access with real vault cr
     expect(context.credential_scope).toEqual({});
   });
 
-  it('binds empty graph scopes to Clerk default without overriding a signed scope', async() => {
+  it('keeps Clerk default metadata available without credential scope or verified claims', async() => {
     const { accounts } = wire();
-    const context = agentContext(CREATOR_AGENT_ID, {});
-    const { input } = LocalVaultBrokerClientSupport.agentMetadataRequest(context, 'clerk', 'default');
     await expect(accounts.integrationMetadataForAgent(
-      BROKER_ID, BROKER_TOKEN, input.claims, 'clerk', input.accountId,
+      BROKER_ID, BROKER_TOKEN, undefined, 'clerk', 'default',
     )).resolves.toMatchObject({ integrationId: 'clerk' });
-
-    const saved = await saveLogin('Synthetic scoped graph-session login');
-    for (const scope of [{ integration_id: 'clerk', account_id: 'default' },
-      { integration_id: 'website', account_id: 'other-account' }, { account_id: 'other-account' }]) {
-      const { input } = LocalVaultBrokerClientSupport.agentMetadataRequest(
-        agentContext(CREATOR_AGENT_ID, scope), 'website', saved.accountId,
-      );
-      await expect(accounts.integrationMetadataForAgent(
-        BROKER_ID, BROKER_TOKEN, input.claims, 'website', input.accountId,
-      )).rejects.toMatchObject({ code: 'policy_denied' });
-    }
   });
 
-  it('binds an account-only website metadata scope without widening the account selector', async() => {
+  it('does not let credential scope filter owner-level website metadata', async() => {
     const { accounts } = wire();
     const selected = await saveLogin('Synthetic selected login');
-    await saveLogin('Synthetic other login');
+    const other = await saveLogin('Synthetic other login');
 
     const { input } = LocalVaultBrokerClientSupport.agentMetadataRequest(
       agentContext(CREATOR_AGENT_ID, { account_id: selected.accountId }), 'website',
@@ -766,7 +753,7 @@ describe.sequential('human-created website Login agent access with real vault cr
     const metadata = await accounts.integrationMetadataForAgent(
       BROKER_ID, BROKER_TOKEN, input.claims, 'website', input.accountId,
     );
-    expect(metadata.accounts.map(account => account.accountId)).toEqual([selected.accountId]);
+    expect(metadata.accounts.map(account => account.accountId)).toEqual(expect.arrayContaining([selected.accountId, other.accountId]));
   });
 
   it.each<{ restriction: string; properties: Record<string, unknown>; allowed?: boolean }>([

@@ -170,7 +170,12 @@ export class VaultAutofillWorker extends BaseTool {
           service.getIntegrationValue('website', 'agent_policy', account.account_id, { strict: true, agentContext: this.executionContext }),
         ]);
         const origins = this.websiteLoginMetadata.originsFromMetadata(websiteUrls?.value);
-        if (websiteUrls) savedSites = origins;
+        if (websiteUrls) {
+          const fullUrlOrigin = this.websiteLoginMetadata.originFrom(urlValue?.value);
+          savedSites = humanFullAccess && urlValue?.value && fullUrlOrigin
+            ? [urlValue.value, ...origins.filter(site => site !== fullUrlOrigin)]
+            : origins;
+        }
         humanPolicyValue = policy?.value;
       }
       const matches = (site: string, target: unknown) => humanLogin
@@ -185,7 +190,9 @@ export class VaultAutofillWorker extends BaseTool {
         if (requestedSite) originMismatch = true;
         continue;
       }
-      const origin = this.websiteLoginMetadata.originFrom(matchingSite);
+      const origin = humanLogin && humanFullAccess
+        ? matchingSite
+        : this.websiteLoginMetadata.originFrom(matchingSite);
       if (!origin) {
         missingUrl = true;
         continue;

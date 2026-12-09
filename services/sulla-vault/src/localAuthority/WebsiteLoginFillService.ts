@@ -59,7 +59,7 @@ export class WebsiteLoginFillService {
       const humanItem = input.humanItem === true;
       const humanItemId = humanItem ? this.websiteLoginMetadata.humanItemIdFromAccountId(accountId) : null;
       const linkedRef = `website/${ accountId }`;
-      if (humanItem && humanItemId && this.websiteLoginMetadata.accountIdForHumanItem(humanItemId) !== accountId) {
+      if (humanItem && humanItemId && !this.websiteLoginMetadata.isAccountIdForHumanItem(humanItemId, accountId)) {
         throw new LocalVaultError('policy_denied', 404, 'Website login is unavailable');
       }
       const result = humanItemId

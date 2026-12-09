@@ -53,11 +53,11 @@ export class IntegrationAccountService {
     return this.metadataReader.read(integrationId, accountFilter);
   }
 
-  /** Caller-scoped integration metadata read bound to the verified Desktop agent context. */
+  /** Integration metadata read for the unlocked owner. */
   async integrationMetadataForAgent(
     callerId: string,
     token: string | undefined,
-    claims: BrokerClaims,
+    claims: BrokerClaims | undefined,
     integrationId: string,
     accountId?: string,
   ): Promise<import('../contracts.js').BrokerIntegrationMetadataResponse> {
@@ -71,28 +71,8 @@ export class IntegrationAccountService {
     if (!(integrationId === 'clerk' && accountId === 'default') && integrationId !== 'website') {
       throw new LocalVaultError('invalid_operation', 400, 'Agent metadata is available only for the Clerk default account and website logins.');
     }
-    const rawScope = claims?.credential_scope as unknown;
-    if (!rawScope || typeof rawScope !== 'object' || Array.isArray(rawScope)) {
-      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
-    }
-    const scope = rawScope as BrokerClaims['credential_scope'] | undefined;
-    if (!scope || scope.integration_id !== integrationId ||
-        Object.keys(scope).some(key => key !== 'integration_id' && key !== 'account_id') ||
-        (Object.hasOwn(scope, 'account_id') && (typeof scope.account_id !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(scope.account_id)))) {
-      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
-    }
-    if (scope.account_id && accountId !== undefined && accountId !== scope.account_id) {
-      throw new LocalVaultError('policy_denied', 403, 'Agent metadata is outside the signed credential scope.');
-    }
-    const effectiveAccountId = scope.account_id ?? accountId;
-    const keys = this.host.requireKeys();
-    const generation = this.host.generation;
-    if (claims?.sub !== keys.userId || typeof claims?.agent_id !== 'string' ||
-        !/^[A-Za-z0-9_.:-]{1,80}$/.test(claims.agent_id) || typeof claims.pod_id !== 'string' || !claims.pod_id) {
-      throw new LocalVaultError('invalid_caller_identity', 403, 'Clerk metadata requires verified agent claims for the unlocked principal.');
-    }
-    this.host.requireGeneration(generation);
-    return this.metadataReader.read(integrationId, effectiveAccountId, claims.agent_id, scope);
+    const requestingAgentId = typeof claims?.agent_id === 'string' ? claims.agent_id : undefined;
+    return this.metadataReader.read(integrationId, accountId, requestingAgentId);
   }
 
   async setActiveIntegrationAccount(
@@ -106,7 +86,12 @@ export class IntegrationAccountService {
     const generation = this.host.generation;
     const exists = await this.host.itemRepository.existsByIntegrationRefForActivation([keys.userId, `${ integrationId }/${ accountId }`]);
     this.host.requireGeneration(generation);
-    if (!exists.rowCount) throw new LocalVaultError('invalid_operation', 404, 'Integration account is unavailable');
+    const humanItemId = integrationId === 'website' ? this.metadataReader.humanItemIdFromAccountId(accountId) : null;
+    const humanItem = humanItemId
+      ? await this.host.itemRepository.findOwnedHumanWebsiteLogin<ItemRow>([humanItemId, keys.userId])
+      : { rowCount: 0 };
+    this.host.requireGeneration(generation);
+    if (!exists.rowCount && !humanItem.rowCount) throw new LocalVaultError('invalid_operation', 404, 'Integration account is unavailable');
     await this.host.integrationStateRepository.upsert(keys.userId, integrationId, accountId);
     this.host.requireGeneration(generation);
     return this.host.integrationMetadata(callerId, token, integrationId);

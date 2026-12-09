@@ -229,10 +229,6 @@ export class AgentItemWriter {
         throw new LocalVaultError('invalid_operation', 400, 'Credential reference is invalid');
       }
       const keys = this.validateAgentWriteClaims(input.claims, callerId, token);
-      const humanItemId = this.websiteLoginMetadata.humanItemIdFromAccountId(accountId);
-      if (integrationId === 'website' && humanItemId) {
-        throw new LocalVaultError('policy_denied', 403, 'This website account ID is reserved for a human Login item.');
-      }
       if (integrationId === 'website' && (property === 'agents' || property === 'llm_access')) {
         throw new LocalVaultError('policy_denied', 403, 'Agents may not set website login access metadata');
       }

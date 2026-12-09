@@ -17,11 +17,12 @@ export class HumanWebsiteLoginAccountProjector {
     item: ItemRow,
     { origins, policy, connected, name, url, username, password }: HumanWebsiteLoginListing,
     activeAccountId?: string,
+    accountIdOverride?: string,
   ): BrokerIntegrationMetadataResponse['accounts'][number] | null {
     const linkedAccountId = typeof item.integration_ref === 'string' && item.integration_ref.startsWith('website/')
       ? item.integration_ref.slice('website/'.length)
       : '';
-    const accountId = linkedAccountId || this.websiteLoginMetadata.accountIdForHumanItem(item.id);
+    const accountId = linkedAccountId || accountIdOverride || this.websiteLoginMetadata.accountIdForHumanItem(item.id);
     if (!accountId || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)) return null;
     const properties: Record<string, string> = {
       account_label: policy.level === 'full' && typeof name === 'string' ? name : 'Saved login',

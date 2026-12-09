@@ -57,15 +57,8 @@ export class SetActiveIntegrationAccountWorker extends BaseTool {
         };
       }
 
-      if (this.websiteAccounts.isHumanWebsiteLogin(account_type, account)) {
-        const summary = await this.websiteAccounts.humanAccountSummary(service, account, this.executionContext);
-        return {
-          successBoolean: false,
-          responseString: `${ summary } can't be the default website login. Use vault/autofill with the site origin instead.`,
-        };
-      }
-
-      if (account_type === 'website' && !await this.websiteAccounts.sharedWithEveryAgent(service, account_id, this.executionContext)) {
+      if (account_type === 'website' && !this.websiteAccounts.isHumanWebsiteLogin(account_type, account) &&
+          !await this.websiteAccounts.sharedWithEveryAgent(service, account_id, this.executionContext)) {
         return {
           successBoolean: false,
           responseString: `Account "${ account_id }" is limited to specific agents, so it can't be the default website login. Pass its account_id to vault/autofill instead.`,

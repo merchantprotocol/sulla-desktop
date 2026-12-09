@@ -5,7 +5,7 @@
 
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import type { BrokerClaims, BrokerIntegrationMetadataResponse } from '../contracts.js';
+import type { BrokerIntegrationMetadataResponse } from '../contracts.js';
 import type { LocalAuthorityHost } from './LocalAuthorityHost.js';
 import { CREDENTIAL_PROPERTY_PATTERN } from './LocalAuthorityLimits.js';
 import type { ItemRow } from './LocalAuthorityTypes.js';
@@ -27,24 +27,30 @@ export class IntegrationAccountMetadataReader {
   ) {}
 
   async read(
-    integrationId: string, accountFilter?: string, requestingAgentId?: string, credentialScope?: BrokerClaims['credential_scope'],
+    integrationId: string, accountFilter?: string, requestingAgentId?: string,
   ): Promise<BrokerIntegrationMetadataResponse> {
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId)) {
       throw new LocalVaultError('invalid_operation', 400, 'Integration identifier is invalid');
     }
     const keys = this.host.requireKeys();
     const generation = this.host.generation;
+    // Human handles may be disambiguated from an integration account with the same base ID.
+    // Read the website projection before filtering so the same stable handle is used for lookup.
+    const queryAccountFilter = integrationId === 'website' && accountFilter && this.websiteLoginMetadata.isHumanItemAccountId(accountFilter)
+      ? null
+      : accountFilter ?? null;
     const result = await this.host.itemRepository.listIntegrationMetadata<ItemRow & { integration_ref: string | null; item_type?: string }>([
-      keys.userId, integrationId, accountFilter ?? null, credentialScope?.integration_id ?? null, credentialScope?.account_id ?? null,
+      keys.userId, integrationId, queryAccountFilter,
     ]);
     this.host.requireGeneration(generation);
     const active = await this.host.localStore.findActiveAccount<{ active_account_id: string | null }>(keys.userId, integrationId);
     this.host.requireGeneration(generation);
-    // Human Login items have no integration_ref; they can be listed/fill-routed but must never
-    // become the default integration account. Existing agent-saved active/default behavior stays.
+    // Human Login items have no integration_ref, so their generated handles are also
+    // considered when resolving a configured active account.
     const availableIds = result.rows
       .filter(item => typeof item.integration_ref === 'string')
       .map(item => item.integration_ref!.slice(integrationId.length + 1));
+    const occupiedAccountIds = new Set(availableIds);
     const configuredActive = active.rows[0]?.active_account_id;
     const decrypted = await Promise.all(result.rows.map(async item => {
       const plaintext = JSON.parse(await this.host.openItemText(
@@ -56,23 +62,26 @@ export class IntegrationAccountMetadataReader {
       return { item, plaintext };
     }));
     const fallbackIds = decrypted
-      .filter(({ item }) => typeof item.integration_ref === 'string' &&
-        !(integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(item.integration_ref.slice(integrationId.length + 1))))
+      .filter(({ item }) => typeof item.integration_ref === 'string')
       .map(({ item }) => item.integration_ref!.slice(integrationId.length + 1));
-    const activeAccountId = configuredActive && availableIds.includes(configuredActive) &&
-      !(integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(configuredActive))
-      ? configuredActive
-      : fallbackIds[0];
+    const humanHandles = new Map<string, string>();
+    for (const { item } of decrypted) {
+      const humanOwnedWebsite = integrationId === 'website' && item.collection_id === null && item.created_by_agent !== true;
+      if (!humanOwnedWebsite || item.integration_ref !== null || item.item_type !== 'login') continue;
+      const accountId = this.websiteLoginMetadata.uniqueAccountIdForHumanItem(item.id, occupiedAccountIds);
+      if (accountId) humanHandles.set(item.id, accountId);
+    }
+    const selectableIds = new Set([...availableIds, ...humanHandles.values()]);
+    const activeAccountId = configuredActive && selectableIds.has(configuredActive) ? configuredActive : fallbackIds[0];
     const accountEntries = await Promise.all(decrypted.map(async({ item, plaintext }) => {
       const humanOwnedWebsite = integrationId === 'website' && item.collection_id === null && item.created_by_agent !== true;
       if (humanOwnedWebsite && item.integration_ref === null && item.item_type === 'login') {
-        const accountId = this.websiteLoginMetadata.accountIdForHumanItem(item.id);
-        if (!accountId || availableIds.includes(accountId)) return null;
-        return this.projectHumanLogin(item, plaintext, requestingAgentId ?? '', activeAccountId);
+        const accountId = humanHandles.get(item.id);
+        if (!accountId) return null;
+        return this.projectHumanLogin(item, plaintext, requestingAgentId ?? '', activeAccountId, accountId);
       }
       const accountId = typeof item.integration_ref === 'string' ? item.integration_ref.slice(integrationId.length + 1) : null;
       if (!accountId) return null;
-      if (integrationId === 'website' && this.websiteLoginMetadata.isHumanItemAccountId(accountId)) return null;
       if (!item.integration_ref) return null;
       // The console writes integration-backed logins as apiKey. The website link
       // and creator provenance, not the display type, select the human policy.
@@ -108,23 +117,31 @@ export class IntegrationAccountMetadataReader {
           : {}),
       };
     }));
-    const accounts = accountEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    const projectedAccounts = accountEntries.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+    const accounts = accountFilter
+      ? projectedAccounts.filter(account => account.accountId === accountFilter)
+      : projectedAccounts;
     this.host.requireGeneration(generation);
-    // A scoped caller never learns an active account it cannot see.
+    // The active account is returned only when it is in the current projection.
     const visibleActive = typeof activeAccountId === 'string' && accounts.some(account => account.accountId === activeAccountId)
       ? activeAccountId
       : undefined;
     return { integrationId, activeAccountId: visibleActive, accounts: visibleActive ? accounts : accounts.map(account => ({ ...account, active: false })) };
   }
 
-  private projectHumanLogin(item: ItemRow, plaintext: VaultItemPlaintext, agentId: string, activeAccountId?: string) {
+  private projectHumanLogin(item: ItemRow, plaintext: VaultItemPlaintext, agentId: string, activeAccountId?: string, accountIdOverride?: string) {
     // One malformed row is skipped; it never fails the whole listing (N09).
     try {
       const listing = this.humanWebsiteLoginResolver.forListing(item, plaintext, agentId);
-      return listing ? this.humanWebsiteLoginProjector.project(item, listing, activeAccountId) : null;
+      return listing ? this.humanWebsiteLoginProjector.project(item, listing, activeAccountId, accountIdOverride) : null;
     } catch {
       return null;
     }
+  }
+
+  /** Resolves both base and collision-safe projected human account handles. */
+  humanItemIdFromAccountId(accountId: string): string | null {
+    return this.websiteLoginMetadata.humanItemIdFromAccountId(accountId);
   }
 
   private accessLevelForItem(item: ItemRow, plaintext: VaultItemPlaintext): 'metadata' | 'autofill' | 'full' {

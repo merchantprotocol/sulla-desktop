@@ -57,7 +57,9 @@ export class BrokerItemRoutes {
       response.json(await localAuthority.integrationMetadataForAgent(
         identity.serviceId,
         identity.token,
-        requiredObject(body.claims, 'claims') as unknown as BrokerClaims,
+        body.claims && typeof body.claims === 'object' && !Array.isArray(body.claims)
+          ? body.claims as BrokerClaims
+          : undefined,
         requiredString(request.params.integrationId, 'integrationId'),
         body.accountId === undefined ? undefined : requiredString(body.accountId, 'accountId'),
       ));

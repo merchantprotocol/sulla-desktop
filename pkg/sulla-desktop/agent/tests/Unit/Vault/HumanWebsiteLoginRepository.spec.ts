@@ -54,7 +54,7 @@ describe('PostgresVaultItemRepository website-login metadata query', () => {
     await db.query('ALTER TABLE items DISABLE TRIGGER items_change_seq');
     try {
       await insertItem(HUMAN_ITEM_ID, OWNER_ID, null, null, FOLDER_ID, null, '2026-02-02T00:00:00.000Z');
-      await insertItem(AGENT_ITEM_ID, OWNER_ID, null, `website/${ AGENT_ITEM_ID }`, null, null, '2026-02-01T00:00:00.000Z');
+      await insertItem(AGENT_ITEM_ID, OWNER_ID, null, `website/item-${ HUMAN_ITEM_ID }`, null, null, '2026-02-01T00:00:00.000Z');
       await insertItem(AGENT_CREATED_ID, OWNER_ID, null, null, null, null, '2026-02-03T00:00:00.000Z');
       await insertItem(TRASHED_ITEM_ID, OWNER_ID, null, null, null, '2026-12-01T00:00:00.000Z');
       await insertItem(COLLECTION_ITEM_ID, null, COLLECTION_ID, null, null);
@@ -64,15 +64,18 @@ describe('PostgresVaultItemRepository website-login metadata query', () => {
     await new PostgresVaultAuditLogRepository(db).recordAgentCreated([OWNER_ID, AGENT_CREATED_ID, 'synthetic-pod', { agentId: 'synthetic-agent' }]);
 
     const repository = new PostgresVaultItemRepository(db);
-    const all = await repository.listIntegrationMetadata<{ id: string; integration_ref: string | null }>([OWNER_ID, 'website', null, 'website', null]);
+    const all = await repository.listIntegrationMetadata<{ id: string; integration_ref: string | null }>([OWNER_ID, 'website', null]);
     expect(all.rows.map(row => row.id)).toEqual([HUMAN_ITEM_ID, AGENT_ITEM_ID]);
     expect(all.rows[0].integration_ref).toBeNull();
 
-    const accountFiltered = await repository.listIntegrationMetadata<{ id: string }>([OWNER_ID, 'website', `item-${ HUMAN_ITEM_ID }`, 'website', `item-${ HUMAN_ITEM_ID }`]);
-    expect(accountFiltered.rows.map(row => row.id)).toEqual([HUMAN_ITEM_ID]);
+    const accountFiltered = await repository.listIntegrationMetadata<{ id: string }>([OWNER_ID, 'website', `item-${ HUMAN_ITEM_ID }`]);
+    expect(accountFiltered.rows.map(row => row.id)).toEqual([HUMAN_ITEM_ID, AGENT_ITEM_ID]);
+    const uniqueHandle = `item-${ HUMAN_ITEM_ID }-h${ HUMAN_ITEM_ID.replaceAll('-', '') }`;
+    const collisionHandle = await repository.listIntegrationMetadata<{ id: string }>([OWNER_ID, 'website', uniqueHandle]);
+    expect(collisionHandle.rows.map(row => row.id)).toEqual([HUMAN_ITEM_ID]);
     expect((await repository.findOwnedHumanWebsiteLogin<{ id: string }>([HUMAN_ITEM_ID, OWNER_ID])).rows).toHaveLength(1);
     expect((await repository.findOwnedHumanWebsiteLogin<{ id: string }>([AGENT_CREATED_ID, OWNER_ID])).rows).toHaveLength(0);
-    expect((await repository.listIntegrationMetadata<{ id: string }>([OWNER_ID, 'website', `item-${ AGENT_CREATED_ID }`, 'website', `item-${ AGENT_CREATED_ID }`])).rows).toHaveLength(0);
+    expect((await repository.listIntegrationMetadata<{ id: string }>([OWNER_ID, 'website', `item-${ AGENT_CREATED_ID }`])).rows).toHaveLength(0);
     expect((await repository.findOwnedHumanWebsiteLogin([TRASHED_ITEM_ID, OWNER_ID])).rows).toHaveLength(0);
     expect((await repository.findOwnedHumanWebsiteLogin([AGENT_ITEM_ID, OWNER_ID])).rows).toHaveLength(0);
   });

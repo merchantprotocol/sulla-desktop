@@ -10,18 +10,35 @@ export interface WebsiteLoginSiteParts {
 }
 
 export class WebsiteLoginMetadata {
-  /** Namespaced human Login handle; metadata projection suppresses an occupied custom agent ID. */
+  /** Base namespaced handle for a human Login; collision variants append a stable item-id suffix. */
   accountIdForHumanItem(itemId: unknown): string | null {
     return typeof itemId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(itemId)
       ? `item-${ itemId.toLowerCase() }`
       : null;
   }
 
-  /** Returns the UUID only for a handle minted by accountIdForHumanItem. */
+  /** Returns a stable alternate handle if an integration account already occupies the default one. */
+  uniqueAccountIdForHumanItem(itemId: unknown, occupiedAccountIds: ReadonlySet<string>): string | null {
+    const accountId = this.accountIdForHumanItem(itemId);
+    if (!accountId || !occupiedAccountIds.has(accountId)) return accountId;
+    const suffix = (itemId as string).replaceAll('-', '').toLowerCase();
+    const candidate = `${ accountId }-h${ suffix }`;
+    if (!occupiedAccountIds.has(candidate)) return candidate;
+    let sequence = 2;
+    while (occupiedAccountIds.has(`${ candidate }-${ sequence }`)) sequence++;
+    return `${ candidate }-${ sequence }`;
+  }
+
+  /** Returns the UUID for a base or collision-safe human Login handle. */
   humanItemIdFromAccountId(accountId: unknown): string | null {
     if (typeof accountId !== 'string') return null;
-    const match = /^item-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(accountId);
+    const match = /^item-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:-h([0-9a-f]{32})(?:-(?:[2-9]|[1-9][0-9]+))?)?$/i.exec(accountId);
+    if (match?.[2] && !match[1].replaceAll('-', '').toLowerCase().startsWith(match[2].toLowerCase())) return null;
     return match?.[1]?.toLowerCase() ?? null;
+  }
+
+  isAccountIdForHumanItem(itemId: string, accountId: string): boolean {
+    return this.humanItemIdFromAccountId(accountId) === itemId.toLowerCase();
   }
 
   isHumanItemAccountId(accountId: unknown): boolean {

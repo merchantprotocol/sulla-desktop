@@ -12,7 +12,6 @@ import { usesContainerVaultAuthority, type BrokerIntegrationMetadataResponse, co
 import { IntegrationValueModel } from '../database/models/IntegrationValueModel';
 import { getSelectBoxProvider, type SelectOption } from '../integrations/select_box';
 import type { ToolExecutionContext } from '../tools/executionContext';
-import { WebsiteLoginMetadata } from '../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
 
 const DEFAULT_ACCOUNT_ID = 'default';
 const INTEGRATION_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
@@ -95,26 +94,18 @@ export class IntegrationService {
   private readonly activeAccountCache = new Map<string, { accountId: string; expiresAt: number }>();
   private readonly activeAccountInflight = new Map<string, Promise<string>>();
 
-  constructor(private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata()) {}
-
-  private isHumanWebsiteAccount(integrationId: string, accountId: string, humanItem = false): boolean {
-    return integrationId === 'website' && (humanItem || this.websiteLoginMetadata.isHumanItemAccountId(accountId));
-  }
-
   private implicitAccountId(metadata: BrokerIntegrationMetadataResponse, integrationId: string): string | undefined {
     const activeAccountId = metadata.activeAccountId;
     const activeAccount = typeof activeAccountId === 'string'
       ? metadata.accounts.find(account => account.accountId === activeAccountId)
       : undefined;
-    if (typeof activeAccountId === 'string' && activeAccountId && activeAccount?.accountId === activeAccountId &&
-        !this.isHumanWebsiteAccount(integrationId, activeAccountId, activeAccount?.humanItem === true)) {
+    if (typeof activeAccountId === 'string' && activeAccountId && activeAccount?.accountId === activeAccountId) {
       return activeAccountId;
     }
     // Website logins have no shared default unless Vault names one: never manufacture it from the
     // first visible row (that row may be limited to named agents).
     if (integrationId === 'website') return undefined;
-    return metadata.accounts.find(account => account.humanItem !== true &&
-      !this.isHumanWebsiteAccount(integrationId, account.accountId))?.accountId;
+    return metadata.accounts.find(account => account.humanItem !== true)?.accountId;
   }
 
   async initialize(): Promise<void> {
@@ -237,7 +228,7 @@ export class IntegrationService {
         return accountId;
       }
       const cached = this.activeAccountCache.get(integrationId);
-      if (cached && cached.expiresAt > Date.now() && !this.isHumanWebsiteAccount(integrationId, cached.accountId)) return cached.accountId;
+      if (cached && cached.expiresAt > Date.now()) return cached.accountId;
       if (cached) this.activeAccountCache.delete(integrationId);
       let pending = this.activeAccountInflight.get(integrationId);
       if (!pending) {

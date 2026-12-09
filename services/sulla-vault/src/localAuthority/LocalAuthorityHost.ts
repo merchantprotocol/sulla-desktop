@@ -124,7 +124,7 @@ export interface LocalAuthoritySeam {
   requireDesktopIdentity(callerId: string, token: string | undefined): void;
   requireBrokerIdentity(callerId: string, token: string | undefined): void;
   integrationMetadata(callerId: string, token: string | undefined, integrationId: string, accountFilter?: string): Promise<BrokerIntegrationMetadataResponse>;
-  integrationMetadataForAgent(callerId: string, token: string | undefined, claims: BrokerClaims, integrationId: string, accountId?: string): Promise<BrokerIntegrationMetadataResponse>;
+  integrationMetadataForAgent(callerId: string, token: string | undefined, claims: BrokerClaims | undefined, integrationId: string, accountId?: string): Promise<BrokerIntegrationMetadataResponse>;
   isSetupRequired(): Promise<boolean>;
   validateHumanSession(sessionId: string | undefined, csrf?: string): HumanSession;
   unlockWithPassword(password: string): Promise<{ state: LocalVaultState; cacheUpdateRequired: boolean }>;
