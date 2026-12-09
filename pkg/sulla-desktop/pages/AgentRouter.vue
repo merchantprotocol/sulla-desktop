@@ -518,7 +518,18 @@ function onConversationsExit(): void {
   conversationShellPolicy.exit(typeof back === 'string' && !!back, () => router.back(), () => onModeRailSelect('chat'));
 }
 
+function openCaptureStudio(): void {
+  const existing = browserTabs.find(tab => tab.mode === 'capture-studio');
+  const target = existing ?? createTab('about:blank', { mode: 'capture-studio' });
+  router.push(`/Browser/${ target.id }`);
+}
+
 function onModeRailSelect(mode: string, subTab?: string) {
+  if (mode === 'capture-studio') {
+    openCaptureStudio();
+    return;
+  }
+
   // Always spawn a new tab for the clicked mode instead of mutating the
   // active one — rail clicks should behave like "open a new <mode> tab".
   const url = mode === 'browser' ? 'https://www.google.com' : 'about:blank';
@@ -640,9 +651,7 @@ function onAgentCommand(_event: any, args: any) {
       break;
     }
     if (mode === 'capture-studio') {
-      const existing = browserTabs.find(tab => tab.mode === 'capture-studio');
-      const target = existing ?? createTab('about:blank', { mode: 'capture-studio' });
-      router.push(`/Browser/${ target.id }`);
+      openCaptureStudio();
       break;
     }
     if (mode === 'preferences' || mode === 'docker') {
