@@ -40,13 +40,22 @@ vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill
 vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: { invalidate: vi.fn() } }));
 vi.mock('@pkg/agent/services/WorkerModelRouting', () => ({ workerModelRouting: {
   reconcilePublishedPackageBinding: vi.fn(async(...args: any[]) => {
+    const options = (args[4] ?? {}) as {
+      pending?: boolean;
+      settlePending?: { editToken: string; revision: number };
+      verifyVersion?: () => Promise<void>;
+      project?: (client: any) => Promise<void>;
+    };
     f.initializedRoutes.push(args);
     if (f.routeCreated) return { outcome: 'unchanged' };
-    const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
-    await postgresClient.transaction(args[4].project);
+    if (options.project) {
+      const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
+      await postgresClient.transaction(options.project);
+    }
     f.routeCreated = true;
     return { outcome: 'written', written: { editToken: 'created-token', revision: 1 } };
   }),
+  pendingPublicationBindings: vi.fn(async(): Promise<{ slug: string; agentId: string; editToken: string; revision: number; fileId: string; versionId: string }[]> => []),
 } }));
 
 import { SullaUseCaseFiles } from '@pkg/main/sullaUseCaseFiles';

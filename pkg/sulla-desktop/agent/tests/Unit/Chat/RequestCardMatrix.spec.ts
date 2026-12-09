@@ -81,8 +81,6 @@ import { ChatDecisions } from '@pkg/pages/chat/composables/useChatDecisions';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
 import { ChatDecisionScope, type ChatDecisionScopeInput } from '@pkg/pages/chat/decisions/ChatDecisionScope';
-import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from '@pkg/pages/chat/services/browser/ChatActionToastController';
-import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
 import { DecideAnswerPanelController } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
 import { PersonaAdapter } from '@pkg/pages/chat/services/PersonaAdapter';
@@ -134,12 +132,6 @@ class InMemoryDecisionDatabase {
     findOpenQuestion: async() => undefined,
     findById: async(id: string) => structuredClone(this.rows.get(id)),
     findApproval: async() => undefined,
-    openPublishApprovalsForFile: async(fileId: string) => [...this.rows.values()]
-      .filter(record => record.kind === 'approval' &&
-        (['pending', 'deferred'].includes(record.status) || record.status === 'approved' && record.payload?.publishApprovalStatus === 'failed') &&
-        typeof record.payload?.filesPublishRequestId === 'string' && record.payload.filesPublishRequestId.length > 0 &&
-        record.payload.fileId === fileId)
-      .map(record => structuredClone(record)),
     findConversation: async(id: string) => ({ id }),
     preserveAncestry: async() => undefined,
     expireOpenDecisions: async() => [],
@@ -239,9 +231,6 @@ class Desktop {
     if (channel === 'decisions:resolve') return clone(await this.service.resolve(args[0] as DecisionResponse, { kind: 'human' }));
     if (channel === 'decisions:dismiss') return clone(await this.service.dismiss(args[0], args[1]));
     if (channel === 'decisions:list') return clone(await this.service.list());
-    if (channel === 'sulla-files:metadata') return { id: args[0].fileId, path: 'Use Cases/skills/matrix/SKILL.md' };
-    if (channel === 'sulla-files:history') return [{ id: 'version-1', deleted: false }];
-    if (channel === 'files-ui:reference-content') return { mime: 'text/markdown', data: new TextEncoder().encode('# Synthetic publish draft') };
     return undefined;
   }
 
@@ -266,9 +255,6 @@ class Desktop {
  */
 class ChatTab {
   readonly controller = new ChatController();
-  // ChatPage provides these shared chat services to Transcript descendants.
-  readonly browserSessions = createInlineBrowserSessionStore();
-  readonly actionToasts = new ChatActionToastController();
   private readonly ctx = {
     messages: ref<ChatMessage[]>([]).value, graphRunning: ref(false),
     currentActivity: ref(''), toolRunIdToMessageId: new Map(), registry: { setLoading() {} },
@@ -298,7 +284,7 @@ class ChatTab {
   }
 
   mount(level: ReportingLevel = 'info'): VueWrapper {
-    const { controller, scope, input, browserSessions, actionToasts } = this;
+    const { controller, scope, input } = this;
     const thread = ref<string | undefined>(this.threadId);
     if (!Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo')) {
       Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value() {} });
@@ -308,8 +294,6 @@ class ChatTab {
         const answersInline = computed(() => scope.answersInline(input));
         const ids = computed(() => scope.transcriptDecisionIds(controller.messages.value, answersInline.value));
         provide(ChatControllerKey, controller);
-        provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
-        provide(CHAT_ACTION_TOAST_KEY, actionToasts);
         provide('chat:main-decision-transcript', answersInline);
         provide('chat:activity-context', { backendThreadId: thread });
         ChatDecisions.provide(thread, ids, answersInline);
@@ -333,8 +317,6 @@ class ChatTab {
   dispose(): void {
     this.wrapper?.unmount();
     this.controller.dispose();
-    this.browserSessions.dispose();
-    this.actionToasts.dispose();
   }
 }
 
@@ -461,13 +443,10 @@ const KINDS: Kind[] = [
   {
     name: 'Files publish approval', component: ToolApproval,
     ask: (desktop, asker) => new PublishHarness(desktop.service, { threadId: asker, wsChannel: DESKTOP }).run(),
-    answerInChat: async card => { await card.get('button[data-primary]').trigger('click') },
+    answerInChat: async card => { await card.get('button.approve').trigger('click') },
     answerInDecide: (decide, record) => decide.submit(record, 'approved'),
     settled: { status: 'approved', attention: 'answered' },
-    open: card => {
-      const approve = card.find('button[data-primary]');
-      return approve.exists() && !(approve.element as HTMLButtonElement).disabled;
-    },
+    open: card => card.find('button.approve').exists(),
   },
 ];
 
