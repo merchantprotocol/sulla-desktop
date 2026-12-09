@@ -2664,7 +2664,6 @@
     },
     "services/sulla-workflows/src/auth.ts": {
       "rules": {
-        "raw-sql": 2,
         "procedural-module": 6
       },
       "reason": "pre-existing raw SQL outside a repository; move into app/Repositories; pre-existing procedural module; convert to a Service/Repository class"
@@ -2687,7 +2686,7 @@
     "services/sulla-workflows/src/manager.ts": {
       "rules": {
         "mutable-state": 3,
-        "raw-sql": 83
+        "raw-sql": 75
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing raw SQL outside a repository; move into app/Repositories"
     },
