@@ -11,8 +11,8 @@
 //                    that is not on the allowlist
 //   domain-owned     a local copy of logic that the shared @sulla/domain package owns (config
 //                    `domainOwned`). Never allowlisted: call the domain service instead.
-//   frozen           a file listed under "frozen" in architecture-guard.config.json grows past its
-//                    line budget or gains an export (bug fixes only; see FrozenFileGuard.mjs)
+//   frozen           a file listed under "frozen" may gain exports only with an exception
+//                    (bug fixes only; see FrozenFileGuard.mjs)
 //
 // Today's offenders live in architecture-guard.allowlist.json. The allowlist may only shrink:
 //   - a file's recorded count for mutable-state / raw-sql may not go up
