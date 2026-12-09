@@ -105,6 +105,7 @@ const plan:StorageCleanupPlan = {
     source:         target.source,
     allocatedBytes:   8192,
     recoverableBytes: 8192,
+    lastActivityAt:   target.lastActivityAt,
     revision:         target.revision,
     identity:         target.identity,
     gitFingerprint:   target.repository.fingerprint,

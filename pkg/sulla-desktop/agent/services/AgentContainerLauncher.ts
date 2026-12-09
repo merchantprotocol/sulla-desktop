@@ -263,6 +263,27 @@ const HOST_RELAY_VERSION_LABEL = 'com.sulla.host-relay.version';
 const SULLA_RUNTIME_HOST_GATEWAY = '192.168.5.2';
 const cleanupOwner = new AgentContainerCleanupOwner(message => log.error(`[AgentContainer] ${ message }`));
 
+class AgentWorkspaceClaimSet implements GuestWorkspaceClaim {
+  private readonly claims: GuestWorkspaceClaim[] = [];
+  private releasePromise?: Promise<void>;
+
+  add(claim:GuestWorkspaceClaim):void {
+    if (this.releasePromise) throw new Error('Cannot add a workspace claim after release begins');
+    this.claims.push(claim);
+  }
+
+  release():Promise<void> {
+    this.releasePromise ??= this.releaseAll();
+    return this.releasePromise;
+  }
+
+  private async releaseAll():Promise<void> {
+    const results = await Promise.allSettled(this.claims.splice(0).map(async claim => { await claim.release(); }));
+    const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (failures.length) throw new AggregateError(failures, 'One or more agent workspace claims could not be released');
+  }
+}
+
 export interface AgentContainerRun {
   jobId:          string;
   taskIndex:      number;
@@ -1548,17 +1569,24 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         workspaceClaim = await claimGuestWorkspace(dirs.workspace, containerName);
         return dirs;
       }
+      const persistentRootPath = path.posix.join(GUEST_CONVERSATIONS_ROOT, stableKey);
+      const claims = new AgentWorkspaceClaimSet();
+      workspaceClaim = claims;
+      // Claim every possible stable/recovery target before mkdir or seed writes.
+      // Storage cleanup uses the same overlapping-path lock, so it cannot win
+      // between creating a conversation root and registering its launch owner.
+      claims.add(await claimGuestWorkspace(persistentRootPath, containerName));
+      if (run.recoverExistingWorkspace) {
+        claims.add(await claimGuestWorkspace(path.posix.join(GUEST_AGENT_WORKSPACES_ROOT, jobKey), containerName));
+      }
       const [persistentRoot, persistentWorkspace, , claudeHome, codexHome] = await ensureGuestRuntimeDirectories(
         GUEST_CONVERSATIONS_ROOT,
         [stableKey, `${ stableKey }/workspace`, `${ stableKey }/home`, `${ stableKey }/home/claude`, `${ stableKey }/home/codex`],
       );
-      workspaceClaim = await claimGuestWorkspace(persistentWorkspace, containerName);
       const workspace = await AgentWorkspaceBinder.bind({
         jobKey, source: run.workspacePath, stableWorkspace: persistentWorkspace, recoverExisting: run.recoverExistingWorkspace,
       }, operations);
       if (workspace !== persistentWorkspace) {
-        await workspaceClaim.release();
-        workspaceClaim = await claimGuestWorkspace(workspace, containerName);
         recoveredLegacyWorkspace = true;
       }
       const dirs = { workspace, claudeHome, codexHome, persistentRoot };
