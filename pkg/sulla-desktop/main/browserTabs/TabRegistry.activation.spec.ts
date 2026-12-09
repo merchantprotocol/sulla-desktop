@@ -3,10 +3,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ports = vi.hoisted(() => {
   const send = vi.fn();
-  return { send, window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } } };
+  const destroyView = vi.fn();
+  const loadURL = vi.fn(() => Promise.resolve());
+  return { send, destroyView, loadURL, window: { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } } };
 });
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
-  createView: vi.fn(), destroyView: vi.fn(), getOwnerWindow: () => ports.window,
+  createView: vi.fn(), destroyView: ports.destroyView, getOwnerWindow: () => ports.window,
+  getWebContents: () => ({ loadURL: ports.loadURL }), wakeView: vi.fn(),
 }) } }));
 vi.mock('./GuestBridge', () => ({ GuestBridge: class {} }));
 import { tabRegistry } from './TabRegistry';
@@ -16,6 +19,8 @@ describe('TabRegistry browser access', () => {
   beforeEach(() => {
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     ports.send.mockClear();
+    ports.destroyView.mockClear();
+    ports.loadURL.mockClear();
   });
 
   it('allows a different caller to activate and close an existing agent tab', () => {
@@ -32,17 +37,37 @@ describe('TabRegistry browser access', () => {
     expect(tabRegistry.getActiveAssetId()).toBe('human');
   });
 
-  it('evicts the oldest agent tab across callers instead of refusing the next open', () => {
-    // risk: a caller-specific tab cap prevents an agent from opening a required page.
-    const callers = Array.from({ length: 11 }, (_, index) => new TabCaller(`worker-${ index }`));
-    for (let index = 0; index < 10; index++) {
+  it('lets another graph session navigate an existing asset id', () => {
+    // risk: tab ownership refuses an agent from continuing work in an existing browser tab.
+    const owner = { kind: 'graph' as const, sessionId: 'owner-graph' };
+    const otherOwner = { kind: 'graph' as const, sessionId: 'other-graph' };
+    const opened = tabRegistry.open({
+      assetId: 'shared-agent-tab', url: 'https://first.example.test/', origin: 'agent',
+      caller: new TabCaller('owner-thread', owner), owner,
+    });
+
+    const navigated = tabRegistry.open({
+      assetId: 'shared-agent-tab', url: 'https://second.example.test/', origin: 'agent',
+      caller: new TabCaller('other-thread', otherOwner), owner: otherOwner,
+    });
+
+    expect(navigated).toBe(opened);
+    expect(navigated.url).toBe('https://second.example.test/');
+    expect(ports.loadURL).toHaveBeenCalledWith('https://second.example.test/');
+  });
+
+  it('keeps all agent tabs open beyond ten instead of evicting an earlier tab', () => {
+    // risk: an artificial tab cap removes a page the agent still needs.
+    const callers = Array.from({ length: 12 }, (_, index) => new TabCaller(`worker-${ index }`));
+    for (let index = 0; index < callers.length; index++) {
       tabRegistry.open({ assetId: `agent-${ index }`, url: `https://agent.example.test/${ index }`, origin: 'agent', caller: callers[index] });
     }
 
-    expect(() => tabRegistry.open({ assetId: 'agent-10', url: 'https://agent.example.test/10', origin: 'agent', caller: callers[10] })).not.toThrow();
-    expect(tabRegistry.get('agent-0')).toBeNull();
+    expect(tabRegistry.list()).toHaveLength(12);
+    expect(tabRegistry.get('agent-0')).not.toBeNull();
     expect(tabRegistry.get('agent-10')).not.toBeNull();
-    for (let index = 1; index < 10; index++) expect(tabRegistry.get(`agent-${ index }`)).not.toBeNull();
+    expect(tabRegistry.get('agent-11')).not.toBeNull();
+    expect(ports.destroyView).not.toHaveBeenCalled();
   });
 
   it('keeps normal user-tab activation and close behavior unchanged', () => {

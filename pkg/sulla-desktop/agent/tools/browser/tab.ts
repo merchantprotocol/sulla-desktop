@@ -10,8 +10,7 @@ import { resolveBridge, isBridgeResolved } from './resolve_bridge';
 
 import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 import type { GuestBridge } from '@pkg/main/browserTabs/GuestBridge';
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import type { TabOwner } from '@pkg/main/browserTabs/TabRegistry';
+import { TabCaller, type TabOwner } from '@pkg/main/browserTabs/TabCaller';
 
 export class BrowserTabWorker extends BaseTool {
   name = '';
