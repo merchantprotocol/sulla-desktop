@@ -48,6 +48,8 @@ const BROWSER_TAB_PRELOAD_PATH = path.join(paths.resources, 'browserTabPreload.j
 
 /** How long a native right-click keeps the injected context menu's actions live. */
 const CONTEXT_MENU_ARM_MS = 2 * 60_000;
+/** A native menu item must follow a real human selection, not just page IPC. */
+const CONTEXT_MENU_SELECTION_MS = 1_500;
 
 /**
  * The origin a guest frame really has, as reported by the browser process —
@@ -1054,6 +1056,7 @@ export class BrowserTabViewManager {
     if (!health || !view || !mainWindow || tabId !== this.focusedFor(mainWindow)) return;
     if (health.recovering || Date.now() - health.lastRecoveryAt < BrowserTabViewManager.RECOVERY_COOLDOWN_MS) return;
 
+    const restoreKeyboardFocus = view.webContents.isFocused();
     health.recovering = true;
     health.lastRecoveryAt = Date.now();
     const shouldRecreate = health.recoveryStage === 'reattached';
@@ -1084,7 +1087,7 @@ export class BrowserTabViewManager {
       }
       this.overlays.raiseAbove(mainWindow);
 
-      this.views.get(tabId)?.webContents.focus();
+      if (restoreKeyboardFocus) this.views.get(tabId)?.webContents.focus();
       health.captureFailures = 0;
       health.stuckScrolls = 0;
     } catch (err) {
@@ -1715,6 +1718,18 @@ export class BrowserTabViewManager {
       if (icon) this.faviconUrls.set(tabId, icon);
     });
 
+    let contextMenuArmedUntil = 0;
+    let contextMenuSelectionUntil = 0;
+    let lastTrustedHumanInputAt = 0;
+    const isTrustedHumanSelection = (owner: Electron.BrowserWindow | null, now: number): boolean => !!owner
+      && !owner.isDestroyed()
+      && this.focusedFor(owner) === tabId
+      && tabRegistry.get(tabId)?.origin === 'user'
+      && Electron.BrowserWindow.getFocusedWindow() === owner
+      && lastTrustedHumanInputAt > 0
+      && now - lastTrustedHumanInputAt < CONTEXT_MENU_SELECTION_MS
+      && !isRecentSyntheticInput(wc, now);
+
     // Tell the chrome when the human actually clicks or types inside the
     // page. Bookmark preview tabs become permanent on the first real
     // interaction; scrolling and hovering deliberately don't count.
@@ -1724,9 +1739,16 @@ export class BrowserTabViewManager {
       const now = Date.now();
       if (isRecentSyntheticInput(wc, now)) return;
       this.lastPageUserInputAt = now;
+      lastTrustedHumanInputAt = now;
+      const isMenuSelection = input.type === 'mouseDown'
+        ? (input as { button?: string }).button === 'left'
+        : ['Enter', 'Space', ' '].includes((input as { key?: string }).key ?? '');
+      const owner = currentOwner();
+      if (contextMenuArmedUntil > now && isMenuSelection && isTrustedHumanSelection(owner, now)) {
+        contextMenuSelectionUntil = now + CONTEXT_MENU_SELECTION_MS;
+      }
       if (now - lastUserInputAt < 1_000) return;
       lastUserInputAt = now;
-      const owner = currentOwner();
       if (owner) safeSend(owner.webContents, 'browser-tab-view:user-input', { tabId });
     });
 
@@ -1736,12 +1758,12 @@ export class BrowserTabViewManager {
     // The injected menu reports clicks through __sullaBridgeEmit, which the
     // page itself can also call. Only honour an action while a menu Sulla
     // actually opened (from a native right-click) is live, and only once.
-    let contextMenuArmedUntil = 0;
-
     wc.on('context-menu', (_event, params) => {
       const owner = currentOwner();
-      if (!owner || owner.isDestroyed() || this.focusedFor(owner) !== tabId || isRecentSyntheticInput(wc, Date.now())) return;
-      contextMenuArmedUntil = Date.now() + CONTEXT_MENU_ARM_MS;
+      const now = Date.now();
+      if (!isTrustedHumanSelection(owner, now)) return;
+      contextMenuArmedUntil = now + CONTEXT_MENU_ARM_MS;
+      contextMenuSelectionUntil = 0;
 
       const ctx = {
         tabId,
@@ -1780,8 +1802,16 @@ export class BrowserTabViewManager {
 
         return;
       }
-      contextMenuArmedUntil = 0;
       const { action, ...data } = msg.data || {};
+      const requiresTrustedSelection = action === 'inspect' || action === 'view-source' || action === 'open-link-tab' || action === 'save-image';
+      const now = Date.now();
+      if (requiresTrustedSelection && (contextMenuSelectionUntil < now || !isTrustedHumanSelection(currentOwner(), now))) {
+        console.warn(`[BrowserTabView] ignored context-menu foreground action without trusted human selection tabId=${ tabId } action=${ action }`);
+
+        return;
+      }
+      if (requiresTrustedSelection) contextMenuSelectionUntil = 0;
+      contextMenuArmedUntil = 0;
 
       // Always remove the menu element first to avoid it interfering
       // with actions like select-all or DOM-based operations.
