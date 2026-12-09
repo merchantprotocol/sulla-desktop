@@ -9,12 +9,16 @@ import { EventEmitter } from 'node:events';
 import type { BrowserWindow, WebContents, WebContentsView } from 'electron';
 import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
 import { GuestBridge } from './GuestBridge';
+import { InlineBrowserOwnerWindowResolver } from './InlineBrowserOwnerWindowResolver';
 import type { TabCaller } from './TabCaller';
 import { tabRegistry } from './TabRegistry';
 import { decisionService } from '@pkg/agent/services/DecisionService';
 import type { DecisionService } from '@pkg/agent/services/DecisionService';
 import type { InlineBrowserSessionSnapshot, InlineBrowserStatus } from '@pkg/shared/inlineBrowser';
 import type { InlineBrowserHumanInputSink, InlineBrowserViewSource } from './InlineBrowserPorts';
+import { ConversationHistoryModel } from '@pkg/agent/database/models/ConversationHistoryModel';
+import { getWindow } from '@pkg/window';
+import { InternalTabViewManager } from '@pkg/window/internalTabViewManager';
 
 export const HUMAN_CLOSED_BROWSER_MESSAGE = 'The human closed the browser card.';
 
@@ -24,7 +28,9 @@ export interface InlineBrowserSessionRecord {
 }
 
 export interface InlineBrowserSessionViewPort extends InlineBrowserViewSource {
-  createView(sessionId: string, url: string): WebContentsView;
+  /** Resolve the window already hosting the root chat without activating it. */
+  ownerWindowForThread(rootThreadId: string): Promise<BrowserWindow | null>;
+  createView(sessionId: string, url: string, ownerWindow: BrowserWindow | null): WebContentsView;
   destroyView(sessionId: string): void;
   getWebContents(sessionId: string): WebContents | null;
   createBridge(sessionId: string): GuestBridge | null;
@@ -135,7 +141,7 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
       previous.needsYouDecisionId = undefined;
       this.publish(previous);
       try {
-        this.views.createView(previous.snapshot.sessionId, input.url);
+        this.views.createView(previous.snapshot.sessionId, input.url, previous.ownerWindowRef);
       } catch (error) {
         this.setError(previous, (error as Error).message);
         throw error;
@@ -172,7 +178,8 @@ export class InlineBrowserSessionService implements InlineBrowserSessionServiceP
     this.sessions.set(sessionId, record);
     this.sessionByOwnerAndAsset.set(key, sessionId);
     try {
-      const view = this.views.createView(sessionId, input.url);
+      const ownerWindow = await this.views.ownerWindowForThread(input.caller.rootThreadId);
+      const view = this.views.createView(sessionId, input.url, ownerWindow);
       record.ownerWindowId = this.views.ownerWindowId(sessionId);
       record.ownerWindowRef = this.views.ownerWindow(sessionId);
       this.attachPageListeners(record, view.webContents);
@@ -487,13 +494,24 @@ type BrowserTabManagerPort = {
 
 /** Adapter keeps view creation and capture attached to the existing browser manager's shared session. */
 class BrowserTabInlineSessionViewPort implements InlineBrowserSessionViewPort {
+  private readonly owners = new InlineBrowserOwnerWindowResolver(
+    { chatTabHosts: () => InternalTabViewManager.getInstance().chatTabHosts() },
+    { getByIds: ids => ConversationHistoryModel.getByIds(ids) },
+    contents => InternalTabViewManager.getInstance().resolveOwner(contents),
+    () => getWindow('main-agent'),
+  );
+
   private manager(): BrowserTabManagerPort {
     return BrowserTabViewManager.getInstance() as unknown as BrowserTabManagerPort;
   }
 
-  createView(sessionId: string, url: string): WebContentsView {
+  ownerWindowForThread(rootThreadId: string): Promise<BrowserWindow | null> {
+    return this.owners.resolve(rootThreadId);
+  }
+
+  createView(sessionId: string, url: string, ownerWindow: BrowserWindow | null): WebContentsView {
     const manager = this.manager();
-    manager.createView(sessionId, url, { x: 0, y: 0, width: 0, height: 0 });
+    manager.createView(sessionId, url, { x: 0, y: 0, width: 0, height: 0 }, ownerWindow);
     const view = manager.getView(sessionId);
     if (!view) throw new Error('The browser view manager did not create the inline session view.');
     return view;

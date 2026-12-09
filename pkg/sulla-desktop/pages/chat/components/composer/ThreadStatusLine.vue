@@ -185,6 +185,8 @@ import { AgentActionController } from '@pkg/services/agentState/AgentActionContr
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 import { AgentTreeBuilder } from '@pkg/services/agentState/AgentTreeBuilder';
 import { THREAD_AGENT_ACTIVITY_KEY } from '../../composables/useThreadAgentActivity';
+import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
+import { InlineBrowserActivityMapper } from '../../messages/InlineBrowserActivityMapper';
 import type { AgentStateRow } from '@pkg/shared/agentState/AgentStateSnapshot';
 import type { ChatTabActivitySnapshot } from '@pkg/shared/ChatTabActivity';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
@@ -202,6 +204,12 @@ if (!client) throw new Error('AgentStateClient is not provided');
 const actions = new AgentActionController(ipcRenderer as any, client);
 const threadActivity = inject(THREAD_AGENT_ACTIVITY_KEY, null);
 const context = inject<{ tabId?: string; backendThreadId: Ref<string | undefined> }>('chat:activity-context', { backendThreadId: ref(undefined) });
+const inlineBrowserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY, null);
+const inlineBrowserActivityMapper = new InlineBrowserActivityMapper();
+const browserActivity = computed(() => {
+  const rootThreadId = context.backendThreadId.value;
+  return rootThreadId ? inlineBrowserActivityMapper.activity(inlineBrowserSessions?.forThread(rootThreadId) ?? []) : undefined;
+});
 
 const now = threadActivity?.snapshotClock ?? ref(Date.now());
 const open = ref(false);
@@ -229,6 +237,7 @@ const activity = computed(() => deriveThreadActivity({
   messages:         controller.messages.value.filter(message => !['tool_question', 'tool_approval'].includes(message.kind)),
   agents:           liveRows.value,
   heartbeatMinutes: heartbeatMinutes.value,
+  browserActivity:  browserActivity.value,
 }));
 const actionStatus = computed(() => threadActivity?.actionStatus.value ?? null);
 const statusLineActivity = computed(() => {
@@ -341,8 +350,9 @@ watch([
   () => openCount.value
     ? `${ openCount.value } pending request${ openCount.value === 1 ? '' : 's' }`
     : activity.value.parts.slice(0, 2).join(' · ').slice(0, 240),
-], ([state, detail]) => {
-  reportTabActivity({ state, detail });
+  () => activity.value.browserActivity,
+], ([state, detail, browserActivity]) => {
+  reportTabActivity({ state, detail, browserActivity });
 }, { immediate: true });
 watch(hasItems, has => { if (!has) open.value = false; });
 
