@@ -72,6 +72,7 @@ import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibilityDecision } from '../../services/TabVisibilityResolver';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
 import { AgentTaskLastStateSnapshot, AgentTaskWorkspaceInspector } from '../../app/Services/AgentTaskOperationalSnapshot';
+import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTerminalErrorFormatter';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
@@ -172,6 +173,7 @@ export class SpawnAgentWorker extends BaseTool {
   private readonly inlineReviewDigests = new WeakMap<SpawnTask, string>();
   private readonly workspaceInspector: AgentTaskWorkspaceInspector;
   private readonly lastStateSnapshot: AgentTaskLastStateSnapshot;
+  private readonly terminalErrors: AgentJobTerminalErrorFormatter;
   name = '';
   description = '';
 
@@ -188,10 +190,12 @@ export class SpawnAgentWorker extends BaseTool {
     }),
     workspaceInspector = new AgentTaskWorkspaceInspector(),
     lastStateSnapshot = new AgentTaskLastStateSnapshot(),
+    terminalErrors = new AgentJobTerminalErrorFormatter(),
   ) {
     super();
     this.workspaceInspector = workspaceInspector;
     this.lastStateSnapshot = lastStateSnapshot;
+    this.terminalErrors = terminalErrors;
   }
 
   private async operationalSnapshot(workspacePath: string | undefined, state: unknown): Promise<{
@@ -1055,7 +1059,8 @@ export class SpawnAgentWorker extends BaseTool {
         const stoppedResult = activityJobId
           ? await stoppedTaskResult(activityJobId, index, label, threadId)
           : undefined;
-        const output = stoppedResult?.output ?? `Error: ${ (err as Error).message }`;
+        const terminalError = this.terminalErrors.describe(err);
+        const output = stoppedResult?.output ?? terminalError.output;
         const stopped = Boolean(stoppedResult) || taskAbortSignal?.aborted === true;
         await safeFinishDelegation(delegationId, { outcome: 'failed', detail: `${ stopped ? 'stopped' : 'error' }: ${ output }` });
         if (activityJobId) {
@@ -1080,6 +1085,7 @@ export class SpawnAgentWorker extends BaseTool {
           status:   'error',
           output,
           threadId,
+          errorClass: terminalError.errorClass,
         };
         return taskResult;
       } finally {
