@@ -2032,13 +2032,13 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         messages = prompt;
       }
       DeferredStallInput.setStaleOnly(state, false);
-      // Only confirm steers in the actual provider snapshot. Anything queued
-      // during provider setup/validation remains pending in the live state.
+      // Capture only steers in the provider snapshot. They remain pending until
+      // the provider confirms that it actually started a model request with
+      // this snapshot; a prompt build or failed provider setup is not delivery.
       const promptMeta = new Set(messages.map(message => message.metadata));
       TurnHopTiming.mark(state, 'steerHandling.start');
-      for (const steer of pendingSteers(state)) {
-        if (!DeferredStallInput.read(steer) && promptMeta.has(steer.metadata)) markSteerDelivered(steer);
-      }
+      const promptSteers = pendingSteers(state).filter(steer =>
+        !DeferredStallInput.read(steer) && promptMeta.has(steer.metadata));
       TurnHopTiming.mark(state, 'steerHandling.end');
       // No whole-reply timeout: agent turns (CLI tool loops) legitimately stream
       // for many minutes. Stalls are handled by the provider's own idle/abort logic.
@@ -2047,6 +2047,9 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       reply = await provider.chatStream(messages, {
         onToken, onActivity, onMessageBoundary: () => segments.providerBoundary(),
         onModelRequestStart: () => {
+          for (const steer of promptSteers) {
+            if (steer.metadata?.steerPending === true) markSteerDelivered(steer);
+          }
           RunActivity.recordActionForMetadata(state.metadata, 'request_start');
           const last = messages[messages.length - 1];
           const callIds = last?.role === 'user' && Array.isArray(last.content)

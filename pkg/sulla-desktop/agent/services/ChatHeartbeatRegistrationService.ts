@@ -27,7 +27,8 @@ export interface ChatHeartbeatRegistrationPorts {
  * durable record, exactly like a heartbeat the agent set for itself.
  */
 export class ChatHeartbeatRegistrationService {
-  private static readonly OPEN = ['running', 'parked'];
+  private static readonly OPEN_JOBS = ['running', 'parked'];
+  private static readonly OPEN_TASKS = ['queued', 'running', 'parked', 'blocked'];
 
   constructor(
     private readonly scheduler: ChatHeartbeatScheduler,
@@ -68,8 +69,8 @@ export class ChatHeartbeatRegistrationService {
   private async jobTargetForThread(threadId: string): Promise<{ resolved: boolean; target?: ChatHeartbeatJobTarget }> {
     try {
       const task = await this.ports.taskForThread(threadId);
-      if (!task || !ChatHeartbeatRegistrationService.OPEN.includes(task.jobStatus)
-          || !ChatHeartbeatRegistrationService.OPEN.includes(task.taskStatus)) return { resolved: true };
+      if (!task || !ChatHeartbeatRegistrationService.OPEN_JOBS.includes(task.jobStatus)
+          || !ChatHeartbeatRegistrationService.OPEN_TASKS.includes(task.taskStatus)) return { resolved: true };
       return { resolved: true, target: { jobId: task.jobId, taskIndex: task.taskIndex } };
     } catch (error) {
       console.warn(`[ChatHeartbeat] could not resolve a job task for thread ${ threadId }:`, error);

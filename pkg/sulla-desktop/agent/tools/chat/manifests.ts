@@ -78,10 +78,10 @@ export const chatToolManifests: ToolManifest[] = [
   },
   {
     name:        'set_heartbeat',
-    description: 'Read or set the current chat or delegated agent task heartbeat. Prefer read_heartbeat for a read-only status query. Omit intervalMinutes (pass {}) to read ON/OFF, interval, next time, pause, and the last actor and change time without changing the schedule; this remains supported for compatibility. Numeric times are Unix milliseconds. The minimum interval is 1 minute for chats and 5 minutes for delegated tasks. Every beat appends a system notice with its interval, set time, automatic shutoff time, and how to turn it off. It switches off automatically after 6 hours; set intervalMinutes=0 to turn it off sooner. While a graph runs, regular beats wait until it is idle.',
+    description: 'Read or set the current chat or delegated agent task heartbeat. Prefer read_heartbeat for a read-only status query. Omit intervalMinutes (pass {}) to read ON/OFF, interval, next time, pause, and the last actor and change time without changing the schedule; this remains supported for compatibility. Numeric times are Unix milliseconds. Use any positive interval, including one minute for delegated tasks. Beats follow the configured interval while the thread is active; the execution owner routes them safely. Heartbeats remain on until switched off with intervalMinutes=0 or an explicit expiry is reached.',
     category:    'chat',
     schemaDef:   {
-      intervalMinutes: { type: 'number', optional: true, description: 'Omit to read status. Use 0 to turn the heartbeat off or a positive interval (minimum 1 minute for chats, 5 for delegated tasks) to turn it on.' },
+      intervalMinutes: { type: 'number', optional: true, description: 'Omit to read status. Use 0 to turn the heartbeat off or any positive interval, including 1 minute for delegated tasks, to turn it on.' },
       message:         { type: 'string', optional: true, description: 'Message delivered to this chat or delegated agent task on every beat. Keeps the current/default message when omitted.' },
     },
     operationTypes: ['read', 'update'],
