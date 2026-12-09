@@ -446,12 +446,6 @@ export class SullaUseCaseFiles {
       await workerModelRouting.clearPendingPublication(slug, agentId, createdAgentBinding).catch(() => undefined);
     }
     if (kind !== 'integration') this.notifier?.announce({ type: kind === 'routine' ? 'workflow' : kind, slug, change: 'published' });
-    if (kind === 'routine') {
-      // The use-case change bus updates the suggestion index, not the scheduler.
-      // Refresh only after the workflow row has committed so new triggers arm now.
-      const { getWorkflowSchedulerService } = await import('@pkg/agent/services/WorkflowSchedulerService');
-      await getWorkflowSchedulerService().refresh();
-    }
     if (kind === 'skill') {
       const raw = text(files['SKILL.md']);
       const parsed = parseSkillMarkdown(raw, slug, Object.fromEntries(Object.entries(files).filter(([name]) => name !== 'SKILL.md')));
@@ -611,10 +605,11 @@ export class SullaUseCaseFiles {
   }
 
   /** Project workflows, functions, and recipes through one activation path in both scan modes. */
-  private async projectPublishedDefinitions(groups:Map<string,FilesRow[]>):Promise<{ active:Set<string>; activated:number; failedPackages:string[] }> {
+  private async projectPublishedDefinitions(groups:Map<string,FilesRow[]>):Promise<{ active:Set<string>; activated:number; failedPackages:string[]; workflowsActivated:boolean }> {
     const active = new Set<string>();
     const failedPackages:string[] = [];
     let activated = 0;
+    let workflowsActivated = false;
     for (const [key, packageRows] of groups) {
       const [type, slug] = key.split('/') as [UseCaseType,string];
       if (type === 'agents' || type === 'skills') continue;
@@ -625,7 +620,10 @@ export class SullaUseCaseFiles {
       active.add(key);
       const anchor = packageRows.find(row => activePublishedVersion(row));
       try {
-        if (await this.activate(type, slug, packageRows)) activated++;
+        if (await this.activate(type, slug, packageRows)) {
+          activated++;
+          if (type === 'workflows') workflowsActivated = true;
+        }
       } catch (error) {
         failedPackages.push(key);
         const message = error instanceof Error ? error.message : String(error);
@@ -633,7 +631,16 @@ export class SullaUseCaseFiles {
         await this.auditError(anchor, anchor ? String(activePublishedVersion(anchor)) : undefined, `${ key }: ${ message }`);
       }
     }
-    return { active, activated, failedPackages };
+    return { active, activated, failedPackages, workflowsActivated };
+  }
+
+  private async refreshWorkflowSchedules():Promise<void> {
+    try {
+      const { getWorkflowSchedulerService } = await import('@pkg/agent/services/WorkflowSchedulerService');
+      await getWorkflowSchedulerService().refresh();
+    } catch (error) {
+      console.warn('[UseCases] workflow schedule refresh failed: ' + (error instanceof Error ? error.message : String(error)));
+    }
   }
 
   async scan():Promise<void> {
@@ -653,6 +660,7 @@ export class SullaUseCaseFiles {
         }
         await this.projectPublishedRuntimePackages(rows, pendingRegistrations);
         const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(rows.filter(row => !row.deleted_at)));
+        if (definitions.workflowsActivated) await this.refreshWorkflowSchedules();
         if (definitions.failedPackages.length) throw new Error(`Use Case activation will retry for: ${ definitions.failedPackages.join(', ') }`);
         await this.useCaseFilesState.recordScanSuccess();
         this.lastSignature = signature;
@@ -666,6 +674,7 @@ export class SullaUseCaseFiles {
         return;
       }
       const definitions = await this.projectPublishedDefinitions(this.groupPublishedPackages(relevant));
+      if (definitions.workflowsActivated) await this.refreshWorkflowSchedules();
       const active = new Set<string>([...runtime.active, ...definitions.active]);
       let activated = runtime.activated + definitions.activated;
       const failedPackages = definitions.failedPackages;
