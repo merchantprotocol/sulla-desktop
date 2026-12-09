@@ -141,7 +141,7 @@ describe('search_conversation_logs matching lines', () => {
       for (let index = 0; index < 501; index++) {
         const filename = index === 500 ? 'conv_thread_1_1.jsonl' : `conv_thread_1_${ index }.jsonl`;
         const content = index === 500
-          ? `${ JSON.stringify(traceRecord({ eventId: 'older-match', note: 'needle-old-match' })) }\n`
+          ? `needle-old-match\n${ JSON.stringify(traceRecord({ eventId: 'older-match' })) }\n`
           : 'unmatched\n';
         fs.writeFileSync(path.join(fixture.logsDir, filename), content);
       }
