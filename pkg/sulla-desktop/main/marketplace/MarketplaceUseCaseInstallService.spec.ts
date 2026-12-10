@@ -42,7 +42,11 @@ class FakeFiles {
     if (path.includes('/publish-requests/') && path.endsWith('/approve')) return new Response(null, { status: 204 });
     const version = new URL(`http://files${ path }`).searchParams.get('versionId');
     if (path.startsWith('/v1/agent-files/') && version) {
-      return Response.json({ version: this.details.get(version) ?? {} });
+      const detail = this.details.get(version) ?? {};
+      return Response.json({
+        version: detail,
+        ...(detail.content === undefined ? {} : { content_base64: Buffer.from(detail.content).toString('base64') }),
+      });
     }
     throw new Error(`Unexpected Files request: ${ path }`);
   };
@@ -102,6 +106,57 @@ describe('MarketplaceUseCaseInstallService', () => {
 
     expect(result).toMatchObject({ state: 'local-edit-kept', updated: false });
     expect(files.calls.some(call => call.path === '/v1/agent-files' || call.path.endsWith('/approve'))).toBe(false);
+  });
+
+  // Story: Jonathon can reinstall an identical unmarked legacy marketplace item without it being mistaken for a local edit.
+  // Asked: 2026-12-10 · Source: MARKETPLACE-INSTALL-IS-APPROVAL-BRIEF.md S4
+  // Catches: legacy content that has not changed being permanently stranded outside marketplace updates.
+  it('installs over identical unmarked legacy content', async() => {
+    const path = 'Use Cases/skills/example/SKILL.md';
+    const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'legacy-version', published_version_id: 'legacy-version' }]);
+    files.details.set('legacy-version', { message: 'Imported before marketplace attribution', created_by_id: 'human', content: '# Same\n' });
+
+    const result = await new MarketplaceUseCaseInstallService(files as any).install(
+      'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Same\n' },
+    );
+
+    expect(result).toMatchObject({ state: 'published', updated: true });
+    expect(files.calls.find(call => call.path === '/v1/agent-files')?.body).toMatchObject({ expectedVersionId: 'legacy-version' });
+    expect(files.calls.some(call => call.path.endsWith('/approve'))).toBe(true);
+  });
+
+  // Story: Jonathon keeps unmarked local changes when their content differs from the marketplace bundle.
+  // Asked: 2026-12-10 · Source: MARKETPLACE-INSTALL-IS-APPROVAL-BRIEF.md S4
+  // Catches: a locally modified published file being silently replaced merely because it has no marketplace marker.
+  it('keeps differing unmarked content without writing or publishing', async() => {
+    const path = 'Use Cases/skills/example/SKILL.md';
+    const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'local-version', published_version_id: 'local-version' }]);
+    files.details.set('local-version', { message: 'Edited locally', created_by_id: 'human', content: '# Keep mine\n' });
+
+    const result = await new MarketplaceUseCaseInstallService(files as any).install(
+      'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Marketplace\n' },
+    );
+
+    expect(result).toMatchObject({ state: 'local-edit-kept', updated: false });
+    expect(files.calls.some(call => call.path === '/v1/agent-files' || call.path.endsWith('/approve'))).toBe(false);
+  });
+
+  // Story: Jonathon can explicitly overwrite a locally edited marketplace item when he chooses overwrite:true.
+  // Asked: 2026-12-10 · Source: MARKETPLACE-INSTALL-IS-APPROVAL-BRIEF.md S4
+  // Catches: the explicit replacement choice being ignored and leaving the requested marketplace update unapplied.
+  it('bypasses local-edit protection when overwrite is true', async() => {
+    const path = 'Use Cases/skills/example/SKILL.md';
+    const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'local-version', published_version_id: 'local-version' }]);
+    files.details.set('local-version', { message: 'Edited locally', created_by_id: 'human', content: '# Keep mine\n' });
+    const service = new MarketplaceUseCaseInstallService(files as any);
+
+    const result = await (service.install as any)(
+      'skill', 'example', '2.0.0', 'template-1', { 'SKILL.md': '# Marketplace\n' }, { overwrite: true },
+    );
+
+    expect(result).toMatchObject({ state: 'published', updated: true });
+    expect(files.calls.find(call => call.path === '/v1/agent-files')?.body).toMatchObject({ expectedVersionId: 'local-version' });
+    expect(files.calls.some(call => call.path.endsWith('/approve'))).toBe(true);
   });
 
   // Story: Jonathon sees marketplace attribution in Files history and installed-item discovery reads that attribution.
