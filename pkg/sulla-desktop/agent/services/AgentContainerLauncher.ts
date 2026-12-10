@@ -1541,9 +1541,12 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const dirsTask = phase('dirs', async() => {
       if (!stableKey) return { workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, claudeHome: undefined, codexHome: undefined, persistentRoot: undefined };
       // Touch first: `install -d` alone leaves the tree's mtimes old, so a racing prune sweep could delete it.
-      await new GuestWorkspaceLaunchLease((args, input, timeoutMs) => runGuest(args, input, timeoutMs), GUEST_CONVERSATIONS_ROOT)
-        .touch(stableKey)
-        .catch(error => log.warn(`[AgentContainer] ${ containerName } workspace launch lease failed: ${ (error as Error)?.message ?? String(error) }`));
+      // Only delegated workspaces are ever swept, so chat launches skip this guest call.
+      if (persistence?.kind === 'delegated') {
+        await new GuestWorkspaceLaunchLease((args, input, timeoutMs) => runGuest(args, input, timeoutMs), GUEST_CONVERSATIONS_ROOT)
+          .touch(stableKey)
+          .catch(error => log.warn(`[AgentContainer] ${ containerName } workspace launch lease failed: ${ (error as Error)?.message ?? String(error) }`));
+      }
       const [persistentRoot, , claudeHome, codexHome] = await ensureGuestRuntimeDirectories(
         GUEST_CONVERSATIONS_ROOT,
         [stableKey, `${ stableKey }/home`, `${ stableKey }/home/claude`, `${ stableKey }/home/codex`],
