@@ -21,47 +21,131 @@ class MemoryWaitRepository {
       (wait.state === 'claimed' && wait.claimedUntil != null && wait.claimedUntil.getTime() <= this.now()));
   }
 
-  async claim(jobId: string, taskIndex: number): Promise<AgentTaskWait | null> {
+  async claim(jobId: string, taskIndex: number, waitId?: string): Promise<AgentTaskWait | null> {
     const key = this.key(jobId, taskIndex);
     const wait = this.waits.get(key);
     const leaseExpired = wait?.state === 'claimed' && wait.claimedUntil != null && wait.claimedUntil.getTime() <= this.now();
-    if (!wait || (wait.state !== 'scheduled' && !leaseExpired)) return null;
+    if (!wait || (waitId !== undefined && wait.waitId !== waitId) || wait.wakeAt.getTime() > this.now() ||
+      (wait.state !== 'scheduled' && !leaseExpired)) return null;
     const claimed = { ...wait, state: 'claimed' as const, claimedUntil: new Date(this.now() + AgentTaskWaitRepository.CLAIM_LEASE_MS) };
     this.waits.set(key, claimed);
     return claimed;
   }
 
-  async release(jobId: string, taskIndex: number, wakeAt: Date, claimedUntil: Date): Promise<AgentTaskWait | null> {
+  async release(jobId: string, taskIndex: number, wakeAt: Date, claimedUntil: Date, waitId?: string): Promise<AgentTaskWait | null> {
     const key = this.key(jobId, taskIndex);
     const wait = this.waits.get(key);
-    if (wait?.state !== 'claimed' || wait.claimedUntil?.getTime() !== claimedUntil.getTime()) return null;
+    if (wait?.state !== 'claimed' || (waitId !== undefined && wait.waitId !== waitId) || wait.claimedUntil?.getTime() !== claimedUntil.getTime()) return null;
     const released = { ...wait, state: 'scheduled' as const, wakeAt, claimedUntil: null };
     this.waits.set(key, released);
     return released;
   }
 
-  async completeClaim(jobId: string, taskIndex: number, claimedUntil: Date): Promise<boolean> {
+  async completeClaim(jobId: string, taskIndex: number, claimedUntil: Date, waitId?: string): Promise<boolean> {
     const key = this.key(jobId, taskIndex);
     const wait = this.waits.get(key);
-    if (wait?.state !== 'claimed' || wait.claimedUntil?.getTime() !== claimedUntil.getTime()) return false;
-    this.waits.set(key, { ...wait, claimedUntil: null });
+    if (wait?.state !== 'claimed' || (waitId !== undefined && wait.waitId !== waitId) || wait.claimedUntil?.getTime() !== claimedUntil.getTime()) return false;
+    this.waits.set(key, { ...wait, state: 'consumed', claimedUntil: null });
     return true;
   }
 
-  async cancel(jobId: string, taskIndex: number): Promise<boolean> {
+  async isConsumed(waitId: string): Promise<boolean> {
+    return Array.from(this.waits.values()).some(wait => wait.waitId === waitId && wait.state === 'consumed');
+  }
+
+  async ownsClaim(jobId: string, taskIndex: number, claimedUntil: Date, waitId?: string): Promise<boolean> {
+    const wait = this.row(jobId, taskIndex);
+    return wait?.state === 'claimed' && (waitId === undefined || wait.waitId === waitId) && wait.claimedUntil?.getTime() === claimedUntil.getTime();
+  }
+
+  async cancel(jobId: string, taskIndex: number, waitId?: string): Promise<boolean> {
     const key = this.key(jobId, taskIndex);
     const wait = this.waits.get(key);
-    if (wait?.state !== 'scheduled') return false;
+    if (!wait || (waitId !== undefined && wait.waitId !== waitId) || !['scheduled', 'claimed'].includes(wait.state)) return false;
     this.waits.set(key, { ...wait, state: 'cancelled' });
     return true;
   }
 }
 
 const wait = (jobId: string, wakeAt = new Date(1), overrides: Partial<AgentTaskWait> = {}): AgentTaskWait => ({
-  jobId, taskIndex: 0, wakeAt, reason: 'external work', state: 'scheduled', ...overrides,
+  waitId: `${ jobId }-wait`, jobId, taskIndex: 0, wakeAt, reason: 'external work', state: 'scheduled', ...overrides,
 });
 
 describe('AgentWakeScheduler', () => {
+  // Story: A parked agent is not woken before its requested timer so that work does not spin early
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-silent-turn-loops.md S7
+  // Catches: an early stale timer claiming and delivering a wait whose wake time is still in the future
+  it('refuses an early stale timer claim before the persisted wake time', async() => {
+    vi.useFakeTimers();
+    try {
+      const now = 1_000;
+      const current = wait('job-early', new Date(2_000));
+      const repository = new MemoryWaitRepository(current, () => now);
+      const wake = vi.fn(async() => undefined);
+      const scheduler = new AgentWakeScheduler(repository as any, wake, () => now);
+
+      scheduler.schedule({ ...current, wakeAt: new Date(1_000) });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(wake).not.toHaveBeenCalled();
+      expect(repository.row('job-early', 0)).toMatchObject({ state: 'scheduled', wakeAt: new Date(2_000) });
+      scheduler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story: A parked agent is woken only once for one wait so that lease retries cannot spin duplicate turns
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-silent-turn-loops.md S7
+  // Catches: lease expiry re-firing the same persisted wait while its first delivery is still in flight
+  it('delivers one wake exactly once when its claim lease re-fires', async() => {
+    vi.useFakeTimers();
+    try {
+      let now = 2;
+      let finishWake!: () => void;
+      const repository = new MemoryWaitRepository(wait('job-once'), () => now);
+      const wake = vi.fn(() => new Promise<void>(resolve => { finishWake = resolve }));
+      const scheduler = new AgentWakeScheduler(repository as any, wake, () => now);
+
+      await scheduler.start();
+      await vi.advanceTimersByTimeAsync(0);
+      now += AgentTaskWaitRepository.CLAIM_LEASE_MS;
+      await vi.advanceTimersByTimeAsync(AgentTaskWaitRepository.CLAIM_LEASE_MS);
+      expect(wake).toHaveBeenCalledTimes(1);
+
+      finishWake();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(repository.row('job-once', 0)?.state).toBe('consumed');
+      expect(wake).toHaveBeenCalledTimes(1);
+      scheduler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // Story: Re-scheduling a parked agent replaces its old timer so that only the newest wait can wake it
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-silent-turn-loops.md S7
+  // Catches: an old timer claiming or consuming a replacement wait for the same job task
+  it('does not let an old timer consume a replacement wait', async() => {
+    vi.useFakeTimers();
+    try {
+      const now = 1_000;
+      const replacement = wait('job-replaced', new Date(2_000), { waitId: 'new-wait' });
+      const repository = new MemoryWaitRepository(replacement, () => now);
+      const wake = vi.fn(async() => undefined);
+      const scheduler = new AgentWakeScheduler(repository as any, wake, () => now);
+
+      scheduler.schedule(wait('job-replaced', new Date(1_000), { waitId: 'old-wait' }));
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(wake).not.toHaveBeenCalled();
+      expect(repository.row('job-replaced', 0)).toEqual(replacement);
+      scheduler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rehydrates a due wait at startup and wakes it exactly once', async() => {
     // risk: app restart strands a parked worker or resumes its thread twice
     vi.useFakeTimers();
@@ -120,23 +204,6 @@ describe('AgentWakeScheduler', () => {
     }
   });
 
-  it('does nothing when a manager message cancels the durable wait before the old timer fires', async() => {
-    // risk: a manager message wakes now, then the old timer wakes the same thread again
-    vi.useFakeTimers();
-    const now = () => 2;
-    const row = wait('job-1', new Date(1_000));
-    const repository = new MemoryWaitRepository(row, now);
-    const wake = vi.fn(async() => undefined);
-    const scheduler = new AgentWakeScheduler(repository as any, wake, now);
-    scheduler.schedule(row);
-    expect(await repository.cancel('job-1', 0)).toBe(true);
-    scheduler.cancel('job-1', 0);
-    await vi.runAllTimersAsync();
-    expect(await repository.claim('job-1', 0)).toBeNull();
-    expect(wake).not.toHaveBeenCalled();
-    vi.useRealTimers();
-  });
-
   it('releases and retries a claimed wake whose delivery throws instead of stranding it claimed', async() => {
     // risk: wakeParkedAgent threw after claim; an exception must not strand the parked worker
     vi.useFakeTimers();
@@ -173,29 +240,6 @@ describe('AgentWakeScheduler', () => {
     await vi.advanceTimersByTimeAsync(AgentWakeScheduler.RETRY_DELAY_MS);
     expect(wake).toHaveBeenCalledTimes(2);
     await vi.runAllTimersAsync();
-    expect(wake).toHaveBeenCalledTimes(2);
-    scheduler.stop();
-    vi.useRealTimers();
-  });
-
-  it('reclaims a hung wake when its claim lease expires and keeps one retry timer per claim', async() => {
-    // risk: a wake promise that never settles leaves its row claimed forever without recovery
-    vi.useFakeTimers();
-    let now = 2;
-    const clock = () => now;
-    const repository = new MemoryWaitRepository(wait('hung-wake'), clock);
-    const wake = vi.fn(() => new Promise<boolean>(() => {}));
-    const scheduler = new AgentWakeScheduler(repository as any, wake, clock);
-    await scheduler.start();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(wake).toHaveBeenCalledTimes(1);
-    const firstLease = repository.row('hung-wake', 0)?.claimedUntil;
-    expect(firstLease).toBeInstanceOf(Date);
-
-    now = firstLease!.getTime();
-    await vi.advanceTimersByTimeAsync(AgentTaskWaitRepository.CLAIM_LEASE_MS);
-    expect(wake).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(0);
     expect(wake).toHaveBeenCalledTimes(2);
     scheduler.stop();
     vi.useRealTimers();

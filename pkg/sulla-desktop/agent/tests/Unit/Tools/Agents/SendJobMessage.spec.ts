@@ -51,6 +51,18 @@ describe('sendJobMessage', () => {
     vi.mocked(injectSteer).mockClear();
   });
 
+  // Story: A genuinely new manager message wakes a parked agent instead of leaving its timer active
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-silent-turn-loops.md S7
+  // Catches: the pending timer firing after a manager message already resumed the parked task
+  it('cancels the pending wait before delivering a manager message to a parked task', async() => {
+    const response = await sendJobMessage({ jobId: 'parent-job', taskIndex: 0, message: 'new work is ready' });
+
+    expect(runtime.cancel).toHaveBeenCalledOnce();
+    expect(runtime.cancel).toHaveBeenCalledWith('parent-job', 0);
+    expect(runtime.cancel.mock.invocationCallOrder[0]).toBeLessThan(runtime.wakeParkedAgent.mock.invocationCallOrder[0]);
+    expect(JSON.parse(response.responseString)).toMatchObject({ targetedTasks: [0] });
+  });
+
   it('returns after durable queueing without awaiting the parked parent turn', async() => {
     // risk: liveness — a question delivery must not wait for the parent graph turn it just woke.
     let finishTurn!: (value: boolean) => void;
