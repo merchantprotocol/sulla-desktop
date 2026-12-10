@@ -1,0 +1,111 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSettings';
+import type { VmStorageRetentionStateStore } from './VmStorageRetentionStateStore';
+import type {
+  VmRetentionTask,
+  VmRetentionTaskResult,
+  VmStorageRetentionLogger,
+  VmStorageRetentionPassResult,
+} from './VmStorageRetentionTypes';
+
+export interface VmStorageRetentionPassRequest {
+  trigger: 'scheduled' | 'manual';
+  dryRun: boolean;
+  /** Only `light` tasks run; heavy ones are skipped as `deferred-startup` (startup grace). */
+  lightOnly?: boolean;
+  /** Checked before every task; once aborted the remaining tasks are skipped as `cancelled`. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Runs one pass over the tasks in order. A task runs when it is enabled and
+ * due (its interval since its last real run elapsed, a manual run, or the
+ * pass already freed its `runWhenPassFreedBytes`). One failing task never
+ * stops the others. A pass can be cancelled between tasks (app shutdown) and
+ * can be limited to light tasks (startup grace). Logs exactly one summary
+ * line per pass.
+ */
+export class VmStorageRetentionRunner {
+  constructor(
+    private readonly tasks: readonly VmRetentionTask[],
+    private readonly state: VmStorageRetentionStateStore,
+    private readonly logger: VmStorageRetentionLogger,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  async runPass(settings: VmStorageMaintenanceSettings, request: VmStorageRetentionPassRequest): Promise<VmStorageRetentionPassResult> {
+    const state = await this.state.read();
+    const startedAt = new Date(this.now()).toISOString();
+    const results: VmRetentionTaskResult[] = [];
+    let freed = 0;
+
+    for (const task of this.tasks) {
+      const started = this.now();
+      if (request.signal?.aborted) {
+        results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['cancelled'], durationMs: 0 });
+        continue;
+      }
+      if (request.lightOnly && task.weight !== 'light') {
+        results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['deferred-startup'], durationMs: 0 });
+        continue;
+      }
+      let schedule;
+      try {
+        schedule = task.schedule(settings);
+      } catch {
+        results.push({ name: task.name, status: 'failed', bytesFreed: 0, notes: ['schedule-failed'], durationMs: 0 });
+        continue;
+      }
+      if (!schedule.enabled) {
+        results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['disabled'], durationMs: 0 });
+        continue;
+      }
+      const last = state.taskLastRunAt[task.name] ?? 0;
+      const intervalDue = started - last >= schedule.intervalMs;
+      const freedDue = schedule.runWhenPassFreedBytes !== undefined && freed >= schedule.runWhenPassFreedBytes;
+      if (request.trigger !== 'manual' && !intervalDue && !freedDue) {
+        results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['not-due'], durationMs: 0 });
+        continue;
+      }
+      try {
+        const receipt = await task.run({ dryRun: request.dryRun, settings, freedSoFarBytes: freed, manual: request.trigger === 'manual' });
+        const bytesFreed = Number.isFinite(receipt.bytesFreed) && receipt.bytesFreed > 0 ? Math.trunc(receipt.bytesFreed) : 0;
+        results.push({ name: task.name, status: receipt.status, bytesFreed, notes: receipt.notes.slice(0, 40), durationMs: this.now() - started });
+        if (!request.dryRun) {
+          freed += bytesFreed;
+          if (receipt.status === 'completed') state.taskLastRunAt[task.name] = this.now();
+        }
+      } catch (error) {
+        results.push({ name: task.name, status: 'failed', bytesFreed: 0, notes: [this.reason(error)], durationMs: this.now() - started });
+      }
+    }
+
+    const result: VmStorageRetentionPassResult = {
+      startedAt,
+      finishedAt: new Date(this.now()).toISOString(),
+      trigger: request.trigger,
+      dryRun: request.dryRun,
+      totalBytesFreed: request.dryRun ? results.reduce((sum, item) => sum + item.bytesFreed, 0) : freed,
+      tasks: results,
+    };
+    state.lastRun = result;
+    try { await this.state.write(state) } catch (error) { this.logger.warn(`VM storage retention state write failed: ${ this.reason(error) }`) }
+    this.logger.info(this.summaryLine(result));
+    return result;
+  }
+
+  summaryLine(result: VmStorageRetentionPassResult): string {
+    const parts = result.tasks
+      .filter(task => task.status !== 'skipped' || !task.notes.includes('not-due'))
+      .map(task => `${ task.name }=${ task.status }:${ task.bytesFreed }B`);
+    return `[vm-storage-retention] ${ result.dryRun ? 'dry-run ' : '' }${ result.trigger } pass freed ${ result.totalBytesFreed }B in ${ Date.parse(result.finishedAt) - Date.parse(result.startedAt) }ms: ${ parts.join(' ') || 'no tasks due' }`;
+  }
+
+  private reason(error: unknown): string {
+    const text = error instanceof Error ? error.message : String(error);
+    return `error:${ text.replace(/\s+/g, ' ').slice(0, 160) }`;
+  }
+}

@@ -31,7 +31,13 @@ const inflight = new Map<GuestCli, Promise<void>>();
 function install(cli: GuestCli): Promise<void> {
   const packageSpec = GUEST_CLI_PACKAGES[cli];
   const pinnedVersion = packageSpec.slice(packageSpec.lastIndexOf('@') + 1);
-  const script = `command -v ${ cli } >/dev/null 2>&1 && exit 0; nice -n 10 sudo npm install --global --no-fund --no-audit ${ packageSpec } && command -v ${ cli }`;
+  // A throwaway --cache keeps the global install from growing root's ~/.npm in the VM; it is removed either way.
+  const script = [
+    `command -v ${ cli } >/dev/null 2>&1 && exit 0`,
+    'npm_cache=$(sudo mktemp -d /mnt/data/sulla/.guest-cli-npm-cache.XXXXXX) || exit 1',
+    'trap \'sudo rm -rf -- "$npm_cache"\' EXIT',
+    `nice -n 10 sudo npm install --global --cache "$npm_cache" --no-fund --no-audit ${ packageSpec } && command -v ${ cli }`,
+  ].join('; ');
   firstRunTrace(cli === 'codex' ? 'codex' : 'claude', 'CLI version check/install started', { pinnedVersion });
 
   return new Promise<void>((resolve, reject) => {
