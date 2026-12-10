@@ -20,7 +20,7 @@ describe('marketplace use-case draft writes', () => {
     const writes: Array<Record<string, unknown>> = [];
     let reads = 0;
     const tool = {
-      agentFilesRequest: vi.fn(async() => listing([{
+      agentFilesRequest: vi.fn(async(url: string) => url.includes('trash=true') ? listing([]) : listing([{
         path: 'Use Cases/skills/example/SKILL.md',
         current_version_id: ++reads === 1 ? 'version-1' : 'version-2',
       }])),
@@ -37,7 +37,7 @@ describe('marketplace use-case draft writes', () => {
 
     expect(writes.map(write => write.expectedVersionId)).toEqual(['version-1', 'version-2']);
     expect(result).toEqual([{
-      fileId: 'file-1', versionId: 'version-3', path: 'Use Cases/skills/example/SKILL.md',
+      fileId: 'file-1', versionId: 'version-3', path: 'Use Cases/skills/example/SKILL.md', previousVersionId: 'version-2',
     }]);
   });
 
@@ -59,5 +59,39 @@ describe('marketplace use-case draft writes', () => {
 
     expect(written).toMatchObject({ path: 'Use Cases/skills/new-skill/SKILL.md' });
     expect(written).not.toHaveProperty('expectedVersionId');
+  });
+
+  // Story: Jonathon can reinstall a marketplace item whose prior Files item is in trash so the replacement writes against the trashed current version.
+  // Asked: 2026-12-10 · Source: PUBLISHED-SKILL-NOT-LOADED-BUG.md
+  // Catches: ignoring trashed Files rows and attempting a fresh create that collides with the existing item.
+  it('uses the trashed Files version as the marketplace reinstall base', async() => {
+    let written: Record<string, unknown> | undefined;
+    const requests: string[] = [];
+    const tool = {
+      agentFilesRequest: vi.fn(async(url: string) => {
+        requests.push(url);
+        return url.includes('trash=true') ? listing([{
+          path: 'Use Cases/skills/restored/SKILL.md',
+          current_version_id: 'trashed-version',
+        }]) : listing([]);
+      }),
+      agentFilesJson: vi.fn(async(path: string, _input: unknown, init?: RequestInit) => {
+        if (path === '/v1/agent-files/use-case-collection') return { collectionId: 'home' };
+        written = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return { fileId: 'file-restored', versionId: 'replacement-version', path: written.path };
+      }),
+    } as unknown as FilesTool;
+
+    const result = await writeMarketplaceUseCaseDraft(tool, {}, 'skills', 'restored', { 'SKILL.md': '# Restored' });
+
+    expect(requests.some(url => url.includes('trash=true'))).toBe(true);
+    expect(written).toMatchObject({
+      path: 'Use Cases/skills/restored/SKILL.md',
+      expectedVersionId: 'trashed-version',
+    });
+    expect(result).toEqual([{
+      fileId: 'file-restored', versionId: 'replacement-version', path: 'Use Cases/skills/restored/SKILL.md',
+      previousVersionId: 'trashed-version',
+    }]);
   });
 });

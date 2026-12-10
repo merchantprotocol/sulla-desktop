@@ -500,8 +500,8 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     const skillVersion = OTHER_V;
     await f.db.query(`INSERT INTO agent_definitions(id,slug,name,description,status,enabled,system_prompt,skill_refs,can_call,source_kind,config)
       VALUES ('agent-existing',$1,'Old agent','Old definition','production',TRUE,'Old prompt',ARRAY['old-skill'],ARRAY['old-worker'],'local','{"owner":"local"}')`, [SLUG]);
-    await f.db.query(`INSERT INTO skill_definitions(id,slug,title,description,body,frontmatter,source_kind)
-      VALUES ('skill-existing',$1,'Old skill','Old description','Old body','{"slug":"${ skillSlug }"}','user')`, [skillSlug]);
+    await f.db.query(`INSERT INTO skill_definitions(id,slug,title,description,body,frontmatter,source_kind,source_path,marketplace_template_id,marketplace_slug,marketplace_version,marketplace_author)
+      VALUES ('skill-existing',$1,'Old skill','Old description','Old body','{"slug":"${ skillSlug }"}','marketplace','marketplace/old','template-old',$1,'1.0.0','Old publisher')`, [skillSlug]);
     addDraft(OTHER, skillFile, V2, 'A draft stays untouched until published.');
     publish(FILE, JSON_ROOT_PATH, null);
     const service = new SullaUseCaseFiles(files);
@@ -532,10 +532,12 @@ describe('Use Cases scan while the one-time migration is pending', () => {
       id: 'agent-existing', system_prompt: 'Published Files prompt.', skill_refs: [skillSlug], can_call: ['worker-from-files'],
       use_case_file_id: FILE, use_case_version_id: V1,
     });
-    expect((await f.db.query(`SELECT slug,title,description,tags,triggers,body,source_kind,use_case_file_id,use_case_version_id
-      FROM skill_definitions WHERE slug=$1`, [skillSlug])).rows[0]).toMatchObject({
+    expect((await f.db.query(`SELECT slug,title,description,tags,triggers,body,source_kind,source_path,
+        marketplace_template_id,marketplace_slug,marketplace_version,marketplace_author,use_case_file_id,use_case_version_id
+      FROM skill_definitions WHERE slug=$1`, [skillSlug])).rows[0]).toEqual({
       slug: skillSlug, title: 'Published skill', description: '', tags: [], triggers: [],
-      body: '# Published skill\n\nPublished skill body', source_kind: 'user',
+      body: '# Published skill\n\nPublished skill body', source_kind: 'user', source_path: null,
+      marketplace_template_id: null, marketplace_slug: null, marketplace_version: null, marketplace_author: null,
       use_case_file_id: OTHER, use_case_version_id: skillVersion,
     });
   });
