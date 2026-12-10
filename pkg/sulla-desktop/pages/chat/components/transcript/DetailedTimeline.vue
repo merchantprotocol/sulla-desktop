@@ -153,6 +153,7 @@ function registerLine(id: string, element: unknown): void { props.registerElemen
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"])::after { content: ''; grid-column: 1; grid-row: 1; z-index: 2; width: 9px; height: 9px; margin: 7.5px auto; border-radius: 50%; background: var(--accent); }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"], [data-kind="proactive"]) .dtr-message-content { grid-column: 2; margin-left: 0; max-width: 720px; padding-top: 1px; color: var(--text-primary); font-size: 15px; line-height: 1.6; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla) { margin: 0; max-width: none; gap: 0; }
+.dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla > :is(.tact-sulla, .streaming-actions-space)) { margin-top: 1px; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla .chat-body) { color: var(--text-primary); font-family: var(--font-body); font-size: 15px; line-height: 1.6; letter-spacing: 0; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla .chat-body p) { margin: 0 0 8px; }
 .dtr-message:is([data-kind="sulla"], [data-kind="streaming"], [data-kind="html"]) :deep(.chat-turn.sulla .chat-body p:last-child) { margin-bottom: 0; }

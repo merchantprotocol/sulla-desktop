@@ -49,6 +49,6 @@ const timeLabel = computed(() => {
   display: none;
 }
 .streaming-paragraph-break { height: 1em; }
-/* Same footprint as a single-line .tact-sulla row: 6px top margin + 28px buttons. */
-.streaming-actions-space { flex: none; height: 28px; margin-top: 6px; }
+/* Same footprint and offset as a single-line older .tact-sulla row (see TurnActions). */
+.streaming-actions-space { flex: none; height: 28px; margin-top: -9px; }
 </style>

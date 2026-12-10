@@ -144,7 +144,9 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
   flex-wrap: wrap; justify-content: flex-start; margin: 6px 0 0 -8px;
   visibility: inherit; transition-property: opacity;
 }
-.tact-sulla:not(.tact-latest) { align-self: flex-start; max-width: calc(100% + 8px); }
+/* Same spot as main's overlay: 1px under the reply's last line. -9px cancels the
+   turn's 10px flex gap (reading.css); Detailed mode, which has no gap, resets it. */
+.tact-sulla:not(.tact-latest) { align-self: flex-start; max-width: calc(100% + 8px); margin-top: -9px; }
 .tact-sulla:not(.tact-latest):not(:focus-within) { pointer-events: none; }
 :global(.chat-turn:hover > .tact-sulla:not(.tact-latest)) { pointer-events: auto; }
 /* Under a user bubble: just below it, with an invisible bridge so the pointer can cross the gap. */
