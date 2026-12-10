@@ -69,7 +69,7 @@ export class ExecWorker extends BaseTool {
       const target = input.target === 'vm' ? 'vm' : undefined;
       if (target === 'vm') {
         const metadata = this.state?.metadata as Record<string, any> | undefined;
-        this.auditLogger.record(
+        await this.auditLogger.record(
           this.executionContext?.agent_id ?? metadata?.agentId ?? metadata?.wsChannel,
           this.executionContext?.job_id ?? metadata?.delegatedJobId ?? metadata?.jobId ?? metadata?.modelDecisionTask?.jobId,
           command,

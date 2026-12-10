@@ -117,13 +117,13 @@ describe('explicit VM target on exec', () => {
     expect(requiresApproval(placement.sideEffect)).toBe(false);
   });
 
-  it('redacts environment assignments and common credentials from VM audit records', () => {
+  it('redacts environment assignments and common credentials from VM audit records', async() => {
     // risk: privacy — audit records need useful command text without persisting secret values.
     const topic = { info: vi.fn() };
     const logger = new ExecVmAuditLogger(() => topic as any);
     const command = `export API_TOKEN='fixture-env-token' && curl --password 'fixture-password' --token=fixture-option-token -H 'Authorization: Bearer fixture-bearer' -H 'X-API-Key: fixture-header-token' --data '{"refresh_token":"fixture-json-token"}' 'https://service.invalid/?access_token=fixture-query-token'`;
 
-    logger.record('agent-17', 'job-42', command);
+    await logger.record('agent-17', 'job-42', command);
 
     const rendered = topic.info.mock.calls[0].join(' ');
     for (const secret of ['fixture-env-token', 'fixture-password', 'fixture-option-token', 'fixture-bearer', 'fixture-header-token', 'fixture-json-token', 'fixture-query-token']) {

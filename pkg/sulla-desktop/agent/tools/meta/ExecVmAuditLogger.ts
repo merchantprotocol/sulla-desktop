@@ -3,23 +3,28 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { SullaLogger, type TopicLog } from '../../services/SullaLogger';
+import type { TopicLog } from '../../services/SullaLogger';
 
 export interface ExecVmAuditPort {
-  record(agentId: string | undefined, jobId: string | undefined, command: string): void;
+  record(agentId: string | undefined, jobId: string | undefined, command: string): void | Promise<void>;
 }
 
 /** Writes a payload-safe audit line for each explicit runtime-VM command. */
 export class ExecVmAuditLogger implements ExecVmAuditPort {
-  constructor(private readonly topic: () => Pick<TopicLog, 'info'> = () => SullaLogger.topic('agent-vm-exec')) {}
+  constructor(
+    private readonly topic: () => Pick<TopicLog, 'info'> | Promise<Pick<TopicLog, 'info'>> = async() => {
+      const { SullaLogger } = await import('../../services/SullaLogger');
+      return SullaLogger.topic('agent-vm-exec');
+    },
+  ) {}
 
-  record(agentId: string | undefined, jobId: string | undefined, command: string): void {
+  async record(agentId: string | undefined, jobId: string | undefined, command: string): Promise<void> {
     const safeAgentId = this.safeIdentifier(agentId);
     const safeJobId = this.safeIdentifier(jobId);
     const safeCommand = this.redactCommand(command);
 
     try {
-      this.topic().info('VM exec agent_id=%s job_id=%s command=%s', safeAgentId, safeJobId, safeCommand);
+      (await this.topic()).info('VM exec agent_id=%s job_id=%s command=%s', safeAgentId, safeJobId, safeCommand);
     } catch {
       // A diagnostic write must not prevent the requested command from running.
     }
