@@ -31,11 +31,14 @@ import {
   GUEST_RUNTIME_ROOT,
   ensureGuestRuntimeDirectories,
   getGuestRuntimeIdentity,
+  runGuest,
   seedContentAddressedDirectoryIntoGuest,
   ContainerWorkspaceSeeder,
   type GuestRuntimeIdentity,
 } from './GuestRuntimeTransport';
 import { getIntegrationService } from './IntegrationService';
+import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
+import { GuestAtomicFileWriter, GuestDockerContainerExec } from './AgentWorkspaceGitStateGuestPorts';
 import { RunActivity } from './RunActivity';
 import { runTools } from './RunToolTracker';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
@@ -288,6 +291,8 @@ export interface AgentContainerCleanupReceipt {
   retainedGuestPaths:      string[];
   recoveryWorkspacePath?:  string;
   workspaceDecisionReason: string;
+  /** Unpushed/uncommitted work found in the checkout just before the container stopped. */
+  workspaceGitState?:      AgentWorkspaceGitStateSummary;
 }
 
 export interface AgentContainerLifecycle {
@@ -1417,6 +1422,27 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   let closePromise: Promise<AgentContainerCleanupReceipt> | undefined;
   let closeRemoval = { reason: 'lifecycle-abort', caller: 'createAgentContainerLifecycle.abort' };
   let providerFiles: ContainerProviderFileTransport | undefined;
+  // Set once the container runs; close records its checkout's git state before stopping it.
+  let gitStateTarget: AgentWorkspaceGitStateTarget | undefined;
+  const gitStateRecorder = new AgentWorkspaceGitStateRecorder(
+    new GuestDockerContainerExec((args, input, timeoutMs) => runGuest(args, input, timeoutMs)),
+    new GuestAtomicFileWriter((args, input, timeoutMs) => runGuest(args, input, timeoutMs), GUEST_CONVERSATIONS_ROOT),
+    { now: () => Date.now() },
+    { info: message => log.info(message), warn: message => log.warn(message) },
+  );
+  const recordWorkspaceGitState = async(): Promise<AgentWorkspaceGitStateSummary | undefined> => {
+    const target = gitStateTarget;
+    gitStateTarget = undefined;
+    if (!target) return undefined;
+    try {
+      return await gitStateRecorder.record(target);
+    } catch (error) {
+      log.warn(`[AgentContainer] ${ target.containerName } git state recording failed: ${ (error as Error)?.message ?? String(error) }`);
+      return undefined;
+    }
+  };
+  const withGitState = (receipt: AgentContainerCleanupReceipt, gitState: AgentWorkspaceGitStateSummary | undefined): AgentContainerCleanupReceipt =>
+    gitState ? { ...receipt, workspaceGitState: gitState } : receipt;
 
   try {
     const launchStartedAt = Date.now();
@@ -1510,9 +1536,8 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
       new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
     toolSession = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
-    const stableKey = run.persistenceKey
-      ? crypto.createHash('sha256').update(run.persistenceKey).digest('hex').slice(0, 32)
-      : undefined;
+    const persistence = AgentPersistenceKey.from(run.persistenceKey);
+    const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
       if (!stableKey) return { workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, claudeHome: undefined, codexHome: undefined, persistentRoot: undefined };
       const [persistentRoot, , claudeHome, codexHome] = await ensureGuestRuntimeDirectories(
@@ -1615,6 +1640,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           'com.sulla.capability-jti': capabilityJti,
           ...(version === '2' ? { 'com.sulla.capability-scopes': JSON.stringify(scopes) } : {}),
           'com.sulla.capability-exp': String(issuer.expiresAt),
+          ...(persistence?.labels() ?? {}),
         },
         stdinOpen: true,
         env: {
@@ -1648,6 +1674,15 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       if (retainedContainer) await workspaceRecovery.start(retainedContainer);
       else await runtime.start(containerId!);
       liveAgentContainerNames.add(containerName);
+      if (dirs.persistentRoot) {
+        gitStateTarget = {
+          containerName,
+          persistenceDir: dirs.persistentRoot,
+          workspaceRoot:  dirs.workspace,
+          jobId:          run.jobId ?? null,
+          taskIndex:      Number.isSafeInteger(run.taskIndex) ? run.taskIndex : null,
+        };
+      }
     }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
     const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
     await workspaceSeeder.startWithSeed(
@@ -1854,9 +1889,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           await bridge.value.close().catch(() => {});
         }
         providerBridgeRefs.clear();
-        return await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
+        // While the container still runs: never blocks or fails close.
+        const gitState = await recordWorkspaceGitState();
+        return withGitState(await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
           name: containerName, reason: closeRemoval.reason, caller: closeRemoval.caller,
-        });
+        }), gitState);
       });
       return closePromise;
     };
@@ -1891,10 +1928,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       bridge.value.revoke();
       await bridge.value.close().catch(() => {});
     }
-    const receipt = await (closePromise ??
-      cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
+    const receipt = await (closePromise ?? recordWorkspaceGitState().then(async gitState => withGitState(
+      await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
         name: containerName, reason: 'lifecycle-startup-failed', caller: 'createAgentContainerLifecycle.catch',
-      })).catch(cleanupError => {
+      }), gitState))).catch(cleanupError => {
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
     if (receipt.recoveryWorkspacePath && error instanceof Error) {
