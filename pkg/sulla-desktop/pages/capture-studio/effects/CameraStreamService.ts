@@ -61,12 +61,18 @@ export class CameraStreamService {
   }
 
   private async process(raw: MediaStream, generation: number): Promise<MediaStream> {
+    let opened: CameraEffectSession | undefined;
     const session = await this.effects.open(raw, this.options, error => {
       if (generation !== this.generation || this.disposed) return;
       this.options = { autoFrame: false, soften: 0, backgroundBlur: 0 };
       this.report(error);
       this.changed();
+      // A published effects track that fails later can freeze; when not recording, republish the raw camera.
+      if (opened && this.session === opened && !this.recording) {
+        void this.setOptions({ ...this.options }).catch(this.report);
+      }
     });
+    opened = session;
     if (generation !== this.generation || this.disposed) {
       await session.close();
       throw new Error('Camera processing superseded');
