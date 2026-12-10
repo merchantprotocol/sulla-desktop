@@ -7,6 +7,7 @@ import type { DecisionRecord, DecisionResponse } from '@pkg/shared/decisions';
 import type { AgentJobTaskTarget } from '../database/models/AgentJobMessagingModel';
 import { DecisionAnswererLabel } from './DecisionAnswererLabel';
 import { DecisionAnswerDelivery } from './DecisionAnswerDelivery';
+import { DecisionAskerEndedExpiry } from './DecisionAskerEndedExpiry';
 
 export interface LateAnswerMessageSender {
   send(channel: string, message: { type: string; id?: string; data: Record<string, unknown> }): Promise<boolean>;
@@ -41,12 +42,15 @@ export class LateDecisionAnswerHandler {
     private readonly decisions: LateAnswerDecisionRepository,
     private readonly sender: LateAnswerMessageSender,
     private readonly jobMessages: LateAnswerJobMessageSender = new SullaLateAnswerJobMessageSender(),
+    private readonly askerEnded: DecisionAskerEndedExpiry = new DecisionAskerEndedExpiry(),
   ) {}
 
   async handle(record: DecisionRecord, response: DecisionResponse): Promise<LateAnswerReceipt> {
     if (record.kind !== 'question' || response.action !== 'answered' || response.id !== record.id || response.conversationId !== record.conversationId) {
       throw new Error('Answer is not for this question');
     }
+    // The asking task has ended: nothing would read this answer, so record and deliver nothing.
+    if (this.askerEnded.applies(record)) return this.askerEndedReceipt(record);
     const answers = this.validateAnswers(record, response.answers);
     if (!answers) throw new Error('Answer could not be recorded.');
     const actor = record.answeredBy ?? { kind: 'human' as const };
@@ -70,6 +74,7 @@ export class LateDecisionAnswerHandler {
     const queued = await this.decisions.queueLateAnswer(record, answers, body);
     if (!queued) {
       const existing = await this.decisions.findById(record.id);
+      if (this.askerEnded.applies(existing)) return this.askerEndedReceipt(record);
       if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, actor, answers)) return { settled: true, conversationId: record.conversationId, late: true, reason: existing.answerDelivery === 'unavailable' ? 'The answer is recorded, but its original asker is no longer available.' : 'Answer queued in the original chat.' };
       return { settled: false, conversationId: record.conversationId, late: true, reason: 'This request changed. Reopen it in this chat or in Decide before answering.' };
     }
@@ -84,6 +89,7 @@ export class LateDecisionAnswerHandler {
     const receipt = { settled: true, conversationId: record.conversationId, late: true as const };
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
+      if (this.askerEnded.applies(existing)) return this.askerEndedReceipt(record);
       if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, { kind: 'human' }, answers)) {
         return receipt;
       }
@@ -91,6 +97,10 @@ export class LateDecisionAnswerHandler {
     }
     if (!await this.wakeAnswer(record)) return { ...receipt, reason: 'The answer is recorded and queued for the original chat.' };
     return receipt;
+  }
+
+  private askerEndedReceipt(record: DecisionRecord): LateAnswerReceipt {
+    return { settled: false, conversationId: record.conversationId, late: true, reason: this.askerEnded.message };
   }
 
   private async wakeAnswer(record: DecisionRecord): Promise<boolean> {
@@ -116,6 +126,7 @@ export class LateDecisionAnswerHandler {
     const saved = await this.decisions.recordJobAnswer(record, answers);
     if (!saved) {
       const existing = await this.decisions.findById(record.id);
+      if (this.askerEnded.applies(existing)) return this.askerEndedReceipt(record);
       const actor = record.answeredBy ?? { kind: 'human' as const };
       if (existing && ['queued', 'processing', 'delivered', 'unavailable'].includes(existing.answerDelivery ?? '') && this.isSameAnswer(existing, actor, answers)) {
         return { settled: true, conversationId: record.conversationId, late: true, reason: existing.answerDelivery === 'unavailable' ? 'The answer is recorded, but its original asker is no longer available.' : 'Answer is already queued in the delegated task mailbox.' };
