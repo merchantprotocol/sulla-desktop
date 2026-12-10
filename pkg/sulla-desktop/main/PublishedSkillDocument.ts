@@ -5,6 +5,11 @@
 
 import type { SkillFile } from '@pkg/agent/database/models/SkillDefinitionModel';
 import type { ParsedSkill } from '@pkg/agent/services/SkillDefinitionService';
+import Logging from '@pkg/utils/logging';
+
+interface PublishedSkillDocumentLogger {
+  warn(...args: unknown[]): void;
+}
 
 type SkillMarkdownParser = (raw: string, fallbackSlug: string, files: Record<string, SkillFile>) => ParsedSkill | null;
 type SkillMarkdownSplitter = (raw: string) => { frontmatterText: string; body: string } | null;
@@ -16,6 +21,7 @@ export class PublishedSkillDocument {
     private readonly parseMarkdown: SkillMarkdownParser,
     private readonly splitMarkdown: SkillMarkdownSplitter,
     private readonly readFile: SkillFileReader,
+    private readonly logger: PublishedSkillDocumentLogger = Logging.background,
   ) {}
 
   rootFileName(files: Record<string, SkillFile>): string | undefined {
@@ -31,11 +37,15 @@ export class PublishedSkillDocument {
   }
 
   parse(files: Record<string, SkillFile>, slug: string): ParsedSkill | null {
+    const rootVariants = Object.keys(files).filter(name => name.toLowerCase() === 'skill.md');
+    if (rootVariants.length > 1) {
+      this.logger.warn('[PublishedSkillDocument] Multiple root SKILL.md filename variants found; using one canonical root document:', rootVariants);
+    }
     const rootFileName = this.rootFileName(files);
     if (!rootFileName) return null;
 
     const raw = this.readFile(files[rootFileName]);
-    const otherFiles = Object.fromEntries(Object.entries(files).filter(([name]) => name !== rootFileName));
+    const otherFiles = Object.fromEntries(Object.entries(files).filter(([name]) => name.toLowerCase() !== 'skill.md'));
     const markdown = this.splitMarkdown(raw) ? raw : this.withGeneratedFrontmatter(raw, slug);
     return this.parseMarkdown(markdown, slug, otherFiles);
   }
