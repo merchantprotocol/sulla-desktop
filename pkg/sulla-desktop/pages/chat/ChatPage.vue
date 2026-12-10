@@ -276,6 +276,7 @@ const persister = new LocalStoragePersister();
 // Holds back saves of a tab's thread while it is restored from the database.
 const restoringPersister = new RestoringThreadPersister(persister);
 const registry  = new ThreadRegistry(restoringPersister);
+let cachedHistoryId: ThreadId | null = null;
 
 // Each tab remembers its last active thread. On mount, if a tabId is
 // provided and we can rehydrate a stored thread for it, reopen that
@@ -287,10 +288,11 @@ function initController(): ChatController {
       const state = persister.load(storedId);
       if (state) {
         // An oversized thread's cache holds only its recent tail. Mark it partial BEFORE any save,
-        // so the store never treats this view as the complete thread; then fill in the rest from the DB.
+        // so the store never treats this view as the complete thread. Always merge the DB copy too:
+        // the main-process recorder can have appended rows while this chat was not mounted.
         const tailOnly = persister.isTailOnlyCache(state);
         const opened = registry.open(tailOnly ? { ...state, partialHistory: true } : state, props.tabId);
-        if (tailOnly) void completeTailOnlyHistory(storedId);
+        cachedHistoryId = storedId;
         return opened;
       }
       // localStorage miss — but the thread may still live in the durable
@@ -328,7 +330,7 @@ function adoptRestoredThread(state: ThreadState): void {
 
 // Same bounded retry as ThreadDbRestore. A failure keeps the cached tail and the
 // tab pointer; nothing else in the open chat (run, queue, staging, model) is touched.
-async function completeTailOnlyHistory(id: ThreadId): Promise<void> {
+async function mergeCanonicalHistoryFromDatabase(id: ThreadId): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const dbState = await persister.loadAsync(id, { preferDatabase: true });
@@ -356,6 +358,9 @@ void restore?.run();
 // Closing the tab or quitting mid-restore saves the live state instead of losing it.
 const flushRestore = (): void => restore?.flush();
 onMounted(() => window.addEventListener('beforeunload', flushRestore));
+onMounted(() => {
+  if (cachedHistoryId) void mergeCanonicalHistoryFromDatabase(cachedHistoryId);
+});
 onMounted(async() => {
   const threadId = controller.thread.value.backendThreadId;
   if (!threadId) return;

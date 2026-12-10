@@ -101,7 +101,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { HeartbeatPopoverFit } from './HeartbeatPopoverFit';
 import { HeartbeatControlState } from './useHeartbeatControl';
 import { useChatController } from '../../controller/useChatController';
-import { newMessageId } from '../../types/chat';
 
 import {
   DEFAULT_CHAT_HEARTBEAT_MESSAGE,
@@ -192,7 +191,7 @@ function onPointerDown(event: PointerEvent): void {
 function onBeat(_event: unknown, beat: ChatHeartbeatBeat): void {
   if (beat?.threadId !== backendThreadId.value || beat.threadId !== registeredThreadId.value) return;
   controller.appendHeartbeat({
-    id:              newMessageId(),
+    id:              beat.id ?? `heartbeat:${encodeURIComponent(beat.threadId)}:${beat.createdAt}`,
     kind:            'heartbeat',
     createdAt:       beat.createdAt,
     intervalMinutes: beat.intervalMinutes,

@@ -44,6 +44,7 @@ export class ChatHeartbeatAuthority {
   private hydration?: Promise<void>;
   private readonly setTimer: typeof setTimeout;
   private readonly clearTimer: typeof clearTimeout;
+  private beatRecorder?: (beat: ChatHeartbeatBeat) => Promise<void> | void;
 
   constructor(private readonly store: ChatHeartbeatRecordStore, private readonly ports: {
     now(): number;
@@ -57,6 +58,11 @@ export class ChatHeartbeatAuthority {
   }, private readonly notices = new HeartbeatNoticeBuilder()) {
     this.setTimer = ports.setTimer ?? setTimeout;
     this.clearTimer = ports.clearTimer ?? clearTimeout;
+  }
+
+  /** Main-process persistence hook; independent of renderer subscriptions. */
+  setBeatRecorder(recorder: (beat: ChatHeartbeatBeat) => Promise<void> | void): void {
+    this.beatRecorder = recorder;
   }
 
   hydrate(): Promise<void> {
@@ -305,14 +311,30 @@ export class ChatHeartbeatAuthority {
         message: state.message, intervalMinutes: interval, startedAt: state.startedAt ?? state.changedAt,
         expiresAt: state.expiresAt, setBy: state.setBy, pendingWait,
       });
+      const createdAt = this.ports.now();
       const result = await this.ports.deliver(state.channel, id, message, interval, state.target, {
         canDispatch, readinessSignal: token.signal, busy, actor: state.actor, changedAt: state.changedAt,
       });
       terminal = typeof result !== 'boolean' && result.terminal === true;
       const accepted = typeof result === 'boolean' ? result : result.delivered || result.queued === true;
       if (current() && accepted) {
+        const beat: ChatHeartbeatBeat = {
+          id: `heartbeat:${ encodeURIComponent(id) }:${ createdAt }`,
+          threadId: id,
+          createdAt,
+          intervalMinutes: interval,
+          message,
+        };
+        try {
+          const recording = this.beatRecorder?.(beat);
+          if (recording && typeof (recording as Promise<void>).catch === 'function') {
+            void (recording as Promise<void>).catch(error => console.warn('[ChatHeartbeat] beat history append failed:', error));
+          }
+        } catch (error) {
+          console.warn('[ChatHeartbeat] beat history append failed:', error);
+        }
         for (const listener of this.listeners.get(id) ?? []) {
-          listener.beat?.({ threadId: id, createdAt: this.ports.now(), intervalMinutes: interval, message });
+          listener.beat?.(beat);
         }
       }
     } catch (error) {

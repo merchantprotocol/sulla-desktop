@@ -17,6 +17,7 @@ export interface MessageBusIpcDependencies {
   bus(): MessageBusPort;
   allWebContents(): { id: number }[];
   send(wc: any, channel: string, ...args: unknown[]): void;
+  recordOutbound?(channelId: string, message: unknown): Promise<void> | void;
   log(...args: unknown[]): void;
 }
 
@@ -74,8 +75,21 @@ export class MessageBusIpcController implements IpcController {
       return true;
     });
 
-    bus.setOutboundListener((channelId, message) => this.broadcastToRenderers(channelId, message));
+    bus.setOutboundListener((channelId, message) => {
+      this.recordOutboundBestEffort(channelId, message);
+      this.broadcastToRenderers(channelId, message);
+    });
 
     this.deps.log('[MessageBusIpc] IPC bridge initialized');
+  }
+
+  /** History writes run independently so database latency never delays live renderer fan-out. */
+  private recordOutboundBestEffort(channelId: string, message: unknown): void {
+    try {
+      const recording = this.deps.recordOutbound?.(channelId, message);
+      if (recording) void recording.catch(error => this.deps.log('[MessageBusIpc] chat-history recording failed', error));
+    } catch (error) {
+      this.deps.log('[MessageBusIpc] chat-history recording failed', error);
+    }
   }
 }
