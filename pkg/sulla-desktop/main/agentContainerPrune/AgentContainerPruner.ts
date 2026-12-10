@@ -60,7 +60,10 @@ export class AgentContainerPruner {
   }
 
   runManualPass(options: { dryRun?: boolean; simulateUsagePercent?: number } = {}): Promise<AgentContainerPruneLastResult> {
-    return this.runPass('manual', options.dryRun ?? true, options.simulateUsagePercent);
+    const usesSimulatedUsage = options.simulateUsagePercent !== undefined;
+    const dryRun = usesSimulatedUsage ? true : options.dryRun ?? true;
+
+    return this.runPass('manual', dryRun, options.simulateUsagePercent);
   }
 
   private async runPass(

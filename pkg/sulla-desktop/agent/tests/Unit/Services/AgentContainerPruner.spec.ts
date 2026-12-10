@@ -316,10 +316,11 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     expect(inventory.removed).toHaveLength(0);
   });
 
-  // risk: pressure-path verification — a manual simulated reading must remain in effect for the complete pass.
-  it('uses simulated usage again after a removal instead of reading the live VM', async() => {
+  // risk: accidental deletion — every simulated-usage pass must force dry-run and never reach Docker rm.
+  it('never removes a container for a simulated-pressure pass even when dryRun is false', async() => {
     const item = container({ id: 'simulated-pressure', finishedAtMs: NOW - 60_000 });
     const inventory = new InventoryHarness([item]);
+    const removeStopped = vi.spyOn(inventory, 'removeStopped');
     const usageReads: number[] = [];
     const { pruner } = makePruner({
       inventory,
@@ -331,9 +332,12 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
 
     const result = await pruner.runManualPass({ dryRun: false, simulateUsagePercent: 95 });
 
-    expect(result.path).toBe('pressure');
-    expect(inventory.removed).toEqual([item.id]);
-    expect(usageReads).toEqual([95, 95]);
+    expect(result).toMatchObject({ trigger: 'manual', path: 'pressure', dryRun: true, simulatedUsagePercent: 95 });
+    expect(result.planned.map(candidate => candidate.id)).toEqual([item.id]);
+    expect(result.removed).toHaveLength(0);
+    expect(inventory.removed).toHaveLength(0);
+    expect(removeStopped).not.toHaveBeenCalled();
+    expect(usageReads).toEqual([95]);
     expect(result.after.vmData).toMatchObject({ ok: true, reading: { usedPercent: 95 } });
   });
 
