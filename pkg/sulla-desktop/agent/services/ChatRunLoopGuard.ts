@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ChatMessage } from '../languagemodels/BaseLanguageModel';
-import { SilentTurnLedger, type TurnInputIdentity } from './SilentTurnLedger';
+import { SilentTurnLedger, type SilentTurnDispositionRecord, type TurnInputIdentity } from './SilentTurnLedger';
 
 export interface ChatRunLoopGuardMetadata {
   consecutiveEmptyRuns: number;
