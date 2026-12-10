@@ -15,18 +15,19 @@
 
 import { ChatPaneReferenceHydrator } from '@pkg/shared/chatPaneReference';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
-import type { ThreadPersister } from '../controller/ChatController';
+import type { ThreadHistoryPage, ThreadPersister, ThreadSaveDelta } from '../controller/ChatController';
+import type { Message } from '../models/Message';
 import type { ThreadState }     from '../models/Thread';
 import type { ThreadId }        from '../types/chat';
 
 const INDEX_KEY = 'chat:index';
 const KEY = (id: ThreadId) => `chat:thread:${ id }`;
 const TAB_KEY = (tabId: string) => `chat:tab:${ tabId }`;
+const OUTBOX_KEY = (id: ThreadId) => `chat:outbox:${ id }`;
 
 // One thread's cache blob may not squeeze every other thread out of
-// localStorage. Threads whose JSON exceeds the cap are cached with only the
-// most recent messages; the FULL state always goes to the Postgres backup, so
-// nothing is lost — older messages just cost a DB round-trip after a reload.
+// localStorage. Only a bounded tail is cached; Postgres keeps history in
+// per-message rows, and ordinary saves send only explicit message deltas.
 // Sizes are in UTF-16 code units (what the ~5M-unit quota is measured in).
 const MAX_THREAD_CACHE_UNITS = 1_500_000;
 const CACHE_TAIL_MESSAGES = 60;
@@ -40,6 +41,89 @@ const CACHE_TAIL_MARKER = 'cacheTailOnly';
 // origin quota, so the first message of a new thread never lands on a
 // quota that is already full.
 const CHAT_CACHE_BUDGET_UNITS = 3_500_000;
+const SAVE_DEBOUNCE_MS = 20;
+const SAVE_RETRY_BASE_MS = 500;
+const SAVE_RETRY_MAX_MS = 30_000;
+const MAX_THREAD_OUTBOX_UNITS = 750_000;
+
+interface DurableThreadOutbox {
+  messageIds: string[];
+  removedMessageIds: string[];
+  messageVersions: Record<string, string>;
+  removalVersions: Record<string, string>;
+  /** Payloads are stored only for dirty rows not represented by the cached tail. */
+  messages: Record<string, Message>;
+}
+
+export interface RestoredThreadOutbox {
+  messageIds: string[];
+  removedMessageIds: string[];
+  messages: Message[];
+  /** Snapshot lets unresolved ids be dropped only if no newer write replaced them. */
+  messageVersions?: Record<string, string>;
+}
+
+interface PendingThreadSave {
+  state: ThreadState | null;
+  messages: Map<string, Message>;
+  messageVersions: Map<string, string>;
+  removedMessageIds: Map<string, string>;
+  acknowledgements: Array<() => void>;
+  retryAttempt: number;
+  timer?: ReturnType<typeof setTimeout>;
+  saving: boolean;
+  /** Settles when the in-flight chat-messages:save IPC returns. */
+  inFlight?: Promise<void>;
+  /** Set by remove(): the thread is deleted, so this save must never reach the DB. */
+  cancelled?: boolean;
+}
+
+/** Reports a durable-outbox payload the renderer could not keep across a relaunch. */
+export interface OutboxLossNotice {
+  /** Payloads refused because the outbox is at its cap; the live retry still holds them. */
+  payloadsRefused(threadId: ThreadId, messageIds: readonly string[]): void;
+  /** Ids dropped from the outbox with no payload left to replay; those edits are gone. */
+  idsDropped(threadId: ThreadId, messageIds: readonly string[], reason: 'overflow' | 'unresolved'): void;
+}
+
+/**
+ * Default notice: a console warning plus a visible chat status, once per thread
+ * per kind for this renderer, so a long DB outage never loses edits silently.
+ */
+export class ChatStatusOutboxLossNotice implements OutboxLossNotice {
+  static readonly REFUSED_STATUS = 'Some chat changes can\'t be saved offline right now. Keep this chat open until it reconnects so they aren\'t lost.';
+  private readonly announced = new Set<string>();
+
+  constructor(private readonly target: Pick<EventTarget, 'dispatchEvent'> | undefined = typeof window === 'undefined' ? undefined : window) {}
+
+  payloadsRefused(threadId: ThreadId, messageIds: readonly string[]): void {
+    if (!messageIds.length) return;
+    console.warn(`[LocalStoragePersister] outbox full for threadId=${ threadId }; ${ messageIds.length } payload(s) are kept only in memory until the database accepts them`);
+    this.announce(`refused:${ threadId }`, ChatStatusOutboxLossNotice.REFUSED_STATUS);
+  }
+
+  idsDropped(threadId: ThreadId, messageIds: readonly string[], reason: 'overflow' | 'unresolved'): void {
+    if (!messageIds.length) return;
+    console.warn(`[LocalStoragePersister] dropped ${ messageIds.length } unsaved outbox message(s) for threadId=${ threadId } (${ reason })`);
+    if (reason === 'overflow') {
+      // The live pending save still holds these; only relaunch durability is lost.
+      this.announce(`refused:${ threadId }`, ChatStatusOutboxLossNotice.REFUSED_STATUS);
+      return;
+    }
+    this.announce(`dropped:${ threadId }`, 'Some unsaved chat changes couldn\'t be recovered and were lost.');
+  }
+
+  private announce(key: string, detail: string): void {
+    if (this.announced.has(key)) return;
+    this.announced.add(key);
+    try { this.target?.dispatchEvent(new CustomEvent('chat:status', { detail })); } catch { /* No window outside the renderer. */ }
+  }
+}
+
+interface ThreadPageResult {
+  state: ThreadState | null;
+  page: ThreadHistoryPage;
+}
 
 /** True for a localStorage quota-exceeded failure (name or legacy code 22). */
 function isQuotaError(e: unknown): boolean {
@@ -56,81 +140,206 @@ function linkHistoryThreads(links: { id: string; threadId: string }[]): void {
 }
 
 export class LocalStoragePersister implements ThreadPersister {
+  private readonly pendingSaves = new Map<ThreadId, PendingThreadSave>();
+  private outboxVersion = 0;
+
   /** Chips read back from the cache or the DB are re-validated before the transcript sees them. */
-  constructor(private readonly chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator()) {
+  constructor(
+    private readonly chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+    private readonly lossNotice: OutboxLossNotice = new ChatStatusOutboxLossNotice(),
+  ) {
     try {
       this.gcOnce();
     } catch (e) { console.warn('[LocalStoragePersister] startup GC failed:', e); }
   }
 
   save(state: ThreadState): void {
-    // Compute the JSON-safe representation ONCE and reuse it for both sinks.
-    // JSON.stringify silently drops functions / Vue proxies / non-plain
-    // values; the IPC structured-clone algorithm THROWS on them instead
-    // ("An object could not be cloned"). Passing the raw reactive `state`
-    // over IPC failed whenever a message carried such a field — e.g. a
-    // channel message from another agent — even though the localStorage
-    // write below succeeded on the same data. Sending the parsed JSON-safe
-    // object makes the DB backup persist exactly what localStorage stores,
-    // so it can never choke on an un-cloneable field.
-    let json: string;
+    // Compatibility for legacy callers: upsert at most the cache tail. Omitted
+    // history is not interpreted as a delete operation.
+    const cacheState = this.boundCacheState(state);
+    this.saveDelta({
+      state: { ...cacheState, thread: { ...cacheState.thread, messages: [] } },
+      cacheState,
+      messages: cacheState.thread.messages,
+      removedMessageIds: [],
+    }, () => {});
+  }
 
-    try {
-      json = JSON.stringify(state);
-    } catch (e) {
-      console.error('[LocalStoragePersister] serialize failed:', e);
+  /** A fork creates a new thread, so every included row is new in that thread. */
+  saveForkSnapshot(state: ThreadState): void {
+    const cacheState = this.boundCacheState(state);
+    this.saveDelta({
+      state: { ...state, thread: { ...state.thread, messages: [] } },
+      cacheState,
+      messages: state.thread.messages,
+      removedMessageIds: [],
+    }, () => {});
+  }
 
-      return;
+  saveDelta(delta: ThreadSaveDelta, acknowledge: () => void): void {
+    const threadId = delta.state.thread.id;
+    const pending = this.pendingSaves.get(threadId) ?? {
+      state: null,
+      messages: new Map<string, Message>(),
+      messageVersions: new Map<string, string>(),
+      removedMessageIds: new Map<string, string>(),
+      acknowledgements: [],
+      retryAttempt: 0,
+      saving: false,
+    };
+    pending.state = delta.state;
+    const outbox = this.readOutboxRecord(threadId);
+    const messageIds = new Set(outbox.messageIds);
+    const removedIds = new Set(outbox.removedMessageIds);
+    const messageVersions = { ...outbox.messageVersions };
+    const removalVersions = { ...outbox.removalVersions };
+    const outboxMessages = { ...outbox.messages };
+    for (const message of delta.messages) {
+      const id = String(message.id);
+      const version = this.nextOutboxVersion();
+      pending.messages.set(id, message);
+      pending.messageVersions.set(id, version);
+      pending.removedMessageIds.delete(id);
+      messageIds.add(id);
+      removedIds.delete(id);
+      messageVersions[id] = version;
+      delete removalVersions[id];
+      // Reconcile this payload with the actual cache after its synchronous write.
+      outboxMessages[id] = message;
     }
+    for (const id of delta.removedMessageIds) {
+      const key = String(id);
+      const version = this.nextOutboxVersion();
+      pending.messages.delete(key);
+      pending.messageVersions.delete(key);
+      pending.removedMessageIds.set(key, version);
+      messageIds.delete(key);
+      removedIds.add(key);
+      delete messageVersions[key];
+      delete outboxMessages[key];
+      removalVersions[key] = version;
+    }
+    pending.acknowledgements.push(acknowledge);
+    this.pendingSaves.set(threadId, pending);
 
-    // Durable sink FIRST, in its own try block. These three writes used to
-    // share one try{} in cache→index→DB order, so a full quota threw on the
-    // index write and silently skipped the DB save — the message then existed
-    // nowhere after a reload (the "blank thread on first message" bug).
-    try {
-      ipcRenderer.invoke('chat-messages:save', state.thread.id, JSON.parse(json))
-        .catch(err => console.error('[LocalStoragePersister] DB backup save failed:', err));
-    } catch (e) { console.error('[LocalStoragePersister] DB backup dispatch failed:', e); }
-
-    // Its settings are placeholders until the stored ones are read: never cache it as the
-    // thread, or the next open would skip the database restore and show the placeholders.
-    if (state.settingsPatch) return;
-
-    // Cache copy — capped for oversized threads (full history lives in the DB).
-    try {
-      let cacheJson = json;
-
-      if (json.length > MAX_THREAD_CACHE_UNITS && Array.isArray(state.thread?.messages)) {
-        cacheJson = JSON.stringify({
-          ...state,
-          [CACHE_TAIL_MARKER]: true,
-          thread: { ...state.thread, messages: state.thread.messages.slice(-CACHE_TAIL_MESSAGES) },
-        });
-        console.warn(`[LocalStoragePersister] thread ${ state.thread.id } cache capped to last ${ CACHE_TAIL_MESSAGES } messages (${ json.length } units > ${ MAX_THREAD_CACHE_UNITS })`);
+    // Settings placeholders are not a restorable cache entry.
+    if (!delta.cacheState.settingsPatch) {
+      try {
+        this.writeCappedCache(delta.cacheState);
+        this.touchIndex(threadId);
+      } catch {
+        // The durable delta must still be sent if the browser cache is unavailable.
+        console.warn(`[LocalStoragePersister] cache write failed for threadId=${ threadId }; relying on DB`);
       }
-      this.setItemWithEviction(KEY(state.thread.id), cacheJson, state.thread.id);
-    } catch (e) { console.error('[LocalStoragePersister] cache write failed:', e); }
-
-    // Keep the index most-recently-SAVED first. Eviction drops the tail, so it
-    // must be least-recently-used. It used to be first-save order, which made
-    // the longest-lived chats (the tabs open every day) the first evicted.
-    try {
-      const index = this.readIndex();
-
-      if (index[0] !== state.thread.id) {
-        localStorage.setItem(INDEX_KEY, JSON.stringify([state.thread.id, ...index.filter(id => id !== state.thread.id)]));
+    }
+    if (!delta.cacheState.settingsPatch) {
+      const cachedMessages = this.readCachedMessages(threadId);
+      for (const id of messageIds) {
+        const pendingMessage = pending.messages.get(id);
+        const cachedMessage = cachedMessages.get(id);
+        if (pendingMessage) {
+          if (cachedMessage && this.sameMessagePayload(cachedMessage, pendingMessage)) delete outboxMessages[id];
+          else outboxMessages[id] = pendingMessage;
+        }
       }
-    } catch (e) { console.warn('[LocalStoragePersister] index update failed:', e); }
+    } else {
+      // A settings patch marks the cache entry as a restore placeholder, so
+      // it cannot be relied on to carry even a row that would normally be in
+      // the tail.
+      for (const id of messageIds) {
+        const pendingMessage = pending.messages.get(id);
+        if (pendingMessage) outboxMessages[id] = pendingMessage;
+      }
+    }
+    // The write-ahead record is synchronous: a renderer teardown after this
+    // call can still replay edits to rows outside the bounded cache tail and
+    // explicit removals. Cache first, then record the delta before dispatch.
+    this.writeOutboxRecord(threadId, {
+      messageIds: [...messageIds],
+      removedMessageIds: [...removedIds],
+      messageVersions,
+      removalVersions,
+      messages: outboxMessages,
+    });
+    this.scheduleSave(threadId, SAVE_DEBOUNCE_MS);
+  }
+
+  /** Read the durable unacknowledged ids/removals after history restoration settles. */
+  readOutbox(id: ThreadId): RestoredThreadOutbox {
+    const outbox = this.readOutboxRecord(id);
+    const savedMessages = new Map(Object.entries(outbox.messages));
+    // Include payloads still present in the cached tail. The canonical page
+    // merge may omit old cached rows when its byte budget is smaller than 60.
+    const cached = this.readCachedMessages(id);
+    const wanted = new Set(outbox.messageIds);
+    for (const [key, message] of cached) if (wanted.has(key) && !savedMessages.has(key)) savedMessages.set(key, message);
+    return {
+      messageIds: outbox.messageIds,
+      removedMessageIds: outbox.removedMessageIds,
+      messages: [...savedMessages.values()],
+      messageVersions: { ...outbox.messageVersions },
+    };
+  }
+
+  /** Drop unreplayable message ids without deleting a newer outbox version. */
+  dropUnresolvedOutboxMessages(
+    id: ThreadId,
+    unresolvedIds: readonly string[],
+    expectedVersions: Readonly<Record<string, string | undefined>>,
+  ): void {
+    if (!unresolvedIds.length) return;
+    const current = this.readOutboxRecord(id);
+    const messageIds = new Set(current.messageIds);
+    const removedMessageIds = new Set(current.removedMessageIds);
+    const messageVersions = { ...current.messageVersions };
+    const removalVersions = { ...current.removalVersions };
+    const messages = { ...current.messages };
+    const droppedIds: string[] = [];
+    for (const messageId of new Set(unresolvedIds.map(String))) {
+      if (!messageIds.has(messageId)) continue;
+      const expectedVersion = expectedVersions[messageId] ?? null;
+      const currentVersion = current.messageVersions[messageId] ?? null;
+      if (currentVersion !== expectedVersion) continue;
+      messageIds.delete(messageId);
+      delete messageVersions[messageId];
+      delete messages[messageId];
+      droppedIds.push(messageId);
+    }
+    if (!droppedIds.length) return;
+    if (messageIds.size === 0 && removedMessageIds.size === 0) {
+      try { localStorage.removeItem(OUTBOX_KEY(id)); } catch { /* Storage is best-effort. */ }
+    } else {
+      this.writeOutboxRecord(id, {
+        messageIds: [...messageIds],
+        removedMessageIds: [...removedMessageIds],
+        messageVersions,
+        removalVersions,
+        messages,
+      });
+    }
+    this.lossNotice.idsDropped(id, droppedIds, 'unresolved');
+  }
+
+  flushThread(id: ThreadId): void {
+    const pending = this.pendingSaves.get(id);
+    if (!pending) return;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = undefined;
+    void this.sendPendingSave(id, pending);
   }
 
 
   load(id: ThreadId): ThreadState | null {
     try {
+      const startedAt = Date.now();
       const raw = localStorage.getItem(KEY(id));
-      if (raw) return this.chips.threadState(JSON.parse(raw) as ThreadState);
+      if (raw) {
+        const state = this.boundCacheState(this.chips.threadState(JSON.parse(raw) as ThreadState));
+        console.info(`[LocalStoragePersister] open threadId=${ id } messages=${ state.thread.messages.length } bytes≈${ raw.length * 2 } ms=${ Date.now() - startedAt } source=cache`);
+        return state;
+      }
 
-      // localStorage miss — try to load from database (sync version unavailable)
-      // The async fallback is handled in ChatPage.vue's onActivate()
+      // localStorage miss — ThreadDbRestore handles the paged DB fallback.
       return null;
     } catch { return null; }
   }
@@ -142,15 +351,17 @@ export class LocalStoragePersister implements ThreadPersister {
       || state.thread?.messages?.length === CACHE_TAIL_MESSAGES;
   }
 
-  /**
-   * Async load with database fallback (called when localStorage misses).
-   * Returns the state from database or null if not found.
-   */
-  async loadAsync(id: ThreadId, opts: { preferDatabase?: boolean } = {}): Promise<ThreadState | null> {
+  /** Return the newest DB page, or the bounded cache tail, with its opaque older-page cursor. */
+  async loadPageAsync(id: ThreadId, opts: { preferDatabase?: boolean } = {}): Promise<ThreadPageResult | null> {
     try {
-      // Try localStorage first, unless the caller needs the full DB thread behind a tail-only cache.
+      const startedAt = Date.now();
+      // Try localStorage first, unless the caller needs the current DB head behind a cached tail.
       const raw = opts.preferDatabase ? null : localStorage.getItem(KEY(id));
-      if (raw) return this.chips.threadState(JSON.parse(raw) as ThreadState);
+      if (raw) {
+        const state = this.boundCacheState(this.chips.threadState(JSON.parse(raw) as ThreadState));
+        console.info(`[LocalStoragePersister] open threadId=${ id } messages=${ state.thread.messages.length } bytes≈${ raw.length * 2 } ms=${ Date.now() - startedAt } source=cache`);
+        return { state, page: { hasMore: this.isTailOnlyCache(state), cursor: null } };
+      }
 
       // localStorage miss — load from database. An IPC/DB failure is NOT
       // "not found": throw so callers keep their tab→thread pointer instead
@@ -158,23 +369,183 @@ export class LocalStoragePersister implements ThreadPersister {
       const result = await ipcRenderer.invoke('chat-messages:load', id);
       if (!result?.success) throw new Error(result?.error || 'chat-messages:load failed');
       if (result.data) {
-        // The capped cache copy stays as it is; never write a full oversized thread into it.
         const loaded = this.chips.threadState(result.data as ThreadState);
-        if (opts.preferDatabase) return loaded;
+        const page: ThreadHistoryPage = {
+          hasMore: result.page?.hasMore === true,
+          cursor: typeof result.page?.cursor === 'string' ? result.page.cursor : null,
+        };
+        if (page.hasMore) loaded.partialHistory = true;
+        else delete loaded.partialHistory;
+        const bytes = typeof result.approxBytes === 'number' ? result.approxBytes : 0;
+        console.info(`[LocalStoragePersister] open threadId=${ id } messages=${ loaded.thread.messages.length } bytes≈${ bytes } ms=${ Date.now() - startedAt }`);
         // Restore to localStorage for next time
-        try {
-          localStorage.setItem(KEY(id), JSON.stringify(loaded));
-        } catch (e) {
-          // localStorage might be full, but we still have DB data
-          console.warn('[LocalStoragePersister] Could not restore to localStorage:', e);
+        if (!opts.preferDatabase) {
+          try { this.writeCappedCache(loaded); this.touchIndex(id); }
+          catch (e) { console.warn('[LocalStoragePersister] Could not restore to localStorage:', e); }
         }
-        return loaded;
+        return { state: loaded, page };
       }
       return null;
     } catch (err) {
       console.error('[LocalStoragePersister] Async load failed:', err);
       throw err;
     }
+  }
+
+  /** Backward-compatible state-only loader; database reads are still page-bounded. */
+  async loadAsync(id: ThreadId, opts: { preferDatabase?: boolean } = {}): Promise<ThreadState | null> {
+    return (await this.loadPageAsync(id, opts))?.state ?? null;
+  }
+
+  private scheduleSave(threadId: ThreadId, delayMs: number): void {
+    const pending = this.pendingSaves.get(threadId);
+    if (!pending || pending.cancelled) return;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = setTimeout(() => {
+      pending.timer = undefined;
+      void this.sendPendingSave(threadId, pending);
+    }, delayMs);
+  }
+
+  private sendPendingSave(threadId: ThreadId, pending: PendingThreadSave): Promise<void> {
+    if (pending.cancelled || pending.saving || this.pendingSaves.get(threadId) !== pending || !pending.state) return Promise.resolve();
+    pending.saving = true;
+    const inFlight = this.dispatchPendingSave(threadId, pending);
+    pending.inFlight = inFlight;
+    return inFlight;
+  }
+
+  private async dispatchPendingSave(threadId: ThreadId, pending: PendingThreadSave): Promise<void> {
+    const sentState = pending.state;
+    const sentMessages = new Map(pending.messages);
+    const sentMessageVersions = new Map(pending.messageVersions);
+    const sentRemovals = new Map(pending.removedMessageIds);
+    const sentAcknowledgements = [...pending.acknowledgements];
+    try {
+      const unmeasured = {
+        state: sentState,
+        messages: [...sentMessages.values()],
+        removedMessageIds: [...sentRemovals.keys()],
+      };
+      // This JSON-safe copy is bounded by changed ids and metadata, never by transcript length.
+      const deltaJson = JSON.stringify(unmeasured);
+      if (deltaJson === undefined) throw new Error('Chat delta is not serializable');
+      const approxBytes = deltaJson.length * 2;
+      const delta = { ...(JSON.parse(deltaJson) as typeof unmeasured), approxBytes };
+      console.info(`[LocalStoragePersister] save threadId=${ threadId } messages=${ sentMessages.size } bytes≈${ approxBytes }`);
+      const result = await ipcRenderer.invoke('chat-messages:save', threadId, delta);
+      if (!result?.success) throw new Error(result?.error || 'chat-messages:save failed');
+
+      this.acknowledgeOutbox(threadId, sentMessageVersions, sentRemovals);
+
+      for (const [id, message] of sentMessages) {
+        if (pending.messages.get(id) === message && pending.messageVersions.get(id) === sentMessageVersions.get(id)) {
+          pending.messages.delete(id);
+          pending.messageVersions.delete(id);
+        }
+      }
+      for (const [id, version] of sentRemovals) {
+        if (pending.removedMessageIds.get(id) === version) pending.removedMessageIds.delete(id);
+      }
+      if (pending.state === sentState) pending.state = null;
+      pending.retryAttempt = 0;
+      pending.acknowledgements = pending.acknowledgements.filter(callback => !sentAcknowledgements.includes(callback));
+      for (const acknowledge of sentAcknowledgements) acknowledge();
+    } catch (error) {
+      if (pending.cancelled) return;
+      pending.retryAttempt++;
+      const delay = Math.min(SAVE_RETRY_MAX_MS, SAVE_RETRY_BASE_MS * (2 ** Math.min(6, pending.retryAttempt - 1)));
+      console.warn(`[LocalStoragePersister] delta save unavailable for threadId=${ threadId }; retry in ${ delay }ms`);
+      this.scheduleSave(threadId, delay);
+    } finally {
+      pending.saving = false;
+      pending.inFlight = undefined;
+      if (pending.cancelled) {
+        if (pending.timer) clearTimeout(pending.timer);
+        pending.timer = undefined;
+        return;
+      }
+      const hasPendingDelta = pending.state !== null || pending.messages.size > 0 || pending.removedMessageIds.size > 0;
+      if (!hasPendingDelta && pending.acknowledgements.length === 0) {
+        if (pending.timer) clearTimeout(pending.timer);
+        this.pendingSaves.delete(threadId);
+      } else if (!pending.timer) {
+        this.scheduleSave(threadId, SAVE_DEBOUNCE_MS);
+      }
+    }
+  }
+
+  private boundCacheState(state: ThreadState): ThreadState {
+    const messages = Array.isArray(state.thread?.messages) ? state.thread.messages : [];
+    // Keep the full 60-row persistence tail. MessageWindow's renderer window
+    // is intentionally 50 turns, but applying it here silently dropped ten
+    // cache rows before the next transcript ever rendered.
+    const windowed = messages.slice(-CACHE_TAIL_MESSAGES);
+    const metadata = { ...state, thread: { ...state.thread, messages: [] } };
+    const budget = Math.max(0, MAX_THREAD_CACHE_UNITS - JSON.stringify(metadata).length - 4);
+    const bounded: typeof windowed = [];
+    let units = 0;
+    for (let i = windowed.length - 1; i >= 0; i--) {
+      const messageUnits = JSON.stringify(windowed[i]).length;
+      const nextUnits = messageUnits + (bounded.length > 0 ? 1 : 0);
+      if (units + nextUnits > budget) break;
+      bounded.unshift(windowed[i]);
+      units += nextUnits;
+    }
+    const partial = state.partialHistory === true || bounded.length < messages.length;
+    return {
+      ...state,
+      ...(partial ? { partialHistory: true } : {}),
+      thread: { ...state.thread, messages: bounded },
+    };
+  }
+
+  /** Cap the in-memory tail before the only complete cache serialization. */
+  private writeCappedCache(input: ThreadState): void {
+    const state = this.boundCacheState(input);
+    const originalMessages = state.thread.messages;
+    const metadata = { ...state, thread: { ...state.thread, messages: [] } };
+    const metadataUnits = JSON.stringify(metadata).length;
+    const budget = Math.max(0, MAX_THREAD_CACHE_UNITS - metadataUnits - 4);
+    const tail: unknown[] = [];
+    let units = 0;
+    for (let i = originalMessages.length - 1; i >= 0; i--) {
+      const message = originalMessages[i];
+      const messageUnits = JSON.stringify(message).length;
+      if (tail.length > 0 && units + messageUnits > budget) break;
+      tail.unshift(message);
+      units += messageUnits + (tail.length > 1 ? 1 : 0);
+    }
+    const partial = state.partialHistory === true || tail.length < originalMessages.length;
+    let cacheJson = JSON.stringify({
+      ...metadata,
+      ...(partial ? { [CACHE_TAIL_MARKER]: true, partialHistory: true } : {}),
+      thread: { ...metadata.thread, messages: tail },
+    });
+    while (cacheJson.length > MAX_THREAD_CACHE_UNITS && tail.length > 1) {
+      tail.shift();
+      cacheJson = JSON.stringify({
+        ...metadata,
+        [CACHE_TAIL_MARKER]: true,
+        partialHistory: true,
+        thread: { ...metadata.thread, messages: tail },
+      });
+    }
+    if (cacheJson.length > MAX_THREAD_CACHE_UNITS) {
+      console.warn(`[LocalStoragePersister] threadId=${ state.thread.id } newest message exceeds cache cap; relying on DB`);
+      return;
+    }
+    this.setItemWithEviction(KEY(state.thread.id), cacheJson, state.thread.id);
+    if (partial && state.partialHistory !== true) {
+      console.info(`[LocalStoragePersister] threadId=${ state.thread.id } cache capped to ${ tail.length } messages`);
+    }
+  }
+
+  private touchIndex(threadId: ThreadId): void {
+    try {
+      const index = this.readIndex();
+      if (index[0] !== threadId) localStorage.setItem(INDEX_KEY, JSON.stringify([threadId, ...index.filter(id => id !== threadId)]));
+    } catch (error) { console.warn('[LocalStoragePersister] index update failed:', error); }
   }
 
   list(): ThreadState[] {
@@ -188,16 +559,41 @@ export class LocalStoragePersister implements ThreadPersister {
     return out;
   }
 
+  /** True when this renderer has written the thread's cache before (it was a real transcript, not a blank pointer). */
+  isKnownThread(id: ThreadId): boolean {
+    return this.readIndex().includes(id);
+  }
+
   remove(id: ThreadId): void {
+    // A debounced or retrying delta would otherwise recreate the deleted
+    // conversation's header when the DB comes back. Cancel it first, and let
+    // an already-dispatched save settle before the delete so the delete wins.
+    const inFlight = this.cancelPendingSave(id);
     try {
       localStorage.removeItem(KEY(id));
+      localStorage.removeItem(OUTBOX_KEY(id));
       const index = this.readIndex().filter(x => x !== id);
       localStorage.setItem(INDEX_KEY, JSON.stringify(index));
-
-      // Also delete from database (fire-and-forget)
-      ipcRenderer.invoke('chat-messages:delete', id)
-        .catch(err => console.error('[LocalStoragePersister] DB delete failed:', err));
     } catch {}
+
+    // Also delete from database (fire-and-forget)
+    const deleteFromDatabase = (): Promise<unknown> => ipcRenderer.invoke('chat-messages:delete', id);
+    try {
+      void (inFlight ? inFlight.then(deleteFromDatabase) : deleteFromDatabase())
+        .catch(err => console.error('[LocalStoragePersister] DB delete failed:', err));
+    } catch { /* IPC unavailable outside Electron */ }
+  }
+
+  /** Stop the thread's debounce/retry timer and forget its queued delta; returns any in-flight save. */
+  private cancelPendingSave(id: ThreadId): Promise<void> | null {
+    const pending = this.pendingSaves.get(id);
+    if (!pending) return null;
+    pending.cancelled = true;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = undefined;
+    pending.acknowledgements = [];
+    this.pendingSaves.delete(id);
+    return pending.inFlight ? pending.inFlight.catch(() => undefined) : null;
   }
 
   /** Remember which thread was last active in a given tab. Also records the
@@ -262,14 +658,20 @@ export class LocalStoragePersister implements ThreadPersister {
 
     // Evict least-recently-saved threads (tail first) until the write succeeds or we run out.
     const index = this.readIndex().filter(id => id !== keepId);
+    const evictedIds: ThreadId[] = [];
     for (let i = index.length - 1; i >= 0; i--) {
       const evictId = index[i];
+      // A cache tail can contain the payload for an outbox id, so it is not
+      // safe to evict while that thread still has unacknowledged deltas.
+      if (localStorage.getItem(OUTBOX_KEY(evictId))) continue;
       localStorage.removeItem(KEY(evictId));
+      evictedIds.push(evictId);
       try {
         localStorage.setItem(key, value);
         console.warn(`[LocalStoragePersister] localStorage full — evicted ${ index.length - i } old thread(s) to make room`);
         // Drop the evicted ids from the persisted index so they aren't chased on load.
-        const survivors = this.readIndex().filter(id => id === keepId || index.slice(0, i).includes(id));
+        const evicted = new Set(evictedIds);
+        const survivors = this.readIndex().filter(id => !evicted.has(id));
         try { localStorage.setItem(INDEX_KEY, JSON.stringify(survivors)); } catch { /* index write best-effort */ }
         return;
       } catch (e) {
@@ -287,6 +689,139 @@ export class LocalStoragePersister implements ThreadPersister {
       const raw = localStorage.getItem(INDEX_KEY);
       return raw ? JSON.parse(raw) as ThreadId[] : [];
     } catch { return []; }
+  }
+
+  private readOutboxRecord(id: ThreadId): DurableThreadOutbox {
+    const empty: DurableThreadOutbox = { messageIds: [], removedMessageIds: [], messageVersions: {}, removalVersions: {}, messages: {} };
+    try {
+      const raw = localStorage.getItem(OUTBOX_KEY(id));
+      if (!raw) return empty;
+      const parsed = JSON.parse(raw) as Partial<DurableThreadOutbox>;
+      const messageIds = Array.isArray(parsed.messageIds) ? parsed.messageIds.filter((value): value is string => typeof value === 'string') : [];
+      const removedMessageIds = Array.isArray(parsed.removedMessageIds) ? parsed.removedMessageIds.filter((value): value is string => typeof value === 'string') : [];
+      const messageVersions = this.validVersions(parsed.messageVersions);
+      const removalVersions = this.validVersions(parsed.removalVersions);
+      const messages = parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {};
+      return { messageIds, removedMessageIds, messageVersions, removalVersions, messages: messages as Record<string, Message> };
+    } catch { return empty; }
+  }
+
+  private readCachedMessages(id: ThreadId): Map<string, Message> {
+    try {
+      const raw = localStorage.getItem(KEY(id));
+      if (!raw) return new Map();
+      const cached = JSON.parse(raw) as ThreadState;
+      return new Map((cached.thread?.messages ?? []).map(message => [String(message.id), message]));
+    } catch { return new Map(); }
+  }
+
+  private nextOutboxVersion(): string {
+    const sequence = (++this.outboxVersion).toString(36);
+    const random = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+    return `${ Date.now().toString(36) }-${ sequence }-${ random }`;
+  }
+
+  private sameMessagePayload(left: Message, right: Message): boolean {
+    try { return JSON.stringify(left) === JSON.stringify(right); }
+    catch { return left === right; }
+  }
+
+  private validVersions(input: unknown): Record<string, string> {
+    if (!input || typeof input !== 'object') return {};
+    return Object.fromEntries(Object.entries(input).filter((entry): entry is [string, string] =>
+      typeof entry[1] === 'string' && entry[1].length > 0,
+    ));
+  }
+
+  private writeOutboxRecord(id: ThreadId, outbox: DurableThreadOutbox): void {
+    try {
+      const messageIds = [...new Set(outbox.messageIds)];
+      const removedMessageIds = [...new Set(outbox.removedMessageIds)];
+      const messageVersions = { ...outbox.messageVersions };
+      const removalVersions = { ...outbox.removalVersions };
+      const messages = { ...outbox.messages };
+      const serialize = (): string => JSON.stringify({ messageIds, removedMessageIds, messageVersions, removalVersions, messages });
+      let serialized = serialize();
+      // Every payload here is a row the cached tail does not carry, so it is the
+      // only local copy. Past the cap, refuse the NEWEST payloads (ids are kept in
+      // first-touched order) and keep the oldest unacked ones durable. A refused
+      // payload still lives in the in-memory pending save and its live retry.
+      const refusedIds: string[] = [];
+      if (serialized.length > MAX_THREAD_OUTBOX_UNITS) {
+        const accepted = new Set(Object.keys(this.readOutboxRecord(id).messages));
+        // New payloads go first, then replacements of already-durable rows.
+        const candidates = [
+          ...messageIds.filter(messageId => messages[messageId] && !accepted.has(messageId)).reverse(),
+          ...messageIds.filter(messageId => messages[messageId] && accepted.has(messageId)).reverse(),
+        ];
+        while (serialized.length > MAX_THREAD_OUTBOX_UNITS && candidates.length > 0) {
+          const refused = candidates.shift()!;
+          delete messages[refused];
+          refusedIds.push(refused);
+          serialized = serialize();
+        }
+      }
+      if (refusedIds.length) this.lossNotice.payloadsRefused(id, refusedIds);
+      // A pathological number of pending ids can also exceed the origin quota.
+      // Retain the oldest unacked ids and make the loss of newer overflow loud.
+      const droppedIds: string[] = [];
+      while (serialized.length > MAX_THREAD_OUTBOX_UNITS && messageIds.length > 0) {
+        const dropped = messageIds.pop()!;
+        delete messageVersions[dropped];
+        delete messages[dropped];
+        droppedIds.push(dropped);
+        serialized = serialize();
+      }
+      while (serialized.length > MAX_THREAD_OUTBOX_UNITS && removedMessageIds.length > 0) {
+        const dropped = removedMessageIds.pop()!;
+        delete removalVersions[dropped];
+        droppedIds.push(dropped);
+        serialized = serialize();
+      }
+      if (droppedIds.length) this.lossNotice.idsDropped(id, droppedIds, 'overflow');
+      if (serialized.length > MAX_THREAD_OUTBOX_UNITS) {
+        console.warn(`[LocalStoragePersister] outbox exceeds cap for threadId=${ id }; durable replay is incomplete`);
+        return;
+      }
+      this.setItemWithEviction(OUTBOX_KEY(id), serialized, id);
+    } catch (error) {
+      console.warn(`[LocalStoragePersister] outbox write failed for threadId=${ id }; relying on live retry`, error);
+    }
+  }
+
+  private acknowledgeOutbox(
+    id: ThreadId,
+    messages: ReadonlyMap<string, string>,
+    removals: ReadonlyMap<string, string>,
+  ): void {
+    const current = this.readOutboxRecord(id);
+    const messageIds = new Set(current.messageIds);
+    const removedMessageIds = new Set(current.removedMessageIds);
+    const messageVersions = { ...current.messageVersions };
+    const removalVersions = { ...current.removalVersions };
+    const outboxMessages = { ...current.messages };
+    for (const [messageId, sentVersion] of messages) {
+      if (messageVersions[messageId] !== sentVersion) continue;
+      messageIds.delete(messageId);
+      delete messageVersions[messageId];
+      delete outboxMessages[messageId];
+    }
+    for (const [messageId, sentVersion] of removals) {
+      if (removalVersions[messageId] !== sentVersion) continue;
+      removedMessageIds.delete(messageId);
+      delete removalVersions[messageId];
+    }
+    if (messageIds.size === 0 && removedMessageIds.size === 0) {
+      try { localStorage.removeItem(OUTBOX_KEY(id)); } catch {}
+      return;
+    }
+    this.writeOutboxRecord(id, {
+      messageIds: [...messageIds],
+      removedMessageIds: [...removedMessageIds],
+      messageVersions,
+      removalVersions,
+      messages: outboxMessages,
+    });
   }
 
   /**
@@ -332,9 +867,12 @@ export class LocalStoragePersister implements ThreadPersister {
       const survivors = [...index];
 
       // Least-recently-saved threads live at the index tail; keep at least one.
-      while (total > CHAT_CACHE_BUDGET_UNITS && survivors.length > 1) {
-        const evict = survivors.pop() as ThreadId;
-
+      for (const evict of [...index].reverse()) {
+        if (total <= CHAT_CACHE_BUDGET_UNITS || survivors.length <= 1) break;
+        if (localStorage.getItem(OUTBOX_KEY(evict))) continue;
+        const position = survivors.indexOf(evict);
+        if (position < 0) continue;
+        survivors.splice(position, 1);
         total -= sizes.get(evict) ?? 0;
         localStorage.removeItem(KEY(evict));
         evicted++;

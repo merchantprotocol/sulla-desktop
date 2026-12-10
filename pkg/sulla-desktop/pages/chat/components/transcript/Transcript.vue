@@ -148,6 +148,7 @@ import { DetailedTraceProjection } from './DetailedTraceProjection';
 import { DetailedTimelineProjection, DetailedTimelineSegmenter, type DetailedTimelineItem } from './DetailedTimelineProjection';
 import { TranscriptWindowingController } from './TranscriptWindowingController';
 import { TRANSCRIPT_SCROLL_MEMORY_KEY, TranscriptScrollMemory } from './TranscriptScrollMemory';
+import { TranscriptScrollReleaseSaver } from './TranscriptScrollReleaseSaver';
 import ScrollPill from './ScrollPill.vue';
 import TimeMarker from './TimeMarker.vue';
 import TurnWaiting from './TurnWaiting.vue';
@@ -187,6 +188,13 @@ const scroller = ref<HTMLElement | null>(null);
 const dialogue = ref<HTMLElement | null>(null);
 const inheritedScrollMemory = inject<TranscriptScrollMemory | undefined>(TRANSCRIPT_SCROLL_MEMORY_KEY, undefined);
 const scrollMemory = inheritedScrollMemory ?? new TranscriptScrollMemory(typeof window === 'undefined' ? undefined : window.localStorage);
+// A released hidden tab closes its webContents without unmounting Vue; save the anchor first.
+const scrollReleaseSaver = new TranscriptScrollReleaseSaver(
+  () => saveScrollPosition(controller.thread.value.id),
+  typeof window === 'undefined' ? undefined : window,
+  typeof document === 'undefined' ? undefined : document,
+  ipcRenderer as any,
+);
 const reporting = new TranscriptReporting();
 const decisions = ChatDecisions.useChatDecisions();
 const approvalProjector = new ApprovalTranscriptProjector();
@@ -263,6 +271,9 @@ async function onJump(event: Event): Promise<void> {
 }
 let loadingOlder = false;
 let historyExhausted = false;
+watch(() => controller.hasMoreOlder, hasMore => {
+  if (hasMore) historyExhausted = false;
+}, { flush: 'sync' });
 let pageEpoch = 0;
 let restoreGeneration = 0;
 watch(() => controller.thread.value.id, (_, previousThreadId) => {
@@ -284,21 +295,17 @@ async function loadOlderOnScroll(): Promise<void> {
   if (!oldest) return;
   const threadId = controller.thread.value.id;
   const epoch = pageEpoch;
+  if (!controller.hasMoreOlder) { historyExhausted = true; return; }
   loadingOlder = true;
   try {
-    const count = await ipcRenderer.invoke('chat-messages:message-count', threadId);
-    if (epoch !== pageEpoch) return;
-    if (!count.success || count.count <= messages.length) { historyExhausted = true; return; }
-    const page = await ipcRenderer.invoke('chat-messages:load-before', { threadId, beforeMessageId: oldest.id, limit: 50 });
-    if (epoch !== pageEpoch || !page.success) return;
     const anchor = activeWindowing().captureAnchor(el);
     const prevHeight = el.scrollHeight;
     const prevTop = el.scrollTop;
-    const older = page.data ?? [];
-    const previousCount = controller.messages.value.length;
-    controller.prependOlder(older);
-    if (controller.messages.value.length === previousCount) { historyExhausted = true; return; }
-    if (older.length < 50 || older.length === 0) historyExhausted = true;
+    // Controller-owned keyset paging: the cursor lives in ChatController, never here.
+    const added = await controller.loadOlder(50);
+    if (epoch !== pageEpoch || controller.thread.value.id !== threadId) return;
+    if (!controller.hasMoreOlder) historyExhausted = true;
+    if (!added) return;
     await nextTick();
     if (epoch !== pageEpoch) return;
     refreshWindowing();
@@ -312,14 +319,23 @@ onMounted(async () => {
   scroller.value?.addEventListener('touchstart', cancelPendingRestore, { passive: true });
   scroller.value?.addEventListener('pointerdown', cancelPendingRestore, { passive: true });
   scroller.value?.addEventListener('keydown', cancelPendingRestore, { passive: true });
+  scrollReleaseSaver.attach();
   await nextTick();
   refreshWindowing();
   await restoreSavedScrollPosition(controller.thread.value.id);
 });
-onActivated(() => { void restoreSavedScrollPosition(controller.thread.value.id); });
-onDeactivated(() => saveScrollPosition(controller.thread.value.id));
+onActivated(() => {
+  scrollReleaseSaver.attach();
+  void restoreSavedScrollPosition(controller.thread.value.id);
+});
+onDeactivated(() => {
+  saveScrollPosition(controller.thread.value.id);
+  // A kept-alive, detached transcript has no live layout to capture on a later release.
+  scrollReleaseSaver.detach();
+});
 onBeforeUnmount(() => {
   saveScrollPosition(controller.thread.value.id);
+  scrollReleaseSaver.detach();
   pageEpoch++;
   restoreGeneration++;
   window.removeEventListener('chat:jump-to-message', onJump);
@@ -498,24 +514,36 @@ async function restoreVisibleAnchor(anchor: { anchorMessageId: string; offset: n
 }
 
 async function loadPagesUntilAnchor(threadId: string, anchorMessageId: string, generation: number): Promise<void> {
-  const count = await ipcRenderer.invoke('chat-messages:message-count', threadId);
-  if (!count.success) return;
+  const maxPages = 4;
+  const maxRows = 200;
+  let pagesLoaded = 0;
+  let rowsLoaded = 0;
   while (generation === restoreGeneration && controller.thread.value.id === threadId &&
     activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
-    const messages = controller.messages.value;
-    if (messages.some(message => String(message.id) === anchorMessageId) || messages.length >= count.count) return;
-    const oldest = messages[0];
-    if (!oldest) return;
-    const page = await ipcRenderer.invoke('chat-messages:load-before', { threadId, beforeMessageId: oldest.id, limit: 50 });
-    if (generation !== restoreGeneration || controller.thread.value.id !== threadId || !page.success) return;
-    const older = page.data ?? [];
-    if (!older.length) return;
-    const previousCount = messages.length;
-    controller.prependOlder(older);
-    if (controller.messages.value.length === previousCount) return;
-    if (older.length < 50) historyExhausted = true;
+    if (controller.messages.value.some(message => String(message.id) === anchorMessageId)) {
+      scrollMemory.forget(threadId);
+      scrollToBottom();
+      return;
+    }
+    if (!controller.hasMoreOlder) {
+      historyExhausted = true;
+      scrollMemory.forget(threadId);
+      scrollToBottom();
+      return;
+    }
+    if (pagesLoaded >= maxPages || rowsLoaded >= maxRows) break;
+    const added = await controller.loadOlder(Math.min(50, maxRows - rowsLoaded));
+    pagesLoaded++;
+    if (generation !== restoreGeneration || controller.thread.value.id !== threadId) return;
+    rowsLoaded += added;
+    if (!controller.hasMoreOlder) historyExhausted = true;
     await nextTick();
     refreshWindowing();
+  }
+  if (generation === restoreGeneration && controller.thread.value.id === threadId &&
+    activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
+    scrollMemory.forget(threadId);
+    scrollToBottom();
   }
 }
 
