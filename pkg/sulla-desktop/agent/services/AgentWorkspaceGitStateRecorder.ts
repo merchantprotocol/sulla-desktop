@@ -54,6 +54,8 @@ export interface AgentWorkspaceGitStateReceipt {
   containerName: string;
   jobId:         string | null;
   taskIndex:     number | null;
+  /** `conversation` for tab/chat-owned workspaces; the pruner never deletes those. */
+  persistenceKind: AgentPersistenceKind | null;
   repos:         AgentWorkspaceGitRepoState[];
   error:         string | null;
 }
@@ -93,20 +95,22 @@ export interface AgentWorkspaceGitStateTarget {
   workspaceRoot:  string;
   jobId:          string | null;
   taskIndex:      number | null;
+  persistenceKind: AgentPersistenceKind | null;
 }
 
 /**
- * Shell run inside the container. It lists git repos under `$1` (depth <= 3,
- * skipping node_modules) and prints one tab-separated `R` line per repo.
- * GIT_OPTIONAL_LOCKS=0 keeps `git status` from rewriting the index, so the
- * probe changes nothing it inspects. A count that fails prints -1.
+ * Shell run inside the container. It lists git repos under the workspace (`$1`), /tmp and the
+ * container user's $HOME (depth <= 4, same filesystem only, skipping node_modules), de-duplicated,
+ * and prints one tab-separated `R` line per repo. GIT_OPTIONAL_LOCKS=0 keeps `git status` from
+ * rewriting the index, so the probe changes nothing it inspects. A count that fails prints -1.
  */
 const GIT_STATE_SCRIPT = [
-  'root="$1"',
-  '[ -d "$root" ] || exit 0',
   'export GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0',
   'g() { git -c safe.directory="*" -c core.fsmonitor=false "$@"; }',
-  'find "$root" -maxdepth 3 -name node_modules -prune -o -name .git -print -prune 2>/dev/null | while IFS= read -r marker; do',
+  'for root in "$1" /tmp "${HOME:-}"; do',
+  '  [ -n "$root" ] && [ -d "$root" ] || continue',
+  '  find "$root" -xdev -maxdepth 4 -name node_modules -prune -o -name .git -print -prune 2>/dev/null',
+  'done | sort -u | while IFS= read -r marker; do',
   '  d=$(dirname "$marker")',
   '  cd "$d" 2>/dev/null || continue',
   '  branch=$(g symbolic-ref --quiet --short HEAD 2>/dev/null || true)',
@@ -161,6 +165,7 @@ export class AgentWorkspaceGitStateParser {
  */
 export class AgentWorkspaceGitStateRecorder {
   static readonly DEFAULT_TIMEOUT_MS = 10_000;
+  private static readonly WRITE_RESERVE_MS = 1_500;
 
   constructor(
     private readonly containerExec: AgentContainerExecPort,
@@ -173,11 +178,13 @@ export class AgentWorkspaceGitStateRecorder {
 
   async record(target: AgentWorkspaceGitStateTarget): Promise<AgentWorkspaceGitStateSummary> {
     const receiptPath = path.posix.join(target.persistenceDir, WORKSPACE_GIT_STATE_FILE);
-    const receipt = await this.probe(target);
+    // One deadline covers probe and write; the write gets whatever time the probe left.
+    const deadlineAt = this.clock.now() + this.timeoutMs;
+    const receipt = await this.probe(target, deadlineAt);
     let written = false;
     let writeError: string | null = null;
     try {
-      await this.withDeadline(this.fileWriter.replace(receiptPath, `${ JSON.stringify(receipt) }\n`), 'receipt write');
+      await this.withDeadline(this.fileWriter.replace(receiptPath, `${ JSON.stringify(receipt) }\n`), 'receipt write', deadlineAt - this.clock.now());
       written = true;
     } catch (error) {
       writeError = this.message(error);
@@ -195,27 +202,29 @@ export class AgentWorkspaceGitStateRecorder {
     return summary;
   }
 
-  private async probe(target: AgentWorkspaceGitStateTarget): Promise<AgentWorkspaceGitStateReceipt> {
+  private async probe(target: AgentWorkspaceGitStateTarget, deadlineAt: number): Promise<AgentWorkspaceGitStateReceipt> {
     const base = {
-      version:       1 as const,
-      containerName: target.containerName,
-      jobId:         target.jobId,
-      taskIndex:     target.taskIndex,
+      version:         1 as const,
+      containerName:   target.containerName,
+      jobId:           target.jobId,
+      taskIndex:       target.taskIndex,
+      persistenceKind: target.persistenceKind,
     };
     try {
-      const innerSeconds = String(Math.max(1, Math.floor(this.timeoutMs / 1000) - 1));
+      // Leave the write a reserve inside the shared deadline.
+      const probeMs = Math.max(1, deadlineAt - this.clock.now() - AgentWorkspaceGitStateRecorder.WRITE_RESERVE_MS);
+      const innerSeconds = String(Math.max(1, Math.floor(probeMs / 1000) - 1));
       const stdout = await this.withDeadline(this.containerExec.exec(
         target.containerName,
         ['sh', '-c', GIT_STATE_WRAPPER, 'sulla-git-state-wrapper', innerSeconds, GIT_STATE_SCRIPT, target.workspaceRoot],
-        this.timeoutMs,
-      ), 'git state probe');
+        probeMs,
+      ), 'git state probe', probeMs);
       const { repos, unknownCounts } = this.parser.parse(stdout);
-      return {
-        ...base,
-        checkedAt: this.clock.now(),
-        repos,
-        error:     unknownCounts.length ? `git counts unavailable for: ${ unknownCounts.join(', ') }` : null,
-      };
+      // Finding nothing is not proof of a clean checkout: the clone may live somewhere unscanned.
+      const error = unknownCounts.length
+        ? `git counts unavailable for: ${ unknownCounts.join(', ') }`
+        : repos.length ? null : 'no git repositories found under the workspace, /tmp or $HOME';
+      return { ...base, checkedAt: this.clock.now(), repos, error };
     } catch (error) {
       const message = this.message(error);
       this.logger.warn(`[AgentWorkspaceGitState] ${ target.containerName } git state unknown: ${ message }`);
@@ -225,6 +234,10 @@ export class AgentWorkspaceGitStateRecorder {
 
   private report(containerName: string, receipt: AgentWorkspaceGitStateReceipt, summary: AgentWorkspaceGitStateSummary): void {
     const atRisk = receipt.repos.filter(repo => repo.dirtyFiles !== 0 || repo.unpushedCommits !== 0);
+    if (!atRisk.length && receipt.error) {
+      this.logger.warn(`[AgentWorkspaceGitState] ${ containerName } git state unknown: ${ receipt.error } receipt=${ summary.receiptPath }`);
+      return;
+    }
     if (!atRisk.length) {
       this.logger.info(`[AgentWorkspaceGitState] ${ containerName } repos=${ summary.repos } clean receipt=${ summary.receiptPath }`);
       return;
@@ -233,10 +246,11 @@ export class AgentWorkspaceGitStateRecorder {
     this.logger.warn(`[AgentWorkspaceGitState] ${ containerName } has unpushed or uncommitted work: ${ detail }`);
   }
 
-  private withDeadline<T>(work: Promise<T>, label: string): Promise<T> {
+  private withDeadline<T>(work: Promise<T>, label: string, budgetMs: number): Promise<T> {
+    const ms = Math.max(0, budgetMs);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${ label } timed out after ${ this.timeoutMs } ms`)), this.timeoutMs);
+      timer = setTimeout(() => reject(new Error(`${ label } timed out: the ${ this.timeoutMs } ms git-state deadline left ${ ms } ms`)), ms);
       (timer as { unref?: () => void }).unref?.();
     });
     work.catch(() => {});

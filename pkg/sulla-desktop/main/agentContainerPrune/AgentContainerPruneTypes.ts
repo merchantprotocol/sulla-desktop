@@ -118,6 +118,8 @@ export interface AgentWorkspaceGitState {
   containerName: string;
   jobId: string | null;
   taskIndex: number | null;
+  /** `conversation` for tab/chat-owned workspaces; null on receipts written before the field existed. */
+  persistenceKind: 'delegated' | 'conversation' | null;
   repos: AgentWorkspaceGitStateRepo[];
   error: string | null;
 }

@@ -29,7 +29,7 @@ export class AgentWorkspaceRetentionPolicy {
     private readonly missingJobAgeMs = AGENT_WORKSPACE_MISSING_JOB_AGE_MS,
   ) {}
 
-  assess(candidate: AgentWorkspaceCandidate, now: number, path: AgentContainerPrunePath): AgentWorkspaceRetentionDecision {
+  assess(candidate: AgentWorkspaceCandidate, now: number, _path: AgentContainerPrunePath): AgentWorkspaceRetentionDecision {
     if (!/^[0-9a-f]{32}$/.test(candidate.hash)) return this.keep('invalid-hash');
     if (candidate.unsafe) return this.keep('unsafe-entry');
     // A pre-container-local checkout: leave it to the manual Storage UI.
@@ -58,8 +58,9 @@ export class AgentWorkspaceRetentionPolicy {
       if (!AgentWorkspaceRetentionPolicy.TERMINAL_TASK_STATUSES.has(task.taskStatus)) return this.keep('task-not-terminal', task.jobId, task.taskIndex);
     }
 
-    // Completed/blocked tasks can be reopened; keep their sessions for the container retention window.
-    if (path === 'timer' && owner.tasks.some(task => AgentWorkspaceRetentionPolicy.REOPENABLE_TASK_STATUSES.has(task.taskStatus))) {
+    // Completed/blocked tasks can be reopened; keep their sessions for the container retention window
+    // on both paths. Session homes are small, so disk pressure is no reason to break a reopen.
+    if (owner.tasks.some(task => AgentWorkspaceRetentionPolicy.REOPENABLE_TASK_STATUSES.has(task.taskStatus))) {
       // A missing finish time falls back to the directory's last write, the latest evidence of work.
       const finishedAtMs = Math.max(...owner.tasks.map(task => task.finishedAtMs ?? mtime));
       if (now - finishedAtMs < this.retentionMs) return this.keep('reopen-window', primary.jobId, primary.taskIndex);

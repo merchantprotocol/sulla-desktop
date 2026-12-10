@@ -38,7 +38,7 @@ import {
 } from './GuestRuntimeTransport';
 import { getIntegrationService } from './IntegrationService';
 import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
-import { GuestAtomicFileWriter, GuestDockerContainerExec } from './AgentWorkspaceGitStateGuestPorts';
+import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
 import { RunActivity } from './RunActivity';
 import { runTools } from './RunToolTracker';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
@@ -1540,6 +1540,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
       if (!stableKey) return { workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, claudeHome: undefined, codexHome: undefined, persistentRoot: undefined };
+      // Touch first: `install -d` alone leaves the tree's mtimes old, so a racing prune sweep could delete it.
+      await new GuestWorkspaceLaunchLease((args, input, timeoutMs) => runGuest(args, input, timeoutMs), GUEST_CONVERSATIONS_ROOT)
+        .touch(stableKey)
+        .catch(error => log.warn(`[AgentContainer] ${ containerName } workspace launch lease failed: ${ (error as Error)?.message ?? String(error) }`));
       const [persistentRoot, , claudeHome, codexHome] = await ensureGuestRuntimeDirectories(
         GUEST_CONVERSATIONS_ROOT,
         [stableKey, `${ stableKey }/home`, `${ stableKey }/home/claude`, `${ stableKey }/home/codex`],
@@ -1681,6 +1685,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           workspaceRoot:  dirs.workspace,
           jobId:          run.jobId ?? null,
           taskIndex:      Number.isSafeInteger(run.taskIndex) ? run.taskIndex : null,
+          persistenceKind: persistence?.kind ?? null,
         };
       }
     }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
