@@ -1,0 +1,90 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
+import { GitMirrorCache } from '@pkg/agent/services/gitCache/GitMirrorCache';
+import { runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
+import { resolveMemorySeedDir } from '@pkg/agent/utils/sullaPaths';
+import { imageRepositoryKey } from '@pkg/backend/bundledImages';
+import { newerCliRelease } from '@pkg/backend/providerCliUpdates';
+import { ProviderCliVersionPruner } from '@pkg/backend/ProviderCliVersionPruner';
+import { GuestDockerImageRetentionOwner } from '@pkg/main/storageRetentionAdapters/GuestDockerImageRetentionOwner';
+import { StorageRetentionAdapterFactory } from '@pkg/main/storageRetentionAdapters/GuestStorageRetentionOwners';
+
+import { DockerAnonymousVolumePruneTask } from './DockerAnonymousVolumePruneTask';
+import { DockerBuildCachePruneTask } from './DockerBuildCachePruneTask';
+import { DockerImageRetentionTask } from './DockerImageRetentionTask';
+import { FsTrimTask } from './FsTrimTask';
+import { GitMirrorCacheMaintenanceTask } from './GitMirrorCacheMaintenanceTask';
+import { GuestLogRotationTask } from './GuestLogRotationTask';
+import { GuestNpmCacheTask } from './GuestNpmCacheTask';
+import { GuestDirectoryJanitor, GuestScriptRunner } from './GuestShellScripts';
+import { GuestStorageRetentionRuntime } from './GuestStorageRetentionRuntime';
+import { LegacyRuntimeDocsRetireTask } from './LegacyRuntimeDocsRetireTask';
+import { ManagedImageGenerationPolicy } from './ManagedImageGenerationPolicy';
+import { MemorySeedDigestSweepTask, MemorySeedDirectoryDigest } from './MemorySeedDigestSweepTask';
+import { ProviderCliVersionPruneTask } from './ProviderCliVersionPruneTask';
+import type { RuntimeBackendPinSource } from './RuntimeBackendPinSource';
+import { VmStorageMaintenanceSettingsStore } from './VmStorageMaintenanceSettingsStore';
+import { VmStorageRetentionRunner } from './VmStorageRetentionRunner';
+import { VmStorageRetentionScheduler } from './VmStorageRetentionScheduler';
+import { VmStorageRetentionStateStore } from './VmStorageRetentionStateStore';
+import type { VmGuestCommandPort, VmRetentionTask, VmStorageRetentionLogger } from './VmStorageRetentionTypes';
+
+export interface VmStorageRetentionRuntime {
+  settings: VmStorageMaintenanceSettingsStore;
+  state: VmStorageRetentionStateStore;
+  scheduler: VmStorageRetentionScheduler;
+}
+
+/** Main-process composition root. Behaviour lives in the injected classes. */
+export class VmStorageRetentionRuntimeFactory {
+  constructor(
+    private readonly userDataPath: string,
+    private readonly pins: RuntimeBackendPinSource,
+    private readonly logger: VmStorageRetentionLogger,
+    private readonly guest: VmGuestCommandPort = { run: (args, options) => runGuest(args, options?.input, options?.timeoutMs) },
+  ) {}
+
+  create(): VmStorageRetentionRuntime {
+    const settings = new VmStorageMaintenanceSettingsStore({
+      get: (property, defaultValue) => SullaSettingsModel.get(property, defaultValue),
+      set: (property, value, cast) => SullaSettingsModel.set(property, value, cast),
+    });
+    const state = VmStorageRetentionStateStore.inDirectory(this.userDataPath);
+    const runner = new VmStorageRetentionRunner(this.createTasks(), state, this.logger);
+    return { settings, state, scheduler: new VmStorageRetentionScheduler(runner, settings, this.logger) };
+  }
+
+  /** Order matters: deletes first, Docker next, fstrim last so it returns everything freed. */
+  createTasks(): VmRetentionTask[] {
+    const scripts = new GuestScriptRunner(this.guest);
+    const janitor = new GuestDirectoryJanitor(scripts);
+    const runtime = new GuestStorageRetentionRuntime(this.guest, this.pins);
+    const owner = new GuestDockerImageRetentionOwner(runtime, { read: () => runtime.storageRetentionImagePinInventory() });
+    const adapter = new StorageRetentionAdapterFactory(runtime).create().dockerImages;
+    const policy = new ManagedImageGenerationPolicy({
+      repositoryOf: reference => {
+        try { return imageRepositoryKey(reference.split('@')[0]) } catch { return undefined }
+      },
+    });
+    const pruner = new ProviderCliVersionPruner(
+      { read: async() => await SullaSettingsModel.get('approvedProviderCliVersions', {}) as Record<string, unknown> },
+      janitor,
+      newerCliRelease,
+    );
+    return [
+      new GuestLogRotationTask(scripts),
+      new LegacyRuntimeDocsRetireTask(janitor),
+      new MemorySeedDigestSweepTask(janitor, new MemorySeedDirectoryDigest(() => resolveMemorySeedDir())),
+      new GuestNpmCacheTask(scripts),
+      new ProviderCliVersionPruneTask(pruner),
+      new GitMirrorCacheMaintenanceTask(new GitMirrorCache()),
+      new DockerImageRetentionTask(owner, adapter, policy, this.guest),
+      new DockerBuildCachePruneTask(scripts),
+      new DockerAnonymousVolumePruneTask(scripts),
+      new FsTrimTask(scripts),
+    ];
+  }
+}
