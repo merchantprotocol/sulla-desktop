@@ -4,11 +4,13 @@
 
 import { PGlite } from '@electric-sql/pglite';
 import { createHash } from 'node:crypto';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
-import { up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
+import { down as unboundAgentTranscriptStorage, up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
 import { AgentTranscriptRepository, AgentTranscriptStorageCapacityError, type AgentTranscriptMessageInput } from '@pkg/agent/database/models/AgentTranscriptRepository';
+import { AgentTranscriptRetentionService } from '@pkg/agent/services/AgentTranscriptRetentionService';
+import { AgentTranscriptStoragePolicy } from '@pkg/agent/services/AgentTranscriptStoragePolicy';
 
 const databases: PGlite[] = [];
 
@@ -57,13 +59,25 @@ it('migrates a populated transcript table and removes duplicate file generations
 
   await db.exec(boundAgentTranscriptStorage);
 
-  const rows = (await db.query('SELECT file_identity, raw_line, storage_bytes FROM agent_transcript_messages')).rows;
-  const state = (await db.query('SELECT live_bytes, live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1')).rows[0];
+  const rows = (await db.query<{ file_identity: string; raw_line: string | null; storage_bytes: string | number }>('SELECT file_identity, raw_line, storage_bytes FROM agent_transcript_messages')).rows;
+  const state = (await db.query<{ live_bytes: string | number; live_rows: string | number }>('SELECT live_bytes, live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1')).rows[0];
+  const oldUniqueConstraints = (await db.query<{ conname: string }>(`
+    SELECT conname FROM pg_constraint
+    WHERE conrelid = 'agent_transcript_messages'::regclass AND contype = 'u'
+  `)).rows;
   expect(rows).toHaveLength(1);
   expect(rows[0].raw_line).toBe('c2FtZQ==');
   expect(Number(rows[0].storage_bytes)).toBeGreaterThan(Buffer.byteLength('{"type":"message","content":"same"}'));
   expect(Number(state.live_rows)).toBe(1);
   expect(Number(state.live_bytes)).toBe(Number(rows[0].storage_bytes));
+  expect(oldUniqueConstraints).toHaveLength(0);
+
+  await db.exec(unboundAgentTranscriptStorage);
+  const restoredUniqueConstraints = (await db.query<{ conname: string }>(`
+    SELECT conname FROM pg_constraint
+    WHERE conrelid = 'agent_transcript_messages'::regclass AND contype = 'u'
+  `)).rows;
+  expect(restoredUniqueConstraints.map(row => row.conname)).toEqual(['agent_transcript_thread_file_offset_uq']);
 });
 
 function message(sourceOffset: number, rawEvent: unknown, eventAt: string | null = null): AgentTranscriptMessageInput {
@@ -85,8 +99,8 @@ it('commits cursor advancement atomically with all transcript inserts', async() 
     messages: [message(0, { type: 'message' }), message(45, { type: 'message' }, 'not-a-timestamp')],
   })).rejects.toThrow();
 
-  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
-  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_cursors')).rows[0].count).toBe(0);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_cursors')).rows[0].count).toBe(0);
 });
 
 // risk: audit duplication — the database uniqueness key must make safe replays insert nothing twice.
@@ -100,7 +114,7 @@ it('deduplicates replayed offsets while preserving the cursor', async() => {
 
   expect(await repository.appendBatch(batch)).toBe(1);
   expect(await repository.appendBatch(batch)).toBe(0);
-  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
   expect((await repository.getCursor('thread-1'))?.byte_offset).toBe(45);
   expect((await repository.getCursor('thread-1'))?.wallet_call_ids).toEqual(['wallet-call-1']);
 });
@@ -139,7 +153,7 @@ it('retains changed content across file generations', async() => {
   expect(rows.map(row => row.raw_event)).toEqual([
     { type: 'message', content: 'old generation' }, { type: 'message', content: 'new generation' },
   ]);
-  expect((await db.query('SELECT file_identity FROM agent_transcript_messages ORDER BY id')).rows.map(row => row.file_identity)).toEqual(['1:1', '2:2']);
+  expect((await db.query<{ file_identity: string }>('SELECT file_identity FROM agent_transcript_messages ORDER BY id')).rows.map(row => row.file_identity)).toEqual(['1:1', '2:2']);
 });
 
 // risk: storage duplication — parsed records keep their sanitized JSONB event without a second raw-line copy.
@@ -158,7 +172,7 @@ it('stores parsed events once while escaping JSONB-incompatible NUL and lone-sur
     messages: [makeMessage(0, nulRawEvent), makeMessage(50, surrogateRawEvent)],
   });
 
-  const rows = (await db.query('SELECT raw_event, raw_line, raw_event_error FROM agent_transcript_messages ORDER BY id')).rows;
+  const rows = (await db.query<{ raw_event: { content: string }; raw_line: string | null; raw_event_error: string | null }>('SELECT raw_event, raw_line, raw_event_error FROM agent_transcript_messages ORDER BY id')).rows;
   expect(rows.map(row => row.raw_line)).toEqual([null, null]);
   expect(rows.map(row => row.raw_event_error)).toEqual(['unsafe_unicode_escaped', 'unsafe_unicode_escaped']);
   expect(rows[0].raw_event.content).toBe('nul\\u0000value');
@@ -177,7 +191,7 @@ it('deduplicates the same conversation line across rewritten file identities and
 
   expect(await append('1:1', 0, original)).toBe(1);
   expect(await append('replacement:2', 4096, rewritten)).toBe(0);
-  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
   expect((await repository.getStorageStats()).rowCount).toBe(1);
 });
 
@@ -198,7 +212,7 @@ it('rejects a batch that would exceed the live-storage cap without advancing its
   })).rejects.toBeInstanceOf(AgentTranscriptStorageCapacityError);
 
   expect((await repository.getCursor('thread-1'))?.byte_offset).toBe(20);
-  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
 });
 
 // risk: retention — age and total-live-byte caps remove oldest records in bounded batches.
@@ -211,17 +225,59 @@ it('prunes old and over-cap transcript rows oldest-first in bounded batches', as
   };
   await repository.appendBatch(first);
   await repository.appendBatch({ ...first, nextOffset: 40, messages: [message(20, { type: 'message', content: 'newer' })] });
-  const oldestId = (await db.query("SELECT id::text AS id FROM agent_transcript_messages WHERE raw_event->>'content'='oldest'")).rows[0].id;
+  const oldestId = (await db.query<{ id: string }>("SELECT id::text AS id FROM agent_transcript_messages WHERE raw_event->>'content'='oldest'")).rows[0].id;
   await db.query("UPDATE agent_transcript_messages SET ingested_at=now()-interval '20 days' WHERE id=$1", [oldestId]);
 
-  const aged = await repository.pruneOldest({ olderThan: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString(), maxLiveBytes: Number.MAX_SAFE_INTEGER, limit: 1 });
+  const aged = await repository.pruneOldest({
+    olderThan: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString(),
+    maxLiveBytes: Number.MAX_SAFE_INTEGER, limit: 1,
+  });
   expect(aged.deletedRows).toBe(1);
-  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
 
   const before = await repository.getStorageStats();
-  const overCap = await repository.pruneOldest({ olderThan: '1970-01-01T00:00:00.000Z', maxLiveBytes: before.liveBytes - 1, limit: 1 });
+  await db.query("UPDATE agent_transcript_messages SET ingested_at=now()-interval '8 days'");
+  const overCap = await repository.pruneOldest({
+    olderThan: '1970-01-01T00:00:00.000Z',
+    maxLiveBytes: before.liveBytes - 1, limit: 1,
+  });
   expect(overCap.deletedRows).toBe(1);
   expect((await repository.getStorageStats()).liveBytes).toBe(0);
+});
+
+// risk: retention — recent rows survive an over-cap protected window, and each sweep repairs drifted counters.
+it('preserves recent transcript rows over cap and reconciles the live-byte counter', async() => {
+  const { db, repository } = await fixture();
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
+    nextOffset: 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { type: 'message', content: 'recent protected row' })],
+  });
+  await db.query("UPDATE agent_transcript_messages SET ingested_at=now()-interval '1 day'");
+  const before = await repository.getStorageStats();
+  await db.query(`
+    UPDATE agent_transcript_storage_state
+    SET live_bytes = live_bytes + 100000, live_rows = live_rows + 100
+    WHERE singleton_id = 1
+  `);
+  const logger = { warn: vi.fn(), info: vi.fn() };
+  const service = new AgentTranscriptRetentionService(
+    repository,
+    new AgentTranscriptStoragePolicy(14, before.liveBytes - 1, 100, 120, 32 * 1024, 10, 60_000),
+    logger,
+    { now: () => new Date() },
+  );
+
+  const result = await service.runOnce();
+
+  expect(result.deletedRows).toBe(0);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+  expect((await repository.getStorageStats()).liveBytes).toBe(before.liveBytes);
+  expect((await repository.getStorageStats()).rowCount).toBe(1);
+  const correctedState = (await db.query<{ live_bytes: string | number; live_rows: string | number }>('SELECT live_bytes, live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1')).rows[0];
+  expect(Number(correctedState.live_bytes)).toBe(before.liveBytes);
+  expect(Number(correctedState.live_rows)).toBe(1);
+  expect(logger.warn).toHaveBeenCalledOnce();
 });
 
 // risk: parent custody — a late job/task row must annotate already-persisted prompt turns in the same transaction.
@@ -239,7 +295,7 @@ it('backfills job/task attribution onto earlier rows when a mapping arrives late
     messages: [{ ...message(10, { role: 'assistant', content: 'first answer' }), thread_id: 'worker-thread', job_id: 'job-late', task_index: 4, agent_id: 'codex' }],
   });
 
-  const rows = (await db.query('SELECT job_id, task_index, agent_id FROM agent_transcript_messages ORDER BY id')).rows;
+  const rows = (await db.query<{ job_id: string | null; task_index: number | null; agent_id: string | null }>('SELECT job_id, task_index, agent_id FROM agent_transcript_messages ORDER BY id')).rows;
   expect(rows).toEqual([
     { job_id: 'job-late', task_index: 4, agent_id: 'codex' },
     { job_id: 'job-late', task_index: 4, agent_id: 'codex' },

@@ -66,7 +66,8 @@ async function insertRow(database: PGlite, input: TranscriptInsert): Promise<str
 }
 
 async function read(tool: ReadTranscriptWorker, input: Record<string, unknown>): Promise<any> {
-  const response = await (tool as any)._validatedCall(tool.parseInput(input));
+  const worker = tool as any;
+  const response = await worker._validatedCall(worker.parseInput(input));
   expect(response.successBoolean, response.responseString).toBe(true);
   return JSON.parse(String(response.responseString));
 }
@@ -136,8 +137,8 @@ describe('agents/read_transcript', () => {
     expect(page.rows[0]).toMatchObject({ id: expectedId, jobId: 'finished-job', taskIndex: 0, rawLine: '{"status":"stopped","content":"last checkpoint"}' });
   });
 
-  // risk: audit compatibility — new parsed rows without raw_line remain readable through their stored JSONB event.
-  it('reconstructs a reader line for compact parsed rows without a raw_line copy', async() => {
+  // risk: audit compatibility — new parsed rows without raw_line remain semantically readable through their stored JSONB event.
+  it('reconstructs a semantically equivalent reader line for compact parsed rows without a raw_line copy', async() => {
     const { database, tool } = await fixture();
     const rawEvent = { type: 'message', role: 'assistant', content: 'stored once' };
     const id = await insertRow(database, {
@@ -145,7 +146,8 @@ describe('agents/read_transcript', () => {
     });
 
     const page = await read(tool, { jobId: 'compact-job' });
-    expect(page.rows).toMatchObject([{ id, rawEvent, rawLine: JSON.stringify(rawEvent) }]);
+    expect(page.rows).toMatchObject([{ id, rawEvent }]);
+    expect(JSON.parse(page.rows[0].rawLine)).toEqual(rawEvent);
   });
 
   // risk: worker attribution — explicit threadId lookup must return only that thread's transcript.
@@ -163,7 +165,8 @@ describe('agents/read_transcript', () => {
   it('rejects missing selectors, invalid task indexes, cursors, and limits', async() => {
     const { tool } = await fixture();
     for (const input of [{}, { jobId: 'job', taskIndex: -1 }, { jobId: 'job', afterId: 'not-an-id' }, { jobId: 'job', limit: 0 }]) {
-      await expect((tool as any)._validatedCall(tool.parseInput(input))).rejects.toThrow();
+      const worker = tool as any;
+      await expect(worker._validatedCall(worker.parseInput(input))).rejects.toThrow();
     }
   });
 
@@ -179,6 +182,6 @@ describe('agents/read_transcript', () => {
     registry.registerManifests(agentToolManifests.filter(manifest => manifest.name === 'read_transcript'));
     const tool = await registry.createToolForCategory('agents', 'read_transcript');
     expect(tool).toBeInstanceOf(ReadTranscriptWorker);
-    expect(tool.parseInput({ jobId: 'job' })).toMatchObject({ jobId: 'job', limit: 200 });
+    expect((tool as any).parseInput({ jobId: 'job' })).toMatchObject({ jobId: 'job', limit: 200 });
   });
 });

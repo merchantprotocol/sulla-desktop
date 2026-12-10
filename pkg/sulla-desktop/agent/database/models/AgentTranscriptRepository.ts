@@ -74,7 +74,7 @@ export interface AgentTranscriptRepositoryPort {
     messages: AgentTranscriptMessageInput[];
   }): Promise<number>;
   getStorageStats(): Promise<AgentTranscriptStorageStats>;
-  pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number }): Promise<{ deletedRows: number; deletedBytes: number }>;
+  pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }>;
   updateCursorLogFile(threadId: string, logFile: string): Promise<void>;
   deleteCursor(threadId: string, fileIdentity: string): Promise<void>;
   recordError(threadId: string, error: unknown): Promise<void>;
@@ -319,15 +319,32 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     } : { liveBytes: 0, tableBytes: 0, rowCount: 0 };
   }
 
-  async pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number }): Promise<{ deletedRows: number; deletedBytes: number }> {
+  async pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }> {
     return this.database.transaction(async(client: PoolClient) => {
       await client.query(`SELECT singleton_id FROM agent_transcript_storage_state WHERE singleton_id = 1 FOR UPDATE`);
+      if (input.reconcileLiveBytes ?? true) {
+        const actualTotals = await client.query<{ live_bytes: string; live_rows: string }>(`
+          SELECT COALESCE(sum(storage_bytes), 0)::text AS live_bytes,
+                 count(*)::text AS live_rows
+          FROM agent_transcript_messages
+        `);
+        const liveBytes = Number(actualTotals.rows[0]?.live_bytes ?? 0);
+        const liveRows = Number(actualTotals.rows[0]?.live_rows ?? 0);
+        await client.query(`
+          UPDATE agent_transcript_storage_state
+          SET live_bytes = $1, live_rows = $2, updated_at = now()
+          WHERE singleton_id = 1
+        `, [liveBytes, liveRows]);
+      }
       const rows = await client.query<{ storage_bytes: string }>(`
         DELETE FROM agent_transcript_messages
         WHERE id IN (
           SELECT id FROM agent_transcript_messages
-          WHERE ingested_at < $1::timestamptz
-             OR (SELECT live_bytes FROM agent_transcript_storage_state WHERE singleton_id = 1) > $2
+          WHERE ingested_at < now() - interval '7 days'
+            AND (
+              ingested_at < $1::timestamptz
+              OR (SELECT live_bytes FROM agent_transcript_storage_state WHERE singleton_id = 1) > $2
+            )
           ORDER BY ingested_at, id
           LIMIT $3
         )

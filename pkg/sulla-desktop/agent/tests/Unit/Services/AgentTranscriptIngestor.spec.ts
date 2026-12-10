@@ -7,11 +7,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import type {
-  AgentTranscriptCursor,
-  AgentTranscriptJobTask,
-  AgentTranscriptMessageInput,
-  AgentTranscriptRepositoryPort,
+import {
+  AgentTranscriptStorageCapacityError,
+  type AgentTranscriptCursor,
+  type AgentTranscriptJobTask,
+  type AgentTranscriptMessageInput,
+  type AgentTranscriptRepositoryPort,
 } from '@pkg/agent/database/models/AgentTranscriptRepository';
 import { AgentTranscriptFileReader } from '@pkg/agent/services/AgentTranscriptFileReader';
 import { AgentTranscriptDiskSpaceGuard, type TranscriptFreeSpaceProbe } from '@pkg/agent/services/AgentTranscriptDiskSpaceGuard';
@@ -27,6 +28,7 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
   cursor: AgentTranscriptCursor | null = null;
   jobTask: AgentTranscriptJobTask | null = null;
   failNextAppend = false;
+  capacityExceeded = false;
   appendCalls = 0;
   conversationLogFiles: Array<{ thread_id: string; log_file: string }> = [];
 
@@ -72,6 +74,7 @@ class InMemoryTranscriptRepository implements AgentTranscriptRepositoryPort {
       this.failNextAppend = false;
       throw new Error('synthetic database outage');
     }
+    if (this.capacityExceeded) throw new AgentTranscriptStorageCapacityError();
     if (input.jobTask) {
       for (const row of this.rows) {
         if (row.thread_id === input.threadId && row.job_id === null) {
@@ -198,6 +201,34 @@ it('replaces base64 image payloads with a bounded size marker', async() => {
   const storedEvent = repo.rows[0].raw_event as { content: string };
   expect(storedEvent.content).toBe(`[image omitted; original_byte_size=${ 60 * 1024 }]`);
   expect(Buffer.byteLength(JSON.stringify(storedEvent))).toBeLessThanOrEqual(32 * 1024);
+  expect(repo.rows[0].raw_event_error).toBe('payload_truncated');
+});
+
+// risk: storage exhaustion — non-image base64 media data URIs must not bypass the payload cap.
+it('replaces audio data URI payloads with a bounded size marker', async() => {
+  const { logFile, repo, ingestor } = await fixture();
+  const encodedAudio = Buffer.alloc(60 * 1024).toString('base64');
+  await writeFile(logFile, `${ JSON.stringify({ type: 'tool_result', content: `data:audio/wav;base64,${ encodedAudio }` }) }\n`, 'utf8');
+
+  await ingestor.drainThread('thread-1', logFile);
+
+  const storedEvent = repo.rows[0].raw_event as { content: string };
+  expect(storedEvent.content).toBe('[media omitted; original_byte_size=61440]');
+  expect(repo.rows[0].raw_event_error).toBe('payload_truncated');
+});
+
+// risk: storage exhaustion — a long high-entropy base64 token is capped while plain text stays on the text path.
+it('replaces long unbroken base64 payloads with a bounded size marker', async() => {
+  const { logFile, repo, ingestor } = await fixture();
+  const bytes = Buffer.alloc(64 * 1024);
+  for (let index = 0; index < bytes.length; index += 1) bytes[index] = index % 251;
+  const encoded = bytes.toString('base64');
+  await writeFile(logFile, `${ JSON.stringify({ type: 'tool_result', content: encoded }) }\n`, 'utf8');
+
+  await ingestor.drainThread('thread-1', logFile);
+
+  const storedEvent = repo.rows[0].raw_event as { content: string };
+  expect(storedEvent.content).toBe(`[base64 payload omitted; original_byte_size=${ Buffer.byteLength(encoded) }]`);
   expect(repo.rows[0].raw_event_error).toBe('payload_truncated');
 });
 
@@ -497,6 +528,49 @@ it('pauses backfill below the disk floor and resumes only after the hysteresis t
   expect(resumed.inserted).toBe(1);
   expect(repo.rows).toHaveLength(1);
   expect(repo.cursor?.byte_offset).toBeGreaterThan(0);
+});
+
+// risk: disk exhaustion — a paused batch must not reread the transcript or move its cursor.
+it('does not read a transcript file while the disk guard is paused', async() => {
+  const { logFile, repo } = await fixture();
+  const logger = { warn: vi.fn(), error: vi.fn() };
+  const probe = new MutableTranscriptFreeSpaceProbe(99);
+  const policy = new AgentTranscriptStoragePolicy(14, 1024 * 1024, 100, 120, 32 * 1024, 10, 60_000);
+  const guard = new AgentTranscriptDiskSpaceGuard(probe, policy, logger);
+  const fileReader = new AgentTranscriptFileReader();
+  const readBatch = vi.spyOn(fileReader, 'readBatch');
+  const ingestor = new AgentTranscriptIngestor(
+    repo, fileReader, new RepositoryTranscriptJobTaskLookup(repo), new WalletProvenanceFilter(), logger,
+    { now: () => new Date('2026-12-08T12:00:00.000Z') },
+    new AgentTranscriptPayloadSanitizer(policy.maxPayloadBytes), guard, policy,
+  );
+  await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'must remain pending' }) }\n`, 'utf8');
+
+  const result = await ingestor.ingestNextBatch('thread-1', logFile);
+
+  expect(result.pausedForDisk).toBe(true);
+  expect(readBatch).not.toHaveBeenCalled();
+  expect(repo.cursor).toBeNull();
+  expect(repo.rows).toHaveLength(0);
+});
+
+// risk: storage exhaustion — capacity pause keeps the durable cursor at the last committed offset for retry.
+it('keeps the cursor when a batch pauses at the live-storage cap', async() => {
+  const { logFile, repo, ingestor } = await fixture();
+  await writeFile(logFile, `${ JSON.stringify({ type: 'message', content: 'retry after retention' }) }\n`, 'utf8');
+  const fileIdentity = (await new AgentTranscriptFileReader().inspect(logFile)).fileIdentity;
+  repo.cursor = {
+    thread_id: 'thread-1', log_file: logFile, file_identity: fileIdentity,
+    byte_offset: 0, skipped_wallet: 0, wallet_call_ids: [], last_error: null,
+  };
+  repo.capacityExceeded = true;
+
+  const result = await ingestor.ingestNextBatch('thread-1', logFile);
+
+  expect(result.pausedForCapacity).toBe(true);
+  expect(result.hasMore).toBe(true);
+  expect(repo.cursor?.byte_offset).toBe(0);
+  expect(repo.rows).toHaveLength(0);
 });
 
 // risk: parent custody — a late job/task mapping must backfill the prompt and first transcript rows.

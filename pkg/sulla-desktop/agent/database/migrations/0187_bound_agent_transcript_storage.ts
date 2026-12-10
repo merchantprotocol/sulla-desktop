@@ -14,8 +14,26 @@ export const up = `
   USING ranked
   WHERE messages.id = ranked.id AND ranked.duplicate_rank > 1;
 
-  ALTER TABLE agent_transcript_messages
-    DROP CONSTRAINT IF EXISTS agent_transcript_messages_thread_id_file_identity_source_offset_key;
+  DO $$
+  DECLARE old_constraint_name TEXT;
+  BEGIN
+    FOR old_constraint_name IN
+      SELECT constraint_row.conname
+      FROM pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = 'public.agent_transcript_messages'::regclass
+        AND constraint_row.contype = 'u'
+        AND (
+          SELECT array_agg(attribute.attname::text ORDER BY attribute.attname::text)
+          FROM unnest(constraint_row.conkey) AS constraint_column(attnum)
+          JOIN pg_attribute AS attribute
+            ON attribute.attrelid = constraint_row.conrelid
+           AND attribute.attnum = constraint_column.attnum
+        ) = ARRAY['file_identity', 'source_offset', 'thread_id']
+    LOOP
+      EXECUTE format('ALTER TABLE public.agent_transcript_messages DROP CONSTRAINT %I', old_constraint_name);
+    END LOOP;
+  END $$;
+
   ALTER TABLE agent_transcript_messages ALTER COLUMN raw_line DROP NOT NULL;
   ALTER TABLE agent_transcript_messages
     ADD COLUMN IF NOT EXISTS storage_bytes BIGINT NOT NULL DEFAULT 0;
@@ -74,7 +92,7 @@ export const down = `
   WHERE raw_line IS NULL;
   ALTER TABLE agent_transcript_messages ALTER COLUMN raw_line SET NOT NULL;
   ALTER TABLE agent_transcript_messages
-    ADD CONSTRAINT agent_transcript_messages_thread_id_file_identity_source_offset_key
+    ADD CONSTRAINT agent_transcript_thread_file_offset_uq
     UNIQUE (thread_id, file_identity, source_offset);
 
   DROP INDEX IF EXISTS idx_agent_transcript_ingested_at_id;

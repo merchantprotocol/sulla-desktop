@@ -14,6 +14,7 @@ export class AgentTranscriptWakeupQueue {
   private readonly pending = new Map<string, PendingTranscript>();
   private readonly active = new Set<string>();
   private readonly delayed = new Set<string>();
+  private readonly storagePaused = new Set<string>();
   private readonly retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly generations = new Map<string, number>();
   private debounceMs = 350;
@@ -42,11 +43,12 @@ export class AgentTranscriptWakeupQueue {
         this.generations.set(threadId, generation);
       }
       const retry = this.retryTimers.get(threadId);
-      if (retry) {
+      const storagePaused = this.storagePaused.has(threadId);
+      if (retry && !storagePaused) {
         clearTimeout(retry);
         this.retryTimers.delete(threadId);
       }
-      this.delayed.delete(threadId);
+      if (!storagePaused) this.delayed.delete(threadId);
       const existing = this.pending.get(threadId);
       if (existing) {
         existing.logFile = logFile;
@@ -57,7 +59,7 @@ export class AgentTranscriptWakeupQueue {
         this.logger.warn(`[AgentTranscriptWakeupQueue] Bounded queue full; wake-up dropped, JSONL retained (${ threadId })`);
         return;
       }
-      this.schedule(this.debounceMs);
+      if (!storagePaused) this.schedule(this.debounceMs);
     } catch (error) {
       const name = error instanceof Error ? error.name : 'UnknownError';
       this.logger.error(`[AgentTranscriptWakeupQueue] Failed to enqueue transcript wake-up (${ name })`);
@@ -67,6 +69,7 @@ export class AgentTranscriptWakeupQueue {
   cancel(threadId: string): void {
     this.pending.delete(threadId);
     this.delayed.delete(threadId);
+    this.storagePaused.delete(threadId);
     const timer = this.retryTimers.get(threadId);
     if (timer) clearTimeout(timer);
     this.retryTimers.delete(threadId);
@@ -85,6 +88,7 @@ export class AgentTranscriptWakeupQueue {
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
     this.retryTimers.clear();
     this.delayed.clear();
+    this.storagePaused.clear();
     this.pending.clear();
     this.generations.clear();
   }
@@ -114,7 +118,10 @@ export class AgentTranscriptWakeupQueue {
     try {
       const result: TranscriptDrainSummary = await this.ingestor.drainThread(threadId, work.logFile);
       if (result.pausedForDisk || result.pausedForCapacity) {
-        if (!this.disposed && this.isCurrentGeneration(threadId, work.generation)) this.schedulePausedRetry(threadId, work);
+        if (!this.disposed && (this.pending.has(threadId) || this.isCurrentGeneration(threadId, work.generation))) {
+          this.storagePaused.add(threadId);
+          this.schedulePausedRetry(threadId, this.pending.get(threadId) ?? work);
+        }
       } else if (result.hasMore && !this.disposed && this.isCurrentGeneration(threadId, work.generation)) {
         const alreadyQueued = this.pending.get(threadId);
         if (!alreadyQueued) {
@@ -147,7 +154,7 @@ export class AgentTranscriptWakeupQueue {
     } finally {
       this.active.delete(threadId);
       if (!this.pending.has(threadId) && !this.retryTimers.has(threadId)) this.generations.delete(threadId);
-      if (!this.disposed && this.pending.size > 0) this.schedule(this.debounceMs);
+      if (!this.disposed && [...this.pending.keys()].some(id => !this.delayed.has(id))) this.schedule(this.debounceMs);
     }
   }
 
@@ -164,8 +171,9 @@ export class AgentTranscriptWakeupQueue {
     const timer = setTimeout(() => {
       this.retryTimers.delete(threadId);
       this.delayed.delete(threadId);
+      this.storagePaused.delete(threadId);
       this.schedule(0);
-    }, 30_000);
+    }, 60_000);
     (timer as NodeJS.Timeout).unref?.();
     this.retryTimers.set(threadId, timer);
   }

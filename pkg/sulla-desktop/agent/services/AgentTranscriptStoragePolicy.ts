@@ -4,6 +4,7 @@
 
 /** Bounded defaults for durable agent transcript storage. Environment overrides are optional. */
 export class AgentTranscriptStoragePolicy {
+  static readonly MIN_RETENTION_AGE_DAYS = 7;
   static readonly DEFAULT_RETENTION_AGE_DAYS = 14;
   static readonly DEFAULT_MAX_STORAGE_BYTES = 2 * 1024 * 1024 * 1024;
   static readonly DEFAULT_DISK_FLOOR_BYTES = 5 * 1024 * 1024 * 1024;
@@ -12,18 +13,25 @@ export class AgentTranscriptStoragePolicy {
   static readonly DEFAULT_RETENTION_BATCH_SIZE = 10_000;
   static readonly DEFAULT_RETENTION_INTERVAL_MS = 60_000;
 
+  readonly retentionAgeDays: number;
+
   constructor(
-    readonly retentionAgeDays = AgentTranscriptStoragePolicy.DEFAULT_RETENTION_AGE_DAYS,
+    retentionAgeDays = AgentTranscriptStoragePolicy.DEFAULT_RETENTION_AGE_DAYS,
     readonly maxStorageBytes = AgentTranscriptStoragePolicy.DEFAULT_MAX_STORAGE_BYTES,
     readonly diskFloorBytes = AgentTranscriptStoragePolicy.DEFAULT_DISK_FLOOR_BYTES,
     readonly diskResumeBytes = AgentTranscriptStoragePolicy.DEFAULT_DISK_RESUME_BYTES,
     readonly maxPayloadBytes = AgentTranscriptStoragePolicy.DEFAULT_MAX_PAYLOAD_BYTES,
     readonly retentionBatchSize = AgentTranscriptStoragePolicy.DEFAULT_RETENTION_BATCH_SIZE,
     readonly retentionIntervalMs = AgentTranscriptStoragePolicy.DEFAULT_RETENTION_INTERVAL_MS,
-  ) {}
+  ) {
+    this.retentionAgeDays = Math.max(
+      AgentTranscriptStoragePolicy.MIN_RETENTION_AGE_DAYS,
+      Number.isFinite(retentionAgeDays) ? Math.floor(retentionAgeDays) : AgentTranscriptStoragePolicy.DEFAULT_RETENTION_AGE_DAYS,
+    );
+  }
 
   static fromEnvironment(environment: NodeJS.ProcessEnv = process.env): AgentTranscriptStoragePolicy {
-    const retentionAgeDays = this.readNumber(environment.SULLA_AGENT_TRANSCRIPT_RETENTION_DAYS, this.DEFAULT_RETENTION_AGE_DAYS, 1, 365);
+    const retentionAgeDays = this.readNumber(environment.SULLA_AGENT_TRANSCRIPT_RETENTION_DAYS, this.DEFAULT_RETENTION_AGE_DAYS, this.MIN_RETENTION_AGE_DAYS, 365);
     const maxStorageBytes = this.readNumber(environment.SULLA_AGENT_TRANSCRIPT_MAX_BYTES, this.DEFAULT_MAX_STORAGE_BYTES, 1024 * 1024, Number.MAX_SAFE_INTEGER);
     const diskFloorBytes = this.readNumber(environment.SULLA_AGENT_TRANSCRIPT_DISK_FLOOR_BYTES, this.DEFAULT_DISK_FLOOR_BYTES, 0, Number.MAX_SAFE_INTEGER);
     const diskResumeBytes = Math.max(diskFloorBytes, this.readNumber(

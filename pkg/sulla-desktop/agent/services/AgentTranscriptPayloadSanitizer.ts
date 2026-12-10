@@ -70,14 +70,16 @@ export class AgentTranscriptPayloadSanitizer {
   private clean(value: unknown, onTruncate: () => void): unknown {
     if (typeof value === 'string') {
       const byteSize = Buffer.byteLength(value, 'utf8');
-      if (/^data:image\/[^;,]+;base64,/i.test(value)) {
+      if (/^data:[^,]*;base64,/i.test(value)) {
         onTruncate();
         const encodedPayload = value.slice(value.indexOf(',') + 1);
         const padding = encodedPayload.endsWith('==') ? 2 : encodedPayload.endsWith('=') ? 1 : 0;
-        const originalImageBytes = Math.max(0, Math.floor(encodedPayload.length * 3 / 4) - padding);
-        return `[image omitted; original_byte_size=${ originalImageBytes }]`;
+        const originalPayloadBytes = Math.max(0, Math.floor(encodedPayload.length * 3 / 4) - padding);
+        const mimeType = value.slice('data:'.length, value.indexOf(';')).toLowerCase();
+        const label = mimeType.startsWith('image/') ? 'image' : 'media';
+        return `[${ label } omitted; original_byte_size=${ originalPayloadBytes }]`;
       }
-      if (byteSize > this.maxBytes * 3 / 4 && /^[A-Za-z0-9+/\s]+={0,2}$/.test(value)) {
+      if (byteSize > this.maxBytes * 3 / 4 && this.isLikelyBase64Payload(value)) {
         onTruncate();
         return `[base64 payload omitted; original_byte_size=${ byteSize }]`;
       }
@@ -96,5 +98,24 @@ export class AgentTranscriptPayloadSanitizer {
       return output;
     }
     return value;
+  }
+
+  private isLikelyBase64Payload(value: string): boolean {
+    // Ordinary prose and low-entropy tool output can use only base64 alphabet characters
+    // (for example, a repeated "x"). Treat only long, unbroken, varied strings as
+    // probable raw encodings; explicit media data URIs are handled above.
+    if (/\s/.test(value) || value.length % 4 !== 0 || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(value)) return false;
+
+    const sample = value.slice(0, 4096);
+    const frequencies = new Map<string, number>();
+    for (const character of sample) frequencies.set(character, (frequencies.get(character) ?? 0) + 1);
+    if (frequencies.size < 12) return false;
+
+    let entropy = 0;
+    for (const count of frequencies.values()) {
+      const probability = count / sample.length;
+      entropy -= probability * Math.log2(probability);
+    }
+    return entropy >= 4.5;
   }
 }
