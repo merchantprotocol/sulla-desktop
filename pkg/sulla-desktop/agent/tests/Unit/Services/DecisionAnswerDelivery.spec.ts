@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import '../../Support/TestHomeEnv';
 
@@ -266,11 +266,14 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
   let dir: string;
 
   /** Route the shared Postgres client to the in-process database, as the store and history model use it. */
-  async function database() {
+  async function initializeDatabase() {
     const { PGlite } = await import('@electric-sql/pglite');
-    const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
     pg = new PGlite();
     await pg.exec(SCHEMA);
+  }
+
+  async function routeDatabaseClient() {
+    const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
     const db = { query: async(text: string, params?: any[]) => { const r = await pg.query(text, params ?? []); return { rows: r.rows, rowCount: r.affectedRows ?? null } } };
     vi.spyOn(postgresClient, 'transaction').mockImplementation(async(work: any) => {
       await pg.query('BEGIN');
@@ -283,7 +286,6 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       const result = await pg.query(text, params ?? []);
       return { ...result, rowCount: result.affectedRows ?? null } as any;
     });
-    return db;
   }
 
   /** The backend conversation SullaLogger recorded at thread creation, on the shared transport default. */
@@ -334,11 +336,16 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     return { inbox, load, states, receiver: () => inbox.dispatchToAgent.mock.calls[0]?.[5] };
   }
 
-  beforeEach(async() => { await database(); await backendConversation() });
+  beforeAll(async() => { await initializeDatabase() });
+  beforeEach(async() => {
+    await pg.exec('TRUNCATE conversation_history, human_decisions, agent_jobs, agent_job_tasks RESTART IDENTITY CASCADE');
+    await routeDatabaseClient();
+    await backendConversation();
+  });
   afterEach(async() => {
-    await pg?.close();
     if (dir) (await import('node:fs')).rmSync(dir, { recursive: true, force: true });
   });
+  afterAll(async() => { await pg?.close(); });
 
   it.each([
     ['the recorded shared default', 'rebuilt from the conversation log', 'sulla-desktop'],
