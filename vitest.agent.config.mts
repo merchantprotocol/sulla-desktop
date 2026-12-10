@@ -107,6 +107,7 @@ if (agentTestConfig.test) {
   agentTestConfig.test.include = [
     ...(agentTestConfig.test.include ?? []),
     'pkg/sulla-desktop/components/studio/teams/TeamsListEditor.spec.ts',
+    'pkg/sulla-desktop/pages/capture-studio/services/CapturePipAssignmentPolicy.spec.ts',
     'pkg/sulla-desktop/main/startup/OwnerChatNavigationService.spec.ts',
     'pkg/sulla-desktop/main/startup/InlineBrowserSessionIpc.spec.ts',
     'pkg/sulla-desktop/main/graphToolSurface.spec.ts',

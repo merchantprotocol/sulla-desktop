@@ -465,6 +465,7 @@ import { useMediaSources, QUALITY_PRESETS, type CropRegion, type QualityPreset, 
 import { listAudioDevices } from './capture-studio/composables/useMicCapture';
 import { useMicRecording, type MicQualityMode } from './capture-studio/composables/useMicRecording';
 import { CaptureSessionLifecycle } from './capture-studio/effects/CaptureSessionLifecycle';
+import { CapturePipAssignmentPolicy } from './capture-studio/services/CapturePipAssignmentPolicy';
 import { CaptureSourceTileReplacer } from './capture-studio/services/CaptureSourceTileReplacer';
 import { CaptureWatchDeviceCatalog } from './capture-studio/services/CaptureWatchDeviceCatalog';
 import { CaptureWatchSourceProjector, type CaptureWatchDeviceOption } from './capture-studio/services/CaptureWatchSourceProjector';
@@ -581,6 +582,7 @@ function toggleSourcePause(id: string): void {
 }
 
 const assign = reactive({ primary: 'screen', pip: 'cam' });
+const pipAssignmentPolicy = new CapturePipAssignmentPolicy();
 
 interface Source {
   id:      string;
@@ -880,6 +882,8 @@ function autoAssign() {
   } else if (currentLayout.value === 'screenonly' || currentLayout.value === 'camonly') {
     if (vids.length >= 2) currentLayout.value = 'pip';
   }
+
+  pipAssignmentPolicy.apply(assign, vids, currentLayout.value);
 }
 
 function readManifestTrackFiles(sessionDir: string): Record<string, string> {
