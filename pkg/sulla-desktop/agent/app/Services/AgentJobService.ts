@@ -95,7 +95,6 @@ boundJobList(allJobs: AgentJob[], limit: number, includeFinished: boolean): Agen
 async getJobsForList(limit = 25, includeFinished = true): Promise<AgentJob[]> { return this.states.list(limit, includeFinished); }
 async getLiveJobsForRoster(): Promise<AgentJob[]> { return this.states.jobsForRoster(); }
 async runningWorkerCount(): Promise<number> { return this.repository.countRunningNonTabTasks(); }
-async budgetWorkerCount(): Promise<number> { return this.repository.countBudgetWorkers(); }
 
 /**
  * Task status is the source of truth; job.status is a rollup of its

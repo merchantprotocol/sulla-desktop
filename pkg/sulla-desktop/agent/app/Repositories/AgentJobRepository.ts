@@ -358,21 +358,6 @@ export class AgentJobRepository extends Repository<AgentJobModel> {
     return Number(row?.count) || 0;
   }
 
-  /** Same manager-task exclusion as BudgetWorkerAdmission.countBudgetWorkers, using indexed relations. */
-  async countBudgetWorkers(): Promise<number> {
-    const row = await this.connection.first(`SELECT count(*)::int AS count
-      FROM agent_job_tasks task
-      JOIN agent_jobs job ON job.job_id = task.job_id
-      WHERE task.task_status = 'running'
-        AND COALESCE(job.visibility, 'hidden') <> 'tab'
-        AND NOT EXISTS (
-          SELECT 1 FROM agent_jobs child
-          WHERE child.parent_job_id = job.job_id
-            AND (child.parent_task_index IS NULL OR child.parent_task_index = task.task_index)
-        )`);
-    return Number(row?.count) || 0;
-  }
-
   /**
    * Live Agents projection input: every running/parked job, jobs that ended within `recentMs`, and the
    * ancestor chain of each (so root threads still resolve). Replaces a full-table read of every job
