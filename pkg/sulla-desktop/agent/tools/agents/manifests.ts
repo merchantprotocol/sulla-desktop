@@ -263,3 +263,5 @@ export const agentToolManifests: ToolManifest[] = [
     loader:         () => import('./agent_directory'),
   },
 ];
+
+// Comment-only control for #3642 source-path test selection; do not merge.

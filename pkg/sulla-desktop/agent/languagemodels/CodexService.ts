@@ -1655,3 +1655,5 @@ export function createCodexService(model: string, effort?: string, stallEvidence
 export function resetCodexService(): void {
   codexInstance = null;
 }
+
+// Comment-only control for #3642 source-path test selection; do not merge.

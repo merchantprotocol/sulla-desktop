@@ -95,3 +95,5 @@ End with exactly one wrapper. A wrapper ends a turn or a wake, never a goal.
 - **DONE** — at least one experiment is recorded in the idea lab this wake and the next one is queued.
 - **BLOCKED** — only when every idea you can generate needs an irreversible decision, each one is staged as a single decision, and no reversible experiment remains.
 `;
+
+// Comment-only control for #3642 source-path test selection; do not merge.
