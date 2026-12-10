@@ -328,7 +328,9 @@ export class FileWriteMonitor {
   private trackWriteStream(stream: fs.WriteStream, targetPath: string | undefined): void {
     if (!targetPath || this.trackedStreams.has(stream)) return;
     this.trackedStreams.add(stream);
-    let descriptor = typeof stream.fd === 'number' ? stream.fd : undefined;
+    // Node's runtime WriteStream exposes fd, but @types/node does not declare it.
+    const streamFd = (stream as fs.WriteStream & { fd?: unknown }).fd;
+    let descriptor = typeof streamFd === 'number' ? streamFd : undefined;
     if (descriptor !== undefined) {
       this.pathsByDescriptor.set(descriptor, targetPath);
       this.streamDescriptors.add(descriptor);
