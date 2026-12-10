@@ -54,6 +54,7 @@ class InMemoryDecisionServiceFixture {
     ancestry: vi.fn(async() => []),
     findById: vi.fn(async(id: string) => this.records.get(id)),
     findApproval: vi.fn(async(_session: string, key: string, value: string) => [...this.records.values()].find(record => record.kind === 'approval' && record.payload?.[key] === value)),
+    openPublishApprovalsForFile: vi.fn(async() => []),
   };
   readonly service = new DecisionService(undefined, {
     decisions: this.repository as any,
