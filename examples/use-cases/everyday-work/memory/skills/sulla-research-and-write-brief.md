@@ -21,7 +21,7 @@ scope: [everyday-work, tool-browser, sulla-files, sulla-memory]
 
 **Check:** Every material claim traces to a source actually read; competing claims are reconciled or flagged; all hidden tabs are closed; the saved brief reads back from its canonical Files path.
 
-**Cleanup:** Close hidden tabs and remove scratch notes from `/mnt/worktrees/_scratch/<job>/`. Keep only the finished brief in Files.
+**Cleanup:** Close hidden tabs and remove scratch notes from your own container. Keep only the finished brief in Files.
 
 **Don't:**
 - Don't mistake search snippets, rankings, testimonials, or vendor copy for independent proof.

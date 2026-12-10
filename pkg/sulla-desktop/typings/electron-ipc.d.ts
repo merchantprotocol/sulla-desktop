@@ -752,6 +752,7 @@ export interface IpcMainInvokeEvents {
   'files-storage-cleanup:prepared-plan': () => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupPlan | undefined;
   'files-storage-cleanup:plan': (input:{ targetIds:string[] }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupPlan;
   'files-storage-cleanup:confirm': (input:{ planId:string }) => import('@pkg/main/storageCleanup/StorageCleanupService').StorageCleanupReceipt;
+  'agent-container-prune:status': () => import('@pkg/main/agentContainerPrune/AgentContainerPruneTypes').AgentContainerPruneStatus;
   'sulla-files:collections':     () => any[];
   'sulla-files:folders': (input: { collectionId:string; details?:boolean }) => (string | import('@pkg/sulla-desktop/pages/files/types').FilesFolderState)[];
   'sulla-files:operation-capabilities': (input: { collectionId:string }) => {
