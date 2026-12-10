@@ -34,7 +34,7 @@ import { ChatCompletionsServer, getChatCompletionsServer } from '../../../../mai
 import { ExecWorker } from '../../../tools/meta/exec';
 import * as commandRunner from '../../../tools/util/CommandRunner';
 import { ContainerSessionLeases } from '../../../services/ContainerSessionLeases';
-import { agentContainerRuntimeRegistry } from '../../../services/AgentContainerRuntimeRegistry';
+import { agentContainerRuntimeRegistry, type AgentContainerRuntimeBinding } from '../../../services/AgentContainerRuntimeRegistry';
 import { deriveCapabilitySigningKey, verifyCapabilityToken, issueCapabilityToken } from '@pkg/runtime/capabilityToken';
 import { HttpDesktopExecutor } from '../../../../../../packages/runtime-protocol/src/desktopExecutor';
 import { getMCPServerHost, MCPServerHost } from '../../../../main/MCPServerHost';
@@ -863,9 +863,9 @@ describe('Clerk guarded egress', () => {
     const host = new MCPServerHost();
     const name = 'clerk_update_user';
     const state = { metadata: { agentId: context.agent_id, threadId: context.thread_id, allowedToolNames: [name] } } as BaseThreadState;
-    const binding = mode === 'container' ? {
+    const binding: AgentContainerRuntimeBinding | undefined = mode === 'container' ? {
       podId: 'test-pod', subject: context.sub, agentId: context.agent_id, threadId: context.thread_id,
-      jobId: context.job_id, taskIndex: 0, deviceId: 'device', workspacePath: '/fixture',
+      jobId: context.job_id!, taskIndex: 0, deviceId: 'device', workspacePath: '/fixture',
     } : undefined;
     host['port'] = 1;
     const { id } = host.registerSession(state, 60_000, binding);

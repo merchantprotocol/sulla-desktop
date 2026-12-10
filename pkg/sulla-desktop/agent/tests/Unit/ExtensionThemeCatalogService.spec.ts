@@ -827,7 +827,7 @@ describe('headless extension theme catalog service', () => {
       },
     });
     for (const extensionId of [owner, other]) {
-      hooks.register({
+      hooks.register<ExtensionThemeAvailabilityPayload>({
         extensionId,
         hook: 'on_theme_availability_changed',
         handler: async(payload) => { deliveries.push({ extensionId, payload }); },
@@ -906,7 +906,7 @@ describe('headless extension theme catalog service', () => {
       safeSchemas: { on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA },
     });
     for (const extensionId of [owner, other]) {
-      hooks.register({
+      hooks.register<ExtensionThemeAvailabilityPayload>({
         extensionId,
         hook: 'on_theme_availability_changed',
         handler: async(payload) => { deliveries.push({ extensionId, payload }); },
@@ -983,12 +983,12 @@ describe('headless extension theme catalog service', () => {
         hook === 'on_theme_availability_changed' && [owner, other].includes(extensionId),
       safeSchemas: { on_theme_availability_changed: EXTENSION_THEME_AVAILABILITY_SCHEMA },
     });
-    hooks.register({
+    hooks.register<ExtensionThemeAvailabilityPayload>({
       extensionId: owner,
       hook: 'on_theme_availability_changed',
       handler: async(payload) => { originalCalls.push(payload); },
     });
-    hooks.register({
+    hooks.register<ExtensionThemeAvailabilityPayload>({
       extensionId: other,
       hook: 'on_theme_availability_changed',
       handler: async(payload) => { otherCalls.push(payload); },
@@ -1000,7 +1000,7 @@ describe('headless extension theme catalog service', () => {
     hooks.replaceAll([{
       extensionId: owner,
       hook: 'on_theme_availability_changed',
-      handler: async(payload) => { replacementCalls.push(payload); },
+      handler: async(payload: Readonly<ExtensionThemeAvailabilityPayload>) => { replacementCalls.push(payload); },
     }]);
     resolveSecondGrant(true);
     await pendingDispatch;
