@@ -344,8 +344,16 @@ describe('useThreadAgentActivity', () => {
       snapshot: ref<AgentStateSnapshot>({ version: 1, generatedAt: iso(now), rows: [] }),
       threadId: ref<string | undefined>('thread-a'), transcript, now: () => now,
     });
-    transcript.value = [{ id: 'live-private-tool' as Message['id'], kind: 'tool', createdAt: now + 1,
-      tool: 'Browser', recordedToolName: 'Browser', desc: 'Search the public page', input: secret, status: 'running' } as Message];
+    const historical = { id: 'historical-private-tool' as Message['id'], kind: 'tool', createdAt: now - 1,
+      tool: 'Read', recordedToolName: 'Read', desc: 'Historical private step', input: secret, status: 'running' } as Message;
+    transcript.value = [historical];
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(activity.checkIns.value).toEqual([]);
+
+    const live = { id: 'live-private-tool' as Message['id'], kind: 'tool', createdAt: now + 1,
+      tool: 'Browser', recordedToolName: 'Browser', desc: 'Search the public page', input: secret, status: 'running' } as Message;
+    transcript.value = [historical, live];
     await nextTick();
     await vi.advanceTimersByTimeAsync(100);
 
