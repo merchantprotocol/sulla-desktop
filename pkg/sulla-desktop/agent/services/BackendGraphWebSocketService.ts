@@ -64,7 +64,9 @@ import { firstRunTrace } from '@pkg/utils/firstRunTraceSink';
 import { DelegatedTurnPreparer } from './DelegatedTurnPreparer';
 import { ReceiverRunGuard } from './ReceiverRunGuard';
 import { CompletionConsumptionRecorder } from './CompletionConsumptionRecorder';
-import { ParentInputWaitRecorder, type ParentInputWaitKind, type ParentInputWaitRecord } from './ParentInputWaitRecorder';
+import type { ParentInputWaitRecorder, ParentInputWaitKind, ParentInputWaitRecord } from './ParentInputWaitRecorder';
+import { parentInputWaitRecorderProvider as sharedParentInputWaitRecorderProvider, type ParentInputWaitRecorderProvider } from './ParentInputWaitRecorderProvider';
+import type { ConsumedInputRegistry } from './ConsumedInputRegistry';
 import { AgentParentLifecycleNoticeService } from '../app/Services/AgentParentLifecycleNoticeService';
 import { AgentParentLifecycleWakePolicy } from '../app/Services/AgentParentLifecycleWakePolicy';
 import { SupportSessionPolicy } from './SupportSessionPolicy';
@@ -244,10 +246,11 @@ export class BackendGraphWebSocketService {
   private recoveryStarted = false;
   private readonly recoveryCutoff = Date.now();
   private readonly agentInbox: AgentInbox;
+  private readonly parentInputWaitRecorder: ParentInputWaitRecorder;
+  private readonly consumedInputRegistry: ConsumedInputRegistry;
   private readonly parentLifecycleNotices: AgentParentLifecycleNoticeService;
   private readonly parentLifecycleWakePolicy: AgentParentLifecycleWakePolicy;
   private readonly decisionAnswerTaskPolicy = new AgentJobTaskStatusPolicy();
-  private readonly parentInputWaitRecorder = new ParentInputWaitRecorder();
   private readonly activeCompletionConsumptions = new Map<string, CompletionConsumptionRecorder>();
   private decisionAnswerRetry?:           ReturnType<typeof setTimeout>;
   private decisionAnswerRetrying = false;
@@ -521,7 +524,8 @@ export class BackendGraphWebSocketService {
   }
 
   private hasParentInput(state: AgentGraphState, kind: ParentInputWaitKind, inputId: string): boolean {
-    return state.messages.some((message: any) => Array.isArray(message?.metadata?.parentInputWait)
+    return state.messages.some((message: any) => message?.metadata?.steerPending === true
+      && Array.isArray(message?.metadata?.parentInputWait)
       && message.metadata.parentInputWait.some((wait: ParentInputWaitRecord) => wait.kind === kind && wait.inputId === inputId));
   }
 
@@ -645,6 +649,78 @@ export class BackendGraphWebSocketService {
     };
   }
 
+  /** A consumed input may still be present in a replay queue after its source ack failed. */
+  private async filterConsumedFollowUpInputs(
+    leftovers: any[],
+    completions: PendingCompletion[],
+  ): Promise<{ leftovers: any[]; completions: PendingCompletion[] }> {
+    const waitsByMessage = leftovers.map(message => ({
+      message,
+      waits: Array.isArray(message.metadata?.parentInputWait) ? message.metadata.parentInputWait as ParentInputWaitRecord[] : [],
+    }));
+    const completionEntries = [...new Map([
+      ...completions,
+      ...leftovers.flatMap(message => DeferredStallInput.read(message)?.entries ?? []),
+      ...leftovers.flatMap(message => Array.isArray(message.metadata?.completionEntries) ? message.metadata.completionEntries as PendingCompletion[] : []),
+    ].map(entry => [CompletionKey.of(entry), entry])).values()];
+    const inputIds = [...new Set([
+      ...waitsByMessage.flatMap(({ waits }) => waits.map(wait => wait.inputId)),
+      ...completionEntries.map(CompletionKey.of),
+    ].filter(Boolean))];
+    const consumedIds = new Set(await this.consumedInputRegistry.findConsumed(inputIds));
+    if (!consumedIds.size) return { leftovers, completions };
+
+    const acknowledgedWaitIds = new Set<string>();
+    const acknowledgedCompletionIds = new Set<string>();
+    for (const { message, waits } of waitsByMessage) {
+      const consumedWaits = waits.filter(wait => consumedIds.has(wait.inputId) && !acknowledgedWaitIds.has(wait.inputId));
+      if (!consumedWaits.length) continue;
+      const waitIds = new Set(consumedWaits.map(wait => wait.inputId));
+      const matchingCompletions = completionEntries.filter(entry => waitIds.has(CompletionKey.of(entry)));
+      await this.parentInputWaitRecorder.acknowledgeConsumed(consumedWaits.map(wait => wait.inputId), () =>
+        this.parentInputWaitRecorder.acknowledgeParentInputWaits(consumedWaits, {
+          ...message.metadata,
+          ...(matchingCompletions.length ? { completionEntries: matchingCompletions } : {}),
+        }));
+      for (const wait of consumedWaits) {
+        acknowledgedWaitIds.add(wait.inputId);
+        if (wait.kind === 'completion' && matchingCompletions.some(entry => CompletionKey.of(entry) === wait.inputId)) {
+          acknowledgedCompletionIds.add(wait.inputId);
+        }
+      }
+    }
+
+    const unacknowledgedCompletions = completionEntries.filter(entry => {
+      const inputId = CompletionKey.of(entry);
+      return consumedIds.has(inputId) && !acknowledgedCompletionIds.has(inputId);
+    });
+    if (unacknowledgedCompletions.length) {
+      const ids = unacknowledgedCompletions.map(CompletionKey.of);
+      await this.parentInputWaitRecorder.acknowledgeConsumed(ids, async() => {
+        for (const entry of unacknowledgedCompletions) {
+          if (CompletionKey.isTaskCompletion(entry)) {
+            await agentJobProvider.service.markTaskCompletionFirstDelivered(entry.jobId, entry.taskIndex, Date.now());
+          }
+          await agentJobProvider.completionAcknowledgements.acknowledge(entry);
+        }
+      });
+    }
+
+    const stillPending = (message: any): boolean => {
+      const waits = Array.isArray(message.metadata?.parentInputWait) ? message.metadata.parentInputWait as ParentInputWaitRecord[] : [];
+      const messageCompletions = [
+        ...(DeferredStallInput.read(message)?.entries ?? []),
+        ...(Array.isArray(message.metadata?.completionEntries) ? message.metadata.completionEntries as PendingCompletion[] : []),
+      ];
+      return !waits.some(wait => consumedIds.has(wait.inputId))
+        && !messageCompletions.some(entry => consumedIds.has(CompletionKey.of(entry)));
+    };
+    return {
+      leftovers: leftovers.filter(stillPending),
+      completions: completions.filter(entry => !consumedIds.has(CompletionKey.of(entry))),
+    };
+  }
+
   private injectActiveParentInput(
     channelId: string,
     threadId: string,
@@ -748,9 +824,16 @@ export class BackendGraphWebSocketService {
       inboxReceiverResolver?: AgentInboxReceiverResolver;
       inboxRunGuard?: ReceiverRunGuard;
       chatRunLoopGuard?: ChatRunLoopGuard;
+      parentInputWaitRecorderProvider?: ParentInputWaitRecorderProvider;
     } = {},
   ) {
-    const repository = dependencies.inboxRepository ?? new PostgresAgentInboxRepository(new DesktopPostgresConnection(postgresClient));
+    const recorderProvider = dependencies.parentInputWaitRecorderProvider ?? sharedParentInputWaitRecorderProvider;
+    this.parentInputWaitRecorder = recorderProvider.get();
+    this.consumedInputRegistry = recorderProvider.getConsumedInputRegistry();
+    const repository = dependencies.inboxRepository ?? new PostgresAgentInboxRepository(
+      new DesktopPostgresConnection(postgresClient),
+      this.consumedInputRegistry,
+    );
     this.chatRunLoopGuard = dependencies.chatRunLoopGuard ?? new ChatRunLoopGuard();
     this.parentLifecycleWakePolicy = new AgentParentLifecycleWakePolicy(agentJobProvider.jobs, {
       hasPendingDecision: threadId => this.hasPendingDecision(threadId),
@@ -3177,8 +3260,9 @@ export class BackendGraphWebSocketService {
           // A steer that landed after the agent's last look at the transcript
           // would otherwise sit unread in an idle thread. Run it as a new turn.
           // Skipped when the run was stopped by the user — stop means stop.
-          const leftovers = !loopGuardRejected && state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
-          const completions = !loopGuardRejected && !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
+          let leftovers = !loopGuardRejected && state && !runAbort?.signal.aborted ? takePendingSteers(state as any) : [];
+          let completions = !loopGuardRejected && !runAbort?.signal.aborted ? takeAgentCompletions(channelId, threadId) : [];
+          ({ leftovers, completions } = await this.filterConsumedFollowUpInputs(leftovers, completions));
           if (leftovers.length || completions.length) {
             const completionSteers = leftovers.filter(message => DeferredStallInput.read(message)
               || (message.metadata?.source === 'sub_agent_completion' && Array.isArray(message.metadata.completionEntries)));
@@ -3229,11 +3313,18 @@ export class BackendGraphWebSocketService {
               console.warn('[BackendGraphWS] Failed to check for stranded orchestrator messages:', (err as Error).message);
               return [];
             });
-            if (pendingJobMessages.length) {
-              const text = pendingJobMessages.map(entry => entry.message).join('\n\n');
-              console.log(`[BackendGraphWS] ${ pendingJobMessages.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
+            const consumedJobMessageIds = [...await this.consumedInputRegistry.findConsumed(pendingJobMessages.map(entry => entry.id))];
+            if (consumedJobMessageIds.length) {
+              await this.parentInputWaitRecorder.acknowledgeConsumed(consumedJobMessageIds, () =>
+                AgentJobMessagingModel.markMessagesDelivered(consumedJobMessageIds, threadId));
+            }
+            const consumedJobMessageIdSet = new Set(consumedJobMessageIds);
+            const deliverableJobMessages = pendingJobMessages.filter(entry => !consumedJobMessageIdSet.has(entry.id));
+            if (deliverableJobMessages.length) {
+              const text = deliverableJobMessages.map(entry => entry.message).join('\n\n');
+              console.log(`[BackendGraphWS] ${ deliverableJobMessages.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
               this.dispatchToAgent(channelId, triggerType, `[Message from orchestrator]\n${ text }`, threadId, scopedWorkflowId, overrideAgentId, inputSource, {
-                source: 'orchestrator_job_message', jobMessageIds: pendingJobMessages.map(entry => entry.id), jobMessageThreadId: threadId,
+                source: 'orchestrator_job_message', jobMessageIds: deliverableJobMessages.map(entry => entry.id), jobMessageThreadId: threadId,
               })
                 .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up orchestrator message:', err));
             }
