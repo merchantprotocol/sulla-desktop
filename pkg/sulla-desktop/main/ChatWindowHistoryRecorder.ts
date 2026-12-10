@@ -29,12 +29,15 @@ interface ThreadRuntime {
   pendingMessages: Map<string, Message>;
   pendingA2aStatuses: Map<string, NonNullable<ChatMessage['a2aDeliveryStatus']>>;
   noHeaderLogged: boolean;
+  lastUsedAt: number;
   flushTimer?: ReturnType<typeof setTimeout>;
   flushPromise?: Promise<void>;
 }
 
 /** Writes the same projected chat rows independently of renderer subscriptions. */
 export class ChatWindowHistoryRecorder {
+  private static readonly MAX_RUNTIMES = 50;
+  private static readonly IDLE_RUNTIME_TTL_MS = 30 * 60 * 1_000;
   private readonly runtimes = new Map<string, ThreadRuntime>();
 
   constructor(
@@ -104,7 +107,12 @@ export class ChatWindowHistoryRecorder {
   private runtime(channelId: string, threadId: string): ThreadRuntime {
     const key = `${ channelId }\u0000${ threadId }`;
     const existing = this.runtimes.get(key);
-    if (existing) return existing;
+    if (existing) {
+      existing.lastUsedAt = Date.now();
+      return existing;
+    }
+
+    this.evictIdleRuntimes(Date.now());
 
     const context = {
       messages: [],
@@ -128,8 +136,10 @@ export class ChatWindowHistoryRecorder {
       pendingMessages: new Map(),
       pendingA2aStatuses: new Map(),
       noHeaderLogged: false,
+      lastUsedAt: Date.now(),
     };
     this.runtimes.set(key, runtime);
+    this.evictIdleRuntimes(runtime.lastUsedAt);
     return runtime;
   }
 
@@ -181,7 +191,9 @@ export class ChatWindowHistoryRecorder {
       })
       .finally(() => {
         runtime.flushPromise = undefined;
+        runtime.lastUsedAt = Date.now();
         if (runtime.pendingMessages.size) this.scheduleFlush(runtime, channelId, threadId, retryDelay);
+        this.evictIdleRuntimes(runtime.lastUsedAt);
       });
     return runtime.flushPromise;
   }
@@ -228,6 +240,26 @@ export class ChatWindowHistoryRecorder {
       runtime.pendingMessages.delete(message.id);
     }
     messages.splice(0, messages.length, ...bounded);
+  }
+
+  private evictIdleRuntimes(now: number): void {
+    const idle = [...this.runtimes.entries()].filter(([, runtime]) =>
+      runtime.pendingMessages.size === 0 && runtime.pendingPayloads.size === 0
+      && !runtime.flushTimer && !runtime.flushPromise && !runtime.context.graphRunning.value,
+    );
+    for (const [key, runtime] of idle) {
+      if (now - runtime.lastUsedAt <= ChatWindowHistoryRecorder.IDLE_RUNTIME_TTL_MS) continue;
+      this.runtimes.delete(key);
+    }
+
+    const remaining = [...this.runtimes.entries()]
+      .filter(([, runtime]) => runtime.pendingMessages.size === 0 && runtime.pendingPayloads.size === 0
+        && !runtime.flushTimer && !runtime.flushPromise && !runtime.context.graphRunning.value)
+      .sort(([, a], [, b]) => a.lastUsedAt - b.lastUsedAt);
+    for (const [key] of remaining) {
+      if (this.runtimes.size <= ChatWindowHistoryRecorder.MAX_RUNTIMES) break;
+      this.runtimes.delete(key);
+    }
   }
 
   private readFrame(value: unknown): WebSocketMessage | null {
