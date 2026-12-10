@@ -662,6 +662,8 @@ export class ChatController {
       const result = await ipcRenderer.invoke('chat-messages:load-before', {
         threadId: this.thread.value.id,
         cursor: this.historyCursor ?? undefined,
+        // No cursor yet (e.g. a cached partial tail): page back from the oldest held message.
+        beforeMessageId: this.historyCursor ? undefined : this.thread.value.messages[0]?.id,
         limit,
       });
       if (!result?.success) return 0;
