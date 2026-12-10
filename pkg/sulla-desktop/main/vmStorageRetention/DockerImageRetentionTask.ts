@@ -10,11 +10,6 @@ import type { VmStorageMaintenanceSettings } from './VmStorageMaintenanceSetting
 import { VmRetentionReceipts, type VmGuestCommandPort, type VmRetentionReceipt, type VmRetentionTask, type VmRetentionTaskContext, type VmRetentionTaskSchedule } from './VmStorageRetentionTypes';
 
 /** Snapshot blockers that only concern size accounting; the generation policy does not need exact sizes. */
-const SIZE_ONLY_BLOCKERS = new Set([
-  'docker-image-total-size-unavailable',
-  'docker-image-exclusive-size-inventory-incomplete',
-  'docker-image-exclusive-size-unavailable',
-]);
 const MAX_ADAPTER_PLANS = 5;
 const MAX_GENERATION_REMOVALS = 20;
 
@@ -28,6 +23,11 @@ const MAX_GENERATION_REMOVALS = 20;
  * Non-managed images (local builds, moby/buildkit, redis…) are only reported.
  */
 export class DockerImageRetentionTask implements VmRetentionTask {
+  private static readonly SIZE_ONLY_BLOCKERS: ReadonlySet<string> = new Set([
+  'docker-image-total-size-unavailable',
+  'docker-image-exclusive-size-inventory-incomplete',
+  'docker-image-exclusive-size-unavailable',
+]);
   readonly name = 'docker-images';
 
   constructor(
@@ -44,7 +44,7 @@ export class DockerImageRetentionTask implements VmRetentionTask {
 
   async run(context: VmRetentionTaskContext): Promise<VmRetentionReceipt> {
     const snapshot = await this.owner.inspect();
-    const hardBlockers = (snapshot.blockers ?? []).filter(code => !SIZE_ONLY_BLOCKERS.has(code));
+    const hardBlockers = (snapshot.blockers ?? []).filter(code => !DockerImageRetentionTask.SIZE_ONLY_BLOCKERS.has(code));
     if (!snapshot.pins.complete || hardBlockers.length) {
       return VmRetentionReceipts.blocked('docker-image-inventory-incomplete', 0, hardBlockers.slice(0, 5));
     }
@@ -60,7 +60,7 @@ export class DockerImageRetentionTask implements VmRetentionTask {
     } else if (removals.length) {
       // Re-inspect immediately before removing; act only on images both plans agree on.
       const fresh = await this.owner.inspect();
-      const freshHard = (fresh.blockers ?? []).filter(code => !SIZE_ONLY_BLOCKERS.has(code));
+      const freshHard = (fresh.blockers ?? []).filter(code => !DockerImageRetentionTask.SIZE_ONLY_BLOCKERS.has(code));
       if (!fresh.pins.complete || freshHard.length) return VmRetentionReceipts.blocked('docker-image-inventory-incomplete-before-remove', 0, notes);
       const freshPlan = this.policy.plan(fresh);
       for (const removal of removals) {

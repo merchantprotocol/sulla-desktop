@@ -11,7 +11,7 @@ import type {
   AgentWorkspaceOwner,
   AgentWorkspaceTaskThreadRow,
 } from './AgentContainerPruneTypes';
-import type { AgentWorkspaceTaskThreadPort } from './AgentWorkspaceTaskThreadRepository';
+import type { AgentWorkspaceTaskThreadPort } from './repositories/AgentWorkspaceTaskThreadRepository';
 
 /** Delegated identity taken from a container that this pass just pruned (its labels die with it). */
 export interface AgentWorkspaceDelegatedEvidence {

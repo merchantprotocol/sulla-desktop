@@ -14,15 +14,15 @@ import type {
 export const AGENT_WORKSPACE_LAUNCH_GRACE_MS = 10 * 60 * 1_000;
 export const AGENT_WORKSPACE_MISSING_JOB_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 
-const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'stopped']);
-const TERMINAL_TASK_STATUSES = new Set(['completed', 'blocked', 'error', 'stopped', 'lost', 'failed']);
-const REOPENABLE_TASK_STATUSES = new Set(['completed', 'blocked']);
 
 /**
  * Pure safety policy for conversation-workspace directories. Only a proven, finished hidden
  * delegated job's directory is ever removable; every other owner is kept.
  */
 export class AgentWorkspaceRetentionPolicy {
+  private static readonly REOPENABLE_TASK_STATUSES: ReadonlySet<string> = new Set(['completed', 'blocked']);
+  private static readonly TERMINAL_TASK_STATUSES: ReadonlySet<string> = new Set(['completed', 'blocked', 'error', 'stopped', 'lost', 'failed']);
+  private static readonly TERMINAL_JOB_STATUSES: ReadonlySet<string> = new Set(['completed', 'failed', 'stopped']);
   constructor(
     private readonly retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS,
     private readonly launchGraceMs = AGENT_WORKSPACE_LAUNCH_GRACE_MS,
@@ -54,12 +54,12 @@ export class AgentWorkspaceRetentionPolicy {
     const primary = this.primaryTask(owner.tasks);
     if (!primary) return this.keep('owner-unknown');
     for (const task of owner.tasks) {
-      if (!TERMINAL_JOB_STATUSES.has(task.jobStatus)) return this.keep('job-not-terminal', task.jobId, task.taskIndex);
-      if (!TERMINAL_TASK_STATUSES.has(task.taskStatus)) return this.keep('task-not-terminal', task.jobId, task.taskIndex);
+      if (!AgentWorkspaceRetentionPolicy.TERMINAL_JOB_STATUSES.has(task.jobStatus)) return this.keep('job-not-terminal', task.jobId, task.taskIndex);
+      if (!AgentWorkspaceRetentionPolicy.TERMINAL_TASK_STATUSES.has(task.taskStatus)) return this.keep('task-not-terminal', task.jobId, task.taskIndex);
     }
 
     // Completed/blocked tasks can be reopened; keep their sessions for the container retention window.
-    if (path === 'timer' && owner.tasks.some(task => REOPENABLE_TASK_STATUSES.has(task.taskStatus))) {
+    if (path === 'timer' && owner.tasks.some(task => AgentWorkspaceRetentionPolicy.REOPENABLE_TASK_STATUSES.has(task.taskStatus))) {
       // A missing finish time falls back to the directory's last write, the latest evidence of work.
       const finishedAtMs = Math.max(...owner.tasks.map(task => task.finishedAtMs ?? mtime));
       if (now - finishedAtMs < this.retentionMs) return this.keep('reopen-window', primary.jobId, primary.taskIndex);

@@ -4,7 +4,7 @@
 
 import type { DesktopPostgresConnection } from '@pkg/agent/app/Database/DesktopPostgresConnection';
 
-import type { AgentWorkspaceTaskThreadRow } from './AgentContainerPruneTypes';
+import type { AgentWorkspaceTaskThreadRow } from '../AgentContainerPruneTypes';
 
 export interface AgentWorkspaceTaskThreadPort {
   taskThreads(): Promise<AgentWorkspaceTaskThreadRow[]>;
