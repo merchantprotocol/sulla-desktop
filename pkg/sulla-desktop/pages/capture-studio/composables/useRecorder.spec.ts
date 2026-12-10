@@ -74,7 +74,10 @@ class FinalChunkRecorder {
 }
 
 function recordingStream(): MediaStream {
-  return { getVideoTracks: () => [{}], getAudioTracks: () => [] } as unknown as MediaStream;
+  return {
+    getVideoTracks: () => [{ getSettings: () => ({ width: 1920, height: 1080, frameRate: 30 }) }],
+    getAudioTracks: () => [],
+  } as unknown as MediaStream;
 }
 
 afterEach(() => {
