@@ -3,62 +3,103 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import type { ThreadPersister } from '../controller/ChatController';
-import type { ThreadState }     from '../models/Thread';
-import type { ThreadId }        from '../types/chat';
+import type { ThreadPersister, ThreadSaveDelta } from '../controller/ChatController';
+import type { ThreadState } from '../models/Thread';
+import type { Message } from '../models/Message';
+import type { ThreadId } from '../types/chat';
 
-/**
- * Persister for a tab that is still restoring its own thread.
- *
- * When a tab's browser-cache copy is missing, the chat mounts with the tab's
- * EXISTING thread id while the durable copy loads from the database. Until
- * that read settles, the chat only holds what arrived live (backend sync,
- * a default title and model), so writing it would overwrite the stored thread
- * state with placeholder values. Saves for a held thread are therefore kept
- * back, never dropped: the latest one is buffered, and release(id) hands it
- * to the owner, which merges it with the restored state and saves the result
- * once. Every other thread passes straight through to the wrapped persister.
- */
+interface HeldThreadSave {
+  state: ThreadState;
+  cacheState: ThreadState;
+  messages: Map<string, Message>;
+  removedMessageIds: Set<string>;
+  acknowledgements: Array<() => void>;
+}
+
+export interface ReleasedThreadSave {
+  delta: ThreadSaveDelta;
+  acknowledge(): void;
+}
+
+/** Holds and unions renderer deltas until a page restore has established the metadata base. */
 export class RestoringThreadPersister implements ThreadPersister {
-  private readonly held = new Map<ThreadId, ThreadState | null>();
+  private readonly held = new Map<ThreadId, HeldThreadSave | null>();
 
   constructor(private readonly inner: ThreadPersister) {}
 
-  /** Keep back saves of `id` until release(id). */
   hold(id: ThreadId): void {
     if (!this.held.has(id)) this.held.set(id, null);
   }
 
-  /** Stop holding `id` and return the latest save kept back, if any. Later saves are written normally. */
-  release(id: ThreadId): ThreadState | null {
-    const latest = this.held.get(id) ?? null;
+  /** Release a unioned message-id delta without acknowledging it before the DB write succeeds. */
+  releaseDelta(id: ThreadId): ReleasedThreadSave | null {
+    const held = this.held.get(id);
     this.held.delete(id);
-    return latest;
+    if (!held) return null;
+    const delta: ThreadSaveDelta = {
+      state: held.state,
+      cacheState: held.cacheState,
+      messages: [...held.messages.values()],
+      removedMessageIds: [...held.removedMessageIds],
+    };
+    return { delta, acknowledge: () => { for (const acknowledge of held.acknowledgements) acknowledge(); } };
   }
 
-  isHeld(id: ThreadId): boolean {
-    return this.held.has(id);
+  /** Legacy state view retained for existing restore callers. */
+  release(id: ThreadId): ThreadState | null {
+    const released = this.releaseDelta(id);
+    return released ? {
+      ...released.delta.state,
+      thread: { ...released.delta.state.thread, messages: [...released.delta.messages] },
+    } : null;
   }
 
-  /** The latest save kept back for `id`, without releasing it. */
+  isHeld(id: ThreadId): boolean { return this.held.has(id); }
+
   heldSave(id: ThreadId): ThreadState | null {
-    return this.held.get(id) ?? null;
+    const held = this.held.get(id);
+    return held ? { ...held.state, thread: { ...held.state.thread, messages: [...held.messages.values()] } } : null;
   }
 
   save(state: ThreadState): void | Promise<void> {
-    if (!this.held.has(state.thread.id)) return this.inner.save(state);
-    this.held.set(state.thread.id, state);
+    return this.saveDelta({
+      state: { ...state, thread: { ...state.thread, messages: [] } },
+      cacheState: state,
+      messages: state.thread.messages,
+      removedMessageIds: [],
+    }, () => {});
   }
 
-  load(id: ThreadId): ThreadState | null | Promise<ThreadState | null> {
-    return this.inner.load(id);
+  saveDelta(delta: ThreadSaveDelta, acknowledge: () => void): void | Promise<void> {
+    const id = delta.state.thread.id;
+    if (!this.held.has(id)) {
+      if (this.inner.saveDelta) return this.inner.saveDelta(delta, acknowledge);
+      const saved = this.inner.save(delta.cacheState);
+      return Promise.resolve(saved).then(acknowledge);
+    }
+    const held = this.held.get(id) ?? {
+      state: delta.state,
+      cacheState: delta.cacheState,
+      messages: new Map<string, Message>(),
+      removedMessageIds: new Set<string>(),
+      acknowledgements: [],
+    };
+    held.state = delta.state;
+    held.cacheState = delta.cacheState;
+    for (const message of delta.messages) {
+      held.messages.set(String(message.id), message);
+      held.removedMessageIds.delete(String(message.id));
+    }
+    for (const messageId of delta.removedMessageIds) {
+      held.messages.delete(String(messageId));
+      held.removedMessageIds.add(String(messageId));
+    }
+    held.acknowledgements.push(acknowledge);
+    this.held.set(id, held);
   }
 
-  list(): ThreadState[] | Promise<ThreadState[]> {
-    return this.inner.list();
-  }
-
-  remove(id: ThreadId): void | Promise<void> {
-    return this.inner.remove(id);
-  }
+  load(id: ThreadId): ThreadState | null | Promise<ThreadState | null> { return this.inner.load(id); }
+  list(): ThreadState[] | Promise<ThreadState[]> { return this.inner.list(); }
+  remove(id: ThreadId): void | Promise<void> { return this.inner.remove(id); }
+  flushThread(id: ThreadId): void | Promise<void> { return this.inner.flushThread?.(id); }
 }

@@ -323,21 +323,23 @@ let restoreId: ThreadId | null = null;
  * settings a person changed during the read (it records them at the human
  * action), so the selector only follows the merged thread's pin.
  */
-function adoptRestoredThread(state: ThreadState): void {
-  controller.adoptRestoredState(state);
+function adoptRestoredThread(state: ThreadState, page: { hasMore: boolean; cursor: string | null }): void {
+  controller.adoptRestoredState(state, page);
   restoreSelectorFromThread();
 }
 
 // Same bounded retry as ThreadDbRestore. A failure keeps the cached tail and the
-// tab pointer; nothing else in the open chat (run, queue, staging, model) is touched.
+// tab pointer; each read is limited to the newest page.
 async function mergeCanonicalHistoryFromDatabase(id: ThreadId): Promise<void> {
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const dbState = await persister.loadAsync(id, { preferDatabase: true });
-      if (dbState && controller.thread.value.id === id) controller.mergeCanonicalHistory(dbState.thread.messages);
+      const page = await persister.loadPageAsync(id, { preferDatabase: true });
+      if (page?.state && controller.thread.value.id === id) {
+        controller.mergeCanonicalHistory(page.state.thread.messages, page.page);
+      }
       return;
     } catch (e) {
-      console.error(`[ChatPage] full history read failed (attempt ${ attempt + 1 }):`, e);
+      console.error(`[ChatPage] history page read failed (attempt ${ attempt + 1 }):`, e);
       await new Promise(resolve => setTimeout(resolve, 2_000 * (attempt + 1)));
     }
   }
@@ -351,6 +353,7 @@ const restore = restoreId
     holder:  restoringPersister,
     store:   persister,
     adopt:   adoptRestoredThread,
+    onMissing: () => onArchivedClick(restoreId!),
     linkTab: id => { if (props.tabId) persister.setTabThread(props.tabId, id) },
   })
   : null;
@@ -714,10 +717,8 @@ async function onActivate(id: ThreadId): Promise<void> {
   if (tabId) {
     restoreChatFromHistory({ id: tabId, type: 'chat', tab_id: tabId, thread_id: row ? row.thread_id : id, title });
   } else {
-    if (!persister.load(id) && !(await persister.loadAsync(id).catch(() => null))) {
-      onArchivedClick(id);
-      return;
-    }
+    // The new tab's ThreadDbRestore owns the single paged DB read. A
+    // preflight load here duplicated that read when the tab then mounted.
     const tab = createTab('about:blank', { mode: 'chat' });
     persister.setTabThread(tab.id, id);
     if (title) updateTab(tab.id, { title });
@@ -918,7 +919,7 @@ function onNewChatEvent(): void {
 function onForkEvent(ev: Event): void {
   const detail = (ev as CustomEvent<{ fromId?: string }>).detail ?? {};
   const snapshot = controller.forkSnapshot(detail.fromId as any);
-  persister.save(snapshot);
+  persister.saveForkSnapshot(snapshot);
 }
 
 const { createTab, tabs, updateTab } = useBrowserTabs();

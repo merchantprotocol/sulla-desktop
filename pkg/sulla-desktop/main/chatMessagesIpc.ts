@@ -7,14 +7,19 @@
 // Thread state is persisted to the unified conversations store:
 // conversation_history (header + non-message thread state) and
 // conversation_messages (one row per message, original UI message in payload).
-// Channel names and return shapes are unchanged so the renderer needs no edit.
+// Renderer reads are page-bounded; explicit full-state reads stay opt-in.
 
 import type { IpcController, IpcRegistrar } from './ipc/IpcController';
+import type { ChatMessagePage, ChatThreadDelta, ChatThreadStatePage } from '../agent/database/models/ConversationThreadStore';
 
 export interface ChatThreadStatePort {
-  saveThreadState(id: string, state: any): Promise<unknown>;
+  saveThreadDelta?(id: string, delta: ChatThreadDelta): Promise<unknown>;
+  /** Legacy full-snapshot writer remains available for non-renderer callers. */
+  saveThreadState?(id: string, state: unknown): Promise<unknown>;
   loadThreadState(id: string): Promise<unknown>;
+  loadThreadStatePage?(id: string, limit: number): Promise<ChatThreadStatePage>;
   loadMessagesBefore(id: string, beforeMessageId: string, limit: number): Promise<any[]>;
+  loadMessagesBeforePage?(id: string, cursor: string | undefined, beforeMessageId: string | undefined, limit: number): Promise<ChatMessagePage>;
   deleteThreadState(id: string): Promise<unknown>;
   deleteMessages(threadId: string, messageIds: string[]): Promise<unknown>;
   getMessageCount(id: string): Promise<number>;
@@ -34,9 +39,14 @@ export class ChatMessagesIpcController implements IpcController {
   register(): void {
     const { store, log } = this;
 
-    this.ipc.handle('chat-messages:save', async(_event, id: string, state: any) => {
+    this.ipc.handle('chat-messages:save', async(_event, id: string, delta: ChatThreadDelta) => {
       try {
-        await store.saveThreadState(id, state);
+        if (!store.saveThreadDelta) throw new Error('Delta persistence is unavailable');
+        await store.saveThreadDelta(id, delta);
+        const approxBytes = typeof delta?.approxBytes === 'number'
+          ? delta.approxBytes
+          : Math.round(JSON.stringify(delta).length * 2);
+        log.log(`[ChatMessagesIpc] save threadId=${ id } messages=${ Array.isArray(delta?.messages) ? delta.messages.length : 0 } bytes≈${ approxBytes }`);
 
         return { success: true };
       } catch (err) {
@@ -46,11 +56,22 @@ export class ChatMessagesIpcController implements IpcController {
       }
     });
 
-    this.ipc.handle('chat-messages:load', async(_event, id: string) => {
+    this.ipc.handle('chat-messages:load', async(_event, id: string, options?: { full?: boolean }) => {
       try {
-        const state = await store.loadThreadState(id);
-
-        return { success: true, data: state };
+        if (options?.full) {
+          const state = await store.loadThreadState(id);
+          return { success: true, data: state, page: { hasMore: false, cursor: null } };
+        }
+        if (!store.loadThreadStatePage) throw new Error('Paged chat reads are unavailable');
+        const startedAt = Date.now();
+        const page = await store.loadThreadStatePage(id, 100);
+        const messagesLoaded = page.state?.thread?.messages?.length ?? 0;
+        log.log(`[ChatMessagesIpc] load threadId=${ id } messages=${ messagesLoaded } bytes≈${ page.approxBytes } ms=${ Date.now() - startedAt }`);
+        return {
+          success: true,
+          data: page.state,
+          page: { hasMore: page.hasMore, cursor: page.cursor },
+        };
       } catch (err) {
         log.error('[ChatMessagesIpc] Failed to load thread state:', err);
 
@@ -65,10 +86,16 @@ export class ChatMessagesIpcController implements IpcController {
       } catch (err) { log.error('[ChatMessagesIpc] Failed to load tool payload:', err); return { success: false, error: String(err) }; }
     });
 
-    this.ipc.handle('chat-messages:load-before', async(_event, input: { threadId: string; beforeMessageId: string; limit?: number }) => {
+    this.ipc.handle('chat-messages:load-before', async(_event, input: { threadId: string; cursor?: string; beforeMessageId?: string; limit?: number }) => {
       try {
-        const messages = await store.loadMessagesBefore(input.threadId, input.beforeMessageId, input.limit ?? 50);
-        return { success: true, data: messages };
+        const page = store.loadMessagesBeforePage
+          ? await store.loadMessagesBeforePage(input.threadId, input.cursor, input.beforeMessageId, input.limit ?? 50)
+          : {
+            data: await store.loadMessagesBefore(input.threadId, input.beforeMessageId ?? '', input.limit ?? 50),
+            hasMore: false,
+            cursor: null,
+          };
+        return { success: true, ...page };
       } catch (err) {
         log.error('[ChatMessagesIpc] Failed to load older messages:', err);
         return { success: false, error: String(err), data: [] };

@@ -135,9 +135,27 @@ export interface ArtifactOpenRequest {
 
 export interface ThreadPersister {
   save(state: ThreadState): void | Promise<void>;
+  /** Save a bounded metadata/tail snapshot beside only explicitly dirty message ids. */
+  saveDelta?(delta: ThreadSaveDelta, acknowledge: () => void): void | Promise<void>;
+  /** Dispatch any coalesced save now (used when the renderer is being hidden or closed). */
+  flushThread?(id: ThreadId): void | Promise<void>;
   load(id: ThreadId): ThreadState | null | Promise<ThreadState | null>;
   list(): ThreadState[] | Promise<ThreadState[]>;
   remove(id: ThreadId): void | Promise<void>;
+}
+
+export interface ThreadHistoryPage {
+  hasMore: boolean;
+  cursor: string | null;
+}
+
+export interface ThreadSaveDelta {
+  /** Thread metadata with `thread.messages` empty. */
+  state: ThreadState;
+  /** Tail-only local cache state; it is never used to replace DB history. */
+  cacheState: ThreadState;
+  messages: readonly Message[];
+  removedMessageIds: readonly string[];
 }
 
 // ─── Controller ───────────────────────────────────────────────────
@@ -179,6 +197,22 @@ export class ChatController {
   private partialHistory = false;
   /** Message ids removed while the history was partial; an older stored copy must not bring them back. */
   private readonly removedBeforeMerge = new Set<MessageId>();
+  /** Per-thread deltas stay dirty until the persister receives a successful DB acknowledgement. */
+  private readonly dirtyMessages = new Map<MessageId, Message>();
+  private readonly dirtyRemovedMessageIds = new Map<MessageId, number>();
+  private removalGeneration = 0;
+  private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
+  private isLoadingOlder = false;
+  private historyCursor: string | null = null;
+  private historyHasMore = false;
+  /** Boundary of the first DB page, restored when scrolling down releases older pages. */
+  private firstHistoryPage: ThreadHistoryPage | null = null;
+  private readonly historyPage = ref<ThreadHistoryPage>({ hasMore: false, cursor: null });
+  private readonly onPageHide = (): void => { this.flushPersistence(); };
+  private readonly onBeforeUnload = (): void => { this.flushPersistence(); };
+  private readonly onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') this.flushPersistence();
+  };
   /** What this chat deliberately set while the thread's stored copy is still unknown. */
   private readonly liveEdits = new LiveThreadEdits();
   private readonly channelId:  string;
@@ -239,6 +273,12 @@ export class ChatController {
     });
     this.canSend = computed(() => true);  // Always allowed; queued when running.
 
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', this.onPageHide);
+      window.addEventListener('beforeunload', this.onBeforeUnload);
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+
     if (opts.hydrateFrom) this.bus.emit({ kind: 'threadHydrated', threadId: this.thread.value.id });
   }
 
@@ -249,9 +289,14 @@ export class ChatController {
    * existing watchers or be notified separately.
    */
   newChat(): void {
+    this.flushPersistence();
+    this.dirtyMessages.clear();
+    this.dirtyRemovedMessageIds.clear();
     const blank = this.fresh();
     this.olderPagesLoaded = 0;
     this.partialHistory = false;
+    this.firstHistoryPage = null;
+    this.setHistoryPage({ hasMore: false, cursor: null });
     this.removedBeforeMerge.clear();
     this.liveEdits.end();
     this.thread.value = blank.thread;
@@ -268,6 +313,12 @@ export class ChatController {
 
   // ─── Lifecycle ──────────────────────────────────────────────────
   dispose(): void {
+    this.flushPersistence();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.onPageHide);
+      window.removeEventListener('beforeunload', this.onBeforeUnload);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     for (const t of this.timers) clearInterval(t);
     this.timers.clear();
     this.bus.clear();
@@ -587,25 +638,59 @@ export class ChatController {
     }
   }
 
-  private async deleteMessagesDurably(messageIds: MessageId[]): Promise<void> {
-    const threadId = this.thread.value.id;
-    const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
-    await ipcRenderer.invoke('chat-messages:delete-messages', { threadId, messageIds: messageIds.map(String) });
-  }
-
   // ─── Message CRUD ───────────────────────────────────────────────
   private olderPagesLoaded = 0;
 
-  prependOlder(messages: Message[]): void {
-    const ids = new Set(this.thread.value.messages.map(message => message.id));
-    const older = messages.filter(message => {
-      if (ids.has(message.id)) return false;
+  get hasMoreOlder(): boolean {
+    return this.historyPage.value.hasMore;
+  }
+
+  setHistoryPage(page: ThreadHistoryPage): void {
+    this.historyCursor = page.cursor;
+    this.historyHasMore = page.hasMore;
+    this.historyPage.value = { ...page };
+    this.partialHistory = page.hasMore;
+    if (!page.hasMore) this.removedBeforeMerge.clear();
+  }
+
+  /** Controller-owned keyset paging; transcript components never call paging IPC directly. */
+  async loadOlder(limit = 50): Promise<number> {
+    if (!this.historyHasMore || this.isLoadingOlder) return 0;
+    this.isLoadingOlder = true;
+    try {
+      const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
+      const result = await ipcRenderer.invoke('chat-messages:load-before', {
+        threadId: this.thread.value.id,
+        cursor: this.historyCursor ?? undefined,
+        limit,
+      });
+      if (!result?.success) return 0;
+      const page = result as { data?: Message[]; hasMore?: boolean; cursor?: string | null };
+      this.prependOlder(page.data ?? [], { hasMore: page.hasMore === true, cursor: page.cursor ?? null });
+      return page.data?.length ?? 0;
+    } catch (error) {
+      console.error('[ChatController] older message page failed:', error);
+      return 0;
+    } finally {
+      this.isLoadingOlder = false;
+    }
+  }
+
+  prependOlder(messages: Message[], page?: ThreadHistoryPage): void {
+    const current = this.thread.value.messages;
+    const ids = new Set(current.map(message => message.id));
+    const producerKeys = new Set(current.map(message => this.producerKey(message)).filter((key): key is string => Boolean(key)));
+    const prefixed = messages.filter(message => {
+      const producerKey = this.producerKey(message);
+      if (ids.has(message.id) || (producerKey && producerKeys.has(producerKey))) return false;
       ids.add(message.id);
+      if (producerKey) producerKeys.add(producerKey);
       return true;
     });
-    if (!older.length) return;
+    if (page) this.setHistoryPage(page);
+    if (!prefixed.length) return;
     this.olderPagesLoaded++;
-    this.thread.value = { ...this.thread.value, messages: [...older, ...this.thread.value.messages], updatedAt: Date.now() };
+    this.thread.value = { ...this.thread.value, messages: [...prefixed, ...current], updatedAt: Date.now() };
   }
 
   releaseOlderPages(): void {
@@ -613,6 +698,15 @@ export class ChatController {
     this.olderPagesLoaded = 0;
     const messages = new MessageWindow().trim(this.thread.value.messages);
     this.thread.value = { ...this.thread.value, messages };
+    // The pages just dropped can be fetched again. Keep the initial cursor,
+    // not the cursor at the oldest page we discarded.
+    const firstPage = this.firstHistoryPage;
+    if (firstPage) {
+      this.historyCursor = firstPage.cursor;
+      this.historyHasMore = firstPage.hasMore;
+      this.historyPage.value = { ...firstPage };
+      this.partialHistory = firstPage.hasMore;
+    }
   }
 
   appendMessage(m: Message): void {
@@ -623,7 +717,9 @@ export class ChatController {
       messages,
       updatedAt: Date.now(),
     };
+    this.markMessageDirty(m);
     this.bus.emit({ kind: 'messageAppended', threadId: this.thread.value.id, message: m });
+    this.persist();
   }
 
   /** Insert a retry's active row beside its retired audit row, keeping the visible reply in place. */
@@ -646,7 +742,9 @@ export class ChatController {
     next.splice(retiredIndex + 1, 0, stamped);
     const bounded = this.olderPagesLoaded ? next : new MessageWindow().trim(next);
     this.thread.value = { ...this.thread.value, messages: bounded, updatedAt: Date.now() };
+    this.markMessageDirty(stamped);
     this.bus.emit({ kind: 'messageAppended', threadId: this.thread.value.id, message: stamped });
+    this.persist();
   }
 
   /**
@@ -699,7 +797,9 @@ export class ChatController {
     const next = [...this.thread.value.messages];
     next[idx] = { ...next[idx], ...patch } as Message;
     this.thread.value = { ...this.thread.value, messages: next, updatedAt: Date.now() };
+    this.markMessageDirty(next[idx]);
     this.bus.emit({ kind: 'messageUpdated', threadId: this.thread.value.id, messageId: id, patch });
+    this.persist();
   }
 
   /** Mark every transcript segment from one provider attempt as inactive, retaining its audit row. */
@@ -748,13 +848,14 @@ export class ChatController {
   removeMessage(id: MessageId): void {
     if (this.thread.value.remote) return;
     this.recordRemovals([id]);
-    void this.deleteMessagesDurably([id]);
+    this.markMessageRemoved(id);
     this.thread.value = {
       ...this.thread.value,
       messages:  this.thread.value.messages.filter(m => m.id !== id),
       updatedAt: Date.now(),
     };
     this.bus.emit({ kind: 'messageRemoved', threadId: this.thread.value.id, messageId: id });
+    this.persist();
   }
 
   editMessage(id: MessageId, text: string): void {
@@ -777,7 +878,7 @@ export class ChatController {
     const user = msgs[userIdx] as UserMessage;
     const removedIds = msgs.slice(userIdx + 1).map(message => message.id);
     this.recordRemovals(removedIds);
-    if (removedIds.length) void this.deleteMessagesDurably(removedIds);
+    for (const id of removedIds) this.markMessageRemoved(id);
     this.thread.value = {
       ...this.thread.value,
       messages:  msgs.slice(0, userIdx + 1),
@@ -829,7 +930,9 @@ export class ChatController {
       updatedAt: Date.now(),
       messages:  slice.map(m => ({ ...m })),  // defensive copy
     };
-    const snap = this.serialize();
+    // Forks need the bounded visible slice, but thread metadata should not
+    // trigger a second copy/merge of every loaded message.
+    const snap = this.snapshotMetadata();
     return {
       ...snap,
       thread:            forkedThread,
@@ -1114,6 +1217,15 @@ export class ChatController {
    */
   bindRemote(remote: RemoteThreadBinding | undefined, messages?: readonly Message[]): void {
     this.liveEdits.record({ remote: remote ?? null });
+    this.recordRemovals((remote?.removedFromCache ?? []) as MessageId[]);
+    for (const id of remote?.removedFromCache ?? []) this.markMessageRemoved(id as MessageId);
+    if (messages) {
+      const currentById = new Map(this.thread.value.messages.map(message => [String(message.id), message]));
+      for (const message of messages) {
+        const current = currentById.get(String(message.id));
+        if (!current || (current !== message && !this.sameMessage(current, message))) this.markMessageDirty(message);
+      }
+    }
     this.thread.value = { ...this.thread.value, remote, ...(messages ? { messages: [...messages] } : {}) };
   }
 
@@ -1200,6 +1312,11 @@ export class ChatController {
     return state;
   }
 
+  /** Bounded copy for restore handoffs; never snapshots every loaded transcript row. */
+  serializeCacheTail(): ThreadState {
+    return this.snapshotCacheTail();
+  }
+
   // Every live write to queue / staged / artifacts goes through these, so an id the chat removes is
   // recorded at the removal (LiveThreadEdits) and an older stored copy can't bring it back.
   private writeQueue(next: QueuedMessage[]): void {
@@ -1246,7 +1363,7 @@ export class ChatController {
    * Messages already here win, since they may be newer or edited; messages the canonical
    * list does not have yet stay after it. Nothing else in the chat changes.
    */
-  mergeCanonicalHistory(canonical: readonly Message[]): void {
+  mergeCanonicalHistory(canonical: readonly Message[], page?: ThreadHistoryPage): void {
     const current = this.thread.value.messages;
     const canonicalById = new Map(canonical.map(message => [message.id, message]));
     const canonicalByProducer = new Map(canonical.flatMap(message => {
@@ -1257,13 +1374,51 @@ export class ChatController {
       const durable = canonicalById.get(message.id) ?? canonicalByProducer.get(this.producerKey(message) ?? '');
       return durable && this.preferDurableTerminalMessage(message, durable) ? durable : message;
     });
+    // A cache tail can contain a just-appended message whose DB write was
+    // interrupted. Recover only rows newer than the database's newest row;
+    // older cache rows outside this page are already durable and must not be
+    // resent just because the first page omitted them.
+    const newestCanonicalAt = canonical.at(-1)?.createdAt;
+    let newestCanonicalCurrentIndex = -1;
+    for (let index = 0; index < current.length; index++) {
+      const message = current[index];
+      if (canonicalById.has(message.id) || canonicalByProducer.has(this.producerKey(message) ?? '')) newestCanonicalCurrentIndex = index;
+    }
+    let recoveredLocalTail = false;
+    for (let index = 0; index < current.length; index++) {
+      const message = current[index];
+      const durable = canonicalById.get(message.id) ?? canonicalByProducer.get(this.producerKey(message) ?? '');
+      if (durable) {
+        if (this.preferDurableTerminalMessage(message, durable)) continue;
+        if (message !== durable && !this.sameMessage(message, durable)) {
+          this.markMessageDirty(message);
+          recoveredLocalTail = true;
+        }
+        continue;
+      }
+      if (newestCanonicalAt === undefined || (newestCanonicalCurrentIndex >= 0
+        ? index > newestCanonicalCurrentIndex
+        : message.createdAt > newestCanonicalAt)) {
+        this.markMessageDirty(message);
+        recoveredLocalTail = true;
+      }
+    }
     const byId = new RestoredThreadMerger(this.removedBeforeMerge).list(canonical, preferredLive);
     const merged = this.mergeMessagesByProducerKey(byId, preferredLive);
-    // The full history is now known, so later saves are complete snapshots again.
-    this.partialHistory = false;
-    this.removedBeforeMerge.clear();
-    if (merged.length === current.length && merged.every((message, index) => message === current[index])) return;
-    this.thread.value = { ...this.thread.value, messages: merged };
+    if (page) {
+      this.firstHistoryPage = { ...page };
+      this.setHistoryPage(page);
+    }
+    else {
+      // Legacy callers pass only an explicitly complete canonical list.
+      this.firstHistoryPage = { hasMore: false, cursor: null };
+      this.setHistoryPage({ hasMore: false, cursor: null });
+      this.removedBeforeMerge.clear();
+    }
+    if (merged.length !== current.length || !merged.every((message, index) => message === current[index])) {
+      this.thread.value = { ...this.thread.value, messages: merged };
+    }
+    if (recoveredLocalTail) this.persist();
   }
 
   private preferDurableTerminalMessage(live: Message, durable: Message): boolean {
@@ -1325,7 +1480,7 @@ export class ChatController {
    * messages, queued sends, staged attachments and artifacts merge by id.
    * Anything removed while the read was pending stays removed.
    */
-  adoptRestoredState(state: ThreadState): void {
+  adoptRestoredState(state: ThreadState, page?: ThreadHistoryPage): void {
     // The backend owns the run, so the live run state stays.
     const runState = this.runState.value;
     const snapshot = this.snapshot();
@@ -1336,7 +1491,9 @@ export class ChatController {
       thread: { ...merged.thread, messages: this.mergeMessagesByProducerKey(merged.thread.messages, live.thread.messages) },
     });
     this.runState.value = runState;
-    this.removedBeforeMerge.clear();
+    const historyPage = page ?? { hasMore: state.partialHistory === true, cursor: this.historyCursor };
+    this.firstHistoryPage = { ...historyPage };
+    this.setHistoryPage(historyPage);
   }
 
   /** The store has no copy of this thread: what the chat holds is the whole thread, settings included. */
@@ -1459,9 +1616,111 @@ export class ChatController {
   }
 
   // ─── Helpers ────────────────────────────────────────────────────
+  private markMessageDirty(message: Message): void {
+    this.dirtyRemovedMessageIds.delete(message.id);
+    this.dirtyMessages.set(message.id, message);
+  }
+
+  /** Compare one remote message at a time; never stringify a full thread for change detection. */
+  private sameMessage(left: Message, right: Message): boolean {
+    try { return JSON.stringify(left) === JSON.stringify(right); }
+    catch { return left === right; }
+  }
+
+  private markMessageRemoved(messageId: MessageId): void {
+    this.dirtyMessages.delete(messageId);
+    this.dirtyRemovedMessageIds.set(messageId, ++this.removalGeneration);
+  }
+
+  private snapshotMetadata(): ThreadState {
+    const thread = this.thread.value;
+    const remote = thread.remote;
+    const cleanRemote = remote?.removedFromCache?.length
+      ? (({ removedFromCache: _removed, ...binding }) => binding)(remote)
+      : remote;
+    return {
+      thread: { ...thread, remote: cleanRemote, messages: [] },
+      runState: this.runState.value,
+      queue: [...this.queue.value],
+      staged: [...this.staged.value],
+      voice: this.voice.value,
+      artifacts: [...this.artifacts.value.list],
+      activeArtifactId: this.artifacts.value.activeId,
+      popover: popoverClosed(),
+      modals: { which: null },
+      sidebar: this.sidebar.value,
+      connection: this.connection.value,
+      model: this.model.value,
+      ...(this.partialHistory ? { partialHistory: true } : {}),
+      ...(this.liveEdits.active ? { settingsPatch: this.liveEdits.patch() } : {}),
+    };
+  }
+
+  private snapshotCacheTail(metadata = this.snapshotMetadata()): ThreadState {
+    const allMessages = this.thread.value.remote
+      ? this.thread.value.messages.filter(message => message.kind !== 'streaming' || message.superseded === true)
+      : this.thread.value.messages;
+    const tail = allMessages.slice(-60);
+    const cacheIsPartial = this.partialHistory || tail.length < allMessages.length;
+    return {
+      ...metadata,
+      ...(cacheIsPartial ? { partialHistory: true } : {}),
+      thread: { ...metadata.thread, messages: tail },
+    };
+  }
+
+  /** Flush a debounced save at pagehide, hidden visibility, or beforeunload. */
+  flushPersistence(): void {
+    if (!this.persister) return;
+    if (this.persistenceTimer) clearTimeout(this.persistenceTimer);
+    this.persistenceTimer = undefined;
+    this.dispatchPersistence();
+    void this.persister.flushThread?.(this.thread.value.id);
+  }
+
   private persist(): void {
     if (!this.persister) return;
-    try { this.persister.save(this.serialize()) } catch (e) { console.error('[ChatController] persist failed:', e) }
+    if (this.persistenceTimer) clearTimeout(this.persistenceTimer);
+    this.persistenceTimer = setTimeout(() => {
+      this.persistenceTimer = undefined;
+      this.dispatchPersistence();
+    }, 20);
+  }
+
+  private dispatchPersistence(): void {
+    if (!this.persister) return;
+    const metadata = this.snapshotMetadata();
+    const cacheState = this.snapshotCacheTail(metadata);
+    const messages: Message[] = [];
+    for (const [id, message] of this.dirtyMessages) {
+      if (this.thread.value.remote && message.kind === 'streaming' && message.superseded !== true) {
+        this.dirtyMessages.delete(id);
+        continue;
+      }
+      messages.push(message);
+    }
+    const removals = [...this.dirtyRemovedMessageIds.keys()];
+    const removalVersions = new Map(removals.map(id => [id, this.dirtyRemovedMessageIds.get(id)!]));
+    const dirtyAtDispatch = new Map(messages.map(message => [message.id, message]));
+    const saveDelta: ThreadSaveDelta = { state: metadata, cacheState, messages, removedMessageIds: removals };
+    const acknowledge = (): void => {
+      for (const [id, sent] of dirtyAtDispatch) if (this.dirtyMessages.get(id) === sent) this.dirtyMessages.delete(id);
+      for (const [id, version] of removalVersions) {
+        if (this.dirtyRemovedMessageIds.get(id) === version) this.dirtyRemovedMessageIds.delete(id);
+      }
+    };
+    try {
+      if (this.persister.saveDelta) {
+        void Promise.resolve(this.persister.saveDelta(saveDelta, acknowledge)).catch(error => {
+          console.error('[ChatController] delta save dispatch failed:', error);
+        });
+      } else {
+        // Legacy in-memory/test persisters receive the bounded cache tail, never the complete history.
+        void Promise.resolve(this.persister.save(cacheState)).then(acknowledge).catch(error => {
+          console.error('[ChatController] cache save dispatch failed:', error);
+        });
+      }
+    } catch (error) { console.error('[ChatController] persist failed:', error); }
   }
 
   private autoTitleFromFirstUserMessage(text: string): void {
