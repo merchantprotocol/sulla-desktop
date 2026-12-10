@@ -36,10 +36,16 @@ function storedThread(extra: Partial<ThreadState> = {}, remote = true): ThreadSt
 
 function setup(load: () => Promise<ThreadState | null>) {
   const saves: ThreadState[] = [];
-  const store = { loadAsync: vi.fn(load), save: (state: ThreadState) => { saves.push(state) }, load: () => null, list: () => [], remove: () => undefined };
+  const store = {
+    loadPageAsync: vi.fn(async() => {
+      const state = await load();
+      return state ? { state, page: { hasMore: state.partialHistory === true, cursor: null } } : null;
+    }),
+    saveDelta: (delta: any, acknowledge: () => void) => { saves.push({ ...delta.cacheState, thread: { ...delta.cacheState.thread, messages: [...delta.messages] } }); acknowledge() },
+  };
   const holder = new RestoringThreadPersister(store);
   const chat = new ChatController({ threadId: ID, persister: holder });
-  const restore = new ThreadDbRestore({ id: ID, chat, holder, store, adopt: state => chat.adoptRestoredState(state), linkTab: () => undefined });
+  const restore = new ThreadDbRestore({ id: ID, chat, holder, store, adopt: (state, _page) => chat.adoptRestoredState(state), linkTab: () => undefined });
   return { saves, chat, restore };
 }
 
