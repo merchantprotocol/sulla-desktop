@@ -24,7 +24,7 @@ export class AgentContainerPruneWorker extends BaseTool {
     const simulatedUsagePercent = input.simulateUsagePercent === undefined
       ? undefined
       : typeof input.simulateUsagePercent === 'number' ? input.simulateUsagePercent : Number.NaN;
-    const result = await this.pruner.runManualPass({ dryRun, simulatedUsagePercent });
+    const result = await this.pruner.runManualPass({ dryRun, simulateUsagePercent: simulatedUsagePercent });
     const affected = dryRun ? result.planned.length : result.removed.length;
     const mode = dryRun ? 'would remove' : 'removed';
 

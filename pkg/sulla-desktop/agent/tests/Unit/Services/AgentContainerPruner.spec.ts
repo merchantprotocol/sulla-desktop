@@ -124,7 +124,7 @@ function loggerHarness() {
 function makePruner(input: {
   containers?: AgentContainerInventoryItem[];
   job?: AgentContainerJobState | undefined;
-  jobLookup?: (container: AgentContainerInventoryItem) => Promise<AgentContainerJobState>;
+  jobLookup?: (jobId: string, taskIndex: number) => Promise<AgentContainerJobState>;
   readings?: DiskUsageSnapshot[];
   usageRead?: (simulateUsagePercent?: number) => Promise<DiskUsageSnapshot>;
   inventory?: InventoryHarness;
