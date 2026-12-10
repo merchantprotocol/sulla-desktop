@@ -64,4 +64,16 @@ databaseDescribe('decision card backfill against PostgreSQL', () => {
     await expect(backfill.ensure(record)).resolves.toBeUndefined();
     expect(await database.query('SELECT 1 FROM decision_chat_cards WHERE decision_id=$1', ['settles-meanwhile'])).toEqual([]);
   });
+
+  // Story: Questions expired because their asking agent ended stay out of the live card outbox, while ordinary expired questions remain late-answerable
+  // Asked: 2026-12-10 · Source: Coding Manager follow-up for #3696
+  // Catches: a stale ended-agent question being reposted into chat or an ordinary expired question losing its late-answer card
+  it('excludes asker-ended questions from live card recovery without excluding ordinary expired questions', async() => {
+    await legacy('asker-ended-question', { status: 'expired', attention: undefined, expiredReason: 'asker_ended' });
+    await legacy('ordinary-expired-question', { status: 'expired', attention: 'active' });
+
+    const liveIds = (await outbox.liveWithoutCard(1_000)).map(record => record.id);
+    expect(liveIds).not.toContain('asker-ended-question');
+    expect(liveIds).toContain('ordinary-expired-question');
+  });
 });

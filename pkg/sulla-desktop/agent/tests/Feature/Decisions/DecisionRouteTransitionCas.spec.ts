@@ -6,6 +6,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
+import { HumanDecisionRepository } from '../../../app/Repositories/HumanDecisionRepository';
+import { DecisionRouteTransitionSqlBuilder, type DecisionSettlementStatus, type DecisionTransitionActor } from '../../../repositories/DecisionRouteTransitionSqlBuilder';
 import { PendingDecisionRepository } from '../../../repositories/PendingDecisionRepository';
 import { TestDatabase } from '../../Support/TestDatabase';
 import type { DecisionRecord, DecisionRouteHistoryEntry } from '@pkg/shared/decisions';
@@ -15,13 +17,156 @@ const database = new TestDatabase();
 
 postgresSuite('DecisionRouteTransition CAS with real Postgres', () => {
   let repository: PendingDecisionRepository;
+  let approvals: HumanDecisionRepository;
 
   beforeAll(async() => {
     await database.initialize();
     repository = new PendingDecisionRepository(database as any);
+    approvals = new HumanDecisionRepository(database as any);
   }, 60_000);
 
   afterAll(async() => database.dispose());
+
+  const routedRecord = (id: string, kind: DecisionRecord['kind']): DecisionRecord => ({
+    id, conversationId: 'asker-thread', channel: 'chat', title: 'Route this decision', kind,
+    status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+    ...(kind === 'question' ? { questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] } : {}),
+    route: {
+      authority: 'any', holderIndex: 0, holderSince: 1, history: [],
+      chain: [
+        { threadId: 'parent-thread', channel: 'chat', agentId: 'parent', kind: 'agent' },
+        { threadId: 'root-thread', channel: 'chat', agentId: 'human', kind: 'human' },
+      ],
+    },
+  } as DecisionRecord);
+
+  const insertRecord = async(kind: DecisionRecord['kind'], suffix: string): Promise<string> => {
+    const id = `route-transition-${ suffix }-${ randomUUID() }`;
+    const record = routedRecord(id, kind);
+    await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)',
+      [id, 'route-transition-test', record.status, JSON.stringify(record)]);
+    return id;
+  };
+
+  const storedRecord = async(id: string): Promise<DecisionRecord> =>
+    (await database.query<{ record: DecisionRecord }>('SELECT record FROM human_decisions WHERE id=$1', [id]))[0].record;
+
+  // Story: Routed Decide items can be claimed by a verified ancestor, but never by an unrelated agent
+  // Asked: 2026-12-10 · Source: Coding Manager brief for #3690
+  // Catches: malformed or over-permissive claim SQL leaving routed questions and approvals unusable or unauthorized
+  it('claims question and approval holders for an ancestor agent and refuses a non-ancestor', async() => {
+    for (const [kind, transitions] of [['question', repository], ['approval', approvals]] as const) {
+      const refusedId = await insertRecord(kind, `${ kind }-claim-refused`);
+      await expect(transitions.claimHolder(refusedId, 0, { kind: 'agent', threadId: 'outsider-thread' },
+        { deliveredAt: 2 })).resolves.toBe(false);
+      expect((await storedRecord(refusedId)).route?.deliveredAt).toBeUndefined();
+
+      const claimedId = await insertRecord(kind, `${ kind }-claim`);
+      await expect(transitions.claimHolder(claimedId, 0, { kind: 'agent', threadId: 'parent-thread' },
+        { deliveredAt: 3, holderSince: 3 })).resolves.toBe(true);
+      expect((await storedRecord(claimedId)).route).toMatchObject({ deliveredAt: 3, holderSince: 3 });
+    }
+  });
+
+  // Story: A routed question becomes terminal when its asking agent ends, so no ancestor can claim or advance it afterward
+  // Asked: 2026-12-10 · Source: Coding Manager follow-up for #3706
+  // Catches: route transitions reviving or moving an asker-ended question after expiry
+  it('refuses claim and advance transitions for an asker-ended question', async() => {
+    const id = await insertRecord('question', 'asker-ended-transition');
+    await database.query(`UPDATE human_decisions SET status='expired',
+      record=record || '{"status":"expired","expiredReason":"asker_ended"}'::jsonb WHERE id=$1`, [id]);
+
+    await expect(repository.claimHolder(id, 0, { kind: 'agent', threadId: 'parent-thread' },
+      { deliveredAt: 2 })).resolves.toBe(false);
+    await expect(repository.advanceHolder(id, 0, { kind: 'agent', threadId: 'parent-thread' },
+      { holderIndex: 1 }, { threadId: 'parent-thread', agentId: 'parent', action: 'passed', at: 2 }))
+      .resolves.toBe(false);
+    expect((await storedRecord(id)).route).toMatchObject({ holderIndex: 0, history: [] });
+  });
+
+  // Story: A verified ancestor can pass a routed Decide item to the next holder without losing route history
+  // Asked: 2026-12-10 · Source: Coding Manager brief for #3690
+  // Catches: malformed advance SQL preventing question or approval escalation
+  it('advances question and approval holders and appends the pass to route history', async() => {
+    for (const [kind, transitions] of [['question', repository], ['approval', approvals]] as const) {
+      const id = await insertRecord(kind, `${ kind }-advance`);
+      await expect(transitions.advanceHolder(id, 0, { kind: 'agent', threadId: 'parent-thread' },
+        { holderIndex: 1, holderSince: 4 }, { threadId: 'parent-thread', agentId: 'parent', action: 'passed', at: 4 }))
+        .resolves.toBe(true);
+      expect((await storedRecord(id)).route).toMatchObject({ holderIndex: 1, holderSince: 4,
+        history: [{ threadId: 'parent-thread', agentId: 'parent', action: 'passed', at: 4 }] });
+    }
+  });
+
+  // Story: Routed Decide items can be answered or approved by ancestors, expired by the system, or settled by the human
+  // Asked: 2026-12-10 · Source: Coding Manager brief for #3690
+  // Catches: malformed settlement SQL breaking agent answers/approvals, timer expiry, human settlement, or ancestor authorization
+  it('settles both record kinds for their authorized actors and refuses an unrelated agent', async() => {
+    const questionAgent = await insertRecord('question', 'question-agent-answer');
+    await expect(repository.settleAs(questionAgent, 0, { kind: 'agent', threadId: 'parent-thread' }, 'answered',
+      { attention: 'answered', answeredBy: { kind: 'agent', threadId: 'parent-thread' } })).resolves.toBe(true);
+    expect(await storedRecord(questionAgent)).toMatchObject({ status: 'answered', attention: 'answered' });
+
+    const approvalAgent = await insertRecord('approval', 'approval-agent-approve');
+    await expect(approvals.settleAs(approvalAgent, 0, { kind: 'agent', threadId: 'parent-thread' }, 'approved',
+      { answeredBy: { kind: 'agent', threadId: 'parent-thread' } })).resolves.toBe(true);
+    expect(await storedRecord(approvalAgent)).toMatchObject({ status: 'approved' });
+
+    for (const [kind, transitions] of [['question', repository], ['approval', approvals]] as const) {
+      const systemId = await insertRecord(kind, `${ kind }-system-expire`);
+      await expect(transitions.settleAs(systemId, 0, { kind: 'system', threadId: 'timer' }, 'expired',
+        kind === 'question' ? { attention: 'dismissed' } : {})).resolves.toBe(true);
+      expect(await storedRecord(systemId)).toMatchObject({ status: 'expired' });
+
+      const humanId = await insertRecord(kind, `${ kind }-human-settle`);
+      const humanStatus = kind === 'question' ? 'answered' : 'denied';
+      await expect(transitions.settleAs(humanId, 0, { kind: 'human' }, humanStatus,
+        kind === 'question' ? { attention: 'answered' } : {})).resolves.toBe(true);
+      expect(await storedRecord(humanId)).toMatchObject({ status: humanStatus });
+
+      const refusedId = await insertRecord(kind, `${ kind }-settle-refused`);
+      const refusedStatus = kind === 'question' ? 'answered' : 'approved';
+      await expect(transitions.settleAs(refusedId, 0, { kind: 'agent', threadId: 'outsider-thread' }, refusedStatus, {}))
+        .resolves.toBe(false);
+      expect(await storedRecord(refusedId)).toMatchObject({ status: 'pending' });
+    }
+  });
+
+  // Story: Every route-transition SQL variant is valid PostgreSQL so a bracket typo cannot disable Decide
+  // Asked: 2026-12-10 · Source: Coding Manager brief for #3690
+  // Catches: syntax errors in any claim, advance, or settlement SQL generated for either record kind and actor
+  it('executes every generated route-transition SQL variant against real Postgres', async() => {
+    const builder = new DecisionRouteTransitionSqlBuilder();
+    const actors: DecisionTransitionActor[] = [
+      { kind: 'human' }, { kind: 'system', threadId: 'timer' }, { kind: 'agent', threadId: 'parent-thread' },
+    ];
+    const statuses: DecisionSettlementStatus[] = ['approved', 'denied', 'answered', 'deferred', 'expired'];
+    const ids: string[] = [];
+
+    try {
+      for (const kind of ['question', 'approval'] as const) {
+        for (const actor of actors) {
+          for (const method of ['claimHolder', 'advanceHolder'] as const) {
+            const id = await insertRecord(kind, `${ kind }-${ method }-${ actor.kind }`);
+            ids.push(id);
+            const query = method === 'claimHolder'
+              ? builder.claimHolder(kind, id, 0, actor, { holderSince: 2 })
+              : builder.advanceHolder(kind, id, 0, actor, { holderIndex: 1 },
+                { threadId: 'parent-thread', agentId: 'parent', action: 'passed', at: 2 });
+            await expect(database.query(query.sql, query.params)).resolves.toBeDefined();
+          }
+          for (const status of statuses) {
+            const id = await insertRecord(kind, `${ kind }-settle-${ actor.kind }-${ status }`);
+            ids.push(id);
+            const query = builder.settleAs(kind, id, 0, actor, status, { status }, []);
+            await expect(database.query(query.sql, query.params)).resolves.toBeDefined();
+          }
+        }
+      }
+    } finally {
+      await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [ids]);
+    }
+  });
 
   it('lets exactly one human, holder, or expired-deadline transition win and retains prior history', async() => {
     // risk: authorization — a concurrent human click, current-parent answer and deadline sweep cannot double-settle one question.
