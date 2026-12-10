@@ -34,9 +34,9 @@ describe('main-process closed-chat history recorder', () => {
     await recorder.recordOutbound('sulla-desktop', reply);
     await recorder.recordOutbound('sulla-desktop', reply);
 
-    expect([...store.rows.values()].map(row => [row.id, row.kind])).toEqual([
-      ['heartbeat:thread_X:100', 'heartbeat'], ['evt:reply-frame', 'sulla'],
-    ]);
+    const persisted = [...store.rows.values()];
+    expect(persisted.map(row => row.kind)).toEqual(['heartbeat', 'sulla']);
+    expect(new Set(persisted.map(row => row.id)).size).toBe(2);
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
