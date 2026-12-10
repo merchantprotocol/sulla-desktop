@@ -111,7 +111,9 @@ export class TranscriptReadService {
       provider: record.provider,
       rawEvent: record.raw_event,
       rawEventError: record.raw_event_error,
-      rawLine: Buffer.from(record.raw_line, 'base64').toString('utf8'),
+      rawLine: record.raw_line !== null
+        ? Buffer.from(record.raw_line, 'base64').toString('utf8')
+        : JSON.stringify(record.raw_event ?? null),
       createdAt: record.ingested_at,
     };
   }
