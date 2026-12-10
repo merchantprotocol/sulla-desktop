@@ -385,6 +385,47 @@ interface StoredProducerMessage {
   deleted_at: unknown;
 }
 
+interface UpsertedMessageRow {
+  id: string;
+  inserted: boolean;
+}
+
+/**
+ * Exact "became live in this conversation" counter for one delta write. Rows
+ * already live here are updates; inserts (xmax = 0), revived rows and rows
+ * moved in from another conversation are new to this header's count.
+ */
+class ConversationMessageLiveness {
+  newlyLive = 0;
+  readonly movedFrom = new Set<string>();
+
+  private constructor(
+    private readonly headerId: string,
+    private readonly before: ReadonlyMap<string, { conversation_id: string; live: boolean }>,
+  ) {}
+
+  static async capture(db: Queryable, headerId: string, rows: readonly { id: string; producer_id: string | null }[]): Promise<ConversationMessageLiveness> {
+    const ids = [...new Set(rows.map(row => row.id))];
+    const producerIds = [...new Set(rows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
+    if (!ids.length && !producerIds.length) return new ConversationMessageLiveness(headerId, new Map());
+    const prior = await db.query(`
+      SELECT id, conversation_id, (deleted_at IS NULL) AS live FROM conversation_messages
+      WHERE id = ANY($1::text[]) OR (conversation_id = $2 AND producer_id = ANY($3::text[]))
+    `, [ids, headerId, producerIds]) as { rows: Array<{ id: string; conversation_id: string; live: boolean }> };
+    return new ConversationMessageLiveness(headerId, new Map((prior?.rows ?? []).map(row => [String(row.id), row])));
+  }
+
+  record(rows: readonly UpsertedMessageRow[] | undefined): void {
+    for (const row of rows ?? []) {
+      if (row.inserted === true) { this.newlyLive++; continue; }
+      const before = this.before.get(String(row.id));
+      if (!before || (before.conversation_id === this.headerId && before.live)) continue;
+      this.newlyLive++;
+      if (before.conversation_id !== this.headerId && before.live) this.movedFrom.add(before.conversation_id);
+    }
+  }
+}
+
 /** Refresh header counters from the delta instead of recounting a full transcript on every save. */
 class ConversationThreadDeltaHeaderRefresher {
   constructor(private readonly db: Queryable) {}
@@ -727,18 +768,15 @@ export class ConversationThreadDeltaWriter {
 
     const retained = new Set(producerReconciler.retainedIds(rows));
     const idsToDelete = [...removalIds].filter(id => !retained.has(id));
-    const activeRowsById = new Map(storedRows.rows.map(row => [row.id, row]));
-    const deletedCount = idsToDelete.filter(id => activeRowsById.has(id) && activeRowsById.get(id)?.deleted_at === null).length;
-    if (idsToDelete.length) await db.query(
-      'UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND payload IS NOT NULL AND deleted_at IS NULL AND id = ANY($2::text[])',
+    // Exact counts come from the rows the statements actually changed, not from
+    // the payload-scoped lookup above (which misses payload-NULL rows and rows
+    // another conversation owns), so message_count cannot drift.
+    const deleted = idsToDelete.length ? await db.query(
+      'UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND payload IS NOT NULL AND deleted_at IS NULL AND id = ANY($2::text[]) RETURNING id',
       [headerId, idsToDelete],
-    );
-
-    const storedIds = new Set(storedRows.rows.map(row => row.id));
-    const storedProducerIds = new Set(storedRows.rows.flatMap(row => row.producer_id ? [row.producer_id] : []));
-    const insertedCount = rows.filter(row => !storedIds.has(row.id) && !(row.producer_id && storedProducerIds.has(row.producer_id))).length
-      + rows.filter(row => (storedIds.has(row.id) || (row.producer_id && storedProducerIds.has(row.producer_id)))
-        && storedRows.rows.some(existing => (existing.id === row.id || (row.producer_id && existing.producer_id === row.producer_id)) && existing.deleted_at !== null)).length;
+    ) as { rows: unknown[] } : { rows: [] as unknown[] };
+    const deletedCount = deleted?.rows?.length ?? 0;
+    const liveness = await ConversationMessageLiveness.capture(db, headerId, rows);
     const newestAt = rows.reduce<Date | undefined>((latest, row) => {
       const at = row.created_ms === null ? new Date() : new Date(row.created_ms);
       return !latest || at > latest ? at : latest;
@@ -759,7 +797,7 @@ export class ConversationThreadDeltaWriter {
           )
       `, [JSON.stringify(producerRows.map(row => ({ id: row.id, producer_id: row.producer_id }))), headerId]);
 
-      await db.query(`
+      const upserted = await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
           model, status, kind, turn_id, position, meta, payload, created_at, updated_at
@@ -805,11 +843,13 @@ export class ConversationThreadDeltaWriter {
             OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
             OR conversation_messages.position IS DISTINCT FROM EXCLUDED.position
             OR conversation_messages.deleted_at IS NOT NULL)
-      `, [JSON.stringify(producerRows), headerId, Boolean(remote)]);
+        RETURNING id, (xmax = 0) AS inserted
+      `, [JSON.stringify(producerRows), headerId, Boolean(remote)]) as { rows: UpsertedMessageRow[] };
+      liveness.record(upserted?.rows);
     }
 
     if (idRows.length > 0) {
-      await db.query(`
+      const upserted = await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
           model, status, kind, turn_id, position, meta, payload, created_at, updated_at
@@ -845,7 +885,9 @@ export class ConversationThreadDeltaWriter {
            OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
            OR conversation_messages.conversation_id IS DISTINCT FROM EXCLUDED.conversation_id
            OR conversation_messages.deleted_at IS NOT NULL
-      `, [JSON.stringify(idRows), headerId, Boolean(remote)]);
+        RETURNING id, (xmax = 0) AS inserted
+      `, [JSON.stringify(idRows), headerId, Boolean(remote)]) as { rows: UpsertedMessageRow[] };
+      liveness.record(upserted?.rows);
     }
 
     for (const [producerId, attempts] of producerReconciler.supersededAttempts) {
@@ -877,7 +919,9 @@ export class ConversationThreadDeltaWriter {
           title = CASE WHEN source = 'thread-placeholder' THEN COALESCE($3, title) ELSE title END
       WHERE id = $1
     `, [headerId, JSON.stringify(stored), typeof stored.thread.title === 'string' ? stored.thread.title : null]);
-    await new ConversationThreadDeltaHeaderRefresher(db).refresh(headerId, insertedCount, deletedCount, newestAt);
+    await new ConversationThreadDeltaHeaderRefresher(db).refresh(headerId, liveness.newlyLive, deletedCount, newestAt);
+    // A row moved here by ON CONFLICT (id) left its old conversation's count stale.
+    for (const sourceId of liveness.movedFrom) await refreshHeader(db, sourceId);
     return headerId;
   }
 }

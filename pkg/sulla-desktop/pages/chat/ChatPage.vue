@@ -361,7 +361,7 @@ const restore = restoreId
     holder:  restoringPersister,
     store:   persister,
     adopt:   adoptRestoredThread,
-    onMissing: () => onArchivedClick(restoreId!),
+    onMissing: () => void reportMissingRestoredTranscript(restoreId!),
     linkTab: id => { if (props.tabId) persister.setTabThread(props.tabId, id) },
   })
   : null;
@@ -658,6 +658,19 @@ const rehydratableThreadIds = computed<Set<ThreadId>>(() => {
   for (const h of recentHistory.value) if (h.tab_id) s.add(historyToThread(h).id);
   return s;
 });
+
+/**
+ * A restored tab whose thread is in neither the cache nor the DB is usually a
+ * blank new-chat tab that only left a pointer (relaunch or S3 remount). Only
+ * say the transcript is missing when something proves it once existed: this
+ * renderer cached it, or a History row still points at it.
+ */
+async function reportMissingRestoredTranscript(id: ThreadId): Promise<void> {
+  if (persister.isKnownThread(id)) return onArchivedClick(id);
+  if (!recentHistory.value.length) await loadRecentHistory();
+  const listed = recentHistory.value.some(h => h.thread_id === id || h.id === id);
+  if (listed) onArchivedClick(id);
+}
 
 function onArchivedClick(_id: ThreadId): void {
   // Neither this renderer nor the conversations DB backup holds the

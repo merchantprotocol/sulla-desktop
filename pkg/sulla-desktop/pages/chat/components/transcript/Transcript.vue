@@ -148,6 +148,7 @@ import { DetailedTraceProjection } from './DetailedTraceProjection';
 import { DetailedTimelineProjection, DetailedTimelineSegmenter, type DetailedTimelineItem } from './DetailedTimelineProjection';
 import { TranscriptWindowingController } from './TranscriptWindowingController';
 import { TRANSCRIPT_SCROLL_MEMORY_KEY, TranscriptScrollMemory } from './TranscriptScrollMemory';
+import { TranscriptScrollReleaseSaver } from './TranscriptScrollReleaseSaver';
 import ScrollPill from './ScrollPill.vue';
 import TimeMarker from './TimeMarker.vue';
 import TurnWaiting from './TurnWaiting.vue';
@@ -187,6 +188,13 @@ const scroller = ref<HTMLElement | null>(null);
 const dialogue = ref<HTMLElement | null>(null);
 const inheritedScrollMemory = inject<TranscriptScrollMemory | undefined>(TRANSCRIPT_SCROLL_MEMORY_KEY, undefined);
 const scrollMemory = inheritedScrollMemory ?? new TranscriptScrollMemory(typeof window === 'undefined' ? undefined : window.localStorage);
+// A released hidden tab closes its webContents without unmounting Vue; save the anchor first.
+const scrollReleaseSaver = new TranscriptScrollReleaseSaver(
+  () => saveScrollPosition(controller.thread.value.id),
+  typeof window === 'undefined' ? undefined : window,
+  typeof document === 'undefined' ? undefined : document,
+  ipcRenderer as any,
+);
 const reporting = new TranscriptReporting();
 const decisions = ChatDecisions.useChatDecisions();
 const approvalProjector = new ApprovalTranscriptProjector();
@@ -311,14 +319,23 @@ onMounted(async () => {
   scroller.value?.addEventListener('touchstart', cancelPendingRestore, { passive: true });
   scroller.value?.addEventListener('pointerdown', cancelPendingRestore, { passive: true });
   scroller.value?.addEventListener('keydown', cancelPendingRestore, { passive: true });
+  scrollReleaseSaver.attach();
   await nextTick();
   refreshWindowing();
   await restoreSavedScrollPosition(controller.thread.value.id);
 });
-onActivated(() => { void restoreSavedScrollPosition(controller.thread.value.id); });
-onDeactivated(() => saveScrollPosition(controller.thread.value.id));
+onActivated(() => {
+  scrollReleaseSaver.attach();
+  void restoreSavedScrollPosition(controller.thread.value.id);
+});
+onDeactivated(() => {
+  saveScrollPosition(controller.thread.value.id);
+  // A kept-alive, detached transcript has no live layout to capture on a later release.
+  scrollReleaseSaver.detach();
+});
 onBeforeUnmount(() => {
   saveScrollPosition(controller.thread.value.id);
+  scrollReleaseSaver.detach();
   pageEpoch++;
   restoreGeneration++;
   window.removeEventListener('chat:jump-to-message', onJump);

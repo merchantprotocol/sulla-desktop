@@ -32,14 +32,55 @@ export interface ChatMessagesLogger {
 
 export interface ChatToolPayloadReader { load(threadId: string, toolRunId: string): Promise<unknown | null> }
 
+/**
+ * Validates a renderer chat-messages:save delta at the IPC boundary, before
+ * the store sees it: a real thread id, a state whose thread id matches, an
+ * array of message objects and string removal ids.
+ */
+export class ChatThreadDeltaValidator {
+  static readonly MAX_ID_LENGTH = 200;
+
+  /** Returns null when the delta is acceptable, otherwise a short reason. */
+  problem(id: unknown, delta: unknown): string | null {
+    if (typeof id !== 'string' || id.length === 0 || id.length > ChatThreadDeltaValidator.MAX_ID_LENGTH) return 'thread id must be a non-empty string';
+    if (!delta || typeof delta !== 'object' || Array.isArray(delta)) return 'delta must be an object';
+    const candidate = delta as { state?: unknown; messages?: unknown; removedMessageIds?: unknown; approxBytes?: unknown };
+    const state = candidate.state as { thread?: { id?: unknown } } | null | undefined;
+    if (!state || typeof state !== 'object' || !state.thread || typeof state.thread !== 'object') return 'delta.state.thread is required';
+    if (state.thread.id !== id) return 'delta.state.thread.id must match the thread id';
+    if (!Array.isArray(candidate.messages)) return 'delta.messages must be an array';
+    if (!candidate.messages.every(message => !!message && typeof message === 'object' && !Array.isArray(message))) return 'delta.messages must contain message objects';
+    if (candidate.removedMessageIds !== undefined
+      && (!Array.isArray(candidate.removedMessageIds) || !candidate.removedMessageIds.every(value => typeof value === 'string'))) {
+      return 'delta.removedMessageIds must be a string array';
+    }
+    if (candidate.approxBytes !== undefined && (typeof candidate.approxBytes !== 'number' || !Number.isFinite(candidate.approxBytes))) {
+      return 'delta.approxBytes must be a finite number';
+    }
+    return null;
+  }
+}
+
 /** chat-messages:* — save/load/delete thread state and count messages. */
 export class ChatMessagesIpcController implements IpcController {
-  constructor(private readonly ipc: IpcRegistrar, private readonly store: ChatThreadStatePort, private readonly log: ChatMessagesLogger, private readonly payloads?: ChatToolPayloadReader) {}
+  constructor(
+    private readonly ipc: IpcRegistrar,
+    private readonly store: ChatThreadStatePort,
+    private readonly log: ChatMessagesLogger,
+    private readonly payloads?: ChatToolPayloadReader,
+    private readonly deltas: ChatThreadDeltaValidator = new ChatThreadDeltaValidator(),
+  ) {}
 
   register(): void {
     const { store, log } = this;
 
     this.ipc.handle('chat-messages:save', async(_event, id: string, delta: ChatThreadDelta) => {
+      const problem = this.deltas.problem(id, delta);
+      if (problem) {
+        log.error(`[ChatMessagesIpc] Rejected malformed save delta: ${ problem }`);
+
+        return { success: false, error: `Invalid chat delta: ${ problem }` };
+      }
       try {
         await store.saveThreadDelta(id, delta);
         const approxBytes = typeof delta?.approxBytes === 'number'

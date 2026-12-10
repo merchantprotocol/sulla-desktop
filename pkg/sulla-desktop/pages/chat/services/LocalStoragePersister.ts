@@ -72,6 +72,52 @@ interface PendingThreadSave {
   retryAttempt: number;
   timer?: ReturnType<typeof setTimeout>;
   saving: boolean;
+  /** Settles when the in-flight chat-messages:save IPC returns. */
+  inFlight?: Promise<void>;
+  /** Set by remove(): the thread is deleted, so this save must never reach the DB. */
+  cancelled?: boolean;
+}
+
+/** Reports a durable-outbox payload the renderer could not keep across a relaunch. */
+export interface OutboxLossNotice {
+  /** Payloads refused because the outbox is at its cap; the live retry still holds them. */
+  payloadsRefused(threadId: ThreadId, messageIds: readonly string[]): void;
+  /** Ids dropped from the outbox with no payload left to replay; those edits are gone. */
+  idsDropped(threadId: ThreadId, messageIds: readonly string[], reason: 'overflow' | 'unresolved'): void;
+}
+
+/**
+ * Default notice: a console warning plus a visible chat status, once per thread
+ * per kind for this renderer, so a long DB outage never loses edits silently.
+ */
+export class ChatStatusOutboxLossNotice implements OutboxLossNotice {
+  static readonly REFUSED_STATUS = 'Some chat changes can\'t be saved offline right now. Keep this chat open until it reconnects so they aren\'t lost.';
+  private readonly announced = new Set<string>();
+
+  constructor(private readonly target: Pick<EventTarget, 'dispatchEvent'> | undefined = typeof window === 'undefined' ? undefined : window) {}
+
+  payloadsRefused(threadId: ThreadId, messageIds: readonly string[]): void {
+    if (!messageIds.length) return;
+    console.warn(`[LocalStoragePersister] outbox full for threadId=${ threadId }; ${ messageIds.length } payload(s) are kept only in memory until the database accepts them`);
+    this.announce(`refused:${ threadId }`, ChatStatusOutboxLossNotice.REFUSED_STATUS);
+  }
+
+  idsDropped(threadId: ThreadId, messageIds: readonly string[], reason: 'overflow' | 'unresolved'): void {
+    if (!messageIds.length) return;
+    console.warn(`[LocalStoragePersister] dropped ${ messageIds.length } unsaved outbox message(s) for threadId=${ threadId } (${ reason })`);
+    if (reason === 'overflow') {
+      // The live pending save still holds these; only relaunch durability is lost.
+      this.announce(`refused:${ threadId }`, ChatStatusOutboxLossNotice.REFUSED_STATUS);
+      return;
+    }
+    this.announce(`dropped:${ threadId }`, 'Some unsaved chat changes couldn\'t be recovered and were lost.');
+  }
+
+  private announce(key: string, detail: string): void {
+    if (this.announced.has(key)) return;
+    this.announced.add(key);
+    try { this.target?.dispatchEvent(new CustomEvent('chat:status', { detail })); } catch { /* No window outside the renderer. */ }
+  }
 }
 
 interface ThreadPageResult {
@@ -98,7 +144,10 @@ export class LocalStoragePersister implements ThreadPersister {
   private outboxVersion = 0;
 
   /** Chips read back from the cache or the DB are re-validated before the transcript sees them. */
-  constructor(private readonly chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator()) {
+  constructor(
+    private readonly chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator(),
+    private readonly lossNotice: OutboxLossNotice = new ChatStatusOutboxLossNotice(),
+  ) {
     try {
       this.gcOnce();
     } catch (e) { console.warn('[LocalStoragePersister] startup GC failed:', e); }
@@ -245,7 +294,7 @@ export class LocalStoragePersister implements ThreadPersister {
     const messageVersions = { ...current.messageVersions };
     const removalVersions = { ...current.removalVersions };
     const messages = { ...current.messages };
-    let droppedCount = 0;
+    const droppedIds: string[] = [];
     for (const messageId of new Set(unresolvedIds.map(String))) {
       if (!messageIds.has(messageId)) continue;
       const expectedVersion = expectedVersions[messageId] ?? null;
@@ -254,9 +303,9 @@ export class LocalStoragePersister implements ThreadPersister {
       messageIds.delete(messageId);
       delete messageVersions[messageId];
       delete messages[messageId];
-      droppedCount++;
+      droppedIds.push(messageId);
     }
-    if (!droppedCount) return;
+    if (!droppedIds.length) return;
     if (messageIds.size === 0 && removedMessageIds.size === 0) {
       try { localStorage.removeItem(OUTBOX_KEY(id)); } catch { /* Storage is best-effort. */ }
     } else {
@@ -268,8 +317,7 @@ export class LocalStoragePersister implements ThreadPersister {
         messages,
       });
     }
-    console.warn('[LocalStoragePersister] dropped ' + droppedCount +
-      ' unresolved outbox message id(s) for threadId=' + id + '; no replay payload was available');
+    this.lossNotice.idsDropped(id, droppedIds, 'unresolved');
   }
 
   flushThread(id: ThreadId): void {
@@ -351,7 +399,7 @@ export class LocalStoragePersister implements ThreadPersister {
 
   private scheduleSave(threadId: ThreadId, delayMs: number): void {
     const pending = this.pendingSaves.get(threadId);
-    if (!pending) return;
+    if (!pending || pending.cancelled) return;
     if (pending.timer) clearTimeout(pending.timer);
     pending.timer = setTimeout(() => {
       pending.timer = undefined;
@@ -359,9 +407,15 @@ export class LocalStoragePersister implements ThreadPersister {
     }, delayMs);
   }
 
-  private async sendPendingSave(threadId: ThreadId, pending: PendingThreadSave): Promise<void> {
-    if (pending.saving || this.pendingSaves.get(threadId) !== pending || !pending.state) return;
+  private sendPendingSave(threadId: ThreadId, pending: PendingThreadSave): Promise<void> {
+    if (pending.cancelled || pending.saving || this.pendingSaves.get(threadId) !== pending || !pending.state) return Promise.resolve();
     pending.saving = true;
+    const inFlight = this.dispatchPendingSave(threadId, pending);
+    pending.inFlight = inFlight;
+    return inFlight;
+  }
+
+  private async dispatchPendingSave(threadId: ThreadId, pending: PendingThreadSave): Promise<void> {
     const sentState = pending.state;
     const sentMessages = new Map(pending.messages);
     const sentMessageVersions = new Map(pending.messageVersions);
@@ -398,12 +452,19 @@ export class LocalStoragePersister implements ThreadPersister {
       pending.acknowledgements = pending.acknowledgements.filter(callback => !sentAcknowledgements.includes(callback));
       for (const acknowledge of sentAcknowledgements) acknowledge();
     } catch (error) {
+      if (pending.cancelled) return;
       pending.retryAttempt++;
       const delay = Math.min(SAVE_RETRY_MAX_MS, SAVE_RETRY_BASE_MS * (2 ** Math.min(6, pending.retryAttempt - 1)));
       console.warn(`[LocalStoragePersister] delta save unavailable for threadId=${ threadId }; retry in ${ delay }ms`);
       this.scheduleSave(threadId, delay);
     } finally {
       pending.saving = false;
+      pending.inFlight = undefined;
+      if (pending.cancelled) {
+        if (pending.timer) clearTimeout(pending.timer);
+        pending.timer = undefined;
+        return;
+      }
       const hasPendingDelta = pending.state !== null || pending.messages.size > 0 || pending.removedMessageIds.size > 0;
       if (!hasPendingDelta && pending.acknowledgements.length === 0) {
         if (pending.timer) clearTimeout(pending.timer);
@@ -498,17 +559,41 @@ export class LocalStoragePersister implements ThreadPersister {
     return out;
   }
 
+  /** True when this renderer has written the thread's cache before (it was a real transcript, not a blank pointer). */
+  isKnownThread(id: ThreadId): boolean {
+    return this.readIndex().includes(id);
+  }
+
   remove(id: ThreadId): void {
+    // A debounced or retrying delta would otherwise recreate the deleted
+    // conversation's header when the DB comes back. Cancel it first, and let
+    // an already-dispatched save settle before the delete so the delete wins.
+    const inFlight = this.cancelPendingSave(id);
     try {
       localStorage.removeItem(KEY(id));
       localStorage.removeItem(OUTBOX_KEY(id));
       const index = this.readIndex().filter(x => x !== id);
       localStorage.setItem(INDEX_KEY, JSON.stringify(index));
-
-      // Also delete from database (fire-and-forget)
-      ipcRenderer.invoke('chat-messages:delete', id)
-        .catch(err => console.error('[LocalStoragePersister] DB delete failed:', err));
     } catch {}
+
+    // Also delete from database (fire-and-forget)
+    const deleteFromDatabase = (): Promise<unknown> => ipcRenderer.invoke('chat-messages:delete', id);
+    try {
+      void (inFlight ? inFlight.then(deleteFromDatabase) : deleteFromDatabase())
+        .catch(err => console.error('[LocalStoragePersister] DB delete failed:', err));
+    } catch { /* IPC unavailable outside Electron */ }
+  }
+
+  /** Stop the thread's debounce/retry timer and forget its queued delta; returns any in-flight save. */
+  private cancelPendingSave(id: ThreadId): Promise<void> | null {
+    const pending = this.pendingSaves.get(id);
+    if (!pending) return null;
+    pending.cancelled = true;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = undefined;
+    pending.acknowledgements = [];
+    this.pendingSaves.delete(id);
+    return pending.inFlight ? pending.inFlight.catch(() => undefined) : null;
   }
 
   /** Remember which thread was last active in a given tab. Also records the
@@ -657,26 +742,43 @@ export class LocalStoragePersister implements ThreadPersister {
       const messages = { ...outbox.messages };
       const serialize = (): string => JSON.stringify({ messageIds, removedMessageIds, messageVersions, removalVersions, messages });
       let serialized = serialize();
-      // Payloads are optional when the cached tail still carries the row. Drop
-      // the oldest detached payloads first, keeping every unacked id/removal.
-      const detachedIds = messageIds.filter(messageId => messages[messageId]);
-      while (serialized.length > MAX_THREAD_OUTBOX_UNITS && detachedIds.length > 0) {
-        delete messages[detachedIds.shift()!];
-        serialized = serialize();
+      // Every payload here is a row the cached tail does not carry, so it is the
+      // only local copy. Past the cap, refuse the NEWEST payloads (ids are kept in
+      // first-touched order) and keep the oldest unacked ones durable. A refused
+      // payload still lives in the in-memory pending save and its live retry.
+      const refusedIds: string[] = [];
+      if (serialized.length > MAX_THREAD_OUTBOX_UNITS) {
+        const accepted = new Set(Object.keys(this.readOutboxRecord(id).messages));
+        // New payloads go first, then replacements of already-durable rows.
+        const candidates = [
+          ...messageIds.filter(messageId => messages[messageId] && !accepted.has(messageId)).reverse(),
+          ...messageIds.filter(messageId => messages[messageId] && accepted.has(messageId)).reverse(),
+        ];
+        while (serialized.length > MAX_THREAD_OUTBOX_UNITS && candidates.length > 0) {
+          const refused = candidates.shift()!;
+          delete messages[refused];
+          refusedIds.push(refused);
+          serialized = serialize();
+        }
       }
+      if (refusedIds.length) this.lossNotice.payloadsRefused(id, refusedIds);
       // A pathological number of pending ids can also exceed the origin quota.
-      // Retain the newest bounded suffix and make the loss of older overflow loud.
+      // Retain the oldest unacked ids and make the loss of newer overflow loud.
+      const droppedIds: string[] = [];
       while (serialized.length > MAX_THREAD_OUTBOX_UNITS && messageIds.length > 0) {
-        const dropped = messageIds.shift()!;
+        const dropped = messageIds.pop()!;
         delete messageVersions[dropped];
         delete messages[dropped];
+        droppedIds.push(dropped);
         serialized = serialize();
       }
       while (serialized.length > MAX_THREAD_OUTBOX_UNITS && removedMessageIds.length > 0) {
-        const dropped = removedMessageIds.shift()!;
+        const dropped = removedMessageIds.pop()!;
         delete removalVersions[dropped];
+        droppedIds.push(dropped);
         serialized = serialize();
       }
+      if (droppedIds.length) this.lossNotice.idsDropped(id, droppedIds, 'overflow');
       if (serialized.length > MAX_THREAD_OUTBOX_UNITS) {
         console.warn(`[LocalStoragePersister] outbox exceeds cap for threadId=${ id }; durable replay is incomplete`);
         return;
