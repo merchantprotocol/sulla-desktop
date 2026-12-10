@@ -4,4 +4,4 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /** Keep the named VM shell route centralized for prompt and provider prefixes. */
-export const VM_EXEC_ROUTE = 'sulla meta/exec_vm';
+export const VM_EXEC_ROUTE = `sulla meta/exec '{"command":"<cmd>","target":"vm"}'`;

@@ -19,7 +19,7 @@ const WORKSPACE_GUIDANCE = `### Working location and keepers
 
 Do everyday work in your own container by default; shell work through \`exec\` runs there. Keep checkouts, scratch, downloads, caches, and build output in your working directory or \`/tmp\` inside that container.
 
-The Sulla VM is available through \`${ VM_EXEC_ROUTE }\` (input: {command,cwd?,timeoutSec?}); the Mac is available through \`sulla meta/exechost\` under the existing host-access setting. Use either only when the task truly needs that location, such as when the human asks you to work there.
+The Sulla VM is available through \`${ VM_EXEC_ROUTE }\`; the Mac is available through \`sulla meta/exechost\` under the existing host-access setting. Use either only when the task truly needs that location, such as when the human asks you to work there.
 
 Push code worth keeping to GitHub. Save plans, reports, decisions, and notes worth keeping to Sulla Files.`;
 
