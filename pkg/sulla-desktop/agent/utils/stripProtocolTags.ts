@@ -77,9 +77,12 @@ export function unwrapFormattedDoneReply(text: string, streaming = false): strin
 /** Strip protocol wrappers for durable UI history without flattening A2A cards. */
 export function stripProtocolTagsForUi(text: string | null | undefined): string {
   if (!text) return '';
+  const formattedReply = unwrapFormattedDoneReply(text);
   const markers: string[] = [];
-  const preserved = (unwrapFormattedDoneReply(text) ?? text).replace(A2A_MARKER_RE, marker => `\u0000A2A${markers.push(marker) - 1}\u0000`);
-  return stripProtocolTags(preserved).replace(/\u0000A2A(\d+)\u0000/g, (_placeholder, index: string) => markers[Number(index)] ?? '');
+  const preserved = (formattedReply ?? text).replace(A2A_MARKER_RE, marker => `\u0000A2A${markers.push(marker) - 1}\u0000`);
+  const stripped = stripProtocolTags(preserved);
+  const restored = stripped.replace(/\u0000A2A(\d+)\u0000/g, (_placeholder, index: string) => markers[Number(index)] ?? '');
+  return formattedReply !== null || stripped !== preserved ? restored.trim() : restored;
 }
 
 
@@ -91,8 +94,8 @@ const STATUS_REPORT_RE = /<\/?STATUS_REPORT>/gi;
 const STATUS_MESSAGE_RE = /<\/?STATUS_MESSAGE>/gi;
 
 /**
- * Strip all agent-protocol XML tags from a string.
- * Returns the cleaned text (trimmed).  If the input is falsy, returns ''.
+ * Strip all agent-protocol XML tags from a string without altering producer
+ * whitespace. If the input is falsy, returns ''.
  */
 export function stripProtocolTags(text: string | null | undefined): string {
   if (!text) return '';
@@ -110,7 +113,6 @@ export function stripProtocolTags(text: string | null | undefined): string {
     .replace(STATUS_REPORT_RE, '')
     .replace(STATUS_MESSAGE_RE, '')
     .replace(A2A_MARKER_RE, marker => a2aMarkersToText(marker))
-    .trim();
 }
 
 /** Protocol tags that wrap the "end of turn" — everything after the opening
@@ -140,7 +142,7 @@ export function stripProtocolTagsStreaming(text: string | null | undefined): str
   const cleaned = stripProtocolTagsForUi(unwrapFormattedDoneReply(text, true) ?? text);
   const match = cleaned.match(PARTIAL_WRAPPER_START_RE);
   if (match) return cleaned.slice(0, match.index).trim();
-  return holdBackPartialOpener(cleaned);
+  return holdBackPartialOpener(cleaned).trim();
 }
 
 const WRAPPER_OPENERS = ['<agent_done', '<agent_blocked', '<agent_continue', '<abort_workflow', '<overheard', '<speak', '<citations'];
