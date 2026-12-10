@@ -9,6 +9,7 @@ vi.mock('../../../../utils/logging', () => ({ default: { perf: { log: () => unde
 vi.mock('../../../utils/agentLogger', () => ({ frontendGraphLogger: console }));
 vi.mock('../../../app/Providers/AgentJobServiceProvider', () => ({ agentJobProvider: {
   jobs: { markTaskCompletionFirstDelivered: vi.fn(async() => undefined) },
+  service: { markTaskCompletionFirstDelivered: vi.fn(async() => undefined) },
   completionAcknowledgements: { acknowledge: vi.fn(async() => undefined), release: vi.fn(async() => undefined) },
 } }));
 vi.mock('../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMessagingModel: {

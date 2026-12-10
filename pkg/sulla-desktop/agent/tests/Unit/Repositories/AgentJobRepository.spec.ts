@@ -607,7 +607,7 @@ dbDescribe('AgentJobRepository', () => {
     await database.query(`INSERT INTO agent_job_result_history (job_id, task_index, generation, task_status) VALUES ($1, 0, 1, 'completed')`, [eligible.jobId]);
     await database.query(`INSERT INTO agent_job_task_reopens (job_id, task_index) VALUES ($1, 0)`, [eligible.jobId]);
     await database.query(`INSERT INTO agent_job_review_items (job_id, task_index, item_id, text) VALUES ($1, 0, 'item', 'x')`, [eligible.jobId]);
-    await database.query(`INSERT INTO agent_task_waits (job_id, task_index, wake_at, reason, state) VALUES ($1, 0, now(), 'x', 'cancelled')`, [eligible.jobId]);
+    await database.query(`INSERT INTO agent_task_waits (wait_id, job_id, task_index, wake_at, reason, state) VALUES ('retention-wait', $1, 0, now(), 'x', 'cancelled')`, [eligible.jobId]);
     await database.query(`INSERT INTO agent_stranded_episodes (manager_job_id, manager_task_index, state_key, parent_channel, parent_thread_id, label, reason) VALUES ($1, 0, 'state', 'sulla-desktop', 'parent', 'lane', 'x')`, [eligible.jobId]);
 
     expect(await retention.deleteExpiredBatch(24 * 60 * 60 * 1000, 1)).toBe(1);
