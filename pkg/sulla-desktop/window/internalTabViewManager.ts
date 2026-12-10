@@ -451,5 +451,5 @@ export class InternalTabViewManager {
 }
 
 function sameActivity(left?: ChatTabActivitySnapshot, right?: ChatTabActivitySnapshot): boolean {
-  return left?.state === right?.state && left?.detail === right?.detail;
+  return left?.state === right?.state && left?.detail === right?.detail && left?.browserActivity === right?.browserActivity;
 }

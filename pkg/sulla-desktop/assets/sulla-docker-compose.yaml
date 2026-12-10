@@ -13,7 +13,6 @@ services:
       # No POSTGRES_HOST_AUTH_METHOD: on a fresh volume the image entrypoint
       # then appends `host all all all scram-sha-256`, so network clients
       # (agent containers on sulla_default included) need the service secret.
-      # ComposeSecretGuard refuses POSTGRES_HOST_AUTH_METHOD=trust.
       - POSTGRES_USER=sulla
       # Placeholder only: Desktop writes the install's service secret here
       # (ServiceSecretComposeValues.applyTo) and refuses to write a compose

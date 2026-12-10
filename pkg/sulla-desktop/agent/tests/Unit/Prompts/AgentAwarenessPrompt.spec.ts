@@ -108,10 +108,9 @@ describe('per-agent prompt awareness', () => {
   it('keeps the baked soul fallback when no row exists and adds no empty interpolation line', async() => {
     // risk: no-row installs regress to a prompt without its soul or network policy.
     const prompt = await builtPrompt(worker, true, null);
+    expect(SOUL_CONTENT).toContain('code execution in your own container, workflow orchestration, multi-agent messaging; the Sulla VM remains available when a task needs it');
     expect(prompt).toContain(`${ SOUL_CONTENT }\n\n${ agentNetworkDirective }`);
     expect(prompt.split(agentNetworkDirective).length - 1).toBe(1);
-    expect(SOUL_CONTENT).toContain("- You operate inside a Sulla VM with full access to the Sulla CLI ('sulla <category>/<tool>')\n\nThink of yourself");
-
     const unawarePrompt = await builtPrompt(worker, false, null);
     expect(unawarePrompt).toContain(SOUL_CONTENT);
     expect(unawarePrompt).not.toContain(agentNetworkDirective);

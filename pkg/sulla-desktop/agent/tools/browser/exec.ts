@@ -169,7 +169,7 @@ export class ExecInPageWorker extends BaseTool {
       return { successBoolean: false, responseString: 'code parameter is required.' };
     }
 
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Ran JavaScript on the page');
     if (!isBridgeResolved(result)) return result;
 
     // Pre-validate syntax in the main process. A compile error in the page
@@ -183,16 +183,6 @@ export class ExecInPageWorker extends BaseTool {
           + 'The code never reached the page. Fix the syntax and retry. '
           + 'Single expressions are auto-returned; multi-statement code needs an explicit `return` to send a value back.',
       };
-    }
-
-    const scriptDecision = await result.bridge.authorizeAgentJavaScript();
-    if (scriptDecision !== 'allowed') {
-      const refusal = scriptDecision === 'credential_filled'
-        ? 'eval_js is blocked for a document filled by the vault. Navigate or reload the page before using arbitrary JavaScript.'
-        : scriptDecision === 'password_field_filled'
-          ? 'eval_js is blocked while a password field has a value. Clear the field or reload the page before using arbitrary JavaScript.'
-          : 'eval_js is blocked because the page password-field safety check could not complete.';
-      return { successBoolean: false, responseString: `[${ result.assetId }] ${ refusal }` };
     }
 
     try {

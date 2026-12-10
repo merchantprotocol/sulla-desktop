@@ -67,7 +67,12 @@ export class AgentScreenshotCapture {
     const scale = options.scale ?? 1;
     if (scale !== 1 && scale !== 2) throw new Error('scale must be 1 or 2');
     return this.serialize(wc, async() => {
-      const placement = begin(options.viewport);
+      const original = begin(options.viewport);
+      const placement: CapturePlacement = {
+        ...original,
+        assertCurrent: () => original.assertCurrent(),
+        release: () => original.release(),
+      };
       try {
         const screenshot = await this.withDebugger(wc, (command, deadline) =>
           this.captureOne(wc, placement, scale, options, command, deadline, overlays));

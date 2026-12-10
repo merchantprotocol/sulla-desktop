@@ -263,6 +263,54 @@ async function openBridge(overrides: Omit<Partial<ProviderCliBridgeOptions>, 'br
 }
 
 describe('provider bridge never falsely denies a healthy container job', () => {
+  it('closes an already-started provider response when the Vault stream fails', async() => {
+    // risk: availability — a mid-stream Vault failure must close the CLI response instead of leaving it open forever.
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: synthetic first chunk\n\n'));
+        controller.error(new Error('synthetic Vault stream failure'));
+      },
+    });
+    const { send } = await openBridge({
+      broker: new FakeBroker(async() => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })),
+    });
+
+    const response = await send();
+    expect(response.status).toBe(200);
+    await expect(response.text()).rejects.toBeInstanceOf(Error);
+  });
+
+  it('propagates a provider client disconnect to the in-flight Vault request', async() => {
+    // risk: resource exhaustion — a disconnected caller must abort the Vault stream rather than strand the broker call.
+    let observeAbort!: () => void;
+    const aborted = new Promise<void>(resolve => { observeAbort = resolve });
+    let requestSignal: AbortSignal | undefined;
+    let upstreamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const broker = new FakeBroker(async(signal) => {
+      requestSignal = signal;
+      signal?.addEventListener('abort', () => {
+        observeAbort();
+        upstreamController?.error(new Error('synthetic client disconnect'));
+      }, { once: true });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          upstreamController = controller;
+          controller.enqueue(new TextEncoder().encode('data: synthetic first chunk\n\n'));
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    });
+    const { send } = await openBridge({ broker });
+
+    const response = await send();
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    await aborted;
+
+    expect(requestSignal?.aborted).toBe(true);
+  });
+
   it.each(['codex', 'claude-code'] as const)('%s publishes bodyless run evidence and rejects sibling same-pod failures', async(provider) => {
     // risk: bodyless provider status disappears or a sibling same-pod failure contaminates this run's diagnostic
     const lines: string[] = [];

@@ -112,9 +112,9 @@ export class ShareLinkRepository {
       AND (expires_at IS NULL OR expires_at>NOW())`, [id, allowPendingPublication])).rows[0];
   }
 
-  /** Every live, unprotected file under an escaped LIKE prefix (a shared folder's listing). */
+  /** Every live file under an escaped LIKE prefix (a shared folder's listing). */
   async folderFiles(queryable:ShareQueryable, collectionId:string, likePattern:string):Promise<any[]> {
-    return (await queryable.query("SELECT path,mime,size FROM files WHERE NOT EXISTS(SELECT 1 FROM files_protected_files p WHERE p.file_id=files.id) AND collection_id=$1 AND deleted_at IS NULL AND current_version_id IS NOT NULL AND path LIKE $2 ESCAPE E'\\\\' ORDER BY path", [collectionId, likePattern])).rows;
+    return (await queryable.query("SELECT path,mime,size FROM files WHERE collection_id=$1 AND deleted_at IS NULL AND current_version_id IS NOT NULL AND path LIKE $2 ESCAPE E'\\\\' ORDER BY path", [collectionId, likePattern])).rows;
   }
 
   async findLiveFile(queryable:ShareQueryable, fileId:string):Promise<any> {

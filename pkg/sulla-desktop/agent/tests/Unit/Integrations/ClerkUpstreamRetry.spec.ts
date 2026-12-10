@@ -82,8 +82,8 @@ describe('Clerk upstream connector retry admission', () => {
     const { client, resolver, target } = upstream();
 
     await expect(client.send(
-      target, 'PATCH', {}, { first_name: 'Synthetic' }, 'json', [], 1,
-      true, undefined, undefined, 'clerk.backend', 'clerk', undefined, undefined, false,
+      target, 'PATCH', {}, { first_name: 'Synthetic' }, 'json', 1,
+      undefined, undefined, undefined, false,
     )).rejects.toMatchObject({ code: 'upstream_failed' });
 
     expect(allowed).toBe(false);
@@ -99,8 +99,8 @@ describe('Clerk upstream connector retry admission', () => {
     const { client, resolver, target } = upstream();
 
     const result = await client.send(
-      target, 'GET', {}, undefined, 'json', [], 1,
-      true, undefined, undefined, 'broker.request', 'github', undefined, undefined, true,
+      target, 'GET', {}, undefined, 'json', 1,
+      undefined, undefined, undefined, true,
     );
 
     expect(result).toMatchObject({ status: 200, body: { ok: true } });

@@ -10,7 +10,7 @@
     :msg="approvalMessage"
     :decision="routedRecord"
     :blocked="routeBusy"
-    :state-label="heldByAgent ? 'Waiting on agent' : undefined"
+    :state-label="heldByAgent ? 'Agent notified · still open' : undefined"
     :decide="decide"
     show-decide-link
   />
@@ -19,7 +19,7 @@
     :msg="questionMessage"
     :decision="routedRecord"
     :blocked="routeBusy"
-    :state-label="heldByAgent ? 'Waiting on agent' : undefined"
+    :state-label="heldByAgent ? 'Agent notified · still open' : undefined"
     :submit-answers="answerQuestion"
   />
   <div v-else class="decision-reference">
@@ -52,7 +52,7 @@ const heldByAgent = computed(() => !!routedRecord.value && DecisionAttention.hel
 const routeBusy = computed(() => !!routedRecord.value && store.busy(routedRecord.value.id));
 const label = computed(() => {
   const record = store.decisions.value.find(item => item.id === decisionId.value);
-  return record ? `${DecisionAttention.heldByAgent(record, store.now.value) ? 'With an agent' : DecisionAttention.label(record, store.now.value)} · Decide` : 'Request saved in Decide';
+  return record ? `${DecisionAttention.label(record, store.now.value)} · Decide` : 'Request saved in Decide';
 });
 const approvalMessage = computed(() => {
   if (props.msg.kind !== 'tool_approval') return undefined;

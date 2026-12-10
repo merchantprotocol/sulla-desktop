@@ -28,7 +28,6 @@ import { JobStopService } from '../Services/JobStopService';
 import { JobWrapUpService, type JobWrapUpMessageSender } from '../Services/JobWrapUpService';
 import { JobCompletionDelivery } from '../../tools/agents/jobDelivery';
 import { completionInboxStore } from '../../services/AgentCompletionInbox';
-import { BlockerDecisionPublisher, RuntimeBlockerDecisionAccess } from '../../services/BlockerDecisionPublisher';
 import { postgresClient } from '../../database/PostgresClient';
 import { RunActivity } from '../../services/RunActivity';
 import { GraphRegistry } from '../../services/GraphRegistry';
@@ -64,7 +63,6 @@ export class AgentJobServiceProvider {
   readonly completionAcknowledgements: CompletionAcknowledgementService;
   readonly delivery: JobCompletionDelivery;
   readonly wrapUp: JobWrapUpService;
-  readonly blockerDecisions: BlockerDecisionPublisher;
   readonly custody: JobCustodyService;
   readonly custodyCallerVerifier: CustodyCallerVerifier;
   readonly custodyLineage: JobTaskCustodyLineage;
@@ -76,7 +74,6 @@ export class AgentJobServiceProvider {
     this.messaging = new AgentJobMessagingRepository(connection);
     this.reviewItems = new AgentJobReviewItemRepository(connection);
     this.reviewGate = new ReviewObligationGate(this.reviewItems);
-    this.blockerDecisions = new BlockerDecisionPublisher(new RuntimeBlockerDecisionAccess());
     const clock = new SystemClock();
     this.runtime = new JobRuntimeRegistry();
     this.states = new AgentStateService(this.jobs, this.runtime, Date.now, new AgentJobMutationQueue(), new AgentJobFailureLogger({ error: message => Logging.background.error(message) }));
@@ -85,7 +82,7 @@ export class AgentJobServiceProvider {
     this.activity = new AgentTaskActivityProjector(runActivity);
     const titles = new ConversationTitleRepository(connection);
     const strandedEpisodes = new StrandedEpisodeRepository(connection);
-    this.fleet = new AgentFleetProjectionService(this.states, this.messaging, titles, Date.now, strandedEpisodes, this.activity, this.reviewItems, this.blockerDecisions);
+    this.fleet = new AgentFleetProjectionService(this.states, this.messaging, titles, Date.now, strandedEpisodes, this.activity, this.reviewItems);
     this.stranded = new StrandedManagerScheduler(this.fleet, new StrandedManagerDetector(Date.now, new RunActivityManagerActivitySource(runActivity)),
       strandedEpisodes, new StrandedManagerAlertService(completionInboxStore));
     const recovery = new JobRecoveryService(this.jobs);
@@ -102,6 +99,7 @@ export class AgentJobServiceProvider {
     const stops = new JobStopService(this.states, this.runtime, clock, taskLocator);
     const messages: JobWrapUpMessageSender = { send: async(input) => { const { sendJobMessage } = await import('../../tools/agents/send_job_message'); return sendJobMessage(input); } };
     this.wrapUp = new JobWrapUpService(stops, messages);
+    this.messaging.onMessagesDelivered((ids, threadId) => this.wrapUp.messagesConsumed(ids, threadId));
     this.service = new AgentJobService(this.jobs, this.runtime, recovery, clock, new JobIdGenerator(clock), taskLocator, this.states, stops, this.wrapUp);
     this.completionAcknowledgements = new CompletionAcknowledgementService(this.service, strandedEpisodes, completionInboxStore);
     this.delivery = new JobCompletionDelivery(this.service);

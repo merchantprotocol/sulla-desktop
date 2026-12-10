@@ -16,8 +16,9 @@ export class GetFormValuesWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Read form values');
     if (!isBridgeResolved(result)) return result;
+
     try {
       const values = await result.bridge.getFormValues();
       const entries = Object.entries(values);

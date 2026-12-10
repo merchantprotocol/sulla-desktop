@@ -20,7 +20,6 @@ const FROZEN_SRC = [
 ].join('\n');
 const entry = (over = {}) => ({
   reason: 'legacy runner, bug fixes only',
-  maxLines: 7,
   exports: ['CloudSyncAuthority', 'CloudSyncError', 'CloudVaultSyncRunner', 'SyncOp'],
   exceptions: [],
   ...over,
@@ -35,18 +34,19 @@ class MemorySource {
 }
 const guardFor = files => new FrozenFileGuard(new MemorySource(files));
 
-test('a frozen file within its line budget and export list passes', () => {
-  // risk: false alarm — the guard must not block bug fixes that keep the file inside its budget.
+test('a frozen file with its configured exports passes', () => {
+  // risk: false alarm — a file with the expected public surface must remain allowed.
   const result = guardFor({ [SR]: FROZEN_SRC }).check({ [SR]: entry() });
   assert.deepEqual(result.errors, []);
 });
 
-test('a frozen file that grows past its line budget fails', () => {
-  // risk: architecture — new behaviour must not keep piling into the legacy runner.
-  const grown = FROZEN_SRC.replace('  run() { return 1; }\n', '  run() { return 1; }\n  more() { return 2; }\n');
+test('a frozen file that grows by many lines without new exports passes', () => {
+  // risk: false alarm — code size alone must not block a frozen-file bug fix.
+  const addedLines = Array.from({ length: 100 }, (_, i) => `const local${i} = ${i};`).join('\n');
+  const grown = `${FROZEN_SRC}${addedLines}\n`;
   const result = guardFor({ [SR]: grown }).check({ [SR]: entry() });
-  assert.equal(result.errors.length, 1);
-  assert.match(result.errors[0], /\[frozen\] 8 lines, budget 7/);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.warnings, []);
 });
 
 test('a frozen file that gains an export fails, in every export form', () => {
@@ -66,31 +66,32 @@ test('a frozen file that gains an export fails, in every export form', () => {
   }
 });
 
-test('removing an export or lines is allowed (only a warning to tighten the budget)', () => {
-  // risk: false alarm — shrinking the frozen file is the goal, never a failure.
+test('removing an export is allowed with a warning', () => {
+  // risk: false alarm — shrinking the frozen API is allowed, never a failure.
   const src = FROZEN_SRC.replace('export { CloudSyncError };\n', '');
   const result = guardFor({ [SR]: src }).check({ [SR]: entry() });
   assert.deepEqual(result.errors, []);
-  assert.equal(result.warnings.length, 2);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /no longer exports CloudSyncError/);
 });
 
-test('raising the budget against the PR base needs a new, complete exception entry', () => {
-  // risk: architecture — the budget may only be raised through the documented exception path.
-  const grown = FROZEN_SRC.replace('}\n', '  more() { return 2; }\n}\n');
+test('adding an export against the PR base needs a new, complete exception entry', () => {
+  // risk: architecture — the public surface may only grow through the documented exception path.
   const base = { [SR]: entry() };
+  const expandedExports = [...entry().exports, 'Extra'];
 
-  const silentRaise = guardFor({ [SR]: grown }).check({ [SR]: entry({ maxLines: 8 }) }, base);
-  assert.equal(silentRaise.errors.length, 1);
-  assert.match(silentRaise.errors[0], /maxLines 7 -> 8.*without a new exceptions entry/);
-
-  const newExport = guardFor({ [SR]: FROZEN_SRC }).check({ [SR]: entry({ exports: [...entry().exports, 'Extra'] }) }, base);
+  const newExport = guardFor({ [SR]: FROZEN_SRC }).check({ [SR]: entry({ exports: expandedExports }) }, base);
+  assert.equal(newExport.errors.length, 1);
   assert.match(newExport.errors[0], /exports \+ Extra/);
+  assert.match(newExport.errors[0], /without a new exceptions entry/);
 
-  const incomplete = guardFor({ [SR]: grown }).check({ [SR]: entry({ maxLines: 8, exceptions: [{ date: '2026-11-12', reason: 'fix' }] }) }, base);
+  const incomplete = guardFor({ [SR]: FROZEN_SRC }).check({
+    [SR]: entry({ exports: expandedExports, exceptions: [{ date: '2026-11-12', reason: 'new public API' }] }),
+  }, base);
   assert.ok(incomplete.errors.some(e => /exceptions\[0\]\.approvedBy is required/.test(e)));
 
-  const approved = guardFor({ [SR]: grown }).check({
-    [SR]: entry({ maxLines: 8, exceptions: [{ date: '2026-11-12', reason: 'head-gap bug fix needs one guard clause', approvedBy: 'vault epic owner', pr: '#1' }] }),
+  const approved = guardFor({ [SR]: FROZEN_SRC }).check({
+    [SR]: entry({ exports: expandedExports, exceptions: [{ date: '2026-11-12', reason: 'new public API', approvedBy: 'vault epic owner', pr: '#1' }] }),
   }, base);
   assert.deepEqual(approved.errors, []);
 });

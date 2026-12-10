@@ -80,6 +80,8 @@ import ToolTask from '@pkg/pages/chat/components/tool/ToolTask.vue';
 import { ChatDecisions } from '@pkg/pages/chat/composables/useChatDecisions';
 import { ChatController } from '@pkg/pages/chat/controller/ChatController';
 import { ChatControllerKey } from '@pkg/pages/chat/controller/useChatController';
+import { CHAT_ACTION_TOAST_KEY, ChatActionToastController } from '@pkg/pages/chat/services/browser/ChatActionToastController';
+import { createInlineBrowserSessionStore, INLINE_BROWSER_SESSION_STORE_KEY } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
 import { ChatDecisionScope, type ChatDecisionScopeInput } from '@pkg/pages/chat/decisions/ChatDecisionScope';
 import { DecideAnswerPanelController } from '@pkg/pages/chat/decisions/DecideAnswerPanelController';
 import type { ReportingLevel } from '@pkg/pages/chat/models/ReportingLevel';
@@ -132,6 +134,7 @@ class InMemoryDecisionDatabase {
     findOpenQuestion: async() => undefined,
     findById: async(id: string) => structuredClone(this.rows.get(id)),
     findApproval: async() => undefined,
+    openPublishApprovalsForFile: async() => [],
     findConversation: async(id: string) => ({ id }),
     preserveAncestry: async() => undefined,
     expireOpenDecisions: async() => [],
@@ -202,13 +205,11 @@ class Desktop {
     const writer = new DecisionChatCardWriter(this.db.outbox, async() => ({
       send: async(channel: string, message: unknown) => { this.sent.push({ channel, message }); return true },
     }));
-    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true },
+    const lateAnswers = new LateDecisionAnswerHandler(this.db.pending as any, { send: async() => true },
       { send: async(jobId: string, taskIndex: number, body: string) => { this.db.mailbox.push({ jobId, taskIndex, body }); return true } });
     this.service = new DecisionService(lateAnswers, {
       decisions:         this.db.decisions as any,
       pendingDecisions:  this.db.pending as any,
-      parentFyiNotifier: { notify: async() => undefined } as any,
-      askerWaiter:       { park: async() => {}, parkQuestionAsker: async() => false },
       // Agent-first routing is a separate policy; these requests wait on the human.
       routeResolver:     { resolve: async() => [] } as any,
       cardWriter:        writer,
@@ -231,6 +232,9 @@ class Desktop {
     if (channel === 'decisions:resolve') return clone(await this.service.resolve(args[0] as DecisionResponse, { kind: 'human' }));
     if (channel === 'decisions:dismiss') return clone(await this.service.dismiss(args[0], args[1]));
     if (channel === 'decisions:list') return clone(await this.service.list());
+    if (channel === 'sulla-files:metadata') return { id: args[0]?.fileId, path: 'Use Cases/skills/matrix/SKILL.md' };
+    if (channel === 'sulla-files:history') return [{ id: 'version-1', deleted: false }];
+    if (channel === 'files-ui:reference-content') return { mime: 'text/markdown', data: new TextEncoder().encode('# matrix') };
     return undefined;
   }
 
@@ -263,6 +267,8 @@ class ChatTab {
   private readonly dispatcher = createMessageDispatcher();
   private readonly adapter = Object.create(PersonaAdapter.prototype);
   private readonly scope = new ChatDecisionScope();
+  private readonly browserSessions = createInlineBrowserSessionStore();
+  private readonly actionToasts = new ChatActionToastController();
   wrapper?: VueWrapper;
 
   constructor(readonly threadId: string, private readonly input: ChatDecisionScopeInput = {}) {
@@ -284,7 +290,7 @@ class ChatTab {
   }
 
   mount(level: ReportingLevel = 'info'): VueWrapper {
-    const { controller, scope, input } = this;
+    const { controller, scope, input, browserSessions, actionToasts } = this;
     const thread = ref<string | undefined>(this.threadId);
     if (!Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo')) {
       Object.defineProperty(HTMLElement.prototype, 'scrollTo', { configurable: true, value() {} });
@@ -294,6 +300,8 @@ class ChatTab {
         const answersInline = computed(() => scope.answersInline(input));
         const ids = computed(() => scope.transcriptDecisionIds(controller.messages.value, answersInline.value));
         provide(ChatControllerKey, controller);
+        provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
+        provide(CHAT_ACTION_TOAST_KEY, actionToasts);
         provide('chat:main-decision-transcript', answersInline);
         provide('chat:activity-context', { backendThreadId: thread });
         ChatDecisions.provide(thread, ids, answersInline);
@@ -316,6 +324,8 @@ class ChatTab {
 
   dispose(): void {
     this.wrapper?.unmount();
+    this.browserSessions.dispose();
+    this.actionToasts.dispose();
     this.controller.dispose();
   }
 }
@@ -443,10 +453,10 @@ const KINDS: Kind[] = [
   {
     name: 'Files publish approval', component: ToolApproval,
     ask: (desktop, asker) => new PublishHarness(desktop.service, { threadId: asker, wsChannel: DESKTOP }).run(),
-    answerInChat: async card => { await card.get('button.approve').trigger('click') },
+    answerInChat: async card => { await card.get('button[data-primary]').trigger('click') },
     answerInDecide: (decide, record) => decide.submit(record, 'approved'),
     settled: { status: 'approved', attention: 'answered' },
-    open: card => card.find('button.approve').exists(),
+    open: card => card.find('button[data-primary]:not([aria-disabled="true"])').exists(),
   },
 ];
 
@@ -515,6 +525,12 @@ async function askAndFindCard(kind: Kind, requester: Requester, level: Reporting
 
   await chat.wrapper!.vm.$nextTick();
   const cards = chat.cards(row.id);
+  if (kind.name === 'Files publish approval') {
+    // ToolApproval intentionally lazy-loads the large publish-card viewer.
+    const loadCard = (cards[0]?.vm as any)?.$?.subTree?.type?.__asyncLoader;
+    if (typeof loadCard === 'function') await loadCard();
+    await flushPromises();
+  }
   expect(cards).toHaveLength(1);
   expect(chat.wrapper!.findAllComponents(kind.component as any).some(card => card.element === cards[0].element)).toBe(true);
   expect(kind.open(cards[0])).toBe(true);
@@ -590,10 +606,10 @@ describe('a visible agent tab rebuilds its own request when the live card never 
     await world.settle();
 
     const row = await world.desktop.decideRow();
-    expect(row.cardConversationId).toBe('tab');
-    const [card] = world.tab.cards(row.id);
-    expect(world.tab.cards(row.id)).toHaveLength(1);
-    expect(world.root.cards(row.id)).toHaveLength(0);
+    expect(row.cardConversationId).toBe('root');
+    const [card] = world.root.cards(row.id);
+    expect(world.root.cards(row.id)).toHaveLength(1);
+    expect(world.tab.cards(row.id)).toHaveLength(0);
     await KINDS[0].answerInChat(card);
     await world.settle();
     expect(world.desktop.db.rows.get(row.id)).toMatchObject(KINDS[0].settled);

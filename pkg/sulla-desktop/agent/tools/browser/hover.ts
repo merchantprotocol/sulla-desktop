@@ -22,8 +22,9 @@ export class MoveMouseWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { x, y } = input;
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Hovered over the page');
     if (!isBridgeResolved(result)) return result;
+
 
     try {
       // Send CDP mouseMoved event (triggers hover effects)

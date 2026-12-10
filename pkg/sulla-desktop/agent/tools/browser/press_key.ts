@@ -14,7 +14,7 @@ export class PressKeyWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { key, handle } = input;
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), `Pressed “${ key }”`);
     if (!isBridgeResolved(result)) return result;
     try {
       const success = await result.bridge.pressKey(key, handle);

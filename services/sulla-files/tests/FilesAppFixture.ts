@@ -17,6 +17,7 @@ import { migrate } from '../src/db.js';
 import { createApp } from '../src/app.js';
 import { LocalFilesManager } from '../src/localManager.js';
 import { Store } from '../src/store.js';
+import type { ShareCloudBroker } from '../src/Services/ShareCloudGateway.js';
 
 export const databaseUrl = process.env.SULLA_FILES_TEST_DATABASE_URL ?? '';
 
@@ -40,7 +41,7 @@ export class FilesRoutesFixture {
   /** `userId` is the owner the app starts with; pass 'desktop-user' for the pre-Vault-adoption sentinel. */
   constructor(readonly userId = 'routes-user') {}
 
-  async start():Promise<void> {
+  async start(shareCloudBroker?:ShareCloudBroker):Promise<void> {
     await this.admin.query(`CREATE SCHEMA "${ this.schema }"`);
     this.pool = new pg.Pool({ connectionString: databaseUrl, max: 4, options: `-csearch_path=${ this.schema },public` });
     await migrate(this.pool);
@@ -51,7 +52,7 @@ export class FilesRoutesFixture {
     const keyring = { unlocked: true, keys, keysFresh: keys, create: async() => ({ data: {}, dedup: {} }) };
     const config:any = { port: 0, databaseUrl, chunkRoot, dataRoot: this.root, filesRoot, caseInsensitiveRoot: false,
       capabilitySigningKey: this.signingKey, mode: 'desktop', deviceId: 'local-device', userId: this.userId, localToken: 'test-local', cloudUrl: '', paused: true, modelDir: this.root,
-      fuseExperiment: true, keyring, fileRoots: [{ id: 'default', name: 'Files', path: filesRoot, syncMode: 'local', paused: true, exclusions: [], primary: true }] };
+      fuseExperiment: true, keyring, cloudDeviceId: 'test-cloud-device', fileRoots: [{ id: 'default', name: 'Files', path: filesRoot, syncMode: 'local', paused: true, exclusions: [], primary: true }] };
     this.config = config;
     for (const [id, published] of [[this.collectionId, true], [this.unpublishedCollectionId, false]] as const) {
       // Each collection of one owner needs its own explorer_path (unique per owner/org).
@@ -73,7 +74,7 @@ export class FilesRoutesFixture {
     const rootCollections = new Map<string, string>([['default', this.collectionId]]);
     const manager = new LocalFilesManager(this.pool, config, undefined, undefined, undefined, undefined, undefined, rootCollections);
     this.store = new Store(config.chunkRoot);
-    this.server = createServer(createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store));
+    this.server = createServer(createApp(this.pool, config, manager, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, this.store, undefined, shareCloudBroker));
     await new Promise<void>(done => this.server!.listen(0, '127.0.0.1', done));
     const address = this.server.address(); if (!address || typeof address === 'string') throw new Error('test server did not bind');
     this.baseUrl = `http://127.0.0.1:${ address.port }`;

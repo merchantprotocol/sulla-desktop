@@ -12,10 +12,94 @@ const deliveryEffects = vi.hoisted(() => ({
 vi.mock('../../services/AgentCompletionInbox', () => ({ enqueueAgentCompletion: deliveryEffects.enqueueAgentCompletion }));
 vi.mock('../../services/WebSocketClientService', () => ({ getWebSocketClientService: () => ({ send: deliveryEffects.send }) }));
 
-import { buildWakeContent, JobCompletionDelivery } from '../../tools/agents/jobDelivery';
+import { buildWakeContent, JobCompletionDelivery, returnedJobResult } from '../../tools/agents/jobDelivery';
+import { AgentCompletionInboxService } from '../../app/Services/AgentCompletionInboxService';
+import { CompletionFormatter } from '../../app/Services/CompletionFormatter';
+import { CompletionIdleDispatcher } from '../../app/Services/CompletionIdleDispatcher';
+import { FailedManagerCompletionRerouter } from '../../services/FailedManagerCompletionRerouter';
 import type { AgentJob } from '../../tools/agents/jobRegistry';
 
 describe('orphaned child job delivery', () => {
+  it('renders one body for one default-contract result without collapsing distinct child results by text', () => {
+    // risk: duplicate result — the same accepted child identity must not render its summary and output as two replies.
+    const marker = 'TRANSCRIPT-QA-DONE';
+    const task: any = {
+      agentId: 'worker', label: 'worker', prompt: 'work', status: 'completed', threadId: 'child-thread',
+      contract: { name: 'result' }, summary: marker,
+      result: { status: 'completed', summary: marker, output: marker },
+    };
+
+    const result = returnedJobResult(task, 'worker', 'child-thread');
+    const parentInput = buildWakeContent('child-job', [result]);
+
+    expect(result.output).toBe(marker);
+    expect(parentInput.match(/TRANSCRIPT-QA-DONE/g)).toHaveLength(1);
+
+    const summaryOnly = returnedJobResult({ ...task, result: { status: 'completed', summary: marker }, summary: marker }, 'worker', 'child-thread');
+    expect(summaryOnly.output).toBe(marker);
+
+    const structuredTask: any = {
+      ...task,
+      summary: 'Fixed X in PR #1',
+      result: { status: 'completed', summary: 'Fixed X in PR #1', output: { pr: '#1' } },
+    };
+    const structuredResult = returnedJobResult(structuredTask, 'worker', 'child-thread');
+    const structuredParentInput = buildWakeContent('structured-child-job', [structuredResult]);
+    expect(structuredParentInput).toContain('Fixed X in PR #1');
+    expect(structuredParentInput).toContain('"pr": "#1"');
+
+    // Identical text from two task identities is still two valid results; no text-based dedupe is allowed.
+    const secondChildResult = { ...result, label: 'second worker' };
+    const twoParentInputs = buildWakeContent('two-child-job', [result, secondChildResult]);
+    expect(twoParentInputs.match(/TRANSCRIPT-QA-DONE/g)).toHaveLength(2);
+  });
+
+  it('uses one CompletionKey producer id for accepted return and normal runner settlement', async() => {
+    // risk: accepting a result before runner exit must not create a second parent-visible input when settlement later repeats it.
+    deliveryEffects.enqueueAgentCompletion.mockClear();
+    deliveryEffects.send.mockClear();
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    deliveryEffects.enqueueAgentCompletion.mockImplementation(async(...args: any[]) =>
+      inbox.enqueue(args[0], args[1], args[2]));
+    const accepted = { label: 'worker', status: 'completed' as const, output: 'accepted result', threadId: 'child-thread' };
+    const task: any = { agentId: 'worker', label: 'worker', prompt: 'work', status: 'running', threadId: 'child-thread', returnedAt: 10, acceptedResult: accepted };
+    const job: AgentJob = {
+      jobId: 'accepted-job', status: 'running', createdAt: 1, finishedAt: null, taskCount: 1,
+      results: [], parentChannel: 'coding-manager', parentThreadId: 'parent-thread', tasks: [task],
+    };
+    const jobs = { findTaskByThread: vi.fn(async() => undefined), appendOrphanNotice: vi.fn(async() => true) };
+    const delivery = new JobCompletionDelivery(jobs, { build: vi.fn(async() => undefined) } as any);
+
+    await delivery.deliverAccepted(job, 0);
+    await delivery.deliver(job, [accepted], 0);
+
+    expect(deliveryEffects.enqueueAgentCompletion.mock.calls.map(call =>
+      (call as unknown as [string, string, { inputProducerId: string }])[2].inputProducerId)).toEqual([
+      'completion:accepted-job:0', 'completion:accepted-job:0',
+    ]);
+    const parentInputs = inbox.take('coding-manager', 'parent-thread');
+    expect(parentInputs).toHaveLength(1);
+    expect(parentInputs[0].inputProducerId).toBe('completion:accepted-job:0');
+    expect(parentInputs[0].acceptedResult).toBe(true);
+  });
+
+  it('keeps the child completion producer identity when a failed manager reroutes it', async() => {
+    // risk: salvage routing must not give one child result a second logical reply identity.
+    const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const rerouter = new FailedManagerCompletionRerouter({
+      enqueue: (channel, threadId, entry) => inbox.enqueue(channel, threadId, entry),
+    });
+    const manager: any = { jobId: 'failed-manager', parentChannel: 'grandparent', parentThreadId: 'grandparent-thread', tasks: [] };
+
+    await rerouter.route(manager, 1, 'runner failed', [{
+      jobId: 'orphan-child', taskIndex: 2, results: [{ label: 'child', status: 'completed', output: 'result', threadId: 'child-thread' }],
+    }]);
+
+    const [input] = inbox.take('grandparent', 'grandparent-thread');
+    expect(input.dedupeKey).toBe('orphaned:failed-manager#1:orphan-child#2');
+    expect(input.inputProducerId).toBe('completion:orphan-child:2');
+  });
+
   it('includes a recovered child result while retaining the orphan reason', () => {
     // risk: a recovered child contract gets hidden behind the manager failure notice
     const content = buildWakeContent('child-job', [{

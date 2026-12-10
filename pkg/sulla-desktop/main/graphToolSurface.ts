@@ -4,23 +4,17 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 /**
- * graphToolSurface — the graph-stamped tool surface, projected to CLI providers.
+ * graphToolSurface — a restricted tool surface, projected to CLI providers.
  *
- * The graph system is the single authority on which tools an agent node may
- * use: the graph runtime (and subconscious/observer plumbing) stamps
- * state.metadata.allowedToolNames, and inheritSubAgentToolPolicy propagates it
- * to sub-nodes. API-driven providers honor that surface because the graph
- * loop executes their tool calls. CLI-driven providers (Claude Code, Codex,
- * or any future CLI model) bring their own harness and would otherwise bypass
- * it. A surface that includes `exec` carries full Sulla catalog authority
- * (toolSessionPolicy), which dispatched workers and reviewers both get.
+ * CLI providers use their own harness and could otherwise bypass the
+ * allowlist selected for the session. Host-bound sessions use the graph's
+ * allowedToolNames; container sessions use an explicit custom-definition
+ * allowlist. Any explicit list containing `exec` grants the full Sulla CLI
+ * catalog.
  *
- * This module closes that gap provider-neutrally: any session whose graph
- * state carries an explicit allowedToolNames gets a `sulla_tool` MCP tool
- * that dispatches in-process to the same ToolRegistry worker the graph loop
- * would use, enforcing exactly that allowlist. The provider never decides the
- * tool surface — the graph does, the same way it does for subconscious
- * observer agents.
+ * This module exposes that effective allowlist through a `sulla_tool` MCP
+ * tool and dispatches in-process to the same ToolRegistry worker as the graph.
+ * The provider never chooses its own tool surface.
  */
 
 import { sessionAllowsTool } from './toolSessionPolicy';
@@ -54,7 +48,7 @@ export type ToolResolver = (name: string) => Promise<ToolWorker>;
 
 export interface GraphToolExecutionOptions {
   state:             BaseThreadState;
-  /** Present only for container runtimes; in-VM sessions run with the bound state alone. */
+  /** Existing container session context; in-VM website tools receive a scoped graph context. */
   executionContext?: ToolExecutionContext;
   resolveClerkCaller(name: string, signal: AbortSignal): Promise<ClerkCaller>;
   executionTarget(name: string): ToolExecutionTarget | undefined;
@@ -89,15 +83,13 @@ export function buildGraphToolHandler(
 ) {
   const chatTransport = new ToolSessionChatTransport();
   return async({ tool, args }: { tool: string; args?: Record<string, unknown> }, extra: { signal: AbortSignal }): Promise<GraphToolCallResult> => {
-    // `exec` in the surface means full Sulla catalog authority (same rule as
-    // the CLI session gate), so dispatched workers can reach github/*,
-    // files/*, etc. here too — sandboxed CLI providers have no other path.
+    // `exec` grants the full Sulla catalog for host and container sessions alike.
     if (!awarenessPolicy.allowsTool(execution.state.metadata, tool)) {
       return { content: [{ type: 'text', text: `sulla_tool: '${ tool }' is not available to this agent.` }], isError: true };
     }
     if (!sessionAllowsTool(allowedTools, tool, execution.state.metadata, awarenessPolicy)) {
       return {
-        content: [{ type: 'text', text: `sulla_tool: "${ tool }" is not in this agent's graph-stamped tool surface. Allowed: ${ allowedTools.join(', ') }` }],
+        content: [{ type: 'text', text: `sulla_tool: "${ tool }" is not in this agent's configured tool surface. Allowed: ${ allowedTools.join(', ') }` }],
         isError: true,
       };
     }
@@ -105,12 +97,14 @@ export function buildGraphToolHandler(
       const worker = await getTool(tool);
       let result;
       if (execution) {
+        const graphSignal = execution.state.metadata.options?.abort?.signal;
+        const signal = graphSignal ? AbortSignal.any([graphSignal, extra.signal]) : extra.signal;
         if (worker.metadata?.category === 'clerk') {
           if (!worker.bindClerkCaller || worker.name !== tool) throw new Error('Clerk worker cannot verify its caller.');
-          const graphSignal = execution.state.metadata.options?.abort?.signal;
-          const signal = graphSignal ? AbortSignal.any([graphSignal, extra.signal]) : extra.signal;
           worker.bindClerkCaller(await execution.resolveClerkCaller(tool, signal));
-        } else if (execution.executionContext) worker.executionContext = execution.executionContext;
+        } else {
+          worker.executionContext = execution.executionContext;
+        }
         chatTransport.attach(worker, execution.state);
         const runtime = execution.executionContext
           ? containerRuntimeForExecution(execution.executionContext, execution.executionTarget(tool))

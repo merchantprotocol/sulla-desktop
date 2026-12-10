@@ -8,7 +8,6 @@ import type { IncomingMessage } from 'node:http';
 
 import { validateVaultItemProxy, type VaultItemPlaintext } from '@sulla/vault-crypto';
 
-import { brokerTransferLimits, FILES_SYNC_OPERATION } from '../operationPolicy.js';
 import { AgentPolicyGate } from './AgentPolicyGate.js';
 import { ClerkAuthority } from './ClerkAuthority.js';
 import { LocalAuthorityCrypto } from './LocalAuthorityCrypto.js';
@@ -34,16 +33,6 @@ export class BrokerExecutionService {
     if (callerId !== this.host.config.approvalServiceId || !LocalAuthorityCrypto.constantEqual(token, this.host.config.approvalServiceToken)) {
       throw new LocalVaultError('invalid_service_identity', 401, 'Approval service identity is invalid');
     }
-    const clerkPending = this.host.pendingClerkApprovals.get(operationId);
-    if (clerkPending) {
-      this.host.pendingClerkApprovals.delete(operationId);
-      if (clerkPending.expiresAt <= this.now()) throw new LocalVaultError('approval_not_pending', 404, 'Approval request is not pending');
-      const approvalId = randomBytes(32).toString('base64url');
-      // The grant inherits the pending attempt's expiry: approving never extends the original window.
-      const expiresAt = clerkPending.expiresAt;
-      this.host.approvals.set(approvalId, { digest: clerkPending.digest, clerkOperationId: operationId, expiresAt });
-      return { approvalId, expiresAt };
-    }
     const pendingExpiry = this.host.pendingApprovals.get(operationId);
     this.host.pendingApprovals.delete(operationId);
     if (!pendingExpiry || pendingExpiry <= this.now()) throw new LocalVaultError('approval_not_pending', 404, 'Approval request is not pending');
@@ -58,13 +47,11 @@ export class BrokerExecutionService {
   ): Promise<BrokerExecuteResponse> {
     if (timeline) timeline.measureSync('callerIdentityMs', () => this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token));
     else this.host.parts.brokerRequests.validateBrokerRequestIdentity(input, serviceId, token);
+    if (input.operation !== 'clerk.backend') input = this.withUnlockedPrincipal(input, serviceId);
     try {
       if (input.operation === 'clerk.backend') return await new ClerkAuthority(this.host).execute(input, signal);
       if (input.responseType === 'stream' || input.responseType === 'binary-stream') {
         throw new LocalVaultError('invalid_operation', 400, 'Use execute-stream for streaming operations');
-      }
-      if (input.responseType === 'base64' && input.operation !== FILES_SYNC_OPERATION && input.operation !== 'provider.audio') {
-        throw new LocalVaultError('invalid_operation', 400, 'Binary responses are limited to Files sync');
       }
       if (['oauth.exchange', 'oauth.adopt', 'oauth.refresh', 'oauth.revoke', 'oauth.register'].includes(input.operation)) {
         return await this.executeOAuthMutation(input, serviceId, token, timeline);
@@ -74,8 +61,7 @@ export class BrokerExecutionService {
       signal?.throwIfAborted();
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
-        input.responseType ?? 'json', prepared.secrets, prepared.generation, true, prepared.maxRequestBytes,
-        brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline, signal,
+        input.responseType ?? 'json', prepared.generation, prepared.maxRequestBytes, timeline, signal,
       );
       signal?.throwIfAborted();
       if (prepared.item) await this.host.parts.brokerAudit.audit(input, prepared.item, false, null);
@@ -166,8 +152,7 @@ export class BrokerExecutionService {
       const prepared = await this.host.parts.brokerRequests.prepareBrokerRequest(input, serviceId, token, timeline);
       const result = await this.host.parts.upstream.send(
         prepared.target, input.method, prepared.headers, prepared.body,
-        input.responseType === 'text' ? 'text' : 'json', prepared.secrets, prepared.generation, false,
-        prepared.maxRequestBytes, brokerTransferLimits(input.operation).response, input.operation, input.ref.integrationId, timeline,
+        input.responseType === 'text' ? 'text' : 'json', prepared.generation, prepared.maxRequestBytes, timeline,
       );
       if (result.status < 200 || result.status >= 300) {
         // Status and the standard OAuth error code (e.g. invalid_grant) only, so the audit says why without copying response text.
@@ -195,6 +180,19 @@ export class BrokerExecutionService {
         return { ...result, body: this.host.parts.oauthTokens.sanitizeOAuthResult(input.operation, result.body) };
       }));
     }, timeline);
+  }
+
+  private withUnlockedPrincipal(input: BrokerExecuteRequest, serviceId: string): BrokerExecuteRequest {
+    const userId = this.host.requireKeys().userId;
+    return {
+      ...input,
+      claims: {
+        ...(input.claims ?? {}),
+        sub: userId,
+        agent_id: input.claims?.agent_id || 'sulla-internal',
+        pod_id: input.claims?.pod_id || serviceId || 'desktop-main',
+      },
+    };
   }
 
   /** Serialize token mutations per integration account (refresh tokens rotate). */

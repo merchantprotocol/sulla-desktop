@@ -13,7 +13,7 @@
       Clerk connection
     </h3>
     <p class="text-sm text-[var(--text-secondary)]">
-      Enter both keys for any environment you want to use. Unchanged sections keep their saved keys. Calls default to staging; production writes wait for approval.
+      Enter both keys for any environment you want to use. Unchanged sections keep their saved keys. Calls default to staging; production changes apply directly when selected.
     </p>
     <div
       v-if="errors.length"

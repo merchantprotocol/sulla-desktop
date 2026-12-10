@@ -22,7 +22,7 @@ export class ClerkRawRequestEnvelope {
   }
 
   private fields(source: 'tool' | 'proxy'): string[] {
-    const fields = ['method', 'path', 'query', 'body', 'confirm', 'environment', 'headers', 'operationId'];
+    const fields = ['method', 'path', 'query', 'body', 'confirm', 'environment', 'headers'];
     if (source === 'tool') fields.push('accountId');
     return fields;
   }

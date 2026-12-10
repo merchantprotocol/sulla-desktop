@@ -54,7 +54,6 @@ import { BrokerHttpBody } from './localAuthority/BrokerHttpBody.js';
 import { LocalAuthorityCrypto } from './localAuthority/LocalAuthorityCrypto.js';
 import type { UnlockedKeys } from './localAuthority/LocalAuthorityTypes.js';
 import { LocalVaultError } from './localAuthority/LocalVaultError.js';
-import { SullaCloudDesktopRoutePolicy } from './localAuthority/SullaCloudDesktopRoutePolicy.js';
 import { ProfileScopedMap } from './profiles/ProfileScopedMap.js';
 import { CredentialReadCache } from './localAuthority/CredentialReadCache.js';
 
@@ -68,8 +67,6 @@ export function extractBoundedChatgptAccountId(...tokens: unknown[]): string | u
 
 /** Pure helpers exposed for specs (same functions as before E9, now static methods that never use `this`). */
 export const localAuthorityTestHooks = {
-  allowsByoUsageCloudRequest:             SullaCloudDesktopRoutePolicy.allowsByoUsageCloudRequest,
-  allowsSullaCloudDesktopRequest:         SullaCloudDesktopRoutePolicy.allowsSullaCloudDesktopRequest,
   credentialField:                        BrokerCredentialFields.credentialField,
   operationDigest:                        LocalAuthorityCrypto.operationDigest,
   privateAddress:                         BrokerAddressPolicy.privateAddress,
@@ -95,7 +92,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
   private readonly cacheChallenges!: LocalAuthorityVaultSecrets['cacheChallenges'];
   private readonly challengeRate!: LocalAuthorityVaultSecrets['challengeRate'];
   private readonly pendingApprovals!: LocalAuthorityVaultSecrets['pendingApprovals'];
-  private readonly pendingClerkApprovals!: LocalAuthorityVaultSecrets['pendingClerkApprovals'];
   private readonly pendingVaultEnrollments!: LocalAuthorityVaultSecrets['pendingVaultEnrollments'];
   private readonly approvals!: LocalAuthorityVaultSecrets['approvals'];
   private readonly humanSessions!: LocalAuthorityVaultSecrets['humanSessions'];
@@ -166,7 +162,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
     this.cacheChallenges = new ProfileScopedMap(profileId);
     this.challengeRate = new ProfileScopedMap(profileId);
     this.pendingApprovals = new ProfileScopedMap(profileId);
-    this.pendingClerkApprovals = new ProfileScopedMap(profileId);
     this.pendingVaultEnrollments = new ProfileScopedMap(profileId);
     this.approvals = new ProfileScopedMap(profileId);
     this.humanSessions = new ProfileScopedMap(profileId);
@@ -223,7 +218,6 @@ export class LocalVaultAuthority implements FilesAuthorityIdentityLease, LocalAu
     this.cacheChallenges.clear();
     this.challengeRate.clear();
     this.pendingApprovals.clear();
-    this.pendingClerkApprovals.clear();
     this.approvals.clear();
     this.humanSessions.clear();
     this.oauthRefreshQueues.clear();

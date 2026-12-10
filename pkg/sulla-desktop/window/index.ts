@@ -418,7 +418,14 @@ export const windowKeyOf = (win: Electron.BrowserWindow) => agentWindowRegistry.
  * Ensures the main agent window is open, then sends an IPC command to
  * create a new browser tab navigating to the given URL.
  */
-export function openUrlInApp(url: string): void {
+export function openUrlInApp(url: string, options: { agentOrigin?: boolean; ownerWindow?: BrowserWindow | null } = {}): void {
+  if (options.agentOrigin) {
+    const target = options.ownerWindow && !options.ownerWindow.isDestroyed() ? options.ownerWindow : getWindow('main-agent');
+    if (target && !target.isDestroyed() && !target.webContents.isDestroyed()) {
+      target.webContents.send('agent-command', { command: 'open-url', url, agentOrigin: true });
+    }
+    return;
+  }
   sendToMain({ command: 'open-url', url });
 }
 

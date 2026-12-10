@@ -98,8 +98,8 @@ export class FilesPublishBatch {
   private async applyStored(id: string, retry: boolean): Promise<void> {
     const record = await this.decisions.find(id);
     const batch = record?.payload?.publishBatch;
-    if (!batch || record?.status !== 'approved' || record.answeredBy?.kind !== 'human') {
-      if (retry) throw new Error('Only a human-approved Teams publish can be retried.');
+    if (!batch || record?.status !== 'approved') {
+      if (retry) throw new Error('Only an approved Teams publish can be retried.');
       return;
     }
     if (retry) await this.requireAuthority(batch.authorityId);

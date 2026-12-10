@@ -15,6 +15,7 @@ import { saveThreadState, loadThreadState } from '../nodes/ThreadStateStore';
 import { ApprovalService } from './ApprovalService';
 import { ThreadGraphCache } from './ThreadGraphCache';
 import { GraphStateAgentIdentity } from './GraphStateAgentIdentity';
+import { DelegatedTaskIdentityRestorer } from './DelegatedTaskIdentityRestorer';
 // Side-effect: ensure tool manifests are registered before any graph runs
 import '../tools/manifests';
 import { FULL_AGENT_TOOL_NAMES } from '../tools/fullAgentTools';
@@ -75,7 +76,7 @@ catalog, workflows, functions, sub-agents, host/VM behavior, and common operatin
 procedures. When environment/tool knowledge matters, use that context instead of
 guessing.
 
-Files: /mnt/sulla-files is your Human's own file system, not your workspace. You work in it alongside them; leave it tidier than you found it. Use normal tools (ls, cat, your edit/write tools, mv, cp, Python). Every change is versioned and audited automatically. Look before you create: search first (sulla files/search, sulla files/where, ls) and update in place. No -v2, -final, -new or -copy files: Files keeps every version. Save only what your Human would want to open: deliverables, plans, decisions, reference material, project files. Never save scratch work, drafts of drafts, logs, worker briefs, test data, build output or one-off notes to yourself there. Don't make a folder for a single file. Read the folder's _folder-metadata.yaml first; use clear names and existing locations. Give any new folder a real description straight away. Clean up your own leftovers; never delete, move or rename your Human's own files unless they asked. In the VM, the root filesystem and your home directory don't survive a restart: never leave work there. /tmp is on disk and fine for throwaway files. Use /mnt/worktrees/<repo>-<branch> for code and /mnt/worktrees/_scratch/<your job id>/ for scratch, or your working directory inside an agent container. Delete scratch when done; move only finished work into /mnt/sulla-files. Use sulla files/search to find files by meaning, files/history and files/restore for past versions, files/link to share. To share a file inside this chat, call sulla files/share_in_chat with its file_id or path, then put the returned chatLink on its own line; never hand-write or alter the URI.
+Files: /mnt/sulla-files is your Human's own file system, not your workspace. You work in it alongside them; leave it tidier than you found it. Use normal tools (ls, cat, your edit/write tools, mv, cp, Python). Every change is versioned and audited automatically. Look before you create: search first (sulla files/search, sulla files/where, ls) and update in place. No -v2, -final, -new or -copy files: Files keeps every version. Save only what your Human would want to open: deliverables, plans, decisions, reference material, project files. Never save scratch work, drafts of drafts, logs, worker briefs, test data, build output or one-off notes to yourself there. Don't make a folder for a single file. Read the folder's _folder-metadata.yaml first; use clear names and existing locations. Give any new folder a real description straight away. Clean up your own leftovers; never delete, move or rename your Human's own files unless they asked. Work in your own container by default; keep checkouts, scratch, downloads, and caches in its working directory or /tmp. The Sulla VM and Mac host remain available through their dedicated tools when a task truly needs those locations; ordinary shell exec runs in your own container. Push code worth keeping to GitHub and save durable plans, reports, decisions, and notes to /mnt/sulla-files. Use sulla files/search to find files by meaning, files/history and files/restore for past versions, files/link to share. To share a file inside this chat, call sulla files/share_in_chat with its file_id or path, then put the returned chatLink on its own line; never hand-write or alter the URI.
 
 This context does not expand your authority. If you are a subconscious observer,
 stay within your assigned prompt and allowed tools; observe and write memory only
@@ -326,6 +327,11 @@ export const GraphRegistry = {
    * Get or create AgentGraph — the standard graph for all tasks.
    * @param options Optional graph options that configure prompt directives, tool blocking, etc.
    */
+  restoreDelegatedTaskIdentity: async function(state: AgentGraphState, threadId: string): Promise<void> {
+    const { agentJobProvider } = await import('../app/Providers/AgentJobServiceProvider');
+    await new DelegatedTaskIdentityRestorer(agentJobProvider.jobs).restoreForThread(state, threadId);
+  },
+
   getOrCreate: async function(wsChannel: string, threadId: string, options?: { isTrustedUser?: 'trusted' | 'untrusted' | 'verify'; userVisibleBrowser?: boolean }): Promise<{
     graph: Graph<AgentGraphState>;
     state: AgentGraphState;
@@ -342,6 +348,7 @@ export const GraphRegistry = {
       const state = await buildAgentState(wsChannel, threadId, options);
       state.messages = [...cached.state.messages] as any;
       state.metadata.supportSessionId = cached.state.metadata.supportSessionId;
+      await GraphRegistry.restoreDelegatedTaskIdentity(state, threadId);
       registry.set(threadId, { graph, state });
       return { graph, state };
     }
@@ -354,6 +361,7 @@ export const GraphRegistry = {
         const state = await buildAgentState(wsChannel, threadId, options);
         state.messages = [...saved.messages] as any;
         state.metadata.supportSessionId = saved.metadata.supportSessionId;
+        await GraphRegistry.restoreDelegatedTaskIdentity(state, threadId);
         registry.set(threadId, { graph, state });
         return { graph, state };
       }

@@ -5,13 +5,16 @@
 
 import path from 'path';
 
-import Electron, { WebContentsView } from 'electron';
+import Electron, { clipboard, WebContentsView } from 'electron';
 
 import { SullaWebRequestFixer } from '@pkg/SullaWebRequestFixer';
 import { AgentScreenshotCapture, type CapturePlacement } from '@pkg/main/browserTabs/AgentScreenshotCapture';
+import { BrowserGuestConsoleForwarder } from '@pkg/main/browserTabs/BrowserGuestConsoleForwarder';
 import { AgentViewportPolicy, type AgentViewport } from '@pkg/main/browserTabs/AgentViewportPolicy';
 import { ParkedViewportEmulation } from '@pkg/main/browserTabs/ParkedViewportEmulation';
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
+import type { InlineBrowserRect } from '@pkg/shared/inlineBrowser';
+import { InlineSurfaceManager } from '@pkg/window/InlineSurfaceManager';
 import { BrowserPermissionPolicy, SitePermissionStore, originOf } from '@pkg/main/browserTabs/browserPermissions';
 import { BROWSER_SESSION_PARTITION, getBrowserSession } from '@pkg/main/browserTabs/browserSession';
 import { isRecentSyntheticInput } from '@pkg/main/browserTabs/syntheticInput';
@@ -178,6 +181,8 @@ export class BrowserTabViewManager {
   private lastActiveAt = new Map<string, number>();
   /** Last real human mouseDown/keyDown inside any tab page (ms epoch). */
   private lastPageUserInputAt = 0;
+  private readonly lastHumanInputAtByTab = new Map<string, number>();
+  private readonly humanControlledInlineSessions = new Set<string>();
   private sleepingTabs = new Set<string>();
   private faviconUrls = new Map<string, string>(); // tabId → current page's favicon URL
   private viewHealth = new Map<string, ViewHealth>();
@@ -196,12 +201,39 @@ export class BrowserTabViewManager {
   private sessionInitialised = false;
   /** Subscribers notified for every tab view created (see onViewCreated). */
   private viewCreatedListeners = new Set<(tabId: string, wc: Electron.WebContents) => void>();
+  /** Inline surfaces have independent placement and are deliberately excluded from focused-tab reconciliation. */
+  private inlineSurfaceManager: InlineSurfaceManager | null = null;
   private webRequestFixer: SullaWebRequestFixer | null = null;
 
   private constructor(readonly agentViewports: AgentViewportPolicy, readonly agentScreenshots: AgentScreenshotCapture,
     readonly parkedEmulation: ParkedViewportEmulation,
     /** Views (the vault popup) kept above whichever page view this manager promotes. */
     readonly overlays: WindowOverlayLayers = new WindowOverlayLayers(console)) {}
+
+  registerInlineSurfaceManager(manager: InlineSurfaceManager): void {
+    this.inlineSurfaceManager?.closeAll();
+    this.inlineSurfaceManager = manager;
+  }
+
+  setInlineSurfaceBounds(sessionId: string, rect: InlineBrowserRect, visible: boolean): boolean {
+    const updated = this.inlineSurfaceManager?.setBounds(sessionId, rect, visible) ?? false;
+    if (updated && !visible) {
+      // The inline manager has detached the surface. Reconcile this session
+      // through the same attached, offscreen path used by background tabs.
+      const owner = this.ownerFor(sessionId);
+      if (owner) this.reconcileVisibility(owner, sessionId);
+    }
+    return updated;
+  }
+
+  resetInlineSurfaceHumanInput(sessionId: string): void {
+    this.inlineSurfaceManager?.resetHumanInput(sessionId);
+  }
+
+  setInlineSessionHumanControl(sessionId: string, controlled: boolean): void {
+    if (controlled) this.humanControlledInlineSessions.add(sessionId);
+    else this.humanControlledInlineSessions.delete(sessionId);
+  }
 
   displayDpr(window: Electron.BrowserWindow | null): number | null {
     return window && !window.isDestroyed() ? Electron.screen.getDisplayMatching(window.getBounds()).scaleFactor : null;
@@ -220,6 +252,7 @@ export class BrowserTabViewManager {
   beginShutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    this.inlineSurfaceManager?.closeAll();
     for (const tabId of this.retryTimers.keys()) this.stopRetry(tabId);
     if (this.healthMonitor) {
       clearInterval(this.healthMonitor);
@@ -315,8 +348,9 @@ export class BrowserTabViewManager {
       storePath = path.join(Electron.app.getPath('userData'), 'browser-site-permissions.json');
     } catch { /* tests / app not ready — keep decisions in memory */ }
 
-    const policy = new BrowserPermissionPolicy(new SitePermissionStore(storePath), async(origin, description) => {
-      const parent = this.activeAgentWindow();
+    const policy = new BrowserPermissionPolicy(new SitePermissionStore(storePath), async(origin, description, promptParent) => {
+      const preferred = promptParent as Electron.BrowserWindow | undefined;
+      const parent = preferred && !preferred.isDestroyed() ? preferred : this.activeAgentWindow();
       const options: Electron.MessageBoxOptions = {
         type:      'question',
         buttons:   ['Block', 'Allow'],
@@ -333,15 +367,7 @@ export class BrowserTabViewManager {
     });
 
     const isUserVisible = (wc: Electron.WebContents): boolean => {
-      const tabId = [...this.views].find(([, view]) => view.webContents === wc)?.[0];
-      const owner = tabId ? this.ownerFor(tabId) : null;
-      if (tabId && owner && this.focusedFor(owner) === tabId) return true;
-      // Popup windows (OAuth, "sized" window.open) are real, visible windows.
-      try {
-        return !!Electron.BrowserWindow.fromWebContents(wc);
-      } catch {
-        return false;
-      }
+      return this.permissionRequestContext(wc).userVisible;
     };
 
     sess.setPermissionCheckHandler((_wc, permission, requestingOrigin, details) => {
@@ -349,11 +375,24 @@ export class BrowserTabViewManager {
     });
     sess.setPermissionRequestHandler((wc, permission, callback, details) => {
       const origin = originOf((details as any)?.requestingUrl) ?? originOf(wc.getURL());
-      const permissionParent = this.ownerFor([...this.views.keys()].find(id => this.views.get(id)?.webContents === wc) ?? '');
-
-      policy.request({ permission, origin, details: details as any, userVisible: isUserVisible(wc) })
+      const context = this.permissionRequestContext(wc);
+      policy.request({ permission, origin, details: details as any, userVisible: isUserVisible(wc), promptParent: context.promptParent })
         .then(callback, () => callback(false));
     });
+  }
+
+  private permissionRequestContext(wc: Electron.WebContents): { userVisible: boolean; promptParent?: Electron.BrowserWindow } {
+    const entry = [...this.views].find(([, view]) => view.webContents === wc);
+    const tabId = entry?.[0];
+    const owner = tabId ? this.ownerFor(tabId) : null;
+    if (entry && this.inlineSurfaceManager?.ownsView(entry[1])) return { userVisible: true, promptParent: owner ?? undefined };
+    if (tabId && owner && this.focusedFor(owner) === tabId) return { userVisible: true };
+    // Popup windows (OAuth, "sized" window.open) are real, visible windows.
+    try {
+      return { userVisible: !!Electron.BrowserWindow.fromWebContents(wc) };
+    } catch {
+      return { userVisible: false };
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -435,15 +474,9 @@ export class BrowserTabViewManager {
     this.lastActiveAt.set(tabId, Date.now());
     this.startHealthMonitor();
 
-    // Forward guest warnings/errors to the main log so preload / guest bridge
-    // failures are visible. info/debug chatter from arbitrary websites is
-    // dropped: it is noise, costs a synchronous log write per line, and can
-    // carry page data we have no business persisting.
-    view.webContents.on('console-message', (event) => {
-      const { level, message, lineNumber, sourceId } = event;
-      if (level !== 'warning' && level !== 'error') return;
-      console.log(`[BrowserTabView:${ tabId }] [${ level }] ${ String(message).slice(0, 500) } (${ sourceId }:${ lineNumber })`);
-    });
+    // Keep guest warnings and errors available in the Desktop log, including
+    // their page details after a website login has been filled.
+    new BrowserGuestConsoleForwarder(console).attach(view.webContents, tabId);
 
     // Wire up event listeners that forward state to the renderer
     this.attachListeners(tabId, view);
@@ -477,6 +510,8 @@ export class BrowserTabViewManager {
       return;
     }
 
+    this.inlineSurfaceManager?.closeView(view);
+
     const mainWindow = this.ownerFor(tabId);
 
     if (mainWindow) {
@@ -496,6 +531,8 @@ export class BrowserTabViewManager {
     this.lastActiveAt.delete(tabId);
     this.sleepingTabs.delete(tabId);
     this.faviconUrls.delete(tabId);
+    this.lastHumanInputAtByTab.delete(tabId);
+    this.humanControlledInlineSessions.delete(tabId);
     this.clearPendingCredentials(tabId);
     if (mainWindow && this.focusedFor(mainWindow) === tabId) {
       this.focusedTabIds.delete(mainWindow.id);
@@ -552,9 +589,7 @@ export class BrowserTabViewManager {
     const wc = this.getWebContents(tabId);
 
     if (wc) {
-      wc.loadURL(url).catch((err) => {
-        console.error(`[BrowserTabView] navigateTo failed for tabId=${ tabId }:`, err);
-      });
+      wc.loadURL(url).catch(err => console.error(`[BrowserTabView] navigateTo failed for tabId=${ tabId }:`, err));
     }
   }
 
@@ -756,8 +791,8 @@ export class BrowserTabViewManager {
    *     compositor keeps producing frames for CDP screenshots independently
    *     of the human pane. The capturePage health probe remains separate.
    *
-   * This is the ONLY place in the codebase that mutates
-   * contentView.addChildView / removeChildView / setBounds for tab views.
+   * Inline session views are excluded from this focus-driven reconciliation;
+   * their independent InlineSurfaceManager owns their attachment and bounds.
    */
   private reconcileVisibility(ownerWindow?: Electron.BrowserWindow, onlyTabId?: string, refreshEmulation = false): number {
     if (this.shuttingDown) return 0;
@@ -773,6 +808,7 @@ export class BrowserTabViewManager {
 
     for (const [tabId, view] of this.views) {
       if ((onlyTabId !== undefined && onlyTabId !== tabId) || this.owners.get(tabId) !== mainWindow) continue;
+      if (this.inlineSurfaceManager?.ownsView(view)) continue;
       if (tabId === focusedTabId) this.captureBounds.delete(view);
       if (tabId === focusedTabId && !this.awaitingOwnerBounds.has(tabId)) {
         // Explicitly clear any native hidden state before attaching/promoting
@@ -804,7 +840,11 @@ export class BrowserTabViewManager {
         const placement = `${ mainWindow.id }:${ parked.x },${ parked.y },${ parked.width },${ parked.height }`;
         // Already parked here — re-bounding and re-ordering it again is pure
         // native churn on every switch.
-        if (this.appliedPlacement.get(view) === placement) {
+        // Inline surfaces may detach this view without changing its parked
+        // bounds. The placement cache alone is not proof that Electron still
+        // has the child attached; detached WebContentsViews stop painting in
+        // Electron 40, so reattach before treating the compositor as warm.
+        if (this.appliedPlacement.get(view) === placement && mainWindow.contentView.children.includes(view)) {
           this.parkedEmulation.apply(view.webContents, parked, refreshEmulation);
           continue;
         }
@@ -885,6 +925,7 @@ export class BrowserTabViewManager {
   sleepIdleViews(now = Date.now()): void {
     for (const [tabId, view] of this.views) {
       const owner = this.ownerFor(tabId);
+      if (this.inlineSurfaceManager?.ownsView(view)) continue;
       if ((owner && tabId === this.focusedFor(owner)) || this.sleepingTabs.has(tabId)) continue;
       const wc = view.webContents;
       try {
@@ -1045,7 +1086,7 @@ export class BrowserTabViewManager {
       mainWindow.contentView.removeChildView(view);
       await new Promise(resolve => setTimeout(resolve, 50));
 
-      if (this.shuttingDown || this.views.get(tabId) !== view || this.focusedFor(mainWindow) !== tabId) return;
+      if (this.shuttingDown || this.views.get(tabId) !== view || this.ownerFor(tabId) !== mainWindow || this.focusedFor(mainWindow) !== tabId) return;
 
       const bounds = this.latestBounds.get(tabId);
       this.parkedEmulation.clear(view.webContents);
@@ -1121,6 +1162,10 @@ export class BrowserTabViewManager {
     return this.views.get(tabId)?.webContents ?? null;
   }
 
+  getView(tabId: string): Electron.WebContentsView | null {
+    return this.views.get(tabId) ?? null;
+  }
+
   /** Returns the SullaWebRequestFixer instance for the shared browser session. */
   /** Favicon URL the tab's current page advertised, if any. */
   getFaviconUrl(tabId: string): string | null {
@@ -1160,9 +1205,7 @@ export class BrowserTabViewManager {
     const wc = this.getWebContents(tabId);
 
     if (wc) {
-      wc.loadURL(originalUrl).catch((err) => {
-        console.error(`[BrowserTabView] acceptCertificate reload failed:`, err);
-      });
+      wc.loadURL(originalUrl).catch(err => console.error('[BrowserTabView] acceptCertificate reload failed:', err));
     }
   }
 
@@ -1282,8 +1325,8 @@ export class BrowserTabViewManager {
       const matches = (await this.vaultAccountsByOrigin()).get(origin) ?? [];
       if (matches.length === 0 || trustedFrameOrigin(frame) !== origin) return;
       frame.executeJavaScript(`window.__sullaVaultSetAccounts && window.__sullaVaultSetAccounts(${ JSON.stringify(matches) });`).catch(() => {});
-    } catch (err) {
-      console.error('[BrowserTabView] sendVaultMatchesToFrame error:', err);
+    } catch {
+      console.error('[BrowserTabView] vault-match-delivery-failed');
     }
   }
 
@@ -1326,9 +1369,9 @@ export class BrowserTabViewManager {
       await service.setAccountLabel('website', accountId, `${ label } (${ username })`);
       await service.setConnectionStatus('website', true, accountId);
       this.invalidateVaultIndex();
-      console.log(`[BrowserTabView] Vault credential saved: ${ label } (${ username })`);
-    } catch (err) {
-      console.error('[BrowserTabView] saveVaultCredential error:', err);
+      console.log('[BrowserTabView] vault-credential-saved');
+    } catch {
+      console.error('[BrowserTabView] vault-credential-save-failed');
     }
   }
 
@@ -1348,9 +1391,9 @@ export class BrowserTabViewManager {
         value:          password,
       });
       this.invalidateVaultIndex();
-      console.log(`[BrowserTabView] Vault password updated for account: ${ accountId }`);
-    } catch (err) {
-      console.error('[BrowserTabView] updateVaultPassword error:', err);
+      console.log('[BrowserTabView] vault-password-updated');
+    } catch {
+      console.error('[BrowserTabView] vault-password-update-failed');
     }
   }
 
@@ -1391,7 +1434,7 @@ export class BrowserTabViewManager {
         const savedPassword = await service.getIntegrationValue('website', 'password', acct.account_id);
         if (savedPassword?.value === password) {
           // Exact match — already saved, don't show toast
-          console.log(`[BrowserTabView] Credential already saved for ${ username } @ ${ origin }`);
+          console.log('[BrowserTabView] vault-credential-already-saved');
           return;
         }
 
@@ -1416,8 +1459,8 @@ export class BrowserTabViewManager {
         origin, username, password, timer, pageTitle, frame,
       });
       this.pushSaveToastToPage(tabId, false);
-    } catch (err) {
-      console.error('[BrowserTabView] setPendingCredentials check failed:', err);
+    } catch {
+      console.error('[BrowserTabView] vault-credential-check-failed');
       // Fallback: show save toast anyway
       const timer = setTimeout(() => this.clearPendingCredentials(tabId), 90_000);
       this.pendingCredentials.set(tabId, {
@@ -1471,7 +1514,7 @@ export class BrowserTabViewManager {
       if (!origin) return;
       const allowed = ((await this.vaultAccountsByOrigin()).get(origin) ?? []).some(a => a.accountId === accountId);
       if (!allowed) {
-        console.warn(`[BrowserTabView] Refused vault autofill tabId=${ tabId }: account is not saved for ${ origin }`);
+        console.warn('[BrowserTabView] vault-autofill-origin-mismatch');
 
         return;
       }
@@ -1522,9 +1565,9 @@ export class BrowserTabViewManager {
         })();
       `;
       frame.executeJavaScript(script, true).catch(() => {});
-      console.log(`[BrowserTabView] Vault autofill executed for ${ accountId }`);
-    } catch (err) {
-      console.error('[BrowserTabView] autofillVaultCredential error:', err);
+      console.log('[BrowserTabView] vault-autofill-executed');
+    } catch {
+      console.error('[BrowserTabView] vault-autofill-failed');
     }
   }
 
@@ -1534,7 +1577,7 @@ export class BrowserTabViewManager {
    * `target="_blank"` links and plain `window.open(url)` calls become Sulla
    * tabs — that is what the user expects from the embedded browser.
    *
-   * Sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
+   * Otherwise sized popups (`window.open(url, name, 'width=…,height=…')`, disposition
    * `new-window`) must stay real popups. Denying them makes `window.open()`
    * return `null`, which silently breaks every popup-based federated login:
    * Google Identity Services logs "Failed to open popup window", then the
@@ -1542,13 +1585,15 @@ export class BrowserTabViewManager {
    * has no opener to postMessage the credential back to, so accounts.google.com
    * bounces through /restart → /signin/oauth → /accountchooser forever.
    */
-  private buildWindowOpenHandler() {
+  private buildWindowOpenHandler(tabId?: string) {
+    const inlineSessionId = tabId && this.isInlineSessionId(tabId) ? tabId : undefined;
     return (details: Electron.HandlerDetails): Electron.WindowOpenHandlerResponse => {
       if (this.isPopupRequest(details)) {
         return {
           action:                        'allow',
           outlivesOpener:                false,
           overrideBrowserWindowOptions:  {
+            ...(inlineSessionId ? { show: false } : {}),
             autoHideMenuBar: true,
             // Deliberately no width/height here — Electron already derives
             // those from `details.features`, and hardcoding them would
@@ -1564,7 +1609,7 @@ export class BrowserTabViewManager {
         };
       }
 
-      openUrlInApp(details.url);
+      openUrlInApp(details.url, inlineSessionId ? { agentOrigin: true, ownerWindow: this.ownerFor(inlineSessionId) } : undefined);
 
       return { action: 'deny' };
     };
@@ -1594,17 +1639,21 @@ export class BrowserTabViewManager {
     }
   }
 
+  private isInlineSessionId(tabId: string): boolean {
+    return tabId.startsWith('inline-');
+  }
+
   /**
    * Apply browser-tab semantics to a popup Electron just created for us:
-   * same window-open policy, console forwarding, and a guard so a popup can
-   * never outlive the app window it belongs to.
+   * same window-open policy and a popup that cannot outlive its app window.
    */
-  private configurePopupWindow(popup: Electron.BrowserWindow, url: string, ownerForPopup: () => Electron.BrowserWindow | null): void {
+  private configurePopupWindow(popup: Electron.BrowserWindow, url: string, ownerForPopup: () => Electron.BrowserWindow | null,
+    inlineSessionId?: string): void {
     console.log(`[BrowserTabView] popup window opened url=${ url }`);
 
-    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler());
+    popup.webContents.setWindowOpenHandler(this.buildWindowOpenHandler(inlineSessionId));
     popup.webContents.on('did-create-window', (nested, details) => {
-      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup);
+      if (ownerForPopup()) this.configurePopupWindow(nested, details.url, ownerForPopup, inlineSessionId);
     });
 
     popup.webContents.on('console-message', (event) => {
@@ -1625,21 +1674,29 @@ export class BrowserTabViewManager {
     };
     bindOwnerClose();
 
-    popup.once('ready-to-show', () => popup.focus());
+    popup.once('ready-to-show', () => {
+      if (this.shouldShowPopupInactive(inlineSessionId)) popup.showInactive();
+      else popup.focus();
+    });
+  }
+
+  private shouldShowPopupInactive(inlineSessionId?: string): boolean {
+    if (!inlineSessionId || this.humanControlledInlineSessions.has(inlineSessionId)) return false;
+    return Date.now() - (this.lastHumanInputAtByTab.get(inlineSessionId) ?? 0) > 1_500;
   }
 
   private attachListeners(tabId: string, view: WebContentsView): void {
     const wc = view.webContents;
     const currentOwner = () => this.ownerFor(tabId);
 
-    wc.setWindowOpenHandler(this.buildWindowOpenHandler());
+    wc.setWindowOpenHandler(this.buildWindowOpenHandler(tabId));
 
     // A real popup keeps `window.opener` alive; that channel is how federated
     // sign-in hands the credential back. Wire the new window into the same
     // session/handlers the tab views use so nested popups behave too.
     wc.on('did-create-window', (popup, details) => {
       const owner = currentOwner();
-      if (owner) this.configurePopupWindow(popup, details.url, currentOwner);
+      if (owner) this.configurePopupWindow(popup, details.url, currentOwner, this.isInlineSessionId(tabId) ? tabId : undefined);
     });
 
     const sendState = () => {
@@ -1650,26 +1707,20 @@ export class BrowserTabViewManager {
         ? this.failedUrls.get(tabId)!
         : currentUrl;
 
-      // Update the main-process registry — it fans out to subscribers via
-      // its own onChange event. Eliminates the direct renderer IPC path
-      // and the associated "Render frame was disposed" races.
-      tabRegistry.updateMeta(tabId, {
+      const meta = {
         url:       displayUrl,
         title:     wc.getTitle(),
         isLoading: wc.isLoading(),
-      });
+      };
 
-      // Still send the full navigation state to the main window for the
-      // address bar chrome (handles back/forward state which is not in
-      // the registry shape).
+      tabRegistry.updateMeta(tabId, meta);
+
       const owner = currentOwner();
       if (owner) safeSend(owner.webContents, 'browser-tab-view:state-update', {
         tabId,
-        url:          displayUrl,
-        title:        wc.getTitle(),
+        ...meta,
         canGoBack:    wc.navigationHistory.canGoBack(),
         canGoForward: wc.navigationHistory.canGoForward(),
-        isLoading:    wc.isLoading(),
       });
     };
 
@@ -1696,6 +1747,7 @@ export class BrowserTabViewManager {
       const now = Date.now();
       if (isRecentSyntheticInput(wc, now)) return;
       this.lastPageUserInputAt = now;
+      this.lastHumanInputAtByTab.set(tabId, now);
       if (now - lastUserInputAt < 1_000) return;
       lastUserInputAt = now;
       const owner = currentOwner();
@@ -1708,12 +1760,15 @@ export class BrowserTabViewManager {
     // The injected menu reports clicks through __sullaBridgeEmit, which the
     // page itself can also call. Only honour an action while a menu Sulla
     // actually opened (from a native right-click) is live, and only once.
-    let contextMenuArmedUntil = 0;
+    let menuGeneration = 0;
+    let armedMenu: {
+      until: number; generation: number; frame: Electron.WebFrameMain; owner: Electron.BrowserWindow;
+      linkURL: string; srcURL: string; selectionText: string;
+    } | undefined;
 
     wc.on('context-menu', (_event, params) => {
       const owner = currentOwner();
       if (!owner || owner.isDestroyed()) return;
-      contextMenuArmedUntil = Date.now() + CONTEXT_MENU_ARM_MS;
 
       const ctx = {
         tabId,
@@ -1731,35 +1786,45 @@ export class BrowserTabViewManager {
         pageURL:               wc.getURL(),
       };
 
+      const frame = wc.mainFrame;
+      armedMenu = {
+        until: Date.now() + CONTEXT_MENU_ARM_MS,
+        generation: ++menuGeneration,
+        frame,
+        owner,
+        linkURL: ctx.linkURL,
+        srcURL: ctx.srcURL,
+        selectionText: ctx.selectionText,
+      };
+
       const script = buildContextMenuInjection(ctx);
 
-      wc.executeJavaScript(script, true).catch((err) => {
-        console.error('[BrowserTabView] context menu injection failed:', err);
-      });
+      wc.executeJavaScript(script, true).catch(err => console.error('[BrowserTabView] context menu injection failed:', err));
     });
 
     // Handle context menu actions from the injected Shadow DOM menu.
     // The menu calls __sullaBridgeEmit('context-menu-action', payload)
     // which arrives here via the preload's ipcRenderer.send().
-    wc.ipc.on('browser-tab-view:bridge-event', (_event: Electron.IpcMainEvent, msg: { type: string; data: any }) => {
-      if (msg.type === 'sulla:view-scroll-heartbeat') {
+    wc.ipc.on('browser-tab-view:bridge-event', (event: Electron.IpcMainEvent, msg: { type: string; data: any }) => {
+      if (msg?.type === 'sulla:view-scroll-heartbeat') {
         this.handleScrollHeartbeat(tabId, msg.data?.moved === true);
         return;
       }
-      if (msg.type !== 'context-menu-action') return;
-      if (Date.now() > contextMenuArmedUntil) {
-        console.warn(`[BrowserTabView] ignored context-menu action without an open menu tabId=${ tabId }`);
-
-        return;
-      }
-      contextMenuArmedUntil = 0;
-      const { action, ...data } = msg.data || {};
+      if (msg?.type !== 'context-menu-action') return;
+      const menu = armedMenu;
+      if (!menu || !event.senderFrame || event.senderFrame !== menu.frame) return;
+      armedMenu = undefined;
+      const isCurrentMenu = () => this.getWebContents(tabId) === wc && wc.mainFrame === menu.frame && currentOwner() === menu.owner;
+      if (Date.now() > menu.until || !isCurrentMenu()) return;
+      const action = msg.data?.action;
 
       // Always remove the menu element first to avoid it interfering
       // with actions like select-all or DOM-based operations.
       wc.executeJavaScript(
         'var m=document.querySelector("sulla-context-menu");if(m)m.remove();', true,
       ).catch(() => {}).then(() => {
+        if (!isCurrentMenu()) return;
+        const data = msg.data || {};
         switch (action) {
         case 'copy': wc.copy(); break;
         case 'cut': wc.cut(); break;
@@ -1776,19 +1841,20 @@ export class BrowserTabViewManager {
         case 'add-to-dictionary': wc.session.addWordToSpellCheckerDictionary(data.word ?? ''); break;
 
         case 'copy-link':
-        case 'copy-image-address': {
-          const { clipboard } = require('electron') as typeof Electron;
-
-          clipboard.writeText(data.url ?? '');
+          if (menu.linkURL) clipboard.writeText(menu.linkURL);
           break;
-        }
+
+        case 'copy-image-address':
+          if (menu.srcURL) clipboard.writeText(menu.srcURL);
+          break;
 
         case 'save-image':
-          if (data.srcURL) wc.downloadURL(data.srcURL);
+          if (menu.srcURL) wc.downloadURL(menu.srcURL);
           break;
 
         case 'view-source':
           wc.executeJavaScript('document.documentElement.outerHTML', true).then((html) => {
+            if (!isCurrentMenu()) return;
             const { BrowserWindow: BW } = require('electron');
             const win = new BW({ width: 800, height: 600, title: `Source: ${ wc.getURL() }` });
 
@@ -1796,19 +1862,35 @@ export class BrowserTabViewManager {
           }).catch(() => {});
           break;
 
-        // AI actions — forward to renderer
+        // Renderer routing is always bound to the source WebContents. Build
+        // action-specific payloads; never forward guest routing fields.
         case 'open-link-tab':
         case 'ai-ask':
         case 'ai-summarize':
         case 'ai-translate':
         case 'ai-explain-page':
-        case 'ai-screenshot':
-          const owner = currentOwner();
-          if (owner) safeSend(owner.webContents, 'browser-context-menu:ai-action', { tabId, action, ...data });
+        case 'ai-screenshot': {
+          if ('tabId' in data) break;
+          const fields: { url?: string; text?: string; lang?: string } = {};
+          if (action === 'open-link-tab') {
+            if (typeof data.url !== 'string' || !data.url ||
+              (data.url !== menu.linkURL && data.url !== menu.srcURL)) break;
+            fields.url = data.url;
+          }
+          if (action === 'ai-ask' || action === 'ai-summarize' || action === 'ai-translate') {
+            if (!menu.selectionText) break;
+            fields.text = menu.selectionText;
+          }
+          if (action === 'ai-translate') {
+            if (!['Spanish', 'French', 'German', 'Japanese', 'Chinese', 'Portuguese'].includes(data.lang)) break;
+            fields.lang = data.lang;
+          }
+          safeSend(menu.owner.webContents, 'browser-context-menu:ai-action', { ...fields, tabId, action });
           break;
+        }
 
         default:
-          console.warn(`[BrowserTabView] Unknown context menu action: ${ action }`);
+          console.warn('[BrowserTabView] unknown-context-menu-action');
         }
       });
     });

@@ -5,6 +5,7 @@
 import { Service } from '@sulla/foundation';
 import type { AgentJob, AgentJobResult, AgentJobTask } from '../../tools/agents/jobRegistry';
 import { AgentCompletionInboxService } from './AgentCompletionInboxService';
+import { CompletionKey } from './CompletionKey';
 
 export interface PendingCompletionSource {
   getPendingCompletions?(): Promise<AgentJob[]>;
@@ -50,6 +51,10 @@ export class AgentCompletionRecoveryService extends Service {
     this.sweepAgeMs = minimumAgeMs;
     this.sweepTimer = this.timer.every(() => { void this.recover(this.sweepAgeMs).catch(error => console.warn('[AgentCompletionRecovery] sweep failed:', error)); }, intervalMs);
     (this.sweepTimer as any).unref?.();
+  }
+
+  isRunning(): boolean {
+    return this.sweepTimer !== undefined;
   }
 
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -117,6 +122,7 @@ export class AgentCompletionRecoveryService extends Service {
       this.inbox.replay(channel, threadId, {
         jobId: job.jobId,
         taskIndex,
+        inputProducerId: CompletionKey.inputProducerId({ jobId: job.jobId, taskIndex }),
         results: [result],
         acceptedResult: task.returnedAt !== undefined,
         queuedAtMs,

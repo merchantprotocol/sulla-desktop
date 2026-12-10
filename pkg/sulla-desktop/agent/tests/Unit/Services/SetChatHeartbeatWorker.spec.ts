@@ -85,7 +85,9 @@ describe('scoped heartbeat tools', () => {
     const setter = new Setter();
     const getter = new Setter();
     for (const tool of [setter, getter]) tool.setState({ metadata: { threadId: 'chat', wsChannel: 'sulla-desktop' } } as any);
-    expect((await setter.set(10)).responseString).toContain('every 10 minute(s)');
+    const enabled = await setter.set(10);
+    expect(enabled.responseString).toContain('every 10 minute(s)');
+    expect(enabled.responseString).toContain('no automatic off time');
     expect(JSON.parse((await getter.get()).responseString)).toMatchObject({ actor: 'agent', intervalMinutes: 10 });
     await authority.configure('chat', { intervalMinutes: null, setBy: 'human' }, async() => ({ channel: 'sulla-desktop' }));
     await vi.advanceTimersByTimeAsync(11 * 60_000);
@@ -95,8 +97,8 @@ describe('scoped heartbeat tools', () => {
     expect(JSON.parse((await getter.get()).responseString)).toMatchObject({ enabled: true, actor: 'agent', changedAt: Date.now() });
   });
 
-  it('routes by the authenticated caller thread, not stale task metadata, and preserves the job minimum', async() => {
-    // risk: stale delegation markers reject a legitimate caller or route a wake to a sibling task.
+  it('routes by the authenticated caller thread and honors one-minute delegated intervals', async() => {
+    // risk: stale delegation markers reject a caller, route a sibling task, or retain the old floor.
     routes.set('task-thread', { channel: 'job-channel', target: { jobId: 'job', taskIndex: 0 } });
     const setter = new Setter();
     const getter = new Setter();
@@ -108,11 +110,11 @@ describe('scoped heartbeat tools', () => {
       tool.executionContext = { job_id: 'stale-child', task_index: 9, thread_id: 'task-thread' } as any;
     }
     expect((await setter.set(1)).successBoolean).toBe(true);
-    expect(JSON.parse((await getter.get()).responseString)).toMatchObject({ intervalMinutes: 5 });
+    expect(JSON.parse((await getter.get()).responseString)).toMatchObject({ intervalMinutes: 1 });
     expect(mocks.route).toHaveBeenCalledWith('task-thread', 'sulla-desktop');
     expect(mocks.getJob).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(5 * 60_000);
-    expect(deliver).toHaveBeenCalledWith('job-channel', 'task-thread', expect.any(String), 5,
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(deliver).toHaveBeenCalledWith('job-channel', 'task-thread', expect.any(String), 1,
       { jobId: 'job', taskIndex: 0 }, expect.objectContaining({ actor: 'agent' }));
   });
 

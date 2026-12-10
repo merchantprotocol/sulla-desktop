@@ -12,7 +12,7 @@ scope: [sulla-files]
 **Do:**
 1. Search before touching anything: `sulla files/search '{"query":"<your topic or filename>"}'`, `sulla files/where '{"what":"<kind of deliverable>"}'`, and `ls /mnt/sulla-files/<candidate-folder>`.
 2. Read each candidate folder's `_folder-metadata.yaml`. Prepare a real description for a missing one with `sulla files/create_folder` only when no existing described folder fits; never make a single-file folder.
-3. Find files you created in the current task and distinguish canonical deliverables from scratch, drafts of drafts, logs, briefs, test data, build output, and notes to self. Scratch belongs in `/mnt/worktrees/_scratch/<job>/` or the agent workspace; delete your own scratch there when done.
+3. Find files you created in the current task and distinguish canonical deliverables from scratch, drafts of drafts, logs, briefs, test data, build output, and notes to self. Keep scratch in your own container's working directory or `/tmp`; delete it before you finish.
 4. If you created duplicates in Files, choose the canonical path and record the consolidation. Delete or move human-owned Files only when the task explicitly requests it; back up first and verify. Clean up only agent-created temporary copies that are no longer needed.
 5. Inspect the canonical file with `sulla files/history` or `sulla files/versions`; use `sulla files/restore` only to restore an identified older version as a new version.
 6. Check that project folders contain only their intended `PROJECT.md`, `TASKS.md`, plans, specs, decisions, and progress. Check that Use Case drafts remain under `Use Cases/<type>/<slug>/` and are not called active until Decide approves publication.

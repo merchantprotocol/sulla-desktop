@@ -36,9 +36,8 @@ class BrowserAttachmentIntegration {
       getWebContents: () => ({ loadURL: (url: string) => { navigations.push(url); return Promise.resolve(); } }),
     };
     const { EventEmitter } = await import('node:events');
-    const TabAccessPolicy = this.evaluate(this.source('main/browserTabs/TabAccessPolicy.ts'), {}, 'TabAccessPolicy');
     const registry = this.evaluate(this.source('main/browserTabs/TabRegistry.ts'), {
-      EventEmitter, TabAccessPolicy, BrowserTabViewManager: { getInstance: () => manager }, setTimeout: () => 0,
+      EventEmitter, BrowserTabViewManager: { getInstance: () => manager }, setTimeout: () => 0,
     }, 'tabRegistry');
     const graphOwner = { kind: 'graph', sessionId: 'graph-one' };
     const record = registry.open({ assetId: 'graph-tab', url: 'https://graph.example/current', owner: graphOwner });
@@ -173,7 +172,7 @@ class BrowserAttachmentIntegration {
     assert.ok(replacementDestroy);
     await replacementDestroy;
     assert.equal(registry.get('fresh-user'), null);
-    assert.throws(() => registry.open({ assetId: 'graph-tab', url: 'https://attack.example/' }), /Browser tab is not available to this caller\./);
+    assert.throws(() => registry.open({ assetId: 'graph-tab', url: 'https://attack.example/' }), /ownership does not match its reservation/);
   }
 
   async verifyColdCreationRace(): Promise<void> {
@@ -202,9 +201,8 @@ class BrowserAttachmentIntegration {
       getWebContents: () => ({ loadURL: () => Promise.resolve() }),
     };
     const { EventEmitter } = await import('node:events');
-    const TabAccessPolicy = this.evaluate(this.source('main/browserTabs/TabAccessPolicy.ts'), {}, 'TabAccessPolicy');
     const registry = this.evaluate(this.source('main/browserTabs/TabRegistry.ts'), {
-      EventEmitter, TabAccessPolicy, BrowserTabViewManager: { getInstance: () => manager }, setTimeout: () => 0,
+      EventEmitter, BrowserTabViewManager: { getInstance: () => manager }, setTimeout: () => 0,
     }, 'tabRegistry');
     const Ipc = this.evaluate(this.source('main/startup/BrowserTabViewIpc.ts').replace(/await import\(/g, 'await ports('), {
       eventLoopLagMonitor: { start: () => undefined },

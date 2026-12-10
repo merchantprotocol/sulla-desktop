@@ -45,6 +45,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { z } from 'zod';
 
 import { toolRegistry } from '@pkg/agent/tools/registry';
+import { AgentDefinitionToolPolicy } from '@pkg/agent/services/AgentDefinitionToolPolicy';
 import { agentContainerRuntimeRegistry, ContainerExecutionContextFactory, currentAgentContainerRuntime, type AgentContainerRuntimeBinding } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
 import { activateWorkflowOnState } from '@pkg/agent/tools/workflow/execute_workflow';
 import { registerGraphBrowserControllerMcp } from '@pkg/agent/utils/graphBrowserControllerMcp';
@@ -107,6 +108,7 @@ export class MCPServerHost {
 
   private readonly sessions = new ToolSessionRegistry();
   private readonly executionContexts = new ContainerExecutionContextFactory();
+  private readonly containerToolPolicy = new AgentDefinitionToolPolicy();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   get running(): boolean {
@@ -425,7 +427,7 @@ export class MCPServerHost {
       'ask_user_question',
       {
         description: [
-          'Save one or more persistent multiple-choice questions as a decision card. A delegated agent\'s plain question is routed to its parent first; the human can answer if it escalates. Task questions require the human.',
+          'Save one or more persistent multiple-choice questions as a decision card. A delegated agent\'s question is routed to its direct parent first; any ancestor agent or the human may answer. Ancestors may also approve or deny approvals.',
           'Returns a saved-question receipt immediately without parking the asker or holding this tool call open. The answer arrives later as ordinary chat input. Do not infer a choice or repeat the question.',
           'Use this whenever the next step requires the user to choose. Continue independent work or end the turn naturally; do decision-dependent work only after the saved answer arrives as ordinary later user input.',
         ].join(' '),
@@ -452,7 +454,10 @@ export class MCPServerHost {
         // session-bound MCP invocation is allowed too. Narrow background
         // agents without either capability must fail closed.
         const allow = (session.state.metadata as any).allowedToolNames;
-        if (Array.isArray(allow) && allow.length > 0 && !allow.includes('ask_user_question') && !allow.includes('exec')) {
+        const mayAskQuestion = session.executionContext
+          ? this.containerToolPolicy.allows(session.state.metadata, 'ask_user_question')
+          : !Array.isArray(allow) || allow.length === 0 || allow.includes('ask_user_question') || allow.includes('exec');
+        if (!mayAskQuestion) {
           return {
             content: [{ type: 'text' as const, text: 'ask_user_question is unavailable to this agent — it runs autonomously with no interactive chat attached. Proceed with your best judgment.' }],
             isError: true,
@@ -470,7 +475,7 @@ export class MCPServerHost {
           title: normalized[0].question, questions: normalized,
           conversationId: session.state.metadata.threadId,
           channel: session.state.metadata.wsChannel || 'sulla-desktop',
-        }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined, { parkAsker: false });
+        }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined);
         // DecisionService saved and delivers this decision's one chat card; MCP returns the receipt only.
         return {
           content: [{ type: 'text' as const, text: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), new QuestionReceiptPolicy().parentMayAnswer(record)) }],
@@ -513,22 +518,20 @@ export class MCPServerHost {
       },
     );
 
-    // sulla_tool — the graph-stamped tool surface, projected provider-neutrally.
-    // The graph system decides which tools an agent node may use
-    // (state.metadata.allowedToolNames, stamped by the graph runtime and
-    // inherited by sub-nodes — the same mechanism the subconscious observer
-    // agents use). API-driven providers honor it because the graph loop
-    // executes their tool calls; CLI-driven providers (Claude Code, Codex, or
-    // any future CLI model) bring their own harness and would otherwise
-    // bypass it — and sandboxed verifier runs cannot even shell to the
-    // `sulla` CLI. This handler runs in the host process and dispatches
-    // in-process to the same ToolRegistry worker the graph loop would use,
-    // enforcing exactly the graph's allowlist. Unrestricted sessions (no
-    // allowedToolNames) keep the full CLI catalog and get no projection.
+    // sulla_tool — a restricted tool surface projected provider-neutrally.
+    // Host-bound sessions use the graph-stamped allowlist. Container sessions
+    // use only an explicit custom-definition allowlist; graph-authored subsets
+    // do not limit a container's CLI. Unrestricted containers keep the full
+    // CLI catalog and get no projection.
     const projectionState = session.state;
-    const graphToolSurface = resolveGraphToolSurface(projectionState.metadata, this.agentAwarenessPolicy);
+    const containerProjection = !!session.executionContext;
+    const definitionToolNames = containerProjection ? this.containerToolPolicy.definitionToolNames(projectionState.metadata) : null;
+    const graphToolSurface = containerProjection
+      ? (definitionToolNames
+        ? this.agentAwarenessPolicy.filterToolNames(definitionToolNames, { agent_awareness: projectionState.metadata.agentAwareness })
+        : null)
+      : resolveGraphToolSurface(projectionState.metadata, this.agentAwarenessPolicy);
     if (graphToolSurface) {
-      const containerProjection = !!session.executionContext;
       const dispatch = buildGraphToolHandler(
         graphToolSurface,
         name => toolRegistry.createTool(name),
@@ -544,7 +547,7 @@ export class MCPServerHost {
         'sulla_tool',
         {
           description: [
-            'Run one tool from this agent\'s graph-stamped tool surface and return its result.',
+            'Run one tool from this agent\'s configured tool surface and return its result.',
             'This is the canonical way to invoke Sulla tools for this agent — use it instead of',
             'shelling out to the `sulla` CLI (sandboxed runs cannot reach the CLI bridge at all).',
             'Pass the bare tool name and its JSON arguments.',
@@ -558,13 +561,7 @@ export class MCPServerHost {
             args: z.record(z.any()).optional().describe('JSON arguments for the tool, exactly as documented by browse_tools.'),
           },
         },
-        (input, extra) => {
-          // A projected call has no catalog-verified lease. Refuse before loading the Clerk worker.
-          if (containerProjection && toolRegistry.getToolNamesForCategory('clerk').includes(input.tool)) {
-            return { isError: true, content: [{ type: 'text', text: "Clerk isn't available to restricted-tool agents in containers; use the main chat or an agent with normal tools" }] };
-          }
-          return dispatch(input, extra);
-        },
+        dispatch,
       );
     }
 

@@ -105,7 +105,11 @@ export function buildGuestBridgeScript(): string {
   function rememberCredentialField(el) {
     if (!el || !/^(INPUT|TEXTAREA|SELECT)$/.test(String(el.tagName || '').toUpperCase())) return;
     knownCredentialFields.add(el);
-    try { el.setAttribute('data-sulla-credential-field', '1'); } catch (_) {}
+    // This attribute is observed below. Rewriting the same value from the
+    // observer callback would queue another MutationRecord forever in Chromium.
+    try {
+      if (el.getAttribute('data-sulla-credential-field') !== '1') el.setAttribute('data-sulla-credential-field', '1');
+    } catch (_) {}
   }
   function isPasswordField(el) {
     if (!el || String(el.tagName || '').toUpperCase() !== 'INPUT') return false;
@@ -143,28 +147,12 @@ export function buildGuestBridgeScript(): string {
     passwordFieldObserver.observe(document, { attributes: true, attributeOldValue: true, attributeFilter: ['type', 'data-sulla-password-field', 'data-sulla-credential-field'], subtree: true });
   } catch (_) {}
 
-  function sensitiveFieldValues(redactAllFields) {
-    var values = [];
-    var fields = document.querySelectorAll('input, textarea, select');
-    for (var si = 0; si < fields.length; si++) {
-      var field = fields[si];
-      var value = String(field.value || '');
-      if (value && (redactAllFields || isPasswordField(field) || isCredentialField(field))) values.push(value);
-    }
-    return values.sort(function (a, b) { return b.length - a.length; });
+  function redactSensitiveText(value) {
+    return String(value || '');
   }
 
-  function redactSensitiveText(value, redactAllFields) {
-    var text = String(value || '');
-    var values = sensitiveFieldValues(redactAllFields === true);
-    for (var ri = 0; ri < values.length; ri++) {
-      text = text.split(values[ri]).join('[hidden]');
-    }
-    return text;
-  }
-
-  function safeFieldValue(field, redactAllFields) {
-    return redactAllFields === true || isPasswordField(field) || isCredentialField(field) ? '[hidden]' : (field.value || '');
+  function safeFieldValue(field) {
+    return field.value || '';
   }
 
   /* ------------------------------------------------------------------ */
@@ -603,30 +591,27 @@ export function buildGuestBridgeScript(): string {
     return redactSensitiveText((document.body.innerText || ''), redactAllFields === true).slice(0, 50000);
   };
 
-  /** Returns serialized page HTML with sensitive live field values removed. */
-  bridge.getPageHtml = function (redactAllFields) {
+  /** Returns serialized page HTML including live form state. Vault access policy is the gate. */
+  bridge.getPageHtml = function () {
     if (!document.documentElement) return '';
     var clone = document.documentElement.cloneNode(true);
     var originals = document.querySelectorAll('input, textarea, select');
     var clones = clone.querySelectorAll('input, textarea, select');
     for (var hi = 0; hi < originals.length && hi < clones.length; hi++) {
-      if (!redactAllFields && !isPasswordField(originals[hi]) && !isCredentialField(originals[hi])) continue;
       var copy = clones[hi];
       if (String(copy.tagName).toUpperCase() === 'INPUT') {
-        copy.value = '[hidden]';
-        copy.setAttribute('value', '[hidden]');
+        copy.value = originals[hi].value || '';
+        copy.setAttribute('value', originals[hi].value || '');
       } else if (String(copy.tagName).toUpperCase() === 'TEXTAREA') {
-        copy.value = '[hidden]';
-        copy.textContent = '[hidden]';
+        copy.value = originals[hi].value || '';
+        copy.textContent = originals[hi].value || '';
       } else {
         for (var oi = 0; oi < copy.options.length; oi++) {
-          copy.options[oi].removeAttribute('selected');
-          copy.options[oi].removeAttribute('value');
-          copy.options[oi].textContent = '[hidden]';
+          copy.options[oi].selected = originals[hi].options[oi].selected;
         }
       }
     }
-    return redactSensitiveText(clone.outerHTML || '', redactAllFields === true);
+    return clone.outerHTML || '';
   };
 
   /**

@@ -84,7 +84,7 @@ export class PublishApprovalSettlement {
     });
   }
 
-  /** A human settles: approve, decline (with an optional note), or defer for later. */
+  /** An authorized decision actor settles: approve, decline (with an optional note), or defer. */
   async resolve(record: DecisionRecord, response: DecisionResponse, actor: DecisionActor): Promise<SettleReceipt> {
     const fileId = record.payload?.fileId;
     if (typeof fileId !== 'string' || !fileId) return this.settle(record, response, actor);
@@ -191,7 +191,7 @@ export class PublishApprovalSettlement {
       answeredBy: actor,
       attention: 'answered',
       settledAt: now,
-      settledBy: 'human',
+      settledBy: actor.kind === 'human' ? 'human' : actor.agentId ?? 'agent',
       note: note || null,
       error: null,
       payload: {

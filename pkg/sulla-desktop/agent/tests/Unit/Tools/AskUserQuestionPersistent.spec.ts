@@ -28,7 +28,7 @@ describe('the in-process question tool', () => {
     expect(result.successBoolean).toBe(true);
     expect(result.responseString).toContain('tool-question');
     expect(result.responseString).toContain('remains open until answered or dismissed');
-    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'tool-thread', questions: [expect.objectContaining({ question: 'Choose?', options: questions[0].options })] }), undefined, { parkAsker: false });
+    expect(f.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'tool-thread', questions: [expect.objectContaining({ question: 'Choose?', options: questions[0].options })] }), undefined);
   });
   it('does not emit a second card for an exact repeat', async() => {
     f.requestQuestion.mockResolvedValue({ record: { id: 'tool-question' }, reused: true });
@@ -40,7 +40,16 @@ describe('the in-process question tool', () => {
     const receipt = (await worker()._validatedCall({ questions })).responseString;
     expect(receipt).toContain('tool-question');
     expect(receipt).toContain('in this chat and in Decide');
+    expect(receipt).toContain('the human is the available answerer');
     expect(receipt).not.toMatch(/for you/i);
+  });
+  it('reports the direct-parent route and allows every saved ancestor to answer', async() => {
+    // risk: routing integrity — delegated askers must be told where their card went and must not be told only the human can answer.
+    f.requestQuestion.mockResolvedValue({ record: { id: 'tool-question', route: { authority: 'any', chain: [{ kind: 'agent' }, { kind: 'human' }] } } });
+    const receipt = (await worker()._validatedCall({ questions })).responseString;
+
+    expect(receipt).toContain('direct parent’s chat');
+    expect(receipt).toContain('Any ancestor agent in the asker’s parent chain or the human may answer');
   });
   it('tells the agent an unanswered question stays open in the chat and Decide, never that it was answered', () => {
     // risk: consent — a timeout must not read as an answer, and must not send the human to the removed For You dock.
@@ -53,7 +62,8 @@ describe('the in-process question tool', () => {
     // risk: user guidance — every surface the model reads to choose this tool names where the request lives.
     const manifest = metaToolManifests.find(item => item.name === 'ask_user_question');
     for (const description of [manifest?.description ?? '', new AskUserQuestionWorker().description]) {
-      expect(description).toContain('in this chat and in Decide');
+      expect(description).toContain('direct parent’s thread');
+      expect(description).toContain('in Decide');
       expect(description).not.toMatch(/for you/i);
     }
   });

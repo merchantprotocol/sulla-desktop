@@ -9,16 +9,13 @@ import { clampTimeoutMs, normalizeTimeoutMs } from '../util/timeoutUnits';
 import { HOST_ACCESS_DISABLED_MESSAGE, isHostAccessEnabled } from '../util/hostAccess';
 
 /**
- * ExecHost — LAST RESORT shell on the host macOS machine (NOT the Sulla VM).
+ * ExecHost — shell on the host macOS machine (NOT the Sulla VM).
  *
- * Everyday work must stay in the VM via the regular `exec` tool. Project
- * files live in VM worktrees (/mnt/worktrees) and Sulla Files, so installs,
- * builds, tests, and sulla CLI calls do not need host execution. The host
- * home directory is not shared into the VM.
- * Use this tool only when the parent host MUST be used (host-only
- * binaries/GUI apps, host Docker Desktop, tools unavailable in the VM, or
- * an explicit user request). Prefer reaching host services from the VM at
- * gateway IP 192.168.5.2 when that is enough.
+ * Do everyday work in the agent's own container. The VM and Mac remain
+ * available when the task truly needs those locations. Use this tool for
+ * host-only binaries/GUI apps, host Docker Desktop, tools unavailable in the
+ * VM, or an explicit user request. The host home directory is not shared into
+ * the VM.
  *
  * Uses the user's login shell so PATH includes Homebrew, nvm, rbenv, etc.
  * Gated by application.hostAccess (Preferences → Application →

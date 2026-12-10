@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BaseTool, ToolResponse } from '../base';
+import { GitToolBase } from './GitToolBase';
+import type { ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 import { claimWarningsForChangedFiles } from './fileClaims';
 
@@ -11,7 +12,7 @@ import { claimWarningsForChangedFiles } from './fileClaims';
  * Git Add Tool - Stage files for commit.
  * Runs inside the Sulla VM for filesystem consistency with exec tool.
  */
-export class GitAddWorker extends BaseTool {
+export class GitAddWorker extends GitToolBase {
   name = '';
   description = '';
 

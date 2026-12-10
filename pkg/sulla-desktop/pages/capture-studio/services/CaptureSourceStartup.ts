@@ -34,6 +34,8 @@ export interface CaptureNativeSpeakerStartup {
  * and close waits for every in-flight source enable.
  */
 export class CaptureSourceStartup {
+  private readonly sourceTransitions = new Map<string, Promise<void>>();
+
   constructor(private readonly lifecycle: CaptureSessionLifecycle) {}
 
   /** Replaces each media acquisition method with its lifecycle-protected form. */
@@ -58,9 +60,19 @@ export class CaptureSourceStartup {
     return audioOwnership;
   }
 
-  /** A user source enable: skipped once closing, and awaited by close while it runs. */
-  startSource(startup: () => Promise<void>): Promise<void> {
-    return this.lifecycle.track(startup);
+  /** Serializes each source's user/default intent while keeping it inside the close barrier. */
+  startSource(sourceId: string, startup: () => Promise<void>): Promise<void> {
+    const previous = this.sourceTransitions.get(sourceId);
+    const tracked = this.lifecycle.track(async() => {
+      if (previous) await previous.catch(() => undefined);
+      if (this.lifecycle.isClosing) return;
+      await startup();
+    });
+    this.sourceTransitions.set(sourceId, tracked);
+    void tracked.finally(() => {
+      if (this.sourceTransitions.get(sourceId) === tracked) this.sourceTransitions.delete(sourceId);
+    }).catch(() => undefined);
+    return tracked;
   }
 
   private protectMethod<T extends object, K extends keyof T>(target: T, key: K): void {
