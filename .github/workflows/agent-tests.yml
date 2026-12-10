@@ -335,14 +335,10 @@ jobs:
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
           SULLA_AGENT_TEST_LANE: direct
           SULLA_VITEST_REPORT: ${{ runner.temp }}/use-case-diagnostics-${{ matrix.shard }}.json
-          SULLA_AGENT_TEST_SHARD_LOG: ${{ runner.temp }}/agent-test-shard-${{ matrix.shard }}.log
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          set +e
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" 2>&1 | tee "$SULLA_AGENT_TEST_SHARD_LOG"
-          status=${PIPESTATUS[0]}
-          exit "$status"
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT"
       - name: Full diagnostics for failing Use Case specs
         if: always()
         env:
@@ -354,11 +350,6 @@ jobs:
           const targets = [
             'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesHomeArea.spec.ts',
             'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesPendingRestart.spec.ts',
-            'pkg/sulla-desktop/agent/tests/Unit/Services/AgentContainerPruner.spec.ts',
-            'pkg/sulla-desktop/agent/tests/Characterization/Startup/StartupLifecycleRegistrationOrder.spec.ts',
-            'pkg/sulla-desktop/agent/tests/Unit/Services/AgentLaunchDiskFloor.spec.ts',
-            'pkg/sulla-desktop/agent/tests/Unit/Settings/FilesSectionStorageCleanup.spec.ts',
-            'pkg/sulla-desktop/backend/sullaRuntime/DataDiskHealthService.spec.ts',
           ];
           const reportPath = process.env.SULLA_VITEST_REPORT;
           const escapeCommand = value => value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
@@ -416,10 +407,9 @@ jobs:
                   const diagnostic = `${name}\nFirst app stack frame: ${appFrame(message)}\nError cause: ${nestedCause}\n\n${message}`;
                   failures.push({ file, name, diagnostic });
                 }
-              if (fileResult.status === 'failed' && failed.length === 0) {
+                if (fileResult.status === 'failed' && failed.length === 0 && fileResult.message) {
                   const name = '(test-file failure)';
-                const message = fileResult.message || fileResult.error?.message || fileResult.error?.stack || '(Vitest reported a failed file without a formatted message)';
-                const diagnostic = `${name}\nFirst app stack frame: ${appFrame(message)}\nError cause: ${causeText(fileResult.error ?? fileResult, message)}\n\n${message}`;
+                  const diagnostic = `${name}\nFirst app stack frame: ${appFrame(fileResult.message)}\nError cause: ${causeText(fileResult.error ?? fileResult, fileResult.message)}\n\n${fileResult.message}`;
                   failures.push({ file, name, diagnostic });
                 }
               }
@@ -429,79 +419,17 @@ jobs:
           }
 
           if (failures.length) {
-            const prunerFailures = failures.filter(failure => failure.file.endsWith('/AgentContainerPruner.spec.ts'));
-            const otherFailures = failures.filter(failure => !failure.file.endsWith('/AgentContainerPruner.spec.ts'));
-            for (const { file, name, diagnostic } of prunerFailures) {
-              const body = `${file} — ${name}\n${diagnostic}`;
-              process.stdout.write(`::error title=AgentContainerPruner focused Vitest failure::${escapeCommand(body)}\n`);
+            const groupCount = Math.min(10, failures.length);
+            const groups = Array.from({ length: groupCount }, () => []);
+            failures.forEach((failure, index) => groups[Math.floor(index * groupCount / failures.length)].push(failure));
+            for (const group of groups) {
+              const body = group.map(({ file, name, diagnostic }) => `${file} — ${name}\n${diagnostic}`).join('\n\n-----\n\n');
+              process.stdout.write(`::error title=Use Case full failure details::${escapeCommand(body)}\n`);
             }
-            if (process.env.GITHUB_STEP_SUMMARY && prunerFailures.length) {
-              const sections = prunerFailures.map(({ file, name, diagnostic }) => `### ${escapeHtml(file)} — ${escapeHtml(name)}\n\n<pre>${escapeHtml(diagnostic)}</pre>`);
-              appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## AgentContainerPruner focused Vitest failure\n\n${sections.join('\n\n')}\n`);
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              const sections = failures.map(({ file, name, diagnostic }) => `### ${escapeHtml(file)} — ${escapeHtml(name)}\n\n<pre>${escapeHtml(diagnostic)}</pre>`);
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Full Use Case spec failure diagnostics\n\n${sections.join('\n\n')}\n`);
             }
-            for (const { file, name, diagnostic } of otherFailures) {
-              const title = `Agent test failure: ${file.split('/').pop()} — ${name}`.slice(0, 120);
-              const body = `${file} — ${name}\n${diagnostic}`;
-              process.stdout.write(`::error title=${escapeCommand(title)}::${escapeCommand(body)}\n`);
-            }
-            if (process.env.GITHUB_STEP_SUMMARY && otherFailures.length) {
-              const sections = otherFailures.map(({ file, name, diagnostic }) => `### ${escapeHtml(file)} — ${escapeHtml(name)}\n\n<pre>${escapeHtml(diagnostic)}</pre>`);
-              appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Full selected agent-spec failure diagnostics\n\n${sections.join('\n\n')}\n`);
-            }
-          }
-          NODE
-
-      # TEMPORARY: surface the pruner spec's focused Vitest failure while diagnosing shard 2.
-      - name: Focused AgentContainerPruner diagnostic (temporary)
-        if: failure() && matrix.shard == '2'
-        continue-on-error: true
-        env:
-          PRUNER_DIAGNOSTIC_REPORT: ${{ runner.temp }}/agent-container-pruner-focused.json
-          PRUNER_DIAGNOSTIC_LOG: ${{ runner.temp }}/agent-container-pruner-focused.log
-          PRUNER_ORIGINAL_SHARD_LOG: ${{ runner.temp }}/agent-test-shard-2.log
-        run: |
-          set +e
-          yarn vitest run --config vitest.agent.config.mts pkg/sulla-desktop/agent/tests/Unit/Services/AgentContainerPruner.spec.ts --reporter=default --reporter=json --outputFile="$PRUNER_DIAGNOSTIC_REPORT" >"$PRUNER_DIAGNOSTIC_LOG" 2>&1
-          status=$?
-          PRUNER_DIAGNOSTIC_EXIT_CODE=$status node --input-type=module <<'NODE'
-          import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-
-          const reportPath = process.env.PRUNER_DIAGNOSTIC_REPORT;
-          const logPath = process.env.PRUNER_DIAGNOSTIC_LOG;
-          const originalShardLogPath = process.env.PRUNER_ORIGINAL_SHARD_LOG;
-          const exitCode = Number(process.env.PRUNER_DIAGNOSTIC_EXIT_CODE);
-          const escapeCommand = value => value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
-          const escapeHtml = value => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-          const log = logPath && existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
-          const originalShardLog = originalShardLogPath && existsSync(originalShardLogPath) ? readFileSync(originalShardLogPath, 'utf8') : '(original shard log was not captured)';
-          let report;
-          if (reportPath && existsSync(reportPath)) {
-            try { report = JSON.parse(readFileSync(reportPath, 'utf8')); } catch {}
-          }
-          const results = (report?.testResults ?? []).filter(result => String(result.name ?? '').replace(/\\/g, '/').endsWith('/AgentContainerPruner.spec.ts'));
-          const failures = results.flatMap(result => {
-            const failed = (result.assertionResults ?? []).filter(assertion => assertion.status === 'failed');
-            const details = failed.map(assertion => {
-              const name = assertion.fullName || [...(assertion.ancestorTitles ?? []), assertion.title].filter(Boolean).join(' > ') || '(unnamed test)';
-              const messages = Array.isArray(assertion.failureMessages) ? assertion.failureMessages : [assertion.failureMessages].filter(Boolean);
-              return `${name}\n${messages.join('\n\n') || assertion.message || '(no formatted assertion message)'}`;
-            });
-            if (result.status === 'failed' && !details.length) details.push(result.message || '(Vitest reported a file-level failure without details)');
-            return details;
-          });
-          const body = failures.length
-            ? failures.join('\n\n-----\n\n')
-            : exitCode === 0
-              ? 'Focused AgentContainerPruner spec rerun passed; the shard failure was not reproduced in isolation.'
-              : log.trim() || `Focused AgentContainerPruner spec exited ${exitCode} without a readable Vitest report.`;
-          const outputLines = originalShardLog.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-          const failureLine = outputLines.find(line => /(?:error|failed|exception|unhandled|uncaught|exited\s+[1-9])/i.test(line));
-          const title = `AgentContainerPruner shard failure: ${(failureLine ?? body.split(/\r?\n/).find(line => line.trim()) ?? `focused Vitest exit ${exitCode}`).slice(0, 120)}`;
-          const fullDiagnostic = `${body}\n\nOriginal shard output (last 12,000 characters):\n${originalShardLog.slice(-12_000)}`;
-          process.stdout.write(`::error title=${escapeCommand(title)}::${escapeCommand(fullDiagnostic)}\n`);
-          if (process.env.GITHUB_STEP_SUMMARY) {
-            appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-              `## AgentContainerPruner focused Vitest diagnostic\n\nExit code: ${exitCode}\n\n<pre>${escapeHtml(body)}</pre>\n\n## Original shard output\n\n<pre>${escapeHtml(originalShardLog.slice(-12_000))}</pre>\n`);
           }
           NODE
 
