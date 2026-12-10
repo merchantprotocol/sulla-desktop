@@ -17,7 +17,9 @@ import { ref, inject, reactive, type Ref } from 'vue';
 
 import { cameraEffectsKey } from '../effects/CameraEffectsComposition';
 import { CameraStreamService } from '../effects/CameraStreamService';
+import { CameraQualityResolver } from '../services/CameraQualityResolver';
 import { CameraStreamRegistry } from '../services/CameraStreamRegistry';
+import { ScreenCaptureConstraints } from '../services/ScreenCaptureConstraints';
 import { ScreenStreamRegistry } from '../services/ScreenStreamRegistry';
 
 const { ipcRenderer } = require('electron');
@@ -30,7 +32,7 @@ export interface ScreenSource {
 
 export interface CropRegion { x: number; y: number; width: number; height: number }
 
-export type QualityPreset = '480p' | '720p' | '1080p' | '4k' | 'auto';
+export type QualityPreset = '480p' | '720p' | '1080p' | '4k' | 'highest' | 'auto';
 
 export interface QualityConfig {
   label:     string;
@@ -44,12 +46,14 @@ export const QUALITY_PRESETS: Record<Exclude<QualityPreset, 'auto'>, QualityConf
   '720p':  { label: '720p (HD)', width: 1280, height: 720, frameRate: 30 },
   '1080p': { label: '1080p (Full HD)', width: 1920, height: 1080, frameRate: 30 },
   '4k':    { label: '4K (Ultra HD)', width: 3840, height: 2160, frameRate: 30 },
+  highest: { label: 'Highest (camera max)', width: 3840, height: 2160, frameRate: 30 },
 };
 
 export function useMediaSources() {
   const screenStream: Ref<MediaStream | null> = ref(null);
   const screenStreams = reactive<Record<string, MediaStream>>({});
   const screenRegistry = new ScreenStreamRegistry();
+  const screenCaptureConstraints = new ScreenCaptureConstraints();
   const cameraStream: Ref<MediaStream | null> = ref(null);
   const cameraStreams = reactive<Record<string, MediaStream>>({});
   const cameraDeviceIds = reactive<Record<string, string>>({});
@@ -58,8 +62,9 @@ export function useMediaSources() {
   const activeCameraName = ref('');
   const activeCameraDeviceId = ref('');
   const screenQuality: Ref<QualityPreset> = ref('auto');
-  const cameraQuality: Ref<QualityPreset> = ref('720p');
+  const cameraQuality: Ref<QualityPreset> = ref('1080p');
   const cameraQualities = reactive<Record<string, QualityPreset>>({});
+  const cameraQualityResolver = new CameraQualityResolver();
   const effects = inject(cameraEffectsKey);
   if (!effects) throw new Error('Capture Studio camera effects composition is missing');
   const cameraEffectError = ref('');
@@ -107,16 +112,12 @@ export function useMediaSources() {
     let stream: MediaStream;
     try {
       // Use Electron's chromeMediaSource constraint to capture a specific source.
-      // Screen capture always acquires at native resolution — quality preset
-      // only controls recording bitrate (see useRecorder).  Electron's
-      // desktopCapturer mandatory block does not support resolution constraints.
+      // Renderer IPC exposes source ids/names but not display scale factors. A generous
+      // maximum avoids Chromium's default screencast cap and lets screens/windows stay native.
       stream = await (navigator.mediaDevices as any).getUserMedia({
         audio: false,
         video: {
-          mandatory: {
-            chromeMediaSource:   'desktop',
-            chromeMediaSourceId: sourceId,
-          },
+          mandatory: screenCaptureConstraints.forSource(sourceId),
         },
       });
     } catch (err: any) {
@@ -212,13 +213,11 @@ export function useMediaSources() {
     const videoConstraint: MediaTrackConstraints | boolean =
       deviceId ? { deviceId: { exact: deviceId } } : {};
 
-    // Apply quality constraints for camera (unless 'auto' = device default)
+    // Camera quality is always an ideal request so unsupported presets negotiate to the device's best.
     const sourceQuality = sourceKey === 'cam' ? cameraQuality.value : cameraQualities[sourceKey] || cameraQuality.value;
     if (sourceQuality !== 'auto' && typeof videoConstraint === 'object') {
       const preset = QUALITY_PRESETS[sourceQuality];
-      videoConstraint.width = { ideal: preset.width };
-      videoConstraint.height = { ideal: preset.height };
-      videoConstraint.frameRate = { ideal: preset.frameRate };
+      Object.assign(videoConstraint, cameraQualityResolver.idealConstraints(preset));
     }
 
     const constraints: MediaStreamConstraints = {
@@ -243,6 +242,10 @@ export function useMediaSources() {
 
     const raw = sourceCamera.rawStream;
     const track = raw?.getVideoTracks()[0];
+    if (track) {
+      if (sourceQuality === 'highest') await cameraQualityResolver.applyPreset(track, sourceQuality);
+      cameraQualityResolver.logIfBelowRequest(track, sourceQuality, sourceQuality === 'auto' ? undefined : QUALITY_PRESETS[sourceQuality]);
+    }
     const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
     if (sourceCamera.rawStream !== raw) return stream;
     cameraDeviceIds[sourceKey] = track?.getSettings().deviceId || deviceId || '';
@@ -306,35 +309,25 @@ export function useMediaSources() {
     const track = sourceCamera.rawStream?.getVideoTracks()[0];
     if (!track) return;
 
-    if (preset === 'auto') {
-      // Remove resolution/framerate constraints — revert to device defaults
-      try {
-        await track.applyConstraints({
-          width:     {},
-          height:    {},
-          frameRate: {},
-        });
-        console.log('[useMediaSources] Camera quality → auto (constraints cleared)');
+    if (preset === 'auto' || preset === 'highest') {
+      if (await cameraQualityResolver.applyPreset(track, preset)) {
+        if (preset === 'auto') {
+          console.log('[useMediaSources] Camera quality → auto (constraints cleared)');
+        } else {
+          cameraQualityResolver.logIfBelowRequest(track, preset, QUALITY_PRESETS[preset]);
+        }
         return;
-      } catch (e: any) {
-        console.warn('[useMediaSources] applyConstraints(auto) failed, re-acquiring:', e.message);
       }
     } else {
       const cfg = QUALITY_PRESETS[preset];
-      try {
-        await track.applyConstraints({
-          width:     { ideal: cfg.width },
-          height:    { ideal: cfg.height },
-          frameRate: { ideal: cfg.frameRate },
-        });
+      if (await cameraQualityResolver.applyPreset(track, preset, cfg)) {
+        cameraQualityResolver.logIfBelowRequest(track, preset, cfg);
         console.log(`[useMediaSources] Camera quality → ${ preset } via applyConstraints`);
         return;
-      } catch (e: any) {
-        console.warn('[useMediaSources] applyConstraints failed, re-acquiring:', e.message);
       }
     }
 
-    // Fallback: full re-acquire (saves deviceId before release clears it)
+    // Unsupported optional constraints fall back to a fresh best-effort device negotiation.
     const deviceId = cameraDeviceIds[sourceKey] || undefined;
     try {
       await acquireCamera(deviceId, sourceKey);
