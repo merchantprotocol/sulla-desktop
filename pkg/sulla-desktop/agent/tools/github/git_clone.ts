@@ -10,7 +10,8 @@ import { GitMirrorCache, type GitMirrorCachePort } from '../../services/gitCache
 import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from '../../services/gitCache/GitCachePaths';
 import { usesContainerVaultAuthority } from '../../../vault-broker';
 import { getIntegrationService } from '../../services/IntegrationService';
-import { BaseTool, ToolResponse } from '../base';
+import { GitToolBase } from './GitToolBase';
+import type { ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 import Logging from '@pkg/utils/logging';
 
@@ -29,7 +30,7 @@ export interface GitCloneWorkerDependencies {
 }
 
 /** Clone a GitHub repository without persisting credentials in its remote. */
-export class GitCloneWorker extends BaseTool {
+export class GitCloneWorker extends GitToolBase {
   name = '';
   description = '';
 
