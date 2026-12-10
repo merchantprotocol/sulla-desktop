@@ -3,14 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BaseTool, ToolResponse } from '../base';
+import { GitToolBase } from './GitToolBase';
+import type { ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 
 /**
  * Git Branch Tool - Create, switch, delete, or list branches.
  * Runs inside the Sulla VM for filesystem consistency with exec tool.
  */
-export class GitBranchWorker extends BaseTool {
+export class GitBranchWorker extends GitToolBase {
   name = '';
   description = '';
 

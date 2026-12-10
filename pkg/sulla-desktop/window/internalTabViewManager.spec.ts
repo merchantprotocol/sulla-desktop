@@ -122,6 +122,22 @@ describe('InternalTabViewManager', () => {
     expect(target.webContents.send).toHaveBeenLastCalledWith('internal-tab-view:chat-running', 'chat-tab', true, attention);
   });
 
+  it('forwards a browser dot change even when chat activity text is unchanged', () => {
+    // risk: background chat tabs miss browser loading/needs-you/error changes when agent activity is steady
+    const owner = ownerWindow(217);
+    const instance = manager() as any;
+    instance.activate(owner, 'chat-tab', 'main', { x: 0, y: 0, width: 20, height: 20 }, { mode: 'chat' });
+    const sender = instance.tabs.get('chat-tab').view.webContents;
+    const working = { state: 'working', detail: 'Agent is working' };
+    instance.notifyChatRunning(sender, 'chat-tab', true, working);
+    owner.webContents.send.mockClear();
+
+    const withBrowser = { ...working, browserActivity: 'needs_you' };
+    instance.notifyChatRunning(sender, 'chat-tab', true, withBrowser);
+
+    expect(owner.webContents.send).toHaveBeenCalledExactlyOnceWith('internal-tab-view:chat-running', 'chat-tab', true, withBrowser);
+  });
+
   it('finds the single Capture Studio host by descriptor and focuses its owner', () => {
     // risk: duplicate studios could split media ownership and agent RPC state
     const owner = ownerWindow(201);

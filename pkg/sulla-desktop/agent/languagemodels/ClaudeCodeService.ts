@@ -8,6 +8,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
@@ -54,10 +55,12 @@ import { RecallDedupe } from '../utils/recallDedupe';
 import { markSteerDelivered, markSteerPending, onSteer, reofferPendingSteers } from '../utils/steerChannel';
 import { ClaudeSteerAdmission } from './ClaudeSteerAdmission';
 import { UsageRecorder } from './UsageRecorder';
+import { CliTranscriptRecorder, type CliTranscriptLogger } from './CliTranscriptRecorder';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
 import { getMCPServerHost, type RegisteredSession } from '@pkg/main/MCPServerHost';
 import Logging from '@pkg/utils/logging';
+import { getSullaLogger } from '../services/SullaLogger';
 import { TurnHopTiming } from '../utils/turnHopTiming';
 import { LONG_TOOL_CEILING_MS, RunLivenessClock, type RunToolInFlight } from '../services/RunLivenessClock';
 import { CliStallEvidenceRecorder, durableCliStallEvidenceWriter, type CliStallEvidenceWriter } from '../services/CliStallEvidenceRecorder';
@@ -492,6 +495,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     private readonly stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
     private readonly livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(),
     private readonly diagnostics = new ModelCliErrorDiagnostics(line => log.warn(line), undefined, undefined, new ConversationLoggerModelCliLifecycleTraceWriter()),
+    private readonly transcriptLogger: CliTranscriptLogger = getSullaLogger(),
   ) {
     super({ id: 'claude-code', model: 'claude-code', baseUrl: 'local-vm' });
     this.toolPolicy = toolPolicy;
@@ -810,7 +814,9 @@ Rules that apply on every turn:
 - Git/GitHub → \`sulla github/git_push\` / \`sulla github/git_pull\`, never SSH or raw curl
 - Browser → \`sulla browser/tab\` with action \`upsert\` or \`remove\` only
 - Recurring tasks become workflows, not one-off commands
-- Files: /mnt/sulla-files is your Human's own versioned file system, not your workspace. Save only finished work there, in the right existing folder, updated in place. Scratch goes in /mnt/worktrees/_scratch (or /tmp for throwaway files, which is on disk); the VM root and home don't survive a restart
+- Files: /mnt/sulla-files is your Human's own versioned file system, not your workspace. Save only finished work there, in the right existing folder, updated in place.
+- Shell work via exec runs in your own container; keep scratch, caches, and checkouts in its working directory or /tmp.
+- The Sulla VM is available through \`${ VM_EXEC_ROUTE }\`; the Mac is available through sulla meta/exechost under the existing host-access setting. Use either only when the task truly needs that location.
 ${ agentNetworkDirective }
 - Durable agent memory lives in Files under \`Memory/\` (provider-specific subfolders). Record durable facts there; never rely on the VM's ephemeral home directory.
 ${ agentBackgroundWorkDirective }
@@ -949,7 +955,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const roles = messages.map(m => m.role).join(',');
       throw new Error(`Claude Code got no extractable prompt from ${ messages.length } messages (roles=${ roles })`);
     }
-    const basePrompt = await prepareWorkerTurnPrompt(options.state, extractedPrompt);
+    const preparedWorkerPrompt = await prepareWorkerTurnPrompt(options.state, extractedPrompt);
+    const basePrompt = preparedWorkerPrompt.prompt;
 
     // Prepend Sulla context to the outgoing user message. Recall context
     // travels every turn; the stable tier (platform rules + memories) is only
@@ -967,6 +974,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const prompt = [contextPrefix, bgPreamble, basePrompt].filter(Boolean).join('\n\n');
     const taskMetadata = options.state?.metadata;
     const task = (taskMetadata && 'modelDecisionTask' in taskMetadata ? taskMetadata.modelDecisionTask : undefined) as { jobId?: string; taskIndex?: number; threadId?: string } | undefined;
+    const transcriptRecorder = new CliTranscriptRecorder(this.transcriptLogger,
+      options.conversationId ?? options.state?.metadata?.conversationId ?? options.state?.metadata?.threadId ?? convId, {
+        provider: 'claude-code',
+        model: this.launchModel(),
+        cliSessionId: existingSession,
+        jobId: task?.jobId,
+        taskIndex: task?.taskIndex,
+        agentId: resolveAgentIdentity(options.state?.metadata ?? {} as any),
+      });
     const stallEvidence = new CliStallEvidenceRecorder(this.stallEvidenceWriter, {
       provider: 'claude-code', jobId: task?.jobId, taskIndex: task?.taskIndex, threadId: task?.threadId ?? convId,
     });
@@ -1050,14 +1066,15 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const disallowedTools = this.toolPolicy.disallowedToolsFor(options.state?.metadata as any);
     // The caller-built system prompt (primary chat, observer, trainer…),
     // falling back to the full Sulla prompt for callers that bypass BaseNode.
+    const systemPromptContents = new SupportSessionPolicy().appendSupportContext(
+      systemPromptFromMessages(messages) || await this.fallbackSystemPrompt(options.state),
+      options.state?.metadata?.supportContext,
+    );
     const systemPromptFile: ProviderFileRef = await transport.files.write({
       context:       transportContext,
       purpose:       'system-prompt',
       suggestedName: `claude-system-${ crypto.randomUUID() }.md`,
-      data:          new SupportSessionPolicy().appendSupportContext(
-        systemPromptFromMessages(messages) || await this.fallbackSystemPrompt(options.state),
-        options.state?.metadata?.supportContext,
-      ),
+      data:          systemPromptContents,
     });
     const systemPromptPath = systemPromptFile.path;
     markPhase('systemPromptFile');
@@ -1131,7 +1148,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // open until the turn completes so steers can still be written (see
         // completeTurn); closing it then lets claude exit.
         try {
-          proc.stdin.write(`${ JSON.stringify({ type: 'user', message: { role: 'user', content: prompt } }) }\n`);
+          const stdinPayload = `${ JSON.stringify({ type: 'user', message: { role: 'user', content: prompt } }) }\n`;
+          proc.stdin.write(stdinPayload);
+          transcriptRecorder.recordPrompt(stdinPayload, prompt, systemPromptContents);
         } catch { /* stdin already closed */ }
 
         // Heartbeat ticker — keeps the renderer (and routine canvas) informed
@@ -1559,19 +1578,21 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // while the final answer is being written — runs it as a follow-up turn
         // right after. The replay echo marks the moment Claude consumed it; a
         // `result` doesn't end this turn while any steer is still unconsumed.
-        // System inputs are only written while a tool runs (ClaudeSteerAdmission),
-        // so they never become a follow-up turn after the final answer.
+        // Parent/system inputs are admitted between tools too, and the replay
+        // echo is the acknowledgement that Claude actually consumed them.
         const steersInFlight: { content: string; message: ChatMessage }[] = [];
         let steeringOpen = true;
         let steerGraceTimer: NodeJS.Timeout | null = null;
-        const steerAdmission = new ClaudeSteerAdmission(() => toolEvents.pendingCount);
+        const steerAdmission = new ClaudeSteerAdmission();
         const unsubscribeSteer = onSteer(options.state, (message) => {
           if (!steeringOpen || settled || proc.stdin.writableEnded || proc.stdin.destroyed) return false;
           if (!steerAdmission.admits(message)) return false;
           const content = this.extractLatestUserMessage([message]);
           if (!content.trim()) return false;
           try {
-            proc.stdin.write(`${ JSON.stringify({ type: 'user', message: { role: 'user', content } }) }\n`);
+            const stdinPayload = `${ JSON.stringify({ type: 'user', message: { role: 'user', content } }) }\n`;
+            proc.stdin.write(stdinPayload);
+            transcriptRecorder.recordPrompt(stdinPayload, content);
           } catch {
             return false;
           }
@@ -1610,6 +1631,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           if (limitSnapshot) recordCliLimitSnapshot('claude-code', limitSnapshot).catch(() => {});
 
           if (parsed.session_id) capturedSessionId = parsed.session_id;
+          transcriptRecorder.setSessionId(capturedSessionId);
+          transcriptRecorder.recordStdout(parsed);
 
           // Background-task bookkeeping. Once this turn has settled (the process
           // is held for background tasks), nobody owns the process's output any
@@ -1626,6 +1649,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             const idx = steersInFlight.findIndex(s => s.content === echoed);
             if (!promptConsumed && idx < 0 && !echoed.trimStart().startsWith('<task-notification>')) {
               promptConsumed = true;
+              void preparedWorkerPrompt.acknowledge().catch(error =>
+                log.warn(`[ClaudeCodeService] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
               return;
             }
             if (idx >= 0) {
@@ -1919,9 +1944,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         proc.stdout.on('data', onStdoutData);
 
         const onStderrData = (chunk: Buffer) => {
+          const text = chunk.toString('utf-8');
+          transcriptRecorder.recordStderr(text);
           if (settled) return;
           stallEvidence.event('stderr_chunk'); liveness.touch();
-          const text = chunk.toString('utf-8');
           stderrBuffer += text;
           const trimmed = text.trim();
           // Detect a session we cannot resume (locked, or gone after a restart) so we retry without it.
@@ -1935,6 +1961,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         proc.stderr.on('data', onStderrData);
 
         const onProcError = (err: Error) => {
+          transcriptRecorder.recordExit({ error: err.message });
           stopHeartbeat();
           stopStallWatchdog();
           closeSteering();
@@ -2057,7 +2084,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           resolve({ text: textCollected, usage: lastUsage, reportedModel });
         };
 
-        const onProcClose = async(code: number | null) => {
+        const onProcClose = async(code: number | null, signal: NodeJS.Signals | null) => {
+          transcriptRecorder.recordExit({ code, signal });
           options.diagnosticRun?.processExited(options.signal?.aborted ? 'cancelled'
             : stalled ? 'timeout'
               : code === 0 ? 'completed' : code === null ? 'unknown' : 'failed');
@@ -2254,8 +2282,8 @@ export function getClaudeCodeService(): ClaudeCodeService {
 
 /** Create a fresh (non-singleton) ClaudeCodeService with a specific model override. */
 export function createClaudeCodeService(model: string, effort?: string, stallEvidenceWriter: CliStallEvidenceWriter = durableCliStallEvidenceWriter,
-  livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory()): ClaudeCodeService {
-  const svc = new ClaudeCodeService(undefined, undefined, stallEvidenceWriter, livenessClocks);
+  livenessClocks: SuspendAwareClockFactory = new SuspendAwareClockFactory(), transcriptLogger?: CliTranscriptLogger): ClaudeCodeService {
+  const svc = new ClaudeCodeService(undefined, undefined, stallEvidenceWriter, livenessClocks, undefined, transcriptLogger);
   svc.setModel(model);
   svc.setEffort(effort);
   return svc;

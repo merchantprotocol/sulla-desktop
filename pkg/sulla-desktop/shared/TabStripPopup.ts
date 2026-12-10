@@ -75,6 +75,7 @@ export interface TabGroupPopoverRequest {
 export interface TabHoverRequest {
   id:      string;
   anchor:  { x: number; y: number; aboveY: number };
+  tabRect: { x: number; y: number; width: number; height: number };
   palette: TabStripPopupPalette;
   title:   string;
   status:  string;

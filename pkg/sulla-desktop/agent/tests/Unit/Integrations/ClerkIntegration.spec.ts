@@ -13,6 +13,7 @@ import { EventEmitter } from 'node:events';
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { LocalVaultBrokerClientSupport } from '../../../../vault-broker/LocalVaultBrokerClientSupport';
 import { BrokerCredentialFields } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerCredentialFields';
 import { BrokerRequestPreparer } from '../../../../../../services/sulla-vault/src/localAuthority/BrokerRequestPreparer';
 import { PostgresVaultItemRepository } from '../../../../../../services/sulla-vault/src/repositories/PostgresVaultItemRepositories';
@@ -471,7 +472,12 @@ describe('Clerk guarded egress', () => {
         },
       ],
     };
-    const agentMetadata = vi.fn(() => Promise.resolve(metadata));
+    const agentMetadata = vi.fn((ctx: typeof context, integrationId: string, accountId: string) => {
+      const { path, input } = LocalVaultBrokerClientSupport.agentMetadataRequest(ctx, integrationId, accountId);
+      expect(path).toBe('/v1/broker/integrations/clerk/agent-metadata');
+      expect(input.claims.credential_scope).toEqual({ integration_id: 'clerk', account_id: 'default' });
+      return Promise.resolve(metadata);
+    });
     const ports = (f.client as unknown as { ports: { broker: Record<string, unknown> } }).ports;
     ports.broker.integrationMetadataForAgent = agentMetadata;
     const result = await f.client.config(f.caller, 'production');
@@ -480,20 +486,9 @@ describe('Clerk guarded egress', () => {
     expect(agentMetadata).toHaveBeenCalledWith(context, 'clerk', 'default', undefined);
   });
 
-  it.each([
-    ['host-local', { sub: context.sub, agent_id: 'blocked-agent', pod_id: 'vm-pod' }],
-    ['forwarded', { sub: context.sub, agent_id: 'blocked-agent', pod_id: 'container-pod', thread_id: 'thread-a', job_id: 'job-a' }],
-  ] as const)('E-A6: refuses Clerk metadata for a disallowed %s caller', async(_mode, claims) => {
-    const f = integrationAccountFixture([]);
-    f.item.agent_policy = { ...policy, agents: ['allowed-agent'] } as any;
-
-    await expect((f.service as any).integrationMetadataForAgent('broker', 'fixture-token', claims, 'clerk', 'default'))
-      .rejects.toMatchObject({ code: 'clerk_agent_not_allowed', status: 403 });
-  });
-
   it('E-A6: an allowed caller receives the same safe Clerk metadata as the trusted settings read', async() => {
     const f = integrationAccountFixture([]);
-    const claims = { sub: context.sub, agent_id: 'test-agent', pod_id: 'test-pod' };
+    const claims = { sub: context.sub, agent_id: 'test-agent', pod_id: 'test-pod', credential_scope: context.credential_scope };
 
     const trusted = await f.service.integrationMetadata('broker', 'fixture-token', 'clerk', 'default');
     const agent = await (f.service as any).integrationMetadataForAgent('broker', 'fixture-token', claims, 'clerk', 'default');
@@ -1081,7 +1076,7 @@ describe('Clerk guarded egress', () => {
     const execute = acceptBrokerRequests(f);
     const route = new ClerkApiRoute(() => f.client, async(_request, _name, signal) => ({ ...f.caller, signal }));
     const named = proxyResponse();
-    await route.handle(proxyRequest({ params: { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } }), named, 'clerk_update_user');
+    await route.handle(proxyRequest({ params: { user_id: 'user_a', environment: 'production', body: { first_name: 'Alice' } } }), named, 'clerk_update_user');
     expect(named.json).toHaveBeenCalledWith({ success: true, result: {} });
 
     const raw = proxyResponse();

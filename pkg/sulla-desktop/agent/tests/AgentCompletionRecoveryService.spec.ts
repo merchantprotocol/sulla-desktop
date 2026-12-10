@@ -3,16 +3,53 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
+import { AgentCompletionServiceProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { AgentCompletionInboxService } from '../app/Services/AgentCompletionInboxService';
 import { AgentCompletionRecoveryService } from '../app/Services/AgentCompletionRecoveryService';
 import { CompletionAcknowledgementService } from '../app/Services/CompletionAcknowledgementService';
 import { CompletionFormatter } from '../app/Services/CompletionFormatter';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
 import { CompletionIdleDispatcher } from '../app/Services/CompletionIdleDispatcher';
+import { injectSteer } from '../utils/steerChannel';
 
 const result = (label: string) => ({ label, status: 'completed' as const, output: label, threadId: `thread-${ label }` });
 
 describe('AgentCompletionRecoveryService', () => {
+  it('reconstructed recovery replays the same single-completion input identity into the parent', async() => {
+    // risk: a restart between parent input persistence and completion acknowledgement must not invent a second logical completion.
+    const accepted = result('recovered result');
+    const job = {
+      jobId: 'job-replay-identity', status: 'running', createdAt: 1, finishedAt: null, taskCount: 1,
+      tasks: [{ status: 'running', returnedAt: 10, acceptedResult: accepted }], results: [],
+      parentChannel: 'parent', parentThreadId: 'thread',
+    };
+    const source = { getPendingCompletions: vi.fn().mockResolvedValue([job]) };
+    const state = { messages: [] as any[], metadata: { delegatedRunActive: true } };
+    let id = 0;
+    const handoff = (inbox: AgentCompletionInboxService) => new DelegatedCompletionHandoff(
+      inbox,
+      { hasLiveWaiter: () => true, wake: () => true },
+      { firstDelivered: async() => undefined, acknowledge: async() => undefined },
+      (target, message, options) => { injectSteer(target as any, message, options); },
+      () => `completion-input-${ ++id }`,
+    );
+
+    const firstInbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    await new AgentCompletionRecoveryService(source as any, firstInbox, undefined, () => 100).recover();
+    await handoff(firstInbox).deliver('parent', 'thread', state);
+
+    const restartedInbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
+    const restartedRecovery = new AgentCompletionRecoveryService(source as any, restartedInbox, undefined, () => 100);
+    await restartedRecovery.recover();
+    await restartedRecovery.recover();
+    await handoff(restartedInbox).deliver('parent', 'thread', state);
+
+    const inputIds = state.messages.map(message => message.metadata.inputProducerId);
+    expect(inputIds).toEqual(['completion:job-replay-identity:0', 'completion:job-replay-identity:0']);
+    expect(new Set(inputIds).size).toBe(1);
+    expect(state.messages.map(message => message.metadata.completionEntries)).toEqual([[expect.objectContaining({ jobId: job.jobId, taskIndex: 0 })], [expect.objectContaining({ jobId: job.jobId, taskIndex: 0 })]]);
+  });
+
   it('recovers only undelivered task contracts and coalesces concurrent recovery', async() => {
     // risk: restart recovery must neither drop nor replay task contracts.
     const inbox = new AgentCompletionInboxService(new CompletionIdleDispatcher(), new CompletionFormatter(8_000));
@@ -151,11 +188,16 @@ describe('AgentCompletionRecoveryService', () => {
     firstInbox.requeue('parent', 'thread', injected);
     const firstDeliveries: string[] = [];
     const state = { messages: [] as any[] };
+    let consumed: Promise<void> | undefined;
     const handoff = new DelegatedCompletionHandoff(firstInbox, { hasLiveWaiter: () => true, wake: () => true }, {
       firstDelivered: async entry => { firstDeliveries.push(entry.jobId) },
       acknowledge: entry => acknowledgements.acknowledge(entry),
-    }, (target, message) => { target.messages.push(message) }, () => 'wake');
+    }, (target, message, options) => {
+      target.messages.push(message);
+      consumed = Promise.resolve(options?.onConsumed?.());
+    }, () => 'wake');
     await handoff.deliver('parent', 'thread', state);
+    await consumed;
     expect(firstDeliveries).toEqual(['job-persisted']);
     expect(task.completionDeliveredAt).toBe(100);
     expect(state.messages[0].content).toContain('[re-delivery:');
@@ -188,5 +230,19 @@ describe('AgentCompletionRecoveryService', () => {
     expect(inbox.format(entries)).toContain('[re-delivery: first delivered at');
     expect(inbox.format(entries)).toContain('[job state: parked]');
     recovery.dispose();
+  });
+
+  it('does not arm the background sweep timer on provider construction until a dispatcher or recovery starts it', () => {
+    // risk: non-Desktop processes (such as sulla-tools) import AgentCompletionInbox transitively via DecisionService;
+    // starting a 2-minute sweep on import pulls Desktop's jobRegistry graph into containers that have no dispatcher.
+    const provider = new AgentCompletionServiceProvider();
+    try {
+      expect(provider.recovery.isRunning()).toBe(false);
+      provider.registerIdleDispatcher(() => undefined);
+      expect(provider.recovery.isRunning()).toBe(true);
+    } finally {
+      provider.dispose();
+    }
+    expect(provider.recovery.isRunning()).toBe(false);
   });
 });

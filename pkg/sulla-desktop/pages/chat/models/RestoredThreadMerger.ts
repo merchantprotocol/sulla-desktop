@@ -12,7 +12,8 @@ import type { ThreadState } from './Thread';
  * chat holds live, by the same rule the store applies to an incomplete save
  * (see LiveThreadStateMerge): stored settings except every field the live chat
  * deliberately set; messages, queued sends, staged attachments and artifacts
- * merged by id with live winning and live removals kept removed.
+ * merge by producer identity when available and otherwise by id, with live
+ * removals kept removed.
  */
 export class RestoredThreadMerger extends LiveThreadStateMerge<ThreadState> {
   /** The merged state is a whole thread: it is no longer partial. */

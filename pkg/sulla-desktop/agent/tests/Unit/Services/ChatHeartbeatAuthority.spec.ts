@@ -3,32 +3,39 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatHeartbeatAuthority } from '@pkg/agent/services/ChatHeartbeatAuthority';
-import type { ChatHeartbeatDeliver } from '@pkg/agent/services/ChatHeartbeatScheduler';
-import { CHAT_HEARTBEAT_MAX_DURATION_MS, type ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
+import type { ChatHeartbeatDeliver, ChatHeartbeatJobTarget } from '@pkg/agent/services/ChatHeartbeatScheduler';
+import type { ChatHeartbeatStatus } from '@pkg/shared/chatHeartbeat';
 import { MemoryChatHeartbeatStore } from '../../Support/MemoryChatHeartbeatStore';
+import { NodeTimeoutHarness } from '../../Support/NodeTimeoutHarness';
 
 const MINUTE = 60_000;
 const START = 1_000_000;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 class Fixture {
   readonly store = new MemoryChatHeartbeatStore();
   readonly deliver = vi.fn<ChatHeartbeatDeliver>(async() => true);
   readonly legacy = vi.fn(async() => [] as Awaited<ReturnType<MemoryChatHeartbeatStore['all']>>);
   busy = false;
-  service = this.restart();
+  waitingOnChildren = false;
+  service: ChatHeartbeatAuthority;
+
+  constructor(private readonly timers?: NodeTimeoutHarness) {
+    this.service = this.restart();
+  }
 
   restart(): ChatHeartbeatAuthority {
     return new ChatHeartbeatAuthority(this.store, {
-      now: Date.now, isBusy: () => this.busy, deliver: this.deliver, legacy: this.legacy,
+      now: Date.now, setTimer: this.timers?.setTimer, clearTimer: this.timers?.clearTimer,
+      isBusy: () => this.busy || this.waitingOnChildren, deliver: this.deliver, legacy: this.legacy,
       pendingWait: async() => false, setActive: () => undefined,
     });
   }
 
-  write(actor: 'agent' | 'human', intervalMinutes: number | null, threadId = 'a') {
-    return this.service.configure(threadId, { intervalMinutes, setBy: actor }, async() => ({ channel: 'sulla-desktop' }));
+  write(actor: 'agent' | 'human', intervalMinutes: number | null, threadId = 'a', target?: ChatHeartbeatJobTarget) {
+    return this.service.configure(threadId, { intervalMinutes, setBy: actor }, async() => ({ channel: 'sulla-desktop', target }));
   }
 }
 
@@ -36,7 +43,7 @@ describe('durable chat heartbeat', () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(START) });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers() });
 
-  it('serializes agent and human writes, with one cadence and a stable original deadline', async() => {
+  it('serializes agent and human writes, with one cadence and a stable deadline', async() => {
     // risk: an older write or a duplicate timer wakes a chat after a newer human OFF.
     const f = new Fixture();
     const statuses: ChatHeartbeatStatus[] = [];
@@ -44,7 +51,7 @@ describe('durable chat heartbeat', () => {
     const initial = await f.write('agent', 10);
     await vi.advanceTimersByTimeAsync(MINUTE);
     const updated = await f.write('human', 10);
-    expect(updated).toMatchObject({ nextAt: initial.nextAt, expiresAt: initial.expiresAt, actor: 'human' });
+    expect(updated).toMatchObject({ nextAt: initial.nextAt, expiresAt: null, actor: 'human' });
     await Promise.all([f.write('agent', 5), f.write('human', null)]);
     expect(statuses.map(state => [state.revision, state.actor, state.intervalMinutes])).toEqual([
       [1, 'agent', 10], [2, 'human', 10], [3, 'agent', 5], [4, 'human', null],
@@ -52,7 +59,7 @@ describe('durable chat heartbeat', () => {
     await vi.advanceTimersByTimeAsync(12 * MINUTE);
     expect(f.deliver).not.toHaveBeenCalled();
     expect(await f.service.read('a')).toMatchObject({ enabled: false, actor: 'human', nextAt: null });
-    expect(await f.write('agent', 10)).toMatchObject({ enabled: true, actor: 'agent', changedAt: Date.now() });
+    expect(await f.write('agent', 10)).toMatchObject({ enabled: true, actor: 'agent', changedAt: Date.now(), expiresAt: null });
     expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(10 * MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(1);
@@ -65,101 +72,180 @@ describe('durable chat heartbeat', () => {
     const [legacyOn] = await f.store.all();
     f.legacy.mockResolvedValue([legacyOn]);
     await vi.advanceTimersByTimeAsync(4 * MINUTE);
-    // Vitest resets the fake clock with its timers; a process restart does not reset wall time.
     const restartedAt = Date.now();
     vi.clearAllTimers();
     vi.setSystemTime(restartedAt);
     f.service = f.restart();
-    expect(await f.service.read('a')).toMatchObject({ nextAt: initial.nextAt, expiresAt: initial.expiresAt });
+    expect(await f.service.read('a')).toMatchObject({ nextAt: initial.nextAt, expiresAt: null });
     await vi.advanceTimersByTimeAsync(6 * MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(1);
     await f.write('human', null);
-    const offRestartedAt = Date.now();
     vi.clearAllTimers();
-    vi.setSystemTime(offRestartedAt);
+    vi.setSystemTime(restartedAt + 6 * MINUTE);
     f.service = f.restart();
     expect(await f.service.read('a')).toMatchObject({ enabled: false, actor: 'human' });
     await vi.advanceTimersByTimeAsync(20 * MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(1);
   });
 
-  it('does not replay elapsed ticks after restart or pile up failed deliveries offline', async() => {
-    // risk: missed wakes queue into a burst on recovery, or failed ones retry every second.
+  it('delivers one overdue beat after restart without replaying a catch-up burst', async() => {
+    // risk: a missed deadline is either lost forever or replayed once per offline interval.
     const f = new Fixture();
-    await f.write('agent', 2);
+    await f.write('agent', 1);
     vi.clearAllTimers();
     vi.setSystemTime(START + 20 * MINUTE);
     f.service = f.restart();
-    f.deliver.mockResolvedValue(false);
     await f.service.hydrate();
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(f.deliver).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(await f.service.read('a')).toMatchObject({
+      enabled: true, paused: false, expiresAt: null, nextAt: Date.now(),
+    });
+    await vi.advanceTimersByTimeAsync(0);
     expect(f.deliver).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(f.deliver).toHaveBeenCalledTimes(1);
-    f.deliver.mockResolvedValue(true);
-    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(await f.service.read('a')).toMatchObject({
+      enabled: true, paused: false, expiresAt: null, nextAt: Date.now() + MINUTE,
+    });
+    await vi.advanceTimersByTimeAsync(MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(2);
   });
 
-  it('pauses during a graph run and gives it a full new idle interval', async() => {
-    // risk: a heartbeat wakes or interrupts a running graph or fires immediately after it completes.
+  it('configures a busy thread with a future deadline and delivers when that deadline arrives', async() => {
+    // risk: a running graph suppresses a heartbeat indefinitely or resets its interval when idle.
     const f = new Fixture();
-    await f.write('agent', 2);
-    await vi.advanceTimersByTimeAsync(MINUTE);
+    let dispatchAllowedAtDelivery = false;
+    f.deliver.mockImplementation(async(_channel, _threadId, _message, _interval, _target, options) => {
+      dispatchAllowedAtDelivery = options?.canDispatch?.() ?? false;
+      return true;
+    });
     f.busy = true;
-    f.service.activity('a', true);
-    expect(await f.service.read('a')).toMatchObject({ paused: true, nextAt: null });
-    await vi.advanceTimersByTimeAsync(3 * MINUTE);
-    expect(f.deliver).not.toHaveBeenCalled();
-    f.busy = false;
-    f.service.activity('a', false);
-    expect(await f.service.read('a')).toMatchObject({ paused: false, nextAt: Date.now() + 2 * MINUTE });
-    await vi.advanceTimersByTimeAsync(2 * MINUTE - 1);
-    expect(f.deliver).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
+    const status = await f.write('agent', 2);
+    expect(status).toMatchObject({ enabled: true, paused: false, nextAt: START + 2 * MINUTE, expiresAt: null });
+
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+
     expect(f.deliver).toHaveBeenCalledTimes(1);
+    expect(f.deliver.mock.calls[0]?.[5]).toMatchObject({ busy: true });
+    expect(dispatchAllowedAtDelivery).toBe(true);
+    expect(await f.service.read('a')).toMatchObject({ enabled: true, paused: false, nextAt: START + 4 * MINUTE });
   });
 
-  it('broadcasts system OFF at the deadline while a wake waits and fences its release', async() => {
-    // risk: a pending delivery delays auto-OFF or starts a graph after the six-hour limit.
+  it('honors a one-minute interval for a delegated task while a manager waits on children', async() => {
+    // risk: the historical delegated floor or parked-manager liveness gate blocks the fallback wake.
+    const f = new Fixture();
+    f.waitingOnChildren = true;
+    const target = { jobId: 'manager-job', taskIndex: 0 };
+    const status = await f.write('agent', 1, 'parked-manager', target);
+    expect(status).toMatchObject({ enabled: true, intervalMinutes: 1, paused: false, nextAt: START + MINUTE });
+
+    await vi.advanceTimersByTimeAsync(MINUTE);
+
+    expect(f.deliver).toHaveBeenCalledTimes(1);
+    expect(f.deliver.mock.calls[0]?.[4]).toEqual(target);
+    expect(f.deliver.mock.calls[0]?.[5]).toMatchObject({ busy: true });
+  });
+
+  it('keeps the due event alive while readiness takes longer than the former timeout', async() => {
+    // risk: readiness arriving late silently drops the only heartbeat due on this interval.
     const f = new Fixture();
     let release!: () => void;
-    const held = new Promise<void>(resolve => { release = resolve });
-    const dispatched = vi.fn();
-    f.deliver.mockImplementationOnce(async(_channel, _id, _message, _interval, _target, options) => {
-      await held;
-      if (options?.canDispatch?.()) dispatched();
-      return false;
+    const ready = new Promise<void>(resolve => { release = resolve });
+    let dispatchAllowed = false;
+    let readinessAborted = true;
+    f.deliver.mockImplementationOnce(async(_channel, _threadId, _message, _interval, _target, options) => {
+      await ready;
+      dispatchAllowed = options?.canDispatch?.() ?? false;
+      readinessAborted = options?.readinessSignal?.aborted ?? true;
+      return true;
     });
-    const notify = vi.fn();
-    f.service.subscribe('a', { status: notify });
-    await f.write('agent', 60);
-    await vi.advanceTimersByTimeAsync(CHAT_HEARTBEAT_MAX_DURATION_MS);
+    await f.write('agent', 1);
+    await vi.advanceTimersByTimeAsync(MINUTE);
     expect(f.deliver).toHaveBeenCalledTimes(1);
-    expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({
-      enabled: false, actor: 'system', changedAt: START + CHAT_HEARTBEAT_MAX_DURATION_MS, nextAt: null,
-    }));
+    await vi.advanceTimersByTimeAsync(16_000);
     release();
-    await vi.advanceTimersByTimeAsync(2 * MINUTE);
-    expect(dispatched).not.toHaveBeenCalled();
-    expect(await f.service.read('a')).toMatchObject({ enabled: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.deliver).toHaveBeenCalledTimes(1);
+    expect(dispatchAllowed).toBe(true);
+    expect(readinessAborted).toBe(false);
   });
 
-  it('keeps reads observational even when the wall-clock deadline passes before the timer', async() => {
-    // risk: a get tool changes revision, timing, or attribution instead of reporting state.
+  it('coalesces all due ticks during one delivery into one follow-up delivery', async() => {
+    // risk: a long turn spawns duplicate heartbeats or prevents the next due update from ever being handled.
     const f = new Fixture();
-    const initial = await f.write('human', 60);
+    let release!: (accepted: boolean) => void;
+    f.deliver.mockImplementationOnce(() => new Promise<boolean>(resolve => { release = resolve }));
+    await f.write('agent', 1);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(f.deliver).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(4 * MINUTE);
+    expect(f.deliver).toHaveBeenCalledTimes(1);
+    release(true);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(f.deliver).toHaveBeenCalledTimes(2);
+    expect(await f.service.read('a')).toMatchObject({ nextAt: START + 6 * MINUTE, paused: false });
+  });
+
+  it('treats an accepted queued beat as delivered and keeps the regular clock armed', async() => {
+    // risk: accepted queue writes are mistaken for failed delivery and the beat is dropped from status.
+    const f = new Fixture();
+    f.deliver.mockResolvedValueOnce({ delivered: false, queued: true });
+    const beats = vi.fn();
+    f.service.subscribe('a', { status: () => undefined, beat: beats });
+    await f.write('agent', 1);
+    await vi.advanceTimersByTimeAsync(MINUTE);
+
+    expect(f.deliver).toHaveBeenCalledTimes(1);
+    expect(beats).toHaveBeenCalledTimes(1);
+    expect(await f.service.read('a')).toMatchObject({ enabled: true, nextAt: START + 2 * MINUTE });
+  });
+
+  it('does not switch itself off after six hours without an explicit expiry', async() => {
+    // risk: a hidden automatic cutoff interrupts open work despite the heartbeat staying enabled.
+    const f = new Fixture();
+    await f.write('human', 360);
+
+    await vi.advanceTimersByTimeAsync(6 * 60 * MINUTE);
+
+    expect(f.deliver).toHaveBeenCalledTimes(1);
+    expect(await f.service.read('a')).toMatchObject({
+      enabled: true, intervalMinutes: 360, expiresAt: null, nextAt: START + 12 * 60 * MINUTE,
+    });
+  });
+
+  it('honors an explicit expiry and keeps reads observational before its timer commits OFF', async() => {
+    // risk: removing automatic expiry also disables explicit user-chosen expiry or makes reads mutate state.
+    const f = new Fixture();
+    const expiry = START + 5 * MINUTE;
+    const initial = await f.service.configure('a', { intervalMinutes: 60, setBy: 'human', expiresAt: expiry },
+      async() => ({ channel: 'sulla-desktop' }));
     const before = await f.store.all();
-    const timerCount = vi.getTimerCount();
-    expect(await f.service.read('a')).toMatchObject({ revision: initial.revision, nextAt: initial.nextAt });
-    vi.setSystemTime(START + CHAT_HEARTBEAT_MAX_DURATION_MS);
-    expect(await f.service.read('a')).toMatchObject({ enabled: false, revision: initial.revision, nextAt: null });
+    expect(initial).toMatchObject({ expiresAt: expiry, enabled: true });
+    await vi.advanceTimersByTimeAsync(expiry - START - 1);
+    expect(await f.service.read('a')).toMatchObject({ enabled: true, intervalMinutes: 60, revision: initial.revision });
     expect(await f.store.all()).toEqual(before);
-    expect(vi.getTimerCount()).toBe(timerCount);
-    await vi.advanceTimersByTimeAsync(60 * MINUTE);
-    expect(await f.service.read('a')).toMatchObject({ enabled: false, revision: 2, actor: 'system' });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await f.service.read('a')).toMatchObject({ enabled: false, revision: initial.revision + 1, actor: 'system' });
+  });
+
+  it('waits for a very long configured interval instead of letting Node overflow it', async() => {
+    // risk: an oversized interval is converted to a 1 ms wake by Node's setTimeout limit.
+    const timers = new NodeTimeoutHarness(() => Date.now(), time => vi.setSystemTime(time));
+    const f = new Fixture(timers);
+    const intervalMinutes = Math.floor(MAX_TIMER_DELAY_MS / MINUTE) + 1;
+    const dueAt = START + intervalMinutes * MINUTE;
+    const status = await f.write('agent', intervalMinutes);
+
+    expect(status).toMatchObject({ enabled: true, intervalMinutes, nextAt: dueAt });
+    expect(timers.requestedDelays[0]).toBe(MAX_TIMER_DELAY_MS);
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(START + MAX_TIMER_DELAY_MS);
+    expect(f.deliver).not.toHaveBeenCalled();
+    expect(timers.requestedDelays[1]).toBe(dueAt - Date.now());
+
+    await timers.fireNext();
+    expect(Date.now()).toBe(dueAt);
+    await vi.waitFor(() => expect(f.deliver).toHaveBeenCalledOnce());
   });
 
   it('does not report an uncommitted human write and accepts a later retry', async() => {

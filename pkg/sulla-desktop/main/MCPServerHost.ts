@@ -427,7 +427,7 @@ export class MCPServerHost {
       'ask_user_question',
       {
         description: [
-          'Save one or more persistent multiple-choice questions as a decision card. A delegated agent\'s plain question is routed to its parent first; the human can answer if it escalates. Task questions require the human.',
+          'Save one or more persistent multiple-choice questions as a decision card. A delegated agent\'s question is routed to its direct parent first; any ancestor agent or the human may answer. Ancestors may also approve or deny approvals.',
           'Returns a saved-question receipt immediately without parking the asker or holding this tool call open. The answer arrives later as ordinary chat input. Do not infer a choice or repeat the question.',
           'Use this whenever the next step requires the user to choose. Continue independent work or end the turn naturally; do decision-dependent work only after the saved answer arrives as ordinary later user input.',
         ].join(' '),
@@ -475,7 +475,7 @@ export class MCPServerHost {
           title: normalized[0].question, questions: normalized,
           conversationId: session.state.metadata.threadId,
           channel: session.state.metadata.wsChannel || 'sulla-desktop',
-        }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined, { parkAsker: false });
+        }, stopSignals.length ? AbortSignal.any(stopSignals) : undefined);
         // DecisionService saved and delivers this decision's one chat card; MCP returns the receipt only.
         return {
           content: [{ type: 'text' as const, text: formatQuestionReceipt(record.id, ['queued', 'processing'].includes(record.answerDelivery ?? ''), new QuestionReceiptPolicy().parentMayAnswer(record)) }],

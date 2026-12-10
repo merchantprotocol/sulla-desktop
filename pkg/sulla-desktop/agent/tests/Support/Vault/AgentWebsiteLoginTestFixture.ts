@@ -45,8 +45,11 @@ class InMemoryAgentItemWriterHost {
   async sealItem(plaintext: string) {
     const item = JSON.parse(plaintext);
     this.websiteProperties = item.integration?.properties ?? {};
+    this.websiteAccessLevel = item.agentPolicy?.level;
     return { ciphertext: 'synthetic-ciphertext', encryptedItemKey: 'synthetic-key' };
   }
+
+  websiteAccessLevel?: string;
 
   async runSecurityOperation<T>(operation: () => Promise<T>): Promise<T> {
     return operation();
@@ -103,6 +106,8 @@ export class AgentWebsiteLoginTestFixtureBuilder {
         label: host.websiteProperties.account_label ?? 'Created login',
         values: {
           ...host.websiteProperties,
+          // Integration metadata exposes the level from the item's Vault policy.
+          llm_access: host.websiteAccessLevel ?? 'metadata',
           username,
           password,
         },

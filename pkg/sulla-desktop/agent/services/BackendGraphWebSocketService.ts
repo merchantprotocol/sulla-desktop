@@ -12,6 +12,7 @@ import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import { SUPPORT_TOOL_NAMES } from '@pkg/agent/tools/support/manifests';
 import { DeferredStallInput } from '../app/Services/DeferredStallInput';
 import { CompletionKey } from '../app/Services/CompletionKey';
+import { InputProducerId } from '../types/InputProducerId';
 import { DelegatedCompletionHandoff } from '../app/Services/DelegatedCompletionHandoff';
 import { acquireWhenReady, executeWithContainerLifecycleRecovery } from './ContainerLifecycleRecovery';
 import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_ID, type RoutableAgent } from './ChatAgentRouting';
@@ -153,11 +154,28 @@ export function drainAgentExecution(): Promise<void> {
  * and cleanup. Ordinary turns are counted, not serialized with one another:
  * their existing same-channel replace/steer policy still applies.
  */
+interface QueuedChatHeartbeat {
+  channelId: string;
+  triggerType: string;
+  message: string;
+  threadId: string;
+  scopedWorkflowId?: string;
+  overrideAgentId?: string;
+  inputSource?: string;
+  metadata?: Record<string, any>;
+  options: ChatHeartbeatDeliveryOptions;
+}
+
 class ChatHeartbeatTurnGate {
   private ordinaryTurns = 0;
   private heartbeatWaiters?: Set<() => void>;
+  private queuedHeartbeats: QueuedChatHeartbeat[] = [];
 
-  get idle(): boolean { return this.ordinaryTurns === 0 && !this.heartbeatWaiters }
+  get idle(): boolean { return this.ordinaryTurns === 0 && !this.heartbeatWaiters && this.queuedHeartbeats.length === 0 }
+
+  queueHeartbeat(input: QueuedChatHeartbeat): void { this.queuedHeartbeats.push(input) }
+
+  takeQueuedHeartbeats(): QueuedChatHeartbeat[] { return this.queuedHeartbeats.splice(0) }
 
   beginHeartbeat(): (() => void) | undefined {
     if (!this.idle) return;
@@ -393,7 +411,11 @@ export class BackendGraphWebSocketService {
     // Do not await parked-state lookup before checking a live owner: that gap
     // lets a busy turn finish and schedule its own continuation before this
     // wake decides to start another graph for the same input.
-    if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId))) return false;
+    if (heartbeat && !heartbeat.canDispatch?.()) return false;
+    // The authority's busy bit is a routing hint, not a dispatch veto. Try the
+    // existing owner first; a stale hint falls through to normal wake routing.
+    if (heartbeat && this.heartbeatBusyHint(heartbeat)
+        && this.steerOrchestratorMessageIfBusy(channelId, threadId, message, messageMeta)) return true;
     const liveState = GraphRegistry.get(threadId);
     const liveWaiter = agentJobLifecycle.hasLiveWaiter(threadId);
     if (this.hasParentInputRun(channelId, threadId, liveState?.state)) {
@@ -406,9 +428,15 @@ export class BackendGraphWebSocketService {
     }
 
     await waitForAutomaticAgentExecution(heartbeat?.readinessSignal ?? this.recoveryAbort.signal);
+    if (heartbeat && !heartbeat.canDispatch?.()) return false;
+    // A live owner can win while readiness is awaited. The busy hint is routing
+    // information only: inject into that owner rather than dropping the beat.
+    if (this.hasParentInputRun(channelId, threadId)) {
+      return this.steerOrchestratorMessageIfBusy(channelId, threadId, message, messageMeta);
+    }
     const parked = await parkedAgentRehydrator.resolve(threadId);
     if (!parked) throw new Error(`Thread ${ threadId } is not a parked agent job.`);
-    if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)
+    if (heartbeat && (!heartbeat.canDispatch?.()
         || parked.job.jobId !== messageMeta.delegatedJobId || parked.taskIndex !== messageMeta.delegatedTaskIndex)) return false;
     // The manager is blocked inside spawn_agent's own in-process wait for its
     // children (waitForWake registered for this exact thread in THIS
@@ -473,6 +501,20 @@ export class BackendGraphWebSocketService {
     const unique = new Map<string, PendingCompletion>();
     for (const entry of entries) unique.set(CompletionKey.of(entry), entry);
     return [...unique.values()];
+  }
+
+  /** Add each ordinary completion as its own actionable input in a non-completion turn. */
+  private appendCompletionInputs(state: AgentGraphState, entries: PendingCompletion[]): void {
+    for (const entry of entries) {
+      if (CompletionKey.isStall(entry)) continue;
+      DeferredStallInput.appendActionable(state, {
+        id: nextMessageId(), role: 'user', content: formatCompletionBatch([entry]), timestamp: Date.now(),
+        metadata: {
+          source: 'sub_agent_completion', inputSource: 'system',
+          inputProducerId: CompletionKey.inputProducerId(entry), completionEntries: [entry],
+        },
+      } as any);
+    }
   }
 
   private hasParentInput(state: AgentGraphState, kind: ParentInputWaitKind, inputId: string): boolean {
@@ -549,6 +591,32 @@ export class BackendGraphWebSocketService {
     return injected;
   }
 
+  /** A due heartbeat is injected into the current owner; busy is never a reason to defer it. */
+  private injectHeartbeatIntoActiveOwner(channelId: string, threadId: string, content: string,
+    metadata: Record<string, any> = {}, state = GraphRegistry.get(threadId)?.state): boolean {
+    const turnGate = this.heartbeatTurnGates?.get(threadId);
+    const settlingOwner = Boolean(turnGate && !turnGate.idle);
+    if (!this.hasParentInputRun(channelId, threadId, state) && !settlingOwner) return false;
+    const ids = [metadata.jobMessageId,
+      ...(Array.isArray(metadata.jobMessageIds) ? metadata.jobMessageIds : [])]
+      .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0);
+    return this.injectActiveParentInput(channelId, threadId, 'orchestrator', content, metadata, ids, [], new Map(), settlingOwner);
+  }
+
+  private heartbeatBusyHint(heartbeat?: ChatHeartbeatDeliveryOptions): boolean {
+    return (heartbeat as (ChatHeartbeatDeliveryOptions & { busy?: boolean }) | undefined)?.busy === true;
+  }
+
+  private appendQueuedHeartbeats(gate: ChatHeartbeatTurnGate | undefined, state: AgentGraphState | undefined): void {
+    if (!gate || !state) return;
+    for (const heartbeat of gate.takeQueuedHeartbeats().filter(item => item.options.canDispatch?.() !== false)) {
+      injectSteer(state as any, {
+        id: nextMessageId(), role: 'user', content: heartbeat.message, timestamp: Date.now(),
+        metadata: { ...heartbeat.metadata, source: heartbeat.metadata?.source || 'agent_heartbeat', inputSource: 'system' },
+      } as any);
+    }
+  }
+
   private parentInputAcknowledger(
     channelId: string,
     threadId: string,
@@ -583,10 +651,11 @@ export class BackendGraphWebSocketService {
     inputIds: string[],
     completionEntries: PendingCompletion[] = [],
     queuedAtById: Map<string, number> = new Map(),
+    allowHeldTurn = false,
   ): boolean {
     const graph = GraphRegistry.get(threadId);
     const state = graph?.state as AgentGraphState | undefined;
-    if (!state || !this.hasParentInputRun(channelId, threadId, state)) return false;
+    if (!state || (!this.hasParentInputRun(channelId, threadId, state) && !allowHeldTurn)) return false;
     const ids = [...new Set(inputIds.filter(Boolean))];
     const existing = ids.filter(id => this.hasParentInput(state, kind, id));
     const newIds = ids.filter(id => !existing.includes(id));
@@ -1050,6 +1119,7 @@ export class BackendGraphWebSocketService {
     const metadata = {
       source: 'agent_inbox',
       inputSource: 'system',
+      inputProducerId: InputProducerId.agentInbox(inboxMessageId),
       inboxMessageIds: [inboxMessageId],
       ...(entry.envelope.ids.remoteA2a ? { remoteA2a: entry.envelope.ids.remoteA2a } : {}),
       ...(entry.envelope.ids.remoteA2aStop ? { remoteA2aStop: entry.envelope.ids.remoteA2aStop } : {}),
@@ -1085,6 +1155,16 @@ export class BackendGraphWebSocketService {
   }
 
   private async wakeInboxBatch(target: AgentInboxTarget, batch: string, entries: AgentInboxEntry[], context?: { runGuardReserved: boolean }): Promise<AgentInboxDeliveryReceipt> {
+    if (entries.length > 1) {
+      // Each durable inbox row starts its own graph input, independent of its batch position.
+      let aggregate: AgentInboxDeliveryReceipt = 'accepted';
+      for (const entry of entries) {
+        const receipt = await this.wakeInboxBatch(target, this.agentInbox.render([entry]), [entry], context);
+        if (receipt === 'failed') return receipt;
+        if (receipt === 'deferred') aggregate = 'deferred';
+      }
+      return aggregate;
+    }
     const human = entries.every(entry => entry.envelope.kind === 'human');
     const decisionAnswers = entries.filter(entry => entry.envelope.kind === 'human'
       && DecisionAnswerDelivery.decisionIdFromOutboxId(entry.envelope.ids?.messageId));
@@ -1106,13 +1186,15 @@ export class BackendGraphWebSocketService {
     const lifecycleNotice = steerEntries.some(entry => entry.envelope.ids.parentLifecycleNotice === true);
     if (activeThreadRun && steerEntries.length) {
       if (lifecycleNotice && target.threadId) await this.cancelLifecycleParentWait(target.threadId);
-      const inboxMessageIds = steerEntries.map(entry => entry.envelope.ids.messageId);
-      const queuedAtById = new Map(steerEntries.map(entry => [entry.envelope.ids.messageId, entry.queuedAtMs ?? Date.now()] as [string, number]));
+      const inboxMessageId = steerEntries[0].envelope.ids.messageId;
+      const inboxMessageIds = [inboxMessageId];
+      const queuedAtById = new Map<string, number>([[inboxMessageId, steerEntries[0].queuedAtMs ?? Date.now()]]);
       const injected = await this.injectActiveParentInput(target.channel, target.threadId!, 'agent_inbox', this.agentInbox.render(steerEntries), {
         source: 'agent_inbox',
         inputSource: 'system',
+        inputProducerId: InputProducerId.agentInbox(inboxMessageId),
         inboxMessageIds,
-        relayed: steerEntries.some(entry => entry.envelope.ids.relayed === true),
+        relayed: steerEntries[0].envelope.ids.relayed === true,
       }, inboxMessageIds, [], queuedAtById);
       const hasLiveWaiter = target.threadId ? agentJobLifecycle.hasLiveWaiter(target.threadId) : false;
       if (lifecycleNotice && target.threadId && (hasLiveWaiter
@@ -1175,8 +1257,9 @@ export class BackendGraphWebSocketService {
         human ? 'keyboard' : 'system',
         {
           source: 'agent_inbox', workerMappingNewHumanTurn: human,
-          inboxMessageIds: entries.map(entry => entry.envelope.ids.messageId),
-          relayed: entries.some(entry => entry.envelope.ids.relayed === true),
+          inputProducerId: InputProducerId.agentInbox(entries[0].envelope.ids.messageId),
+          inboxMessageIds: [entries[0].envelope.ids.messageId],
+          relayed: entries[0].envelope.ids.relayed === true,
           ...(humanDecisionId ? { humanSend: {
             sendId: DecisionAnswerDelivery.sendId(humanDecisionId), route: 'idle', path: 'sent_fresh',
             enqueuedAtMs: entries[0].queuedAtMs ?? Date.now(),
@@ -1222,15 +1305,16 @@ export class BackendGraphWebSocketService {
       if (regular.length) {
         // Do not await advisory-stall validation before steering real helper
         // results: a later completion could otherwise overtake this batch.
-        const queuedAtById = new Map(regular.map(entry => [CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()] as [string, number]));
-        const injected = this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch(regular), {
-          source: 'sub_agent_completion',
-          inputSource: 'system',
-          completionEntries: regular,
-        }, regular.map(CompletionKey.of), regular, queuedAtById);
-        if (!injected) for (const entry of regular) {
-          if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
-          else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+        for (const entry of regular) {
+          const completionId = CompletionKey.inputProducerId(entry);
+          const queuedAtById = new Map<string, number>([[CompletionKey.of(entry), entry.queuedAtMs ?? Date.now()]]);
+          const injected = this.injectActiveParentInput(channelId, threadId, 'completion', formatCompletionBatch([entry]), {
+            source: 'sub_agent_completion', inputSource: 'system', inputProducerId: completionId, completionEntries: [entry],
+          }, [CompletionKey.of(entry)], [entry], queuedAtById);
+          if (!injected) {
+            if (this.hasActiveRun(channelId, threadId)) requeueAgentCompletionQuietly(channelId, threadId, entry);
+            else requeueAgentCompletionAfterFailure(channelId, threadId, entry);
+          }
         }
       }
       if (stalls.length) {
@@ -1271,9 +1355,12 @@ export class BackendGraphWebSocketService {
       }
       const parked = await parkedAgentRehydrator.resolve(threadId);
       const threadAgentId = String((delegated?.state.metadata as any)?.agentId || parked?.agentId || '').trim() || undefined;
-      return this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
-        source: 'sub_agent_completion', completionEntries: entries, renderCompletionEntries: true,
-      });
+      for (const entry of entries) {
+        await this.dispatchToAgent(channelId, triggerType, '', threadId, undefined, threadAgentId, 'system', {
+          source: 'sub_agent_completion', inputProducerId: CompletionKey.inputProducerId(entry),
+          completionEntries: [entry], renderCompletionEntries: true,
+        });
+      }
     }).catch(err => {
       // Requeue (enqueue would drop these claimed entries as duplicates) with
       // backoff, so a persistent failure is retried later, not hot-looped.
@@ -1737,10 +1824,16 @@ export class BackendGraphWebSocketService {
       }
       const checkin = await this.restartResumeCheckin(current.jobId, index);
       if (this.recoveryAbort.signal.aborted || controller.signal.aborted) { receipt = 'failed'; return }
+      let inputProducerId = task.inputProducerId;
+      if (!inputProducerId) {
+        inputProducerId = `agent-task:${ current.jobId }:${ index }:${ task.generation ?? 1 }`;
+        const updated = await agentJobProvider.states.transition(current.jobId, index, { inputProducerId });
+        if (updated?.tasks[index]?.inputProducerId !== inputProducerId) { receipt = 'failed'; return }
+      }
       receipt = await this.dispatchToAgent(channel, channel === HEARTBEAT_CHANNEL_ID ? 'heartbeat' : 'sulla-desktop',
         agentRestartResumePacket(current, task, index, checkin),
         task.threadId, undefined, task.agentId, 'system', {
-          source: 'runtime_restart_recovery', delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
+          source: 'runtime_restart_recovery', inputProducerId, delegatedJobId: current.jobId, delegatedTaskIndex: index, generation: task.generation ?? 1,
           ...(wakeClaim ? { runtimeWakeRecovery: wakeClaim } : {}),
         }, undefined, controller);
       if (receipt === 'failed') console.warn('[BackendGraphWS] Interrupted worker turn failed; recovery will not replay it in this startup.');
@@ -2299,14 +2392,28 @@ export class BackendGraphWebSocketService {
     waiters.add(controller);
     this.readinessWaits.set(key, waiters);
     const run = (async(): Promise<AgentInboxDeliveryReceipt> => {
-      let gate: ChatHeartbeatTurnGate | undefined;
+      const gates = this.heartbeatTurnGates ??= new Map<string, ChatHeartbeatTurnGate>();
+      const currentGate = gates.get(threadId) ?? new ChatHeartbeatTurnGate();
+      gates.set(threadId, currentGate);
+      let gate: ChatHeartbeatTurnGate | undefined = currentGate;
       let releaseTurn: (() => void) | undefined;
       try {
         const automatic = inputSource === 'system' || channelId === HEARTBEAT_CHANNEL_ID || metadata?.source === 'system_resume';
         if (heartbeat) {
           const signal = heartbeat.readinessSignal ? AbortSignal.any([controller.signal, heartbeat.readinessSignal]) : controller.signal;
           await waitForAutomaticAgentExecution(signal);
-          if (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)) return 'deferred';
+          if (!heartbeat.canDispatch?.()) return 'deferred';
+          if (this.injectHeartbeatIntoActiveOwner(channelId, threadId, message, metadata)) return 'accepted';
+          if (this.hasParentInputRun(channelId, threadId)) {
+            if (!currentGate.idle) {
+              currentGate.queueHeartbeat({ channelId, triggerType, message, threadId, scopedWorkflowId,
+                overrideAgentId, inputSource, metadata, options: heartbeat });
+              return 'accepted';
+            }
+            return 'deferred';
+          }
+          // Busy is a routing hint only. When no local owner is active, the
+          // ordinary heartbeat path below is still allowed to claim this turn.
         } else await AgentReadinessStatus.wait(automatic ? waitForAutomaticAgentExecution : agentExecutionReadiness.wait.bind(agentExecutionReadiness), controller.signal, (content, status) => {
           this.emitMessage(channelId, 'assistant_message', {
             content, ...status, role: 'assistant', kind: 'progress', thread_id: threadId,
@@ -2314,13 +2421,14 @@ export class BackendGraphWebSocketService {
           return Promise.resolve();
         });
         if (controller.signal.aborted || agentExecutionReadiness.draining) return 'deferred';
-        const gates = this.heartbeatTurnGates ??= new Map<string, ChatHeartbeatTurnGate>();
-        const currentGate = gates.get(threadId) ?? new ChatHeartbeatTurnGate();
-        gates.set(threadId, currentGate);
-        gate = currentGate;
         if (heartbeat) {
           releaseTurn = currentGate.beginHeartbeat();
-          if (!releaseTurn) return 'deferred';
+          if (!releaseTurn) {
+            if (!heartbeat.canDispatch?.()) return 'deferred';
+            currentGate.queueHeartbeat({ channelId, triggerType, message, threadId, scopedWorkflowId,
+              overrideAgentId, inputSource, metadata, options: heartbeat });
+            return 'accepted';
+          }
         } else {
           // Keep the original payload and its receipt pending until the
           // heartbeat has finished touching shared graph/response state.
@@ -2343,15 +2451,27 @@ export class BackendGraphWebSocketService {
           ...heartbeat,
           canDispatch: () => !controller.signal.aborted && !agentExecutionReadiness.draining && heartbeat.canDispatch?.() === true,
         };
-        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat);
+        return await this.executeReadyTurn(channelId, triggerType, message, threadIdFromMsg ?? threadId, scopedWorkflowId, overrideAgentId, inputSource, metadata, decisionInputs, relayController?.signal, guardedHeartbeat, currentGate);
       } catch (error: any) {
         if (error?.name === 'AbortError') return 'deferred';
         throw error;
       } finally {
+        // A dispatch that only queued behind an existing owner must not drain
+        // and recursively redispatch that queue; the owning turn flushes it.
+        const unconsumedHeartbeats = releaseTurn ? currentGate.takeQueuedHeartbeats() : [];
         releaseTurn?.();
         if (gate?.idle) this.heartbeatTurnGates?.delete(threadId);
         waiters.delete(controller);
         if (!waiters.size) this.readinessWaits.delete(key);
+        const deliverableHeartbeats = unconsumedHeartbeats.filter(item => item.options.canDispatch?.() !== false);
+        if (deliverableHeartbeats.length) {
+          const latest = deliverableHeartbeats.at(-1)!;
+          const content = deliverableHeartbeats.map(item => item.message).join('\n\n');
+          void this.dispatchToAgent(latest.channelId, latest.triggerType, content, latest.threadId,
+            latest.scopedWorkflowId, latest.overrideAgentId, latest.inputSource,
+            { ...latest.metadata, source: latest.metadata?.source || 'agent_heartbeat' }, undefined, undefined, latest.options)
+            .catch(err => console.error('[BackendGraphWS] Failed to hand off a queued heartbeat:', err));
+        }
       }
     })();
     this.dispatchedRuns.add(run);
@@ -2360,7 +2480,7 @@ export class BackendGraphWebSocketService {
     return run;
   }
 
-  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions): Promise<AgentInboxDeliveryReceipt> {
+  private async executeReadyTurn(channelId: string, triggerType: string, message: string, threadIdFromMsg?: string, scopedWorkflowId?: string, overrideAgentId?: string, inputSource?: string, metadata?: Record<string, any>, decisionInputs?: DecisionAnswerDeliveryInput[], relaySignal?: AbortSignal, heartbeat?: ChatHeartbeatDeliveryOptions, heartbeatGate?: ChatHeartbeatTurnGate): Promise<AgentInboxDeliveryReceipt> {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
@@ -2454,10 +2574,16 @@ export class BackendGraphWebSocketService {
       if (restartTurn && (!parkedIdentity || parkedIdentity.job.jobId !== metadata?.delegatedJobId ||
         parkedIdentity.taskIndex !== metadata?.delegatedTaskIndex || (parkedIdentity.task.generation ?? 1) !== metadata?.generation ||
         parkedIdentity.task.status !== 'running' || parkedIdentity.task.returnedAt || await this.hasPendingDecision(threadId))) return 'deferred';
-      if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId)
-          || (metadata?.delegatedJobId
-            ? parkedIdentity?.job.jobId !== metadata.delegatedJobId || parkedIdentity?.taskIndex !== metadata.delegatedTaskIndex
-            : !!parkedIdentity))) return 'deferred';
+      if (heartbeat && !heartbeat.canDispatch?.()) return 'deferred';
+      if (heartbeat && this.hasParentInputRun(channelId, threadId)) {
+        if (this.injectHeartbeatIntoActiveOwner(channelId, threadId, message, metadata)) return 'accepted';
+        heartbeatGate?.queueHeartbeat({ channelId, triggerType, message, threadId, scopedWorkflowId,
+          overrideAgentId, inputSource, metadata, options: heartbeat });
+        return 'accepted';
+      }
+      if (heartbeat && (metadata?.delegatedJobId
+        ? parkedIdentity?.job.jobId !== metadata.delegatedJobId || parkedIdentity?.taskIndex !== metadata.delegatedTaskIndex
+        : !!parkedIdentity)) return 'deferred';
       const result = await GraphRegistry.getOrCreateAgentGraph(parkedIdentity?.agentId ?? agentId, threadId) as { graph: any; state: AgentGraphState };
       const graph = result.graph;
       state = result.state;
@@ -2533,6 +2659,7 @@ export class BackendGraphWebSocketService {
 
       let deferredStalls: PendingCompletion[] = [];
       let regularCompletions: PendingCompletion[] | undefined;
+      let separateCompletionInputs = false;
       if (!decisionTurn && Array.isArray(metadata?.completionEntries)) {
         const claimed: PendingCompletion[] = metadata.completionEntries;
         const entries = claimed.some(entry => entry.noticeKind === 'stall')
@@ -2541,11 +2668,25 @@ export class BackendGraphWebSocketService {
         if (!entries.length && metadata.source === 'sub_agent_completion' && !message && !metadata.attachments?.length && !metadata.fileReferences?.length) return 'accepted';
         deferredStalls = entries.filter(entry => CompletionKey.isStall(entry));
         regularCompletions = entries.filter(entry => !CompletionKey.isStall(entry));
-        if (metadata.renderCompletionEntries) message = [message, formatCompletionBatch(regularCompletions)].filter(Boolean).join('\n\n');
+        separateCompletionInputs = Boolean(metadata.renderCompletionEntries) &&
+          (metadata.source !== 'sub_agent_completion' || regularCompletions.length > 1 || Boolean(message));
+        if (metadata.renderCompletionEntries && !separateCompletionInputs) {
+          message = [message, formatCompletionBatch(regularCompletions)].filter(Boolean).join('\n\n');
+          if (!metadata.inputProducerId && regularCompletions.length === 1) {
+            metadata.inputProducerId = CompletionKey.inputProducerId(regularCompletions[0]);
+          }
+        }
+        if (separateCompletionInputs) delete metadata.completionEntries;
         delete metadata.renderCompletionEntries;
       }
 
-      if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId))) return 'deferred';
+      if (heartbeat && !heartbeat.canDispatch?.()) return 'deferred';
+      if (heartbeat && this.hasParentInputRun(channelId, threadId)) {
+        if (this.injectHeartbeatIntoActiveOwner(channelId, threadId, message, metadata)) return 'accepted';
+        heartbeatGate?.queueHeartbeat({ channelId, triggerType, message, threadId, scopedWorkflowId,
+          overrideAgentId, inputSource, metadata, options: heartbeat });
+        return 'accepted';
+      }
 
       // Completion and orchestrator wakes are accumulated instead of
       // superseding the active parent. Human/new-turn messages still replace
@@ -2588,13 +2729,24 @@ export class BackendGraphWebSocketService {
         assertDecisionOwner();
       }
 
-      if (heartbeat && (!heartbeat.canDispatch?.() || this.hasParentInputRun(channelId, threadId))) {
+      if (heartbeat && !heartbeat.canDispatch?.()) {
         if (wakeTurnToRepark) {
           const claim = wakeTurnToRepark;
           wakeTurnToRepark = undefined;
           await agentJobLifecycle.endDormantWakeTurn(claim.jobId, claim.taskIndex);
         }
         return 'deferred';
+      }
+      if (heartbeat && this.hasParentInputRun(channelId, threadId, state)) {
+        if (wakeTurnToRepark) {
+          const claim = wakeTurnToRepark;
+          wakeTurnToRepark = undefined;
+          await agentJobLifecycle.endDormantWakeTurn(claim.jobId, claim.taskIndex);
+        }
+        if (this.injectHeartbeatIntoActiveOwner(channelId, threadId, message, metadata, state)) return 'accepted';
+        heartbeatGate?.queueHeartbeat({ channelId, triggerType, message, threadId, scopedWorkflowId,
+          overrideAgentId, inputSource, metadata, options: heartbeat });
+        return 'accepted';
       }
 
       // Abort any prior run still in flight FOR THIS SAME THREAD before
@@ -2694,7 +2846,19 @@ export class BackendGraphWebSocketService {
         id: nextMessageId(), role: 'user', content: '', timestamp: Date.now(),
         metadata: DeferredStallInput.metadata(channelId, threadId, deferredStalls),
       });
-      if (!deferredStalls.length || contextualMessage || hasAttachments) {
+      if (separateCompletionInputs && regularCompletions?.length) this.appendCompletionInputs(state, regularCompletions);
+      const appendMainInput = !separateCompletionInputs || Boolean(contextualMessage) || hasAttachments || Boolean(humanSend);
+      if (appendMainInput && (!deferredStalls.length || contextualMessage || hasAttachments || humanSend)) {
+        const suppliedParentInputWait = Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait as ParentInputWaitRecord[] : [];
+        const jobMessageIds = metadata?.source === 'orchestrator_job_message'
+          ? [metadata.jobMessageId, ...(Array.isArray(metadata.jobMessageIds) ? metadata.jobMessageIds : [])]
+            .filter((id: unknown): id is string => typeof id === 'string' && id.length > 0)
+          : [];
+        const generatedParentInputWait = suppliedParentInputWait.length === 0 && jobMessageIds.length > 0
+          ? this.deferParentInputs('orchestrator', threadId, jobMessageIds, state)
+          : [];
+        const parentInputWait = suppliedParentInputWait.length ? suppliedParentInputWait : generatedParentInputWait;
+        if (generatedParentInputWait.length) metadata = { ...metadata, parentInputWait: generatedParentInputWait };
         const inputMessage = {
           id:        humanSend ? `user_${ humanSend.sendId }` : nextMessageId(),
           role:      'user',
@@ -2704,6 +2868,7 @@ export class BackendGraphWebSocketService {
             ...metadata,
             ...(humanSend ? { humanSendId: humanSend.sendId, humanSendIds: this.humanSendIds(humanSend), humanSendEnqueuedAtMs: humanSend.enqueuedAtMs } : {}),
             ...(deferredStalls.length ? { completionEntries: regularCompletions } : {}),
+            ...(parentInputWait.length ? { parentInputWait } : {}),
             source: metadata?.source || 'backend',
             inputSource: inputSource || 'keyboard',
           },
@@ -2715,8 +2880,10 @@ export class BackendGraphWebSocketService {
             onConsumed: this.parentInputAcknowledger(channelId, threadId, metadata.parentInputWait, metadata, completionConsumption),
           });
         } else DeferredStallInput.appendActionable(state, inputMessage);
+        for (const record of generatedParentInputWait) this.parentInputWaitRecorder.injected(record);
         if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
       }
+      this.appendQueuedHeartbeats(heartbeatGate, state);
 
       // A runtime interruption can resume without masquerading as human input.
       const resumeNodeId = state.metadata.waitingForUser === true || state.metadata.graphAbort === 'interrupted'
@@ -2865,21 +3032,7 @@ export class BackendGraphWebSocketService {
           try {
             if (state) await awaitSteerAcknowledgements(state as any);
             if (state && runAbort?.signal.aborted) this.releaseUnconsumedParentInputSteers(state);
-            if (turnConsumedInput) {
-              // Acknowledge durable orchestrator input only after the turn
-              // consumed it, not when wakeParkedAgent was first called.
-              const boundaryAcknowledgedIds = new Set((Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait : [])
-                .filter((wait: ParentInputWaitRecord) => wait.kind === 'orchestrator')
-                .map((wait: ParentInputWaitRecord) => wait.inputId));
-              const jobMessageIds = [
-                ...(typeof metadata?.jobMessageId === 'string' && !boundaryAcknowledgedIds.has(metadata.jobMessageId) ? [metadata.jobMessageId] : []),
-                ...(Array.isArray(metadata?.jobMessageIds) ? metadata.jobMessageIds.filter((id: unknown): id is string => typeof id === 'string' && !boundaryAcknowledgedIds.has(id)) : []),
-              ];
-              const jobMessageThreadId = typeof metadata?.jobMessageThreadId === 'string' ? metadata.jobMessageThreadId : '';
-              if (jobMessageIds.length && jobMessageThreadId) {
-                await AgentJobMessagingModel.markMessagesDelivered(jobMessageIds, jobMessageThreadId);
-              }
-            } else {
+            if (!turnConsumedInput) {
               completionConsumption.confirmAnswered(state?.messages ?? []);
               if (!runAbort?.signal.aborted) {
                 const handedCompletions = (state?.messages ?? []).flatMap((message: any) =>
@@ -2951,6 +3104,8 @@ export class BackendGraphWebSocketService {
               console.error(`[BackendGraphWS] Failed to save thread ${ threadId } after dispatch:`, error);
             }
           }
+
+          this.appendQueuedHeartbeats(heartbeatGate, state);
 
           if (decisionTurn && this.activeAborts.has(abortKey)) return;
 

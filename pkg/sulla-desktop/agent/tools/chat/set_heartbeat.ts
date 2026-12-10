@@ -60,7 +60,7 @@ export class SetChatHeartbeatWorker extends ChatHeartbeatTool {
         // the serialized write boundary. Persisted delegation metadata can be stale.
         return { ...await chatHeartbeatProvider.route(threadId, channel), minimumMinutes: 1 };
       });
-      const notice = status.enabled && status.intervalMinutes !== null && status.startedAt !== null && status.expiresAt !== null
+      const notice = status.enabled && status.intervalMinutes !== null && status.startedAt !== null
         ? this.notices.buildNotice({
           intervalMinutes: status.intervalMinutes, startedAt: status.changedAt ?? status.startedAt,
           expiresAt: status.expiresAt, setBy: status.setBy,

@@ -6,9 +6,7 @@
 import { BaseTool, ToolResponse } from '../base';
 
 import { getChromeApi } from '@pkg/main/chromeApi';
-import { tabRegistry, type TabRegistry } from '@pkg/main/browserTabs/TabRegistry';
-import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+import { inlineBrowserSessionService, HUMAN_CLOSED_BROWSER_MESSAGE, type InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 
 interface TabWebContents { id: number }
 
@@ -21,9 +19,7 @@ export class MonitorNetworkWorker extends BaseTool {
 
   constructor(
     private readonly chromeProvider: typeof getChromeApi = getChromeApi,
-    private readonly tabs: Pick<TabRegistry, 'list'> = tabRegistry,
-    private readonly webContentsForTab: (assetId: string) => TabWebContents | null = assetId =>
-      BrowserTabViewManager.getInstance().getWebContents(assetId),
+    private readonly sessions: Pick<InlineBrowserSessionServicePort, 'listForAgents' | 'getWebContents' | 'runAction'> = inlineBrowserSessionService,
   ) {
     super();
   }
@@ -31,15 +27,16 @@ export class MonitorNetworkWorker extends BaseTool {
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     try {
       const chrome = this.chromeProvider();
-      const caller = TabCaller.fromToolState(this.state);
       const accessibleWebContentsIds = new Set<number>();
-      for (const tab of this.tabs.list(caller)) {
-        const webContents = this.webContentsForTab(tab.assetId);
+      const sessions = (await this.sessions.listForAgents()).filter(session => session.snapshot.status !== 'closed');
+      for (const session of sessions) {
+        const webContents = this.sessions.getWebContents(session.snapshot.sessionId);
         if (webContents) accessibleWebContentsIds.add(webContents.id);
       }
       const action = input.action as string;
 
-      switch (action) {
+      const monitor = async(): Promise<ToolResponse> => {
+        switch (action) {
       case 'capture': {
         const durationMs = (input.durationSeconds || 5) * 1000;
         const urlFilter = input.urlFilter || '';
@@ -140,9 +137,17 @@ export class MonitorNetworkWorker extends BaseTool {
 
       default:
         return { successBoolean: false, responseString: `Unknown action: ${ action }. Use capture or watch_errors.` };
+        }
+      };
+
+      if (sessions[0]) {
+        const label = action === 'capture' ? 'Monitored network requests' : 'Watched network errors';
+        return await this.sessions.runAction(sessions[0].snapshot.sessionId, label, monitor);
       }
+      return await monitor();
     } catch (error) {
-      return { successBoolean: false, responseString: `Network monitor failed: ${ (error as Error).message }` };
+      const message = (error as Error).message;
+      return { successBoolean: false, responseString: message === HUMAN_CLOSED_BROWSER_MESSAGE ? message : `Network monitor failed: ${ message }` };
     }
   }
 }

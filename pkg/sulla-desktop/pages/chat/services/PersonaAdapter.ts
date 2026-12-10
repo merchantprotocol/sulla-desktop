@@ -22,6 +22,7 @@
 import { watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
 import { newHumanSendId, type HumanSendDispatch, type HumanSendPath } from '@pkg/shared/HumanSend';
+import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
 
 import { StreamUpdateScheduler } from './StreamUpdateScheduler';
 import { OptimisticSendFeedback } from './OptimisticSendFeedback';
@@ -48,6 +49,7 @@ import type {
   PatchMessage, PatchHunk, ProactiveMessage, InlineFileReferenceMessage,
 } from '../models/Message';
 import type { ChatArtifactChangedEvent, ChatArtifactRecord } from '@pkg/shared/chatArtifacts';
+import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 
 export interface PersonaAdapterOptions {
   channelId?:          string;
@@ -59,7 +61,15 @@ export interface PersonaAdapterOptions {
   supportToolNames?:    string[];
 }
 
+type ProducerAwareBackendMessage = BackendMessage & {
+  producer?: ProducerIdentity;
+  superseded?: boolean;
+  supersededBy?: ProducerIdentity | undefined;
+  supersessionMarker?: boolean;
+};
+
 export class PersonaAdapter {
+  private projectorInstance?: BackendMessageProjector;
   private readonly voiceAgentRouting = new VoiceAgentRouting();
   private readonly voiceTranscriptTagger = new VoiceTranscriptTagger();
   private readonly optimisticSendFeedback: OptimisticSendFeedback;
@@ -783,8 +793,13 @@ export class PersonaAdapter {
   private syncMessages(): void {
     this.reconcileOptimisticUserMessages();
     const backend = this.ci.messages.value;
-    const transcript = this.controller.thread.value.messages;
-    const indexById = new Map(transcript.map((message, index) => [message.id, index]));
+    let transcript = this.controller.thread.value.messages;
+    const indexById = new Map<string, number>();
+    const indexByProducer = new Map<string, number>();
+    const indexByProducerAttempt = new Map<string, number>();
+    transcript.forEach((message, index) => indexById.set(message.id, index));
+    this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+    let supersessionSeen = false;
     const liveIds = new Set(backend.filter(message => message?.id).map(message => message.id));
     for (const id of this.seen) if (!liveIds.has(id)) this.seen.delete(id);
     for (const map of [this.lastRawSignature, this.lastMappedHash, this.firstSeenAt, this.firstCompletedAt]) {
@@ -795,8 +810,11 @@ export class PersonaAdapter {
       if (!b?.id) continue;
       if (b.readinessCleared) {
         if (this.controller.messages.value.some(message => message.id === b.id)) {
+          const previousTranscript = transcript;
           this.controller.removeMessage(asMessageId(b.id));
           this.controller.persistThread();
+          transcript = this.controller.thread.value.messages;
+          this.remapTranscriptIndexes(previousTranscript, transcript, indexById, indexByProducer, indexByProducerAttempt);
         }
         this.seen.add(b.id);
         continue;
@@ -805,6 +823,26 @@ export class PersonaAdapter {
       const rawSig = this.rawSignature(b);
       if (this.seen.has(b.id) && this.lastRawSignature.get(b.id) === rawSig) continue;
       this.lastRawSignature.set(b.id, rawSig);
+
+      const producerMessage = b as ProducerAwareBackendMessage;
+      if (producerMessage.superseded !== true && producerMessage.producer &&
+        this.controller.isProducerAttemptSuperseded(producerMessage.producer)) {
+        // A late packet from an attempt retired before this renderer mounted is audit-only.
+        this.seen.add(b.id);
+        continue;
+      }
+      if (producerMessage.superseded === true && producerMessage.producer && producerMessage.supersededBy) {
+        this.controller.supersedeProducerAttempt(producerMessage.producer, producerMessage.supersededBy);
+        supersessionSeen = true;
+        transcript = this.controller.thread.value.messages;
+        this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+        if (producerMessage.supersessionMarker === true) {
+          if (this.controller.isProducerAttemptSuperseded(producerMessage.producer)) {
+            this.seen.add(b.id);
+            continue;
+          }
+        }
+      }
 
       const mapped = this.mapBackendMessage(b);
       if (mapped && mapped.kind !== 'sulla' && mapped.kind !== 'streaming' && b.modelStatus) mapped.by = { agent: this.controller.thread.value.agentId ?? undefined, model: b.modelStatus.model, modelStatus: b.modelStatus };
@@ -817,18 +855,43 @@ export class PersonaAdapter {
       }
       // Also update when the message was restored from the local save: appending
       // it again would create a duplicate card that updates can never reach.
-      const existingIndex = indexById.get(mapped.id);
+      // Producer rows use the stable logical key, even if a restored copy has
+      // an older row id from before a provider retry changed its attempt id.
+      const producerKey = mapped.producer ? this.producerKey(mapped.producer) : undefined;
+      const producerAttemptKey = mapped.producer ? this.producerAttemptKey(mapped.producer) : undefined;
+      const byIdIndex = indexById.get(mapped.id);
+      const byIdMessage = byIdIndex === undefined ? undefined : transcript[byIdIndex];
+      const existingIndex = mapped.producer
+        ? (mapped.superseded === true
+          ? byIdIndex ?? (producerAttemptKey ? indexByProducerAttempt.get(producerAttemptKey) : undefined)
+          : (byIdMessage?.superseded === true ? undefined : byIdIndex) ?? (producerKey ? indexByProducer.get(producerKey) : undefined))
+        : byIdIndex;
       const existing = existingIndex === undefined ? undefined : transcript[existingIndex];
       if (this.seen.has(b.id) || existing) {
         this.seen.add(b.id);
-        this.controller.updateMessage(mapped.id, this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped)) as Partial<Message>, existingIndex);
+        const existingId = existing?.id ?? mapped.id;
+        const update = this.keepResolution(existing, this.keepCreatedAt(b.id, existing, mapped));
+        this.controller.updateMessage(existingId, { ...update, id: existingId } as Partial<Message>, existingIndex);
+        if (existingIndex !== undefined) {
+          transcript = this.controller.thread.value.messages;
+          this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
+          indexById.set(mapped.id, existingIndex);
+        }
       } else {
         this.seen.add(b.id);
-        this.controller.appendMessage(mapped);
-        indexById.set(mapped.id, this.controller.thread.value.messages.length - 1);
+        const previousTranscript = transcript;
+        if (mapped.producer && mapped.superseded !== true) this.controller.appendMessageAtProducerPosition(mapped);
+        else this.controller.appendMessage(mapped);
+        transcript = this.controller.thread.value.messages;
+        this.remapTranscriptIndexes(previousTranscript, transcript, indexById, indexByProducer, indexByProducerAttempt);
+        const index = transcript.findIndex(message => message.id === mapped.id);
+        if (index >= 0) {
+          indexById.set(mapped.id, index);
+        }
       }
     }
     this.applyPendingA2aStatuses();
+    if (supersessionSeen) this.controller.persistThread();
   }
 
   private applyPendingA2aStatuses(): void {
@@ -898,6 +961,7 @@ export class PersonaAdapter {
    * so kind|role|contentLen already makes their signature stable.
    */
   private rawSignature(b: BackendMessage): string {
+    const producerMessage = b as ProducerAwareBackendMessage;
     const contentLen = typeof b.content === 'string' ? b.content.length : -1;
     const completed = (b as any)._completed === true ? 1 : 0;
     const tool = b.toolCard
@@ -920,7 +984,56 @@ export class PersonaAdapter {
     const remoteA2aStopSignature = remoteA2aStop ? JSON.stringify([
       remoteA2aStop.cloudMessageId, remoteA2aStop.maxHops,
     ]) : '';
-    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
+    return `${ b.kind ?? '' }|${ b.role }|${ contentLen }|${ completed }|${ b.terminalRunError === true }|${ b.decisionFollowUpId ?? '' }|${ b.reportingActivity ?? '' }|${ b.chatToolActivity ?? '' }|${ b.agentReporting ?? '' }|${ b.replyDisposition ?? '' }|${ tool }|${ subAgent }|${ wfNode }|${ fileReferences }|${ JSON.stringify(b.modelStatus ?? null) }|${ JSON.stringify(b.replyAttribution ?? null) }|${ b.replyStreamId ?? '' }|${ JSON.stringify(producerMessage.producer ?? null) }|${ producerMessage.superseded === true }|${ JSON.stringify(producerMessage.supersededBy ?? null) }|${ producerMessage.supersessionMarker === true }|${ b.inlineFileReference ? JSON.stringify(b.inlineFileReference) : '' }|${ remoteA2aSignature }|${ remoteA2aStopSignature }`;
+  }
+
+  private producerFields(b: BackendMessage): { producer?: ProducerIdentity; superseded?: boolean; supersededBy?: ProducerIdentity | undefined } {
+    const producerMessage = b as ProducerAwareBackendMessage;
+    if (!producerMessage.producer) return {};
+    return {
+      producer: producerMessage.producer,
+      superseded: producerMessage.superseded === true,
+      supersededBy: producerMessage.superseded === true ? producerMessage.supersededBy : undefined,
+    };
+  }
+
+  private producerKey(producer: ProducerIdentity): string {
+    return JSON.stringify([producer.replyId, producer.segment]);
+  }
+
+  private producerAttemptKey(producer: ProducerIdentity): string {
+    return JSON.stringify([producer.producerKind, producer.runId, producer.replyId, producer.attempt, producer.streamId, producer.segment]);
+  }
+
+  private indexProducerRows(
+    transcript: readonly Message[],
+    indexByProducer: Map<string, number>,
+    indexByProducerAttempt: Map<string, number>,
+  ): void {
+    indexByProducer.clear();
+    indexByProducerAttempt.clear();
+    transcript.forEach((message, index) => {
+      if (!message.producer) return;
+      indexByProducerAttempt.set(this.producerAttemptKey(message.producer), index);
+      if (message.superseded !== true) indexByProducer.set(this.producerKey(message.producer), index);
+    });
+  }
+
+  private remapTranscriptIndexes(
+    previousTranscript: readonly Message[],
+    transcript: readonly Message[],
+    indexById: Map<string, number>,
+    indexByProducer: Map<string, number>,
+    indexByProducerAttempt: Map<string, number>,
+  ): void {
+    const indexByMessageId = new Map(transcript.map((message, index) => [message.id, index]));
+    for (const [id, previousIndex] of indexById) {
+      const messageId = previousTranscript[previousIndex]?.id;
+      const index = messageId === undefined ? undefined : indexByMessageId.get(messageId);
+      if (index === undefined) indexById.delete(id);
+      else indexById.set(id, index);
+    }
+    this.indexProducerRows(transcript, indexByProducer, indexByProducerAttempt);
   }
 
   private syncRunState(running: boolean): void {
@@ -938,7 +1051,24 @@ export class PersonaAdapter {
   }
 
   // ─── Mapping ───────────────────────────────────────────────────────
+  /** Created on first use so prototype-built adapters (no constructor run) still project. */
+  private get backendMessageProjector(): BackendMessageProjector {
+    this.projectorInstance ??= new BackendMessageProjector();
+
+    return this.projectorInstance;
+  }
+
   private mapBackendMessage(b: BackendMessage): Message | null {
+    const projected = this.backendMessageProjector.project(b, {
+      graphRunning: this.ci?.graphRunning?.value ?? false,
+      stableCreatedAt: (backendId, createdAt) => this.stableCreatedAt(backendId, createdAt),
+      userText: (text, identity) => this.voiceTranscriptTagger.userText(text, identity),
+      approvalDecision: approvalId => this.approvalDecision(approvalId),
+      questionStatus: questionId => this.questionStatus(questionId),
+      decisionExpiry: this.decisionExpiry,
+    });
+    if (projected.handled) return projected.message;
+
     const id = asMessageId(b.id);
     const createdAt = this.stableCreatedAt(b.id, b.createdAt);
 
@@ -1318,6 +1448,7 @@ export class PersonaAdapter {
           ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
           ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
           ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
+          ...this.producerFields(b),
           fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
           fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
         } satisfies SullaMessage;
@@ -1329,6 +1460,7 @@ export class PersonaAdapter {
         text:      b.content ?? '',
         startedAt: createdAt,
         ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
+        ...this.producerFields(b),
         decisionFollowUpId: b.decisionFollowUpId,
         agentReporting: b.agentReporting,
       } satisfies StreamingMessage;
@@ -1362,7 +1494,10 @@ export class PersonaAdapter {
       decisionFollowUpId: b.decisionFollowUpId,
       agentReporting: b.agentReporting,
       ...(b.terminalRunError === true ? { terminalRunError: true } : {}),
+      ...(b.replyDisposition === 'interim' || b.replyDisposition === 'final' ? { replyDisposition: b.replyDisposition } : {}),
+      ...(typeof b.replyStreamId === 'string' ? { replyStreamId: b.replyStreamId } : {}),
       ...(b.replyAttribution ? { replyAttribution: b.replyAttribution } : {}),
+      ...this.producerFields(b),
       fileReferencesInferred: fileReferences.length && !b.fileReferences?.length ? true : undefined,
       fileReferences: fileReferences.length ? fileReferences.map((item:any) => ({ id: item.attachmentId ?? newAttachmentId(), name: item.name ?? item.path, size: '', kind: kindFromName(item.name ?? item.path), fileRef: item })) : undefined,
     } satisfies SullaMessage;

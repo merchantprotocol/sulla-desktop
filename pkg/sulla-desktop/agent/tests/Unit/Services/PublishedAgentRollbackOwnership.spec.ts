@@ -19,6 +19,14 @@ vi.mock('../../../services/IntegrationService', () => ({ getIntegrationService: 
 vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
   queryOne: vi.fn(async(sql: string) => sql.includes('initial_export_completed_at') ? { initial_export_completed_at: 'done' } : { id: 'agent-existing', source_kind: 'local', use_case_file_id: null }),
   query: vi.fn(async() => []),
+  getClient: vi.fn(async() => ({
+    query: async(sql: string) => {
+      if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
+      if (sql.includes('pg_advisory_unlock')) return { rows: [{ unlocked: true }] };
+      throw new Error('Unexpected scan-lock query');
+    },
+    release: vi.fn(),
+  })),
   transaction: vi.fn(async(work: (client: any) => Promise<unknown>) => work({ query: async(sql: string) => {
     if (!sql.includes('INSERT INTO agent_definitions')) return { rows: [] };
     f.sqlEntered = true;

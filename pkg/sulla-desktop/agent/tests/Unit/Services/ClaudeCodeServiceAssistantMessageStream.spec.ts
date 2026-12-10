@@ -13,6 +13,8 @@ vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.
 
 import { ClaudeAssistantMessageStream, ClaudeCodeService } from '../../../languagemodels/ClaudeCodeService';
 import { BaseNode } from '../../../nodes/BaseNode';
+import type { CliTranscriptLogger } from '../../../languagemodels/CliTranscriptRecorder';
+import type { ConversationEvent } from '../../../services/SullaLogger';
 import {
   withProviderExecutionTransport,
   type ProviderExecutionTransport,
@@ -56,13 +58,23 @@ class FixtureCliProcess extends EventEmitter {
   unref(): this { return this }
 }
 
+class FixtureTranscriptLogger implements CliTranscriptLogger {
+  readonly records: Array<{ conversationId: string; event: ConversationEvent }> = [];
+
+  log(conversationId: string, event: ConversationEvent): boolean {
+    this.records.push({ conversationId, event });
+    return true;
+  }
+}
+
 async function replayCapturedFixture(
   filename: string,
   callbacks: Record<string, (...args: any[]) => void> = {},
   throughChatStream = false,
-): Promise<{ tokens: string[]; text: string }> {
+): Promise<{ tokens: string[]; text: string; records: FixtureTranscriptLogger['records'] }> {
   const fixture = readFileSync(new URL(`./fixtures/${ filename }`, import.meta.url), 'utf8').trim().split('\n');
   const process = new FixtureCliProcess(fixture);
+  const transcriptLogger = new FixtureTranscriptLogger();
   const configRef = 'synthetic-claude-fixture';
   const transport: ProviderExecutionTransport = {
     runtime: 'container',
@@ -87,7 +99,7 @@ async function replayCapturedFixture(
     spawn: () => process as unknown as ReturnType<ProviderExecutionTransport['spawn']>,
     terminate: () => {},
   };
-  const service = new ClaudeCodeService() as any;
+  const service = new ClaudeCodeService(undefined, undefined, undefined, undefined, undefined, transcriptLogger) as any;
   // The test exercises the real NDJSON parser; session/context/usage persistence are external edges.
   service.getSession = async() => undefined;
   service.buildUserMessageContextPrefix = async() => '';
@@ -104,10 +116,15 @@ async function replayCapturedFixture(
       callbacks.onToken?.(token);
     },
   };
+  const state = { metadata: {
+    agentId: 'fixture-agent', threadId: 'synthetic-thread', conversationId: 'synthetic-thread',
+    modelDecisionTask: { jobId: 'fixture-job', taskIndex: 4 },
+  } };
   const response = await withProviderExecutionTransport(transport, () => throughChatStream
-    ? service.chatStream(messages, streamCallbacks as any, { conversationId: 'synthetic-thread' })
-    : service.runClaude(messages, streamCallbacks, { conversationId: 'synthetic-thread' }));
-  return { tokens, text: 'content' in response ? response.content : response.text };
+    ? service.chatStream(messages, streamCallbacks as any, { conversationId: 'synthetic-thread', state })
+    : service.runClaude(messages, streamCallbacks, { conversationId: 'synthetic-thread', state }));
+  await Promise.resolve();
+  return { tokens, text: 'content' in response ? response.content : response.text, records: transcriptLogger.records };
 }
 
 function savedAssistantHistory(text: string): string[] {
@@ -174,6 +191,37 @@ describe('ClaudeCodeService assistant message stream reconciliation', () => {
 
     expect(tokens.join('')).toBe('Checking the repo now.');
     expect(text).toBe('Checking the repo now.');
+  });
+
+  it('records a Claude stream-json fixture turn in order without storing token deltas', async() => {
+    // risk: worker audit logs lose Claude reasoning, tool arguments/results, or the exact prompt sent to the CLI.
+    const { text, records } = await replayCapturedFixture('ClaudeCliTranscript-tool-turn.ndjson');
+    const transcript = records.map(record => record.event).filter(event => event.type === 'cli_event') as any[];
+    const assistantToolCall = transcript.find(event => event.direction === 'stdout' && event.event.type === 'assistant');
+    const toolResult = transcript.find(event => event.direction === 'stdout' && event.event.type === 'user' && event.event.message?.content?.[0]?.type === 'tool_result');
+    const prompt = transcript.find(event => event.direction === 'prompt');
+
+    expect(text).toBe('All set.');
+    expect(transcript.map(event => event.direction)).toEqual([
+      'prompt', 'stdout', 'stdout', 'stdout', 'stdout', 'stdout', 'stdout', 'exit',
+    ]);
+    expect(prompt).toMatchObject({
+      provider: 'claude-code', job_id: 'fixture-job', task_index: 4, agent_id: 'fixture-agent',
+      event: {
+        type: 'prompt', prompt: 'User: hi',
+        stdin: '{"type":"user","message":{"role":"user","content":"User: hi"}}\n',
+        system_prompt: 'Synthetic stream-json test.',
+      },
+    });
+    expect(assistantToolCall.event.message.content).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'thinking', thinking: 'Inspecting the fixture.' }),
+      expect.objectContaining({ type: 'tool_use', id: 'tool-read-1', input: { file_path: '/repo/README.md' } }),
+    ]));
+    expect(toolResult.event.message.content[0]).toMatchObject({ tool_use_id: 'tool-read-1', content: 'fixture file contents' });
+    expect(transcript.find(event => event.direction === 'stdout' && event.event.type === 'result')?.event.result).toBe('All set.');
+    expect(transcript.some(event => event.event.event?.type === 'content_block_delta')).toBe(false);
+    expect(transcript.map(event => event.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(transcript[1].cli_session_id).toBe('claude-fixture-session');
   });
 
   it('keeps a whitespace-only block before a later text snapshot without re-emitting the snapshot', async() => {

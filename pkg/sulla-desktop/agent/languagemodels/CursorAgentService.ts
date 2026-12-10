@@ -29,6 +29,7 @@ export function parseCursorEvent(event: any): CliAgentEventResult {
     // model_call_id contain new text. Pre-tool and final flushes repeat it.
     const isNewDelta = typeof event.timestamp_ms === 'number' && !event.model_call_id;
     return {
+      modelRequestStarted: true,
       text:     isNewDelta && text ? text : undefined,
       sessionId,
       activity: tool ? `Using ${ tool.name ?? 'tool' }` : undefined,
@@ -42,6 +43,7 @@ export function parseCursorEvent(event: any): CliAgentEventResult {
     const ended = ['failed', 'error', 'cancelled'].find(status => event.subtype === status || event.status === status) as 'failed' | 'error' | 'cancelled' | undefined;
     const completed = event.subtype === 'completed' || event.status === 'completed' || result !== '';
     return {
+      modelRequestStarted: true,
       sessionId,
       activity:  `Using ${ kind }`,
       toolState: {
@@ -66,6 +68,7 @@ export function parseCursorEvent(event: any): CliAgentEventResult {
     return {
       sessionId,
       terminal: true,
+      modelRequestStarted: !failed,
       usage:    {
         ...(event.usage ?? {}),
         duration_ms: event.duration_ms,

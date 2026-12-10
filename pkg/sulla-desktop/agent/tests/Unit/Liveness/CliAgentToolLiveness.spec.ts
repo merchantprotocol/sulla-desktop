@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The CLI child and its remote kill helper; nothing reaches a real VM.
 const children = vi.hoisted(() => ({ list: [] as any[] }));
+const workerPrompt = vi.hoisted(() => ({ acknowledge: vi.fn(async() => {}) }));
 vi.mock('child_process', async(importOriginal) => {
   const actual = await importOriginal<typeof import('child_process')>();
   const { EventEmitter: Emitter } = await import('node:events');
@@ -29,11 +30,11 @@ vi.mock('child_process', async(importOriginal) => {
 });
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false }, safeStorage: {} }));
 vi.mock('../../../languagemodels/providerSessionStore', () => ({ providerSessionStore: { get: vi.fn(), set: vi.fn(), delete: vi.fn() } }));
-vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => prompt }));
+vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => ({ prompt, acknowledge: workerPrompt.acknowledge }) }));
 
 import { createCursorAgentService } from '../../../languagemodels/CursorAgentService';
 
-beforeEach(() => { children.list.length = 0; vi.useFakeTimers(); vi.setSystemTime(new Date('2026-11-24T12:00:00Z')) });
+beforeEach(() => { children.list.length = 0; workerPrompt.acknowledge.mockClear(); vi.useFakeTimers(); vi.setSystemTime(new Date('2026-11-24T12:00:00Z')) });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() });
 
 async function launch() {
@@ -48,6 +49,23 @@ async function launch() {
 const shell = (subtype: string) => ({ type: 'tool_call', subtype, call_id: 'call-1', tool_call: { shellToolCall: { args: { command: 'npm test' } } } });
 
 describe('CLI agent tool liveness', () => {
+  it('acknowledges queued manager messages only after a provider model-step event', async() => {
+    // risk: false delivery — starting the local CLI or initializing its session does not prove it received the prompt in a model call.
+    const { proc, emit, run } = await launch();
+    expect(workerPrompt.acknowledge).not.toHaveBeenCalled();
+    proc.emit('spawn');
+    emit({ type: 'system', subtype: 'init' });
+    expect(workerPrompt.acknowledge).not.toHaveBeenCalled();
+
+    emit({ type: 'assistant', timestamp_ms: 1, message: { content: [{ type: 'text', text: 'working' }] } });
+    expect(workerPrompt.acknowledge).toHaveBeenCalledOnce();
+
+    emit({ type: 'result', result: 'done' });
+    proc.emit('exit', 0, null);
+    proc.emit('close', 0, null);
+    await run;
+  });
+
   it('treats a failed tool call as finished, so a run that then goes silent is stopped as stalled', async() => {
     // risk: a failed or cancelled tool stays "running" and a dead CLI is kept alive for two hours
     const { proc, emit } = await launch();

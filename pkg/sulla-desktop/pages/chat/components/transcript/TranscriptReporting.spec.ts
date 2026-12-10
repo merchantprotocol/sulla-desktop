@@ -51,29 +51,25 @@ function visible(question: ToolQuestionMessage, decision: DecisionRecord, level:
 }
 
 describe('TranscriptReporting decision visibility', () => {
-  it('keeps an open question held by a parent agent in Detailed only', () => {
-    // risk: transcript leakage — agent-only questions must not appear in Brief or Standard.
+  it('shows an open question notified to a parent agent at every reporting level', () => {
+    // risk: human answerability — a parent notification must not hide the answerable card from the human.
     const question = message();
     const decision = record();
 
-    expect(visible(question, decision, 'fatal')).toBe(false);
-    expect(visible(question, decision, 'info')).toBe(false);
-    expect(visible(question, decision, 'debug')).toBe(true);
+    for (const level of ['fatal', 'info', 'debug'] as const) expect(visible(question, decision, level)).toBe(true);
   });
 
-  it('keeps an agent answer inside the Detailed question card only', () => {
-    // risk: transcript leakage — a parent-agent answer must not surface in human-facing views.
+  it('keeps an ancestor answer visible in the human-facing question card', () => {
+    // risk: answerability — a human can inspect an ancestor answer and decide whether more action is needed.
     const answer = { question: 'Which implementation?', selected: ['A'] };
     const question = message({ status: 'answered', answers: [answer] });
     const decision = record({ status: 'answered', attention: 'answered', answeredBy: { kind: 'agent', agentId: 'coding-manager' }, answers: [answer] });
 
-    expect(visible(question, decision, 'fatal')).toBe(false);
-    expect(visible(question, decision, 'info')).toBe(false);
-    expect(visible(question, decision, 'debug')).toBe(true);
+    for (const level of ['fatal', 'info', 'debug'] as const) expect(visible(question, decision, level)).toBe(true);
   });
 
-  it('preserves human-routed questions while continuing to hide a parent-held question', () => {
-    // risk: consent visibility — human decisions stay visible without exposing agent-only requests.
+  it('preserves questions at every level regardless of the current route target', () => {
+    // risk: human answerability — a route target must never remove the decision from the human transcript.
     const direct = record({ id: 'human-question', route: {
       authority: 'human',
       chain: [{ threadId: 'root-thread', channel: 'sulla-desktop', agentId: 'human', kind: 'human' }],
@@ -97,12 +93,12 @@ describe('TranscriptReporting decision visibility', () => {
       expect(visible(directMessage, direct, level)).toBe(true);
       expect(visible(directMessage, directAnswered, level)).toBe(true);
     }
-    expect(visible(agentMessage, agent, 'fatal')).toBe(false);
-    expect(visible(agentMessage, agent, 'info')).toBe(false);
+    expect(visible(agentMessage, agent, 'fatal')).toBe(true);
+    expect(visible(agentMessage, agent, 'info')).toBe(true);
   });
 
-  it('makes a passed-up question visible at every level after hiding it while agent-held', () => {
-    // risk: escalation — passing a question to the human must restore it to every view.
+  it('keeps a question visible before and after it is passed up the ancestor chain', () => {
+    // risk: answerability — pass routing is informational and must not toggle human visibility.
     const agentHeld = record();
     const passedUp = record({ route: {
       ...agentRoute,
@@ -118,8 +114,7 @@ describe('TranscriptReporting decision visibility', () => {
     });
     const question = message();
 
-    expect(visible(question, agentHeld, 'fatal')).toBe(false);
-    expect(visible(question, agentHeld, 'info')).toBe(false);
+    for (const level of ['fatal', 'info', 'debug'] as const) expect(visible(question, agentHeld, level)).toBe(true);
     for (const level of ['fatal', 'info', 'debug'] as const) {
       expect(visible(question, passedUp, level)).toBe(true);
       expect(visible(question, humanAnswered, level)).toBe(true);

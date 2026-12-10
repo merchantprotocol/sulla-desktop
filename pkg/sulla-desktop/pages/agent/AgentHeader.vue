@@ -433,6 +433,7 @@ import { windowTabStripKey } from '@pkg/composables/WindowTabStripState';
 import { useBrowserTabs, type BrowserTabMode } from '@pkg/composables/useBrowserTabs';
 import type { ThreadActivityState } from '@pkg/pages/chat/messages/threadActivity';
 import { TAB_GROUP_COLOR_SWATCHES } from '@pkg/shared/TabGroupColor';
+import type { ChatTabBrowserActivityState } from '@pkg/shared/ChatTabActivity';
 import type { TabAttentionRow, TabGroupMenuOption, TabGroupPopoverChange, TabGroupPopoverRequest } from '@pkg/shared/TabStripPopup';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
@@ -664,6 +665,14 @@ function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
     const position = popupAnchor.locate(anchor, getScrollEl() ?? undefined);
 
     if (!current || !position) return undefined;
+    const bounds = anchor.getBoundingClientRect();
+    const scrollBounds = getScrollEl()?.getBoundingClientRect();
+    const left = Math.max(bounds.left, scrollBounds?.left ?? 0, 0);
+    const top = Math.max(bounds.top, scrollBounds?.top ?? 0, 0);
+    const right = Math.min(bounds.right, scrollBounds?.right ?? window.innerWidth, window.innerWidth);
+    const bottom = Math.min(bounds.bottom, scrollBounds?.bottom ?? window.innerHeight, window.innerHeight);
+
+    if (right <= left || bottom <= top) return undefined;
     const state = groupDotState(current) ?? 'idle';
     const status = state === 'idle' && current.loading ? 'Loading' : ACTIVITY_LABEL[state];
     const detail = current.statusLine === status ? '' : current.statusLine;
@@ -671,6 +680,7 @@ function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
     return {
       ...position,
       id:     crypto.randomUUID(),
+      tabRect: { x: left, y: top, width: right - left, height: bottom - top },
       title:  current.label,
       status: current.preview ? `Preview · ${ status }` : status,
       detail,
@@ -995,6 +1005,7 @@ interface HeaderTab {
   loading?:   boolean;
   /** Chat tabs only: what the thread is doing, for the tab's activity dot. */
   activity?:  ThreadActivityState;
+  browserActivity?: ChatTabBrowserActivityState;
   statusLine: string;
   native?:    boolean;
   favicon?:   string;
@@ -1077,6 +1088,9 @@ function toggleGroup(id: TabGroupId): void {
 }
 
 function groupDotState(tab: HeaderTab): ThreadActivityState | undefined {
+  if (tab.browserActivity === 'needs_you') return 'you';
+  if (tab.browserActivity === 'error') return 'stalled';
+  if (tab.browserActivity === 'working') return 'working';
   if (tab.activity && tab.activity !== 'idle') return tab.activity;
   if (tab.working) return 'working';
   return undefined;
@@ -1137,7 +1151,7 @@ const allTabsById = computed(() => {
     const id = `browser-${ bt.id }`;
     const isPill = pillModes.has(bt.mode);
     const pinned = isTabPinned(id);
-    const { working, snapshot } = bt.mode === 'chat' ? windowTabStrip.readActivity(bt.id) : { working: false, snapshot: undefined };
+    const { working, snapshot, browserActivity } = bt.mode === 'chat' ? windowTabStrip.readActivity(bt.id) : { working: false, snapshot: undefined, browserActivity: undefined };
     const activity = snapshot?.state ?? (working ? 'working' : undefined);
     const statusLine = bt.mode === 'chat' ? snapshot?.detail ?? '' : bt.url === 'about:blank' ? bt.mode : bt.url;
 
@@ -1158,6 +1172,7 @@ const allTabsById = computed(() => {
       working,
       loading: bt.loading,
       activity,
+      browserActivity,
       statusLine,
     });
   }

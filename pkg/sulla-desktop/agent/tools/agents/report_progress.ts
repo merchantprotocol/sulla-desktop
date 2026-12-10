@@ -7,10 +7,13 @@ import { AgentJobMessagingModel } from '../../database/models/AgentJobMessagingM
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import { BaseTool, ToolResponse } from '../base';
 import { ReviewItemClosureValidator } from '../../app/Services/ReviewItemClosureValidator';
+import { ReportProgressParentNotifier } from '../../services/ReportProgressParentNotifier';
 
 export class ReportProgressWorker extends BaseTool {
   name = '';
   description = '';
+
+  constructor(private readonly parentNotifier = new ReportProgressParentNotifier()) { super() }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     // Hidden workers and tab children alike: the thread's job task is the
@@ -55,17 +58,9 @@ export class ReportProgressWorker extends BaseTool {
       return { successBoolean: false, responseString: 'No running delegated job task is bound to this thread.', errorCode: 'task_inactive' };
     }
 
-    try {
-      await agentJobProvider.blockerDecisions.publish(result, threadId, String((this.state as any)?.metadata?.wsChannel ?? 'sulla-desktop'));
-    } catch {
-      agentJobProvider.states.notifyPresentationChange();
-      return {
-        successBoolean: false,
-        responseString: 'Check-in recorded, but its blocker decision could not be published. Retry report_progress.',
-        errorCode: 'decision_publish_failed',
-      };
-    }
-
+    const parentAlert = await this.parentNotifier.notify(result);
+    // Check-ins and blockers are durable fleet telemetry. They do not create
+    // acknowledge-only decisions or human-facing cards.
     agentJobProvider.states.notifyPresentationChange();
 
     return {
@@ -75,6 +70,7 @@ export class ReportProgressWorker extends BaseTool {
         jobId: result.target.jobId,
         taskIndex: result.target.taskIndex,
         checkin: result.checkin,
+        parentAlert,
       }, null, 2),
     };
   }

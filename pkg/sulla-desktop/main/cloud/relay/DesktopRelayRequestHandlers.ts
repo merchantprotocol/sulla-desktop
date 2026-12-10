@@ -289,6 +289,7 @@ export class DesktopRelayRequestHandlers {
             inputSource: voiceRoute ? 'voice' : 'keyboard',
             conversationId,
             ...selection,
+            inputProducerId: this.scribe.inputProducerId(conversationId, id),
             ...(turn.images.length ? { attachments: turn.images } : {}),
           },
         },

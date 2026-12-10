@@ -4,48 +4,73 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { WebsiteLoginMetadata } from '../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.js';
+import { HumanWebsiteLoginPolicy } from '../../../../../services/sulla-vault/src/localAuthority/HumanWebsiteLoginPolicy.js';
 import { AgentCredentialAccess } from '../../services/vaultAccessPolicy';
 
 import type { IntegrationService } from '../../services/IntegrationService';
+import type { ToolExecutionContext } from '../executionContext';
 
 type WebsiteAccountService = Pick<IntegrationService, 'getFormValues'>;
 
-/**
- * Which website logins an agent may know about. Website logins carry an agent allow-list; an agent
- * outside it must not learn the login exists (no label, no id, no default marker). This is the same
- * check vault/list and vault/autofill use, shared by the account tools that list or pick logins.
- * Other integrations are returned unchanged.
- */
+/** Keeps website login handles intact; the Vault item AI-access level is evaluated by the Vault. */
 export class WebsiteAccountVisibility {
   constructor(
     private readonly credentialAccess: AgentCredentialAccess = new AgentCredentialAccess(),
     private readonly websiteLoginMetadata: WebsiteLoginMetadata = new WebsiteLoginMetadata(),
+    private readonly humanWebsiteLoginPolicy: HumanWebsiteLoginPolicy = new HumanWebsiteLoginPolicy(),
   ) {}
 
-  async visibleAccounts<T extends { account_id: string }>(
-    service: WebsiteAccountService, accountType: string, accounts: T[], agentId: string,
+  /** Website accounts appear only at the level granted by their own Vault item policy. */
+  async visibleAccounts<T extends { account_id: string; humanItem?: boolean }>(
+    service: WebsiteAccountService, accountType: string, accounts: T[], agentId: string, _agentContext?: ToolExecutionContext,
   ): Promise<T[]> {
     if (accountType !== 'website') return accounts;
     const visible: T[] = [];
     for (const account of accounts) {
-      const values = await this.accessValues(service, account.account_id);
-      const agents = this.websiteLoginMetadata.agentAllowListFrom(values.agents);
-      const level = this.credentialAccess.levelFor({ storedLevel: agents === null ? 'none' : values.llm_access, agentId, agents });
+      const values: Record<string, string> = {};
+      for (const value of await service.getFormValues('website', account.account_id)) values[value.property] = value.value;
+      if (account.humanItem === true) {
+        const level = this.humanWebsiteLoginPolicy.levelForListing(values['agent_policy'], agentId);
+        if (level === 'autofill' || level === 'full') visible.push(account);
+        continue;
+      }
+
+      const level = this.credentialAccess.levelFor({
+        storedLevel: values['llm_access'],
+        agentId,
+      });
       if (level !== 'none') visible.push(account);
     }
     return visible;
   }
 
-  /** A login every agent may use (no allow-list, or an empty one): the only kind an agent may make the default. */
-  async sharedWithEveryAgent(service: WebsiteAccountService, accountId: string): Promise<boolean> {
-    const agents = this.websiteLoginMetadata.agentAllowListFrom((await this.accessValues(service, accountId)).agents);
+  async sharedWithEveryAgent(service: WebsiteAccountService, accountId: string, agentContext?: ToolExecutionContext): Promise<boolean> {
+    const values: Record<string, string> = {};
+    for (const value of await service.getFormValues('website', accountId, { agentContext })) values[value.property] = value.value;
+    const agents = this.websiteLoginMetadata.agentAllowListFrom(values['agents']);
     return agents === undefined || (Array.isArray(agents) && agents.length === 0);
   }
 
-  /** Strict: only strict website reads carry the agents allow-list; a read failure throws (fails closed). */
-  private async accessValues(service: WebsiteAccountService, accountId: string): Promise<Record<string, string>> {
-    const values: Record<string, string> = {};
-    for (const value of await service.getFormValues('website', accountId, { strict: true })) values[value.property] = value.value;
-    return values;
+  isHumanWebsiteLogin(accountType: string, account: { humanItem?: boolean }): boolean {
+    return accountType === 'website' && account.humanItem === true;
   }
+
+  humanAccountId(account: { account_id: string }): string | undefined {
+    return this.websiteLoginMetadata.isHumanItemAccountId(account.account_id) ? account.account_id : undefined;
+  }
+
+  async humanAccountSummary(
+    service: WebsiteAccountService, account: { account_id: string }, agentContext?: ToolExecutionContext,
+  ): Promise<string> {
+    const values = await service.getFormValues('website', account.account_id, { agentContext });
+    const websiteUrl = values.find(value => value.property === 'website_url')?.value;
+    const origin = this.websiteLoginMetadata.originFrom(websiteUrl);
+    const value = (property: string) => values.find(entry => entry.property === property)?.value;
+    const fullAccess = this.humanWebsiteLoginPolicy.levelForListing(value('agent_policy'), '') === 'full';
+    const name = value('account_label');
+    const site = fullAccess ? websiteUrl : origin;
+    const id = this.humanAccountId(account);
+    return `${ name ?? account.account_id }${ site ? `: ${ site }` : '' }${ id ? ` (account_id: "${ id }")` : '' }`;
+  }
+
 }

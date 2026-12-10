@@ -21,20 +21,21 @@ function prompt(resolve: OrgContactPrompt['resolve']): OrgContactPrompt {
   return { orgId: 'org-1', senderUserId: 'sender-id', senderName: 'Dana', messages: [heldMessage()], shown: vi.fn(async () => {}), resolve };
 }
 
-function decisions(result: Promise<{ status: string; answers: { selected: string[] }[] }>): ContactDecisionStore {
+function decisions(result: Promise<{ status: string; answers: { selected: string[] }[]; answeredBy?: { kind: 'human' | 'agent' } }>): ContactDecisionStore {
   return { request: vi.fn(async () => ({ record: { id: 'decision-1' }, result })) };
 }
 
 describe('OrgContactRequestDecisionPrompter', () => {
-  it('marks first-contact consent as human-only in the durable decision record', async () => {
-    // risk: consent — a delegated parent must never grant an organization contact request on the human's behalf.
-    const request = vi.fn(async () => ({ record: { id: 'decision-consent' }, result: new Promise<{ status: string; answers: { selected: string[] }[] }>(() => {}) }));
+  it('does not mark a first-contact question human-only', async () => {
+    // risk: decision authority — an ancestor must be able to answer the same question as the human.
+    const request = vi.fn(async () => ({ record: { id: 'decision-consent' }, result: new Promise<{ status: string; answers: { selected: string[] }[]; answeredBy?: { kind: 'human' | 'agent' } }>(() => {}) }));
     const decisionStore = { request } as unknown as ContactDecisionStore;
     const service = new OrgContactRequestDecisionPrompter(decisionStore);
 
     await service.request(prompt(vi.fn(async () => [])));
 
-    expect(request).toHaveBeenCalledWith(expect.objectContaining({ payload: { decisionAuthority: 'human' } }), expect.any(Number));
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.calls[0][0]).not.toHaveProperty('payload.decisionAuthority', 'human');
   });
 
   it('keeps the saved decision open and the request held while the human has not answered', async () => {
@@ -59,5 +60,30 @@ describe('OrgContactRequestDecisionPrompter', () => {
     await service.request(prompt(resolve));
     await new Promise(resolveTick => setTimeout(resolveTick, 0));
     expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it('releases the held contact request for an explicit ancestor answer', async() => {
+    // risk: decision authority — a persisted ancestor answer must be honored without impersonating a human actor.
+    const resolve = vi.fn(async() => []);
+    const decisionStore = decisions(Promise.resolve({ status: 'answered', answers: [{ selected: ['Allow always'] }], answeredBy: { kind: 'agent' } }));
+    const held = prompt(resolve);
+    const service = new OrgContactRequestDecisionPrompter(decisionStore);
+
+    await service.request(held);
+    await new Promise(resolveTick => setTimeout(resolveTick, 0));
+    expect(held.shown).toHaveBeenCalledOnce();
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('allow_always');
+  });
+
+  it('releases the held messages after a human answer', async() => {
+    // risk: external communication — the human's exact selected consent choice is the only value sent to the release callback.
+    const resolve = vi.fn(async() => []);
+    const decisionStore = decisions(Promise.resolve({ status: 'answered', answers: [{ selected: ['Just this once'] }], answeredBy: { kind: 'human' } }));
+    const held = prompt(resolve);
+    const service = new OrgContactRequestDecisionPrompter(decisionStore);
+
+    await service.request(held);
+    await new Promise(resolveTick => setTimeout(resolveTick, 0));
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('just_this_once');
   });
 });
