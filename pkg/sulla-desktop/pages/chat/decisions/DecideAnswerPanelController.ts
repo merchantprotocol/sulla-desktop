@@ -191,6 +191,7 @@ export class DecideAnswerPanelController {
 
   /** Explains why the guard refuses an action so a click is never silently dropped. */
   private rejectionFor(record: DecisionRecord, action: DecisionResponse['action']): string | null {
+    if (DecisionActionability.isAskerEndedExpiry(record)) return 'This request expired because the agent that asked it has ended.';
     if (!this.isActionAllowed(record, action)) {
       if (action === 'deferred' && this.isExpired(record)) return 'This request expired, so it can no longer be deferred.';
       if (action === 'deferred' && this.canAnswer(record)) return 'This request can no longer be deferred.';
