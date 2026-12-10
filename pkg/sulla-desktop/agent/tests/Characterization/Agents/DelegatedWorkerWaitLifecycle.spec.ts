@@ -10,6 +10,7 @@ import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import { AgentWaitRequest } from '../../../services/AgentWaitRequest';
 import { StopPrincipal } from '../../../app/ValueObjects/StopPrincipal';
+import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
@@ -62,6 +63,8 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
     const graph = { execute: vi.fn(async() => {
       calls++;
       await execute(state, threadId, calls);
+      // A scripted graph response must advance output accounting before marking the cycle complete.
+      new TurnOutputCounter(state.metadata).record();
       state.metadata.cycleComplete = true;
       return state;
     }) };
