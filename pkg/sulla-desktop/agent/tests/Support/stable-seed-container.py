@@ -91,7 +91,8 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(125)
     os.chmod(tmp, 0o755)
     credentials = dict(user=uid, group=gid, extra_groups=[]) if os.geteuid() == 0 else {}
-    code = subprocess.run(cmd, env={'PATH': '/usr/bin:/bin'}, **credentials).returncode
+    with (root / 'helper-stderr').open('wb') as stderr:
+        code = subprocess.run(cmd, env={'PATH': '/usr/bin:/bin'}, stderr=stderr, **credentials).returncode
     if stage and not code:
         shutil.copytree(paths['stage'], stage, dirs_exist_ok=True)
     sys.exit(code)
