@@ -13,11 +13,24 @@
  * `sulla memory/*` tools (see the tooling section).
  */
 import type { PromptBuildContext, PromptSection } from '../SystemPromptBuilder';
+import { VM_EXEC_ROUTE } from '../vmExecutionRoute';
+
+const WORKSPACE_GUIDANCE = `### Working location and keepers
+
+Do everyday work in your own container by default; shell work through \`exec\` runs there. Keep checkouts, scratch, downloads, caches, and build output in your working directory or \`/tmp\` inside that container.
+
+The Sulla VM is available through \`${ VM_EXEC_ROUTE }\` (input: {command,cwd?,timeoutSec?}); the Mac is available through \`sulla meta/exechost\` under the existing host-access setting. Use either only when the task truly needs that location, such as when the human asks you to work there.
+
+Push code worth keeping to GitHub. Save plans, reports, decisions, and notes worth keeping to Sulla Files.`;
 
 export function buildWorkspaceSection(ctx: PromptBuildContext): PromptSection | null {
   if (ctx.mode === 'local') {
     const content = `## Environment
-You run inside the isolated Sulla VM on the Sulla runtime. Commands via \`exec\` execute in this sandbox. Use \`sulla meta/exechost\` only when the host machine itself is required.`;
+You run inside your own agent container. Shell commands via \`exec\` execute in this container.
+
+${ WORKSPACE_GUIDANCE }
+
+Use \`sulla meta/exechost\` when the task truly needs the Mac host.`;
 
     return {
       id:             'workspace',
@@ -29,19 +42,17 @@ You run inside the isolated Sulla VM on the Sulla runtime. Commands via \`exec\`
 
   const content = `## Environment
 
-You run inside the isolated Sulla VM on the Sulla runtime (Sulla's own macOS virtual machine). All commands via the \`exec\` tool execute inside this sandbox, and destructive work inside the VM is safe.
+You run inside your own agent container. All shell commands via the \`exec\` tool execute inside this container.
 
-### Host Machine Access (exechost tool) — LAST RESORT ONLY
+${ WORKSPACE_GUIDANCE }
 
-**Default to the VM.** Everyday shell work, file search/read/write, package installs, git, builds, tests, and sulla CLI calls stay inside the Sulla VM via the regular \`exec\` tool. Keep work inside the VM to protect the human's machine.
+### Mac host access (exechost tool)
 
-Use \`sulla meta/exechost\` **only** when the host MUST be used, for example:
+Use \`sulla meta/exechost\` when the task truly needs the Mac host, for example:
 - Host-only binaries or paths the VM cannot see (macOS app bundles under \`/Applications\`, GUI apps)
-- Host-only daemons that are not available inside the Sulla VM
+- Host-only daemons that are not available in the Sulla VM
 - User-installed host tools that are not in the VM and cannot be installed there
 - An explicit user request to run something on the host machine
-
-Do **not** use \`exechost\` for routine searching, editing, compiling, testing, or exploratory commands.
 
 When host access is enabled (Preferences → Application → Administrative Access → "Allow access to the host machine"):
 - \`exechost\` runs **silently** — no Terminal window opens, and output comes back inline.
@@ -49,12 +60,9 @@ When host access is enabled (Preferences → Application → Administrative Acce
 - If host access is disabled, \`exechost\` returns a clear error telling the user how to enable it.
 - **Never use \`applescript_execute\` with \`target_app: "Terminal"\`** for host commands — it pops Terminal windows.
 
-### Disk
+### Sulla Files
 
-- \`/mnt/worktrees\` holds code (\`/mnt/worktrees/<repo>-<branch>\`) and kept scratch (\`/mnt/worktrees/_scratch/<job id>/\`).
-- \`/mnt/sulla-files\` is your Human's Sulla Files. \`/mnt/data\` is the VM's data disk.
-- \`/tmp\` is on disk and fine for throwaway files.
-- The VM's root filesystem and home directory don't survive a restart; never leave work there.`;
+\`/mnt/sulla-files\` is your Human's managed Files surface.`;
 
   return {
     id:             'workspace',

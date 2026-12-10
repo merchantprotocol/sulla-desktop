@@ -45,7 +45,7 @@ scope: [sulla-agents]
 - `contract` names and optionally defines the JSON Schema the child must return. Without a schema, the child calls `sulla agents/return_result '{"status":"completed","summary":"<summary>","output":{}}'`. With a custom schema, it calls `return_result` with `result` matching that schema exactly. A valid custom-schema return completes the task; use the default contract when the child must report `blocked` or `failed` as task status.
 - `runLocation` may override one run with `vm` or `container`; it does not change the agent definition.
 - `model` and `provider` are per-run overrides and fail rather than silently falling back when they cannot be resolved.
-- `workspacePath` lets a container job seed its isolated workspace from an existing worktree under `/mnt/worktrees`; shared Git metadata is not mounted.
+- `workspacePath` seeds a job from an existing checkout path; shared Git metadata is not mounted.
 - `followUpOf: {jobId, taskIndex}` links replacement/continuation work to the exact original result for live card status. For already-created work, use `sulla agents/link_result` with the follow-up jobId/taskIndex and followUpOf; optional decisionIds must be real question/approval IDs, not project ledger numbers. This records presentation links only and never changes execution or settles a decision.
 - `projectTaskId` is only a legacy correlation id. It does not claim project work.
 

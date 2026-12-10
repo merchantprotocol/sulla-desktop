@@ -10,6 +10,7 @@ import { requiresApproval as requiresToolApproval, type ToolSideEffect } from '.
 import { toolSessionOrigin } from '../services/ToolSessionOrigin';
 import { toolDecisionPort } from './toolDecisionPort';
 import { DecisionAnswererLabel } from '../services/DecisionAnswererLabel';
+import { MissingCheckoutExplainer } from './github/MissingCheckoutExplainer';
 
 import type { ChatToolActivity } from './ChatToolReporting';
 import type { ToolExecutionContext } from './executionContext';
@@ -36,6 +37,7 @@ interface ChatToolReportingState {
 
 export abstract class BaseTool<TState extends ChatToolReportingState = any> {
   private readonly answererLabels = new DecisionAnswererLabel();
+  private readonly missingCheckoutExplainer = new MissingCheckoutExplainer();
   abstract name: string;
   abstract description: string;
   schemaDef: InputSchemaDef = {};
@@ -290,8 +292,20 @@ export abstract class BaseTool<TState extends ChatToolReportingState = any> {
         if (answerer) decisionAttribution = `Approved by ${ answerer }.`;
       }
       if (signal?.aborted) throw new Error('Action cancelled; nothing was executed.');
+
+      const absolutePath = typeof validated.absolutePath === 'string' ? validated.absolutePath.trim() : '';
+      const isGitTool = this.name.startsWith('git_');
+      if (isGitTool && this.name !== 'git_clone' && absolutePath) {
+        const explanation = await this.missingCheckoutExplainer.explainIfMissing(absolutePath);
+        if (explanation) return { toolName: this.name, success: false, error: explanation };
+      }
+
       const response = await toolSessionOrigin.withinTool(() => this._validatedCall(validated));
       const { successBoolean, responseString, ...extra } = response as any;
+      if (isGitTool && this.name === 'git_clone' && successBoolean === false && absolutePath) {
+        const explanation = await this.missingCheckoutExplainer.explainIfMissing(absolutePath, false);
+        if (explanation) return { toolName: this.name, success: false, error: explanation };
+      }
       return {
         toolName: this.name,
         success:  successBoolean,
