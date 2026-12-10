@@ -105,7 +105,7 @@ export class SilentTurnLedger {
       .slice(-SilentTurnLedger.MAX_DELIVERED_INPUT_IDS);
   }
 
-  alreadyAnswered(metadata: Record<string, any>, input: TurnInputIdentity): boolean {
+  alreadyAnswered(metadata: Record<string, any>, input: TurnInputIdentity, messageCount: number): boolean {
     const previous = metadata[SilentTurnLedger.METADATA_KEY] as SilentTurnDispositionRecord | undefined;
     const delivered = new Set(
       Array.isArray(metadata[SilentTurnLedger.DELIVERED_INPUT_IDS_KEY])
@@ -113,7 +113,12 @@ export class SilentTurnLedger {
         : [],
     );
     const allStableIdsDelivered = input.stableInputIds.every(id => delivered.has(id));
-    const fallbackDelivered = !input.hasFingerprint || previous?.fingerprint === input.fingerprint;
+    // Anonymous fingerprints match only the same transcript snapshot; pure
+    // stable-ID matches stay independent of message count.
+    const fallbackDelivered = !input.hasFingerprint || (
+      previous?.fingerprint === input.fingerprint
+      && previous?.messageCount === messageCount
+    );
     return allStableIdsDelivered && fallbackDelivered;
   }
 

@@ -30,7 +30,7 @@ export interface ChatRunLoopTicket {
 
 export interface ChatRunStartDecision {
   shouldStart: boolean;
-  reason?: 'unchanged-input' | 'already-delivered' | 'retry-backoff' | 'guard-stopped';
+  reason?: 'unchanged-input' | 'already-delivered' | 'task-returned' | 'retry-backoff' | 'guard-stopped';
   alreadyAnswered?: boolean;
   stopNoticeRequired?: boolean;
   stopReason?: string;
@@ -75,6 +75,7 @@ export class ChatRunLoopGuard {
     humanInput: boolean;
     agentOriginated: boolean;
     outputCount: number;
+    terminalTask?: { jobId: string; taskIndex: number };
   }): ChatRunStartDecision {
     const state = this.stateFor(input.threadId, input.metadata);
     const messageCount = input.messages.length;
@@ -90,7 +91,17 @@ export class ChatRunLoopGuard {
       this.resetForHumanInput(state, input.metadata);
     }
 
-    if (!input.humanInput && this.dispositionLedger.alreadyAnswered(input.metadata, turnInput)) {
+    if (!input.humanInput && input.terminalTask) {
+      const alreadyAnswered = this.dispositionLedger.alreadyAnswered(input.metadata, turnInput, messageCount);
+      if (!alreadyAnswered) {
+        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=task-returned job=${ input.terminalTask.jobId } task=${ input.terminalTask.taskIndex }`);
+        this.dispositionLedger.record(input.metadata, turnInput, messageCount, false, this.now());
+      }
+      this.persist(input.threadId, input.metadata, state);
+      return { shouldStart: false, reason: 'task-returned', alreadyAnswered: true };
+    }
+
+    if (!input.humanInput && this.dispositionLedger.alreadyAnswered(input.metadata, turnInput, messageCount)) {
       if (turnInput.stableInputIds.length) {
         this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=already-delivered input=${ turnInput.stableInputIds[0] }`);
       } else {

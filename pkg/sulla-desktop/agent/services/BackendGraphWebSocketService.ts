@@ -2496,18 +2496,21 @@ export class BackendGraphWebSocketService {
     const answerInputs = decisionInputs ?? [];
     const decisionTurn = answerInputs.length > 0;
     const restartTurn = inputSource === 'system' && metadata?.source === 'runtime_restart_recovery';
+    const guardInputSource = typeof inputSource === 'string' && inputSource
+      ? inputSource
+      : typeof metadata?.inputSource === 'string' && metadata.inputSource
+        ? metadata.inputSource
+        : '';
+    const humanInput = this.isHumanRunInput(guardInputSource, metadata, decisionTurn);
     if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
-    const automatedMessage = heartbeat || metadata?.source === 'orchestrator_job_message' ||
-      (metadata?.source === 'agent_inbox' && inputSource === 'system');
-    if (automatedMessage && threadIdFromMsg && await parkedAgentRehydrator.isTerminalDelegatedThread(threadIdFromMsg)) {
-      console.info(`[BackendGraphWS] Message undeliverable to inactive job thread ${ threadIdFromMsg }`);
-      return 'failed';
-    }
+    const knownTerminalTask = threadIdFromMsg && !humanInput
+      ? await parkedAgentRehydrator.terminalDelegatedTask(threadIdFromMsg)
+      : undefined;
     const wasActiveForWorkerMapping = !!threadIdFromMsg && this.hasActiveRun(channelId, threadIdFromMsg);
     const completionConsumption = new CompletionConsumptionRecorder();
     const { getModelProviderService } = await import('./ModelProviderService');
     const modelProvider = getModelProviderService();
-    if (!modelProvider.isInitialized() || !modelProvider.getPrimaryProvider().trim()) {
+    if ((!modelProvider.isInitialized() || !modelProvider.getPrimaryProvider().trim()) && !knownTerminalTask) {
       if (channelId === HEARTBEAT_CHANNEL_ID) {
         console.info('[BackendGraphWS] Skipped heartbeat: no AI provider is connected');
         return 'failed';
@@ -2584,9 +2587,11 @@ export class BackendGraphWebSocketService {
     try {
       const wakeClaim = restartTurn ? metadata?.runtimeWakeRecovery as RuntimeWakeRecoveryClaim | undefined : undefined;
       const parkedIdentity = await parkedAgentRehydrator.resolve(threadId, decisionTurn, wakeClaim);
-      if (restartTurn && (!parkedIdentity || parkedIdentity.job.jobId !== metadata?.delegatedJobId ||
-        parkedIdentity.taskIndex !== metadata?.delegatedTaskIndex || (parkedIdentity.task.generation ?? 1) !== metadata?.generation ||
-        parkedIdentity.task.status !== 'running' || parkedIdentity.task.returnedAt || await this.hasPendingDecision(threadId))) return 'deferred';
+      const restartIdentityValid = Boolean(parkedIdentity && parkedIdentity.job.jobId === metadata?.delegatedJobId &&
+        parkedIdentity.taskIndex === metadata?.delegatedTaskIndex && (parkedIdentity.task.generation ?? 1) === metadata?.generation &&
+        parkedIdentity.task.status === 'running' && !parkedIdentity.task.returnedAt && !(await this.hasPendingDecision(threadId)));
+      if (restartTurn && !restartIdentityValid && !knownTerminalTask
+          && !(await parkedAgentRehydrator.terminalDelegatedTask(threadId))) return 'deferred';
       if (heartbeat && !heartbeat.canDispatch?.()) return 'deferred';
       if (heartbeat && this.hasParentInputRun(channelId, threadId)) {
         if (this.injectHeartbeatIntoActiveOwner(channelId, threadId, message, metadata)) return 'accepted';
@@ -2596,7 +2601,8 @@ export class BackendGraphWebSocketService {
       }
       if (heartbeat && (metadata?.delegatedJobId
         ? parkedIdentity?.job.jobId !== metadata.delegatedJobId || parkedIdentity?.taskIndex !== metadata.delegatedTaskIndex
-        : !!parkedIdentity)) return 'deferred';
+        : !!parkedIdentity) && !knownTerminalTask
+          && !(await parkedAgentRehydrator.terminalDelegatedTask(threadId))) return 'deferred';
       const result = await GraphRegistry.getOrCreateAgentGraph(parkedIdentity?.agentId ?? agentId, threadId) as { graph: any; state: AgentGraphState };
       const graph = result.graph;
       state = result.state;
@@ -2935,12 +2941,6 @@ export class BackendGraphWebSocketService {
         : this.resolveRunLocation(state, channelId);
       const tracedProvider = String(state.metadata.agent?.provider || '').trim();
       const runId = randomUUID();
-      const guardInputSource = typeof inputSource === 'string' && inputSource
-        ? inputSource
-        : typeof metadata?.inputSource === 'string' && metadata.inputSource
-          ? metadata.inputSource
-          : '';
-      const humanInput = this.isHumanRunInput(guardInputSource, metadata, decisionTurn);
       // Only actual peer inbox messages (local agent-to-agent or remote A2A)
       // consume the conversation-round budget. System wakes, completions,
       // lifecycle notices, orchestrator messages and delegated briefs do not.
@@ -2950,6 +2950,7 @@ export class BackendGraphWebSocketService {
         && !metadata?.remoteA2aStop
         && !metadata?.remoteA2aSkip;
       const outputCounter = new TurnOutputCounter(state.metadata as any);
+      const terminalTask = !humanInput ? await parkedAgentRehydrator.terminalDelegatedTask(threadId) : undefined;
       const guardStart: ChatRunStartDecision = this.chatRunLoopGuard.beginRun({
         threadId,
         metadata: state.metadata as any,
@@ -2958,6 +2959,7 @@ export class BackendGraphWebSocketService {
         humanInput,
         agentOriginated,
         outputCount: outputCounter.read(),
+        terminalTask: terminalTask ? { jobId: terminalTask.jobId, taskIndex: terminalTask.taskIndex } : undefined,
       });
       if (!guardStart.shouldStart || !guardStart.ticket) {
         loopGuardRejected = true;
