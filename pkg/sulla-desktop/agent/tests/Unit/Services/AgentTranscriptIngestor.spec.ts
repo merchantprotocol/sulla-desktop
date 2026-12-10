@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -435,6 +435,9 @@ it('backfills the same transcript idempotently across repeated runs', async() =>
   await writeFile(logFile, `${ line }\n`, 'utf8');
 
   const first = await backfill.backfill();
+  // Keep the old inode alive so the replacement is guaranteed to have a new file identity.
+  await rename(logFile, path.join(directory, 'retired-transcript.log'));
+  await writeFile(logFile, `${ line }\n`, 'utf8');
   const second = await backfill.backfill();
 
   expect(first.inserted).toBe(1);
