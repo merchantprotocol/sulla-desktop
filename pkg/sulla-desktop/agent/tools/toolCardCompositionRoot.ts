@@ -28,7 +28,6 @@ export class ToolCardCompositionRoot {
     const text = new ToolCardText();
     this.redactor = new ToolArgumentRedactor(new Map([
       ['vault_create_password', ['password']], ['vault_update_password', ['password']], ['vault_set_credential', ['value']],
-      ['exec', ['command', 'cmd', 'stdin']], ['meta_exec', ['command', 'cmd', 'stdin']], ['meta/exec', ['command', 'cmd', 'stdin']],
     ]));
     const strategies = [new ShellFileToolCardFormatter(text), new BrowserToolCardFormatter(text),
       new GitToolCardFormatter(text), new GitHubToolCardFormatter(text), new DockerToolCardFormatter(text),

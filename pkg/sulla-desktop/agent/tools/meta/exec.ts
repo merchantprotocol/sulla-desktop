@@ -51,7 +51,7 @@ export class ExecWorker extends BaseTool {
     const stdin = input.stdin ? String(input.stdin) : undefined;
 
     // Prepend cd if a working directory was requested
-    let finalCommand = cwd ? `cd ${ this.quoteShellArg(cwd) } && ${ command }` : command;
+    let finalCommand = cwd ? `cd ${ cwd } && ${ command }` : command;
 
     let revoke: (() => void) | undefined;
     try {
