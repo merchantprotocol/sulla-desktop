@@ -247,11 +247,9 @@ export class FileWriteMonitor {
     const wrappedEnd = function(this: fs.WriteStream, ...args: any[]) {
       const targetPath = monitor.pathForTarget(this.path);
       monitor.trackWriteStream(this, targetPath);
-      const bytes = monitor.byteLength(args[0], args[1]);
-      const originHint = monitor.originHintFor(targetPath, bytes);
-      const result = originalEnd.apply(this, args as any);
-      if (targetPath) monitor.record(targetPath, bytes, originHint);
-      return result;
+      // Writable.end(chunk) routes the chunk through this.write(chunk). Count
+      // only there; counting both methods doubles final-chunk bytes.
+      return originalEnd.apply(this, args as any);
     };
     streamPrototype.end = wrappedEnd as typeof streamPrototype.end;
     this.restorations.push(() => { if (streamPrototype.end === wrappedEnd) streamPrototype.end = originalEnd; });
@@ -444,7 +442,8 @@ export class FileWriteMonitor {
       const event: Record<string, unknown> = {
         event: 'large_file_write',
         path: targetPath,
-        bytes,
+        bytes: Math.round(window.rollingBytes),
+        writeBytes: bytes,
         bytesLast60Seconds: Math.round(window.rollingBytes),
         thresholdBytes: this.thresholdBytes,
       };
