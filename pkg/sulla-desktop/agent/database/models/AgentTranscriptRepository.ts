@@ -147,6 +147,16 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
 
   constructor(private readonly database: Pick<PostgresClient, 'query' | 'transaction'> = postgresClient) {}
 
+  private async lockTranscriptWriter(client: PoolClient): Promise<void> {
+    // Shared locks are compatible, so appends do not serialize with each other.
+    await client.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended('agent_transcript_storage_state.prune', 0))`);
+  }
+
+  private async lockTranscriptPruner(client: PoolClient): Promise<void> {
+    // Wait for appenders' compatible shared locks; the long delete never holds the counter row.
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('agent_transcript_storage_state.prune', 0))`);
+  }
+
   async getCursor(threadId: string): Promise<AgentTranscriptCursor | null> {
     const rows = await this.database.query<{
       thread_id: string; log_file: string; file_identity: string;
@@ -227,13 +237,9 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     messages: AgentTranscriptMessageInput[];
   }): Promise<number> {
     return this.database.transaction(async(client: PoolClient) => {
+      await this.lockTranscriptWriter(client);
       let inserted = 0;
       let insertedBytes = 0;
-      const storageRows = await client.query<{ live_bytes: string }>(`
-        SELECT live_bytes::text AS live_bytes
-        FROM agent_transcript_storage_state WHERE singleton_id = 1 FOR UPDATE
-      `);
-      const liveBytes = Number(storageRows.rows[0]?.live_bytes ?? 0);
       if (input.jobTask) {
         await client.query(`
           UPDATE agent_transcript_messages
@@ -271,15 +277,6 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
         insertedBytes += rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       }
 
-      if (insertedBytes > 0 && liveBytes + insertedBytes > (input.maxStorageBytes ?? Number.MAX_SAFE_INTEGER)) {
-        throw new AgentTranscriptStorageCapacityError();
-      }
-      await client.query(`
-        UPDATE agent_transcript_storage_state
-        SET live_bytes = live_bytes + $1, live_rows = live_rows + $2, updated_at = now()
-        WHERE singleton_id = 1
-      `, [insertedBytes, inserted]);
-
       await client.query(`
         INSERT INTO agent_transcript_cursors (
           thread_id, log_file, file_identity, byte_offset, skipped_wallet, wallet_call_ids, updated_at, last_error
@@ -297,6 +294,23 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           updated_at = now(),
           last_error = NULL
       `, [input.threadId, input.logFile, input.fileIdentity, input.nextOffset, input.skippedWallet, input.forceReset, input.walletCallIds]);
+
+      // Reserve capacity after all row/cursor work. The state-row lock is held
+      // only by this final atomic update, and an over-cap result rolls the whole
+      // transaction back (including the cursor) so concurrent writers cannot
+      // both commit past the configured cap.
+      if (insertedBytes > 0) {
+        const storageRows = await client.query<{ live_bytes: string }>(`
+          UPDATE agent_transcript_storage_state
+          SET live_bytes = live_bytes + $1, live_rows = live_rows + $2, updated_at = now()
+          WHERE singleton_id = 1
+          RETURNING live_bytes::text AS live_bytes
+        `, [insertedBytes, inserted]);
+        const liveBytes = Number(storageRows.rows[0]?.live_bytes ?? 0);
+        if (liveBytes > (input.maxStorageBytes ?? Number.MAX_SAFE_INTEGER)) {
+          throw new AgentTranscriptStorageCapacityError();
+        }
+      }
       return inserted;
     });
   }
@@ -321,21 +335,24 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
 
   async pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number; reconcileLiveBytes?: boolean }): Promise<{ deletedRows: number; deletedBytes: number }> {
     return this.database.transaction(async(client: PoolClient) => {
-      await client.query(`SELECT singleton_id FROM agent_transcript_storage_state WHERE singleton_id = 1 FOR UPDATE`);
-      if (input.reconcileLiveBytes ?? true) {
+      await this.lockTranscriptPruner(client);
+      const storageState = await client.query<{ live_bytes: string; live_rows: string }>(`
+        SELECT live_bytes::text AS live_bytes, live_rows::text AS live_rows
+        FROM agent_transcript_storage_state WHERE singleton_id = 1
+      `);
+      const storedState = storageState.rows[0];
+      let liveBytes = storedState?.live_bytes ?? null;
+      let liveRows = storedState?.live_rows ?? null;
+      if ((input.reconcileLiveBytes ?? true) && storedState) {
         const actualTotals = await client.query<{ live_bytes: string; live_rows: string }>(`
           SELECT COALESCE(sum(storage_bytes), 0)::text AS live_bytes,
                  count(*)::text AS live_rows
           FROM agent_transcript_messages
         `);
-        const liveBytes = Number(actualTotals.rows[0]?.live_bytes ?? 0);
-        const liveRows = Number(actualTotals.rows[0]?.live_rows ?? 0);
-        await client.query(`
-          UPDATE agent_transcript_storage_state
-          SET live_bytes = $1, live_rows = $2, updated_at = now()
-          WHERE singleton_id = 1
-        `, [liveBytes, liveRows]);
+        liveBytes = actualTotals.rows[0]?.live_bytes ?? '0';
+        liveRows = actualTotals.rows[0]?.live_rows ?? '0';
       }
+
       const rows = await client.query<{ storage_bytes: string }>(`
         DELETE FROM agent_transcript_messages
         WHERE id IN (
@@ -343,22 +360,28 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           WHERE ingested_at < now() - interval '7 days'
             AND (
               ingested_at < $1::timestamptz
-              OR (SELECT live_bytes FROM agent_transcript_storage_state WHERE singleton_id = 1) > $2
+              OR $2::bigint > $3::bigint
             )
           ORDER BY ingested_at, id
-          LIMIT $3
+          LIMIT $4
         )
         RETURNING storage_bytes::text AS storage_bytes
-      `, [input.olderThan, input.maxLiveBytes, input.limit]);
+      `, [input.olderThan, liveBytes, input.maxLiveBytes, input.limit]);
+      const deletedRows = rows.rowCount ?? rows.rows.length;
       const deletedBytes = rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
-      await client.query(`
-        UPDATE agent_transcript_storage_state
-        SET live_bytes = GREATEST(0, live_bytes - $1),
-            live_rows = GREATEST(0, live_rows - $2),
-            updated_at = now()
-        WHERE singleton_id = 1
-      `, [deletedBytes, rows.rowCount ?? rows.rows.length]);
-      return { deletedRows: rows.rowCount ?? rows.rows.length, deletedBytes };
+      if (liveBytes !== null && liveRows !== null) {
+        // Apply this bounded decrement (or the reconciled total minus deletes)
+        // only after the ordered delete has completed; this is the first and
+        // only singleton-row lock in the prune transaction.
+        await client.query(`
+          UPDATE agent_transcript_storage_state
+          SET live_bytes = GREATEST(0::bigint, $1::bigint - $2::bigint),
+              live_rows = GREATEST(0::bigint, $3::bigint - $4::bigint),
+              updated_at = now()
+          WHERE singleton_id = 1
+        `, [liveBytes, deletedBytes, liveRows, deletedRows]);
+      }
+      return { deletedRows, deletedBytes };
     });
   }
 
