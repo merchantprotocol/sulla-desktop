@@ -37,6 +37,15 @@ describe('VaultUnlockController', () => {
     expect(shouldShowVaultUnlockOverlay({ statusResolved: true, loggedIn: true, waitingOnUnlock: false })).toBe(false);
   });
 
+  it('keeps the vault unlock overlay hidden during shutdown', () => {
+    expect(shouldShowVaultUnlockOverlay({
+      statusResolved: true,
+      loggedIn: false,
+      waitingOnUnlock: true,
+      shuttingDown: true,
+    })).toBe(false);
+  });
+
   it('settles on the quick status when the vault is already unlocked', async() => {
     // risk: availability — the common already-unlocked case must not wait on the bootstrap helper.
     const ipc = fakeIpc({ 'vault:status': { unlocked: true, state: 'unlocked' } });

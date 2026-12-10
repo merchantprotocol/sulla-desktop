@@ -9,7 +9,7 @@ import fc from 'fast-check';
 import { VaultHealthMonitor } from '../../../../vault-broker/vaultHealth';
 import { ModelRecoveryPolicy } from '../../../languagemodels/ModelRecoveryPolicy';
 import { CliFaultError, CliRecoveryExhaustedError, UnsafeCliRecoveryError, runWithCliFaultRecovery } from '../../../languagemodels/cliFaultRecovery';
-import { VaultLocked, VaultUnreachable } from '../../../languagemodels/failures';
+import { vaultBrokerFailure, VaultLocked, VaultUnreachable } from '../../../languagemodels/failures';
 import { classifyLLMFailure } from '../../../languagemodels/providerRecovery';
 import { VaultAvailabilityGate, VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN } from '../../../languagemodels/vaultGate';
 
@@ -33,6 +33,15 @@ function gate(kind: 'locked' | 'unreachable' | undefined, comesBack: boolean): V
 }
 
 describe('vault health from bridge failures', () => {
+  it('reports a lock only when the broker confirms it', () => {
+    const locked = { code: 'vault_locked', status: 423 };
+    const unavailable = { code: 'invalid_caller_identity', status: 503 };
+
+    expect(vaultBrokerFailure('claude-code', locked)).toBeInstanceOf(VaultLocked);
+    expect(vaultBrokerFailure('claude-code', unavailable)).toBeInstanceOf(VaultUnreachable);
+    expect(vaultBrokerFailure('claude-code', new TypeError('fetch failed'))).toBeInstanceOf(VaultUnreachable);
+  });
+
   it('maps structured vault refusal codes to locked or unreachable without treating arbitrary 503s as outages', () => {
     expect(VaultHealthMonitor.failureKind(423, undefined)).toBe('locked');
     expect(VaultHealthMonitor.failureKind(502, 'vault_locked')).toBe('locked');

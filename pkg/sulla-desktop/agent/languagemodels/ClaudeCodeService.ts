@@ -31,7 +31,7 @@ import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import {
   CliFaultError, CliHandoffFailure, isCliFault, isPermanentCliFailure, markSullaInternalFault, recoveryMessages, runWithCliFaultRecovery, terminateCliChild,
 } from './cliFaultRecovery';
-import { legacyProviderFailure, VaultLocked } from './failures';
+import { legacyProviderFailure, vaultBrokerFailure } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
@@ -320,7 +320,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const resolved = await claudeCredentialResolver.resolve({ execution: true, conversationId: convId, state, bridgeCorrelation });
     try { assertWorkerSubscription(state, 'claude-code', 'claude-code', resolved.accountId ?? '', resolved.kind === 'oauth-capability' ? 'oauth' : 'api-key') } catch (error) { if ('lease' in resolved) { resolved.lease?.revoke(); await resolved.lease?.close().catch(() => {}) } throw error }
     if (resolved.kind === 'none' && resolved.unavailable) {
-      throw new VaultLocked('claude-code', { cause: 'Claude credential authority unavailable' });
+      throw vaultBrokerFailure('claude-code', resolved.cause);
     }
     const oauthToken = resolved.kind === 'oauth-capability' || resolved.kind === 'oauth-pending'
       ? resolved.oauthToken ?? ''

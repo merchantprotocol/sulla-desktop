@@ -54,7 +54,7 @@ import { providerSessionStore } from '../languagemodels/providerSessionStore';
 import { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
 import { waitForDiskFloor } from './AgentLaunchDiskFloor';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
-import { VaultLocked } from '../languagemodels/failures';
+import { vaultBrokerFailure } from '../languagemodels/failures';
 import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGuard';
 import { providerCliContainerSettings, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
 import { onSteer, steerText } from '../utils/steerChannel';
@@ -183,6 +183,7 @@ async function waitForToolsService(timeoutMs = TOOLS_READY_TIMEOUT_MS): Promise<
 async function waitForVaultUnlock(timeoutMs = VAULT_UNLOCK_TIMEOUT_MS, signal?: AbortSignal): Promise<boolean> {
   const lifecycle = getServiceLifecycleManager();
 
+  if (signal?.aborted) return false;
   if (lifecycle.isVaultUnlocked()) return true;
 
   return await new Promise<boolean>((resolve) => {
@@ -1444,13 +1445,16 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       const signal = run.state.metadata.options?.abort?.signal;
 
       if (run.provider === 'claude-code') {
-        // Right after setup the vault unlocks a moment after the window
-        // closes; keep that grace period, but never turn a still-locked vault
-        // into a feature-level unlock prompt (one-password rule).
-        if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
-          throw new VaultLocked('claude-code', { cause: 'Vault not ready after the startup grace period' });
+        // Give first-run unlock a grace period, then check the broker directly.
+        // The lifecycle can lag the vault or be waiting for an unavailable broker.
+        await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal);
+        signal?.throwIfAborted();
+        try {
+          return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal);
+        } catch (error) {
+          signal?.throwIfAborted();
+          throw vaultBrokerFailure('claude-code', error);
         }
-        return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal).catch(error => { throw new VaultLocked('claude-code', { cause: error }) });
       }
 
       // Other providers retain the startup grace period until their resolvers
@@ -1709,9 +1713,13 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
             authMode = credential.kind === 'api-key' ? 'api-key' : 'oauth';
           } else {
             // No Claude account: keep the existing Anthropic API-key fallback.
-            const anthropicAccount = await getIntegrationService().getActiveAccountId('anthropic').catch(() => '');
+            const anthropicAccount = await getIntegrationService().getActiveAccountId('anthropic', { strict: true }).catch(error => {
+              if ((error as Error).message === 'No local vault account is configured for anthropic') return '';
+              throw vaultBrokerFailure('claude-code', error);
+            });
             if (!anthropicAccount) {
-              throw new VaultLocked('claude-code', { cause: credential.kind === 'none' && credential.unavailable ? 'Claude credential authority unavailable' : 'No connected Claude or Anthropic account' });
+              if (credential.kind === 'none' && credential.unavailable) throw vaultBrokerFailure('claude-code', credential.cause);
+              throw new AgentLaunchError('Connect a Claude or Anthropic account in Settings to use Claude Code.', false);
             }
             integrationId = 'anthropic';
             accountId = anthropicAccount;
