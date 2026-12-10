@@ -22,6 +22,7 @@
 import { watch, type ComputedRef, type WatchStopHandle } from 'vue';
 import type { UseCaseIntentMetadata } from '@pkg/shared/useCaseSuggestions';
 import { newHumanSendId, type HumanSendDispatch, type HumanSendPath } from '@pkg/shared/HumanSend';
+import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
 
 import { StreamUpdateScheduler } from './StreamUpdateScheduler';
 import { OptimisticSendFeedback } from './OptimisticSendFeedback';
@@ -68,6 +69,7 @@ type ProducerAwareBackendMessage = BackendMessage & {
 };
 
 export class PersonaAdapter {
+  private readonly backendMessageProjector = new BackendMessageProjector();
   private readonly voiceAgentRouting = new VoiceAgentRouting();
   private readonly voiceTranscriptTagger = new VoiceTranscriptTagger();
   private readonly optimisticSendFeedback: OptimisticSendFeedback;
@@ -1050,6 +1052,16 @@ export class PersonaAdapter {
 
   // ─── Mapping ───────────────────────────────────────────────────────
   private mapBackendMessage(b: BackendMessage): Message | null {
+    const projected = this.backendMessageProjector.project(b, {
+      graphRunning: this.ci.graphRunning.value,
+      stableCreatedAt: (backendId, createdAt) => this.stableCreatedAt(backendId, createdAt),
+      userText: (text, identity) => this.voiceTranscriptTagger.userText(text, identity),
+      approvalDecision: approvalId => this.approvalDecision(approvalId),
+      questionStatus: questionId => this.questionStatus(questionId),
+      decisionExpiry: this.decisionExpiry,
+    });
+    if (projected.handled) return projected.message;
+
     const id = asMessageId(b.id);
     const createdAt = this.stableCreatedAt(b.id, b.createdAt);
 

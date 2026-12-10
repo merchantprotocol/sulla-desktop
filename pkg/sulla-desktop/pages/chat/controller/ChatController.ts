@@ -1248,13 +1248,28 @@ export class ChatController {
    */
   mergeCanonicalHistory(canonical: readonly Message[]): void {
     const current = this.thread.value.messages;
-    const byId = new RestoredThreadMerger(this.removedBeforeMerge).list(canonical, current);
-    const merged = this.mergeMessagesByProducerKey(byId, current);
+    const canonicalById = new Map(canonical.map(message => [message.id, message]));
+    const canonicalByProducer = new Map(canonical.flatMap(message => {
+      const key = this.producerKey(message);
+      return key ? [[key, message] as const] : [];
+    }));
+    const preferredLive = current.map(message => {
+      const durable = canonicalById.get(message.id) ?? canonicalByProducer.get(this.producerKey(message) ?? '');
+      return durable && this.preferDurableTerminalMessage(message, durable) ? durable : message;
+    });
+    const byId = new RestoredThreadMerger(this.removedBeforeMerge).list(canonical, preferredLive);
+    const merged = this.mergeMessagesByProducerKey(byId, preferredLive);
     // The full history is now known, so later saves are complete snapshots again.
     this.partialHistory = false;
     this.removedBeforeMerge.clear();
     if (merged.length === current.length && merged.every((message, index) => message === current[index])) return;
     this.thread.value = { ...this.thread.value, messages: merged };
+  }
+
+  private preferDurableTerminalMessage(live: Message, durable: Message): boolean {
+    if (live.kind === 'streaming' && durable.kind === 'sulla') return true;
+    return live.kind === 'tool' && live.status === 'running'
+      && durable.kind === 'tool' && durable.status !== 'running';
   }
 
   /**

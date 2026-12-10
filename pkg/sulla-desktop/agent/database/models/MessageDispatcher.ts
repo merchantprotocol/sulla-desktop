@@ -35,16 +35,26 @@ import type { Ref } from 'vue';
 const MAX_THINKING_CHARS = 10_000;
 const RECENT_CHAT_EVENT_LIMIT = 4_096;
 
-function uniqueMessageId(ctx: DispatchContext, baseId: string): string {
-  let id = baseId;
-  for (let n = 1; ctx.messages.some(message => message.id === id); n++) id = `${ baseId }_${ n }`;
-  return id;
-}
-
 /** All views derive the same persisted row key from the producer's event envelope. */
-function chatEventMessageId(ctx: DispatchContext, agentId: string, threadId: string, msg: WebSocketMessage, kind = msg.type): string {
-  if (!msg.id) return uniqueMessageId(ctx, `${ Date.now() }_ws_${ kind }`);
-  return `ws_${ kind }_${ encodeURIComponent(JSON.stringify([agentId, threadId, msg.id])) }`;
+function chatEventMessageId(_ctx: DispatchContext, agentId: string, threadId: string, msg: WebSocketMessage, kind = msg.type): string {
+  let eventId = msg.id;
+  if (!eventId) {
+    const identity = JSON.stringify([
+      msg.type,
+      Number.isFinite(msg.timestamp) ? msg.timestamp : null,
+      msg.data,
+    ]) ?? '';
+    let hash = 0x811c9dc5;
+    let secondaryHash = 0x9e3779b9;
+    for (let index = 0; index < identity.length; index++) {
+      const code = identity.charCodeAt(index);
+      hash ^= code;
+      hash = Math.imul(hash, 0x01000193);
+      secondaryHash = Math.imul(secondaryHash ^ code, 0x85ebca6b);
+    }
+    eventId = `missing_${ (hash >>> 0).toString(36) }_${ (secondaryHash >>> 0).toString(36) }`;
+  }
+  return `ws_${ kind }_${ encodeURIComponent(JSON.stringify([agentId, threadId, eventId])) }`;
 }
 
 function appendThinkingMessage(
@@ -500,16 +510,14 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
   if (activity?.kind === 'chat_tool_activity') {
     if (msg.type !== 'assistant_message' || !msgThreadId || activity.thread_id !== msgThreadId ||
       typeof activity.chatToolActivity !== 'string') return;
-    // IPC assigns an id and timestamp once per emitted event, not per
-    // dispatch. Keep that identity in the saved message id, scoped to the
-    // originating chat. Never collapse distinct events by their display text.
-    const id = msg.id
-      ? `${ msg.timestamp }_ws_chat_tool_activity_${ encodeURIComponent(JSON.stringify([agentId, msgThreadId, msg.id])) }`
-      : uniqueMessageId(ctx, `${ Date.now() }_ws_chat_tool_activity`);
+    // Keep a frame-derived identity scoped to the originating chat; never
+    // collapse distinct events by their display text.
+    const id = chatEventMessageId(ctx, agentId, msgThreadId, msg, 'chat_tool_activity');
     if (ctx.messages.some(message => message.id === id)) return;
     const record: ChatMessage & { _completed: boolean } = {
       id,
       channelId: agentId, threadId: msgThreadId, role: 'assistant', kind: 'thinking', content: '',
+      ...(Number.isFinite(msg.timestamp) ? { createdAt: msg.timestamp } : {}),
       chatToolActivity: activity.chatToolActivity,
       _completed: true,
     };
@@ -697,7 +705,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const expiresAt = typeof ta?.expiresAt === 'number' && Number.isFinite(ta.expiresAt) ? ta.expiresAt : undefined;
 
     ctx.messages.push({
-      id:        `${ Number.isFinite(data?.timestamp) ? data.timestamp : Date.now() }_ws_tool_approval_${ approvalId }`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'tool_approval'),
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -745,7 +753,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       message.toolQuestion?.questionId === questionId)) return;
 
     ctx.messages.push({
-      id:        `${ Date.now() }_ws_tool_question_${ questionId }`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'tool_question'),
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -791,7 +799,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (!exchange || !['to_agent', 'from_agent'].includes(exchange.direction)) return;
 
     ctx.messages.push({
-      id:        `${ Date.now() }_ws_sub_agent_exchange_${ exchange.jobId || exchange.taskIndex || '' }`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'sub_agent_exchange'),
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -822,7 +831,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (!fp || typeof fp.path !== 'string' || !Array.isArray(fp.hunks)) return;
 
     ctx.messages.push({
-      id:        `${ Date.now() }_ws_file_patch`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'file_patch'),
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -859,7 +869,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const edges = Array.isArray(doc.edges) ? doc.edges : [];
 
     ctx.messages.push({
-      id:        `${ Date.now() }_ws_workflow_document_${ doc.slug }`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'workflow_document'),
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -1316,7 +1326,7 @@ function handleSpeakDispatch(ctx: DispatchContext, agentId: string, msgThreadId:
 
   console.log(`[MessageDispatcher] speak_dispatch → "${ text.slice(0, 80) }" seq=${ pipelineSequence }`);
   ctx.messages.push({
-    id:        `${ Date.now() }_speak`,
+    id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'speak'),
     channelId: agentId,
     threadId:  msgThreadId,
     role:      'assistant',
@@ -1370,7 +1380,7 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
     if (toolRunId) {
       const existingId = ctx.toolRunIdToMessageId.get(toolRunId);
       if (existingId && ctx.messages.some(message => message.id === existingId && message.threadId === msgThreadId)) return;
-      const messageId = `${ Date.now() }_tool_${ toolRunId }`;
+      const messageId = `tool_${ encodeURIComponent(toolRunId) }`;
       const rawDescription = (argsRecord as Record<string, unknown>).description;
       const description = typeof rawDescription === 'string' ? rawDescription : undefined;
       const display = formatToolCard(toolName, argsRecord);
@@ -1381,6 +1391,7 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
         role:      'assistant',
         kind:      'tool',
         content:   '',
+        createdAt: Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
         toolCard:  {
           toolRunId,
           toolName,
@@ -1433,7 +1444,8 @@ function handleChatImage(ctx: DispatchContext, agentId: string, msgThreadId: str
     : 'assistant';
 
   ctx.messages.push({
-    id:        `${ Date.now() }_ws_chat_image`,
+    id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'chat_image'),
+    createdAt: Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
     channelId: agentId,
     threadId:  msgThreadId,
     role,
@@ -1501,7 +1513,7 @@ function handleThreadRestored(ctx: DispatchContext, agentId: string, msgThreadId
 
   if (restoredMessages.length > 0 && ctx.messages.length === 0) {
     console.log(`[MessageDispatcher] Restoring ${ restoredMessages.length } messages from thread ${ data.threadId }`);
-    for (const m of restoredMessages) {
+    for (const [index, m] of restoredMessages.entries()) {
       if ((m.metadata)?._conversationSummary) continue;
       const remoteA2a = new RemoteA2aMetadataReader().read('remote_a2a_card', { threadId: msgThreadId, metadata: m.metadata });
       const role = remoteA2a.kind === 'valid' ? 'system' : m.role === 'user' ? 'user' : m.role === 'system' ? 'system' : 'assistant';
@@ -1515,7 +1527,7 @@ function handleThreadRestored(ctx: DispatchContext, agentId: string, msgThreadId
       const content = remoteA2a.kind === 'valid' ? '' : stripProtocolTagsForUi(contentToString(m.content));
       if (!content.trim() && remoteA2a.kind !== 'valid') continue;
       ctx.messages.push({
-        id:        id || `restored_${ Date.now() }_${ Math.random().toString(36).slice(2, 6) }`,
+        id:        id || `restored_${ msg.id || (Number.isFinite(msg.timestamp) ? msg.timestamp : 0) }_${ index }`,
         channelId: agentId,
         threadId:  msgThreadId,
         role,
@@ -1555,7 +1567,7 @@ function handleWorkflowExecutionEvent(ctx: DispatchContext, agentId: string, msg
 
   if (eventType === 'workflow_started') {
     ctx.messages.push({
-      id:           `${ Date.now() }_wf_started`,
+      id:           chatEventMessageId(ctx, agentId, msgThreadId, msg, 'workflow_started'),
       channelId:    agentId,
       threadId:     msgThreadId,
       role:         'assistant',
@@ -1575,7 +1587,7 @@ function handleWorkflowExecutionEvent(ctx: DispatchContext, agentId: string, msg
 
   if (eventType === 'node_started') {
     ctx.messages.push({
-      id:           `${ Date.now() }_wf_node_${ nodeId }`,
+      id:           chatEventMessageId(ctx, agentId, msgThreadId, msg, `workflow_node_${ nodeId }`),
       channelId:    agentId,
       threadId:     msgThreadId,
       role:         'assistant',
@@ -1645,7 +1657,8 @@ function handleWorkflowExecutionEvent(ctx: DispatchContext, agentId: string, msg
       existing.subAgentActivity.latestThinking = thinkingContent;
     } else {
       ctx.messages.push({
-        id:               `${ Date.now() }_sub_agent_${ nodeId }`,
+        id:               chatEventMessageId(ctx, agentId, msgThreadId, msg, 'sub_agent_activity'),
+        createdAt:        Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
         channelId:        agentId,
         threadId:         msgThreadId,
         role:             'assistant',
