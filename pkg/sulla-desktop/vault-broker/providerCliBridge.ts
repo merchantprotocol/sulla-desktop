@@ -304,13 +304,18 @@ export class ProviderCliBridgeFailurePolicy {
   // Desktop could not reach the vault container at all (Node fetch or Electron net).
   const cause = value?.cause as { code?: unknown } | undefined;
   const networkCode = ProviderCliBridgeFailurePolicy.safeToken(cause?.code) ?? errorCode;
-  if (networkCode && TRANSIENT_NETWORK_CODES.includes(networkCode)) return failure(true, `vault_unreachable_${ networkCode }`);
+  // Only pre-header broker stages can mean the desktop could not reach the
+  // vault. Once upstream headers arrived, socket faults are provider-stream
+  // interruptions and must not poison another run's gate.
+  const vaultMayBeUnreachable = stage === 'request' || stage === 'credential_upkeep' || stage === 'upstream_headers';
+  const networkReason = vaultMayBeUnreachable ? 'vault_unreachable_' : `${ stage }_`;
+  if (networkCode && TRANSIENT_NETWORK_CODES.includes(networkCode)) return failure(true, `${ networkReason }${ networkCode }`);
   const message = typeof value?.message === 'string' ? value.message : '';
   const chromium = /\bnet::(ERR_[A-Z_]+)\b/.exec(message)?.[1];
-  if (chromium) return failure(true, `vault_unreachable_${ chromium }`);
+  if (chromium) return failure(true, `${ networkReason }${ chromium }`);
   if (/still starting its password vault/i.test(message)) return failure(true, 'vault_starting');
   // Node's fetch rejects every connection-level failure as `TypeError: fetch failed`.
-  if (errorName === 'TypeError' && message === 'fetch failed') return failure(true, 'vault_unreachable_fetch_failed');
+  if (errorName === 'TypeError' && message === 'fetch failed') return failure(true, `${ networkReason }fetch_failed`);
   return failure(false, ProviderCliBridgeFailurePolicy.safeToken(`${ stage }_${ errorName }`) ?? stage);
 }
 }

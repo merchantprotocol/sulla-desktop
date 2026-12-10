@@ -22,16 +22,7 @@ export const CHAT_FILES_STATE_EVENT = 'sulla:chat-files-state-changed';
 export class ChatFilesDrawerState {
   readonly open: Ref<boolean> = ref(false);
 
-  constructor(
-    private readonly events: Pick<Window, 'dispatchEvent'>,
-    private readonly isVisible: () => boolean,
-  ) {}
-
-  /** The rail button: flips this chat's drawer, but only when this chat is the one on screen. */
-  toggleFromRail(): void {
-    if (!this.isVisible()) return;
-    this.set(!this.open.value);
-  }
+  constructor(private readonly events: Pick<Window, 'dispatchEvent'>) {}
 
   close(): void {
     this.set(false);

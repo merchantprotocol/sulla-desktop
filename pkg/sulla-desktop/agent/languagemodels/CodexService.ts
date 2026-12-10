@@ -383,14 +383,25 @@ export class CodexService extends BaseLanguageModel {
   /** Non-streaming chat — buffers the whole response and returns it. */
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
     const diagnostics = this.diagnostics.start('codex', options.state);
+    let attemptPodId: string | undefined;
+    let toolStarted = false;
+    const bufferedCallbacks: Partial<StreamCallbacks> = {
+      onToolStarted: () => { toolStarted = true },
+      onToolEvent:   () => { toolStarted = true },
+    };
     return diagnostics.execute(run => {
       const runOptions = { ...options, diagnosticRunId: run.runId, diagnosticRun: run };
       return runWithCliFaultRecovery('Codex', attempt => {
         run.beginAttempt(attempt);
-        return this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), {}, runOptions);
+        attemptPodId = undefined;
+        return this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), bufferedCallbacks, {
+          ...runOptions,
+          onVaultPodId: (podId?: string) => { attemptPodId = podId },
+        });
       }, {
         signal:   options.signal,
-        canRetry: () => true,
+        canRetry: () => !toolStarted,
+        podId:    () => attemptPodId,
         onRetry:  (error, attempt) => run.retry(error, attempt),
       });
     });
@@ -428,6 +439,7 @@ export class CodexService extends BaseLanguageModel {
     const runOptions = { ...options, diagnosticRunId: diagnostics.runId, diagnosticRun: diagnostics };
 
     let toolStarted = false;
+    let attemptPodId: string | undefined;
     const guardedCallbacks: StreamCallbacks = {
       ...callbacks,
       onToken: (token: string) => {
@@ -446,10 +458,15 @@ export class CodexService extends BaseLanguageModel {
     };
     const result = await diagnostics.execute(run => runWithCliFaultRecovery('Codex', attempt => {
       run.beginAttempt(attempt);
-      return this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, runOptions);
+      attemptPodId = undefined;
+      return this.runCodex(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, {
+        ...runOptions,
+        onVaultPodId: (podId?: string) => { attemptPodId = podId },
+      });
     }, {
       signal:   options.signal,
       canRetry: () => !toolStarted,
+      podId:    () => attemptPodId,
       onRetry:  (error, attempt) => run.retry(error, attempt),
     }));
     if (streamedText && !result.text) result.text = streamedText;
@@ -734,7 +751,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
   private async runCodex(
     messages: ChatMessage[],
     callbacks: Partial<StreamCallbacks>,
-    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState; diagnosticRunId?: string; diagnosticRun?: ModelCliDiagnosticRun },
+    options: {
+      signal?: AbortSignal;
+      conversationId?: string;
+      state?: BaseThreadState;
+      diagnosticRunId?: string;
+      diagnosticRun?: ModelCliDiagnosticRun;
+      onVaultPodId?: (podId?: string) => void;
+    },
     retryWithoutSession = false,
   ): Promise<{ text: string; usage?: any }> {
     if (options.state?.metadata?.supportSessionId) {
@@ -794,6 +818,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     } else {
       firstRunTrace('codex', 'credentials resolved', { source: 'vault-bridge', runtime: initialTransportContext.runtime });
     }
+    const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? executionAuth?.podId;
+    options.onVaultPodId?.(providerBridgePodId);
     mark('executionAuth');
     const attachmentRefs: ProviderFileRef[] = [];
 
@@ -997,7 +1023,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       // tokens arrive there long before `codex exec --json` prints the item).
       // Container runs record bridge activity under the runtime pod; VM runs on a
       // bridge lease (vault authority, first-run pending bridge) under the lease's pod.
-      const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? executionAuth?.podId;
       const liveness = new RunLivenessClock(CODEX_STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS, undefined,
         () => providerBridgeActivity.lastModelOutputAt(providerBridgePodId), this.livenessClocks.create());
       const stallRecoveryPolicy = new CliStallRecoveryPolicy();
