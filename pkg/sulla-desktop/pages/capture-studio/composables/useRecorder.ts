@@ -191,7 +191,7 @@ export function useRecorder(
           if (encoding) recorderOpts.videoBitsPerSecond = encoding.videoBitsPerSecond;
           recorder = new MediaRecorder(src.stream, recorderOpts);
         } catch (e: any) {
-          const next = encoding ? encoderPolicy.fallbackAfter(mimeType, encoding.width, encoding.height, src.stream.getAudioTracks().length > 0) : undefined;
+          const next = encoding ? encoderPolicy.fallbackAfter(mimeType, encoding.width, encoding.height, src.stream.getAudioTracks().length > 0, encoding.frameRate) : undefined;
           console.error(`[useRecorder] Failed to create MediaRecorder for ${ src.type } with ${ mimeType }:`, e.message);
           if (!next) break;
           mimeType = next.mimeType;

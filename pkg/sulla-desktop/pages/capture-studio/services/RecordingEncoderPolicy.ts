@@ -57,6 +57,8 @@ interface EncoderCandidate {
 export class RecordingEncoderPolicy {
   private static readonly H264_MAX_WIDTH = 4096;
   private static readonly H264_MAX_HEIGHT = 2304;
+  /** H.264 level 5.1 macroblock-rate limit; above it (4K60, 4096×2160@30) use level 5.2. */
+  private static readonly H264_LEVEL_51_MB_PER_SECOND = 983_040;
   private static readonly DEFAULT_SIZE = Object.freeze({ width: 1920, height: 1080, frameRate: 30 });
 
   private readonly presetSizes: Readonly<Partial<Record<QualityPreset, { width: number; height: number }>>> = Object.freeze({
@@ -64,6 +66,8 @@ export class RecordingEncoderPolicy {
     '720p':  { width: 1280, height: 720 },
     '1080p': { width: 1920, height: 1080 },
     '4k':    { width: 3840, height: 2160 },
+    // Only used when a track reports no size (e.g. a generator track before its first frame).
+    highest: { width: 3840, height: 2160 },
   });
 
   private readonly candidates: readonly EncoderCandidate[] = Object.freeze([
@@ -91,14 +95,14 @@ export class RecordingEncoderPolicy {
     const width = this.positive(settings.width, fallback.width);
     const height = this.positive(settings.height, fallback.height);
     const frameRate = Math.min(60, this.positive(settings.frameRate, RecordingEncoderPolicy.DEFAULT_SIZE.frameRate));
-    const { mimeType, container } = this.selectMimeType(width, height, includesAudio);
+    const { mimeType, container } = this.selectMimeType(width, height, includesAudio, frameRate);
 
     return { mimeType, container, videoBitsPerSecond: this.bitrate(width, height, frameRate, sourceType), width, height, frameRate };
   }
 
   /** Candidates after `failedMimeType` that still fit this frame size, for a retry when a recorder errors on start. */
-  fallbackAfter(failedMimeType: string, width: number, height: number, includesAudio: boolean): { mimeType: string; container: RecordingContainer } | undefined {
-    const list = this.supportedFor(width, height, includesAudio);
+  fallbackAfter(failedMimeType: string, width: number, height: number, includesAudio: boolean, frameRate = 30): { mimeType: string; container: RecordingContainer } | undefined {
+    const list = this.supportedFor(width, height, includesAudio, frameRate);
     const index = list.findIndex(option => option.mimeType === failedMimeType);
     return index >= 0 ? list[index + 1] : undefined;
   }
@@ -111,16 +115,16 @@ export class RecordingEncoderPolicy {
     return Math.round(mbps * fpsFactor * 1_000_000);
   }
 
-  private selectMimeType(width: number, height: number, includesAudio: boolean): { mimeType: string; container: RecordingContainer } {
-    return this.supportedFor(width, height, includesAudio)[0] ?? { mimeType: 'video/webm', container: 'webm' };
+  private selectMimeType(width: number, height: number, includesAudio: boolean, frameRate: number): { mimeType: string; container: RecordingContainer } {
+    return this.supportedFor(width, height, includesAudio, frameRate)[0] ?? { mimeType: 'video/webm', container: 'webm' };
   }
 
-  private supportedFor(width: number, height: number, includesAudio: boolean): { mimeType: string; container: RecordingContainer }[] {
+  private supportedFor(width: number, height: number, includesAudio: boolean, frameRate: number): { mimeType: string; container: RecordingContainer }[] {
     const fitsH264 = width <= RecordingEncoderPolicy.H264_MAX_WIDTH && height <= RecordingEncoderPolicy.H264_MAX_HEIGHT;
     const result: { mimeType: string; container: RecordingContainer }[] = [];
     for (const candidate of this.candidates) {
       if (candidate.h264 && !fitsH264) continue;
-      for (const codecs of this.codecVariants(candidate, includesAudio)) {
+      for (const codecs of this.codecVariants(this.withH264Level(candidate, width, height, frameRate), includesAudio)) {
         const mimeType = `video/${ candidate.container };codecs=${ codecs }`;
         if (this.isSupported(mimeType)) {
           result.push({ mimeType, container: candidate.container });
@@ -129,6 +133,12 @@ export class RecordingEncoderPolicy {
       }
     }
     return result;
+  }
+
+  private withH264Level(candidate: EncoderCandidate, width: number, height: number, frameRate: number): EncoderCandidate {
+    if (candidate.video !== 'avc1.640033') return candidate;
+    const macroblocksPerSecond = Math.ceil(width / 16) * Math.ceil(height / 16) * frameRate;
+    return macroblocksPerSecond > RecordingEncoderPolicy.H264_LEVEL_51_MB_PER_SECOND ? { ...candidate, video: 'avc1.640034' } : candidate;
   }
 
   private codecVariants(candidate: EncoderCandidate, includesAudio: boolean): string[] {

@@ -107,11 +107,8 @@ export class CameraQualityResolver {
 
     if (width <= 0 || height <= 0) return true;
 
-    const sizeConstraints: MediaTrackConstraints = {
-      width,
-      height,
-      aspectRatio: { ideal: width / height },
-    };
+    // No aspectRatio hint: width.max and height.max can come from different modes (e.g. a 4:3 photo mode).
+    const sizeConstraints: MediaTrackConstraints = { width, height };
 
     // Resolution first: never trade pixels for frame rate.
     try {
