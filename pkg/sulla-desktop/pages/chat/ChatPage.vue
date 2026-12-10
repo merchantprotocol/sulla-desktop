@@ -208,6 +208,7 @@ import { useBrowserTabs }        from '@pkg/composables/useBrowserTabs';
 
 import type { ReportingLevel } from './models/ReportingLevel';
 import { TraceDisclosureController } from './components/transcript/traceDisclosure';
+import { TRANSCRIPT_SCROLL_MEMORY_KEY, TranscriptScrollMemory } from './components/transcript/TranscriptScrollMemory';
 import { ChatFilesDrawerState, TOGGLE_CHAT_FILES_EVENT } from './services/ChatFilesDrawerState';
 import { ChatDrawerState, type ChatDrawerTab } from './services/ChatDrawerState';
 import { useChatDrawerSetting } from './composables/useChatDrawerSetting';
@@ -465,6 +466,7 @@ const actionToasts = new ChatActionToastController();
 provide(INLINE_BROWSER_SESSION_STORE_KEY, browserSessions);
 provide(CHAT_ACTION_TOAST_KEY, actionToasts);
 provide(ChatControllerKey, controller);
+provide(TRANSCRIPT_SCROLL_MEMORY_KEY, new TranscriptScrollMemory(window.localStorage));
 // The composer's remote session waits for this restore before it binds or sends.
 provide(PENDING_THREAD_RESTORE, restore);
 provide(ThreadRegistryKey, registry);
