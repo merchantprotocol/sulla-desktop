@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
 import { describe, expect, it, vi } from 'vitest';
 import { HiddenTabReleaser, type HiddenTabReleaseClock } from './HiddenTabReleaser';
 
