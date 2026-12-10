@@ -10,7 +10,7 @@ export interface DecisionRouteTaskReader {
   taskForThread?(threadId: string): Promise<AgentJobTaskTarget | null>;
 }
 
-/** Snapshots the ordered parent chain; liveness is deliberately re-read when an escalation advances. */
+/** Snapshots the ordered parent chain used for direct-parent delivery and ancestor answer identity. */
 export class DecisionRouteResolver {
   private static readonly UNNAMED_AGENT = 'default agent';
 
@@ -67,22 +67,6 @@ export class DecisionRouteResolver {
       chain.push(this.humanEntry(rootThreadId, parentChannel));
     }
     return chain;
-  }
-
-  /** Missing, finished, stopped or pruned parent jobs are unavailable at advance time. */
-  async liveness(entry: DecisionRouteEntry, askerThreadId?: string, chain?: DecisionRouteEntry[], holderIndex?: number): Promise<'available' | 'unavailable'> {
-    if (entry.kind === 'human') return 'available';
-    const child = holderIndex && holderIndex > 0 ? chain?.[holderIndex - 1] : undefined;
-    const childTask = child?.kind === 'agent' ? await this.taskForThread(child.threadId)
-      : askerThreadId ? await this.taskForThread(askerThreadId) : null;
-    const childSpawnMode = child?.spawnMode ?? childTask?.spawnMode;
-    if (childSpawnMode === 'sync') return 'unavailable';
-    if (!entry.jobId) return 'available';
-    const task = await this.taskForThread(entry.threadId);
-    if (!task || task.jobId !== entry.jobId || task.taskIndex !== entry.taskIndex) return 'unavailable';
-    return ['running', 'parked'].includes(task.jobStatus) && ['running', 'parked'].includes(task.taskStatus)
-      ? 'available'
-      : 'unavailable';
   }
 
   private humanEntry(threadId: string, channel: string): DecisionRouteEntry {

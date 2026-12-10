@@ -15,7 +15,7 @@ import { getWebSocketClientService } from '../../services/WebSocketClientService
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { postgresClient } from '../../database/PostgresClient';
 import {
-  CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES, CHAT_HEARTBEAT_MAX_DURATION_MS, normalizeChatHeartbeatConfig,
+  normalizeChatHeartbeatConfig,
 } from '@pkg/shared/chatHeartbeat';
 import type { AgentJob } from '../../tools/agents/jobRegistry';
 
@@ -92,7 +92,7 @@ export class ChatHeartbeatServiceProvider {
       console.warn('[ChatHeartbeat] could not confirm task membership; using the caller thread route');
       return { channel };
     }
-    if (!task || !this.isOpen(task.jobStatus) || !this.isOpen(task.taskStatus)) return { channel };
+    if (!task || !this.isOpen(task.jobStatus) || !this.isTaskOpenStatus(task.taskStatus)) return { channel };
     let job: AgentJob | undefined;
     try {
       job = await this.getJob(task.jobId);
@@ -100,8 +100,8 @@ export class ChatHeartbeatServiceProvider {
       console.warn('[ChatHeartbeat] could not confirm the task job; using the caller thread route');
       return { channel };
     }
-    if (!job || job.tasks[task.taskIndex]?.threadId !== threadId
-        || !this.isOpen(job.status) || !this.isOpen(job.tasks[task.taskIndex]?.status)) return { channel };
+    const jobTask = job?.tasks[task.taskIndex];
+    if (!job || jobTask?.threadId !== threadId || !this.isOpen(job.status) || !this.isNonterminalTask(jobTask)) return { channel };
     // Only a currently-open, exact thread membership gets the delegated wake
     // path. A historical or incomplete link never sends to that stale job.
     return { channel: job.parentChannel || channel, target: { jobId: task.jobId, taskIndex: task.taskIndex } };
@@ -127,8 +127,8 @@ export class ChatHeartbeatServiceProvider {
 
   private async settleTasks(before: AgentJob, after: AgentJob): Promise<void> {
     await Promise.all(before.tasks.map(async(task, index) => {
-      if (!task.threadId || !this.isOpen(task.status)) return;
-      if (this.isOpen(after.status) && this.isOpen(after.tasks[index]?.status)
+      if (!task.threadId || !this.isNonterminalTask(task)) return;
+      if (this.isOpen(after.status) && this.isNonterminalTask(after.tasks[index])
           && after.tasks[index]?.threadId === task.threadId) return;
       await this.authority.settle(task.threadId, { jobId: before.jobId, taskIndex: index });
     }));
@@ -139,26 +139,30 @@ export class ChatHeartbeatServiceProvider {
     const records: ChatHeartbeatRecord[] = [];
     const byThread = new Map<string, number>();
     const legacy = await this.jobHeartbeats.all();
+    // Older delegated records encoded the former automatic six-hour cutoff as a deadline.
+    const legacyAutoExpiryMs = 6 * 60 * 60_000;
+    const now = this.now();
     for (const row of legacy) byThread.set(row.threadId, (byThread.get(row.threadId) ?? 0) + 1);
     // Only a durable, unambiguous, exact task snapshot is trusted. Browser
     // caches have no authoritative history and cannot distinguish stale ON.
     for (const row of legacy) {
+      const legacyAutoExpiry = row.expiresAt === row.startedAt + legacyAutoExpiryMs;
       if (byThread.get(row.threadId) !== 1 || !Number.isFinite(row.startedAt)
-          || !Number.isFinite(row.expiresAt) || row.startedAt > this.now() || row.expiresAt <= this.now()
-          || row.expiresAt !== row.startedAt + CHAT_HEARTBEAT_MAX_DURATION_MS) continue;
+          || !Number.isFinite(row.expiresAt) || row.startedAt > now
+          || (row.expiresAt <= now && !legacyAutoExpiry)) continue;
       const job = await this.getJob(row.jobId).catch(error => {
         console.warn('[ChatHeartbeat] legacy task lookup failed:', error);
         return undefined;
       });
       if (!job || job.tasks[row.taskIndex]?.threadId !== row.threadId
-          || !this.isOpen(job.status) || !this.isOpen(job.tasks[row.taskIndex]?.status)) continue;
+          || !this.isOpen(job.status) || !this.isNonterminalTask(job.tasks[row.taskIndex])) continue;
       const config = normalizeChatHeartbeatConfig({ ...row.config, setBy: row.setBy });
       if (config.intervalMinutes === null) continue;
-      const intervalMinutes = Math.max(config.intervalMinutes, CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES);
       records.push({
         ...config, threadId: row.threadId, channel: job.parentChannel || row.channel || 'sulla-desktop',
-        target: { jobId: row.jobId, taskIndex: row.taskIndex }, enabled: true, intervalMinutes,
-        startedAt: row.startedAt, expiresAt: row.expiresAt, nextAt: this.now() + intervalMinutes * 60_000,
+        target: { jobId: row.jobId, taskIndex: row.taskIndex }, enabled: true, intervalMinutes: config.intervalMinutes,
+        startedAt: row.startedAt, expiresAt: legacyAutoExpiry ? null : row.expiresAt,
+        nextAt: now + config.intervalMinutes * 60_000,
         pending: false, revision: 1, actor: row.setBy, changedAt: row.startedAt,
       });
     }
@@ -167,6 +171,16 @@ export class ChatHeartbeatServiceProvider {
 
   private isOpen(status?: string): boolean {
     return status === 'running' || status === 'parked';
+  }
+
+  private isTaskOpenStatus(status?: string): boolean {
+    return status === 'queued' || status === 'running' || status === 'parked' || status === 'blocked';
+  }
+
+  private isNonterminalTask(task?: AgentJob['tasks'][number]): boolean {
+    if (!task) return false;
+    return task.status === 'queued' || task.status === 'running' || task.status === 'parked'
+      || (task.status === 'blocked' && !task.returnedAt && !task.finishedAt);
   }
 }
 export const chatHeartbeatProvider = new ChatHeartbeatServiceProvider();

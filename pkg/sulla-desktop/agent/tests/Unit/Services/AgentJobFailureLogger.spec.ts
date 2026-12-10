@@ -63,6 +63,17 @@ describe('AgentJobFailureLogger at the job write boundary', () => {
     expect(lines[0].stack).not.toContain('provider transport closed');
   });
 
+  it('persists the original terminal error class alongside the classified failure reason', async() => {
+    // risk: a failed manager job is reduced to an unreadable generic/other category
+    const { states, store, parsed } = harness([job([task()])]);
+    const terminal = { ...result('error', 'TypeError: wake returned an invalid state'), errorClass: 'TypeError' };
+
+    await settle(states, 0, terminal);
+
+    expect(store.durable.get('job-1')?.results[0]).toMatchObject({ errorClass: 'TypeError' });
+    expect(parsed()).toEqual([expect.objectContaining({ reason: 'error', errorClass: 'TypeError', error: 'TypeError: wake returned an invalid state' })]);
+  });
+
   it('logs nothing for a completed task', async() => {
     // risk: noise drowns real failures and inflates failure counts
     const { states, sink } = harness([job([task()])]);

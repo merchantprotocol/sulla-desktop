@@ -8,8 +8,12 @@ import path from 'node:path';
 import { AgentTranscriptRepository } from '../database/models/AgentTranscriptRepository';
 import { postgresClient } from '../database/PostgresClient';
 import { AgentTranscriptBackfillService, type AgentTranscriptBackfillCounts } from './AgentTranscriptBackfillService';
+import { AgentTranscriptDiskSpaceGuard, SystemTranscriptFreeSpaceProbe } from './AgentTranscriptDiskSpaceGuard';
 import { AgentTranscriptFileReader } from './AgentTranscriptFileReader';
 import { AgentTranscriptIngestor, RepositoryTranscriptJobTaskLookup, type TranscriptLogger } from './AgentTranscriptIngestor';
+import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitizer';
+import { AgentTranscriptRetentionService } from './AgentTranscriptRetentionService';
+import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
 import { AgentTranscriptWakeupQueue } from './AgentTranscriptWakeupQueue';
 import { WalletProvenanceFilter } from './WalletProvenanceFilter';
 
@@ -45,6 +49,11 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
   private readonly pendingFileStore: AgentTranscriptPendingFileStore;
   private readonly wakeupQueue: AgentTranscriptWakeupQueue;
   private readonly backfillService: AgentTranscriptBackfillService;
+  private readonly retentionService: AgentTranscriptRetentionService;
+  private readonly storagePolicy: AgentTranscriptStoragePolicy;
+  private readonly diskSpaceGuard: AgentTranscriptDiskSpaceGuard;
+  private retentionTimer: ReturnType<typeof setInterval> | null = null;
+  private retentionSweepRunning = false;
   private scanPromise: Promise<void> | null = null;
   private scanAgain = false;
   private recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -57,6 +66,18 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     private readonly clock: { now(): Date } = { now: () => new Date() },
   ) {
     this.repository = new AgentTranscriptRepository(postgresClient);
+    this.storagePolicy = AgentTranscriptStoragePolicy.fromEnvironment();
+    const diskDirectories = [
+      process.env.SULLA_DATABASE_DATA_DIR,
+      process.env.SULLA_AGENT_TRANSCRIPT_DISK_PATH,
+      '/mnt/data',
+      logsDir,
+    ].filter((directory): directory is string => Boolean(directory));
+    this.diskSpaceGuard = new AgentTranscriptDiskSpaceGuard(
+      new SystemTranscriptFreeSpaceProbe([...new Set(diskDirectories)]),
+      this.storagePolicy,
+      this.logger,
+    );
     this.fileReader = new AgentTranscriptFileReader();
     this.pendingFileStore = new AgentTranscriptPendingFileStore(logsDir);
     this.ingestor = new AgentTranscriptIngestor(
@@ -66,9 +87,15 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       new WalletProvenanceFilter(),
       this.logger,
       this.clock,
+      new AgentTranscriptPayloadSanitizer(this.storagePolicy.maxPayloadBytes),
+      this.diskSpaceGuard,
+      this.storagePolicy,
     );
     this.wakeupQueue = new AgentTranscriptWakeupQueue(this.ingestor, this.logger);
     this.backfillService = new AgentTranscriptBackfillService(logsDir, this.ingestor, this.repository, this.logger, this.clock);
+    this.retentionService = new AgentTranscriptRetentionService(this.repository, this.storagePolicy, this.logger, this.clock);
+    this.retentionTimer = setInterval(() => { void this.runRetentionSweep(); }, this.storagePolicy.retentionIntervalMs);
+    this.retentionTimer.unref?.();
     this.removeAvailabilityListener = postgresClient.onAvailable(() => this.scanAfterDatabaseAvailable());
   }
 
@@ -168,6 +195,8 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     this.wakeupQueue.dispose();
     if (this.recoveryRetryTimer) clearTimeout(this.recoveryRetryTimer);
     this.recoveryRetryTimer = null;
+    if (this.retentionTimer) clearInterval(this.retentionTimer);
+    this.retentionTimer = null;
   }
 
   private scanAfterDatabaseAvailable(): void {
@@ -181,8 +210,8 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
     }
     this.scanPromise = this.backfillService.scanRecovery()
       .then(counts => {
-        if (counts.errors > 0) {
-          this.logger.warn(`[AgentTranscriptRuntime] Recovery scan completed with ${ counts.errors } file errors`);
+        if (counts.errors > 0 || counts.pausedForDisk || counts.pausedForCapacity) {
+          if (counts.errors > 0) this.logger.warn(`[AgentTranscriptRuntime] Recovery scan completed with ${ counts.errors } file errors`);
           this.scheduleRecoveryRetry();
         } else {
           this.recoveryAttempts = 0;
@@ -277,5 +306,21 @@ export class AgentTranscriptRuntime implements AgentTranscriptRuntimePort {
       this.scanAfterDatabaseAvailable();
     }, delayMs);
     (this.recoveryRetryTimer as NodeJS.Timeout).unref?.();
+  }
+
+  private async runRetentionSweep(): Promise<void> {
+    if (!postgresClient.isConnected() || this.retentionSweepRunning) return;
+    this.retentionSweepRunning = true;
+    try {
+      const wasPaused = this.diskSpaceGuard.isPaused();
+      const canIngest = await this.diskSpaceGuard.canIngest();
+      if (wasPaused && canIngest) this.scanAfterDatabaseAvailable();
+      await this.retentionService.runOnce();
+    } catch (error) {
+      const name = error instanceof Error ? error.name : 'UnknownError';
+      this.logger.error(`[AgentTranscriptRuntime] Transcript retention sweep failed (${ name })`);
+    } finally {
+      this.retentionSweepRunning = false;
+    }
   }
 }

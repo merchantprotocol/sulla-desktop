@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import { agentDefinitionService } from './AgentDefinitionService';
 import { AgentJobTaskStatusPolicy } from './AgentJobTaskStatusPolicy';
+import { DelegatedTaskIdentityRestorer } from './DelegatedTaskIdentityRestorer';
 import { delegatedThreadPersistenceKey } from './DelegatedContainerKey';
 import { installWorkerRoute } from './WorkerModelRouting';
 import { resolveLaunchModelPrecedence } from '../languagemodels/modelPrecedence';
@@ -31,13 +32,17 @@ export function delegatedContainerPersistenceKey(identity: ParkedAgentIdentity):
 
 /** Resolves a durable parked thread without ever falling back to the default persona. */
 export class ParkedAgentRehydrator {
+  private readonly identityRestorer: DelegatedTaskIdentityRestorer;
+
   constructor(
     private readonly jobs: ParkedJobReader,
     private readonly definitions: AgentDefinitionReader,
     private readonly fail: (jobId: string, error: string) => Promise<void>,
     private readonly notifyFailure: (job: AgentJob, error: string) => void,
     private readonly taskStatusPolicy = new AgentJobTaskStatusPolicy(),
-  ) {}
+  ) {
+    this.identityRestorer = new DelegatedTaskIdentityRestorer(jobs, taskStatusPolicy);
+  }
 
   async isTerminalDelegatedThread(threadId: string): Promise<boolean> {
     const job = await this.jobs.findByTaskThread(threadId);
@@ -101,10 +106,9 @@ export class ParkedAgentRehydrator {
     state.metadata.isSubAgent = true;
     state.metadata.modelSlot = 'primary';
     state.metadata.subAgentDepth = Number(identity.task.depth) || 1;
-    state.metadata.delegatedJobId = identity.job.jobId;
-    state.metadata.delegatedTaskIndex = identity.taskIndex;
     state.metadata.modelDecisionTask = { jobId: identity.job.jobId, taskIndex: identity.taskIndex, generation: identity.task.generation ?? 1, threadId: identity.task.threadId };
     state.metadata.modelDecision = identity.task.modelDecision ?? { requested: precedence.requested, ran: null, step: precedence.step, ...(precedence.reason ? { reason: precedence.reason } : {}) };
+    this.identityRestorer.restore(state, identity.job, identity.taskIndex);
     if (identity.task.modelOverride) state.metadata.modelOverride = identity.task.modelOverride;
     else delete state.metadata.modelOverride;
     if (identity.task.inheritedModel && !precedence.workerModelRoute && precedence.step !== 'override') state.metadata.inheritedResumeModel = { ...identity.task.inheritedModel };

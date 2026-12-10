@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import '../../Support/TestHomeEnv';
 
 import { DecisionAnswerDelivery } from '../../../services/DecisionAnswerDelivery';
 vi.mock('@pkg/main/SleepPreventionService', () => ({ acquireChatActivity: () => {}, releaseChatActivity: () => {} }));
@@ -23,7 +25,7 @@ describe('private decision mailbox ownership', () => {
     vi.spyOn(agentJobLifecycle, 'hasLiveWaiter').mockReturnValue(flag === 'parkedWaiter');
     const service:any = Object.create(BackendGraphWebSocketService.prototype);
     service.hasActiveRun = () => false; service.inboxThread = () => undefined; service.dispatchToAgent = vi.fn();
-    expect(await service.wakeInbox({ channel: 'test', threadId: 'hidden' }, 'saved answer', [{ envelope: { kind: 'human' } }])).toBe('deferred');
+    expect(await service.wakeInbox({ channel: 'test', threadId: 'hidden' }, 'saved answer', [{ envelope: { kind: 'human', ids: {} } }])).toBe('deferred');
     expect(service.dispatchToAgent).not.toHaveBeenCalled();
     expect(await service.executeReadyTurn('test', 'sulla-desktop', 'saved answer', 'hidden', undefined, undefined, undefined, {}, [{ id: 'answer', attempt: 'attempt', body: 'saved' }])).toBe('deferred');
   });
@@ -53,7 +55,7 @@ async function answerTurnFixture(parked = false) {
   vi.spyOn(decisionService, 'startAnswers').mockResolvedValue(['decision-answer:q']);
   const finish = vi.spyOn(decisionService, 'finishAnswers').mockResolvedValue(undefined);
   const service:any = Object.create(backend.BackendGraphWebSocketService.prototype);
-  Object.assign(service, { runLocationResolver: { resolve: () => 'vm' }, activeAborts: new Map(), resumeContexts: new Map(), claimedCompletionEntries: () => [], prepareFreshTurn: () => {}, emitMessage: () => {}, agentInbox: { flush: () => Promise.resolve(0) } });
+  Object.assign(service, { runLocationResolver: { resolve: () => 'vm' }, activeAborts: new Map(), activeCompletionConsumptions: new Map(), resumeContexts: new Map(), claimedCompletionEntries: () => [], prepareFreshTurn: () => {}, emitMessage: () => {}, agentInbox: { flush: () => Promise.resolve(0) } });
   const run = () => service.executeReadyTurn('test', 'sulla-desktop', 'saved', 'thread', undefined, 'codex-luna-worker', 'keyboard', { source: 'agent_inbox', workerMappingNewHumanTurn: true }, [{ id: 'decision-answer:q', attempt: 'a', body: 'saved' }]);
   return { state, graph, service, finish, run };
 }
@@ -90,16 +92,15 @@ it('dispatches the queued answer using the persisted named receiver rather than 
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
   vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state: { metadata: { agentId: 'cached-agent' } } } as any);
   const service:any = Object.create(BackendGraphWebSocketService.prototype);
-  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set(); service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
+  service.activeAborts = new Map(); service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set(); service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
   await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'child', agentId: 'wrong-flush-agent' }, 'saved', [{ target: { agentId: 'codex-luna-worker' }, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'answer', answerAttempt: 'a' } } }]);
   expect(service.dispatchToAgent.mock.calls[0][5]).toBe('codex-luna-worker');
-  expect(GraphRegistry.get).not.toHaveBeenCalled();
 });
 
 it('admits one claimed answer as a normal deterministic user turn in its exact thread', async() => {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
   const service: any = Object.create(BackendGraphWebSocketService.prototype);
-  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set();
+  service.activeAborts = new Map(); service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set();
   service.decisionAnswerAdmitsOrdinaryInput = vi.fn().mockResolvedValue(true);
   service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
   const entry: any = {
@@ -121,7 +122,7 @@ it('admits one claimed answer as a normal deterministic user turn in its exact t
 it('does not coalesce different durable answer IDs into one transcript user message', async() => {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
   const service: any = Object.create(BackendGraphWebSocketService.prototype);
-  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set();
+  service.activeAborts = new Map(); service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set();
   service.agentInbox = { render: (entries: any[]) => entries[0].envelope.body };
   service.decisionAnswerAdmitsOrdinaryInput = vi.fn().mockResolvedValue(true);
   service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
@@ -141,15 +142,16 @@ it('uses the saved chat identity for legacy human rows with no recorded receiver
   const { GraphRegistry } = await import('../../../services/GraphRegistry');
   vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state: { metadata: { agentId: 'saved-original-agent' } } } as any);
   const service:any = Object.create(BackendGraphWebSocketService.prototype);
-  service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set(); service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
+  service.activeAborts = new Map(); service.inboxThread = () => undefined; service.decisionThreadOwned = () => false; service.deliveringDecisionThreads = new Set(); service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
   await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'child', agentId: 'wrong-flush-agent' }, 'saved', [{ target: {}, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'answer', answerAttempt: 'a' } } }]);
   expect(service.dispatchToAgent.mock.calls[0][5]).toBe('saved-original-agent');
 });
 
-it('dispatches an agent decision envelope as a system turn, never keyboard or a human mapping', async() => {
+it('dispatches an agent answer into the idle root asker thread when no chat tab is open', async() => {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
   const service: any = Object.create(BackendGraphWebSocketService.prototype);
-  service.inboxThread = () => undefined;
+  service.inboxThread = vi.fn(() => undefined);
+  service.activeAborts = new Map();
   service.deliveringDecisionThreads = new Set();
   service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
   const entry: any = {
@@ -157,8 +159,12 @@ it('dispatches an agent decision envelope as a system turn, never keyboard or a 
     envelope: { kind: 'decision', from: 'system:decision', body: '[Decision answered by agent Coding Manager]\nColor?: Blue', ids: { messageId: 'decision-answer:q', answerAttempt: 'attempt' } },
   };
 
-  await service.wakeInbox({ channel: 'sulla-desktop', threadId: 'asker' }, entry.envelope.body, [entry]);
+  const target = { channel: 'sulla-desktop', threadId: 'root-asker-thread', agentId: 'root-agent' };
+  await service.wakeInbox(target, entry.envelope.body, [entry]);
   const dispatch = service.dispatchToAgent.mock.calls[0];
+  expect(service.inboxThread).toHaveBeenCalledWith(target);
+  expect(dispatch[3]).toBe('root-asker-thread');
+  expect(dispatch[5]).toBe('root-agent');
   expect(dispatch[6]).toBe('system');
   expect(dispatch[7].workerMappingNewHumanTurn).toBe(false);
   expect(dispatch[8]).toEqual([{ id: 'decision-answer:q', attempt: 'attempt', body: entry.envelope.body }]);
@@ -176,7 +182,7 @@ describe('late answer receiver on the shared desktop channel', () => {
     vi.spyOn(GraphRegistry, 'get').mockReturnValue(options.live ? { state: { metadata: options.live } } as any : undefined);
     const load = vi.spyOn(store, 'loadThreadState').mockResolvedValue(options.saved === undefined ? null : options.saved === null ? null : { metadata: options.saved } as any);
     const service:any = Object.create(BackendGraphWebSocketService.prototype);
-    service.inboxThread = () => undefined; service.decisionThreadOwned = () => options.owned === true; service.deliveringDecisionThreads = new Set();
+    service.activeAborts = new Map(); service.inboxThread = () => undefined; service.decisionThreadOwned = () => options.owned === true; service.deliveringDecisionThreads = new Set();
     service.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
     return { service, load, receiver: () => service.dispatchToAgent.mock.calls[0]?.[5] };
   }
@@ -238,20 +244,36 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     );
     CREATE TABLE conversation_messages (
       id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversation_history(id) ON DELETE CASCADE,
-      seq BIGINT GENERATED ALWAYS AS IDENTITY, role TEXT NOT NULL, content TEXT, tool_calls JSONB, tool_call_id TEXT,
-      tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      seq BIGINT GENERATED ALWAYS AS IDENTITY, producer_id TEXT, role TEXT NOT NULL, content TEXT, tool_calls JSONB, tool_call_id TEXT,
+      tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, meta JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
-    );`;
+    );
+    CREATE TABLE human_decisions (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE TABLE agent_jobs (
+      job_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ,
+      task_count INTEGER NOT NULL DEFAULT 0, results JSONB NOT NULL DEFAULT '[]', tasks JSONB NOT NULL DEFAULT '[]', error TEXT,
+      parent_channel TEXT, parent_thread_id TEXT, parent_agent_id TEXT, visibility TEXT, parent_job_id TEXT,
+      parent_task_index INTEGER, project_task_ids JSONB NOT NULL DEFAULT '[]', completion_delivered_at TIMESTAMPTZ,
+      waiting_on_children INTEGER NOT NULL DEFAULT 0, restart_resume_count INTEGER NOT NULL DEFAULT 0,
+      dismissed_at TIMESTAMPTZ, stopped_by JSONB, stop_reason TEXT, orphaned_child_notices JSONB NOT NULL DEFAULT '[]'
+    );
+    CREATE TABLE agent_job_tasks (job_id TEXT NOT NULL, thread_id TEXT NOT NULL);
+  `;
   const answer = (agentId?: string) => [{ target: agentId ? { agentId } : {}, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'decision-answer:qa-late-grok-role-20261117', answerAttempt: 'a' } } }];
   let pg: any;
   let dir: string;
 
   /** Route the shared Postgres client to the in-process database, as the store and history model use it. */
-  async function database() {
+  async function initializeDatabase() {
     const { PGlite } = await import('@electric-sql/pglite');
-    const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
     pg = new PGlite();
     await pg.exec(SCHEMA);
+  }
+
+  async function routeDatabaseClient() {
+    const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
     const db = { query: async(text: string, params?: any[]) => { const r = await pg.query(text, params ?? []); return { rows: r.rows, rowCount: r.affectedRows ?? null } } };
     vi.spyOn(postgresClient, 'transaction').mockImplementation(async(work: any) => {
       await pg.query('BEGIN');
@@ -260,7 +282,10 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     vi.spyOn(postgresClient, 'query').mockImplementation(async(text: string, params?: any[]) => (await db.query(text, params)).rows as any);
     vi.spyOn(postgresClient, 'queryAll').mockImplementation(async(text: string, params?: any[]) => (await db.query(text, params)).rows as any);
     vi.spyOn(postgresClient, 'queryOne').mockImplementation(async(text: string, params?: any[]) => ((await db.query(text, params)).rows[0] ?? null) as any);
-    return db;
+    vi.spyOn(postgresClient, 'queryWithResult').mockImplementation(async(text: string, params?: any[]) => {
+      const result = await pg.query(text, params ?? []);
+      return { ...result, rowCount: result.affectedRows ?? null } as any;
+    });
   }
 
   /** The backend conversation SullaLogger recorded at thread creation, on the shared transport default. */
@@ -276,6 +301,11 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     ].map(line => JSON.stringify(line)).join('\n') + '\n');
     await pg.query(`INSERT INTO conversation_history (id, thread_id, type, channel_id, agent_id, log_file, last_active_at)
       VALUES ($1, $1, 'chat', 'sulla-desktop', 'sulla-desktop', $2, '2026-11-17T10:00:05Z')`, [BACKEND, logFile]);
+    const decisionId = 'qa-late-grok-role-20261117';
+    await pg.query(`INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, 'fixture-session', 'answered', $2::jsonb)`, [decisionId, JSON.stringify({
+      id: decisionId, kind: 'question', channel: 'sulla-desktop', conversationId: BACKEND, status: 'answered',
+      answeredBy: { kind: 'human' }, answerDelivery: 'queued', payload: {},
+    })]);
   }
 
   /** The renderer chat saved with its exact selection, then linked to the backend thread. */
@@ -301,16 +331,21 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     const load = vi.spyOn(store, 'loadThreadState').mockImplementation(id => states.load(id) as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue(live ? { state: { metadata: live } } as any : undefined);
     const inbox: any = Object.create(BackendGraphWebSocketService.prototype);
-    inbox.inboxThread = () => undefined; inbox.decisionThreadOwned = () => owned; inbox.deliveringDecisionThreads = new Set();
+    inbox.activeAborts = new Map(); inbox.inboxThread = () => undefined; inbox.decisionThreadOwned = () => owned; inbox.deliveringDecisionThreads = new Set();
     inbox.dispatchToAgent = vi.fn().mockResolvedValue('accepted');
     return { inbox, load, states, receiver: () => inbox.dispatchToAgent.mock.calls[0]?.[5] };
   }
 
-  beforeEach(async() => { await database(); await backendConversation() });
+  beforeAll(async() => { await initializeDatabase() });
+  beforeEach(async() => {
+    await pg.exec('TRUNCATE conversation_history, human_decisions, agent_jobs, agent_job_tasks RESTART IDENTITY CASCADE');
+    await routeDatabaseClient();
+    await backendConversation();
+  });
   afterEach(async() => {
-    await pg?.close();
     if (dir) (await import('node:fs')).rmSync(dir, { recursive: true, force: true });
   });
+  afterAll(async() => { await pg?.close(); });
 
   it.each([
     ['the recorded shared default', 'rebuilt from the conversation log', 'sulla-desktop'],

@@ -11,8 +11,13 @@
 // a tool called without an assetId acts on that tab instead of whatever the
 // human is looking at.
 
-import type { TabOwner } from './TabRegistry';
 import { randomUUID } from 'node:crypto';
+
+/** Stable execution identity used to choose an agent's convenient default tab. */
+export interface TabOwner {
+  kind:      'graph';
+  sessionId: string;
+}
 
 export class TabCaller {
   readonly owner?: TabOwner;

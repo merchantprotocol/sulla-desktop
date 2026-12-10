@@ -33,10 +33,10 @@ export class SynthesizeTabsWorker extends BaseTool {
 
     try {
       const caller = TabCaller.fromToolState(this.state);
-      const allSessions = await inlineBrowserSessionService.listForCaller(caller);
+      const allSessions = await inlineBrowserSessionService.listForAgents();
       const sessions = allSessions.filter(session => session.snapshot.status !== 'closed');
       if (sessions.length === 0) {
-        return { successBoolean: false, responseString: 'No inline browser sessions are available to this caller.' };
+        return { successBoolean: false, responseString: 'No browser tabs are open.' };
       }
 
       const targetSessions = requestedIds.length > 0
@@ -49,7 +49,7 @@ export class SynthesizeTabsWorker extends BaseTool {
       }
 
       const results = await Promise.all(targetSessions.map(async(session) => {
-        const bridgeResult = await resolveBridge(session.assetId, caller, 'Read page content');
+        const bridgeResult = await resolveBridge(session.snapshot.sessionId, caller, 'Read page content');
         if (!isBridgeResolved(bridgeResult)) return { assetId: session.assetId, title: '[unavailable]', url: '[omitted]', content: '' };
         const bridge = bridgeResult.bridge;
         let content = '';

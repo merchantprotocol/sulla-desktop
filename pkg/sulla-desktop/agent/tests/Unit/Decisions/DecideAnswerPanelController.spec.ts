@@ -266,10 +266,10 @@ describe('DecideAnswerPanelController for route-less and guarded rows', () => {
     expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', { id: humanOnly.id, conversationId: humanOnly.conversationId, action: 'denied' });
   });
 
-  it('shows the holding agent and refuses a direct answer while an any-authority request is with that agent', async() => {
-    // risk: permissions — while an agent holds the request, Decide is read-only and says who has it.
-    const held: DecisionRecord = {
-      ...question, id: 'held-question',
+  it('allows the human to answer while an ancestor is still the notification target', async() => {
+    // risk: answerability — the first notification recipient must not block Jonathon from answering in Decide.
+    const notified: DecisionRecord = {
+      ...question, id: 'notified-question',
       route: { authority: 'any', chain: [
         { threadId: 'manager', channel: 'coding-manager', agentId: 'coding-manager', label: 'Coding manager', kind: 'agent' },
         { threadId: 'human-root', channel: 'sulla-desktop', agentId: 'sulla', kind: 'human' },
@@ -277,12 +277,12 @@ describe('DecideAnswerPanelController for route-less and guarded rows', () => {
     };
     const ipc = successfulIpc();
     const panel = controller(ipc);
-    panel.select(held, 0, 'Staging', false);
+    panel.select(notified, 0, 'Staging', false);
 
-    expect(panel.agentHold(held)).toEqual({ agent: 'Coding manager', until: 5_000 });
-    expect(await panel.submit(held, 'answered')).toBe(false);
-    expect(panel.errorFor(held)).toBe('This request is with Coding manager right now.');
-    expect(ipc.invoke).not.toHaveBeenCalled();
+    expect(panel.agentHold(notified)).toEqual({ agent: 'Coding manager', until: 5_000 });
+    expect(panel.canAnswer(notified)).toBe(true);
+    expect(await panel.submit(notified, 'answered')).toBe(true);
+    expect(ipc.invoke).toHaveBeenCalledWith('decisions:resolve', expect.objectContaining({ id: notified.id, action: 'answered' }));
   });
 
   it.each([

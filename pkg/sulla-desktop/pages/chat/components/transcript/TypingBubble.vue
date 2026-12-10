@@ -6,7 +6,7 @@
 -->
 <template>
   <div v-if="state.shouldRender" class="typing-indicator-tail">
-    <div v-if="state.bubbleVisible" class="typing-indicator" role="status" :aria-label="bubbleLabel">
+    <div v-if="state.bubbleVisible" class="typing-indicator" role="status" :aria-label="state.kind === 'stalled' ? undefined : bubbleLabel">
       <span
         class="typing-indicator__bubble"
         :class="`typing-indicator__bubble--${state.kind}`"
@@ -22,6 +22,10 @@
           <path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.13 1.13M10.97 10.97l1.13 1.13M12.1 3.9l-1.13 1.13M5.03 10.97l-1.13 1.13" />
         </svg>
       </span>
+      <template v-if="state.kind === 'stalled'">
+        <span class="typing-indicator__stalled-label">{{ bubbleLabel }}</span>
+        <button v-if="canStop" type="button" class="typing-indicator__retry" @click="$emit('stop')">Stop</button>
+      </template>
     </div>
 
     <div v-else-if="state.kind === 'parked'" class="typing-indicator__parked" role="status">
@@ -52,11 +56,13 @@ import { computed } from 'vue';
 
 import type { TypingIndicatorSnapshot } from './TypingIndicatorState';
 
-const props = defineProps<{ state: Readonly<TypingIndicatorSnapshot> }>();
-defineEmits<{ retry: [] }>();
+const props = defineProps<{ state: Readonly<TypingIndicatorSnapshot>; canStop?: boolean }>();
+defineEmits<{ retry: []; stop: [] }>();
 
 const bubbleLabel = computed(() => {
-  if (props.state.kind === 'stalled') return 'Sulla has stalled';
+  if (props.state.kind === 'stalled') {
+    return props.state.toolName ? `No recent progress · Last tool: ${ props.state.toolName }` : 'No recent progress';
+  }
   if (props.state.kind === 'tool') return `Sulla is using ${props.state.toolName ?? 'a tool'}`;
   return 'Sulla is thinking';
 });
@@ -80,6 +86,7 @@ const toolShown = computed(() => Boolean(props.state.toolName) && (props.state.k
 .typing-indicator__layer--shown .typing-indicator__dot { animation: typing-indicator-dot 1.9s cubic-bezier(.45, 0, .55, 1) infinite; animation-delay: calc(var(--dot-index) * 190ms); }
 .typing-indicator__tool { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
 .typing-indicator__tool.typing-indicator__layer--shown { animation: typing-indicator-tool 1.9s cubic-bezier(.45, 0, .55, 1) infinite alternate; }
+.typing-indicator__stalled-label { color: var(--status-warning); font-size: 13px; align-self: center; }
 .typing-indicator__bubble--stalled { color: var(--status-warning); background: color-mix(in srgb, var(--status-warning) 16%, var(--bg-surface)); }
 .typing-indicator__bubble--stalled .typing-indicator__layer--shown .typing-indicator__dot { animation: none; opacity: .95; background: var(--status-warning); }
 .typing-indicator__bubble--stalled .typing-indicator__tool.typing-indicator__layer--shown { animation: none; opacity: .95; }

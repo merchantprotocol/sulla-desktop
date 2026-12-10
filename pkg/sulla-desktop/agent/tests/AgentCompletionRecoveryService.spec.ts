@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
+import { AgentCompletionServiceProvider } from '../app/Providers/AgentCompletionServiceProvider';
 import { AgentCompletionInboxService } from '../app/Services/AgentCompletionInboxService';
 import { AgentCompletionRecoveryService } from '../app/Services/AgentCompletionRecoveryService';
 import { CompletionAcknowledgementService } from '../app/Services/CompletionAcknowledgementService';
@@ -229,5 +230,19 @@ describe('AgentCompletionRecoveryService', () => {
     expect(inbox.format(entries)).toContain('[re-delivery: first delivered at');
     expect(inbox.format(entries)).toContain('[job state: parked]');
     recovery.dispose();
+  });
+
+  it('does not arm the background sweep timer on provider construction until a dispatcher or recovery starts it', () => {
+    // risk: non-Desktop processes (such as sulla-tools) import AgentCompletionInbox transitively via DecisionService;
+    // starting a 2-minute sweep on import pulls Desktop's jobRegistry graph into containers that have no dispatcher.
+    const provider = new AgentCompletionServiceProvider();
+    try {
+      expect(provider.recovery.isRunning()).toBe(false);
+      provider.registerIdleDispatcher(() => undefined);
+      expect(provider.recovery.isRunning()).toBe(true);
+    } finally {
+      provider.dispose();
+    }
+    expect(provider.recovery.isRunning()).toBe(false);
   });
 });

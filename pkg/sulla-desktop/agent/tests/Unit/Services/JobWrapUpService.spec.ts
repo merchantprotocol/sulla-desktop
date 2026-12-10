@@ -18,7 +18,13 @@ class FakeTimer implements JobWrapUpTimer {
 
 class FakeMessages implements JobWrapUpMessageSender {
   readonly sent: Array<{ jobId: string; taskIndex?: number; message: string }> = [];
-  async send(input: { jobId: string; taskIndex?: number; message: string }): Promise<void> { this.sent.push(input); }
+  readonly ids = new Map<number, string>();
+  async send(input: Parameters<JobWrapUpMessageSender['send']>[0]): Promise<void> {
+    this.sent.push(input);
+    const id = `wrapup-${ input.taskIndex }`;
+    this.ids.set(input.taskIndex ?? -1, id);
+    await input.onQueued?.({ id, taskIndex: input.taskIndex ?? -1, threadId: 'worker-thread' });
+  }
 }
 
 class FakeStops {
@@ -33,8 +39,11 @@ describe('JobWrapUpService', () => {
     // risk: lifecycle — a sibling worker must not receive a stop request or hard stop.
     const timer = new FakeTimer(); const messages = new FakeMessages(); const stops = new FakeStops();
     const service = new JobWrapUpService(stops as any, messages, timer);
-    await service.request('job-1', [1], principal, 'reason', 1, 'return now');
+    const receipts = await service.request('job-1', [1], principal, 'reason', 1, 'return now');
     expect(messages.sent).toHaveLength(1); expect(messages.sent[0].taskIndex).toBe(1);
+    expect(receipts).toEqual([{ taskIndex: 1, delivery: 'queued' }]);
+    expect(timer.callbacks.size).toBe(0);
+    service.messagesConsumed(['wrapup-1'], 'worker-thread');
     service.taskSettled('job-1', 1); timer.elapse();
     expect(stops.stopped).toEqual([]); expect(timer.cancelled).toHaveLength(1);
   });
@@ -43,8 +52,24 @@ describe('JobWrapUpService', () => {
     // risk: lifecycle — grace expiry must stop exactly one task, not cascade to siblings.
     const timer = new FakeTimer(); const messages = new FakeMessages(); const stops = new FakeStops();
     const service = new JobWrapUpService(stops as any, messages, timer);
-    await service.request('job-1', [0], principal, 'reason', 1, 'return now');
+    const receipts = await service.request('job-1', [0], principal, 'reason', 1, 'return now');
+    expect(receipts).toEqual([{ taskIndex: 0, delivery: 'queued' }]);
+    timer.elapse();
+    expect(stops.stopped).toEqual([]);
+    service.messagesConsumed(['wrapup-0'], 'worker-thread');
     timer.elapse();
     expect(stops.stopped).toEqual([['job-1', 0]]);
+  });
+
+  it('does not start the grace timer for a similarly named receipt on another thread', async() => {
+    // risk: a sibling task's provider acknowledgement must not start this worker's hard-stop timer.
+    const timer = new FakeTimer(); const messages = new FakeMessages(); const stops = new FakeStops();
+    const service = new JobWrapUpService(stops as any, messages, timer);
+    await service.request('job-1', [0], principal, 'reason', 1, 'return now');
+
+    service.messagesConsumed(['wrapup-0'], 'sibling-thread');
+    timer.elapse();
+    expect(stops.stopped).toEqual([]);
+    expect(timer.callbacks.size).toBe(0);
   });
 });

@@ -140,6 +140,7 @@ import { openDocumentTab, openWorkspaceTab, orderPinnedFirst, useBrowserTabs, ge
 import type { BrowserTab as BrowserTabDescriptor } from '@pkg/composables/useBrowserTabs';
 import { selectTabAfterRemoval } from '@pkg/composables/tabSelection';
 import { supportsDocumentEditor } from '@pkg/pages/files/editor/editorTypes';
+import { BookmarksPaneOpener } from '@pkg/pages/BookmarksPaneOpener';
 import { FilesOpenDestinationRouter } from '@pkg/pages/files/FilesOpenDestinationRouter';
 import { FilesOpenCommandHandler } from '@pkg/pages/files/FilesOpenCommandHandler';
 import { shouldShowVaultUnlockOverlay, useVaultUnlock } from '@pkg/composables/useVaultUnlock';
@@ -486,6 +487,7 @@ const activeTabInfo = computed(() => {
 function toggleBookmarks(open = !bookmarksOpen.value) {
   bookmarksOpen.value = open;
 }
+const bookmarksPaneOpener = new BookmarksPaneOpener(open => toggleBookmarks(open));
 
 function toggleChatFiles():void {
   chatFilesRail.requestToggle();
@@ -519,7 +521,18 @@ function onConversationsExit(): void {
   conversationShellPolicy.exit(typeof back === 'string' && !!back, () => router.back(), () => onModeRailSelect('chat'));
 }
 
+function openCaptureStudio(): void {
+  const existing = browserTabs.find(tab => tab.mode === 'capture-studio');
+  const target = existing ?? createTab('about:blank', { mode: 'capture-studio' });
+  router.push(`/Browser/${ target.id }`);
+}
+
 function onModeRailSelect(mode: string, subTab?: string) {
+  if (mode === 'capture-studio') {
+    openCaptureStudio();
+    return;
+  }
+
   // Always spawn a new tab for the clicked mode instead of mutating the
   // active one — rail clicks should behave like "open a new <mode> tab".
   const url = mode === 'browser' ? 'https://www.google.com' : 'about:blank';
@@ -631,6 +644,10 @@ function onAgentCommand(_event: any, args: any) {
     window.dispatchEvent(new CustomEvent('sulla:secretary-stop'));
     break;
   }
+  case 'open-bookmarks': {
+    bookmarksPaneOpener.open();
+    break;
+  }
   case 'open-tab': {
     // `packages` is the user-facing name of the `marketplace` view.
     const requestedMode = args.mode === 'packages' ? 'marketplace' : args.mode;
@@ -641,9 +658,7 @@ function onAgentCommand(_event: any, args: any) {
       break;
     }
     if (mode === 'capture-studio') {
-      const existing = browserTabs.find(tab => tab.mode === 'capture-studio');
-      const target = existing ?? createTab('about:blank', { mode: 'capture-studio' });
-      router.push(`/Browser/${ target.id }`);
+      openCaptureStudio();
       break;
     }
     if (mode === 'preferences' || mode === 'docker') {
@@ -652,6 +667,17 @@ function onAgentCommand(_event: any, args: any) {
     }
     if (mode === 'files' && args.fileId && args.path && supportsDocumentEditor(args.path)) {
       openDocumentTab({ fileId: args.fileId, path: args.path, collectionId: args.collectionId });
+      break;
+    }
+    if (args.reuseExisting === true) {
+      const studioSection = isStudioSection(args.studioSection)
+        ? args.studioSection
+        : mode === 'routines' ? 'workflows' : mode === 'marketplace' ? 'browse' : undefined;
+      const existing = browserTabs.find(tab => tab.mode === mode || (mode === 'conversations' && tab.mode === 'secretary'));
+      const url = mode === 'browser' ? 'https://www.google.com' : 'about:blank';
+      const tab = existing ?? createTab(url, { mode: mode || 'welcome', studioSection });
+      if (existing && studioSection) updateTab(existing.id, { studioSection });
+      router.push(`/Browser/${ tab.id }`);
       break;
     }
     const filesNavigation = mode === 'files' && (args.fileId || args.path || args.section)

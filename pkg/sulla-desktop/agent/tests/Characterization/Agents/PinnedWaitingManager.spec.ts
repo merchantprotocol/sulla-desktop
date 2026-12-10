@@ -17,7 +17,7 @@ import { parkedAgentRehydrator } from '../../../services/ParkedAgentRehydrator';
 import { ThreadGraphCache } from '../../../services/ThreadGraphCache';
 import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 
-import type { AgentTaskWait, AgentTaskWaitRepository } from '../../../app/Repositories/AgentTaskWaitRepository';
+import { AgentTaskWaitRepository, type AgentTaskWait } from '../../../app/Repositories/AgentTaskWaitRepository';
 
 vi.mock('electron', () => ({
   app:         { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false },
@@ -31,26 +31,33 @@ vi.mock('../../../services/AgentExecutionReadiness', () => ({
 }));
 
 /** In-memory durable wait repository: the database boundary, not the scheduler, is faked. */
-class MemoryWaitRepository implements Pick<AgentTaskWaitRepository, 'scheduled' | 'claim' | 'release'> {
+class MemoryWaitRepository implements Pick<AgentTaskWaitRepository, 'scheduled' | 'claim' | 'release' | 'completeClaim'> {
   readonly retries: number[] = [];
 
   constructor(public row: AgentTaskWait) {}
 
   scheduled(): Promise<AgentTaskWait[]> {
-    return Promise.resolve(this.row.state === 'scheduled' ? [this.row] : []);
+    return Promise.resolve(this.row.state === 'scheduled' ||
+      (this.row.state === 'claimed' && this.row.claimedUntil != null && this.row.claimedUntil.getTime() <= Date.now()) ? [this.row] : []);
   }
 
   claim(): Promise<AgentTaskWait | null> {
-    if (this.row.state !== 'scheduled') return Promise.resolve(null);
-    this.row = { ...this.row, state: 'claimed' };
+    if (this.row.state !== 'scheduled' && !(this.row.state === 'claimed' && this.row.claimedUntil != null && this.row.claimedUntil.getTime() <= Date.now())) return Promise.resolve(null);
+    this.row = { ...this.row, state: 'claimed', claimedUntil: new Date(Date.now() + AgentTaskWaitRepository.CLAIM_LEASE_MS) };
     return Promise.resolve(this.row);
   }
 
-  release(_jobId: string, _taskIndex: number, wakeAt: Date): Promise<AgentTaskWait | null> {
-    if (this.row.state !== 'claimed') return Promise.resolve(null);
+  release(_jobId: string, _taskIndex: number, wakeAt: Date, claimedUntil: Date): Promise<AgentTaskWait | null> {
+    if (this.row.state !== 'claimed' || this.row.claimedUntil?.getTime() !== claimedUntil.getTime()) return Promise.resolve(null);
     this.retries.push(wakeAt.getTime());
-    this.row = { ...this.row, state: 'scheduled', wakeAt };
+    this.row = { ...this.row, state: 'scheduled', wakeAt, claimedUntil: null };
     return Promise.resolve(this.row);
+  }
+
+  completeClaim(_jobId: string, _taskIndex: number, claimedUntil: Date): Promise<boolean> {
+    if (this.row.state !== 'claimed' || this.row.claimedUntil?.getTime() !== claimedUntil.getTime()) return Promise.resolve(false);
+    this.row = { ...this.row, claimedUntil: null };
+    return Promise.resolve(true);
   }
 }
 

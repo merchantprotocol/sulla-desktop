@@ -9,9 +9,12 @@ vi.mock('@pkg/window/agentWindowTrust', () => ({ agentWindowFromSender: vi.fn(()
 vi.mock('@pkg/main/browserTabs/InlineBrowserSessionService', () => ({ inlineBrowserSessionService: {} }));
 vi.mock('@pkg/window/internalTabViewManager', () => ({ InternalTabViewManager: { getInstance: () => ({ chatTabHosts: () => [] }) } }));
 vi.mock('@pkg/agent/database/models/ConversationHistoryModel', () => ({ ConversationHistoryModel: { getByIds: vi.fn(async() => new Map()) } }));
+vi.mock('@pkg/utils/ipcRenderer', () => ({ ipcRenderer: {} }));
 
 import type { InlineBrowserSessionSnapshot } from '@pkg/shared/inlineBrowser';
 import type { InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
+import { InlineBrowserSessionStore, type InlineBrowserSessionIpc as RendererInlineBrowserSessionIpc } from '@pkg/pages/chat/services/browser/InlineBrowserSessionStore';
+import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from '@pkg/pages/chat/services/browser/InlineBrowserTranscriptProjection';
 import { InlineBrowserSessionIpc } from './InlineBrowserSessionIpc';
 
 const snapshot = (sessionId: string, rootThreadId: string): InlineBrowserSessionSnapshot => ({
@@ -35,6 +38,8 @@ function harness() {
   const shellSender = owner.webContents;
   const firstHost = { isDestroyed: () => false, send: vi.fn() };
   const secondHost = { isDestroyed: () => false, send: vi.fn() };
+  const unindexedHost = { isDestroyed: () => false, send: vi.fn() };
+  const unregisteredHost = { isDestroyed: () => false, send: vi.fn() };
   const utilityHost = { isDestroyed: () => false, send: vi.fn() };
   const unlistedSender = { isDestroyed: () => false, send: vi.fn() };
   const sessionsList = [snapshot('session-1', 'root-1'), snapshot('session-2', 'root-2')];
@@ -51,12 +56,14 @@ function harness() {
     chatTabHosts: () => [
       { tabId: 'tab-1', contents: firstHost, descriptor: { mode: 'chat', agentChat: { threadId: 'root-1' } } },
       { tabId: 'tab-2', contents: secondHost, descriptor: { mode: 'chat', agentChat: { threadId: 'root-2' } } },
+      { tabId: 'cdp-chat-tab', contents: unindexedHost, descriptor: { mode: 'chat' } },
+      { tabId: 'unregistered-chat-tab', contents: unregisteredHost, descriptor: { mode: 'chat' } },
     ],
   };
   const handlers = new Map<string, (...args: any[]) => unknown>();
   const context = { ipc: { handle: (channel: string, handler: (...args: any[]) => unknown) => handlers.set(channel, handler) } } as never;
   const senderWindow = (sender: unknown) => {
-    if ([shellSender, firstHost, secondHost, utilityHost].includes(sender as never)) return owner as never;
+    if ([shellSender, firstHost, secondHost, unindexedHost, unregisteredHost, utilityHost].includes(sender as never)) return owner as never;
     if (sender === otherWindow.webContents) return otherWindow as never;
     return null;
   };
@@ -69,6 +76,8 @@ function harness() {
     shellSender,
     firstHost,
     secondHost,
+    unindexedHost,
+    unregisteredHost,
     utilityHost,
     unlistedSender,
     sessions,
@@ -149,9 +158,11 @@ describe('InlineBrowserSessionIpc', () => {
     expect(state.sessions.setPlacement).not.toHaveBeenCalled();
   });
 
-  it('broadcasts a session update to its owning shell and only the matching chat tab host', async() => { // risk: default per-tab-process chat never receives live session changes or another chat's state
+  it('routes a session update to a chat whose live thread was registered before its descriptor/history row', async() => { // risk: a new/CDP-created chat misses the only live event before its thread is persisted
     const state = harness();
     await state.ipc.register(state.context);
+    const list = state.handlers.get('inline-browser:list')!;
+    await expect(list({ sender: state.unindexedHost }, 'root-1')).resolves.toEqual([state.sessionsList[0]]);
 
     state.getUpdated()?.(state.sessionsList[0]);
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -159,5 +170,37 @@ describe('InlineBrowserSessionIpc', () => {
     expect(state.owner.webContents.send).toHaveBeenCalledWith('inline-browser:session-updated', state.sessionsList[0]);
     expect(state.firstHost.send).toHaveBeenCalledWith('inline-browser:session-updated', state.sessionsList[0]);
     expect(state.secondHost.send).not.toHaveBeenCalled();
+    expect(state.unindexedHost.send).toHaveBeenCalledWith('inline-browser:session-updated', state.sessionsList[0]);
+    expect(state.unregisteredHost.send).not.toHaveBeenCalled();
+  });
+
+  it('projects a session update from the live transcript host registration through the real store/projection path', async() => { // risk: transcript visibility — the session must render even before a CDP-created chat has a history row
+    const state = harness();
+    await state.ipc.register(state.context);
+    let rendererListener: ((event: unknown, value: InlineBrowserSessionSnapshot) => void) | undefined;
+    const rendererIpc = {
+      invoke: vi.fn(async(channel: string, rootThreadId: string) => state.handlers.get(channel)?.({ sender: state.unindexedHost }, rootThreadId) ?? []),
+      on: vi.fn((_channel: string, listener: typeof rendererListener) => { rendererListener = listener; }),
+      removeListener: vi.fn(),
+    } as unknown as RendererInlineBrowserSessionIpc;
+    const store = new InlineBrowserSessionStore(rendererIpc);
+    state.unindexedHost.send.mockImplementation((channel, value) => {
+      if (channel === 'inline-browser:session-updated') rendererListener?.({}, value as InlineBrowserSessionSnapshot);
+    });
+
+    const session = state.sessionsList[0];
+    state.sessionsList.splice(0, 1);
+    await store.load('root-1');
+    state.sessionsList.push(session);
+    state.getUpdated()?.(session);
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    const sessions = store.forThread('root-1');
+    const expansion = new InlineBrowserCardExpansionState();
+    expansion.sync(sessions, 'root-1');
+    const rows = new InlineBrowserTranscriptProjection().project([], sessions, 'root-1', expansion);
+    expect(rows.map(row => row.id)).toEqual(['inline-browser:session-1']);
+    expect(store.forThread('root-2')).toEqual([]);
+    store.dispose();
   });
 });

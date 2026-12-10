@@ -60,36 +60,34 @@ postgresSuite('DecisionRouteTransition CAS with real Postgres', () => {
     expect(stored.record.route?.history.length).toBe(outcomes[0] ? 1 : 2);
   });
 
-  it('rejects agent answers to human-only questions and every agent approval action', async() => {
-    // risk: authorization — even a future caller that bypasses DecisionAuthorityPolicy cannot answer human-only questions or deny/pass/approve approvals.
-    const questionId = `decision-human-only-${ randomUUID() }`;
+  it('accepts an ancestor agent approval on a human-only legacy route while preserving route-chain integrity', async() => {
+    // risk: permissions — any persisted ancestor may approve a legacy human-labeled decision; an outsider cannot.
     const approvalId = `decision-agent-grant-${ randomUUID() }`;
-    const route = (authority: 'human' | 'any') => ({
-      authority,
+    const route = () => ({
+      authority: 'human' as const,
       chain: [
         { threadId: 'parent-thread', channel: 'chat', agentId: 'parent', jobId: 'parent-job', taskIndex: 0, kind: 'agent' as const },
+        { threadId: 'grandparent-thread', channel: 'chat', agentId: 'grandparent', jobId: 'root-job', taskIndex: 0, kind: 'agent' as const },
         { threadId: 'root-thread', channel: 'chat', agentId: 'human', kind: 'human' as const },
       ],
       holderIndex: 0, holderSince: Date.now(), history: [],
     });
-    const makeRecord = (id: string, kind: 'question' | 'approval', authority: 'human' | 'any'): DecisionRecord => ({
-      id, conversationId: 'asker-thread', channel: 'chat', title: 'Pick one', kind,
+    const makeRecord = (id: string): DecisionRecord => ({
+      id, conversationId: 'asker-thread', channel: 'chat', title: 'Publish this version?', kind: 'approval',
       status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
-      route: route(authority),
+      route: route(),
     });
-    await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb), ($5, $2, $3, $6::jsonb)',
-      [questionId, 'decision-cas-test', 'pending', JSON.stringify(makeRecord(questionId, 'question', 'human')),
-        approvalId, JSON.stringify(makeRecord(approvalId, 'approval', 'human'))]);
+    await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)',
+      [approvalId, 'decision-cas-test', 'pending', JSON.stringify(makeRecord(approvalId))]);
 
-    await expect(repository.settleAs(questionId, 0, { kind: 'agent', threadId: 'parent-thread' }, 'answered', { status: 'answered', attention: 'answered' } as any)).resolves.toBe(false);
-    await expect(repository.settleAs(approvalId, 0, { kind: 'agent', threadId: 'parent-thread' }, 'denied', { status: 'denied' } as any)).resolves.toBe(false);
-    await expect(repository.settleAs(approvalId, 0, { kind: 'agent', threadId: 'parent-thread' }, 'approved', { status: 'approved' } as any)).resolves.toBe(false);
-    await expect(repository.advanceHolder(questionId, 0, { kind: 'agent', threadId: 'parent-thread' }, { holderIndex: 1 }, {
-      threadId: 'parent-thread', agentId: 'parent', action: 'passed', at: Date.now(),
-    })).resolves.toBe(false);
-    await expect(repository.advanceHolder(approvalId, 0, { kind: 'agent', threadId: 'parent-thread' }, { holderIndex: 1 }, {
-      threadId: 'parent-thread', agentId: 'parent', action: 'passed', at: Date.now(),
-    })).resolves.toBe(false);
+    await expect(repository.settleAs(approvalId, 0, { kind: 'agent', threadId: 'outsider-thread' }, 'denied',
+      { status: 'denied' } as any)).resolves.toBe(false);
+    await expect(repository.settleAs(approvalId, 0, { kind: 'agent', threadId: 'grandparent-thread' }, 'approved',
+      { status: 'approved', answeredBy: { kind: 'agent', threadId: 'grandparent-thread', agentId: 'grandparent' } } as any, [
+        { threadId: 'grandparent-thread', agentId: 'grandparent', action: 'approved', at: Date.now() },
+      ])).resolves.toBe(true);
+    await expect(repository.settleAs(approvalId, 0, { kind: 'agent', threadId: 'parent-thread' }, 'denied',
+      { status: 'denied' } as any)).resolves.toBe(false);
   });
 
   it('rejects agent answers through both late-delivery SQL paths when a legacy question has no route', async() => {

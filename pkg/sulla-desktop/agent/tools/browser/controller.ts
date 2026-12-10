@@ -12,7 +12,7 @@ import {
 import { BaseTool, type ToolResponse } from '../base';
 import { toolRegistry } from '../registry';
 
-import type { TabOwner } from '@pkg/main/browserTabs/TabRegistry';
+import type { TabOwner } from '@pkg/main/browserTabs/TabCaller';
 
 /** Provider-neutral scheduled-graph delegation to Sulla's in-app Browser. */
 export class GraphBrowserControllerWorker extends BaseTool {

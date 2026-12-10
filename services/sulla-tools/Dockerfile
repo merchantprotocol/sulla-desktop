@@ -17,6 +17,9 @@ COPY pkg/sulla-desktop/vault-broker ./pkg/sulla-desktop/vault-broker
 COPY pkg/sulla-desktop/utils ./pkg/sulla-desktop/utils
 # The catalog import check loads model discovery, which uses the Vault relay's Sulla Cloud host constant.
 COPY services/sulla-vault/src/sullaCloudRelay.ts ./services/sulla-vault/src/sullaCloudRelay.ts
+# IntegrationService (loaded by the catalog) recognizes human website-login handles with this
+# dependency-free helper shared with the Vault authority.
+COPY services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts ./services/sulla-vault/src/localAuthority/WebsiteLoginMetadata.ts
 # The settings model the catalog loads imports the primary color tokens (dependency-free).
 COPY pkg/sulla-desktop/config/primaryColor.ts ./pkg/sulla-desktop/config/primaryColor.ts
 # The startup migrations share the built-in agent rename table with Desktop.
@@ -43,6 +46,8 @@ USER node
 RUN env -u SULLA_DATABASE_URL NODE_ENV=production node --import tsx --input-type=module -e "try { await import('./services/sulla-tools/src/index.ts'); throw new Error('Expected tools startup configuration validation'); } catch (error) { if (error.message !== 'SULLA_DATABASE_URL is required') throw error; }"
 # Keep the container authority inert even as Desktop's first-run module evolves.
 RUN ./node_modules/.bin/tsx -e "import('/app/pkg/sulla-desktop/main/firstRun/pendingCredentials.ts').then(m=>{if(m.getPendingCredential('grok')!==undefined||m.hasPendingCredential('grok'))process.exit(1)})"
+# Loading the container's tool approval registration must not arm Desktop's agent completion recovery sweep.
+RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/toolDecisionPortRegistration.ts').then(async()=>{const{agentCompletionProvider}=await import('./pkg/sulla-desktop/agent/app/Providers/AgentCompletionServiceProvider.ts');if(agentCompletionProvider.recovery.isRunning())process.exit(1)})"
 # Import the real catalog entrypoint so every manifest/registry dependency must
 # resolve while the image is built, rather than failing later in production.
 RUN ./node_modules/.bin/tsx -e "import('./services/sulla-tools/src/catalog.ts').then(({initializeCatalog})=>initializeCatalog())"

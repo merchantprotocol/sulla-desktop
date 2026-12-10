@@ -28,6 +28,8 @@ const MCP_SESSION_TTL_MS = 4 * 60 * 60_000 + 30 * 60_000;
 const STALL_TIMEOUT_MS = 15 * 60_000;
 
 export interface CliAgentEventResult {
+  /** Provider-specific evidence that a model step received the submitted prompt. */
+  modelRequestStarted?: boolean;
   text?:      string;
   terminal?:  boolean;
   sessionId?: string;
@@ -294,15 +296,15 @@ export class CliAgentService extends BaseLanguageModel {
     if (!rawPrompt.trim()) throw new Error(`${ this.spec.name } received no extractable prompt.`);
 
     const systemPrompt = systemPromptFromMessages(messages);
-    const workerPrompt = await prepareWorkerTurnPrompt(options.state, rawPrompt);
+    const preparedWorkerPrompt = await prepareWorkerTurnPrompt(options.state, rawPrompt);
     if (options.signal?.aborted) {
       const error = new Error(`${ this.spec.name } run aborted`);
       error.name = 'AbortError';
       throw error;
     }
     const prompt = this.spec.systemPromptInUserMessage && systemPrompt
-      ? `<system_instructions>\n${ systemPrompt }\n</system_instructions>\n\n${ workerPrompt }`
-      : workerPrompt;
+      ? `<system_instructions>\n${ systemPrompt }\n</system_instructions>\n\n${ preparedWorkerPrompt.prompt }`
+      : preparedWorkerPrompt.prompt;
     const mcpSession = this.registerMcpSession(options.state);
     const context: CliAgentRunContext = {
       existingSession,
@@ -334,7 +336,6 @@ export class CliAgentService extends BaseLanguageModel {
     });
     proc.once('spawn', () => {
       options.diagnosticRun?.runtimeExecStarted();
-      callbacks.onModelRequestStart?.();
     });
 
     return await new Promise((resolve, reject) => {
@@ -433,6 +434,11 @@ export class CliAgentService extends BaseLanguageModel {
         let parsed: any;
         try { parsed = JSON.parse(trimmed) } catch { return }
         const event = this.spec.parseEvent(parsed);
+        if (event.modelRequestStarted) {
+          callbacks.onModelRequestStart?.();
+          void preparedWorkerPrompt.acknowledge().catch(error =>
+            log.warn(`[${ this.spec.name }] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
+        }
         if (event.toolState?.toolUseId) {
           // A failed, errored or cancelled call is over too; only 'started' holds the run open.
           if (event.toolState.status !== 'started') liveness.toolFinished(event.toolState.toolUseId);

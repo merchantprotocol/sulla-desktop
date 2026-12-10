@@ -665,6 +665,14 @@ function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
     const position = popupAnchor.locate(anchor, getScrollEl() ?? undefined);
 
     if (!current || !position) return undefined;
+    const bounds = anchor.getBoundingClientRect();
+    const scrollBounds = getScrollEl()?.getBoundingClientRect();
+    const left = Math.max(bounds.left, scrollBounds?.left ?? 0, 0);
+    const top = Math.max(bounds.top, scrollBounds?.top ?? 0, 0);
+    const right = Math.min(bounds.right, scrollBounds?.right ?? window.innerWidth, window.innerWidth);
+    const bottom = Math.min(bounds.bottom, scrollBounds?.bottom ?? window.innerHeight, window.innerHeight);
+
+    if (right <= left || bottom <= top) return undefined;
     const state = groupDotState(current) ?? 'idle';
     const status = state === 'idle' && current.loading ? 'Loading' : ACTIVITY_LABEL[state];
     const detail = current.statusLine === status ? '' : current.statusLine;
@@ -672,6 +680,7 @@ function scheduleTabHover(event: PointerEvent, tab: HeaderTab): void {
     return {
       ...position,
       id:     crypto.randomUUID(),
+      tabRect: { x: left, y: top, width: right - left, height: bottom - top },
       title:  current.label,
       status: current.preview ? `Preview · ${ status }` : status,
       detail,

@@ -6,7 +6,7 @@
 -->
 <template>
   <div v-show="currentLayout !== 'sidebyside'" class="screen-preview"
-    @contextmenu.prevent="$emit(primarySource?.type === 'camera' ? 'show-camera-menu' : 'show-screen-menu', $event, primarySource?.id)"
+    @contextmenu.prevent="$emit(primarySource?.type === 'camera' ? 'show-camera-menu' : 'show-screen-menu', $event, primarySource?.id, 'primary')"
   >
     <div v-if="primarySource" class="live-source-controls">
       <button type="button" class="live-source-action" :aria-label="pausedSources[primarySource.id] ? `Resume ${primarySource.name}` : `Pause ${primarySource.name}`" @click.stop="$emit('toggle-pause', primarySource.id)">{{ pausedSources[primarySource.id] ? '▶' : 'Ⅱ' }}</button>
@@ -54,7 +54,7 @@
   <!-- Full-screen camera (shown in camonly layout) -->
   <div
     class="fullscreen-camera"
-    @contextmenu.prevent="$emit(primarySource?.type === 'screen' ? 'show-screen-menu' : 'show-camera-menu', $event, primarySource?.id)"
+    @contextmenu.prevent="$emit(primarySource?.type === 'screen' ? 'show-screen-menu' : 'show-camera-menu', $event, primarySource?.id, 'primary')"
   >
     <div v-if="primarySource" class="live-source-controls">
       <button type="button" class="live-source-action" :aria-label="pausedSources[primarySource.id] ? `Resume ${primarySource.name}` : `Pause ${primarySource.name}`" @click.stop="$emit('toggle-pause', primarySource.id)">{{ pausedSources[primarySource.id] ? '▶' : 'Ⅱ' }}</button>
@@ -138,8 +138,8 @@ const props = defineProps<{
 
 const audioChannels = computed(() => props.channels.filter(channel => channel.type === 'mic' || channel.type === 'system'));
 defineEmits<{
-  (e: 'show-screen-menu', event: MouseEvent, sourceId?: string): void;
-  (e: 'show-camera-menu', event: MouseEvent, sourceId?: string): void;
+  (e: 'show-screen-menu', event: MouseEvent, sourceId?: string, slot?: 'primary'): void;
+  (e: 'show-camera-menu', event: MouseEvent, sourceId?: string, slot?: 'primary'): void;
   (e: 'show-audio-menu', event: MouseEvent, sourceId?: string): void;
   (e: 'toggle-pause', sourceId: string): void;
   (e: 'remove-source', sourceId: string): void;

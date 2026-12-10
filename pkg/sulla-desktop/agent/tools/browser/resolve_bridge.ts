@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-// resolve_bridge.ts — Resolve only the caller's chat-owned inline browser session.
+// resolve_bridge.ts — Resolve an inline browser session for agent browser tools.
 
 import { inlineBrowserSessionService, type InlineBrowserSessionServicePort } from '@pkg/main/browserTabs/InlineBrowserSessionService';
 
@@ -66,18 +66,31 @@ class InlineBrowserBridgeInstrumenter {
   }
 }
 
-export async function resolveBridge(assetId: string | undefined, caller: TabCaller, activity?: string): Promise<BridgeResolution | ToolResponse> {
-  const resolved = await inlineBrowserSessionService.bridgeForCaller(caller, assetId);
-  if ('error' in resolved) {
-    return { successBoolean: false, responseString: resolved.error };
+/** Resolves an agent-accessible bridge and instruments its activity/status updates. */
+export class InlineBrowserBridgeResolver {
+  constructor(private readonly sessions: Pick<InlineBrowserSessionServicePort, 'bridgeForAgent' | 'runAction'>) {}
+
+  async resolveBridge(assetId: string | undefined, _caller: TabCaller, activity?: string): Promise<BridgeResolution | ToolResponse> {
+    const resolved = await this.sessions.bridgeForAgent(assetId);
+    if ('error' in resolved) {
+      return { successBoolean: false, responseString: resolved.error };
+    }
+    return {
+      bridge: new InlineBrowserBridgeInstrumenter(this.sessions).instrument(resolved.bridge, resolved.sessionId, activity),
+      assetId: resolved.assetId,
+      sessionId: resolved.sessionId,
+    };
   }
-  return {
-    bridge: new InlineBrowserBridgeInstrumenter(inlineBrowserSessionService).instrument(resolved.bridge, resolved.sessionId, activity),
-    assetId: resolved.assetId,
-    sessionId: resolved.sessionId,
-  };
+
+  isBridgeResolved(result: BridgeResolution | ToolResponse): result is BridgeResolution {
+    return 'bridge' in result;
+  }
 }
 
-export function isBridgeResolved(result: BridgeResolution | ToolResponse): result is BridgeResolution {
-  return 'bridge' in result;
-}
+const inlineBrowserBridgeResolver = new InlineBrowserBridgeResolver(inlineBrowserSessionService);
+
+export const resolveBridge = (assetId: string | undefined, caller: TabCaller, activity?: string): Promise<BridgeResolution | ToolResponse> =>
+  inlineBrowserBridgeResolver.resolveBridge(assetId, caller, activity);
+
+export const isBridgeResolved = (result: BridgeResolution | ToolResponse): result is BridgeResolution =>
+  inlineBrowserBridgeResolver.isBridgeResolved(result);

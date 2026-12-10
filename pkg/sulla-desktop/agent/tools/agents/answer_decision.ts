@@ -16,7 +16,7 @@ export class AnswerDecisionWorker extends BaseTool {
   description = '';
   schemaDef = {
     decisionId: { type: 'string' as const, description: 'The decision id from the holder notification.' },
-    action: { type: 'enum' as const, enum: ['answer', 'pass'], description: 'Answer or pass a plain question.' },
+    action: { type: 'enum' as const, enum: ['answer', 'pass', 'approve', 'deny'], description: 'Answer a question or approve/deny a decision from a worker in your ancestry.' },
     answers: { type: 'array' as const, optional: true, items: { type: 'object' as const, properties: {
       question: { type: 'string' as const }, selected: { type: 'array' as const, items: { type: 'string' as const } },
     } } },
@@ -61,7 +61,7 @@ export class AnswerDecisionWorker extends BaseTool {
     return {
       successBoolean: outcome.settled,
       responseString: outcome.settled
-        ? action === 'answer' ? 'Decision answered.' : 'Decision passed to the next holder.'
+        ? action === 'answer' ? 'Decision answered.' : action === 'approve' ? 'Decision approved.' : action === 'deny' ? 'Decision denied.' : 'Decision passed to the next ancestor.'
         : outcome.reason ?? 'Decision could not be changed.',
     };
   }

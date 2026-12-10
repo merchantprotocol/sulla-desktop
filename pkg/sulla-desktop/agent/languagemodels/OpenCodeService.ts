@@ -39,7 +39,7 @@ export function parseOpenCodeEvent(event: any): CliAgentEventResult {
   const part = event?.part ?? {};
   const sessionId = event?.sessionID ?? part?.sessionID;
   if (event?.type === 'text' && typeof part.text === 'string') {
-    return { text: part.text, sessionId };
+    return { text: part.text, sessionId, modelRequestStarted: true };
   }
   if (event?.type === 'tool_use') {
     const state = part.state ?? {};
@@ -47,6 +47,7 @@ export function parseOpenCodeEvent(event: any): CliAgentEventResult {
     const output = typeof state.output === 'string' ? state.output : JSON.stringify(state.output ?? '');
     return {
       sessionId,
+      modelRequestStarted: true,
       activity:  state.status === 'completed' ? `Completed ${ title }` : `Using ${ title }`,
       toolState: {
         toolUseId: String(part.callID ?? part.id ?? title),
@@ -69,6 +70,7 @@ export function parseOpenCodeEvent(event: any): CliAgentEventResult {
     return {
       sessionId,
       terminal: true,
+      modelRequestStarted: true,
       usage:    {
         input_tokens:        tokens.input,
         output_tokens:       tokens.output,
@@ -91,7 +93,7 @@ export function parseOpenCodeEvent(event: any): CliAgentEventResult {
       },
     };
   }
-  if (event?.type === 'step_start') return { sessionId, activity: 'OpenCode is working…' };
+  if (event?.type === 'step_start') return { sessionId, activity: 'OpenCode is working…', modelRequestStarted: true };
   return { sessionId };
 }
 

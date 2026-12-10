@@ -14,6 +14,7 @@ export interface TranscriptLine {
 export interface TranscriptReadBatch {
   fileIdentity: string;
   fileSize: number;
+  startsAtLineBoundary?: boolean;
   lines: TranscriptLine[];
   nextOffset: number;
   hasMore: boolean;
@@ -50,6 +51,12 @@ export class AgentTranscriptFileReader {
     try {
       const stat = await file.stat();
       const fileIdentity = `${ stat.dev }:${ stat.ino }:${ stat.birthtimeMs }`;
+      let startsAtLineBoundary = byteOffset === 0;
+      if (byteOffset > 0 && byteOffset <= stat.size) {
+        const previousByte = Buffer.allocUnsafe(1);
+        const { bytesRead } = await file.read(previousByte, 0, 1, byteOffset - 1);
+        startsAtLineBoundary = bytesRead === 1 && previousByte[0] === 0x0a;
+      }
       const lines: TranscriptLine[] = [];
       const pending: Buffer[] = [];
       let pendingBytes = 0;
@@ -96,7 +103,7 @@ export class AgentTranscriptFileReader {
       }
 
       const hitBatchLimit = lines.length >= limits.maxLines || consumedBytes >= limits.maxBytes;
-      return { fileIdentity, fileSize: stat.size, lines, nextOffset, hasMore: hitBatchLimit && position < stat.size };
+      return { fileIdentity, fileSize: stat.size, startsAtLineBoundary, lines, nextOffset, hasMore: hitBatchLimit && position < stat.size };
     } finally {
       await file.close();
     }

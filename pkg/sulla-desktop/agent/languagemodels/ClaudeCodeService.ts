@@ -8,6 +8,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 
 import { BaseLanguageModel, type ChatMessage, type NormalizedResponse, type StreamCallbacks, FinishReason, usageTokenTotal } from './BaseLanguageModel';
+import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 import {
   getProviderExecutionTransport,
   requireBrokeredContainerAuth,
@@ -798,7 +799,9 @@ Rules that apply on every turn:
 - Git/GitHub → \`sulla github/git_push\` / \`sulla github/git_pull\`, never SSH or raw curl
 - Browser → \`sulla browser/tab\` with action \`upsert\` or \`remove\` only
 - Recurring tasks become workflows, not one-off commands
-- Files: /mnt/sulla-files is your Human's own versioned file system, not your workspace. Save only finished work there, in the right existing folder, updated in place. Scratch goes in /mnt/worktrees/_scratch (or /tmp for throwaway files, which is on disk); the VM root and home don't survive a restart
+- Files: /mnt/sulla-files is your Human's own versioned file system, not your workspace. Save only finished work there, in the right existing folder, updated in place.
+- Shell work via exec runs in your own container; keep scratch, caches, and checkouts in its working directory or /tmp.
+- The Sulla VM is available through \`${ VM_EXEC_ROUTE }\`; the Mac is available through sulla meta/exechost under the existing host-access setting. Use either only when the task truly needs that location.
 ${ agentNetworkDirective }
 - Durable agent memory lives in Files under \`Memory/\` (provider-specific subfolders). Record durable facts there; never rely on the VM's ephemeral home directory.
 ${ agentBackgroundWorkDirective }
@@ -937,7 +940,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
       const roles = messages.map(m => m.role).join(',');
       throw new Error(`Claude Code got no extractable prompt from ${ messages.length } messages (roles=${ roles })`);
     }
-    const basePrompt = await prepareWorkerTurnPrompt(options.state, extractedPrompt);
+    const preparedWorkerPrompt = await prepareWorkerTurnPrompt(options.state, extractedPrompt);
+    const basePrompt = preparedWorkerPrompt.prompt;
 
     // Prepend Sulla context to the outgoing user message. Recall context
     // travels every turn; the stable tier (platform rules + memories) is only
@@ -1513,12 +1517,12 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         // while the final answer is being written — runs it as a follow-up turn
         // right after. The replay echo marks the moment Claude consumed it; a
         // `result` doesn't end this turn while any steer is still unconsumed.
-        // System inputs are only written while a tool runs (ClaudeSteerAdmission),
-        // so they never become a follow-up turn after the final answer.
+        // Parent/system inputs are admitted between tools too, and the replay
+        // echo is the acknowledgement that Claude actually consumed them.
         const steersInFlight: { content: string; message: ChatMessage }[] = [];
         let steeringOpen = true;
         let steerGraceTimer: NodeJS.Timeout | null = null;
-        const steerAdmission = new ClaudeSteerAdmission(() => toolEvents.pendingCount);
+        const steerAdmission = new ClaudeSteerAdmission();
         const unsubscribeSteer = onSteer(options.state, (message) => {
           if (!steeringOpen || settled || proc.stdin.writableEnded || proc.stdin.destroyed) return false;
           if (!steerAdmission.admits(message)) return false;
@@ -1584,6 +1588,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             const idx = steersInFlight.findIndex(s => s.content === echoed);
             if (!promptConsumed && idx < 0 && !echoed.trimStart().startsWith('<task-notification>')) {
               promptConsumed = true;
+              void preparedWorkerPrompt.acknowledge().catch(error =>
+                log.warn(`[ClaudeCodeService] queued worker-message acknowledgement failed: ${ (error as Error)?.message ?? error }`));
               return;
             }
             if (idx >= 0) {

@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { DesktopSnapshotRegistry } from '../../../tools/desktop/DesktopSnapshotRegistry';
 import { DesktopTargetPolicy } from '../../../tools/desktop/DesktopTargetPolicy';
+
+vi.mock('electron', () => ({ webContents: { getAllWebContents: () => [] } }));
 
 describe('desktop tool state classes', () => {
   it('isolates snapshot owners and clears them on dispose', () => {

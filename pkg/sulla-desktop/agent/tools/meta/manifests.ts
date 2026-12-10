@@ -51,14 +51,15 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'exec',
-    description: 'Run any shell command inside a fully isolated sandboxed Linux VM with root access. This is ALSO how you invoke every `sulla <category>/<tool>` CLI command surfaced by browse_tools — pass the full `sulla ...` command string as the `command` arg (e.g. command: "sulla github/create_issue \'{\\"title\\":\\"bug\\"}\'"). Safe to install packages, compile code, delete files, or run any system command.',
+    description: 'Run a shell command in the caller\'s own execution environment; worker-agent exec stays in its own container by default. Set target:"vm" only when the task truly needs the Sulla runtime VM (for example, Jonathon asks for a VM task); unbound calls keep their existing guest-shell behavior. Use cataloged sulla commands as usual.',
     category:    'meta',
     schemaDef:   {
-      command: { type: 'string', optional: true, description: 'The exact shell command to run' },
+      command: { type: 'string', optional: true, description: 'The exact shell command to run in the caller\'s environment' },
       cmd:     { type: 'string', optional: true, description: 'Alias for command' },
-      cwd:     { type: 'string', optional: true, description: 'Working directory inside the VM to run the command in' },
+      cwd:     { type: 'string', optional: true, description: 'Working directory in the caller\'s environment to run the command in' },
       timeout: { type: 'number', optional: true, description: 'Timeout in milliseconds (default 120000). Use higher values for long-running installs.' },
       stdin:   { type: 'string', optional: true, description: 'Optional stdin data to pipe into the command' },
+      target:  { type: 'enum', enum: ['vm'], optional: true, description: 'Run explicitly in the Sulla runtime VM; default worker-agent exec stays in its own container' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./exec'),
@@ -90,7 +91,7 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'ask_user_question',
-    description: 'Save one or more persistent decision questions as answerable cards in this chat and in Decide. A delegated agent\'s plain question is routed to its parent first; the human may answer at any time, and task questions require the human. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later chat input.',
+    description: 'Save persistent question cards in the asker’s thread or, for a delegated agent, its direct parent’s thread, and in Decide. Any ancestor in the delegation chain or the human may answer any question. Replies identify who answered. Returns a receipt immediately without parking the asker; continue independent work or end naturally, and do decision-dependent work only after the answer arrives as ordinary later input.',
     category:    'meta',
     schemaDef:   {
       questions: {

@@ -127,7 +127,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await insert(record);
     await db.query("INSERT INTO conversation_history(id,thread_id,agent_id,type) VALUES('legacy-pending-chat','legacy-pending-thread','legacy-agent','chat')");
     const send = vi.fn(async() => true);
-    const handler = new LateDecisionAnswerHandler(decisions, { find: threadId => decisions.findConversation(threadId) }, { send });
+    const handler = new LateDecisionAnswerHandler(decisions, { send });
     const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const,
       answers: [{ question: 'Choose?', selected: ['A'] }] };
 
@@ -147,30 +147,29 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
       type: 'decision_answer_queued', id: 'decision-follow-up:legacy-pending-answer',
     }));
   });
-  it('does not treat the production hidden chat placeholder as a visible origin or close an unanswered card', async() => {
-    // risk: durable answer routing — migration 0128 placeholders are type=chat, so a stale hidden row must not close or misfile an ordinary answer.
-    const record = question('placeholder-origin-answer', 'placeholder-origin-thread', { status: 'expired' });
+  it('saves and wakes an exact-thread answer even when the asking chat header is gone', async() => {
+    // risk: liveness and data loss — answering cannot depend on a visible chat tab/header; the durable thread mailbox must still wake its asker.
+    const record = question('missing-origin-answer', 'missing-origin-thread', { status: 'expired' });
     await insert(record);
-    await db.query("INSERT INTO conversation_history(id,thread_id,type,hidden,source) VALUES('placeholder-origin-thread','placeholder-origin-thread','chat',TRUE,'thread-placeholder')");
     const send = vi.fn(async() => true);
     const queue = vi.spyOn(decisions, 'queueLateAnswer');
-    const handler = new LateDecisionAnswerHandler(decisions, { find: threadId => decisions.findConversation(threadId) }, { send });
+    const handler = new LateDecisionAnswerHandler(decisions, { send });
 
     await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
-      answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({
-      settled: false, reason: 'The original chat is no longer available. The question was not closed.',
-    });
+      answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({ settled: true, late: true });
 
-    expect(queue).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
-    expect(await decisions.findConversation(record.conversationId)).toBeNull();
-    expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Must stay open')).toBeUndefined();
-    expect(await decisions.findById(record.id)).toMatchObject({ status: 'expired', attention: 'active' });
-    expect(await db.query("SELECT id FROM conversation_messages WHERE conversation_id='placeholder-origin-thread'")).toEqual([]);
-    expect(await db.query("SELECT message_id FROM agent_inbox_messages WHERE message_id='decision-answer:placeholder-origin-answer'")).toEqual([]);
+    expect(queue).toHaveBeenCalledExactlyOnceWith(record, [{ question: 'Choose?', selected: ['A'] }], expect.stringContaining('Answer: A'));
+    expect(send).toHaveBeenCalledExactlyOnceWith(record.channel, {
+      type: 'decision_answer_queued', id: `decision-follow-up:${ record.id }`, data: { decisionId: record.id },
+    });
+    expect(await decisions.findById(record.id)).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued' });
+    expect(await db.query('SELECT message_id,receiver_thread_id,kind,body FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([
+      expect.objectContaining({ message_id: `decision-answer:${ record.id }`, receiver_thread_id: record.conversationId, kind: 'human', body: expect.stringContaining('Answer: A') }),
+    ]);
+    expect(await db.query('SELECT id FROM conversation_history WHERE id=$1 OR thread_id=$1', [record.conversationId])).toEqual([]);
   });
-  it('retains a stopped delegated answer in its exact production placeholder without waking it', async() => {
-    // risk: delegated custody — a stale placeholder is eligible only for explicitly bound terminal-asker retention, never runnable delivery.
+  it('retains a stopped delegated answer without depending on a placeholder chat header', async() => {
+    // risk: durable answer delivery — a stopped asker keeps its answer, but the job mailbox must not falsely report a wake.
     const record = question('closed-placeholder-answer', 'closed-placeholder-thread', {
       status: 'expired',
       payload: { askerJobId: 'closed-placeholder-job', askerTaskIndex: '0' },
@@ -181,19 +180,17 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await db.query(`INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES
       ('closed-placeholder-job','stopped',1,'[{"threadId":"closed-placeholder-thread","agentId":"worker","status":"stopped"}]'::jsonb)`);
     const send = vi.fn(async() => true);
-    const handler = new LateDecisionAnswerHandler(decisions, { find: (threadId, options) => decisions.findConversation(threadId, options) }, { send });
-
-    await expect(handler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
+    const jobMessages = { send: vi.fn(async() => false) };
+    const routedHandler = new LateDecisionAnswerHandler(decisions, { send }, jobMessages);
+    await expect(routedHandler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
       answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({
-      settled: true, reason: 'The answer is retained in the original chat; its delegated asker cannot be restarted.',
+      settled: true, reason: expect.stringContaining('delegated task is no longer available'),
     });
 
     expect(await decisions.findById(record.id)).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: [{ question: 'Choose?', selected: ['A'] }] });
-    expect(await db.query("SELECT id,conversation_id,role,content FROM conversation_messages WHERE id='closed-placeholder-thread:user_decision-answer:closed-placeholder-answer'")).toEqual([
-      { id: 'closed-placeholder-thread:user_decision-answer:closed-placeholder-answer', conversation_id: 'closed-placeholder-thread', role: 'user', content: expect.stringContaining('Answer: A') },
-    ]);
-    expect(await db.query("SELECT message_id,receiver_thread_id,receiver_agent_id,delivered_at,ids->>'decisionDelivery' AS decision_delivery FROM agent_inbox_messages WHERE message_id='decision-answer:closed-placeholder-answer'"))
-      .toMatchObject([{ message_id: 'decision-answer:closed-placeholder-answer', receiver_thread_id: 'closed-placeholder-thread', receiver_agent_id: null, decision_delivery: 'retained' }]);
+    expect(await db.query("SELECT message_id,receiver_thread_id,kind,delivered_at FROM agent_inbox_messages WHERE message_id='decision-answer:closed-placeholder-answer'"))
+      .toMatchObject([{ message_id: 'decision-answer:closed-placeholder-answer', receiver_thread_id: 'closed-placeholder-thread', kind: 'decision' }]);
+    expect(jobMessages.send).toHaveBeenCalledExactlyOnceWith('closed-placeholder-job', 0, expect.stringContaining('Answer: A'));
     expect(send).not.toHaveBeenCalled();
   });
   it('binds transcript JSON text parameters on PostgreSQL and preserves single exact-thread answer delivery across retry', async() => {
@@ -254,16 +251,17 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     expect(await db.query('SELECT count(*)::int AS count FROM agent_inbox_messages WHERE message_id=$1 AND receiver_thread_id=$2', [`decision-answer:${ record.id }`, record.conversationId])).toEqual([{ count: 1 }]);
     expect(await db.query('SELECT id FROM conversation_messages WHERE conversation_id=$1', ['sql-binding-other-chat'])).toEqual([]);
   });
-  it('keeps routed-agent holder authority enforced by the unchanged answer SQL', async() => {
-    // risk: permissions/authority; a different agent thread must not settle or enqueue this answer.
+  it('delivers a non-holder ancestor answer to the exact asker task and preserves first-answer-wins', async() => {
+    // risk: authorization and delivery — any persisted ancestor may answer, but a competing answer cannot replace the winner.
+    const jobId = 'sql-binding-asker-job';
     const record = question('sql-binding-authority', 'sql-binding-agent-thread', {
       status: 'pending',
-      payload: { answerRoute: 'inbox' },
-      answeredBy: { kind: 'agent', agentId: 'unauthorized-agent', threadId: 'sql-binding-wrong-holder' },
+      payload: { answerRoute: 'inbox', askerJobId: jobId, askerTaskIndex: '0' },
       route: {
         authority: 'any',
         chain: [
-          { threadId: 'sql-binding-authorized-holder', channel: 'chat', agentId: 'authorized-agent', kind: 'agent' },
+          { threadId: 'sql-binding-authorized-holder', channel: 'chat', agentId: 'manager', jobId: 'manager-job', taskIndex: 0, kind: 'agent' },
+          { threadId: 'sql-binding-root-ancestor', channel: 'chat', agentId: 'product-owner', jobId: 'root-job', taskIndex: 0, kind: 'agent' },
           { threadId: 'sql-binding-root', channel: 'chat', agentId: 'human', kind: 'human' },
         ],
         holderIndex: 0,
@@ -272,12 +270,22 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
       },
     });
     await insert(record);
+    await db.query('INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES($1,\'running\',1,$2::jsonb)',
+      [jobId, JSON.stringify([{ threadId: record.conversationId, status: 'parked' }])]);
+    const jobMessages = { send: vi.fn(async() => true) };
+    const answerer = { kind: 'agent' as const, agentId: 'product-owner', label: 'Product Owner', threadId: 'sql-binding-root-ancestor' };
+    const handler = new LateDecisionAnswerHandler(decisions, { send: vi.fn(async() => true) }, jobMessages);
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const,
+      answers: [{ question: 'Choose?', selected: ['A'] }] };
 
-    expect(await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Should not deliver')).toBeUndefined();
-    expect(await db.query("SELECT status,record->>'answerDelivery' AS answer_delivery FROM human_decisions WHERE id=$1", [record.id])).toEqual([
-      { status: 'pending', answer_delivery: null },
-    ]);
-    expect(await db.query('SELECT message_id FROM agent_inbox_messages WHERE message_id=$1', [`decision-answer:${ record.id }`])).toEqual([]);
+    await expect(handler.handle({ ...record, answeredBy: answerer }, response)).resolves.toMatchObject({ settled: true });
+    const answered = await decisions.findById(record.id);
+    expect(answered).toMatchObject({ status: 'answered', answerDelivery: 'delivered', answeredBy: answerer, answers: response.answers });
+    expect(jobMessages.send).toHaveBeenCalledExactlyOnceWith(jobId, 0, expect.stringContaining('Answer: A'));
+    await expect(handler.handle({ ...record, answeredBy: { kind: 'agent', threadId: 'sql-binding-authorized-holder' } }, response))
+      .resolves.toMatchObject({ settled: false });
+    expect(jobMessages.send).toHaveBeenCalledOnce();
+    expect(await db.query("SELECT id FROM conversation_history WHERE type='chat' AND (id=$1 OR thread_id=$1)", [record.conversationId])).toEqual([]);
   });
   it('rejects a different thread and an approval at the ordinary question-answer write boundary', async() => {
     // risk: permissions/tenant isolation — a stale card cannot write into another thread or downgrade an approval into a question answer.
@@ -299,17 +307,26 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
       ['decision-answer:answer-boundary-approval', 'decision-answer:answer-boundary-guards'],
     ])).toEqual([]);
   });
-  it('atomically retains a closed askers answer in the exact chat transcript without a runnable inbox row', async() => {
-    const record = question('closed-answer', 'stopped-thread'); await insert(record);
-    await db.query("INSERT INTO conversation_history(id,thread_id,type) VALUES('stopped-chat','stopped-thread','chat')");
-    const saved = await decisions.queueLateAnswer(record, [{ question: 'Choose?', selected: ['A'] }], 'Retained answer', { retainOnly: true });
-    expect(saved).toMatchObject({ answerDelivery: 'unavailable', answers: [{ question: 'Choose?', selected: ['A'] }] });
-    expect(await decisions.startAnswers([{ id: 'decision-answer:closed-answer', attempt: saved!.answerAttempt! }], 'stopped-thread')).toEqual([]);
+  it('retains an answer for a completed asker without requiring a chat header or pretending it was delivered', async() => {
+    // risk: data accuracy and liveness — save the exact decision but never misroute it to an absent chat or claim a terminal task was woken.
+    const jobId = 'closed-answer-job';
+    const record = question('closed-answer', 'stopped-thread', { payload: { askerJobId: jobId, askerTaskIndex: '0' } });
+    await insert(record);
+    await db.query('INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES($1,\'completed\',1,$2::jsonb)',
+      [jobId, JSON.stringify([{ threadId: record.conversationId, status: 'completed' }])]);
+    const chatSender = { send: vi.fn(async() => true) };
+    const jobMessages = { send: vi.fn(async() => true) };
+    const handler = new LateDecisionAnswerHandler(decisions, chatSender, jobMessages);
+    const response = { id: record.id, conversationId: record.conversationId, action: 'answered' as const,
+      answers: [{ question: 'Choose?', selected: ['A'] }] };
+
+    await expect(handler.handle({ ...record, answeredBy: { kind: 'human' } }, response))
+      .resolves.toMatchObject({ settled: true, reason: expect.stringContaining('finished or stopped') });
+    expect(await decisions.findById(record.id)).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: response.answers });
+    expect(jobMessages.send).not.toHaveBeenCalled();
+    expect(chatSender.send).not.toHaveBeenCalled();
     expect(await decisions.pendingAnswerTargets()).not.toContainEqual({ channel: record.channel, threadId: record.conversationId });
-    expect(await db.query("SELECT delivered_at,ids->>'decisionDelivery' AS decision_delivery FROM agent_inbox_messages WHERE message_id='decision-answer:closed-answer'")).toMatchObject([{ decision_delivery: 'retained' }]);
-    expect(await db.query("SELECT id,conversation_id,role,content FROM conversation_messages WHERE id='stopped-thread:user_decision-answer:closed-answer'")).toEqual([
-      expect.objectContaining({ id: 'stopped-thread:user_decision-answer:closed-answer', conversation_id: 'stopped-chat', role: 'user', content: 'Retained answer' }),
-    ]);
+    expect(await db.query('SELECT id FROM conversation_messages WHERE id=$1', [`${ record.conversationId }:user_decision-answer:${ record.id }`])).toEqual([]);
   });
   it('rechecks delegated-task eligibility at the durable claim boundary when Stop races a queued answer', async() => {
     const record = question('stop-race-answer', 'stop-race-thread', { payload: { askerJobId: 'stop-race-job', askerTaskIndex: '0' } });

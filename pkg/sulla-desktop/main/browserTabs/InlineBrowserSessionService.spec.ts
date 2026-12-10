@@ -83,33 +83,31 @@ describe('InlineBrowserSessionService', () => {
 
   afterEach(() => service.dispose());
 
-  it('keeps separately opened sites addressable for the same chat and delegated execution', async() => {
-    // risk: two agent-owned sites in one chat overwrite one another or become cross-agent accessible.
+  it('lets any agent list and drive sessions opened by other executions', async() => {
+    // risk: caller scoping prevents an agent from continuing work in an existing browser session.
     const first = await service.openOrNavigate({ caller: caller(), assetId: 'site-a', url: 'https://one.example.test/' });
     const secondCaller = caller({ executionThreadId: 'worker-thread-2', agentId: 'worker-2', jobId: 'job-2', taskIndex: 4 });
     const second = await service.openOrNavigate({ caller: secondCaller, assetId: 'site-b', url: 'https://two.example.test/' });
-    const unownedCaller = caller({ executionThreadId: 'worker-thread-3', agentId: 'worker-3', jobId: 'job-3', taskIndex: 7 });
-
     expect(first.snapshot.sessionId).not.toBe(second.snapshot.sessionId);
-    expect(service.findForCaller(caller(), first.snapshot.sessionId)?.assetId).toBe('site-a');
-    expect(service.findForCaller(secondCaller, 'site-a')).toBeNull();
-    expect(service.findForCaller(secondCaller, 'one.example.test')).toBeNull();
-    expect(await service.bridgeForCaller(secondCaller, 'site-a')).toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
-    expect(await service.bridgeForCaller(unownedCaller, 'human-tab-id')).toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
-    expect(service.findForCaller(unownedCaller)).toBeNull();
-    expect(await service.bridgeForCaller(unownedCaller)).toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
+    expect(service.findForAgent(first.snapshot.sessionId)?.assetId).toBe('site-a');
+    expect(service.findForAgent('one.example.test')?.assetId).toBe('site-a');
+    expect(await service.bridgeForAgent('site-a')).toMatchObject({ sessionId: first.snapshot.sessionId, assetId: 'site-a' });
+    expect(await service.listForAgents()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ assetId: 'site-a' }),
+      expect.objectContaining({ assetId: 'site-b' }),
+    ]));
+    expect(service.findForAgent()?.assetId).toBe('site-b');
+    expect(await service.closeForAgent('site-a')).toEqual({ closed: true, response: 'Closed browser session "site-a".' });
     expect(service.listForThread('root-chat').map(session => session.sessionId)).toEqual([first.snapshot.sessionId, second.snapshot.sessionId]);
   });
 
-  it('keeps anonymous callers stable within a run and isolated across runs', async() => {
-    // risk: threadless tool calls open unreachable sessions or share another run’s page.
+  it('keeps separate anonymous sessions addressable across runs', async() => {
+    // risk: caller-specific lookup makes an existing anonymous browser session unreachable.
     const firstCaller = TabCaller.fromToolState({ metadata: { runId: 'anonymous-run-a' } });
-    const sameRunCaller = TabCaller.fromToolState({ metadata: { runId: 'anonymous-run-a' } });
-    const otherRunCaller = TabCaller.fromToolState({ metadata: { runId: 'anonymous-run-b' } });
     const opened = await service.openOrNavigate({ caller: firstCaller, assetId: 'anonymous', url: 'https://anonymous.example.test/' });
 
-    expect(service.findForCaller(sameRunCaller, 'anonymous')?.snapshot.sessionId).toBe(opened.snapshot.sessionId);
-    expect(service.findForCaller(otherRunCaller, 'anonymous')).toBeNull();
+    expect(service.findForAgent('anonymous')?.snapshot.sessionId).toBe(opened.snapshot.sessionId);
+    expect(service.findForAgent(opened.snapshot.sessionId)?.snapshot.sessionId).toBe(opened.snapshot.sessionId);
   });
 
   it('binds the native session view to the window resolved for its root chat thread', async() => { // risk: native browser view appears in the focused window instead of its chat's window
@@ -228,13 +226,13 @@ describe('InlineBrowserSessionService', () => {
     const waiting = service.waitForAgent(opened.snapshot.sessionId);
     expect(service.close(opened.snapshot.sessionId, true)).toBe(true);
     await expect(waiting).resolves.toBe(false);
-    await expect(service.bridgeForCaller(caller(), 'closed')).resolves.toEqual({ error: 'The human closed the browser card.' });
-    await expect(service.bridgeForCaller(caller())).resolves.toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
+    await expect(service.bridgeForAgent('closed')).resolves.toEqual({ error: 'The human closed the browser card.' });
+    await expect(service.bridgeForAgent()).resolves.toEqual({ error: 'No inline browser session is available. Open one with browser/tab.' });
     expect(closedSnapshot).toMatchObject({ status: 'closed', lastAction: 'Closed by you' });
     expect(service.snapshot(opened.snapshot.sessionId)).toMatchObject({ status: 'closed', lastAction: 'Closed by you' });
     expect(service.listForThread('root-chat')).toContainEqual(expect.objectContaining({ sessionId: opened.snapshot.sessionId, status: 'closed' }));
     expect(views.destroyView).toHaveBeenCalledWith(opened.snapshot.sessionId);
-    await expect(service.closeForCaller(caller(), 'closed')).resolves.toEqual({ closed: false, response: 'Browser session "closed" not found.' });
+    await expect(service.closeForAgent('closed')).resolves.toEqual({ closed: false, response: 'Browser session "closed" not found.' });
 
     const reopened = await service.openOrNavigate({ caller: caller(), assetId: 'closed', url: 'https://example.test/' });
     expect(reopened.snapshot.sessionId).not.toBe(opened.snapshot.sessionId);
@@ -246,37 +244,37 @@ describe('InlineBrowserSessionService', () => {
     const opened = await service.openOrNavigate({ caller: caller(), assetId: 'closed-unparked', url: 'https://example.test/' });
     expect(service.close(opened.snapshot.sessionId, 'human')).toBe(true);
 
-    await expect(service.bridgeForCaller(caller(), 'closed-unparked')).resolves.toEqual({ error: 'The human closed the browser card.' });
-    await expect(service.bridgeForCaller(caller(), 'closed-unparked')).resolves.toEqual({ error: 'No inline browser session is available to this caller. Open one with browser/tab.' });
+    await expect(service.bridgeForAgent('closed-unparked')).resolves.toEqual({ error: 'The human closed the browser card.' });
+    await expect(service.bridgeForAgent('closed-unparked')).resolves.toEqual({ error: 'No inline browser session is available. Open one with browser/tab.' });
     expect(service.listForThread('root-chat')).toContainEqual(expect.objectContaining({ sessionId: opened.snapshot.sessionId, status: 'closed' }));
-    await expect(service.listForCaller(caller())).resolves.toContainEqual(expect.objectContaining({
+    await expect(service.listForAgents()).resolves.toContainEqual(expect.objectContaining({
       snapshot: expect.objectContaining({ sessionId: opened.snapshot.sessionId, status: 'closed' }),
       assetId: 'closed-unparked',
     }));
 
     const reopened = await service.openOrNavigate({ caller: caller(), assetId: 'closed-unparked', url: 'https://example.test/new' });
     expect(reopened.snapshot.sessionId).not.toBe(opened.snapshot.sessionId);
-    expect(service.findForCaller(caller(), 'closed-unparked')?.snapshot.sessionId).toBe(reopened.snapshot.sessionId);
+    expect(service.findForAgent('closed-unparked')?.snapshot.sessionId).toBe(reopened.snapshot.sessionId);
   });
 
   it('creates a durable task question for needs-you and binds it to the chat thread', async() => {
     // risk: the agent continues through sign-in, 2FA, or captcha without a human task or a resumable session state.
     const opened = await service.openOrNavigate({ caller: caller(), assetId: 'auth', url: 'https://auth.example.test/' });
-    const response = await service.needsHuman(caller(), 'Sign in and complete the 2FA challenge.', 'auth');
+    const response = await service.needsHuman('Sign in and complete the 2FA challenge.', 'auth');
 
     expect(response.success).toBe(true);
     expect(decisions.requestQuestion).toHaveBeenCalledWith(expect.objectContaining({
       conversationId: 'root-chat',
       questions: [expect.objectContaining({ question: 'Sign in and complete the 2FA challenge.', task: true })],
       payload: expect.objectContaining({ inlineBrowserSessionId: opened.snapshot.sessionId }),
-    }), undefined, expect.objectContaining({ parkAsker: false }));
+    }), undefined, expect.objectContaining({ reuseOpenQuestion: false }));
     expect(service.snapshot(opened.snapshot.sessionId)).toMatchObject({ status: 'needs_you', needsYouReason: 'Sign in and complete the 2FA challenge.' });
   });
 
   it('hands back on the linked decision answer and dismisses the decision on manual hand-back', async() => {
     // risk: the worker stays parked indefinitely or a completed task remains open in Decide.
     const opened = await service.openOrNavigate({ caller: caller(), assetId: 'decision-answer', url: 'https://auth.example.test/' });
-    await service.needsHuman(caller(), 'Finish sign-in.', 'decision-answer');
+    await service.needsHuman('Finish sign-in.', 'decision-answer');
     const waiting = service.waitForAgent(opened.snapshot.sessionId);
     decisionListeners.forEach(listener => listener({ id: 'decision-1', status: 'answered', payload: { inlineBrowserSessionId: opened.snapshot.sessionId } }));
 
@@ -284,7 +282,7 @@ describe('InlineBrowserSessionService', () => {
     expect(service.snapshot(opened.snapshot.sessionId)?.status).toBe('idle');
     expect(views.resetHumanInput).toHaveBeenCalledWith(opened.snapshot.sessionId);
 
-    await service.needsHuman(caller(), 'Finish another step.', 'decision-answer');
+    await service.needsHuman('Finish another step.', 'decision-answer');
     expect(service.handBack(opened.snapshot.sessionId)).toBe(true);
     expect(decisions.dismiss).toHaveBeenCalledWith('decision-1', 'root-chat');
   });

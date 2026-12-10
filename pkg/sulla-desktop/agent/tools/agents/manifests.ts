@@ -32,7 +32,7 @@ export const agentToolManifests: ToolManifest[] = [
             workspacePath: {
               type:        'string',
               optional:    true,
-              description: 'Container agents only: explicit existing worktree under /mnt/worktrees used to seed the job retained isolated clone. Shared Git metadata is never mounted.',
+              description: 'Seeds the job from an existing checkout path. Shared Git metadata is never mounted.',
             },
             label:     { type: 'string', description: 'Optional human-readable label for this task .', optional: true },
             visibility: { type: 'enum', enum: ['hidden', 'tab'], optional: true, description: '"hidden" (default) or "tab". A requested "tab" opens a visible tab when possible; otherwise the task runs hidden and the response and task record carry requestedVisibility and downgradeReason. Never silent.' },
@@ -94,11 +94,11 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'wait',
-    description: 'Park this delegated worker durably until a timer expires or its manager sends a message, whichever happens first. End your turn immediately after it succeeds.',
+    description: 'Park this delegated worker durably for any finite positive number of seconds or until its manager sends a message, whichever happens first. A reason is optional and defaults to a generic wait reason. End your turn immediately after it succeeds.',
     category:    'agents',
     schemaDef:   {
-      seconds: { type: 'number', description: 'Whole seconds to wait (10 through 14400).' },
-      reason:  { type: 'string', description: 'Why the worker is waiting; shown in job status.' },
+      seconds: { type: 'number', description: 'Finite positive number of seconds to wait.' },
+      reason:  { type: 'string', optional: true, description: 'Why the worker is waiting; shown in job status. Defaults to a generic wait reason.' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./wait'),
@@ -118,6 +118,20 @@ export const agentToolManifests: ToolManifest[] = [
     loader:         () => import('./check_agent_jobs'),
   },
   {
+    name:        'read_transcript',
+    description: 'Read stored transcript rows for any worker by job/task or thread, whether it is running, stopped, or finished. This tool adds no ownership/status gate or read-time redaction. Pages are ordered by transcript row id and include decoded stored lines.',
+    category:    'agents',
+    schemaDef:   {
+      jobId: { type: 'string', optional: true, description: 'Worker job id. Use with taskIndex (defaults to 0) unless threadId is supplied.' },
+      taskIndex: { type: 'number', optional: true, description: 'Zero-based task index; defaults to 0 for jobId lookups.' },
+      threadId: { type: 'string', optional: true, description: 'Transcript thread id. Takes precedence over jobId when both are supplied.' },
+      afterId: { type: 'string', optional: true, description: 'Return only rows whose id is greater than this decimal row id; use nextAfterId from the prior page.' },
+      limit: { type: 'number', optional: true, default: 200, description: 'Maximum rows in this page (default 200; no application maximum).' },
+    },
+    operationTypes: ['read'],
+    loader:         () => import('./read_transcript'),
+  },
+  {
     name:        'send_job_message',
     description: 'Send new direction to one or all running tasks in a delegated job, hidden or tab. Hidden workers get it live when possible, otherwise at their next model-call boundary; a tab child gets it in its chat (steers a live turn or starts one).',
     category:    'agents',
@@ -133,11 +147,11 @@ export const agentToolManifests: ToolManifest[] = [
   },
   {
     name:        'answer_decision',
-    description: 'Answer or pass a plain question currently held by you. Approvals can only be decided by a human. Identity is bound to your verified tool session.',
+    description: 'Answer or pass a worker question, or approve/deny a worker approval. Any ancestor of the asker can act; identity is bound to your verified tool session.',
     category:    'agents',
     schemaDef:   {
       decisionId: { type: 'string', description: 'The decision id from the holder notification.' },
-      action: { type: 'enum', enum: ['answer', 'pass'], description: 'Answer or pass a plain question currently held by you.' },
+      action: { type: 'enum', enum: ['answer', 'pass', 'approve', 'deny'], description: 'Answer or pass a worker question, or approve/deny a worker approval.' },
       answers: { type: 'array', optional: true, items: { type: 'object', properties: { question: { type: 'string' }, selected: { type: 'array', items: { type: 'string' } } } } },
       note: { type: 'string', optional: true, description: 'Plain-text pass note, capped at 500 characters.' },
     },

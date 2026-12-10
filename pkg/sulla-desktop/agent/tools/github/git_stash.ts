@@ -3,14 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { BaseTool, ToolResponse } from '../base';
+import { GitToolBase } from './GitToolBase';
+import type { ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 
 /**
  * Git Stash Tool - Save, list, apply, pop, or drop stashed changes.
  * Runs inside the Sulla VM for filesystem consistency with exec tool.
  */
-export class GitStashWorker extends BaseTool {
+export class GitStashWorker extends GitToolBase {
   name = '';
   description = '';
 
