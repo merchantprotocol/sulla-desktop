@@ -30,7 +30,7 @@ export class ExecWorker extends BaseTool {
   };
 
   constructor(
-    private readonly commandRunner: typeof runCommand = runCommand,
+    private readonly commandRunner: () => typeof runCommand = () => runCommand,
     private readonly auditLogger: ExecVmAuditPort = new ExecVmAuditLogger(),
   ) {
     super();
@@ -76,7 +76,7 @@ export class ExecWorker extends BaseTool {
         );
       }
 
-      const res = await this.commandRunner(finalCommand, [], {
+      const res = await this.commandRunner()(finalCommand, [], {
         timeoutMs,
         maxOutputChars: 160_000,
         runInGuest: true,
@@ -103,8 +103,4 @@ export class ExecWorker extends BaseTool {
     } finally { revoke?.(); }
   }
 
-  private quoteShellArg(value: string): string {
-    if (/^[A-Za-z0-9_\-./:=@]+$/.test(value)) return value;
-    return `'${ value.split("'").join("'\"'\"'") }'`;
-  }
 }

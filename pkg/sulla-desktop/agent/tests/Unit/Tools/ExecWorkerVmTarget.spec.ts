@@ -35,7 +35,7 @@ describe('explicit VM target on exec', () => {
 
   it('keeps ordinary worker exec container-bound unless target vm is explicitly requested', async() => {
     // risk: isolation — default exec must stay in the worker container and VM use must be opt-in.
-    const worker = new ExecWorker(f.runCommand as any, { record: f.record });
+    const worker = new ExecWorker(() => f.runCommand as any, { record: f.record });
     worker.executionContext = { agent_id: 'signed-agent', job_id: 'signed-job' } as any;
     worker.setState({ metadata: { agentId: 'state-agent', jobId: 'state-job' } } as any);
 
@@ -55,7 +55,7 @@ describe('explicit VM target on exec', () => {
 
   it('preserves CLI session identity and revokes the lease after an explicit VM command', async() => {
     // risk: identity integrity — VM CLI tool calls must remain attached to the invoking agent thread.
-    const worker = new ExecWorker(f.runCommand as any, { record: f.record });
+    const worker = new ExecWorker(() => f.runCommand as any, { record: f.record });
     const state = { metadata: { threadId: 'worker-thread' } } as any;
     worker.setState(state);
 
@@ -71,7 +71,7 @@ describe('explicit VM target on exec', () => {
 
   it('surfaces non-zero exit codes and timeout results without converting them to success', async() => {
     // risk: execution correctness — VM command failures and timeouts must remain visible to the caller.
-    const worker = new ExecWorker(f.runCommand as any, { record: f.record });
+    const worker = new ExecWorker(() => f.runCommand as any, { record: f.record });
     f.runCommand.mockResolvedValueOnce({ exitCode: 19, stdout: '', stderr: 'denied' });
     const failed = await (worker as any)._validatedCall({ command: 'protected-op', target: 'vm' });
     expect(failed).toMatchObject({ successBoolean: false, responseString: 'Command failed with exit code 19:\ndenied' });
