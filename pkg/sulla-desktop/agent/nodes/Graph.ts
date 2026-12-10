@@ -117,6 +117,13 @@ export interface BaseThreadState {
     reportingDecisionFollowUp?: { id: string; threadId: string };
     reportingSteerRevision?: number;
 
+    /** Last completed input disposition used to suppress duplicate silent wakes. */
+    silentTurnDisposition?: import('../services/SilentTurnLedger').SilentTurnDispositionRecord;
+    /** Bounded stable input ids already consumed by this thread. */
+    silentTurnDeliveredInputIds?: string[];
+    /** Persisted per-chat run-loop guard state, restored with the thread transcript. */
+    chatRunLoopGuard?: import('../services/ChatRunLoopGuard').ChatRunLoopGuardMetadata;
+
     reasoning?: string;
 
     llmModel: string;
