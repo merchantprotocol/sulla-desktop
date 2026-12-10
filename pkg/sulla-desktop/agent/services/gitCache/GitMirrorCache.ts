@@ -44,7 +44,8 @@ export interface GitMirrorCachePort {
 
 export interface GitMirrorMaintenanceResult {
   repository: string;
-  status: 'repacked' | 'already-consolidated' | 'would-repack' | 'failed';
+  /** `busy`: an ensure() held the mirror lock, so maintenance skipped it rather than wait. */
+  status: 'repacked' | 'already-consolidated' | 'would-repack' | 'busy' | 'failed';
   bytesBefore: number;
   bytesAfter: number;
   packsBefore: number;
@@ -54,7 +55,13 @@ export interface GitMirrorMaintenanceResult {
 
 /** Mirrors unused this long are reported, not evicted (see maintain()). */
 const EVICTION_REPORT_AGE_SECONDS = 30 * 24 * 60 * 60;
-const MAINTENANCE_TIMEOUT_MS = 30 * 60_000;
+/** Below this many packs a mirror is left alone; fetches add roughly one pack each. */
+const MAINTENANCE_MIN_PACKS = 10;
+/** Guest-side bound on one mirror's repack while it holds the mirror lock. */
+const MAINTENANCE_REPACK_TIMEOUT_SECONDS = 600;
+/** Lock attempts (one second apart) before maintenance skips a mirror an ensure() is using. */
+const MAINTENANCE_LOCK_ATTEMPTS = 5;
+const MAINTENANCE_TIMEOUT_MS = (MAINTENANCE_REPACK_TIMEOUT_SECONDS + 120) * 1_000;
 
 /** Serializes ensures for one repository inside a service instance. VM flock below
  * extends the same guarantee across graph-bound tool instances and app processes. */
@@ -149,9 +156,14 @@ export class GitMirrorCache implements GitMirrorCachePort {
   }
 
   /**
-   * Consolidates every mirror's packs so repeated fetches stop piling up pack
-   * files: `git pack-refs --all` then `git repack -a -d --keep-unreachable`
-   * under the same per-repo flock ensure() uses. Objects are NEVER pruned:
+   * Consolidates a mirror's packs once fetches have piled up at least
+   * MAINTENANCE_MIN_PACKS of them: `git pack-refs --all` then an incremental
+   * `git repack -d --geometric=2` (only small packs are rolled up, so the hold
+   * is short), at the lowest CPU and I/O priority available, under the same
+   * per-repo flock ensure() uses. The lock is taken without blocking (a few
+   * one-second retries); when an ensure() holds it the mirror is skipped as
+   * `busy`, so maintenance never queues ahead of an agent clone. The repack is
+   * bounded guest-side so the lock is always released. Objects are NEVER pruned:
    * clones made with --reference-if-able (no --dissociate) borrow them through
    * objects/info/alternates, including clones inside agent container layers
    * that the VM cannot enumerate. For the same reason a mirror is never
@@ -185,7 +197,7 @@ export class GitMirrorCache implements GitMirrorCachePort {
   private async maintainMirror(owner: string, repo: string, dryRun: boolean): Promise<GitMirrorMaintenanceResult> {
     const inner = [
       'set -eu',
-      'cache_root="$1"; owner="$2"; repo="$3"; dry="$4"; evict_age="$5"',
+      'cache_root="$1"; owner="$2"; repo="$3"; dry="$4"; evict_age="$5"; min_packs="$6"',
       'mirror="$cache_root/$owner/$repo.git"',
       '[ -d "$mirror" ] && [ ! -L "$mirror" ] || { echo "mirror missing 0 0 0 0"; exit 0; }',
       '[ "$(realpath -e -- "$mirror")" = "$mirror" ] || { echo "mirror missing 0 0 0 0"; exit 0; }',
@@ -195,24 +207,32 @@ export class GitMirrorCache implements GitMirrorCachePort {
       'stale=0; if [ "$last" -gt 0 ] && [ "$((now - last))" -ge "$evict_age" ]; then stale=1; fi',
       'before="$(du -sb -- "$mirror" | awk \'{print $1}\')"',
       'packs="$(find "$mirror/objects/pack" -maxdepth 1 -type f -name "*.pack" | wc -l | tr -d "[:space:]")"',
-      'loose="$(git -C "$mirror" count-objects | awk \'{print $1}\')"',
-      'case "$loose" in ""|*[!0-9]*) loose=0;; esac',
-      'if [ "$packs" -le 1 ] && [ "$loose" -eq 0 ]; then echo "mirror consolidated $before $before $packs $stale"; exit 0; fi',
+      'if [ "$packs" -lt "$min_packs" ]; then echo "mirror consolidated $before $before $packs $stale"; exit 0; fi',
       'if [ "$dry" = 1 ]; then echo "mirror would-repack $before $before $packs $stale"; exit 0; fi',
-      'git -C "$mirror" -c gc.auto=0 pack-refs --all',
-      'git -C "$mirror" -c gc.auto=0 -c gc.pruneExpire=never -c maintenance.auto=false -c pack.threads=2 repack -a -d --keep-unreachable --quiet',
+      'low() { if command -v ionice >/dev/null 2>&1; then set -- ionice -c 2 -n 7 "$@"; fi; if command -v nice >/dev/null 2>&1; then set -- nice -n 19 "$@"; fi; "$@"; }',
+      'low git -C "$mirror" -c gc.auto=0 pack-refs --all',
+      // --geometric rolls whole packs together through --stdin-packs, so no object is ever dropped;
+      // --keep-unreachable and gc.pruneExpire=never keep that guarantee explicit.
+      'low git -C "$mirror" -c gc.auto=0 -c gc.pruneExpire=never -c maintenance.auto=false -c pack.threads=2 repack -d --geometric=2 --keep-unreachable --quiet',
       'after="$(du -sb -- "$mirror" | awk \'{print $1}\')"',
       'echo "mirror repacked $before $after $packs $stale"',
     ].join('\n');
+    // Busybox flock (the VM's) has no -w: hold the lock on fd 9 with -n retries instead.
     const outer = [
       'set -eu',
-      'cache_root="$1"; owner="$2"; repo="$3"',
+      'cache_root="$1"; owner="$2"; repo="$3"; attempts="$7"; limit="$8"',
       'owner_root="$cache_root/$owner"',
       '[ -d "$owner_root" ] && [ ! -L "$owner_root" ] || { echo "mirror missing 0 0 0 0"; exit 0; }',
-      `flock -x -w 600 "$owner_root/.$repo.lock" timeout 1500 sh -c ${ shellQuote(inner) } sulla-git-cache-maintain "$@"`,
+      'exec 9>>"$owner_root/.$repo.lock"',
+      'got=0; i=0; while [ "$i" -lt "$attempts" ]; do if flock -x -n 9; then got=1; break; fi; i=$((i + 1)); sleep 1; done',
+      '[ "$got" = 1 ] || { echo "mirror busy 0 0 0 0"; exit 0; }',
+      `timeout "$limit" sh -c ${ shellQuote(inner) } sulla-git-cache-maintain "$@"`,
     ].join('\n');
     const output = await this.guest(
-      ['sh', '-c', outer, 'sulla-git-cache', this.root, owner, repo, dryRun ? '1' : '0', String(EVICTION_REPORT_AGE_SECONDS)],
+      [
+        'sh', '-c', outer, 'sulla-git-cache', this.root, owner, repo, dryRun ? '1' : '0', String(EVICTION_REPORT_AGE_SECONDS),
+        String(MAINTENANCE_MIN_PACKS), String(MAINTENANCE_LOCK_ATTEMPTS), String(MAINTENANCE_REPACK_TIMEOUT_SECONDS),
+      ],
       undefined,
       MAINTENANCE_TIMEOUT_MS,
     );
@@ -221,7 +241,8 @@ export class GitMirrorCache implements GitMirrorCachePort {
     if (!parsed) return { repository, status: 'failed', bytesBefore: 0, bytesAfter: 0, packsBefore: 0, unusedForEvictionWindow: false };
     const status = parsed[1] === 'repacked' ? 'repacked'
       : parsed[1] === 'consolidated' ? 'already-consolidated'
-        : parsed[1] === 'would-repack' ? 'would-repack' : 'failed';
+        : parsed[1] === 'would-repack' ? 'would-repack'
+          : parsed[1] === 'busy' ? 'busy' : 'failed';
     return {
       repository,
       status,

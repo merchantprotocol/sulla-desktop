@@ -16,6 +16,7 @@ const HOUR_MS = 60 * 60 * 1_000;
 /** Consolidates git-cache packs. Never prunes objects and never evicts (eviction is unprovable; reported only). */
 export class GitMirrorCacheMaintenanceTask implements VmRetentionTask {
   readonly name = 'git-mirror-cache';
+  readonly weight = 'heavy';
 
   constructor(private readonly cache: GitMirrorMaintainer) {}
 
@@ -33,6 +34,7 @@ export class GitMirrorCacheMaintenanceTask implements VmRetentionTask {
       `mirrors-repacked:${ count('repacked') }`,
       `mirrors-consolidated:${ count('already-consolidated') }`,
       ...(count('would-repack') ? [`mirrors-would-repack:${ count('would-repack') }`] : []),
+      ...(count('busy') ? [`mirrors-busy-skipped:${ count('busy') }`] : []),
       ...(count('failed') ? [`mirrors-failed:${ count('failed') }`] : []),
       ...unused.map(repository => `mirror-unused-30d-not-evicted:${ repository }`),
     ], context.dryRun);

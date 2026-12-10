@@ -16,6 +16,7 @@ const HOUR_MS = 60 * 60 * 1_000;
  */
 export class GuestNpmCacheTask implements VmRetentionTask {
   readonly name = 'guest-npm-cache';
+  readonly weight = 'light';
 
   constructor(private readonly scripts: GuestScriptRunner, private readonly root = '/root/.npm') {}
 

@@ -15,6 +15,7 @@ import { VmRetentionReceipts, type VmRetentionReceipt, type VmRetentionTask, typ
  */
 export class DockerAnonymousVolumePruneTask implements VmRetentionTask {
   readonly name = 'docker-anonymous-volumes';
+  readonly weight = 'heavy';
 
   constructor(private readonly scripts: GuestScriptRunner) {}
 

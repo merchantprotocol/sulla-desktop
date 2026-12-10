@@ -13,6 +13,7 @@ const HOUR_MS = 60 * 60 * 1_000;
 /** Scheduled wrapper around ProviderCliVersionPruner (selected + one previous per provider). */
 export class ProviderCliVersionPruneTask implements VmRetentionTask {
   readonly name = 'provider-cli-versions';
+  readonly weight = 'heavy';
 
   constructor(private readonly pruner: Pick<ProviderCliVersionPruner, 'prune'>) {}
 

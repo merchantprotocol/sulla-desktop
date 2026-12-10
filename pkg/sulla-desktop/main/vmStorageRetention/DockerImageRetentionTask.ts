@@ -29,6 +29,7 @@ export class DockerImageRetentionTask implements VmRetentionTask {
   'docker-image-exclusive-size-unavailable',
 ]);
   readonly name = 'docker-images';
+  readonly weight = 'heavy';
 
   constructor(
     private readonly owner: DockerImageRetentionOwnerApi,
