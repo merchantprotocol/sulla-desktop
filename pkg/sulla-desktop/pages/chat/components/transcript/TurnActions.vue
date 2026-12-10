@@ -136,17 +136,17 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
   transition-delay: 0s, 0s;
 }
 
-/* Older reply controls live in the turn's net-zero bottom inset. Keeping the
-   row absolutely positioned lets hover and keyboard focus reveal it without
-   changing the transcript's measured height. */
+/* The reply row always keeps its own space in the flow, wrapped lines included,
+   and is only faded in on hover or focus. Revealing it never moves the reply,
+   the next turn or the buttons themselves, in Detailed mode or a narrow pane.
+   Opacity (not display/visibility) keeps hidden buttons keyboard-focusable. */
 .tact-sulla {
   flex-wrap: wrap; justify-content: flex-start; margin: 6px 0 0 -8px;
   visibility: inherit; transition-property: opacity;
 }
-.tact-sulla:not(.tact-latest) {
-  position: absolute; inset-inline-start: -8px; bottom: 0; z-index: 2;
-  max-width: 100%; min-height: 30px; height: 30px; margin: 0; overflow: visible;
-}
+/* Same spot as main's overlay: 1px under the reply's last line. -9px cancels the
+   turn's 10px flex gap (reading.css); Detailed mode, which has no gap, resets it. */
+.tact-sulla:not(.tact-latest) { align-self: flex-start; max-width: calc(100% + 8px); margin-top: -9px; }
 .tact-sulla:not(.tact-latest):not(:focus-within) { pointer-events: none; }
 :global(.chat-turn:hover > .tact-sulla:not(.tact-latest)) { pointer-events: auto; }
 /* Under a user bubble: just below it, with an invisible bridge so the pointer can cross the gap. */
@@ -161,6 +161,15 @@ onBeforeUnmount(() => clearTimeout(copiedTimer));
 }
 .tact-icon { width: 28px; padding: 0; justify-content: center; }
 .tact-btn svg { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+/* Reply row: Copy reserves the width of "Copied" so confirming a copy never shifts the buttons after it. */
+.tact-sulla .tact-btn:is([aria-label="Copy"], .tact-done) {
+  display: inline-grid; grid-template-columns: 15px max-content;
+  grid-template-rows: 1fr 0; row-gap: 0; column-gap: 6px;
+}
+.tact-sulla .tact-btn:is([aria-label="Copy"], .tact-done) svg { grid-area: 1 / 1; }
+.tact-sulla .tact-btn:is([aria-label="Copy"], .tact-done)::after {
+  content: "Copied"; grid-area: 2 / 2; height: 0; overflow: hidden; visibility: hidden;
+}
 .tact-btn:hover { background: color-mix(in srgb, var(--text-primary) 9%, transparent); color: var(--text-primary); }
 .tact-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tact-btn.tact-done { color: var(--status-success); }
