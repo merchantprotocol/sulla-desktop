@@ -414,13 +414,16 @@ export class ChatController {
   injectQueuedMessage(id: QueuedId): void {
     const q = this.queue.value.find(m => m.id === id);
     if (!q || !this.canInjectQueuedMessage(id)) return;
-    if (q.cancelledByStop || q.deliveryError) {
-      // A retry is a new send: the backend may already hold the failed id as rejected or cancelled.
+    if (q.cancelledByStop) {
+      // A retry after stop or rejection needs a new sendId: the backend already holds the old id as cancelled or rejected.
       this.updateQueuedMessage(id, {
         sendId: newHumanSendId(),
         ...(q.coalescedSendIds?.length ? { coalescedSendIds: q.coalescedSendIds.map(() => newHumanSendId()) } : {}),
         enqueuedAtMs: Date.now(), queuedAt: Date.now(), cancelledByStop: false, deliveryError: undefined,
       });
+    } else if (q.deliveryError) {
+      // A thrown send failure never got a rejection receipt; reuse sendId so the optimistic bubble and backend dedupe stay aligned.
+      this.updateQueuedMessage(id, { deliveryError: undefined });
     }
 
     // If the graph is running AND an adapter has registered an inject
@@ -441,7 +444,8 @@ export class ChatController {
 
   removeQueuedMessage(id: QueuedId): void {
     const removed = this.queue.value.find(message => message.id === id);
-    if (removed?.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
+    if (!removed || removed.deliveryStatus === 'delivered') return;
+    if (removed.deliveryStatus === 'delivering') this.cancelSendHandler?.([removed.sendId, ...(removed.coalescedSendIds ?? [])]);
     this.writeQueue(this.queue.value.filter(m => m.id !== id));
     this.persist();
   }
@@ -449,9 +453,9 @@ export class ChatController {
   moveQueuedMessage(id: QueuedId, direction: 'up' | 'down'): void {
     const arr = [...this.queue.value];
     const i = arr.findIndex(m => m.id === id);
-    if (i < 0) return;
+    if (i < 0 || arr[i].deliveryStatus === 'delivered') return;
     const j = direction === 'up' ? i - 1 : i + 1;
-    if (j < 0 || j >= arr.length) return;
+    if (j < 0 || j >= arr.length || arr[j].deliveryStatus === 'delivered') return;
     [arr[i], arr[j]] = [arr[j], arr[i]];
     this.writeQueue(arr);
     this.persist();
@@ -461,7 +465,7 @@ export class ChatController {
     const inFlight = this.queue.value.filter(message => message.deliveryStatus === 'delivering')
       .flatMap(message => [message.sendId, ...(message.coalescedSendIds ?? [])]);
     if (inFlight.length) this.cancelSendHandler?.(inFlight);
-    this.writeQueue([]);
+    this.writeQueue(this.queue.value.filter(message => message.deliveryStatus === 'delivered'));
     this.persist();
   }
 

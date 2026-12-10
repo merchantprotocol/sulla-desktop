@@ -10,7 +10,12 @@
     <div class="qhead">
       <span>Pending</span>
       <span class="count">{{ queue.length }}</span>
-      <button class="clear" type="button" @click="controller.clearQueue()">Clear all</button>
+      <button
+        v-if="queue.some(q => q.deliveryStatus !== 'delivered')"
+        class="clear"
+        type="button"
+        @click="controller.clearQueue()"
+      >Clear all</button>
     </div>
     <div
       v-for="q in queue"
@@ -31,12 +36,14 @@
         @click="controller.injectQueuedMessage(q.id)"
       >Retry</button>
       <button
+        v-if="q.deliveryStatus !== 'delivered'"
         class="up"
         type="button"
         title="Move up"
         @click="controller.moveQueuedMessage(q.id, 'up')"
       >↑</button>
       <button
+        v-if="q.deliveryStatus !== 'delivered'"
         class="down"
         type="button"
         title="Move down"
@@ -51,6 +58,7 @@
         @click="controller.injectQueuedMessage(q.id)"
       >▶</button>
       <button
+        v-if="q.deliveryStatus !== 'delivered'"
         class="rm"
         type="button"
         title="Remove"

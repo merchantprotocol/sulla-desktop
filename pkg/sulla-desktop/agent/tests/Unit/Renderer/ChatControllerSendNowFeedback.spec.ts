@@ -53,6 +53,14 @@ describe('ChatController "Send now" feedback', () => {
     expect(controller.queuedDelivery(queued.id)).toMatchObject({ kind: 'delivered', label: 'Delivered — the agent reads it at its next step' });
     expect(controller.canInjectQueuedMessage(queued.id)).toBe(false);
 
+    // Delivered steers are already in the backend run; remove/clear cannot unsend them.
+    controller.send('still waiting');
+    const waiting = controller.queue.value[1];
+    controller.removeQueuedMessage(queued.id);
+    expect(controller.queue.value.map(q => q.id)).toEqual([queued.id, waiting.id]);
+    controller.clearQueue();
+    expect(controller.queue.value.map(q => q.id)).toEqual([queued.id]);
+
     controller.transitionRun({ type: 'idle' });
     await flush();
     expect(controller.queue.value).toHaveLength(0);
@@ -97,8 +105,8 @@ describe('ChatController "Send now" feedback', () => {
     controller.dispose();
   });
 
-  it('surfaces an inject failure with its reason and lets the human retry with a fresh send id', async() => {
-    // risk: a failed send-now resets to Waiting with no error, so the button appears to do nothing
+  it('surfaces an inject failure with its reason and retries with the same send id', async() => {
+    // risk: a failed send-now resets to Waiting with no error, or rotates sendId and orphans the optimistic user bubble
     const controller = runningController();
     const inject = vi.fn().mockRejectedValueOnce(new Error('Message could not be delivered.')).mockResolvedValueOnce(undefined);
     controller.setInjectHandler(inject);
@@ -116,15 +124,16 @@ describe('ChatController "Send now" feedback', () => {
     await flush();
     expect(inject).toHaveBeenCalledTimes(2);
     const retried = inject.mock.calls[1][2];
-    expect(retried.sendId).not.toBe(first.sendId);
+    expect(retried.sendId).toBe(first.sendId);
     expect(controller.queuedDelivery(first.id).kind).toBe('sending');
     controller.dispose();
   });
 
-  it('surfaces a steer the backend rejected instead of pausing it silently', async() => {
-    // risk: a rejected send-now drops back to an unexplained Paused row
+  it('surfaces a steer the backend rejected and retries it with a fresh send id', async() => {
+    // risk: a rejected send-now drops back to an unexplained Paused row, or retries with the rejected sendId
     const controller = runningController();
-    controller.setInjectHandler(async() => {});
+    const inject = vi.fn().mockResolvedValue(undefined);
+    controller.setInjectHandler(inject);
     controller.send('rejected one');
     const queued = controller.queue.value[0];
     controller.injectQueuedMessage(queued.id);
@@ -138,6 +147,12 @@ describe('ChatController "Send now" feedback', () => {
     await flush();
     // A failed send-now is never re-sent behind the human's back.
     expect(controller.queue.value[0]).toMatchObject({ deliveryStatus: 'pending' });
+
+    controller.transitionRun({ type: 'send', messageId: newMessageId() });
+    controller.injectQueuedMessage(queued.id);
+    await flush();
+    expect(inject).toHaveBeenCalledTimes(2);
+    expect(inject.mock.calls[1][2].sendId).not.toBe(queued.sendId);
     controller.dispose();
   });
 

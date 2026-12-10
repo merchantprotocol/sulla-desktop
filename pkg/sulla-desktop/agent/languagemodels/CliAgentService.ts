@@ -15,7 +15,7 @@ import { ConversationLoggerModelCliLifecycleTraceWriter, ModelCliErrorDiagnostic
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { providerSessionStore } from './providerSessionStore';
 import { prepareWorkerTurnPrompt } from '../tools/agents/workerMessaging';
-import { onSteer } from '../utils/steerChannel';
+import { isSystemSteer, onSteer } from '../utils/steerChannel';
 import { recordCliUsage } from '../usage/providerUsage';
 
 import type { BaseThreadState } from '@pkg/agent/nodes/Graph';
@@ -412,7 +412,7 @@ export class CliAgentService extends BaseLanguageModel {
       // Steers already in this prompt are not late; only later ones get the notice.
       const promptMeta = new Set(messages.map(message => message.metadata).filter(Boolean));
       stopSteerNotice = onSteer(options.state, (steer) => {
-        if (promptMeta.has(steer.metadata)) return false;
+        if (promptMeta.has(steer.metadata) || isSystemSteer(steer)) return false;
         try { callbacks.onActivity?.(`Your message will reach ${ this.spec.name } after its current step`) } catch { /* UI callback */ }
         return false;
       });

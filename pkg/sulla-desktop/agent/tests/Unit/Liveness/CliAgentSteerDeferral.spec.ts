@@ -51,6 +51,12 @@ describe('CLI agent "Send now" steer', () => {
     // A steer that is already part of this prompt is not "late".
     expect(onActivity).not.toHaveBeenCalled();
 
+    // System steers (heartbeats, orchestrator messages) stay pending without showing a human-message notice.
+    const systemSteer: any = { role: 'user', content: 'heartbeat', metadata: { inputSource: 'system' } };
+    expect(injectSteer(state, systemSteer)).toBe(false);
+    expect(isPendingSteer(systemSteer)).toBe(true);
+    expect(onActivity).not.toHaveBeenCalled();
+
     const steer: any = { role: 'user', content: 'also check staging', metadata: {} };
     expect(injectSteer(state, steer)).toBe(false);
     expect(isPendingSteer(steer)).toBe(true);
