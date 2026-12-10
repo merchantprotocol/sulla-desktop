@@ -20,6 +20,31 @@ describe('DataDiskHealthParser', () => {
     expect(status).toEqual({ state: 'ok', totalBytes: 102400000, freeBytes: 10240000, percentFree: 10 });
   });
 
+  // risk: resource exhaustion — Docker's data-root may be a directory under a mount point, so probe the filesystem containing it.
+  it('parses the filesystem that contains a queried Docker data-root path', () => {
+    const status = parser.parseDfOutput(
+      'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 100000 90000 10000 90% /mnt/data',
+      '/mnt/data/sulla/runtime/docker',
+    );
+
+    expect(status).toMatchObject({ state: 'ok', totalBytes: 102400000, freeBytes: 10240000 });
+  });
+
+  // risk: resource exhaustion — Docker or /mnt/data may live on a parent filesystem instead of a dedicated mount.
+  it('uses the most specific parent mount that contains the queried path', () => {
+    const rootFilesystem = parser.parseDfOutput(
+      'Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/root 100000 90000 10000 90% /',
+      '/var/lib/docker',
+    );
+    const parentFilesystem = parser.parseDfOutput(
+      'Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/root 200000 100000 100000 50% /\n/dev/mnt 100000 60000 40000 60% /mnt',
+      '/mnt/data',
+    );
+
+    expect(rootFilesystem).toMatchObject({ state: 'ok', totalBytes: 102400000, freeBytes: 10240000 });
+    expect(parentFilesystem).toMatchObject({ state: 'ok', totalBytes: 102400000, freeBytes: 40960000 });
+  });
+
   // risk: warning accuracy — BusyBox df uses a different header but the same KiB accounting and must not hide low space.
   it('parses BusyBox df output and returns a warning below the threshold', () => {
     const status = parser.parseDfOutput([
