@@ -621,7 +621,7 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <p class="note" role="status">{{ agentContainerPruneStatusText }}</p>
+      <p class="note" aria-live="polite">{{ agentContainerPruneStatusText }}</p>
 
       <div class="storage-summary" aria-live="polite">
         <span><b>{{ storageAllocatedLabel.bytes }}</b><small>{{ storageAllocatedLabel.note }}</small></span>
