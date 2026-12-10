@@ -1,0 +1,172 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { describe, expect, it, vi } from 'vitest';
+
+import type { AgentWorkspaceCandidate, AgentWorkspaceDelegatedTask } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
+import { AgentWorkspaceOwnershipResolver } from '@pkg/main/agentContainerPrune/AgentWorkspaceOwnershipResolver';
+import { PersistenceKeyHasher } from '@pkg/main/agentContainerPrune/AgentWorkspacePersistenceKeyHasher';
+import { AgentWorkspaceRetentionPolicy } from '@pkg/main/agentContainerPrune/AgentWorkspaceRetentionPolicy';
+import { AgentWorkspaceGitStateReporter } from '@pkg/main/agentContainerPrune/AgentWorkspaceGitStateReporter';
+import { AgentWorkspaceSweeper } from '@pkg/main/agentContainerPrune/AgentWorkspaceSweeper';
+
+const NOW = Date.parse('2026-12-10T18:00:00.000Z');
+const HOUR = 60 * 60 * 1_000;
+const DAY = 24 * HOUR;
+const HASH = 'a'.repeat(32);
+
+function task(overrides: Partial<AgentWorkspaceDelegatedTask> = {}): AgentWorkspaceDelegatedTask {
+  return {
+    jobId: 'job-1',
+    taskIndex: 0,
+    jobStatus: 'completed',
+    taskStatus: 'completed',
+    finishedAtMs: NOW - DAY,
+    visibility: 'hidden',
+    ...overrides,
+  };
+}
+
+function candidate(overrides: Partial<AgentWorkspaceCandidate> = {}): AgentWorkspaceCandidate {
+  return {
+    hash: HASH,
+    owner: { kind: 'delegated', tasks: [task()] },
+    referencedByContainer: false,
+    newestMtimeMs: NOW - DAY,
+    legacyRepoPresent: false,
+    unsafe: false,
+    ...overrides,
+  };
+}
+
+describe('AgentWorkspaceRetentionPolicy', () => {
+  const policy = new AgentWorkspaceRetentionPolicy(DAY);
+
+  // Story: A running or parked agent keeps its workspace through restart and resume so that in-progress work is not lost
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L2 and break-it cases
+  // Catches: a sweep deleting a workspace whose durable job can still run or resume
+  it.each(['running', 'parked'])('keeps a workspace whose job is %s', jobStatus => {
+    expect(policy.assess(candidate({ owner: { kind: 'delegated', tasks: [task({ jobStatus })] } }), NOW, 'timer'))
+      .toMatchObject({ remove: false, reason: 'job-not-terminal' });
+  });
+
+  // Story: Chat-owned workspaces remain available for chat resume history
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, “Chat-owned workspaces”
+  // Catches: a conversation workspace becoming eligible merely because it has no live container
+  it('never removes a conversation-owned workspace', () => {
+    expect(policy.assess(candidate({ owner: { kind: 'conversation' } }), NOW, 'timer'))
+      .toMatchObject({ remove: false, reason: 'conversation-owned' });
+  });
+
+  // Story: A completed agent can be reopened for 24 hours before its workspace is removed
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L1/L2 retention requirement
+  // Catches: cleanup deleting a recently completed workspace before its reopen window expires
+  it('keeps a completed workspace until the 24-hour reopen window ends', () => {
+    const owner = { kind: 'delegated' as const, tasks: [task({ finishedAtMs: NOW - DAY + 1 })] };
+
+    expect(policy.assess(candidate({ owner }), NOW, 'timer')).toMatchObject({ remove: false, reason: 'reopen-window' });
+  });
+
+  // Story: Failed and stopped agents leave no orphan workspace after the safety grace period
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L1/L3
+  // Catches: terminal, non-reopenable work accumulating forever after its container is gone
+  it.each([['failed', 'failed'], ['stopped', 'stopped']])('removes a %s agent workspace with no container', (jobStatus, taskStatus) => {
+    const owner = { kind: 'delegated' as const, tasks: [task({ jobStatus, taskStatus, finishedAtMs: NOW - HOUR })] };
+
+    expect(policy.assess(candidate({ owner, newestMtimeMs: NOW - HOUR }), NOW, 'timer'))
+      .toMatchObject({ remove: true, reason: 'eligible', jobId: 'job-1', taskIndex: 0 });
+  });
+
+  // Story: Cleanup fails closed when durable ownership cannot be proven so that database outages cannot destroy agent work
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L2 break-it safety cases
+  // Catches: unknown ownership or a failed DB lookup authorizing deletion
+  it.each([['unknown', 'owner-unknown'], ['lookup-failed', 'job-state-unknown']] as const)('keeps %s ownership', (kind, reason) => {
+    expect(policy.assess(candidate({ owner: { kind } }), NOW, 'timer')).toMatchObject({ remove: false, reason });
+  });
+
+  // Story: Legacy repositories are kept for explicit Storage cleanup so that older checkout data is never silently removed
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, deletion safety
+  // Catches: automatic pruning of a pre-container-local repository
+  it('keeps a workspace containing a legacy repository', () => {
+    expect(policy.assess(candidate({ legacyRepoPresent: true }), NOW, 'timer'))
+      .toMatchObject({ remove: false, reason: 'legacy-repo-present' });
+  });
+});
+
+describe('AgentWorkspaceOwnershipResolver', () => {
+  // Story: Two containers for one job keep the shared workspace while either container still exists
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, break-it case
+  // Catches: ownership resolution ignoring the remaining container after its sibling is pruned
+  it('keeps a workspace referenced by either of two same-job containers', async() => {
+    const hasher = new PersistenceKeyHasher();
+    const threadId = 'delegated-thread-1';
+    const hash = hasher.hash(threadId);
+    const resolver = new AgentWorkspaceOwnershipResolver({ taskThreads: vi.fn(async() => []) }, hasher);
+    const reference = (id: string) => ({
+      id,
+      name: `sulla-agent-job-1-${ id }`,
+      labels: { 'com.sulla.job-id': 'job-1', 'com.sulla.thread-id': threadId },
+      mountSources: [],
+      persistenceHash: hash,
+    });
+
+    for (const remaining of [reference('0'), reference('1')]) {
+      const ownership = await resolver.resolve({
+        hashes: [hash],
+        references: [remaining],
+        gitStates: new Map([[hash, null]]),
+        delegatedEvidence: new Map(),
+      });
+      expect(ownership.get(hash)).toMatchObject({ referencedByContainer: true });
+    }
+  });
+});
+
+describe('AgentWorkspaceSweeper', () => {
+  // Story: Unpushed work is visibly warned before its workspace is removed, never silently discarded
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, break-it case
+  // Catches: deletion running before the durable git-state warning is emitted
+  it('warns about unpushed work before invoking the guest remover', async() => {
+    const events: string[] = [];
+    const logger = {
+      info: vi.fn(),
+      warn: vi.fn(() => { events.push('warn'); }),
+      error: vi.fn(),
+    };
+    const gitState = {
+      version: 1 as const,
+      checkedAt: NOW,
+      containerName: 'sulla-agent-job-1-0',
+      jobId: 'job-1',
+      taskIndex: 0,
+      repos: [{ path: '/workspace/repo', branch: 'feature', head: 'abc', dirtyFiles: 1, unpushedCommits: 2, upstream: 'origin/feature' }],
+      error: null,
+    };
+    const sweeper = new AgentWorkspaceSweeper({
+      directories: {
+        list: vi.fn(async() => [{ hash: HASH, newestShallowMtimeMs: NOW - HOUR, legacyRepoPresent: false, unsafe: false, gitState }]),
+        readGitStates: vi.fn(async() => new Map()),
+        remove: vi.fn(async() => {
+          events.push('remove');
+          return [{ hash: HASH, removed: true, skippedReason: null, bytes: 10, gitState }];
+        }),
+      },
+      references: { listWorkspaceReferences: vi.fn(async() => []) },
+      owners: { resolve: vi.fn(async() => new Map([[HASH, { owner: { kind: 'delegated' as const, tasks: [task({ taskStatus: 'failed', jobStatus: 'failed' })] }, referencedByContainer: false }]])) },
+      policy: { assess: vi.fn(() => ({ remove: true, reason: 'eligible', notModifiedAfterMs: NOW - 10 * 60 * 1_000, jobId: 'job-1', taskIndex: 0 })) },
+      reporter: new AgentWorkspaceGitStateReporter(logger),
+      logger,
+      now: () => NOW,
+    });
+
+    const pass = sweeper.beginPass({ dryRun: false, path: 'timer' });
+    await pass.sweepOrphans();
+
+    expect(events).toEqual(['warn', 'remove']);
+    expect(pass.receipt()).toMatchObject({
+      status: 'completed',
+      removed: [{ hash: HASH, jobId: 'job-1', taskIndex: 0, gitState: 'unpushed' }],
+    });
+  });
+});
