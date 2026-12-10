@@ -1268,7 +1268,7 @@ function startInlinePlayback() {
     const manifestPath = path.join(lastSessionDir.value, 'manifest.json');
     if (!fs.existsSync(manifestPath)) {
       const files = fs.readdirSync(lastSessionDir.value);
-      const mediaFiles = files.filter((f: string) => f.endsWith('.webm') || f.endsWith('.wav'));
+      const mediaFiles = files.filter((f: string) => f.endsWith('.webm') || f.endsWith('.mp4') || f.endsWith('.wav'));
       playbackStreams.value = mediaFiles.map((f: string) => {
         const isVideo = f.startsWith('screen') || f.startsWith('camera');
         const type = f.startsWith('screen') ? 'screen' : f.startsWith('camera') ? 'camera' : f.startsWith('mic') ? 'mic' : 'system-audio';
@@ -1276,7 +1276,7 @@ function startInlinePlayback() {
           id:          f.replace(/\.\w+$/, ''),
           type,
           filename:    f,
-          format:      f.endsWith('.wav') ? 'wav' : 'webm',
+          format:      f.endsWith('.wav') ? 'wav' : f.endsWith('.mp4') ? 'mp4' : 'webm',
           startOffset: 0,
           filePath:    path.join(lastSessionDir.value, f),
           isVideo,

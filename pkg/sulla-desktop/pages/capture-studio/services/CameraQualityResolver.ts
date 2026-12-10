@@ -34,7 +34,19 @@ export class CameraQualityResolver {
 
     try {
       await track.applyConstraints(this.idealConstraints(config));
-      return true;
+    } catch {
+      return false;
+    }
+    // Chromium only scales an open camera down; a larger request needs a fresh open (false → caller re-acquires).
+    return !this.canGrowTo(track, config.width * config.height);
+  }
+
+  /** True when the device could deliver more pixels (up to `requestedPixels`) than the open track does. */
+  private canGrowTo(track: MediaStreamTrack, requestedPixels: number): boolean {
+    try {
+      const capabilities = track.getCapabilities();
+      const maxPixels = (capabilities.width?.max ?? 0) * (capabilities.height?.max ?? 0);
+      return this.pixels(track) < Math.min(requestedPixels, maxPixels);
     } catch {
       return false;
     }
@@ -70,6 +82,15 @@ export class CameraQualityResolver {
     this.logger.info(`[CameraQualityResolver] Camera delivered ${ delivered } for requested ${ requested } (${ preset }); keeping the camera's best available quality.`);
   }
 
+  private pixels(track: MediaStreamTrack): number {
+    try {
+      const settings = track.getSettings();
+      return (settings.width ?? 0) * (settings.height ?? 0);
+    } catch {
+      return 0;
+    }
+  }
+
   private async applyHighest(track: MediaStreamTrack): Promise<boolean> {
     let width: number;
     let height: number;
@@ -92,15 +113,21 @@ export class CameraQualityResolver {
       aspectRatio: { ideal: width / height },
     };
 
+    // Resolution first: never trade pixels for frame rate.
+    try {
+      await track.applyConstraints({ ...sizeConstraints, frameRate: 30 });
+    } catch {
+      // Keep the already-open stream. A failed optional quality upgrade must not blank the tile.
+      return true;
+    }
+    if (this.pixels(track) < width * height) return false;
+    if (frameRate <= 30) return true;
+    const sizedPixels = this.pixels(track);
     try {
       await track.applyConstraints({ ...sizeConstraints, frameRate });
+      if (this.pixels(track) < sizedPixels) await track.applyConstraints({ ...sizeConstraints, frameRate: 30 });
     } catch {
-      // Some devices expose independent maxima that are only available at 30fps.
-      try {
-        await track.applyConstraints({ ...sizeConstraints, frameRate: 30 });
-      } catch {
-        // Keep the already-open stream. A failed optional quality upgrade must not blank the tile.
-      }
+      try { await track.applyConstraints({ ...sizeConstraints, frameRate: 30 }); } catch { /* keep current stream */ }
     }
 
     return true;

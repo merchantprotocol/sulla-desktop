@@ -46,7 +46,8 @@ export const QUALITY_PRESETS: Record<Exclude<QualityPreset, 'auto'>, QualityConf
   '720p':  { label: '720p (HD)', width: 1280, height: 720, frameRate: 30 },
   '1080p': { label: '1080p (Full HD)', width: 1920, height: 1080, frameRate: 30 },
   '4k':    { label: '4K (Ultra HD)', width: 3840, height: 2160, frameRate: 30 },
-  highest: { label: 'Highest (camera max)', width: 3840, height: 2160, frameRate: 30 },
+  // Very large ideals so the camera opens at its largest mode; CameraQualityResolver then pins capabilities max.
+  highest: { label: 'Highest (camera max)', width: 8192, height: 4320, frameRate: 30 },
 };
 
 export function useMediaSources() {

@@ -11,7 +11,6 @@
  */
 
 import { ref, watch, onMounted, onUnmounted } from 'vue';
-import { CameraQualityDefaultsMigration } from '../services/CameraQualityDefaultsMigration';
 
 const { ipcRenderer } = require('electron');
 
@@ -54,14 +53,13 @@ export function useSettings() {
   const screenQuality = ref('auto');
   const cameraQuality = ref('1080p');
   const loaded = ref(false);
-  const qualityMigration = new CameraQualityDefaultsMigration(saveSetting);
 
   // Load all settings on mount (parallelized)
   onMounted(async() => {
     const [
       layoutVal, cameraShapeVal, cameraDeviceIdVal, micDeviceIdVal,
       tpFontSizeVal, tpSpeedVal, tpHighlightColorVal, savePathVal,
-      screenQualityVal, savedCameraQualityVal, qualityDefaultsV2Flag,
+      screenQualityVal, cameraQualityVal,
     ] = await Promise.all([
       loadSetting('layout', 'pip'),
       loadSetting('cameraShape', 'circle'),
@@ -72,10 +70,8 @@ export function useSettings() {
       loadSetting('tpHighlightColor', '#e6edf3'),
       loadSetting('savePath', ''),
       loadSetting('screenQuality', 'auto'),
-      loadSetting('cameraQuality', undefined),
-      loadSetting('qualityDefaultsV2', false),
+      loadSetting('cameraQuality', '1080p'),
     ]);
-    const cameraQualityVal = await qualityMigration.resolve(savedCameraQualityVal, qualityDefaultsV2Flag);
     layout.value = layoutVal;
     cameraShape.value = cameraShapeVal;
     cameraDeviceId.value = cameraDeviceIdVal;
