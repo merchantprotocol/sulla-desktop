@@ -54,6 +54,8 @@ import { agentWindowFromSender, isTrustedStartupSender } from '@pkg/window/agent
 import { BROWSER_SESSION_PARTITION } from '@pkg/main/browserTabs/browserSession';
 import { AppStartupTelemetry } from '@pkg/main/startup/AppStartupTelemetry';
 import { DesktopBuildIdentityStartupLogger } from '@pkg/main/startup/DesktopBuildIdentityStartupLogger';
+import { ResourceRecorder } from '@pkg/main/diagnostics/ResourceRecorder';
+import { sullaRuntimeDirectory } from '@pkg/backend/sullaRuntime/artifacts';
 
 import { Help } from '@pkg/config/help';
 import * as settings from '@pkg/config/settings';
@@ -168,6 +170,7 @@ Electron.app.on('open-url', (event, url) => {
 
 clearLoggingDirectory();
 new DesktopBuildIdentityStartupLogger(console, () => Electron.app.getVersion(), __SULLA_BUILD_COMMIT__, __SULLA_EXPECTED_VAULT_IMAGE__).log();
+const resourceRecorder = new ResourceRecorder(Electron.app, Electron.powerMonitor, paths.logs, sullaRuntimeDirectory);
 
 const SNAPSHOT_OPERATION = 'Snapshot operation in progress';
 
@@ -538,6 +541,7 @@ function writeSullaWebRequestEvent(event: SullaWebRequestLogEvent): void {
 }
 
 Electron.app.whenReady().then(() => {
+  resourceRecorder.start();
   startRemoteSupport();
   if (isFirstRunTestInstance()) Electron.app.dock?.setBadge('TEST');
   const session = Electron.session.defaultSession;
@@ -1534,6 +1538,8 @@ Electron.app.on('before-quit', async(event) => {
     }
   }
 });
+
+Electron.app.on('will-quit', () => resourceRecorder.stop());
 
 Electron.app.on('window-all-closed', () => {
   // On macOS, hide the dock icon.
