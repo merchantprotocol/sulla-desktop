@@ -260,8 +260,10 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
   async function database() {
     const { PGlite } = await import('@electric-sql/pglite');
     const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
-    pg = new PGlite();
-    await pg.exec(SCHEMA);
+    if (!pg) {
+      pg = new PGlite();
+      await pg.exec(SCHEMA);
+    }
     const db = { query: async(text: string, params?: any[]) => { const r = await pg.query(text, params ?? []); return { rows: r.rows, rowCount: r.affectedRows ?? null } } };
     vi.spyOn(postgresClient, 'transaction').mockImplementation(async(work: any) => {
       await pg.query('BEGIN');
@@ -321,11 +323,18 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     return { inbox, load, states, receiver: () => inbox.dispatchToAgent.mock.calls[0]?.[5] };
   }
 
-  beforeEach(async() => { await database(); await backendConversation() });
-  afterEach(async() => {
-    await pg?.close();
-    if (dir) (await import('node:fs')).rmSync(dir, { recursive: true, force: true });
+  beforeEach(async() => {
+    await database();
+    await pg.exec('DELETE FROM conversation_messages; DELETE FROM conversation_history; DELETE FROM human_decisions');
+    await backendConversation();
   });
+  afterEach(async() => {
+    if (dir) {
+      (await import('node:fs')).rmSync(dir, { recursive: true, force: true });
+      dir = undefined;
+    }
+  });
+  afterAll(async() => { await pg?.close() });
 
   it.each([
     ['the recorded shared default', 'rebuilt from the conversation log', 'sulla-desktop'],

@@ -6,7 +6,7 @@ import '../../Support/TestHomeEnv';
 
 import { tmpdir } from 'node:os';
 
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TestDatabase } from '../../Support/TestDatabase';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
