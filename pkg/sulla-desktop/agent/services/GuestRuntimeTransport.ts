@@ -185,30 +185,6 @@ export async function ensureGuestRuntimeDirectories(parent: string, relativeName
 }
 
 /** Prepare the private scratch directory without changing an existing worktree root. */
-export async function ensureGuestWorktreeDirectories(identity: GuestRuntimeIdentity): Promise<void> {
-  if (![identity.uid, identity.gid].every(value => Number.isSafeInteger(value) && value >= 0)) {
-    throw new Error('Invalid guest worktree ownership');
-  }
-  await runGuest([
-    'python3', '-c',
-    [
-      'import os, stat, sys',
-      'root, uid, gid = sys.argv[1:]',
-      'uid, gid = int(uid), int(gid)',
-      'try: os.mkdir(root, 0o755)',
-      'except FileExistsError: pass',
-      'flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW',
-      'root_fd = os.open(root, flags)',
-      'try: os.mkdir("_scratch", 0o700, dir_fd=root_fd)',
-      'except FileExistsError: pass',
-      'scratch_fd = os.open("_scratch", flags, dir_fd=root_fd)',
-      'info = os.fstat(scratch_fd)',
-      'if (info.st_uid, info.st_gid) != (uid, gid): os.fchown(scratch_fd, uid, gid)',
-      'if stat.S_IMODE(info.st_mode) != 0o700: os.fchmod(scratch_fd, 0o700)',
-    ].join('\n'), '/mnt/worktrees', String(identity.uid), String(identity.gid),
-  ]);
-}
-
 interface StableSeedRuntime {
   image: string;
   identity?: () => Promise<GuestRuntimeIdentity>;
@@ -234,9 +210,6 @@ export async function seedGitWorktreeIntoStableGuest(source: string, target: str
   if (!runtime.image || runtime.image.startsWith('-')) throw new Error('Missing trusted seed image');
   if (/[\r\n\0]/.test(source)) throw new Error('Invalid stable seed path');
   const normalizedSource = path.posix.resolve(source);
-  if (normalizedSource !== '/mnt/worktrees' && !normalizedSource.startsWith('/mnt/worktrees/')) {
-    throw new Error('Container workspacePath must be an existing worktree under /mnt/worktrees');
-  }
   const boundedTarget = assertGuestPath(target, [GUEST_CONVERSATIONS_ROOT]);
   if (existingJobKey && !/^[a-zA-Z0-9_.-]+$/.test(existingJobKey)) throw new Error('Invalid existing worktree job key');
   const workspace = await runGuest([
@@ -419,12 +392,8 @@ async function pipeToGuest(
 }
 
 export async function seedGitWorktreeIntoGuest(source: string, jobKey: string): Promise<string> {
-  const expectedRoot = '/mnt/worktrees';
   const resolved = fs.realpathSync(source);
-  const allowedRoot = fs.realpathSync(expectedRoot);
-  if ((!resolved.startsWith(`${ allowedRoot }${ path.sep }`) && resolved !== allowedRoot) || !fs.statSync(resolved).isDirectory()) {
-    throw new Error('Container workspacePath must be an existing worktree under /mnt/worktrees');
-  }
+  if (!fs.statSync(resolved).isDirectory()) throw new Error(`Container workspacePath is not a directory: ${ source }`);
   const git = (...args: string[]) => spawnCapture('git', ['-C', resolved, ...args]);
   const [top, commonGitDir, head, branch, remoteUrl, dirty] = await Promise.all([
     git('rev-parse', '--show-toplevel'),
@@ -477,10 +446,130 @@ export async function seedGitWorktreeIntoGuest(source: string, jobKey: string): 
   }
 }
 
+export type ContainerWorkspaceSeedResult = 'seeded' | 'already-seeded';
+
+/** Transfers a clean Git bundle through exec stdin directly into a running worker container. */
+export class ContainerWorkspaceSeeder {
+  constructor(
+    private readonly runGuestCommand: typeof runGuest = runGuest,
+    private readonly pipe: typeof pipeToGuest = pipeToGuest,
+    private readonly capture: typeof spawnCapture = spawnCapture,
+  ) {}
+
+  async ensureDirectory(containerId: string, target: string, identity: GuestRuntimeIdentity): Promise<void> {
+    this.assertContainerPath(target);
+    this.assertIdentity(identity);
+    await this.runGuestCommand([
+      'docker', 'exec', '--user', '0:0', containerId, 'sh', '-c', [
+        'set -eu',
+        'mkdir -p -- "$1"',
+        'chown "$2:$3" -- "$1"',
+        'chmod u+rwx -- "$1"',
+      ].join('; '),
+      'sulla-workspace-directory', target, String(identity.uid), String(identity.gid),
+    ]);
+  }
+
+  async seed(source: string, containerId: string, target: string, identity: GuestRuntimeIdentity, sourceContainerId?: string): Promise<ContainerWorkspaceSeedResult> {
+    this.assertContainerPath(target);
+    this.assertIdentity(identity);
+    if (!containerId || /[\0\r\n]/.test(containerId)) throw new Error('Invalid worker container identity');
+    const existing = await this.runGuestCommand([
+      'docker', 'exec', '--user', '0:0', containerId, 'sh', '-c', [
+        'set -eu',
+        'target="$1"',
+        'if [ -d "$target/.git" ] && git -C "$target" rev-parse --is-inside-work-tree >/dev/null 2>&1; then printf existing; exit 0; fi',
+        'mkdir -p -- "$target"',
+        'if [ -n "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ]; then printf occupied; exit 0; fi',
+        'printf empty',
+      ].join('; '),
+      'sulla-workspace-inspect', target,
+    ]);
+    if (existing === 'existing') return 'already-seeded';
+    if (existing !== 'empty') throw new Error(`Worker workspace ${ target } is occupied and cannot be replaced`);
+
+    if (/[\r\n\0]/.test(source)) throw new Error('Invalid container workspacePath source');
+    let resolved: string;
+    let sourceIsInContainer = false;
+    if (sourceContainerId && path.posix.isAbsolute(source) && path.posix.normalize(source) === source) {
+      const availability = await this.runGuestCommand([
+        'docker', 'exec', sourceContainerId, 'sh', '-c', '[ -d "$1" ] && printf exists', 'sulla-workspace-source', source,
+      ]);
+      sourceIsInContainer = availability === 'exists';
+    }
+    if (sourceIsInContainer) resolved = source;
+    else {
+      resolved = fs.realpathSync(source);
+      if (!fs.statSync(resolved).isDirectory()) throw new Error(`Container workspacePath is not a directory: ${ source }`);
+    }
+    const git = (...args: string[]) => sourceIsInContainer
+      ? this.runGuestCommand(['docker', 'exec', '--user', `${ identity.uid }:${ identity.gid }`, sourceContainerId!, 'git', '-C', resolved, ...args])
+      : this.capture('git', ['-C', resolved, ...args]);
+    const [top, head, branch, remoteUrl, dirty] = await Promise.all([
+      git('rev-parse', '--show-toplevel'),
+      git('rev-parse', 'HEAD'),
+      git('symbolic-ref', '--quiet', '--short', 'HEAD').catch(() => ''),
+      git('remote', 'get-url', 'origin').catch(() => ''),
+      git('status', '--porcelain=v1', '--untracked-files=normal'),
+    ]);
+    if (dirty) throw new Error('Container workspacePath must be clean before it can seed a worker checkout');
+    if ((sourceIsInContainer ? path.posix.resolve(top) : fs.realpathSync(top)) !== resolved) throw new Error('container workspacePath must be a Git worktree root');
+    if (/[^^\x20-\x7e]/.test(branch) || /[\0\r\n]/.test(remoteUrl)) throw new Error('Container workspacePath has invalid Git metadata');
+    let parsed: URL | undefined;
+    try { parsed = new URL(remoteUrl) } catch { /* scp-style SSH remote or absent */ }
+    if (parsed?.username || parsed?.password) throw new Error('Refusing to transport a Git remote containing credentials');
+    if (branch && await git('rev-parse', `refs/heads/${ branch }`) !== head) {
+      throw new Error('Container workspacePath branch moved while preparing workspace seed');
+    }
+    const sourceRemoteHead = branch ? await git('rev-parse', `refs/remotes/origin/${ branch }`).catch(() => '') : '';
+    const bundleName = `sulla-agent-workspace-${ crypto.randomUUID() }.bundle`;
+    const approvedRef = branch ? `refs/heads/${ branch }` : 'HEAD';
+    const cloneScript = [
+      'set -eu',
+      'target="$1"; branch="$2"; head="$3"; remote="$4"; remote_head="$5"; uid="$6"; gid="$7"; bundle="/tmp/$8"',
+      'umask 077',
+      'trap \'rm -f -- "$bundle"; if [ "${failed:-0}" = 1 ]; then rm -rf -- "$target"; fi\' EXIT',
+      'cat > "$bundle"',
+      'failed=1',
+      'git clone --no-local --no-checkout "$bundle" "$target" >/dev/null 2>&1',
+      'git -C "$target" checkout --detach "$head" >/dev/null 2>&1',
+      '[ "$(git -C "$target" rev-parse HEAD)" = "$head" ]',
+      'if [ -n "$branch" ]; then git -C "$target" checkout -B "$branch" "$head" >/dev/null 2>&1; fi',
+      'if [ -n "$remote" ]; then git -C "$target" remote set-url origin "$remote"; fi',
+      'if [ -n "$branch" ]; then if [ -n "$remote_head" ]; then git -C "$target" update-ref "refs/remotes/origin/$branch" "$remote_head"; else git -C "$target" update-ref -d "refs/remotes/origin/$branch"; fi; fi',
+      'chown -hR "$uid:$gid" -- "$target"',
+      'failed=0',
+    ].join('; ');
+    await this.pipe(
+      sourceIsInContainer ? paths.sullaRuntime : 'git',
+      sourceIsInContainer
+        ? ['exec', '--', 'docker', 'exec', '--user', `${ identity.uid }:${ identity.gid }`, sourceContainerId!, 'git', '-C', resolved, 'bundle', 'create', '-', approvedRef]
+        : ['-C', resolved, 'bundle', 'create', '-', approvedRef],
+      [
+      'docker', 'exec', '--interactive', '--user', '0:0', containerId, 'sh', '-c', cloneScript,
+      'sulla-workspace-seed', target, branch, head, remoteUrl, sourceRemoteHead,
+      String(identity.uid), String(identity.gid), bundleName,
+      ],
+    );
+    return 'seeded';
+  }
+
+  private assertContainerPath(candidate: string): void {
+    if (typeof candidate !== 'string' || !path.posix.isAbsolute(candidate) || /[:\0\r\n]/.test(candidate) || path.posix.normalize(candidate) !== candidate) {
+      throw new Error('Worker workspace must be a normalized absolute container path');
+    }
+  }
+
+  private assertIdentity(identity: GuestRuntimeIdentity): void {
+    if (![identity.uid, identity.gid].every(value => Number.isSafeInteger(value) && value >= 0)) {
+      throw new Error('Invalid worker container ownership');
+    }
+  }
+}
+
 const workspaceCleanup = new GuestWorkspaceCleanupInspector({
   ephemeralRoot:  GUEST_AGENT_WORKSPACES_ROOT,
   persistentRoot: GUEST_CONVERSATIONS_ROOT,
-  run:            args => runGuest(args),
 });
 
 export async function inspectGuestWorkspaceForCleanup(workspacePath: string): Promise<GuestWorkspaceCleanupDecision> {

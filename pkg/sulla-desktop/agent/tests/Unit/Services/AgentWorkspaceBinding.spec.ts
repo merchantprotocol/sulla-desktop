@@ -3,14 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentWorkspaceBinder } from '../../../services/AgentWorkspaceBinding';
-import { ensureGuestWorktreeDirectories, GUEST_CONVERSATIONS_ROOT, seedGitWorktreeIntoStableGuest as productionSeed } from '../../../services/GuestRuntimeTransport';
+import { GUEST_CONVERSATIONS_ROOT, seedGitWorktreeIntoStableGuest as productionSeed } from '../../../services/GuestRuntimeTransport';
 
 const guest = vi.hoisted(() => ({ root: '', freeKiB: 99999999, assumeDifferentGitOwner: false }));
 vi.mock('node:child_process', async(importActual) => {
@@ -106,6 +106,20 @@ describe('durable Git workspace initialization', () => {
     expect(git(workspace, 'symbolic-ref', '--short', 'HEAD')).toBe('worker-branch');
     expect(git(workspace, 'rev-parse', 'HEAD')).toBe(expectedHead);
     expect(readFileSync(path.join(workspace, 'marker'), 'utf8')).toBe('uncommitted progress');
+  });
+
+  it('accepts an existing checkout source outside the legacy worktrees directory', async() => {
+    // risk: existing checked-out work becomes unusable when workspacePath is no longer under /mnt/worktrees
+    const source = local('runtime/conversations/task/source');
+    mkdirSync(source, { recursive: true });
+    git(source, 'init', '-b', 'worker-branch');
+    writeFileSync(path.join(source, 'marker'), 'committed');
+    git(source, 'add', 'marker');
+    git(source, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'fixture');
+    git(source, 'remote', 'add', 'origin', sourceRemote);
+
+    await expect(seedGitWorktreeIntoStableGuest(`${ GUEST_CONVERSATIONS_ROOT }/task/source`, target)).resolves.toBe(target);
+    expect(readFileSync(local('runtime/conversations/task/workspace/marker'), 'utf8')).toBe('committed');
   });
 
   it('seeds an in-root linked worktree from its registered external primary checkout only', async() => {
@@ -437,33 +451,6 @@ describe('durable Git workspace initialization', () => {
     expect(readFileSync(local('runtime/conversations/task/workspace/marker'), 'utf8')).toBe('work after retry');
   });
 
-  it('repairs only the private scratch directory and preserves the root owner and mode', async() => {
-    const root = local('worktrees');
-    const scratch = path.join(root, '_scratch');
-    chmodSync(root, 0o750);
-    mkdirSync(scratch, { mode: 0o755 });
-    const before = statSync(root);
-    await ensureGuestWorktreeDirectories({ uid: before.uid, gid: before.gid });
-    expect(statSync(root)).toMatchObject({ uid: before.uid, gid: before.gid, mode: before.mode, ctimeMs: before.ctimeMs });
-    expect(statSync(scratch)).toMatchObject({ uid: before.uid, gid: before.gid });
-    expect(statSync(scratch).mode & 0o777).toBe(0o700);
-  });
-
-  it('rejects a symlink at the worktree root or scratch path', async() => {
-    const root = local('worktrees');
-    const before = statSync(root);
-    const identity = { uid: before.uid, gid: before.gid };
-    const outside = local('outside');
-    renameSync(root, outside);
-    symlinkSync(outside, root);
-    await expect(ensureGuestWorktreeDirectories(identity)).rejects.toThrow();
-    expect(existsSync(path.join(outside, '_scratch'))).toBe(false);
-    rmSync(root);
-    mkdirSync(root);
-    symlinkSync(outside, path.join(root, '_scratch'));
-    await expect(ensureGuestWorktreeDirectories(identity)).rejects.toThrow();
-    expect(statSync(outside).mode).toBe(before.mode);
-  });
 });
 
 describe('AgentWorkspaceBinder', () => {
