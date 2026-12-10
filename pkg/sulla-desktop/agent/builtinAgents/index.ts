@@ -26,7 +26,6 @@ import path from 'node:path';
 
 import bundle from './builtin-agents.json';
 import { AgentModelCategoryPolicy } from '../languagemodels/AgentModelCategoryPolicy';
-import { VM_EXEC_ROUTE } from '../prompts/vmExecutionRoute';
 
 import type { AgentCostTier, AgentDefinition, AgentModelSlot, ModelPriorityEntry } from '../database/models/AgentDefinitionModel';
 
@@ -100,7 +99,6 @@ export interface BuiltinManagedContent {
 }
 
 export const BUILTIN_HOME_TOKEN = '{{USER_HOME}}';
-export const BUILTIN_VM_EXEC_ROUTE_TOKEN = '{{VM_EXEC_ROUTE}}';
 export const BUILTIN_GIT_COMMIT_TOKEN = '{{GIT_COMMIT_COMMAND}}';
 
 export interface GitIdentity {
@@ -202,7 +200,7 @@ function renderTokens<T>(value: T, tokens: [string, string][]): T {
 
 /** Render a bundle entry into the exact column values the seeder writes. */
 export function renderBuiltinAgent(spec: BuiltinAgentSpec, home = os.homedir(), git: GitIdentity = readGitIdentity(home)): BuiltinManagedContent {
-  const s = renderTokens(spec, [[BUILTIN_HOME_TOKEN, home], [BUILTIN_VM_EXEC_ROUTE_TOKEN, VM_EXEC_ROUTE], [BUILTIN_GIT_COMMIT_TOKEN, gitCommitCommand(git)]]);
+  const s = renderTokens(spec, [[BUILTIN_HOME_TOKEN, home], [BUILTIN_GIT_COMMIT_TOKEN, gitCommitCommand(git)]]);
   const promptFiles: Record<string, string> = { ...(s.extraPromptFiles ?? {}) };
   if (s.soul) promptFiles['soul.md'] = s.soul;
   if (s.goals) promptFiles['goals.md'] = s.goals;
