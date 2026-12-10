@@ -284,21 +284,17 @@ async function loadOlderOnScroll(): Promise<void> {
   if (!oldest) return;
   const threadId = controller.thread.value.id;
   const epoch = pageEpoch;
+  if (!controller.hasMoreOlder) { historyExhausted = true; return; }
   loadingOlder = true;
   try {
-    const count = await ipcRenderer.invoke('chat-messages:message-count', threadId);
-    if (epoch !== pageEpoch) return;
-    if (!count.success || count.count <= messages.length) { historyExhausted = true; return; }
-    const page = await ipcRenderer.invoke('chat-messages:load-before', { threadId, beforeMessageId: oldest.id, limit: 50 });
-    if (epoch !== pageEpoch || !page.success) return;
     const anchor = activeWindowing().captureAnchor(el);
     const prevHeight = el.scrollHeight;
     const prevTop = el.scrollTop;
-    const older = page.data ?? [];
-    const previousCount = controller.messages.value.length;
-    controller.prependOlder(older);
-    if (controller.messages.value.length === previousCount) { historyExhausted = true; return; }
-    if (older.length < 50 || older.length === 0) historyExhausted = true;
+    // Controller-owned keyset paging: the cursor lives in ChatController, never here.
+    const added = await controller.loadOlder(50);
+    if (epoch !== pageEpoch || controller.thread.value.id !== threadId) return;
+    if (!controller.hasMoreOlder) historyExhausted = true;
+    if (!added) return;
     await nextTick();
     if (epoch !== pageEpoch) return;
     refreshWindowing();
@@ -498,22 +494,13 @@ async function restoreVisibleAnchor(anchor: { anchorMessageId: string; offset: n
 }
 
 async function loadPagesUntilAnchor(threadId: string, anchorMessageId: string, generation: number): Promise<void> {
-  const count = await ipcRenderer.invoke('chat-messages:message-count', threadId);
-  if (!count.success) return;
   while (generation === restoreGeneration && controller.thread.value.id === threadId &&
     activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
-    const messages = controller.messages.value;
-    if (messages.some(message => String(message.id) === anchorMessageId) || messages.length >= count.count) return;
-    const oldest = messages[0];
-    if (!oldest) return;
-    const page = await ipcRenderer.invoke('chat-messages:load-before', { threadId, beforeMessageId: oldest.id, limit: 50 });
-    if (generation !== restoreGeneration || controller.thread.value.id !== threadId || !page.success) return;
-    const older = page.data ?? [];
-    if (!older.length) return;
-    const previousCount = messages.length;
-    controller.prependOlder(older);
-    if (controller.messages.value.length === previousCount) return;
-    if (older.length < 50) historyExhausted = true;
+    if (controller.messages.value.some(message => String(message.id) === anchorMessageId)) return;
+    if (!controller.hasMoreOlder) { historyExhausted = true; return; }
+    const added = await controller.loadOlder(50);
+    if (generation !== restoreGeneration || controller.thread.value.id !== threadId || !added) return;
+    if (!controller.hasMoreOlder) historyExhausted = true;
     await nextTick();
     refreshWindowing();
   }
