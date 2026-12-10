@@ -5,7 +5,7 @@
 import '../Support/TestHomeEnv';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { AgentTaskWaitRepository } from '../../app/Repositories/AgentTaskWaitRepository';
+import { AgentTaskWaitRepository, type AgentTaskWait } from '../../app/Repositories/AgentTaskWaitRepository';
 import { AgentWakeScheduler } from '../../services/AgentWakeScheduler';
 import { TestDatabase } from '../Support/TestDatabase';
 
@@ -76,7 +76,7 @@ dbDescribe('Agent task wait claim leases with real Postgres', () => {
     await database.query(`UPDATE agent_task_waits SET claimed_until=now() - interval '1 second' WHERE job_id=$1 AND task_index=0`, [expiredJob]);
 
     vi.useFakeTimers();
-    const wake = vi.fn(async() => true);
+    const wake = vi.fn(async(_wait: AgentTaskWait) => true);
     const scheduler = new AgentWakeScheduler(repository, wake);
     let completedCount = 0;
     let resolveCompleted!: () => void;

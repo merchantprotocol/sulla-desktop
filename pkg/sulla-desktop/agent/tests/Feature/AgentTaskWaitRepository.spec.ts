@@ -123,7 +123,7 @@ dbDescribe('AgentTaskWaitRepository with real Postgres', () => {
 
     vi.useFakeTimers();
     try {
-      const wake = vi.fn(async() => true);
+      const wake = vi.fn(async(_wait: AgentTaskWait) => true);
       const scheduler = new AgentWakeScheduler(repository, wake);
       await scheduler.start();
       await vi.runAllTimersAsync();
