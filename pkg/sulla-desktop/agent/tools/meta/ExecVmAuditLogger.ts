@@ -37,6 +37,8 @@ export class ExecVmAuditLogger implements ExecVmAuditPort {
       .replace(/(--[A-Za-z0-9_-]*(?:token|secret|password|passphrase|api[_-]?key|credential|authorization)[A-Za-z0-9_-]*(?:=|\s+))(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s;&|]+)/gi, '$1[REDACTED]')
       // Authorization headers commonly carry a scheme and token as separate words.
       .replace(/(authorization\s*:\s*)(?:Bearer\s+)?[^'"\s,}]+(?:\s+[^'"\s,}]+)?/gi, '$1[REDACTED]')
+      // Common credential headers can carry secrets outside Authorization too.
+      .replace(/((?:cookie|set-cookie|proxy-authorization|x-[\w-]*(?:token|key|secret|credential|auth))\s*:\s*)(?:Bearer\s+)?[^'"\s,}]+(?:\s+[^'"\s,}]+)?/gi, '$1[REDACTED]')
       // Redact credentials in JSON-like command arguments and URL query strings.
       .replace(/(["']?[A-Za-z0-9_-]*(?:access[_-]?token|refresh[_-]?token|token|secret|password|passphrase|api[_-]?key|credential|authorization)[A-Za-z0-9_-]*["']?\s*:\s*)(?:"(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^,\s}\]]+)/gi, '$1[REDACTED]')
       .replace(/([?&](?:access[_-]?token|refresh[_-]?token|token|secret|password|api[_-]?key|authorization)=)[^&#\s]+/gi, '$1[REDACTED]')

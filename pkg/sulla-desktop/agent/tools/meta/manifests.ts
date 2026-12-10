@@ -51,7 +51,7 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'exec',
-    description: 'Run a shell command in the caller\'s own execution environment. For worker agents, commands run in their own container. Use exec_vm only when a task truly needs the Sulla runtime VM.',
+    description: 'Run a shell command in the caller\'s own execution environment; worker-agent exec stays in its own container by default. Set target:"vm" only when the task truly needs the Sulla runtime VM (for example, Jonathon asks for a VM task); unbound calls keep their existing guest-shell behavior. Use cataloged sulla commands as usual.',
     category:    'meta',
     schemaDef:   {
       command: { type: 'string', optional: true, description: 'The exact shell command to run in the caller\'s environment' },
@@ -59,24 +59,10 @@ export const metaToolManifests: ToolManifest[] = [
       cwd:     { type: 'string', optional: true, description: 'Working directory in the caller\'s environment to run the command in' },
       timeout: { type: 'number', optional: true, description: 'Timeout in milliseconds (default 120000). Use higher values for long-running installs.' },
       stdin:   { type: 'string', optional: true, description: 'Optional stdin data to pipe into the command' },
+      target:  { type: 'enum', enum: ['vm'], optional: true, description: 'Run explicitly in the Sulla runtime VM; default worker-agent exec stays in its own container' },
     },
     operationTypes: ['execute'],
     loader:         () => import('./exec'),
-  },
-  {
-    name:        'exec_vm',
-    description: 'Runs in the Sulla runtime VM. Use only when the task truly needs the VM (e.g. Jonathon asks for something on the VM); normal work runs in your own container with exec.',
-    category:    'meta',
-    executionTarget: 'desktop-local',
-    schemaDef:   {
-      command:   { type: 'string', optional: true, description: 'The exact shell command to run in the Sulla runtime VM' },
-      cmd:       { type: 'string', optional: true, description: 'Alias for command' },
-      cwd:       { type: 'string', optional: true, description: 'Working directory in the Sulla runtime VM' },
-      timeoutSec: { type: 'number', optional: true, description: 'Timeout in seconds (default 120)' },
-      stdin:     { type: 'string', optional: true, description: 'Optional stdin data to pipe into the command' },
-    },
-    operationTypes: ['execute'],
-    loader:         () => import('./exec_vm'),
   },
   {
     name:        'backfill_agent_transcripts',
