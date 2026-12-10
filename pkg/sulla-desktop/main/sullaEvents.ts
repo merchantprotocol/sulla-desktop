@@ -975,7 +975,7 @@ export function initSullaEvents(): void {
       id: 'device-presence:heartbeat',
       run: () => {
         const { DevicesCloudApi } = require('@pkg/main/devicesCloudApi');
-        void DevicesCloudApi.heartbeat().catch(err => console.warn('[Power] Device presence heartbeat failed:', err));
+        void DevicesCloudApi.heartbeat().catch((err: unknown) => console.warn('[Power] Device presence heartbeat failed:', err));
       },
     };
     const connectivityTasks = [
@@ -1002,7 +1002,7 @@ export function initSullaEvents(): void {
       priority: -1,
       run: () => {
         const { getHeartbeatService } = require('@pkg/agent/services/HeartbeatService');
-        void getHeartbeatService().handleResume().catch(err => console.warn('[Power] Failed to resume heartbeat scheduler:', err));
+        void getHeartbeatService().handleResume().catch((err: unknown) => console.warn('[Power] Failed to resume heartbeat scheduler:', err));
       },
     }];
     const workflowTask = {
@@ -1017,11 +1017,11 @@ export function initSullaEvents(): void {
       const { getBackendGraphWebSocketService } = require('@pkg/agent/services/BackendGraphWebSocketService');
       const graph = getBackendGraphWebSocketService();
       if (trigger === 'unlock-screen') {
-        void graph.runConnectivityRecovery(screenUnlockConnectivityTasks).catch(err => {
+        void graph.runConnectivityRecovery(screenUnlockConnectivityTasks).catch((err: unknown) => {
           console.warn('[Power] Screen-unlock connectivity recovery failed:', err);
         });
       } else {
-        void graph.handleResume({ connectivityTasks, resumeTasks, workflowTask }).catch(err => {
+        void graph.handleResume({ connectivityTasks, resumeTasks, workflowTask }).catch((err: unknown) => {
           console.warn('[Power] Staged recovery failed:', err);
         });
       }
