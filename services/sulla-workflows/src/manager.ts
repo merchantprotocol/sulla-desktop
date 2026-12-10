@@ -31,7 +31,9 @@ import { workflowConcurrencyLimit } from '../../../packages/workflow-engine/src/
 import { AbandonedRunReaper } from './AbandonedRunReaper.js';
 import { ProcessGuard } from './ProcessGuard.js';
 import { DatabaseHealthRepository } from './Repositories/DatabaseHealthRepository.js';
+import { MachineWorkflowAdmissionRepository } from './Repositories/MachineWorkflowAdmissionRepository.js';
 import { StartupDatabaseWait } from './StartupDatabaseWait.js';
+import { MachineWorkflowAdmission } from './MachineWorkflowAdmission.js';
 import { WorkflowConcurrencyLimitError } from './WorkflowConcurrencyLimitError.js';
 import { PostgresWorkflowStartRepository, WorkflowStartAuthorization } from './WorkflowStartAuthorization.js';
 import { WorkflowToolGateway } from './WorkflowToolGateway.js';
@@ -193,13 +195,21 @@ function launch(executionId: string): Promise<string> {
   return pending;
 }
 
+const workflowAdmissionRepository = new MachineWorkflowAdmissionRepository(pool);
+const machineWorkflowAdmission = new MachineWorkflowAdmission(
+  workflowAdmissionRepository,
+  workflowAdmissionRepository,
+  launch,
+  emitEvent,
+);
+
 async function startRun(params: {
   workflowId:                string;
   message?:                  string;
   triggerKey?:               string;
   parentExecutionId?:        string;
   playbookState?:            WorkflowPlaybookState;
-}, identity: RequestIdentity): Promise<{ executionId: string; runnerId: string; deduplicated?: boolean }> {
+}, identity: RequestIdentity): Promise<{ executionId: string; runnerId: string; queued: boolean; deduplicated?: boolean }> {
   const workflow = await workflowStartAuthorization.findStartableWorkflow(identity, params.workflowId, params.parentExecutionId);
   const definition = workflow.definition;
   const maxConcurrentRuns = workflowConcurrencyLimit(definition);
@@ -208,38 +218,45 @@ async function startRun(params: {
   const executionId = state.executionId;
   await abandonedRuns.reap(workflow.id);
   const client = await pool.connect();
+  let decision: Awaited<ReturnType<MachineWorkflowAdmission['decideStart']>> | undefined;
   let inserted;
   try {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`workflow-admission:${ workflow.id }`]);
     if (params.triggerKey) {
       const existing = await client.query(
-        `SELECT execution_id,runner_id FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`,
+        `SELECT execution_id,runner_id,status FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`,
         [...identityParams(identity), params.triggerKey],
       );
       if (existing.rows[0]) {
         await client.query('COMMIT');
-        return { executionId: existing.rows[0].execution_id, runnerId: existing.rows[0].runner_id, deduplicated: true };
+        return {
+          executionId: existing.rows[0].execution_id,
+          runnerId: existing.rows[0].runner_id ?? '',
+          queued: existing.rows[0].status === 'queued',
+          deduplicated: true,
+        };
       }
     }
     const active = await client.query(
       `SELECT execution_id FROM workflow_executions
-        WHERE workflow_id=$1 AND status IN ('running','suspended')
+        WHERE workflow_id=$1 AND status IN ('running','suspended','queued')
         ORDER BY started_at ASC LIMIT $2`, [workflow.id, maxConcurrentRuns],
     );
     if (active.rows.length >= maxConcurrentRuns) {
       throw new WorkflowConcurrencyLimitError(maxConcurrentRuns, active.rows.map(row => row.execution_id));
     }
+    decision = await machineWorkflowAdmission.decideStart(client, params.parentExecutionId);
     inserted = await client.query(
       `INSERT INTO workflow_executions
        (execution_id, workflow_id, workflow_name, workflow_slug, status, auto_restart,
         trigger_input, parent_execution_id, trigger_key, playbook_state,
         owner_issuer,owner_subject,authority_id,organization_id,started_at,updated_at)
-     VALUES ($1,$2,$3,$4,'running',$13,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,NOW(),NOW())
+     VALUES ($1,$2,$3,$4,$5,$14,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,NOW(),NOW())
      ON CONFLICT (trigger_key) WHERE trigger_key IS NOT NULL DO NOTHING
      RETURNING execution_id`,
-    [executionId, workflow.id, workflow.name, definition.slug ?? workflow.id, params.message ?? null,
-      params.parentExecutionId ?? null, params.triggerKey ?? null, JSON.stringify(state),
+    [executionId, workflow.id, workflow.name, definition.slug ?? workflow.id, decision.status,
+      params.message ?? null, params.parentExecutionId ?? null, params.triggerKey ?? null, JSON.stringify(state),
       ...identityParams(identity), autoRestart],
     );
     await client.query('COMMIT');
@@ -250,8 +267,18 @@ async function startRun(params: {
     client.release();
   }
   if (!inserted?.rowCount) throw new Error('trigger key is already owned by another context');
+  if (!decision) throw new Error('workflow admission decision was not recorded');
+  if (decision.status === 'queued') {
+    await emitEvent(executionId, workflow.id, 'workflow_queued', { workflowName: workflow.name, cap: decision.cap });
+    return { executionId, runnerId: '', queued: true };
+  }
   await emitEvent(executionId, workflow.id, 'workflow_started', { workflowName: workflow.name });
-  return { executionId, runnerId: await launch(executionId) };
+  try {
+    return { executionId, runnerId: await launch(executionId), queued: false };
+  } catch (error) {
+    await machineWorkflowAdmission.drain().catch(() => {});
+    throw error;
+  }
 }
 
 function cancelSchedules(visibleTo?: RequestIdentity): void {
@@ -322,19 +349,25 @@ async function catchUp(identity: RequestIdentity, dryRun = false, lookbackDays =
       const previous = cronParser.parseExpression(cron, { tz: timezone, currentDate: now }).prev().toDate();
       if (now.getTime() - previous.getTime() > Math.min(Math.max(lookbackDays, 1), 31) * 86_400_000) continue;
       const key = `schedule:${ workflow.id }:${ node.id }:${ previous.toISOString() }`;
-      const exists = await pool.query(`SELECT execution_id FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`, [...identityParams(identity), key]);
-      if (exists.rowCount) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'already-fired' });
+      const exists = await pool.query(`SELECT execution_id,status FROM workflow_executions WHERE trigger_key=$5 AND ${ identitySql }`, [...identityParams(identity), key]);
+      if (exists.rowCount) results.push({
+        workflowId: workflow.id,
+        expectedAt: previous.toISOString(),
+        status: exists.rows[0].status === 'queued' ? 'queued' : 'already-fired',
+        ...(exists.rows[0].status === 'queued' ? { executionId: exists.rows[0].execution_id } : {}),
+      });
       else if (dryRun) results.push({ workflowId: workflow.id, expectedAt: previous.toISOString(), status: 'missed' });
       else {
+        const started = await startRun({
+          workflowId:               workflow.id,
+          message:                  `Catch-up for ${ previous.toISOString() }`,
+          triggerKey:               key,
+        }, identity);
         results.push({
           workflowId: workflow.id,
           expectedAt: previous.toISOString(),
-          status:     'dispatched',
-          ...(await startRun({
-            workflowId:               workflow.id,
-            message:                  `Catch-up for ${ previous.toISOString() }`,
-            triggerKey:               key,
-          }, identity)),
+          ...started,
+          status: started.queued ? 'queued' : 'dispatched',
         });
       }
     }
@@ -469,7 +502,7 @@ app.patch('/v1/workflows/:id/status', requireOwner, requireMutationRole, async(r
                 terminal_at=COALESCE(terminal_at,NOW()),terminal_reason='workflow_archived',
                 error=COALESCE(error,'workflow_archived'),owner_id=NULL,lease_token=NULL,
                 lease_expires_at=NULL,updated_at=NOW()
-          WHERE workflow_id=$5 AND status IN ('running','suspended') AND ${ identitySql }
+          WHERE workflow_id=$5 AND status IN ('running','suspended','queued') AND ${ identitySql }
           RETURNING runner_id`,
         [...identityParams(identity), row.id],
       )).rows;
@@ -481,6 +514,7 @@ app.patch('/v1/workflows/:id/status', requireOwner, requireMutationRole, async(r
           console.error(`[workflow-manager] could not stop archived workflow runner ${ run.runner_id }:`, error);
         }
       }));
+      await machineWorkflowAdmission.drain();
     }
     cancelSchedules(identity);
     await refreshSchedules(identity);
@@ -512,6 +546,9 @@ app.get('/v1/runs', requireOwner, async(request: AuthenticatedRequest, response,
     response.json(rows);
   } catch (error) { next(error) }
 });
+app.get('/v1/admission', requireOwner, async(_request: AuthenticatedRequest, response, next) => {
+  try { response.json(await machineWorkflowAdmission.snapshot()) } catch (error) { next(error) }
+});
 app.get('/v1/runs/:id', async(request: AuthenticatedRequest, response, next) => {
   try {
     const identity = request.identity!;
@@ -533,13 +570,16 @@ app.post('/v1/runs/:id/stop', requireOwner, requireMutationRole, async(request: 
       `UPDATE workflow_executions SET status='failed',auto_restart=FALSE,completed_at=COALESCE(completed_at,NOW()),
               terminal_at=COALESCE(terminal_at,NOW()),terminal_reason='user_cancelled',error=COALESCE(error,'user_cancelled'),
               owner_id=NULL,lease_token=NULL,lease_expires_at=NULL,updated_at=NOW()
-        WHERE execution_id=$5 AND status IN ('running','suspended') AND ${ identitySql }
+        WHERE execution_id=$5 AND status IN ('running','suspended','queued') AND ${ identitySql }
           AND EXISTS (SELECT 1 FROM workflows w WHERE w.id=workflow_executions.workflow_id AND w.location='desktop')
         RETURNING runner_id`,
       [...identityParams(identity), request.params.id],
     )).rows[0];
     if (!run) return response.status(409).json({ error: 'run is not active or was not found' });
-    if (run.runner_id) await launcher.stopRunner(run.runner_id);
+    if (run.runner_id) {
+      await launcher.stopRunner(run.runner_id).catch(error => console.error(`[workflow-manager] could not stop workflow runner ${ run.runner_id }:`, error));
+    }
+    await machineWorkflowAdmission.drain();
     response.status(202).json({ accepted: true });
   } catch (error) { next(error) }
 });
@@ -572,7 +612,12 @@ app.post('/v1/runs/:id/resume', requireOwner, requireMutationRole, async(request
       [executionId, JSON.stringify(state)],
     );
     if (!resumed.rowCount) return response.status(409).json({ error: 'run is no longer resumable' });
-    response.status(202).json({ executionId, runnerId: await launch(executionId) });
+    try {
+      response.status(202).json({ executionId, runnerId: await launch(executionId), queued: false });
+    } catch (error) {
+      await machineWorkflowAdmission.drain().catch(() => {});
+      throw error;
+    }
   } catch (error) { next(error) }
 });
 app.post('/v1/runs/:id/restart', requireOwner, requireMutationRole, async(request: AuthenticatedRequest, response, next) => {
@@ -600,6 +645,20 @@ app.post('/v1/schedules/refresh', requireOwner, requireMutationRole, async(reque
 });
 app.post('/v1/schedules/catch-up', requireOwner, requireMutationRole, async(request: AuthenticatedRequest, response, next) => {
   try { response.json({ results: await catchUp(request.identity!, request.body?.dryRun === true, Number(request.body?.lookbackDays ?? 7)) }) } catch (error) { next(error) }
+});
+
+app.post('/internal/admission/drain', async(request, response, next) => {
+  try {
+    const token = request.headers.authorization?.replace(/^Bearer\s+/i, '') ?? '';
+    const runner = await workflowRunCredentials.authenticateRunnerForAdmission(token);
+    if (!runner) return response.status(401).json({ error: 'invalid workflow runner credential' });
+    const status = await workflowAdmissionRepository.runStatus(runner.executionId);
+    if (!['suspended', 'completed', 'failed'].includes(status ?? '')) {
+      return response.status(409).json({ error: 'workflow run has not released its admission slot' });
+    }
+    await machineWorkflowAdmission.drain();
+    response.status(202).json({ accepted: true });
+  } catch (error) { next(error) }
 });
 
 app.post('/internal/tools/:category/:tool', async(request, response, next) => {
@@ -693,6 +752,7 @@ async function main(): Promise<void> {
   await establishLegacyOwnership();
   const reconciled = await abandonedRuns.reap();
   if (reconciled.length) console.warn(`[workflow-manager] Settled ${ reconciled.length } abandoned workflow run(s) at startup`);
+  await machineWorkflowAdmission.start();
   const lockClient = await pool.connect();
   lockClient.on('error', (error) => {
     if (schedulerLeader) guard.fatal('scheduler lock connection lost', error);
@@ -702,9 +762,12 @@ async function main(): Promise<void> {
   if (!schedulerLeader) console.warn('[workflow-manager] Another manager owns triggers; API remains healthy without scheduling');
   await refreshSchedules();
   setInterval(() => resumeDueRuns().catch(error => console.error('[workflow-manager] wait scan failed:', error)), 1_000).unref();
-  setInterval(() => abandonedRuns.reap().catch(error => console.error('[workflow-manager] runner reconciliation failed:', error)), 5_000).unref();
+  setInterval(() => abandonedRuns.reap()
+    .then(() => machineWorkflowAdmission.drain())
+    .catch(error => console.error('[workflow-manager] runner reconciliation failed:', error)), 5_000).unref();
   const server = app.listen(config.port, '0.0.0.0', () => console.log(`[workflow-manager] listening on :${ config.port }; schedulerLeader=${ schedulerLeader }`));
   guard.handleSignals(async() => {
+    machineWorkflowAdmission.stop();
     server.closeIdleConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
     lockClient.release();

@@ -29,10 +29,11 @@ export class RestartFromCheckpointWorker extends BaseTool {
           const launched = await manager.request('POST', `/v1/runs/${ encodeURIComponent(executionId) }/restart`, { nodeId });
           return {
             successBoolean: true,
-            responseString: JSON.stringify({ ...launched as object, status: 'restarted-by-workflow-manager' }, null, 2),
+            responseString: JSON.stringify({ ...launched as object, status: (launched as any)?.queued ? 'queued' : 'restarted-by-workflow-manager' }, null, 2),
           };
         }
         manager.logFallback('restart_from_checkpoint');
+        await manager.assertInProcessAdmissionPermitted();
       } catch (error) {
         return {
           successBoolean: false,

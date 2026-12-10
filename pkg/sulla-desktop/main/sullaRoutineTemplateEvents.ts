@@ -632,6 +632,8 @@ export interface RoutineExecutionResult {
   /** Durable playbook execution id used by checkpoints and workflow_executions. */
   playbookExecutionId?: string;
   skipped?:             'preflight_empty' | 'already_active';
+  /** True when the manager durably queued the execution for machine capacity. */
+  queued?:              boolean;
   workflowId:           string;
 }
 
@@ -684,8 +686,8 @@ export async function executeRoutine(
         const launched: any = options?.resumeExecutionId
           ? await manager.request('POST', `/v1/runs/${ encodeURIComponent(options.resumeExecutionId) }/resume`, {})
           : await manager.startRun({ workflowId, message: triggerPayload ?? '' });
-        await options?.onStarted?.(launched.executionId);
-        return { workflowId, executionId: launched.executionId };
+        if (!launched.queued) await options?.onStarted?.(launched.executionId);
+        return { workflowId, executionId: launched.executionId, queued: launched.queued === true };
       }
       manager.logFallback('Run button execution');
     } catch (error) {
@@ -722,6 +724,9 @@ async function executeRoutineInternal(
   if (!workflowId) {
     throw new Error('executeRoutine: workflowId is required');
   }
+
+  const { getWorkflowManagerClient } = await import('@pkg/agent/services/WorkflowManagerClient');
+  await getWorkflowManagerClient().assertInProcessAdmissionPermitted();
 
   const { RoutineConcurrencyPolicy } = await import('@pkg/agent/services/RoutineConcurrencyPolicy');
   const { WorkflowModel } = await import('@pkg/agent/database/models/WorkflowModel');

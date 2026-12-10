@@ -462,10 +462,11 @@ export class ExecuteWorkflowWorker extends BaseTool {
           : await manager.startRun({ workflowId: input.workflowId, message: input.message ?? '' });
         return {
           successBoolean: true,
-          responseString: JSON.stringify({ ...launched, status: 'launched-by-workflow-manager' }, null, 2),
+          responseString: JSON.stringify({ ...launched, status: launched.queued ? 'queued' : 'launched-by-workflow-manager' }, null, 2),
         };
       }
       manager.logFallback('execute_workflow');
+      await manager.assertInProcessAdmissionPermitted();
     } catch (error) {
       return {
         successBoolean: false,

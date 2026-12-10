@@ -6,12 +6,20 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
 import Logging from '@pkg/utils/logging';
 import paths from '@pkg/utils/paths';
 import { loopbackOrigin } from '@pkg/utils/instance';
 
 const console = Logging.background;
 const DEFAULT_URL = loopbackOrigin('http', 30122);
+
+export interface WorkflowRunStartResponse {
+  executionId: string;
+  runnerId: string;
+  queued: boolean;
+  deduplicated?: boolean;
+}
 
 export class WorkflowManagerClient {
   private lastHealth: { healthy: boolean; checkedAt: number } | null = null;
@@ -54,8 +62,28 @@ export class WorkflowManagerClient {
     return json as T;
   }
 
-  async startRun(input: Record<string, unknown>): Promise<any> {
-    return this.request('POST', '/v1/runs', input);
+  async startRun(input: Record<string, unknown>): Promise<WorkflowRunStartResponse> {
+    return this.request<WorkflowRunStartResponse>('POST', '/v1/runs', input);
+  }
+
+  /** Direct in-process starts cannot participate in the manager's durable queue. */
+  async assertInProcessAdmissionPermitted(): Promise<void> {
+    const stored = await SullaSettingsModel.find('budgetPolicy').catch((error: unknown) => {
+      if ((error as { code?: string })?.code === '42P01') return null;
+      throw error;
+    });
+    const value = stored?.attributes.value;
+    let policy: unknown = value;
+    if (typeof value === 'string') {
+      try { policy = JSON.parse(value) as unknown } catch { return }
+    }
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return;
+    const machine = (policy as Record<string, unknown>).machine;
+    if (!machine || typeof machine !== 'object' || Array.isArray(machine)) return;
+    const cap = (machine as Record<string, unknown>).max_concurrent_workers;
+    if (typeof cap === 'number' && Number.isSafeInteger(cap) && cap >= 0) {
+      throw new Error('Machine workflow admission requires the workflow manager; refusing an in-process start while a machine cap is configured.');
+    }
   }
 
   logFallback(operation: string, error?: unknown): void {

@@ -13,7 +13,7 @@ interface WorkflowExecutionAttributes {
   workflow_id:      string;
   workflow_name:    string;
   workflow_slug:    string;
-  status:           'running' | 'suspended' | 'completed' | 'failed';
+  status:           'queued' | 'running' | 'suspended' | 'completed' | 'failed';
   auto_restart:     boolean;
   trigger_input:    string | null;
   scope_task_id:    string | null;
@@ -123,7 +123,7 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
         await WorkflowExecutionModel.supersede(options.supersedesExecutionId, params.executionId, client);
       }
       const active = await client.query<{ execution_id: string }>(`SELECT execution_id FROM workflow_executions
-        WHERE workflow_id = $1 AND status IN ('running', 'suspended')
+        WHERE workflow_id = $1 AND status IN ('running', 'suspended', 'queued')
         ORDER BY started_at ASC LIMIT $2`, [params.workflowId, maxConcurrentRuns]);
       if (active.rows.length >= maxConcurrentRuns) {
         throw new Error(`Workflow has reached its ${ maxConcurrentRuns } concurrent run limit; active executions: ${ active.rows.map(row => row.execution_id).join(', ') }.`);
@@ -143,7 +143,7 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
   static async countActiveByWorkflow(workflowId: string): Promise<number> {
     const row = await postgresClient.queryOne<{ count: string }>(
       `SELECT COUNT(*)::text AS count FROM workflow_executions
-       WHERE workflow_id = $1 AND status IN ('running', 'suspended')`,
+       WHERE workflow_id = $1 AND status IN ('running', 'suspended', 'queued')`,
       [workflowId],
     );
     return Number(row?.count ?? 0);
