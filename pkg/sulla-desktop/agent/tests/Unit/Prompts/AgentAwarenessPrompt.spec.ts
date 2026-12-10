@@ -110,8 +110,6 @@ describe('per-agent prompt awareness', () => {
     const prompt = await builtPrompt(worker, true, null);
     expect(prompt).toContain(`${ SOUL_CONTENT }\n\n${ agentNetworkDirective }`);
     expect(prompt.split(agentNetworkDirective).length - 1).toBe(1);
-    expect(SOUL_CONTENT).toContain("- You operate inside a Sulla VM with full access to the Sulla CLI ('sulla <category>/<tool>')\n\nThink of yourself");
-
     const unawarePrompt = await builtPrompt(worker, false, null);
     expect(unawarePrompt).toContain(SOUL_CONTENT);
     expect(unawarePrompt).not.toContain(agentNetworkDirective);

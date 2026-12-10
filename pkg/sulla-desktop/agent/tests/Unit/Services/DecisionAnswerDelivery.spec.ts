@@ -248,6 +248,9 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, meta JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
     );
+    CREATE TABLE human_decisions (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
   `;
   const answer = (agentId?: string) => [{ target: agentId ? { agentId } : {}, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'decision-answer:qa-late-grok-role-20261117', answerAttempt: 'a' } } }];
   let pg: any;
@@ -283,6 +286,11 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     ].map(line => JSON.stringify(line)).join('\n') + '\n');
     await pg.query(`INSERT INTO conversation_history (id, thread_id, type, channel_id, agent_id, log_file, last_active_at)
       VALUES ($1, $1, 'chat', 'sulla-desktop', 'sulla-desktop', $2, '2026-11-17T10:00:05Z')`, [BACKEND, logFile]);
+    const decisionId = 'qa-late-grok-role-20261117';
+    await pg.query(`INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, 'fixture-session', 'answered', $2::jsonb)`, [decisionId, JSON.stringify({
+      id: decisionId, kind: 'question', channel: 'sulla-desktop', conversationId: BACKEND, status: 'answered',
+      answeredBy: { kind: 'human' }, answerDelivery: 'queued', payload: {},
+    })]);
   }
 
   /** The renderer chat saved with its exact selection, then linked to the backend thread. */

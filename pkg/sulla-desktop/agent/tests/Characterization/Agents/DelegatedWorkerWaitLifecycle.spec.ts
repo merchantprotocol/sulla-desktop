@@ -10,6 +10,7 @@ import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import { AgentWaitRequest } from '../../../services/AgentWaitRequest';
 import { StopPrincipal } from '../../../app/ValueObjects/StopPrincipal';
+import { workerModelRouting } from '../../../services/WorkerModelRouting';
 
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
@@ -56,6 +57,8 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
 
   const launch = async(execute: (state: any, threadId: string, call: number) => Promise<void>) => {
     vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ slug: 'codex-sol-worker', enabled: true, status: 'production', run_location: 'vm' } as any);
+    // Model selection is outside this lifecycle characterization; avoid reading the shared model registry.
+    vi.spyOn(workerModelRouting, 'newRoute').mockResolvedValue(undefined);
     let threadId = '';
     let calls = 0;
     const state: any = { metadata: { wsChannel: 'codex-sol-worker', options: {}, agent: {}, cycleComplete: false }, messages: [] };

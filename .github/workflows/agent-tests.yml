@@ -280,7 +280,8 @@ jobs:
         run: timeout --kill-after=5s 60s node scripts/agent-related-ci.mjs plan
 
   # Each PR shard has its own hard 60-second test budget (enforced inside
-  # scripts/test-pr.mjs itself, which exits 124 on overrun). The final
+  # scripts/test-pr.mjs itself, which exits 124 on overrun). Eight shards keep
+  # larger direct-import plans within that same per-shard budget. The final
   # `agent-tests` aggregator below preserves the required branch-protection
   # check name while making any failed shard fail the aggregate.
   agent-tests-shards:
@@ -290,7 +291,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     services:
@@ -338,7 +339,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT"
+          yarn test:pr --shard=${{ matrix.shard }}/8 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT"
       - name: Full diagnostics for failing Use Case specs
         if: always()
         env:

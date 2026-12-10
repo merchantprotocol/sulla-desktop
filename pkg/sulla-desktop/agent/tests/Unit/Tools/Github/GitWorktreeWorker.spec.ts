@@ -2,16 +2,22 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { GitWorktreeWorker } from '../../../../tools/github/git_worktree';
 import { githubToolManifests } from '../../../../tools/github/manifests';
+import { toolDecisionPort } from '../../../../tools/toolDecisionPort';
 import { runCommand } from '../../../../tools/util/CommandRunner';
 
 vi.mock('../../../../tools/util/CommandRunner', () => ({ runCommand: vi.fn() }));
 
 describe('GitWorktreeWorker', () => {
-  beforeEach(() => vi.clearAllMocks());
+  beforeEach(() => {
+    vi.clearAllMocks();
+    // These tests exercise Git behavior, not the external human approval inbox.
+    vi.spyOn(toolDecisionPort.resolve(), 'requiresApproval').mockResolvedValue(false);
+  });
+  afterEach(() => vi.restoreAllMocks());
 
   const createWorker = (loadCheckoutExplainer: () => Promise<{ explainIfMissing: (absolutePath: string, genericExplanation?: boolean) => Promise<string | undefined> }>) => {
     const manifest = githubToolManifests.find(tool => tool.name === 'git_worktree')!;
