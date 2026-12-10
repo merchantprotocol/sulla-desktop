@@ -188,7 +188,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     });
 
     expect(await decisions.findById(record.id)).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: [{ question: 'Choose?', selected: ['A'] }] });
-    expect(jobMessages.send).toHaveBeenCalledExactlyOnceWith('closed-placeholder-job', 0, expect.stringContaining('Answer: A'));
+    expect(jobMessages.send).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
   it('binds transcript JSON text parameters on PostgreSQL and preserves single exact-thread answer delivery across retry', async() => {

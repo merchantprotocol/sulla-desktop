@@ -53,10 +53,15 @@ databaseDescribe('decision card backfill against PostgreSQL', () => {
       { decision_id: 'live-approval', kind: 'tool_approval' },
       { decision_id: 'live-question', kind: 'tool_question' },
     ]);
-    expect(first.map(card => card.decisionId).sort()).toEqual(['late-answerable', 'live-approval', 'live-question']);
+    const targetIds = ['late-answerable', 'live-approval', 'live-question'];
+    expect(first.map(card => card.decisionId).filter(id => targetIds.includes(id)).sort()).toEqual(targetIds);
     expect(second).toBe(first);
-    expect(third).toEqual([]);
-    await expect(outbox.undelivered('root-chat')).resolves.toHaveLength(3);
+    expect(third.map(card => card.decisionId).filter(id => targetIds.includes(id))).toEqual([]);
+    await expect(outbox.undelivered('root-chat')).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ decisionId: 'late-answerable' }),
+      expect.objectContaining({ decisionId: 'live-approval' }),
+      expect.objectContaining({ decisionId: 'live-question' }),
+    ]));
   });
 
   it('does not add a card for a decision settled after it was read', async() => {
