@@ -28,7 +28,7 @@ export interface DiagnosticAppend {
 export class OrderedDiagnosticAppendQueue {
   static readonly maxPendingEvents = 256;
 
-  private readonly batches: Array<readonly DiagnosticAppend[]> = [];
+  private readonly batches: Array<{ writes: readonly DiagnosticAppend[]; afterPersist?: () => void }> = [];
   private pendingEvents = 0;
   private scheduled = false;
   private draining = false;
@@ -40,10 +40,10 @@ export class OrderedDiagnosticAppendQueue {
     private readonly capacity = OrderedDiagnosticAppendQueue.maxPendingEvents,
   ) {}
 
-  enqueue(batch: readonly DiagnosticAppend[]): boolean {
+  enqueue(batch: readonly DiagnosticAppend[], afterPersist?: () => void): boolean {
     if (batch.length === 0 || this.pendingEvents >= this.capacity) return false;
     const snapshot = Object.freeze(batch.map(write => Object.freeze({ ...write })));
-    this.batches.push(snapshot);
+    this.batches.push({ writes: snapshot, afterPersist });
     this.pendingEvents += 1;
     this.scheduleDrain();
     return true;
@@ -64,6 +64,7 @@ export class OrderedDiagnosticAppendQueue {
     try {
       while (this.batches.length > 0) {
         const batch = this.batches.shift()!;
+        let persisted = true;
         try {
           await this.ensureDirectory();
         } catch (error) {
@@ -71,13 +72,17 @@ export class OrderedDiagnosticAppendQueue {
           this.pendingEvents -= 1;
           continue;
         }
-        for (const write of batch) {
+        for (const write of batch.writes) {
           try {
             if (this.appender.appendDiagnostic) await this.appender.appendDiagnostic(write.filePath, write.contents);
             else this.appender.append(write.filePath, write.contents);
           } catch (error) {
+            persisted = false;
             this.reportError(error);
           }
+        }
+        if (persisted && batch.afterPersist) {
+          try { batch.afterPersist() } catch { /* transcript wake-ups must not affect diagnostic logging */ }
         }
         this.pendingEvents -= 1;
       }

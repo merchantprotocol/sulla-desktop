@@ -84,6 +84,42 @@ class SullaRemoteRoutingHarness {
     }
   }
 
+  async metaExec(payload: string): Promise<{ requests: string[]; body: string; stdout: string }> {
+    this.directory = await mkdtemp(path.join(os.tmpdir(), 'sulla-routing-'));
+    const requests: string[] = [];
+    let body = '';
+    const server = createServer((request, response) => {
+      const chunks: string[] = [];
+      request.setEncoding('utf8');
+      request.on('data', chunk => chunks.push(chunk));
+      request.on('end', () => {
+        const requestBody = chunks.join('');
+        requests.push(`${ request.method } ${ request.url }`);
+        if (request.method === 'POST') body = requestBody;
+        response.writeHead(200);
+        response.end(request.method === 'GET' ? 'Categories: meta\n' : 'VM execution accepted');
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const { port } = server.address() as AddressInfo;
+      const { stdout } = await execute('sh', ['resources/darwin/bin/sulla', 'meta/exec', payload], {
+        env: {
+          PATH:               process.env.PATH,
+          HOME:               this.directory,
+          NO_PROXY:           '127.0.0.1',
+          SULLA_TOOL_API_URL: `http://127.0.0.1:${ port }`,
+          SULLA_API_TOKEN:    'synthetic',
+          SULLA_TOOL_SESSION: 'synthetic',
+        },
+      });
+      return { requests, body, stdout };
+    } finally {
+      server.close();
+    }
+  }
+
   async localDesktop(pid: number, listenerPid: number, explicitToken?: string): Promise<void> {
     this.directory = await mkdtemp(path.join(os.tmpdir(), 'sulla-routing-'));
     const capture = path.join(this.directory, 'contacted');
@@ -148,6 +184,15 @@ describe('agent-side sulla remote routing', () => {
     const { requests, stdout } = await harness.explicitEndpoint(200, 400, '{"error":"invalid input"}');
     expect(requests).toEqual(['GET /v1/tools/help/sample', 'POST /v1/tools/internal/sample/action/call']);
     expect(stdout).toBe('{"error":"invalid input"}');
+  });
+
+  it('routes meta/exec through the VM-backed internal tool API from an agent container CLI', async() => {
+    // risk: VM execution availability — container CLI calls must reach the existing VM-backed execution route.
+    const payload = JSON.stringify({ command: 'echo hi' });
+    const { requests, body, stdout } = await harness.metaExec(payload);
+    expect(requests).toEqual(['GET /v1/tools/help/meta', 'POST /v1/tools/internal/meta/exec/call']);
+    expect(body).toBe(payload);
+    expect(stdout).toBe('VM execution accepted');
   });
 
   it('routes desktop/snapshot to the internal tool API when live catalog help is unavailable', async() => {

@@ -8,7 +8,9 @@ const viewManager = vi.hoisted(() => ({ createView: vi.fn(), destroyView: vi.fn(
 vi.mock('@pkg/window/browserTabViewManager', () => ({ BrowserTabViewManager: { getInstance: () => ({
   createView: viewManager.createView,
   destroyView: viewManager.destroyView,
-  getWebContents: () => null,
+  getWebContents: (assetId: string) => assetId === 'caller-own-login'
+    ? { getURL: () => 'https://login.example.test/' }
+    : null,
   wakeView: vi.fn(),
 }) } }));
 vi.mock('@pkg/main/startup/VaultTransferIpc', () => ({ WebsiteLoginAutofillHandler: class {} }));
@@ -23,7 +25,7 @@ class VaultAutofillProbe extends VaultAutofillWorker {
   runValidation(input: unknown) { return this._validatedCall(input); }
 }
 
-describe('vault/autofill caller-scoped tabs', () => {
+describe('vault/autofill across open tabs', () => {
   beforeEach(() => {
     for (const tab of tabRegistry.list()) tabRegistry.close(tab.assetId);
     viewManager.createView.mockClear();
@@ -33,8 +35,8 @@ describe('vault/autofill caller-scoped tabs', () => {
     tabRegistry.open({ assetId: 'caller-own-login', origin: 'agent', url: 'https://login.example.test/', caller: new TabCaller('autofill-agent') });
   });
 
-  it('refuses human/foreign tabs before vault or handler work while its own tab still fills', async() => {
-    // risk: sign-in and tenant isolation — an agent must not place credentials into another caller's or the human's page.
+  it('fills the selected open tab regardless of which caller opened it', async() => {
+    // risk: sign-in — agents need to continue a login in the human's current tab or another agent's open tab.
     const service = {
       initialize: vi.fn(async() => undefined),
       getAccounts: vi.fn(async() => [{ account_id: 'synthetic-account', label: 'Synthetic login' }]),
@@ -48,16 +50,14 @@ describe('vault/autofill caller-scoped tabs', () => {
     const worker = new VaultAutofillProbe(() => service as any, () => handler as any);
     worker.setState({ metadata: { threadId: 'autofill-agent', agentId: 'synthetic-agent' } });
 
-    for (const assetId of ['human-login', 'other-agent-login']) {
-      const refusal = await worker.runValidation({ assetId });
-      expect(refusal.successBoolean).toBe(false);
-      expect(refusal.responseString).toBe('Browser tab is not available to this caller.');
+    for (const assetId of ['human-login', 'other-agent-login', 'caller-own-login']) {
+      const fill = await worker.runValidation({ assetId });
+      expect(fill.successBoolean).toBe(true);
     }
-    expect(service.initialize).not.toHaveBeenCalled();
-    expect(handler.handle).not.toHaveBeenCalled();
-
-    const ownTab = await worker.runValidation({ assetId: 'caller-own-login' });
-    expect(ownTab.successBoolean).toBe(true);
-    expect(handler.handle).toHaveBeenCalledWith(expect.objectContaining({ tabId: 'caller-own-login' }));
+    expect(service.initialize).toHaveBeenCalledTimes(3);
+    expect(handler.handle).toHaveBeenCalledTimes(3);
+    for (const [index, assetId] of ['human-login', 'other-agent-login', 'caller-own-login'].entries()) {
+      expect(handler.handle).toHaveBeenNthCalledWith(index + 1, expect.objectContaining({ tabId: assetId }));
+    }
   });
 });

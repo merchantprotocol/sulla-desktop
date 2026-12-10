@@ -8,7 +8,13 @@ import '../../Support/TestHomeEnv';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const workerPrompt = vi.hoisted(() => ({ acknowledge: vi.fn(async() => {}) }));
+const steerHarness = vi.hoisted(() => ({
+  listeners: [] as Array<(message: any) => boolean>,
+  delivered: [] as Array<{ message: any; boundary?: string }>,
+}));
 
 import { CodexService } from '../../../languagemodels/CodexService';
 import { getProviderExecutionTransport } from '../../../languagemodels/ProviderExecutionTransport';
@@ -29,9 +35,11 @@ vi.mock('../../../languagemodels/providerSessionStore', () => ({
   providerSessionStore: { get: vi.fn(async() => undefined), set: vi.fn(async() => {}), delete: vi.fn(async() => {}) },
 }));
 vi.mock('../../../services/AgentContainerRuntimeRegistry', () => ({ currentAgentContainerRuntime: vi.fn(() => undefined) }));
-vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => prompt }));
+vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => ({ prompt, acknowledge: workerPrompt.acknowledge }) }));
 vi.mock('../../../utils/steerChannel', () => ({
-  markSteerDelivered: vi.fn(), markSteerPending: vi.fn(), onSteer: vi.fn(() => () => {}),
+  markSteerDelivered: (message: any, boundary?: string) => { steerHarness.delivered.push({ message, boundary }) },
+  markSteerPending: vi.fn(),
+  onSteer: vi.fn((_state: unknown, listener: (message: any) => boolean) => { steerHarness.listeners.push(listener); return () => {} }),
 }));
 vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: vi.fn(() => ({})) }));
 vi.mock('@pkg/main/firstRun/firstRunTrace', () => ({ firstRunTrace: vi.fn() }));
@@ -45,7 +53,72 @@ const context = {
   sessionMode: 'resume' as const,
 };
 
+beforeEach(() => {
+  workerPrompt.acknowledge.mockClear();
+  steerHarness.listeners.length = 0;
+  steerHarness.delivered.length = 0;
+});
+
 describe('Codex usage and transcript reseeding', () => {
+  it('includes a live steer in the resumed model prompt and acknowledges it at turn.started, not stdin write', async() => {
+    // risk: false delivery — a Codex resume that fails before its next model step must leave the parent message queued.
+    const makeProcess = () => Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      exitCode: null as number | null, kill: vi.fn(() => true),
+    });
+    const first = makeProcess();
+    const resumed = makeProcess();
+    const transport = {
+      runtime: 'container', context: vi.fn(async() => ({ runtime: 'container' })),
+      files: { write: vi.fn(async() => ({ path: '/tmp/test-instructions.md', dispose: vi.fn() })) },
+      spawn: vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(resumed),
+      terminate: vi.fn(async() => {}),
+    };
+    vi.mocked(getProviderExecutionTransport).mockReturnValue(transport as any);
+    const service = new CodexService() as any;
+    vi.spyOn(service, 'getSession').mockResolvedValueOnce(undefined).mockResolvedValue('thread-1');
+    vi.spyOn(service, 'buildUserMessageContextPrefix').mockResolvedValue({ prefix: '', stableHash: '' });
+    const state = { metadata: { isSubAgent: true, threadId: 'thread-1' }, messages: [] };
+    const run = service.runCodex([
+      { role: 'system', content: 'Synthetic run instructions.' },
+      { role: 'user', content: 'Keep working.' },
+    ], {}, { conversationId: 'conv-1', state });
+    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(1));
+    first.emit('spawn');
+    first.stderr.write('SULLA_CODEX_PID=101\n');
+    first.stdout.write(`${ JSON.stringify({ type: 'thread.started', thread_id: 'thread-1' }) }\n`);
+    first.stdout.write(`${ JSON.stringify({ type: 'turn.started' }) }\n`);
+    workerPrompt.acknowledge.mockClear();
+
+    const steer = {
+      role: 'user', content: '[Message from orchestrator] Change the second test path.',
+      metadata: { steerPending: true, jobMessageId: 'job-message-1', jobMessageThreadId: 'thread-1', inputSource: 'system' },
+    };
+    expect(steerHarness.listeners.at(-1)?.(steer)).toBe(true);
+    expect(steerHarness.delivered).toHaveLength(0);
+    expect(transport.terminate).toHaveBeenCalled();
+
+    first.emit('exit', 130, 'SIGINT');
+    first.emit('close', 130, 'SIGINT');
+    await vi.waitFor(() => expect(transport.spawn).toHaveBeenCalledTimes(2));
+    expect(steerHarness.delivered).toHaveLength(0);
+    expect(resumed.stdin.read()?.toString()).toContain('Change the second test path.');
+
+    resumed.emit('spawn');
+    resumed.stderr.write('SULLA_CODEX_PID=102\n');
+    resumed.stdout.write(`${ JSON.stringify({ type: 'thread.started', thread_id: 'thread-1' }) }\n`);
+    expect(steerHarness.delivered).toHaveLength(0);
+    resumed.stdout.write(`${ JSON.stringify({ type: 'turn.started' }) }\n`);
+    expect(steerHarness.delivered).toEqual([{ message: steer, boundary: 'codex_resume' }]);
+
+    resumed.stdout.write(`${ JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'done' } }) }\n`);
+    resumed.stdout.write(`${ JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }) }\n`);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    resumed.emit('exit', 0, null);
+    resumed.emit('close', 0, null);
+    await expect(run).resolves.toMatchObject({ text: 'done' });
+  });
+
   it('correlates completion usage with the dispatcher runId in state metadata', async() => {
     // risk: E1 telemetry accuracy — uncorrelated usage cannot be joined to the turn timing record.
     const proc = Object.assign(new EventEmitter(), {

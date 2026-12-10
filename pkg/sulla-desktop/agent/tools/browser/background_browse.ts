@@ -8,10 +8,9 @@ import { ChatToolReporting } from '../ChatToolReporting';
 import { saveScreenshot } from './screenshot_store';
 
 import { tabRegistry } from '@pkg/main/browserTabs/TabRegistry';
-import { CredentialFilledDocumentGuard } from '@pkg/main/browserTabs/CredentialFilledDocumentGuard';
 import { getChromeApi } from '@pkg/main/chromeApi';
 import { TabCaller } from '@pkg/main/browserTabs/TabCaller';
-import { BrowserTabViewManager } from '@pkg/window/browserTabViewManager';
+import { AgentScreenshotMaskingSetting } from '@pkg/agent/services/AgentScreenshotMaskingSetting';
 
 const DEFAULT_PAGE_TEXT_SCRIPT = `(function() {
   var values = [];
@@ -26,16 +25,6 @@ const DEFAULT_PAGE_TEXT_SCRIPT = `(function() {
   var title = document.title || '';
   for (var k = 0; k < values.length; k++) title = title.split(values[k]).join('[hidden]');
   return title + '\\n\\n' + text.substring(0, 8000);
-})()`;
-
-const HAS_FILLED_PASSWORD_FIELD_SCRIPT = `(function() {
-  var fields = document.querySelectorAll('input');
-  for (var i = 0; i < fields.length; i++) {
-    var field = fields[i];
-    var type = String(field.type || field.getAttribute('type') || 'text').toLowerCase();
-    if ((type === 'password' || field.hasAttribute('data-sulla-password-field')) && String(field.value || '').length > 0) return true;
-  }
-  return false;
 })()`;
 
 const SCREENSHOT_FIELD_REDACTION_SCRIPT = `(function(redactAllFields) {
@@ -72,13 +61,6 @@ export class BackgroundBrowseWorker extends BaseTool {
   private async browse(action: string, input: any): Promise<ToolResponse> {
     try {
       const caller = TabCaller.fromToolState(this.state);
-      if (input.tabId && ['read', 'navigate', 'screenshot', 'close'].includes(action) && tabRegistry.get(input.tabId)) {
-        // background_browse is intended for hidden service tabs, but ChromeApi
-        // can also resolve a visible TabRegistry id. Apply the same boundary
-        // check before that API gets a chance to read, navigate, activate or close it.
-        tabRegistry.assertCanAccess(input.tabId, caller);
-      }
-
       const chrome = getChromeApi();
       switch (action) {
       case 'open': {
@@ -120,23 +102,10 @@ export class BackgroundBrowseWorker extends BaseTool {
 
         const requestedCode = typeof input.code === 'string' ? input.code.trim() : '';
         const bridge = tabRegistry.bridge(String(input.tabId), caller);
-        const webContents = BrowserTabViewManager.getInstance().getWebContents(String(input.tabId));
-        const guard = webContents ? CredentialFilledDocumentGuard.forWebContents(webContents) : null;
-        if (requestedCode) {
-          if (bridge) {
-            const decision = await bridge.authorizeAgentJavaScript();
-            if (decision !== 'allowed') return this.agentScriptRefusal(String(input.tabId), decision);
-          } else {
-            const probe = await chrome.scripting.executeScript({ target: { tabId: input.tabId }, code: HAS_FILLED_PASSWORD_FIELD_SCRIPT }, caller);
-            const decision = guard
-              ? guard.authorizeAgentJavaScript(probe[0]?.result === true ? true : probe[0]?.result === false ? false : null)
-              : probe[0]?.result === false ? 'allowed' : probe[0]?.result === true ? 'password_field_filled' : 'inspection_failed';
-            if (decision !== 'allowed') return this.agentScriptRefusal(String(input.tabId), decision);
-          }
-        }
-
         const results = requestedCode
-          ? await chrome.scripting.executeScript({ target: { tabId: input.tabId }, code: requestedCode }, caller)
+          ? bridge
+            ? [{ result: await bridge.execInPageStrict(requestedCode) }]
+            : await chrome.scripting.executeScript({ target: { tabId: input.tabId }, code: requestedCode }, caller)
           : bridge
             ? [{ result: `${ await bridge.getPageTitle() }\n\n${ await bridge.getPageText() }` }]
             : await chrome.scripting.executeScript({ target: { tabId: input.tabId }, code: DEFAULT_PAGE_TEXT_SCRIPT }, caller);
@@ -180,16 +149,15 @@ export class BackgroundBrowseWorker extends BaseTool {
         }
 
         const bridge = tabRegistry.bridge(String(input.tabId), caller);
-        const webContents = BrowserTabViewManager.getInstance().getWebContents(String(input.tabId));
-        const guard = webContents ? CredentialFilledDocumentGuard.forWebContents(webContents) : null;
-        const redactAllFields = bridge?.isCredentialFilledDocument() ?? guard?.isCredentialFilledDocument() ?? false;
         let redactionApplied = false;
-        const injected = await chrome.scripting.executeScript({
-          target: { tabId: input.tabId },
-          code: `(${ SCREENSHOT_FIELD_REDACTION_SCRIPT })(${ redactAllFields })`,
-        }, caller);
-        if (injected[0]?.result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
-        redactionApplied = true;
+        if (await new AgentScreenshotMaskingSetting().isEnabled()) {
+          const injected = await chrome.scripting.executeScript({
+            target: { tabId: input.tabId },
+            code: `(${ SCREENSHOT_FIELD_REDACTION_SCRIPT })(false)`,
+          }, caller);
+          if (injected[0]?.result !== true) throw new Error('Browser screenshot field redaction is unavailable.');
+          redactionApplied = true;
+        }
         let screenshot;
         try {
           screenshot = await chrome.captureHiddenTabScreenshot(input.tabId, {
@@ -211,9 +179,9 @@ export class BackgroundBrowseWorker extends BaseTool {
           };
         }
 
-        const ref = await saveScreenshot(screenshot);
         const safeTitle = bridge ? await bridge.getPageTitle().catch(() => '') : '';
         const safeUrl = bridge ? await bridge.getPageUrl().catch(() => '') : '';
+        const ref = await saveScreenshot(screenshot);
 
         return {
           successBoolean: true,
@@ -253,14 +221,5 @@ export class BackgroundBrowseWorker extends BaseTool {
     } catch (error) {
       return { successBoolean: false, responseString: `Background browse failed: ${ (error as Error).message }` };
     }
-  }
-
-  private agentScriptRefusal(tabId: string, decision: 'credential_filled' | 'password_field_filled' | 'inspection_failed' | 'allowed'): ToolResponse {
-    const message = decision === 'credential_filled'
-      ? 'Arbitrary JavaScript is blocked for a document filled by the vault. Navigate or reload the page before running page code.'
-      : decision === 'password_field_filled'
-        ? 'Arbitrary JavaScript is blocked while a password field has a value. Clear the field or reload the page first.'
-        : 'Arbitrary JavaScript is blocked because the password-field safety check could not complete.';
-    return { successBoolean: false, responseString: `[${ tabId }] ${ message }` };
   }
 }

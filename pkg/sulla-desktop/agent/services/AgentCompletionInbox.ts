@@ -29,7 +29,7 @@ export const completionInboxStore = {
 };
 
 export const registerCompletionIdleDispatcher = (...args: Parameters<typeof agentCompletionProvider.inbox.registerIdleDispatcher>) =>
-  agentCompletionProvider.inbox.registerIdleDispatcher(...args);
+  agentCompletionProvider.registerIdleDispatcher(...args);
 export const enqueueAgentCompletion = (...args: Parameters<typeof agentCompletionProvider.inbox.enqueue>) =>
   agentCompletionProvider.inbox.enqueue(...args);
 export const enqueueAgentCompletionQuietly = (...args: Parameters<typeof agentCompletionProvider.inbox.enqueueQuietly>) =>
@@ -50,4 +50,4 @@ export const takeAgentCompletions = (...args: Parameters<typeof agentCompletionP
   agentCompletionProvider.inbox.take(...args);
 export const formatCompletionBatch = (...args: Parameters<typeof agentCompletionProvider.inbox.format>) =>
   agentCompletionProvider.inbox.format(...args);
-export const clearCompletionInboxes = () => agentCompletionProvider.inbox.dispose();
+export const clearCompletionInboxes = () => agentCompletionProvider.dispose();

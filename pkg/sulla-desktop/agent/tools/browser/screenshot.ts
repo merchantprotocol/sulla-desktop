@@ -23,8 +23,9 @@ export class ScreenshotWorker extends BaseTool {
   description = '';
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), 'Captured a screenshot');
     if (!isBridgeResolved(result)) return result;
+
 
     let annotations: any[] = [];
     const addGrid = input.grid !== false; // grid on by default
@@ -46,7 +47,7 @@ export class ScreenshotWorker extends BaseTool {
           annotations = measured;
         },
         remove: async() => {
-          await result.bridge.execInPage("document.querySelectorAll('[data-sulla-grid],[data-sulla-annotation]').forEach(el => el.remove())");
+          await result.bridge.removeAnnotations();
         },
       } : undefined);
 

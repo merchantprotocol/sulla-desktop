@@ -53,6 +53,7 @@
           >{{ pending.length }}</span>
           <span class="item-label">{{ item.label }}</span>
           <span
+            v-if="item.shortcut"
             class="shortcut-hint"
             aria-hidden="true"
           >{{ item.shortcut }}</span>
@@ -426,19 +427,22 @@ const items: readonly ModeItem[] = Object.freeze([
     mode: 'browser', label: 'Browser', shortcut: '⌘3', icon: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>',
   },
   {
-    mode: 'files', label: 'Files', shortcut: '⌘⇧F', icon: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M8 12h8M8 16h5"/></svg>',
-  },
-  {
-    mode: 'routines', subTab: 'workflows', label: 'Workflows', shortcut: '⌘6', groupStart: true, icon: '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3.2-6.8"/><polyline points="21 3.5 21 9 15.5 9"/></svg>',
+    mode: 'capture-studio', label: 'Capture Studio', shortcut: '', tooltip: 'Capture Studio', icon: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>',
   },
   {
     mode: 'conversations', label: 'Conversations', shortcut: '⌘7', tooltip: 'Conversations · Secretary ⌘⇧S', icon: '<svg viewBox="0 0 24 24"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.5 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8z"/></svg>',
   },
   {
+    mode: 'routines', subTab: 'workflows', label: 'Workflows', shortcut: '⌘6', groupStart: true, icon: '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3.2-6.8"/><polyline points="21 3.5 21 9 15.5 9"/></svg>',
+  },
+  {
     mode: 'marketplace', subTab: 'browse', label: 'Abilities', shortcut: '⌘9', icon: '<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5"/><path d="M11 5.5L7.5 10.5h3l-1 4 3.5-5h-3z"/></svg>',
   },
   {
-    mode: 'vault', label: 'Password Vault', shortcut: '⌘0', groupStart: true, icon: '<svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+    mode: 'files', label: 'Files', shortcut: '⌘⇧F', groupStart: true, icon: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M8 12h8M8 16h5"/></svg>',
+  },
+  {
+    mode: 'vault', label: 'Password Vault', shortcut: '⌘0', icon: '<svg viewBox="0 0 24 24"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
   },
 ]);
 </script>

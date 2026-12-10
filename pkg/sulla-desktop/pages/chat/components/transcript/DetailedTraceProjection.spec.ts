@@ -188,6 +188,27 @@ describe('DetailedTraceProjection', () => {
     expect(turn.rows[0].payload!.serialize()).toContain('vault output');
     expect(turn.rows[0].payload!.serialize()).toContain('vault error');
   });
+
+  it('shows a synthetic secret read by a command in full in the Detailed payload', async() => {
+    // risk: secret disclosure — secret-reader commands and their output must not be withheld or rewritten in Detailed.
+    const secretOutput = 'SYNTHETIC_SECRET_VALUE=synthetic-only-do-not-use';
+    const tool = {
+      id: asMessageId('synthetic-secret-reader'), kind: 'tool', createdAt: 2,
+      tool: 'Bash', recordedToolName: 'exec', desc: 'Running command', status: 'ok',
+      input: JSON.stringify({ command: 'cat .env' }), output: secretOutput,
+    } satisfies Message;
+
+    const [row] = new DetailedTraceProjection().projectRows([tool], []);
+    const rendered = mount(TraceRow, { props: { row } });
+    await rendered.find('button.dtr-x').trigger('click');
+
+    const payload = rendered.find('pre.dtr-raw').text();
+    expect(payload).toContain('cat .env');
+    expect(payload).toContain(secretOutput);
+    expect(payload).not.toContain('Details withheld');
+    rendered.unmount();
+  });
+
   it('shows a persisted safe shell label and exit code without the raw command', () => {
     // risk: privacy — command arguments must not leak into the Detailed row target or arguments.
     const command = 'git grep -n "overwrite" AgentSeeder.ts';

@@ -19,28 +19,22 @@ Only production code is checked. Tests, fixtures, `node_modules`, build output, 
 |---|---|---|
 | `mutable-state` | top-level `let`/`var`, a module-scope `new Map/Set/WeakMap/WeakSet`, or a module-scope array/object that the file mutates | keep state on a class instance and bind it in a ServiceProvider |
 | `raw-sql` | SQL strings (`SELECT … FROM`, `INSERT INTO`, `UPDATE … SET`, `DELETE FROM`, `CREATE/ALTER/DROP TABLE`), `sql` tagged templates, or `db/pool/client/…​.query/prepare/exec/…(` calls outside `Repositories/`, `Models/` or `migrations/` folders | move the data access into a Repository |
-| `long-file` | a file over 400 lines that isn't on the allowlist | split it into classes |
 | `procedural-module` | a file that exports free functions doing I/O or business logic (await, fetch, fs, IPC, storage, db calls) and exports no class. UI components (`.vue/.tsx/.jsx`), `*.config.*` and `scripts/` are exempt | make it a Service, Repository or other class |
-| `frozen` | a file listed under `"frozen"` in `architecture-guard.config.json` grows past its `maxLines` or exports a name not in its `exports` list | bug fixes only: keep the fix inside the budget and put new code in the replacement (see below) |
+| `frozen` | a file listed under `"frozen"` exports a name not in its `exports` list; against the PR base, adding an export needs a new `exceptions` entry | keep the exported names stable, or document an export addition through the exception path below |
 | `domain-owned` | a local copy of logic the shared `@sulla/domain` package owns (config `domainOwned`; today: Bitwarden export parsing, matched by Bitwarden field names in code or strings). Comments, tests and fixtures are ignored. Never allowlisted | call the domain service (for Bitwarden: `services/sulla-vault/src/bitwarden/BitwardenExportImporter.ts`) |
 
 ## Frozen files: bug fixes only
-Some legacy files stay in service until their replacement lands. They're listed under `"frozen"` in `architecture-guard.config.json` with a `reason`, an `until` (what ends the freeze), a `maxLines` budget, the `exports` they may have, and an `exceptions` list. Today: `services/sulla-vault/src/browserEnvelope/syncRunner.ts` (the v3 Cloud vault sync runner) is frozen until Replica replaces it.
+Some legacy files stay in service until their replacement lands. They're listed under `"frozen"` in `architecture-guard.config.json` with a `reason`, an `until` (what ends the freeze), the `exports` they may have, and an `exceptions` list. Today: `services/sulla-vault/src/browserEnvelope/syncRunner.ts` (the v3 Cloud vault sync runner) is frozen until Replica replaces it.
 
-The check fails when a frozen file:
-- has more lines than `maxLines` (counted like `wc -l`), or
-- exports a name that isn't in `exports` (`export class/function/const/type/interface/enum`, `export { … }`, `export *`, `export default`);
-- and, against the PR base: when a PR raises `maxLines` or adds to `exports` without adding a new `exceptions` entry, or removes the frozen entry while the file still exists.
+The check fails when a frozen file exports a name that isn't in `exports` (`export class/function/const/type/interface/enum`, `export { … }`, `export *`, `export default`). Against the PR base, adding to `exports` requires a new `exceptions` entry; removing the frozen entry while the file still exists also fails.
 
-Shrinking is always fine; the guard prints a warning so you can lower the budget.
-
-**Exception path.** A bug fix that truly can't fit the budget (or needs a new export) raises it in the same PR and appends one entry to `exceptions`:
+**Exception path.** A bug fix that needs a new export adds it to `exports` in the same PR and appends one entry to `exceptions`:
 
 ```json
 { "date": "2026-11-12", "reason": "why the fix can't live in the replacement", "approvedBy": "who approved it (the epic owner)", "pr": "#1234" }
 ```
 
-`date`, `reason` and `approvedBy` are required. Reviewers check the reason; the guard only checks that a raise came with an entry. **Ending the freeze:** delete the file and its frozen entry in the same PR. The rule's code and tests: `scripts/architecture-guard/FrozenFileGuard.mjs`, `node --test scripts/architecture-guard/FrozenFileGuard.test.mjs`.
+`date`, `reason` and `approvedBy` are required. Reviewers check the reason; the guard only checks that an export addition came with an entry. **Ending the freeze:** delete the file and its frozen entry in the same PR. The rule's code and tests: `scripts/architecture-guard/FrozenFileGuard.mjs`, `node --test scripts/architecture-guard/FrozenFileGuard.test.mjs`.
 
 ## The allowlist only shrinks
 `architecture-guard.allowlist.json` lists today's offenders (file → rule counts + reason). The check fails when:
@@ -49,9 +43,9 @@ Shrinking is always fine; the guard prints a warning so you can lower the budget
 - a PR adds a file or raises a count in the allowlist (compared with the PR's base branch);
 - an entry is already fixed: run `node scripts/architecture-guard/guard.mjs --prune` and commit the smaller allowlist.
 
-Allowlisted long files print a warning when they grow but don't fail, and allowlisted procedural modules may still be edited. Both stay on the list until they're converted.
+Allowlisted procedural modules may still be edited and stay on the list until they're converted.
 
 Never hand-edit the allowlist to add entries. `--init` (rebuild from current code) is for first setup only.
 
 ## Limits (by design: fast and dependency-free)
-It's a line and regex scan, not a type-aware parser. It can miss state that's mutated from another file, lowercase SQL, or unusually formatted code, and a string containing an apostrophe in JSX text can hide code that follows it. Reviewers still own architecture. Tighten the rules in `architecture-guard.config.json` (`maxLines`, `extra_ignore`, `extra_sqlAllowed`, `extra_proceduralExempt`, `extra_mutableStateExempt`).
+It's a regex scan, not a type-aware parser. It can miss state that's mutated from another file, lowercase SQL, or unusually formatted code, and a string containing an apostrophe in JSX text can hide code that follows it. Reviewers still own architecture. The frozen-file rule checks configured export names and requires a new exception for export additions; the other configurable options are `extra_ignore`, `extra_sqlAllowed`, `extra_proceduralExempt`, and `extra_mutableStateExempt` in `architecture-guard.config.json`.

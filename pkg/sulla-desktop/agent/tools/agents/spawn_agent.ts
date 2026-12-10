@@ -71,6 +71,8 @@ import { RunActivity } from '../../services/RunActivity';
 import { agentJobProvider } from '../../app/Providers/AgentJobServiceProvider';
 import { JobLineageRootChatThreadFinder, TabVisibilityResolver, type TabVisibilityDecision } from '../../services/TabVisibilityResolver';
 import { resolveAgentIdentity } from '../../utils/agentIdentity';
+import { AgentTaskLastStateSnapshot, AgentTaskWorkspaceInspector } from '../../app/Services/AgentTaskOperationalSnapshot';
+import { AgentJobTerminalErrorFormatter } from '../../app/Services/AgentJobTerminalErrorFormatter';
 
 import { effectiveAgentRunLocation } from '@pkg/backend/sullaRuntime/state';
 import Logging from '@pkg/utils/logging';
@@ -99,6 +101,7 @@ const CONTRACT_REMINDER = '[Return contract reminder]\nYou ended your turn witho
 type DelegatedWorkflowStep = import('../../../shared/productOwnerWorkflow').DelegatedWorkflowStep;
 
 interface SpawnTask {
+  inputProducerId?: string;
   workflowStep?: DelegatedWorkflowStep;
   followUpOf?:    ResultReference;
   implementationSource?: ResultReference;
@@ -152,6 +155,49 @@ export function taskGraphAgentChannel(task: Pick<SpawnTask, 'agentId' | 'agentNa
   return taskAgentSelector(task as SpawnTask) || (typeof task.model === 'string' && task.model.trim() ? 'sulla-desktop' : parentChannel);
 }
 
+type ParentTaskLookup = (threadId: string) => Promise<{ job: { parentThreadId?: string }; taskIndex: number } | undefined>;
+
+/** Carries browser identity through delegated state, resolving legacy parents through the saved job lineage. */
+export class SpawnAgentBrowserIdentity {
+  async apply(parent: Record<string, unknown>, child: Record<string, unknown>, input: {
+    parentThreadId?: string;
+    executionThreadId: string;
+    jobId?: string;
+    taskIndex: number;
+  }, findTask: ParentTaskLookup): Promise<void> {
+    const directRoot = this.firstText(parent.rootThreadId, parent.parentConversationId);
+    const parentThreadId = input.parentThreadId ?? this.firstText(parent.threadId, parent.conversationId) ?? input.executionThreadId;
+    child.rootThreadId = directRoot ?? await this.rootFromLineage(parentThreadId, this.firstText(parent.managerThreadId), findTask);
+    child.executionThreadId = input.executionThreadId;
+    if (input.jobId) child.delegatedJobId = input.jobId;
+    child.delegatedTaskIndex = input.taskIndex;
+  }
+
+  private async rootFromLineage(parentThreadId: string, managerThreadId: string | undefined, findTask: ParentTaskLookup): Promise<string> {
+    const initialThreadId = parentThreadId.trim();
+    let cursor = initialThreadId;
+    const visited = new Set<string>();
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor);
+      const parentTask = await findTask(cursor);
+      const parentThread = this.firstText(parentTask?.job.parentThreadId);
+      if (!parentThread || visited.has(parentThread)) {
+        // Legacy worker metadata can still carry its direct manager thread even
+        // after the durable job row was pruned. Prefer it only when the first
+        // lookup missed; a traversed chain's discovered root is authoritative.
+        return cursor === initialThreadId && managerThreadId ? managerThreadId : cursor;
+      }
+      cursor = parentThread;
+    }
+    return cursor || managerThreadId || parentThreadId;
+  }
+
+  private firstText(...values: unknown[]): string | undefined {
+    const value = values.find(candidate => typeof candidate === 'string' && candidate.trim());
+    return typeof value === 'string' ? value.trim() : undefined;
+  }
+}
+
 /** Per-task outcome of the visibility decision: what was asked and what actually runs. */
 interface TabPlan {
   decision: TabVisibilityDecision;
@@ -169,6 +215,9 @@ export class SpawnAgentWorker extends BaseTool {
   private readonly modelOverrides = new WeakMap<SpawnTask, { provider: string; model: string; connections?: Record<string, string> }>();
   private readonly inlineAcceptanceSources = new WeakMap<SpawnTask, ResultReference & { digest: string }>();
   private readonly inlineReviewDigests = new WeakMap<SpawnTask, string>();
+  private readonly workspaceInspector: AgentTaskWorkspaceInspector;
+  private readonly lastStateSnapshot: AgentTaskLastStateSnapshot;
+  private readonly terminalErrors: AgentJobTerminalErrorFormatter;
   name = '';
   description = '';
 
@@ -183,8 +232,22 @@ export class SpawnAgentWorker extends BaseTool {
       getJob:                   jobId => getJob(jobId),
       deliver:                  (job, results, taskIndex, failureReason) => deliverJobCompletion(job, results, taskIndex, failureReason),
     }),
+    workspaceInspector = new AgentTaskWorkspaceInspector(),
+    lastStateSnapshot = new AgentTaskLastStateSnapshot(),
+    terminalErrors = new AgentJobTerminalErrorFormatter(),
   ) {
     super();
+    this.workspaceInspector = workspaceInspector;
+    this.lastStateSnapshot = lastStateSnapshot;
+    this.terminalErrors = terminalErrors;
+  }
+
+  private async operationalSnapshot(workspacePath: string | undefined, state: unknown): Promise<{
+    branch?: string;
+    lastState: ReturnType<AgentTaskLastStateSnapshot['capture']>;
+  }> {
+    const branch = await this.workspaceInspector.branch(workspacePath);
+    return { ...(branch ? { branch } : {}), lastState: this.lastStateSnapshot.capture(state) };
   }
 
   private assertDeduplicatedEffort(tasks: SpawnTask[], existing: AgentJobTask[]): void {
@@ -642,6 +705,7 @@ export class SpawnAgentWorker extends BaseTool {
     const parentThreadId: string | undefined = (this.state as any)?.metadata?.threadId;
     const parentAgentId = resolveAgentIdentity((this.state as any)?.metadata) || undefined;
     const contracts: AgentContractSpec[] = tasks.map(task => normalizeContract(task.contract));
+    const workspaceBranches = await Promise.all(tasks.map(task => this.workspaceInspector.branch(task.workspacePath)));
     const jobTasks: AgentJobTask[] = tasks.map((task, index) => {
       const agentId = taskAgentSelector(task) || parentChannel;
       return {
@@ -658,6 +722,7 @@ export class SpawnAgentWorker extends BaseTool {
         ...(task.effort !== undefined ? { effort: task.effort } : {}),
         runLocation: task.runLocation,
         workspacePath: task.workspacePath,
+        ...(workspaceBranches[index] ? { branch: workspaceBranches[index] } : {}),
         taskId:           task.projectTaskId?.trim(),
         followUpOf:       task.followUpOf,
         inlineReviewDigest: this.inlineReviewDigests.get(task),
@@ -699,7 +764,11 @@ export class SpawnAgentWorker extends BaseTool {
       delegationIds[index] = delegationId;
 
       if (activityJobId) {
-        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now() });
+        const generation = input.generation ?? 1;
+        task.inputProducerId = input.task.inputProducerId && (input.task.generation ?? 1) === generation
+          ? input.task.inputProducerId
+          : `agent-task:${ activityJobId }:${ index }:${ generation }`;
+        await updateJobTask(activityJobId, index, { status: 'running', threadId, startedAt: Date.now(), inputProducerId: task.inputProducerId });
         await emitSubAgentExchange(parentChannel, parentThreadId, {
           direction: 'to_agent',
           agentId: selector || parentChannel,
@@ -781,6 +850,7 @@ export class SpawnAgentWorker extends BaseTool {
           content: activityJobId
             ? `${ task.prompt }\n\n${ contractFooter({ jobId: activityJobId, contract, visibility: 'hidden' }) }`
             : task.prompt,
+          ...(task.inputProducerId ? { metadata: { inputProducerId: task.inputProducerId } } : {}),
         });
 
         // Mark as sub-agent. Spawned agents do real delegated work — primary
@@ -801,6 +871,10 @@ export class SpawnAgentWorker extends BaseTool {
         subState.metadata.delegatedGeneration = input.generation ?? 1;
         subState.metadata.managerAgentId = parentAgentId || parentChannel;
         subState.metadata.managerThreadId = parentThreadId;
+        await new SpawnAgentBrowserIdentity().apply(
+          ((this.state as any)?.metadata ?? {}) as Record<string, unknown>, subState.metadata,
+          { parentThreadId, executionThreadId: threadId, jobId: activityJobId, taskIndex: index }, findTaskByThread,
+        );
         // While this runner drives the graph, a human typing into the thread
         // (after "Open in tab") steers it instead of starting a second run.
         subState.metadata.delegatedRunActive = true;
@@ -874,6 +948,7 @@ export class SpawnAgentWorker extends BaseTool {
         const executeGraph = async() => {
           if (agentExecutionReadiness.active) await agentExecutionReadiness.wait(combined?.signal ?? taskAbortSignal);
           const result = containerLifecycle ? await containerLifecycle.execute(() => graph.execute(subState)) : await graph.execute(subState);
+          if (activityJobId) await updateJobTask(activityJobId, index, await this.operationalSnapshot(task.workspacePath, result));
           if ((agentExecutionReadiness.draining || subState.metadata.runtimeInterrupted) && !await returnedTask()) throw Object.assign(executionAbort(), { runtimeInterrupted: true });
           return result;
         };
@@ -996,7 +1071,9 @@ export class SpawnAgentWorker extends BaseTool {
           detail:  taskResult.status === 'completed' ? '' : `${ taskResult.status }: ${ taskResult.output }`,
         });
         if (activityJobId) {
-          await updateJobTask(activityJobId, index, { status: taskResult.status, threadId, finishedAt: Date.now() });
+          await updateJobTask(activityJobId, index, {
+            status: taskResult.status, threadId, finishedAt: Date.now(), ...await this.operationalSnapshot(task.workspacePath, finalState),
+          });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',
             agentId: selector || parentChannel,
@@ -1019,7 +1096,10 @@ export class SpawnAgentWorker extends BaseTool {
           taskResult = returnedJobResult(returned, label, threadId);
           await safeFinishDelegation(delegationId, { outcome: 'completed', detail: '' });
           if (activityJobId) {
-            await updateJobTask(activityJobId, index, { status: taskResult.status, threadId, finishedAt: Date.now() });
+            await updateJobTask(activityJobId, index, {
+              status: taskResult.status, threadId, finishedAt: Date.now(),
+              ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef) : {}),
+            });
           }
           return taskResult;
         }
@@ -1032,11 +1112,15 @@ export class SpawnAgentWorker extends BaseTool {
         const stoppedResult = activityJobId
           ? await stoppedTaskResult(activityJobId, index, label, threadId)
           : undefined;
-        const output = stoppedResult?.output ?? `Error: ${ (err as Error).message }`;
+        const terminalError = this.terminalErrors.describe(err);
+        const output = stoppedResult?.output ?? terminalError.output;
         const stopped = Boolean(stoppedResult) || taskAbortSignal?.aborted === true;
         await safeFinishDelegation(delegationId, { outcome: 'failed', detail: `${ stopped ? 'stopped' : 'error' }: ${ output }` });
         if (activityJobId) {
-          await updateJobTask(activityJobId, index, { status: stopped ? 'stopped' : 'error', threadId, finishedAt: Date.now() });
+          await updateJobTask(activityJobId, index, {
+            status: stopped ? 'stopped' : 'error', threadId, finishedAt: Date.now(),
+            ...(subStateRef ? await this.operationalSnapshot(task.workspacePath, subStateRef) : {}),
+          });
           await emitSubAgentExchange(parentChannel, parentThreadId, {
             direction: 'from_agent',
             agentId:        selector || parentChannel,
@@ -1054,6 +1138,7 @@ export class SpawnAgentWorker extends BaseTool {
           status:   'error',
           output,
           threadId,
+          errorClass: terminalError.errorClass,
         };
         return taskResult;
       } finally {

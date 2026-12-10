@@ -18,6 +18,7 @@ import { SullaFilesNativeBroker } from './sullaFilesNativeBroker';
 import { getSullaFilesSourceGateway, lockSullaFilesSourceGateway, unlockSullaFilesSourceGateway } from './sullaFilesSourceGateway';
 import { FINDER_BADGE_MIN_INTERVAL_MS } from './sullaFinderBadges';
 import { SullaUseCaseFiles } from './sullaUseCaseFiles';
+import { UseCaseFilesWorkflowScheduleAdapter } from './UseCaseFilesWorkflowScheduleAdapter';
 import { SullaUseCaseFilesRequest } from './SullaUseCaseFilesRequest';
 import { UseCaseSuggestionCompositionRoot } from '@pkg/agent/useCases/UseCaseSuggestionCompositionRoot';
 import type { SuggestionOptions, UseCaseSuggestion } from '@pkg/agent/useCases/UseCaseSuggestionIndex';
@@ -57,7 +58,8 @@ export class SullaFilesWatcher {
     (endpoint, init = {}) => this.requestFiles(endpoint, init),
     (endpoint, init = {}) => this.filesRequests.localRequest(endpoint, init),
   );
-  private readonly useCases = new SullaUseCaseFiles((endpoint, init = {}) => this.useCaseFilesRequest.send(endpoint, init), this.suggestionRoot.notifier);
+  private readonly useCases = new SullaUseCaseFiles((endpoint, init = {}) => this.useCaseFilesRequest.send(endpoint, init), this.suggestionRoot.notifier,
+    undefined, undefined, undefined, new UseCaseFilesWorkflowScheduleAdapter());
   private nativeEnabled = false;
   private started = false;
   private stopped = false;

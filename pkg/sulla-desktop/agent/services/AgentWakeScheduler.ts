@@ -13,9 +13,10 @@ export type AgentWakeHandler = (wait: AgentTaskWait) => Promise<boolean | void>;
 
 export class AgentWakeScheduler {
   static readonly RETRY_DELAY_MS = 30_000;
-  static readonly MAX_ATTEMPTS = 5;
+  private static readonly MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly leaseTimerOwners = new Map<string, number>();
   private readonly failedAttempts = new Map<string, number>();
   private started = false;
   private stopping = new AbortController();
@@ -41,30 +42,61 @@ export class AgentWakeScheduler {
     this.started = false;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
+    this.leaseTimerOwners.clear();
   }
 
   schedule(wait: AgentTaskWait): void {
     if (this.stopping.signal.aborted) return;
     const key = `${ wait.jobId }:${ wait.taskIndex }`;
-    const prior = this.timers.get(key);
-    if (prior) clearTimeout(prior);
+    this.clearTimer(key);
+    this.arm(wait, key, wait.wakeAt.getTime());
+  }
+
+  private arm(wait: AgentTaskWait, key: string, wakeAt: number): void {
+    const remaining = Math.max(0, wakeAt - this.now());
+    const delay = Math.min(remaining, AgentWakeScheduler.MAX_TIMER_DELAY_MS);
     const timer = setTimeout(() => {
+      if (wakeAt > this.now()) {
+        this.arm(wait, key, wakeAt);
+        return;
+      }
+      if (this.leaseTimerOwners.get(key) === wakeAt) this.leaseTimerOwners.delete(key);
       this.fire(wait.jobId, wait.taskIndex).catch(err => console.error(`[AgentWakeScheduler] Wake for ${ key } failed:`, err));
-    }, Math.max(0, wait.wakeAt.getTime() - this.now()));
+    }, delay);
     timer.unref?.();
     this.timers.set(key, timer);
   }
 
   cancel(jobId: string, taskIndex: number): void {
     const key = `${ jobId }:${ taskIndex }`;
+    this.clearTimer(key);
+    this.failedAttempts.delete(key);
+  }
+
+  private clearTimer(key: string): void {
     const timer = this.timers.get(key);
     if (timer) clearTimeout(timer);
     this.timers.delete(key);
+    this.leaseTimerOwners.delete(key);
+  }
+
+  private watchClaimLease(wait: AgentTaskWait, key: string, claimedUntil: Date | null | undefined): void {
+    if (!claimedUntil || !Number.isFinite(claimedUntil.getTime())) return;
+    const expiresAt = claimedUntil.getTime();
+    this.leaseTimerOwners.set(key, expiresAt);
+    this.arm(wait, key, expiresAt);
+  }
+
+  private clearClaimLeaseIfOwned(jobId: string, taskIndex: number, claimedUntil: Date | null | undefined): void {
+    if (!claimedUntil) return;
+    const key = `${ jobId }:${ taskIndex }`;
+    if (this.leaseTimerOwners.get(key) !== claimedUntil.getTime()) return;
+    this.clearTimer(key);
   }
 
   private async fire(jobId: string, taskIndex: number): Promise<void> {
     const key = `${ jobId }:${ taskIndex }`;
-    this.cancel(jobId, taskIndex);
+    this.clearTimer(key);
     const signal = this.stopping.signal;
     try { await this.beforeClaim(signal) } catch (error: any) {
       if (error?.name === 'AbortError' || signal.aborted) return;
@@ -75,6 +107,7 @@ export class AgentWakeScheduler {
     if (signal.aborted) return;
     const claimed = await this.waits.claim(jobId, taskIndex);
     if (!claimed) return;
+    this.watchClaimLease(claimed, key, claimed.claimedUntil);
     let delivered = false;
     try {
       delivered = (await this.wake(claimed)) !== false;
@@ -82,22 +115,26 @@ export class AgentWakeScheduler {
       console.warn(`[AgentWakeScheduler] Wake for ${ key } threw; releasing it for retry:`, error);
     }
     if (delivered) {
-      this.failedAttempts.delete(key);
+      const completed = claimed.claimedUntil
+        ? await this.waits.completeClaim(jobId, taskIndex, claimed.claimedUntil)
+        : false;
+      if (completed) {
+        this.clearClaimLeaseIfOwned(jobId, taskIndex, claimed.claimedUntil);
+        this.failedAttempts.delete(key);
+      }
       return;
     }
     // A claimed wake that was not delivered must go back on the schedule;
     // keeping it claimed strands the parked task with nothing left to wake it.
     const attempts = (this.failedAttempts.get(key) ?? 0) + 1;
     const retryAt = new Date(this.now() + AgentWakeScheduler.RETRY_DELAY_MS * attempts);
-    const released = await this.waits.release(jobId, taskIndex, retryAt);
-    if (attempts >= AgentWakeScheduler.MAX_ATTEMPTS) {
-      // Stop retrying in this process, but leave the wait scheduled so the
-      // next app start tries again instead of losing it.
-      this.failedAttempts.delete(key);
-      console.error(`[AgentWakeScheduler] Wake for ${ key } undelivered after ${ attempts } attempts; left scheduled for the next app start.`);
-      return;
+    const released = claimed.claimedUntil
+      ? await this.waits.release(jobId, taskIndex, retryAt, claimed.claimedUntil)
+      : null;
+    if (released) {
+      this.failedAttempts.set(key, attempts);
+      this.clearClaimLeaseIfOwned(jobId, taskIndex, claimed.claimedUntil);
+      this.schedule(released);
     }
-    this.failedAttempts.set(key, attempts);
-    if (released) this.schedule(released);
   }
 }

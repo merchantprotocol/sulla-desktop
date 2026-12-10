@@ -50,12 +50,13 @@ const UNAVAILABLE: Outcome = { kind: 'unavailable' };
  * Restores a tab's thread from the database under the tab's own id.
  *
  * The chat opens empty under that id and its saves are held. When the read
- * settles, the stored copy and everything made live meanwhile are merged and
- * saved once. A read that never settles ends as "database unavailable" after
- * a deadline: the id stays, and the live state is saved once as a partial
- * snapshot (append-only in the store, so it can't erase stored history) that
- * carries what the chat deliberately set (`settingsPatch`), so the store keeps
- * its stored state and merges only that in (see LiveThreadStateMerge).
+ * settles, the stored copy and everything made live meanwhile are merged by
+ * producer identity (or legacy id) and saved once. A read that never settles
+ * ends as "database unavailable" after a deadline: the id stays, and the live
+ * state is saved once as a partial snapshot (append-only in the store, so it
+ * can't erase stored history) that carries what the chat deliberately set
+ * (`settingsPatch`), so the store keeps its stored state and merges only that
+ * in (see LiveThreadStateMerge).
  * A new chat started during the read, a closed tab, or an app quit each save
  * the old thread's live state under its own id instead of losing it.
  */
@@ -153,9 +154,14 @@ export class ThreadDbRestore implements PendingThreadRestore {
     // Merge while saves are still held, so the merge can't write on its own; one save follows.
     let held: ThreadState | null;
     try {
-      if (outcome.kind === 'found') this.opts.adopt(outcome.state);
-      // Nothing stored under the id: what the chat holds is the whole thread.
-      else if (outcome.kind === 'missing') chat.adoptMissingThread();
+      if (outcome.kind === 'found') {
+        // The chat's adoption path uses RestoredThreadMerger, so a restored
+        // partial and a resumed final reconcile by producer identity here.
+        this.opts.adopt(outcome.state);
+      } else if (outcome.kind === 'missing') {
+        // Nothing stored under the id: what the chat holds is the whole thread.
+        chat.adoptMissingThread();
+      }
       // Unavailable: the chat stays partial with unknown settings, so its saves only append
       // messages and the human-changed settings, and the next open completes it.
     } finally {

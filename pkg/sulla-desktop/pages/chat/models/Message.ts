@@ -13,6 +13,7 @@
 
 import type { AgentResultCardData } from '@pkg/shared/agentResults/AgentResultCard';
 import type { RemoteA2aMessageMetadata } from '@pkg/agent/database/registry/AgentPersonaRegistry';
+import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 
 import type { ArtifactId, AttachmentId, MessageId } from '../types/chat';
 
@@ -45,6 +46,11 @@ export interface MessageBase {
   readonly kind:      MessageKind;
   readonly createdAt: number;
   readonly turnId?:   string;  // groups messages that belong to one logical turn
+  /** Provider-attempt identity retained for retry reconciliation and audit. */
+  producer?:          ProducerIdentity;
+  /** Superseded attempts remain in serialized history but are not active transcript rows. */
+  superseded?:        boolean;
+  supersededBy?:      ProducerIdentity | undefined;
   /** For pinning/bookmarking */
   agentReporting?: 'brief' | 'standard';
   pinned?:            boolean;

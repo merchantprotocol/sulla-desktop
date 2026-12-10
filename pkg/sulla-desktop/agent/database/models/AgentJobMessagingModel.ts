@@ -59,6 +59,7 @@ export class AgentJobMessagingModel {
   static readonly targetsForJob = agentJobProvider.messaging.targetsForJob.bind(agentJobProvider.messaging);
   static readonly queueMessage = agentJobProvider.messaging.queueMessage.bind(agentJobProvider.messaging);
   static readonly pendingMessagesForThread = agentJobProvider.messaging.pendingMessagesForThread.bind(agentJobProvider.messaging);
+  static readonly messagesForTask = agentJobProvider.messaging.messagesForTask.bind(agentJobProvider.messaging);
   static readonly markMessagesDelivered = agentJobProvider.messaging.markMessagesDelivered.bind(agentJobProvider.messaging);
   static readonly appendCheckin = agentJobProvider.messaging.appendCheckin.bind(agentJobProvider.messaging);
   static readonly telemetryForJob = agentJobProvider.messaging.telemetryForJob.bind(agentJobProvider.messaging);

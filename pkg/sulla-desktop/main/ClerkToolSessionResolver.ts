@@ -16,7 +16,6 @@ import { scopeAllows } from '@pkg/runtime/capabilityToken';
 import type { ToolSession } from './mcpToolSessions';
 
 export const CLERK_CONTAINER_DENIAL = 'clerk_container_isolation_unavailable';
-const CLERK_TRANSPORT_V2_REQUIRED = 'Clerk requires the current agent image (transport v2). Relaunch this agent after the image is available.';
 
 interface ToolSessionLookup {
   getToolSession(token: string): ToolSession | null;
@@ -37,12 +36,11 @@ interface LocalContextIssuer {
 
 interface ForwardedSessionBinding {
   session:    ToolSession;
-  metadata:   Record<string, unknown>;
   runtime:    AgentContainerRuntimeBinding;
   subject:    string;
   orgId?:     string;
   taskIndex:  number;
-  generation: string;
+  generation?: string;
   expiresAt:  number;
 }
 
@@ -77,7 +75,7 @@ export class ClerkToolSessionResolver {
     return this.resolveSession(bearer, name, signal);
   }
 
-  /** Bind a forwarded Clerk call only to its live Desktop-owned container/session lease. */
+  /** Bind a forwarded Clerk call to its live Desktop-owned container/session lease. */
   async bindForwarded(worker: ClerkWorker, name: string, sessionId: unknown, forwarded: ToolExecutionContext | undefined, signal: AbortSignal): Promise<ToolSession['state']> {
     const startedAt = this.now();
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(CLERK_DEADLINE_MS)]);
@@ -103,15 +101,10 @@ export class ClerkToolSessionResolver {
     }
     const boundedSignal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(Math.max(1, deadlineAt - this.now()))]);
     boundedSignal.addEventListener('abort', lifetime.dispose, { once: true });
-    const channel = resolved.metadata.wsChannel;
     worker.bindClerkCaller({
       execution,
-      conversationId: resolved.runtime.threadId!,
-      channel:        typeof channel === 'string' ? channel : undefined,
-      toolName:       name,
       deadlineAt,
       signal:         boundedSignal,
-      binding:        { taskIndex: resolved.taskIndex, generation: resolved.generation },
       revalidate:     async() => {
         if (boundedSignal.aborted || this.now() >= deadlineAt) {
           throw new ClerkError(403, `${ CLERK_CONTAINER_DENIAL }: forwarded Clerk authorization expired.`);
@@ -145,8 +138,12 @@ export class ClerkToolSessionResolver {
       }
       const expiresAt = session.expiresAt;
       if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
-      // Check the server's origin on every use, including after approval and rebind.
-      if (session.executionContext || session.clerk !== 'local') throw new ClerkError(403, CLERK_CONTAINER_DENIAL);
+      let runtime: AgentContainerRuntimeBinding | undefined;
+      if (session.executionContext) {
+        try { runtime = this.runtimeRegistry.require(session.executionContext); } catch {
+          throw new ClerkError(403, `${ CLERK_CONTAINER_DENIAL }: the Clerk session is not bound to a live container.`);
+        }
+      }
       const metadata = (session.state?.metadata ?? {}) as Record<string, unknown>;
       const allowed = metadata?.allowedToolNames;
       if (!Array.isArray(allowed) || allowed.length === 0 || !sessionAllowsTool(allowed, name, metadata, this.awarenessPolicy)) {
@@ -155,25 +152,31 @@ export class ClerkToolSessionResolver {
       const agentId = String(metadata?.agentId ?? '').trim();
       const threadId = String(metadata?.threadId ?? '').trim();
       if (!agentId || !threadId) throw new ClerkError(403, 'The Clerk tool session is missing trusted agent context.');
-      const jobId = this.hostLocalJobId(metadata);
-      const orgId = typeof metadata.orgId === 'string' && metadata.orgId.trim() ? metadata.orgId.trim() : undefined;
-      const taskIndex = this.hostLocalTaskIndex(metadata);
+      if (runtime && (agentId !== runtime.agentId || threadId !== runtime.threadId ||
+          session.executionContext!.task_index !== runtime.taskIndex || !scopeAllows(session.executionContext!.scopes, 'clerk', name))) {
+        throw new ClerkError(403, `${ CLERK_CONTAINER_DENIAL }: the Clerk session does not match its live container lease.`);
+      }
+      const jobId = runtime?.jobId ?? this.hostLocalJobId(metadata);
+      const orgId = runtime?.orgId ?? (typeof metadata.orgId === 'string' && metadata.orgId.trim() ? metadata.orgId.trim() : undefined);
+      const taskIndex = runtime?.taskIndex ?? this.hostLocalTaskIndex(metadata);
       const execution = await this.localContexts.issueLocalBrokerContext({
         agentId,
-        podId:           'desktop-main',
+        podId:           runtime?.podId ?? 'desktop-main',
         jobId,
         orgId,
         credentialScope: { integration_id: 'clerk', account_id: CLERK_ACCOUNT },
         threadId,
         signal:          callerSignal,
       });
-      return { execution, metadata, state: session.state, session, expiresAt, clerkGeneration: session.clerkGeneration, taskIndex };
+      const callerExecution = runtime && session.executionContext
+        ? { ...execution, task_index: taskIndex, tool_session_generation: session.executionContext.jti }
+        : execution;
+      return { execution: callerExecution, state: session.state, session, expiresAt, clerkGeneration: session.clerkGeneration, taskIndex };
     };
 
     const resolved = await resolveSession();
     const lifetime = this.watchLifecycle(resolved.session, requestSignal);
     callerSignal = lifetime.signal;
-    const channel = resolved.metadata?.wsChannel;
     const deadlineAt = Math.min(startedAt + CLERK_DEADLINE_MS, resolved.execution.exp * 1_000, resolved.expiresAt);
     if (lifetime.signal.aborted || deadlineAt <= this.now()) {
       lifetime.dispose();
@@ -183,10 +186,6 @@ export class ClerkToolSessionResolver {
     boundedSignal.addEventListener('abort', lifetime.dispose, { once: true });
     return {
       execution:      resolved.execution,
-      binding:        { taskIndex: resolved.taskIndex, generation: resolved.clerkGeneration },
-      conversationId: String(resolved.metadata?.threadId ?? resolved.execution.thread_id ?? ''),
-      channel:        typeof channel === 'string' ? channel : undefined,
-      toolName:       name,
       deadlineAt,
       signal:         boundedSignal,
       revalidate:     async() => {
@@ -201,14 +200,16 @@ export class ClerkToolSessionResolver {
     const now = this.now();
     const installationToken = this.installationToken();
     if (!forwarded) this.denyForwarded();
-    if (typeof forwarded.tool_session_generation !== 'string' || !forwarded.tool_session_generation.trim()) this.denyTransportV2();
     if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.trim() !== sessionId ||
         (installationToken && sessionId === installationToken) ||
         forwarded.v !== 1 || forwarded.iss !== 'sulla-desktop' || forwarded.aud !== 'sulla-tools' ||
         !Number.isFinite(forwarded.exp) || forwarded.exp * 1_000 <= now ||
         typeof forwarded.task_index !== 'number' || !Number.isSafeInteger(forwarded.task_index) || forwarded.task_index < 0 ||
-        typeof forwarded.tool_session_generation !== 'string' || !forwarded.tool_session_generation.trim() ||
         !Array.isArray(forwarded.scopes) || !scopeAllows(forwarded.scopes, 'clerk', name)) {
+      this.denyForwarded();
+    }
+    if (forwarded.tool_session_generation !== undefined &&
+        (typeof forwarded.tool_session_generation !== 'string' || !forwarded.tool_session_generation.trim())) {
       this.denyForwarded();
     }
 
@@ -228,7 +229,7 @@ export class ClerkToolSessionResolver {
     if (session.clerk !== 'ordinary' || !sessionContext ||
         !Number.isFinite(session.expiresAt) || session.expiresAt <= now ||
         !Number.isFinite(sessionContext.exp) || sessionContext.exp * 1_000 <= now ||
-        sessionContext.jti !== forwarded.tool_session_generation ||
+        (forwarded.tool_session_generation !== undefined && sessionContext.jti !== forwarded.tool_session_generation) ||
         sessionContext.sub !== forwarded.sub || sessionContext.org_id !== forwarded.org_id ||
         sessionContext.agent_id !== forwarded.agent_id || sessionContext.pod_id !== forwarded.pod_id ||
         sessionContext.job_id !== forwarded.job_id || sessionContext.thread_id !== forwarded.thread_id ||
@@ -250,7 +251,6 @@ export class ClerkToolSessionResolver {
     }
     return {
       session,
-      metadata,
       runtime,
       subject:    forwarded.sub,
       orgId:      forwarded.org_id,
@@ -274,15 +274,15 @@ export class ClerkToolSessionResolver {
       return this.denyForwarded('issued Clerk broker subject or organization does not match the verified forwarded session.');
     }
     if (signal.aborted) return this.denyForwarded('forwarded Clerk authorization was invalidated before broker admission.');
-    return { ...execution, task_index: binding.taskIndex, tool_session_generation: binding.generation };
+    return {
+      ...execution,
+      task_index: binding.taskIndex,
+      ...(binding.generation ? { tool_session_generation: binding.generation } : {}),
+    };
   }
 
   private denyForwarded(reason = 'forwarded Clerk context must match a live Desktop-owned container session.'): never {
     throw new ClerkError(403, `${ CLERK_CONTAINER_DENIAL }: ${ reason }`);
-  }
-
-  private denyTransportV2(): never {
-    throw new ClerkError(403, `${ CLERK_CONTAINER_DENIAL }: ${ CLERK_TRANSPORT_V2_REQUIRED }`);
   }
 
   private hostLocalJobId(metadata: Record<string, unknown>): string | undefined {

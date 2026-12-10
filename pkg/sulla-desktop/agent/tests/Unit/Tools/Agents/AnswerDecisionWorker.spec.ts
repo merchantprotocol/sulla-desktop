@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
+import '../../../Support/TestHomeEnv';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocked = vi.hoisted(() => ({ answerAsAgent: vi.fn(async(..._args: unknown[]) => ({ settled: true })) }));
@@ -40,6 +42,15 @@ describe('AnswerDecisionWorker', () => {
     await expect(worker.call({ decisionId: 'd-2', action: 'answer' })).resolves.toMatchObject({
       success: false, error: 'agents/answer_decision requires a verified tool session.',
     });
+  });
+
+  it.each(['approve', 'deny'] as const)('exposes %s for approvals through the authenticated answer path', async action => {
+    // risk: permissions — approved task decisions need the same ancestor/human delivery route as ordinary worker questions.
+    const worker = new AnswerDecisionWorker();
+    worker.name = 'agents/answer_decision';
+    await expect(worker.callWithVerifiedSession('verified-manager', { decisionId: 'approval-1', action }))
+      .resolves.toMatchObject({ success: true });
+    expect(mocked.answerAsAgent).toHaveBeenCalledExactlyOnceWith('verified-manager', 'approval-1', action, undefined, undefined);
   });
 
   it('keeps concurrent authenticated CLI calls bound to their own verified sessions', async() => {

@@ -5,6 +5,8 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import '../../Support/TestHomeEnv';
+
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp', getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 const channelId = 'sulla-desktop';
@@ -73,7 +75,7 @@ describe('human message acceptance during an active run', () => {
   });
 
   it('starts the normal user turn when the original asker is idle', async() => {
-    // risk: decision liveness — an idle asking thread must consume the saved answer as an ordinary new turn.
+    // risk: decision liveness — a root-chat asker with no open tab must consume its saved answer as an ordinary new turn in that exact thread.
     const { service, handle } = await createIntakeHarness();
     service.activeAborts.clear();
 
@@ -90,6 +92,22 @@ describe('human message acceptance during an active run', () => {
     expect(service.dispatchToAgent.mock.calls[0][7].humanSend).toMatchObject({
       sendId: 'decision-answer:idle-decision', route: 'idle', path: 'sent_fresh',
     });
+    expect(service.dispatchToAgent.mock.calls[0][2]).toContain('[Decision answered by your human]');
+    expect(service.dispatchToAgent.mock.calls[0][2]).toContain('Answer: Blue');
+  });
+
+  it('retries a durable root-chat answer when its wake event arrives with no chat tab open', async() => {
+    // risk: liveness — the durable answer outbox event must start the worker-side retry path even without a visible chat.
+    const { service, handle } = await createIntakeHarness();
+    service.activeAborts.clear();
+    service.retryDecisionAnswers = vi.fn(async() => undefined);
+    const { decisionService } = await import('../../../services/DecisionService');
+    vi.spyOn(decisionService, 'find').mockResolvedValue({ id: 'idle-decision', channel: channelId, kind: 'question', answerDelivery: 'queued' } as any);
+
+    await handle('decision_answer_queued', { decisionId: 'idle-decision' });
+
+    expect(decisionService.find).toHaveBeenCalledExactlyOnceWith('idle-decision');
+    expect(service.retryDecisionAnswers).toHaveBeenCalledOnce();
   });
 
   it('accepts a steer alongside a simultaneous helper completion and dedupes a retried send id', async() => {

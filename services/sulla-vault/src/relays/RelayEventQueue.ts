@@ -14,15 +14,11 @@ export class RelayEventQueue {
   private closed = false;
   private nextSequence = 1;
 
-  constructor(
-    private readonly sensitiveValues: () => Iterable<string>,
-    private readonly maxEventBytes = MAX_EVENT_BYTES,
-  ) {}
+  constructor(private readonly maxEventBytes = MAX_EVENT_BYTES) {}
 
   push(type: string, payload: unknown): number {
     if (this.closed) return 0;
-    const safePayload = RelayPayloadCodec.sanitized(payload, this.sensitiveValues());
-    if (RelayPayloadCodec.jsonBytes(safePayload) > this.maxEventBytes) throw new Error('relay_event_too_large');
+    if (RelayPayloadCodec.jsonBytes(payload) > this.maxEventBytes) throw new Error('relay_event_too_large');
     if (this.queue.length >= MAX_QUEUE_EVENTS) {
       this.queue.length = 0;
       this.queue.push({
@@ -32,7 +28,7 @@ export class RelayEventQueue {
       });
     }
     const sequence = this.nextSequence++;
-    this.queue.push({ sequence, type, payload: safePayload });
+    this.queue.push({ sequence, type, payload });
     for (const wake of this.waiters) wake();
     this.waiters.clear();
     return sequence;

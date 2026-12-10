@@ -52,7 +52,7 @@ const DRAFT_UNVERIFIABLE = 'Files could not verify the requested draft; nothing 
 const UNREACHABLE = 'Files was unreachable while publishing this draft; publication was not confirmed.';
 
 /**
- * Applies durable human publish decisions to Files exactly once. Uncertain Files results are
+ * Applies durable Files publish decisions exactly once. Uncertain Files results are
  * retried with backoff and never turn into a rejection; an approval a newer draft overtook is
  * superseded, never published over the newer version.
  */
@@ -122,7 +122,7 @@ export class FilesPublishDecisionApplier {
 
   /** Re-reads the record each time: a retry must act on what is stored now, not on an old event. */
   private async attempt(announced: DecisionRecord): Promise<AttemptResult> {
-    // Rejecting is always safe; publishing needs the stored, human-approved record.
+    // Rejecting is always safe; publishing needs the stored approval record.
     const record = await this.decisions.find(announced.id) ?? (announced.status === 'approved' ? undefined : announced);
     if (!record || !this.owesFilesAction(record)) return { done: true };
     try {
@@ -209,7 +209,7 @@ export class FilesPublishDecisionApplier {
     const payload = record.payload ?? {};
     if (typeof payload.filesPublishRequestId !== 'string' || !payload.filesPublishRequestId || record.kind !== 'approval') return false;
     if (record.status === 'denied' || record.status === 'expired') return payload.filesRejectedAt === undefined;
-    if (record.status !== 'approved' || record.answeredBy?.kind !== 'human') return false;
+    if (record.status !== 'approved') return false;
     const outcome = payload.publishOutcome;
     const outcomeState = outcome && typeof outcome === 'object' ? (outcome as Record<string, unknown>).state : undefined;
     if (outcomeState === 'published' || payload.publishApprovalStatus === 'published') {

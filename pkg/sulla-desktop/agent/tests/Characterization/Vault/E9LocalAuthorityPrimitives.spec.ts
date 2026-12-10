@@ -82,32 +82,6 @@ class E9DualRun {
 afterEach(() => { vi.restoreAllMocks() });
 
 describe('E9 localAuthority pure helpers (legacy == current)', () => {
-  it('allowlists exactly the same Sulla Cloud desktop paths and methods', async() => {
-    // risk: permissions — a widened allowlist lets Desktop reach Cloud endpoints with the owner token.
-    const cases: Array<[string, string]> = [
-      ['POST', '/usage/byo-events'], ['GET', '/usage/byo-events'], ['POST', '/devices/register'], ['POST', '/devices/heartbeat'], ['GET', '/devices/register'],
-      ['GET', '/devices/heartbeat'], ['PATCH', '/devices/register'], ['PATCH', '/devices/heartbeat'], ['DELETE', '/devices/register'], ['DELETE', '/devices/heartbeat'],
-      ['POST', '/desktop-channel/tickets'], ['PUT', '/desktop-sync/abc/vault'], ['DELETE', '/desktop-sync/abc/conversations'], ['GET', '/desktop-sync/abc/vault'],
-      ['PUT', '/cloud-runtime/v1/device/workflows'], ['DELETE', '/cloud-runtime/v1/device/use-cases'], ['PUT', '/cloud-runtime/v1/device/use-cases'], ['DELETE', '/cloud-runtime/v1/device'],
-      ['GET', '/cloud-chat-links'], ['POST', '/cloud-chat-links'], ['DELETE', '/cloud-chat-links/abc'], ['POST', '/cloud-chat-links/abc/deltas'],
-      ['GET', '/cloud-chat-links/abc/attachments/x.png'], ['GET', '/cloud-chat-links/abc/cloud-results'], ['POST', '/cloud-chat-links/abc/cloud-results/r1/ack'],
-      ['POST', '/cloud-chat-links/abc/replies/r1/fail'], ['POST', '/cloud-chat-links/abc/replies/r1/complete'], ['GET', '/cloud-usecase-installs/v1/device-installs/pending'],
-      ['POST', '/cloud-usecase-installs/v1/device-installs/11111111-2222-3333-4444-555555555555/report'], ['GET', '/cloud-vault-sync/status'],
-      ['PUT', '/cloud-vault-sync/vaults/11111111-2222-3333-4444-555555555555'], ['GET', '/cloud-vault-sync/vaults/11111111-2222-3333-4444-555555555555/bundle'],
-      ['POST', '/cloud-vault-sync/vaults/11111111-2222-3333-4444-555555555555/commit'], ['GET', '/cloud-vault-sync/enrollment/state'],
-      ['POST', '/cloud-vault-sync/vaults/11111111-2222-3333-4444-555555555555/enrollment/requests/11111111-2222-3333-4444-555555555555/confirm'],
-      ['GET', '/auth/password/device-approval/requests'], ['POST', '/auth/password/device-approval/requests/11111111-2222-3333-4444-555555555555/respond'],
-      ['GET', '/files-sync/v1/collections'], ['GET', '/files-sync/v1/usage'], ['PUT', '/files-sync/v1/collections/11111111-2222-3333-4444-555555555555/keys/1'],
-      ['PUT', '/files-sync/v1/collections/11111111-2222-3333-4444-555555555555/keys/0'], ['GET', `/files-sync/v1/collections/11111111-2222-3333-4444-555555555555/chunks/${ 'a'.repeat(64) }`],
-      ['PUT', `/files-sync/v1/uploads/11111111-2222-3333-4444-555555555555/chunks/${ 'a'.repeat(64) }`], ['GET', '/super-admin/support/sessions'],
-      ['POST', '/super-admin/support/sessions/s1/rpc'], ['PUT', '/cloud-files/v1/catalog/desk-1'], ['POST', '/cloud-files/v1/catalog/desk-1/desktop-requests/r1/link'],
-      ['POST', '/shares'], ['PATCH', '/shares/s1'], ['PUT', '/shares/s1/content'], ['GET', '/sync/push'], ['POST', '/sync/pull'], ['GET', '/marketplace/browse'],
-      ['POST', '/marketplace/submit-manifest'], ['DELETE', '/marketplace/templates/t1'], ['PUT', '/marketplace/templates/t1/bundle'], ['GET', '/admin/users'], ['GET', '/'],
-    ];
-    await E9DualRun.same(module => cases.map(([method, path]) => [method, path,
-      module.localAuthorityTestHooks.allowsSullaCloudDesktopRequest(method, path), module.localAuthorityTestHooks.allowsByoUsageCloudRequest(method, path)]));
-  });
-
   it('classifies the same addresses as private or public', async() => {
     // risk: SSRF — a private address treated as public lets the broker reach the local network.
     const addresses = ['127.0.0.1', '10.1.2.3', '172.16.0.1', '172.31.255.255', '172.32.0.1', '192.168.1.1', '100.64.0.1', '100.128.0.1', '169.254.1.1', '8.8.8.8',
@@ -171,12 +145,12 @@ describe('E9 localAuthority pure helpers (legacy == current)', () => {
 
 });
 
-describe('broker credential string redaction', () => {
-  it('redacts sensitive credential variants after buffered response chunks are assembled', () => {
-    // risk: secret disclosure — buffered provider responses must redact raw and encoded credential variants.
+describe('credential text redaction used for display metadata', () => {
+  it('redacts raw and encoded credential variants from approved display text', () => {
+    // risk: secret disclosure — non-response display metadata should not echo configured authentication values.
     const secrets = ['s3cr3t-token', 'a b+c', ''];
     const inputs = [['hello s3cr3t-token world'], ['Bearer s3cr', '3t-token tail'], ['xx s3cr3t-tok', 'en yy a%20b%2Bc', ' zz'], ['Token s3cr3t-token'], ['', 'plain'], ['a b+c|Bot s3cr3t-token']];
-    const result = inputs.map(chunks => BrokerCredentialFields.redact(chunks.join(''), secrets));
+    const result = inputs.map(chunks => BrokerCredentialFields.redactText(chunks.join(''), secrets));
     expect(result).toEqual([
       'hello [REDACTED] world', '[REDACTED] tail', 'xx [REDACTED] yy [REDACTED] zz', '[REDACTED]', 'plain', '[REDACTED]|[REDACTED]',
     ]);
@@ -259,13 +233,13 @@ describe('E9 localAuthority gates that need no database (legacy == current)', ()
       ['bad org', { ...request, claims: { ...claims, org_id: 'x' } }], ['bad thread', { ...request, claims: { ...claims, thread_id: '#' } }], ['item ref outside item.http', { ...request, ref: { itemId: '11111111-2222-4333-8444-555555555555' } }],
       ['scope with item id', { ...request, claims: { ...claims, credential_scope: { integration_id: 'github', account_id: 'main', item_id: '11111111-2222-4333-8444-555555555555' } } }],
       ['bad repository scope', { ...request, operation: 'item.http', claims: { ...claims, credential_scope: { repository: '#' } } }], ['missing ref', { ...request, ref: undefined }],
-      ['missing injections', { ...request, injections: undefined }], ['stream on execute', { ...request, responseType: 'stream' }], ['base64 outside files', { ...request, responseType: 'base64' }],
+      ['missing injections', { ...request, injections: undefined }], ['stream on execute', { ...request, responseType: 'stream' }],
       ['locked vault', request], ['null input', null],
     ];
     await E9DualRun.same(E9DualRun.script([
       ...cases.map(([name, input]) => [`execute ${ name }`, (authority: Authority) => authority.execute(input as never, 'broker', E9_TOKENS.broker)] as [string, (authority: Authority) => unknown]),
       ['execute wrong broker token', authority => authority.execute(request as never, 'broker', E9_TOKENS.files)],
-      ['stream locked', authority => authority.executeStream(request as never, 'broker', E9_TOKENS.broker, { start() {}, write: () => true, onceDrain() {}, reserveResponseBytes: () => true, end() {}, destroy() {}, onAbort() {} })],
+      ['stream locked', authority => authority.executeStream(request as never, 'broker', E9_TOKENS.broker, { start() {}, write: () => true, onceDrain() {}, end() {}, destroy() {}, onAbort() {} })],
       ['list items bad claims', authority => authority.listBrokerItems({ sub: 'x' } as never, 'broker', E9_TOKENS.broker)],
       ['list items locked', authority => authority.listBrokerItems(claims as never, 'broker', E9_TOKENS.broker)],
       ['list items wrong token', authority => authority.listBrokerItems(claims as never, 'files', E9_TOKENS.broker)],

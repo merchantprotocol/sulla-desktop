@@ -14,22 +14,22 @@
     </h3>
     <ul class="wy-list">
       <li
-        v-for="msg in items"
-        :key="msg.id"
+      v-for="item in items"
+        :key="item.id"
         class="wy-i"
       >
         <div class="wy-content">
           <div class="wy-k">
-            {{ kindOf(msg) }}<span class="wy-age">{{ ageOf(msg.createdAt) }}</span>
+            {{ kindOf(item) }}<span class="wy-age">{{ ageOf(item.createdAt) }}</span>
           </div>
-          <b class="wy-t">{{ titleOf(msg) }}</b>
-          <span v-if="detailOf(msg)" class="wy-m">{{ detailOf(msg) }}</span>
+          <b class="wy-t">{{ titleOf(item) }}</b>
+          <span v-if="detailOf(item)" class="wy-m">{{ detailOf(item) }}</span>
         </div>
         <button
           type="button"
           class="wy-jump"
-          :aria-label="`View ${titleOf(msg)} in the chat`"
-          @click="jump(msg.id)"
+          :aria-label="`View ${titleOf(item)} in the chat`"
+          @click="jump(item)"
         >
           View in chat
         </button>
@@ -39,20 +39,27 @@
 </template>
 
 <script setup lang="ts">
+import { inject } from 'vue';
+
 import { activityAge } from '../../messages/threadActivity';
 import { TaskAsks } from '../../messages/taskAsk';
 import type { ToolApprovalMessage, ToolQuestionMessage } from '../../models/Message';
+import type { InlineBrowserNeedsYouItem } from '../../services/InlineBrowserNeedsYouInbox';
+import { INLINE_BROWSER_PANE_ACTION_KEY } from '../../services/InlineBrowserPaneAction';
 
-type Waiting = ToolQuestionMessage | ToolApprovalMessage;
+type Waiting = ToolQuestionMessage | ToolApprovalMessage | InlineBrowserNeedsYouItem;
 
 const props = defineProps<{ items: readonly Waiting[]; now: number }>();
+const browserPaneAction = inject(INLINE_BROWSER_PANE_ACTION_KEY, undefined);
 
 function kindOf(message: Waiting): string {
+  if (isBrowser(message)) return 'Browser';
   if (message.kind === 'tool_approval') return 'Approval';
   return TaskAsks.isTask(message) ? 'Task' : 'Question';
 }
 
 function titleOf(message: Waiting): string {
+  if (isBrowser(message)) return message.title;
   if (message.kind === 'tool_approval') return message.reason || 'Approve a command';
   if (TaskAsks.isTask(message)) return TaskAsks.title(message);
   const first = message.questions[0];
@@ -60,6 +67,7 @@ function titleOf(message: Waiting): string {
 }
 
 function detailOf(message: Waiting): string {
+  if (isBrowser(message)) return message.detail;
   if (message.kind === 'tool_approval') return message.command;
   const first = message.questions[0];
   return first && titleOf(message) !== first.question ? first.question : '';
@@ -69,8 +77,17 @@ function ageOf(at: number): string {
   return Number.isFinite(at) ? activityAge(Math.max(0, props.now - at)) : '';
 }
 
-function jump(messageId: string): void {
+function jump(message: Waiting): void {
+  if (isBrowser(message) && message.executionThreadId !== message.rootThreadId) {
+    void browserPaneAction?.openSession(message.sessionId);
+    return;
+  }
+  const messageId = isBrowser(message) ? `inline-browser:${ message.sessionId }` : message.id;
   window.dispatchEvent(new CustomEvent('chat:jump-to-message', { detail: { messageId } }));
+}
+
+function isBrowser(message: Waiting): message is InlineBrowserNeedsYouItem {
+  return 'kind' in message && message.kind === 'inline-browser';
 }
 </script>
 

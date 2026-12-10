@@ -18,7 +18,7 @@ export function draftResponse(type: 'agents' | 'skills' | 'workflows' | 'functio
       file_id: primary?.fileId,
       version_id: primary?.versionId,
       files_written: written,
-      next: 'Call files_request_publish with the file_id and version_id when the draft is ready for human approval.',
+      next: 'Call files_request_publish with the file_id and version_id when the draft is ready for publication approval.',
     }),
   };
 }

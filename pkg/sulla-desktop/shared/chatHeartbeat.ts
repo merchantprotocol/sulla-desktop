@@ -6,10 +6,6 @@
 export const DEFAULT_CHAT_HEARTBEAT_MESSAGE =
   'Heartbeat: give me a short update on what moved since your last update, then keep working on anything unfinished. If nothing is in flight, reply in one line.';
 
-export const CHAT_HEARTBEAT_MAX_DURATION_MS = 6 * 60 * 60_000;
-/** A delegated job is woken as a whole turn, so its heartbeat may not fire more often than this. */
-export const CHAT_HEARTBEAT_JOB_MIN_INTERVAL_MINUTES = 5;
-
 export type ChatHeartbeatSetBy = 'agent' | 'human' | 'manager';
 
 export interface ChatHeartbeatConfig {
@@ -17,7 +13,7 @@ export interface ChatHeartbeatConfig {
   message:         string;
   /** Original activation time; persisted in tab state and delegated-job records. */
   startedAt?:      number | null;
-  /** Original six-hour deadline; re-registration must never extend it. */
+  /** Optional explicit expiry; omitted heartbeats remain enabled until switched off. */
   expiresAt?:      number | null;
   setBy?:          ChatHeartbeatSetBy;
 }
@@ -29,7 +25,7 @@ export interface ChatHeartbeatStatus extends ChatHeartbeatConfig {
   pending:  boolean;
   startedAt: number | null;
   expiresAt: number | null;
-  // True while the target graph is running — no regular countdown beat.
+  // Reserved for a user-controlled pause; active execution does not pause the clock.
   paused?:  boolean;
   revision?: number;
   actor?: ChatHeartbeatSetBy | 'system' | null;
@@ -37,6 +33,8 @@ export interface ChatHeartbeatStatus extends ChatHeartbeatConfig {
 }
 
 export interface ChatHeartbeatBeat {
+  /** Set by ChatHeartbeatAuthority once at beat production; optional for legacy IPC payloads. */
+  id?:             string;
   threadId:        string;
   createdAt:       number;
   intervalMinutes: number;
@@ -57,7 +55,7 @@ export function defaultChatHeartbeatConfig(): ChatHeartbeatConfig {
 export function normalizeChatHeartbeatConfig(input?: Partial<ChatHeartbeatConfig> | null): ChatHeartbeatConfig {
   const rawInterval = Number(input?.intervalMinutes);
   const intervalMinutes = Number.isFinite(rawInterval) && rawInterval > 0
-    ? Math.min(rawInterval, 24 * 60)
+    ? rawInterval
     : null;
   const message = typeof input?.message === 'string' && input.message.trim()
     ? input.message.trim()

@@ -42,6 +42,10 @@ export interface ItemRow {
   id:                     string;
   owner_user_id:          string | null;
   collection_id:          string | null;
+  item_type?:             string;
+  integration_ref?:       string | null;
+  created_by_agent?:      boolean;
+  updated_at?:            Date | string;
   ciphertext:             EncryptedEnvelope;
   encrypted_item_key:     EncryptedEnvelope;
   agent_policy:           AgentPolicy;
@@ -71,7 +75,6 @@ export interface PreparedBrokerRequest {
   target:     URL & { pinnedAddress: string; pinnedFamily: 4 | 6; pinnedAddresses?: PinnedAddress[] };
   headers:    Record<string, string>;
   body:       unknown;
-  secrets:    string[];
   generation: number;
   maxRequestBytes: number;
   item?:      ItemRow;
@@ -79,11 +82,9 @@ export interface PreparedBrokerRequest {
 }
 
 export interface BrokerStreamSink {
-  start(status: number, headers: Record<string, string>): void;
+  start(status: number, headers: Record<string, string | string[]>): void;
   write(chunk: Buffer): boolean;
   onceDrain(callback: () => void): (() => void) | void;
-  /** Upgrade the active response-memory reservation before a bounded whole-body inspection begins. */
-  reserveResponseBytes(bytes: number): boolean;
   end(): void;
   destroy(error: Error): void;
   onAbort(callback: () => void): void;

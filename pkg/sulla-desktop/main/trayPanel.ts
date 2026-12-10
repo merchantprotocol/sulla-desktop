@@ -18,6 +18,7 @@ import { BrowserWindow, ipcMain, app, clipboard, dialog, globalShortcut, screen,
 
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { DataDiskHealthParser, type DataDiskHealthStatus } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
+import getExtensionManager from '@pkg/main/extensions/manager';
 import mainEvents from '@pkg/main/mainEvents';
 import { getSullaFilesCaptureService, openScreenshotMarkup, SullaFilesCapturePathClipboardService, type CaptureResult, type ScreenshotMode, type TrayScreenshot } from '@pkg/main/sullaFilesCapture';
 import { getSullaFilesLinkService, SharingUnavailableError, type ShareMode } from '@pkg/main/sullaFilesLinkService';
@@ -27,6 +28,8 @@ import Logging from '@pkg/utils/logging';
 import { openDocker, openUrlInApp } from '@pkg/window';
 import { ensureAgentWindow } from '@pkg/window/agentWindows';
 import { openSupportCenter } from '@pkg/window/supportCenter';
+import { TrayDockerContainerService } from '@pkg/main/trayPanel/TrayDockerContainerService';
+import { TrayMenuController, type TrayMenuAction } from '@pkg/main/trayPanel/TrayMenuController';
 
 const console = Logging.background;
 
@@ -213,7 +216,10 @@ function resizePanelForView(view:string, size?:{ width:number; height:number }):
   panelWindow.setBounds({ x: Math.round(bounds.x + (bounds.width - width) / 2), y: bounds.y, width, height }, false);
 }
 
-export function createTrayPanel(readDataDiskHealth:DataDiskHealthReader = async() => DataDiskHealthParser.unknown()): BrowserWindow {
+export function createTrayPanel(
+  readDataDiskHealth:DataDiskHealthReader = async() => DataDiskHealthParser.unknown(),
+  readDockerState:() => string = () => 'STOPPED',
+): BrowserWindow {
   if (panelWindow && !panelWindow.isDestroyed()) {
     return panelWindow;
   }
@@ -270,7 +276,7 @@ export function createTrayPanel(readDataDiskHealth:DataDiskHealthReader = async(
   });
 
   // ── IPC handlers (panel → main) ───────────────────────────────────────
-  registerPanelIpc(readDataDiskHealth);
+  registerPanelIpc(readDataDiskHealth, readDockerState);
   registerCaptureShortcuts();
   return panelWindow;
 }
@@ -278,9 +284,13 @@ export function createTrayPanel(readDataDiskHealth:DataDiskHealthReader = async(
 /**
  * Toggle panel visibility, positioning it below the tray icon bounds.
  */
-export function toggleTrayPanel(trayBounds: Electron.Rectangle, readDataDiskHealth?:DataDiskHealthReader): void {
+export function toggleTrayPanel(
+  trayBounds:Electron.Rectangle,
+  readDataDiskHealth?:DataDiskHealthReader,
+  readDockerState:() => string = () => 'STOPPED',
+): void {
   if (!panelWindow || panelWindow.isDestroyed()) {
-    createTrayPanel(readDataDiskHealth);
+    createTrayPanel(readDataDiskHealth, readDockerState);
   }
 
   if (panelWindow!.isVisible()) {
@@ -393,18 +403,74 @@ export function destroyTrayPanel(): void {
 
 let ipcRegistered = false;
 
-function registerPanelIpc(readDataDiskHealth:DataDiskHealthReader): void {
+function registerPanelIpc(readDataDiskHealth:DataDiskHealthReader, readDockerState:() => string): void {
   if (ipcRegistered) return;
   ipcRegistered = true;
 
+  const dockerContainers = new TrayDockerContainerService(
+    async() => (await getExtensionManager())?.client,
+    readDockerState,
+  );
+  const ensureVisibleAgentWindow = () => {
+    const agentWindow = ensureAgentWindow();
+    if (agentWindow.isMinimized()) agentWindow.restore();
+    return agentWindow;
+  };
+  const sendAgentCommand = (command:Record<string, unknown>):Promise<void> => new Promise((resolve, reject) => {
+    const agentWindow = ensureVisibleAgentWindow();
+    if (!agentWindow || agentWindow.isDestroyed() || agentWindow.webContents.isDestroyed()) {
+      reject(new Error('Sulla window is unavailable'));
+      return;
+    }
+    const send = () => {
+      if (agentWindow.isDestroyed() || agentWindow.webContents.isDestroyed()) {
+        reject(new Error('Sulla window closed before opening the tray section'));
+        return;
+      }
+      agentWindow.webContents.send('agent-command', command);
+      resolve();
+    };
+    if (agentWindow.webContents.isLoading()) agentWindow.webContents.once('did-finish-load', send);
+    else send();
+  });
+  const menuController = new TrayMenuController({
+    showMainWindow: () => { ensureVisibleAgentWindow(); },
+    sendAgentCommand,
+    closePanel: () => panelWindow?.hide(),
+  });
+
   ipcMain.on('tray-panel:open-main', () => {
-    ensureAgentWindow();
+    ensureVisibleAgentWindow();
     panelWindow?.hide();
   });
 
   ipcMain.on('tray-panel:open-docker', () => {
     openDocker();
     panelWindow?.hide();
+  });
+
+  ipcMain.handle('tray-panel:menu-action', async(event, action:unknown) => {
+    requireTrayRenderer(event);
+    if (!action || typeof action !== 'object') return false;
+    const value = action as Record<string, unknown>;
+    const validTypes = ['open-sulla', 'secretary', 'capture-studio', 'bookmarks'];
+    const validModes = ['decide', 'chat', 'browser', 'conversations', 'routines', 'marketplace', 'files', 'vault', 'history', 'docker', 'preferences', 'capture-studio'];
+    let normalized:TrayMenuAction | undefined;
+    if (validTypes.includes(String(value.type))) {
+      normalized = { type: value.type as 'open-sulla' | 'secretary' | 'capture-studio' | 'bookmarks' };
+    } else if (value.type === 'section' && validModes.includes(String(value.mode))) {
+      const section = typeof value.section === 'string' && value.section.length < 100 ? value.section : undefined;
+      const studioSection = typeof value.studioSection === 'string' && value.studioSection.length < 100 ? value.studioSection : undefined;
+      normalized = { type: 'section', mode: String(value.mode), section, studioSection };
+    }
+    return normalized ? menuController.open(normalized) : false;
+  });
+  ipcMain.handle('tray-panel:docker-containers', (event) => {
+    requireTrayRenderer(event);
+    return dockerContainers.list();
+  });
+  ipcMain.on('tray-panel:docker-cancel', (event) => {
+    if (isTrustedTrayRenderer(event)) dockerContainers.cancel();
   });
 
   ipcMain.on('tray-panel:secretary-mode', () => {
@@ -422,12 +488,7 @@ function registerPanelIpc(readDataDiskHealth:DataDiskHealthReader): void {
     panelWindow?.hide();
   });
 
-  ipcMain.on('tray-panel:open-capture-studio', async() => {
-    panelWindow?.hide();
-    const { openCaptureStudio } = await import('@pkg/window');
-
-    openCaptureStudio();
-  });
+  ipcMain.on('tray-panel:open-capture-studio', () => { void menuController.open({ type: 'capture-studio' }); });
 
   ipcMain.handle('tray-panel:files-status', (event) => { requireTrayRenderer(event); return getSullaFilesWatcher().status() });
   ipcMain.handle('tray-panel:data-disk-health', async(event) => {

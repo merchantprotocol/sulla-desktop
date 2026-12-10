@@ -118,7 +118,7 @@ describe('PendingDecisionRepository', () => {
     const repository = new PendingDecisionRepository(client);
     await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], '[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');
     const [sql, params] = client.spy.mock.calls[0];
-    expect(sql).toContain("SELECT $4,record->>'channel',record->>'conversationId',$9,$10");
+    expect(sql).toContain("SELECT $4,record->>'channel',$13,$9,$10");
     expect(params?.[8]).toBe('system:decision');
     expect(params?.[9]).toBe('decision');
     expect(params?.[4]).toBe('[Decision answered by Coding Manager]\nPick a color\nColor?: Blue');
@@ -126,10 +126,11 @@ describe('PendingDecisionRepository', () => {
     expect(sql).not.toContain("'you','human'");
   });
 
-  it('requires persisted any-authority and the current holder for every agent late-answer write', async() => {
-    // risk: authorization — route-less legacy questions remain human-only even if a caller reaches the repository directly.
-    const record = { id: 'legacy-agent-answer', conversationId: 'chat', channel: 'sulla-desktop', kind: 'question', status: 'expired',
-      answeredBy: { kind: 'agent', threadId: 'parent-thread' } } as any;
+  it('binds agent late-answer writes to any verified ancestor thread, not the current holder', async() => {
+    // risk: authorization — a persisted ancestor can answer without holder exclusivity, while an unrelated thread cannot.
+    const record = { id: 'ancestor-agent-answer', conversationId: 'chat', channel: 'sulla-desktop', kind: 'question', status: 'expired',
+      route: { authority: 'any', chain: [{ kind: 'agent', threadId: 'parent-thread' }, { kind: 'agent', threadId: 'root-thread' }, { kind: 'human', threadId: 'chat' }], holderIndex: 0 },
+      answeredBy: { kind: 'agent', threadId: 'root-thread' } } as any;
     const client = new DecisionQueryFixture(async() => []);
     const repository = new PendingDecisionRepository(client);
     await repository.queueLateAnswer(record, [{ question: 'Color?', selected: ['Blue'] }], 'Parent answer');
@@ -138,10 +139,12 @@ describe('PendingDecisionRepository', () => {
     expect(client.spy).toHaveBeenCalledTimes(2);
     const [chatSql] = client.spy.mock.calls[0];
     const [jobSql] = client.spy.mock.calls[1];
-    expect(chatSql).toContain("$8::jsonb->>'kind'='human'");
-    expect(chatSql).toContain('$11::integer IS NOT NULL');
-    expect(jobSql).toContain("$3::jsonb->>'kind'='human'");
-    expect(jobSql).toContain('$5::integer IS NOT NULL');
+    expect(chatSql).toContain("ancestor->>'kind'='agent' AND ancestor->>'threadId'=$11");
+    expect(jobSql).toContain("ancestor->>'kind'='agent' AND ancestor->>'threadId'=$5");
+    expect(chatSql).not.toMatch(/holderIndex|authority.*any/i);
+    expect(jobSql).not.toMatch(/holderIndex|authority.*any/i);
+    expect(client.spy.mock.calls[0][1]?.[10]).toBe('root-thread');
+    expect(client.spy.mock.calls[1][1]?.[4]).toBe('root-thread');
   });
 
   it('admits one human retry of an answered row whose delivery was interrupted', async() => {

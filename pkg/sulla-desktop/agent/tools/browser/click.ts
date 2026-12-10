@@ -20,7 +20,7 @@ export class ClickElementWorker extends BaseTool {
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const { handle } = input;
-    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state));
+    const result = await resolveBridge(input.assetId, TabCaller.fromToolState(this.state), `Clicked “${ handle }”`);
     if (!isBridgeResolved(result)) return result;
 
     try {
@@ -47,6 +47,7 @@ export class ClickElementWorker extends BaseTool {
         }
       } catch { /* runtime not available */ }
 
+      const text = !tree ? await result.bridge.getPageText().catch(() => '') : '';
       const parts: string[] = [];
       parts.push(`[${ result.assetId }] Clicked "${ handle }"`);
       parts.push(`# ${ title }`);
@@ -54,14 +55,9 @@ export class ClickElementWorker extends BaseTool {
 
       if (tree) {
         parts.push(`**Stats**: ${ stats.tokens ?? '?' } tokens | ${ stats.interactiveCount ?? '?' } interactive | depth ${ stats.depth ?? '?' }`);
-        parts.push('');
-        parts.push(tree);
-      } else {
-        // Fallback
-        try {
-          const text = await result.bridge.getPageText();
-          if (text) parts.push('\n' + text.substring(0, 2000));
-        } catch { /* */ }
+        parts.push('', tree);
+      } else if (text) {
+        parts.push('\n' + text.substring(0, 2000));
       }
 
       return { successBoolean: true, responseString: parts.join('\n') };

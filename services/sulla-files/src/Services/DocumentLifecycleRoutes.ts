@@ -54,12 +54,10 @@ export class DocumentLifecycleRoutes {
     return async(request:RequestWithIdentity, response:express.Response, next:express.NextFunction):Promise<void> => { try { await handler(request, response) } catch (error) { next(error) } };
   }
 
-  private human(request:RequestWithIdentity):FilesIdentity { return LifecycleHttpError.requireHuman(this.deps.identity(request)) }
-
-  /** Publish after a `manage` check; the human check runs inside the transaction, as before. */
-  private async publish(request:RequestWithIdentity, requireExpected:boolean, releaseCheckout = false, explicitVersionId?:string):Promise<any> {
+  /** Route wrapper performs the manage check before publishing for the request identity. */
+  private async publish(request:RequestWithIdentity, requireExpected:boolean, releaseCheckout = false, explicitVersionId?:string, actor?:FilesIdentity):Promise<any> {
     await this.deps.requireFile(request, request.params.id, 'manage');
-    return this.publication.publish(request.params.id, this.deps.identity(request), {
+    return this.publication.publish(request.params.id, actor ?? this.deps.identity(request), {
       explicitVersionId, bodyVersionId: request.body?.versionId, requireExpectedDraft: requireExpected,
       expectedDraftVersionId: request.body?.expectedDraftVersionId, comment: request.body?.comment ?? null, releaseCheckout,
     });
@@ -92,8 +90,8 @@ export class DocumentLifecycleRoutes {
       response.json(this.view.versionsPage(file, rows, page.limit));
     }));
     app.post('/v1/files/:id/versions/:versionId/publish', this.route(async(request, response) => {
-      this.human(request);
-      const row = await this.publish(request, false, false, request.params.versionId);
+      const actor = this.deps.identity(request);
+      const row = await this.publish(request, false, false, request.params.versionId, actor);
       await deps.audit(request, 'publish', {...row,current_version_id:request.params.versionId}, {versionId:request.params.versionId,requestId:request.body?.requestId ?? null});
       response.json(fields(row));
     }));
@@ -108,12 +106,12 @@ export class DocumentLifecycleRoutes {
       response.status(202).json(row);
     }));
     app.get('/v1/files/publish-requests', this.route(async(request, response) => {
-      this.human(request); const status = typeof request.query.status === 'string' ? request.query.status : 'pending';
+      this.deps.identity(request); const status = typeof request.query.status === 'string' ? request.query.status : 'pending';
       const rows = await this.publication.listRequests(status, typeof request.query.fileId === 'string' ? request.query.fileId : null);
       response.json({requests:rows});
     }));
     for (const decision of ['approve','reject'] as const) app.post(`/v1/files/publish-requests/:requestId/${decision}`, this.route(async(request, response) => {
-      const actor = this.human(request);
+      const actor = deps.identity(request);
       const expected = request.body?.expectedReview;
       if (expected !== undefined) {
         if (decision !== 'approve' || !expected || typeof expected.fileId !== 'string' || typeof expected.versionId !== 'string'
@@ -133,7 +131,7 @@ export class DocumentLifecycleRoutes {
       response.json(result);
     }));
     // Compatibility endpoint retained for existing File Manager callers.
-    app.post('/v1/files/:id/publish', this.route(async(request, response) => { this.human(request); const row = await this.publish(request, true); await deps.audit(request, 'publish', row, { versionId: row.published_version_id }); response.json(fields(row)) }));
+    app.post('/v1/files/:id/publish', this.route(async(request, response) => { const actor = this.deps.identity(request); const row = await this.publish(request, true, false, undefined, actor); await deps.audit(request, 'publish', row, { versionId: row.published_version_id }); response.json(fields(row)) }));
     app.post('/v1/files/:id/checkin', this.route(async(request, response) => {
       await deps.requireFile(request, request.params.id, 'edit'); const actor = deps.identity(request);
       if (request.body?.publish === true) { const row = await this.publish(request, false, true); await deps.audit(request, 'checkin-publish', row); return response.json(fields(row)) }

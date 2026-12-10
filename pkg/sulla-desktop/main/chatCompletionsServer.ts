@@ -11,8 +11,6 @@ import path from 'node:path';
 import cors from 'cors';
 import express, { Request, Response, NextFunction } from 'express';
 
-import { ToolApprovalGate } from '@pkg/agent/tools/ToolApprovalGate';
-import { toolDecisionPort } from '@pkg/agent/tools/toolDecisionPort';
 import { ClerkApiRoute } from './ClerkApiRoute';
 import { getMCPServerHost } from './MCPServerHost';
 import { ChatToolRequestSecurity } from './ChatToolRequestSecurity';
@@ -26,6 +24,7 @@ import { createDesktopClerkClient, type ClerkCaller } from '@pkg/agent/integrati
 import { CLERK_DEADLINE_MS } from '@pkg/agent/integrations/clerk/ClerkEndpoints';
 import { CLERK_CONTAINER_DENIAL, ClerkToolSessionResolver } from './ClerkToolSessionResolver';
 import { containerRuntimeForExecution, containerRuntimeForForwardedExecution, withAgentContainerRuntime } from '@pkg/agent/services/AgentContainerRuntimeRegistry';
+import { AgentDefinitionToolPolicy } from '@pkg/agent/services/AgentDefinitionToolPolicy';
 import { GraphRegistry, nextThreadId, nextMessageId } from '@pkg/agent/services/GraphRegistry';
 import { SlackAccountResolver } from '@pkg/agent/integrations/slack/SlackAccountResolver';
 import { ToolInputValidationError, type BaseTool } from '@pkg/agent/tools/base';
@@ -160,6 +159,7 @@ export class ChatCompletionsServer {
     },
   );
   private readonly toolDeadlinePolicy = new ToolDeadlinePolicy();
+  private readonly containerToolPolicy = new AgentDefinitionToolPolicy();
   private readonly desktopExecutorRoute = new DesktopExecutorRoute();
   private readonly agentAwarenessPolicy: AgentAwarenessPolicy;
   /** Grace for in-flight responses before open sockets are cut on stop. */
@@ -539,8 +539,8 @@ export class ChatCompletionsServer {
           operationTypes = toolRegistry.getOperationTypes(registeredName);
         }
         if (category === 'clerk') {
-          // Clerk keeps one absolute budget from request arrival (capped by its session and
-          // approval expiry) that a human wait does not extend; the caller going away still ends it.
+          // Clerk keeps one absolute budget from request arrival, capped by its session lease;
+          // the caller going away still ends it.
           const executionDeadlineAt = startedAt + Math.min(requestedDeadlineMs, CLERK_DEADLINE_MS);
           // One clock read: the checked remainder is the one handed to the timer (never <= 0).
           const remainingMs = executionDeadlineAt - Date.now();
@@ -1386,7 +1386,7 @@ export class ChatCompletionsServer {
 
   private clerkRoute(): ClerkApiRoute {
     const callerResolver = this.clerkSessionResolver();
-    return new ClerkApiRoute(createDesktopClerkClient, (request, name, signal) => callerResolver.resolve(request, name, signal), new ToolApprovalGate(toolDecisionPort.resolve()));
+    return new ClerkApiRoute(createDesktopClerkClient, (request, name, signal) => callerResolver.resolve(request, name, signal));
   }
 
   private async handleIntegrationCall(req: Request, res: Response) {
@@ -1446,11 +1446,16 @@ export class ChatCompletionsServer {
           return res.status(403).json({ success: false, error: 'Expired tool session' });
         }
         if (session) {
-          const allowed = (session.state.metadata as { allowedToolNames?: string[] }).allowedToolNames;
+          const allowed = session.executionContext
+            ? this.containerToolPolicy.definitionToolNames(session.state.metadata)
+            : (session.state.metadata as { allowedToolNames?: string[] }).allowedToolNames;
           if (!this.agentAwarenessPolicy.allowsTool(session.state.metadata, toolName)) {
             return res.status(403).json({ success: false, error: 'not available to this agent' });
           }
-          if (!sessionAllowsTool(allowed, toolName, session.state.metadata, this.agentAwarenessPolicy)) {
+          const isAllowed = session.executionContext
+            ? this.containerToolPolicy.allows(session.state.metadata, toolName)
+            : sessionAllowsTool(allowed, toolName, session.state.metadata, this.agentAwarenessPolicy);
+          if (!isAllowed) {
             return res.status(403).json({ success: false, error: 'Tool not allowed for this session' });
           }
           if (session.executionContext && session.executionContext.exp <= Math.floor(Date.now() / 1000)) {

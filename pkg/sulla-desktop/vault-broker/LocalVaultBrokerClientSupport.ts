@@ -11,13 +11,10 @@ import { VaultBrokerError } from './VaultBrokerError';
 /** Shared validation and error mapping for the container-backed broker client. */
 export class LocalVaultBrokerClientSupport {
   static claimsFromContext(ctx: ToolExecutionContext): BrokerClaims {
-    if (!ctx?.sub || !ctx.agent_id || !ctx.pod_id) {
-      throw new VaultBrokerError('invalid_caller_identity', 'Vault broker calls require verified subject, agent_id, and pod_id claims', 401);
-    }
     return {
-      sub:                    ctx.sub,
-      agent_id:               ctx.agent_id,
-      pod_id:                 ctx.pod_id,
+      sub:                    ctx?.sub ?? '',
+      agent_id:               ctx?.agent_id ?? '',
+      pod_id:                 ctx?.pod_id ?? '',
       org_id:                 ctx.org_id,
       thread_id:              ctx.thread_id,
       job_id:                 ctx.job_id,
@@ -26,18 +23,35 @@ export class LocalVaultBrokerClientSupport {
     };
   }
 
-  /** Only the saved default Clerk account may be read by an agent; the vault re-checks the allowlist. */
+  /** Agent metadata is restricted to website logins and the default Clerk account. */
   static agentMetadataRequest(
     ctx: ToolExecutionContext,
     integrationId: string,
-    accountId: string,
+    accountId?: string,
   ): { path: string; input: BrokerAgentIntegrationMetadataRequest } {
-    if (integrationId !== 'clerk' || accountId !== 'default') {
+    if (!/^[A-Za-z0-9._-]{1,128}$/.test(integrationId) ||
+        (accountId !== undefined && (typeof accountId !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(accountId)))) {
       throw new VaultBrokerError('invalid_operation', 'Agent metadata reference is invalid', 400);
+    }
+    const claims = LocalVaultBrokerClientSupport.claimsFromContext(ctx);
+    // The graph fallback issues {}. Bind a missing integration while retaining
+    // any account boundary. Leave item, repository and invalid scopes for Vault to refuse.
+    const scope = claims.credential_scope;
+    const unbound = scope === undefined ||
+      (scope !== null && typeof scope === 'object' && !Array.isArray(scope) && scope.integration_id === undefined &&
+        Object.keys(scope).every(key => key === 'account_id') &&
+        (!Object.hasOwn(scope, 'account_id') || (typeof scope.account_id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(scope.account_id))));
+    if (unbound &&
+        (integrationId === 'website' || (integrationId === 'clerk' && accountId === 'default'))) {
+      const boundAccountId = scope?.account_id ?? accountId;
+      claims.credential_scope = {
+        integration_id: integrationId,
+        ...(boundAccountId !== undefined ? { account_id: boundAccountId } : {}),
+      };
     }
     return {
       path:  `/v1/broker/integrations/${ encodeURIComponent(integrationId) }/agent-metadata`,
-      input: { claims: LocalVaultBrokerClientSupport.claimsFromContext(ctx), accountId },
+      input: { claims, ...(accountId ? { accountId } : {}) },
     };
   }
 

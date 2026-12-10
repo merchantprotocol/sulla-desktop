@@ -12,7 +12,7 @@ scope: [tool-docker, tool-browser]
 **Do:**
 1. Inspect the current state first: `sulla docker/ps '{"all":true}'` and `sulla docker/images '{"all":true}'`. Reuse the project's documented containers and volumes; do not invent a parallel stack when one exists.
 2. Validate required non-secret configuration from the repository docs. Keep secrets in the vault or the project's existing ignored environment file; never pass a secret in a command that will be logged.
-3. Build when source or the image is missing: `sulla docker/build '{"path":"/mnt/worktrees/<repo>-<branch>","tag":"<app>:dev","options":"--file Dockerfile"}'`. Read the first actionable build error and fix it through `sulla-ship-a-code-change` rather than repeatedly rebuilding unchanged input.
+3. Build when source or the image is missing: `sulla docker/build '{"path":"<working-directory>/<repo>","tag":"<app>:dev","options":"--file Dockerfile"}'`. Read the first actionable build error and fix it through `sulla-ship-a-code-change` rather than repeatedly rebuilding unchanged input.
 4. Start one documented service with explicit ports and a stable name: `sulla docker/run '{"image":"<app>:dev","name":"<app>-dev","options":"--detach --publish 127.0.0.1:<host-port>:<container-port>"}'`. Use documented volume and network flags only.
 5. Check startup: `sulla docker/ps '{"all":true}'` and `sulla docker/logs '{"container":"<app>-dev","tail":120}'`. If it exited, diagnose the first root error, not later cascade errors.
 6. Run the repository's idempotent test-data command inside the named container: `sulla docker/exec '{"container":"<app>-dev","command":"<documented-seed-command>"}'`. Use synthetic fixtures only; never copy production data into a local stack.

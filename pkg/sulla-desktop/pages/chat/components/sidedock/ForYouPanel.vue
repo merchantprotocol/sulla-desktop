@@ -38,6 +38,7 @@
       <article v-for="record in past" :key="record.id" :data-decision-id="record.id" class="fy-past-item">
         <div class="fy-meta"><span>{{ DecisionAttention.heldByAgent(record, store.now.value) ? 'With an agent' : DecisionAttention.label(record, store.now.value) }} · {{ LineTimes.shortTime(record.createdAt) }}</span><button v-if="messageFor(record) || record.conversationId !== owner" type="button" @click="jump(record)">View in chat</button></div>
         <h3>{{ record.title }}</h3>
+        <p v-if="store.actionError(record.id)" role="alert">{{ store.actionError(record.id) }}</p>
         <p v-if="record.supersededBy" class="fy-muted">These same questions have a saved answer on a newer request. This older copy does not need another answer.</p>
         <p v-for="answer in record.answers" :key="answer.question" class="fy-answer"><b>{{ record.questions?.find(question => question.question === answer.question)?.header || answer.question }}</b><br>{{ answer.selected.join(', ') }}</p>
         <p v-if="record.answerDelivery === 'processing'" class="fy-muted">Sulla is handling your saved answer in the original chat.</p>
@@ -68,6 +69,8 @@ import type { ToolApprovalMessage, ToolQuestionAnswerItem, ToolQuestionMessage }
 import { DecisionActionability } from '@pkg/shared/DecisionActionability';
 import { DecisionAttention } from '@pkg/shared/decisionAttention';
 import type { DecisionRecord } from '@pkg/shared/decisions';
+import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
+import { InlineBrowserNeedsYouInbox } from '../../services/InlineBrowserNeedsYouInbox';
 const store = ChatDecisions.useChatDecisions();
 const actionability = new DecisionActionability({ now: () => store.now.value });
 const root = ref<HTMLElement>();
@@ -75,19 +78,29 @@ const actions = AgentResultActions.useAgentResultActions();
 const controller = useChatController();
 const context = inject<{ backendThreadId: Ref<string | undefined> }>('chat:activity-context', { backendThreadId: ref(undefined) });
 const owner = context.backendThreadId;
+const inlineBrowserSessions = inject(INLINE_BROWSER_SESSION_STORE_KEY, null);
+const browserNeedsYouInbox = new InlineBrowserNeedsYouInbox();
 const active = computed(() => actionability.filterHumanActionable(store.decisions.value));
 // Expired questions the main process still accepts stay answerable and dismissible, but never inflate the Active count.
 const late = computed(() => actionability.filterLateAnswerable(store.decisions.value));
 const waitingItems = computed(() => {
   if (store.loading.value) return [];
-  // Durable decisions are presented only by the Active/Late cards below. This
-  // jump-only list is reserved for transcript requests with no durable record.
+  // Durable decisions stay the single source of action forms below; browser challenges get
+  // one compact jump row per live session so they also appear in Waiting on you.
   const durableIds = new Set(store.decisions.value.map(record => record.id));
-  return controller.messages.value.filter((message): message is ToolQuestionMessage | ToolApprovalMessage => {
+  const transcriptItems = controller.messages.value.filter((message): message is ToolQuestionMessage | ToolApprovalMessage => {
     const id = message.kind === 'tool_question' ? message.questionId : message.kind === 'tool_approval' ? message.approvalId : undefined;
     if (!id || durableIds.has(id)) return false;
     return message.kind === 'tool_question' ? message.status === 'pending' : message.decision === 'pending';
   });
+  const threadId = owner.value ?? '';
+  const browserItems = browserNeedsYouInbox.forThread(
+    threadId,
+    inlineBrowserSessions?.forThread(threadId) ?? [],
+    store.decisions.value,
+    store.now.value,
+  );
+  return [...transcriptItems, ...browserItems];
 });
 const requestGroups = computed(() => [
   { key: 'active', label: 'Active', records: active.value },
@@ -95,6 +108,10 @@ const requestGroups = computed(() => [
 ]);
 const past = computed(() => store.decisions.value.filter(record => !actionability.canDismiss(record, store.now.value)));
 const pastOpen = ref(false);
+// If a request closes between render and click, its refusal travels with it to Past.
+watch(() => past.value.filter(record => store.actionError(record.id)).map(record => record.id), (ids, previous) => {
+  if (ids.some(id => !previous?.includes(id))) pastOpen.value = true;
+}, { immediate: true });
 watch(owner, () => { pastOpen.value = false; });
 let focusedVersion = -1;
 watch(() => [store.openVersion.value, store.decisions.value] as const, async() => {

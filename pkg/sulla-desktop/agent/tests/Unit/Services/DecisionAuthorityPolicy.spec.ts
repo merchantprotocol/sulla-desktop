@@ -1,7 +1,6 @@
 // Sulla Desktop · https://sulladesktop.com
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
-// "Sulla" is a trademark. See TRADEMARK.md.
 
 import { describe, expect, it } from 'vitest';
 
@@ -12,28 +11,27 @@ const question = { kind: 'question' as const, title: 'First contact', questions:
 describe('DecisionAuthorityPolicy', () => {
   const policy = new DecisionAuthorityPolicy();
 
-  it('enforces the full actor/action matrix for approvals, ordinary questions, task asks and explicit consent', () => {
-    // risk: authorization — an agent must not grant approvals or answer task/consent questions, while ordinary questions remain parent-answerable.
-    const approval = { ...question, kind: 'approval' as const };
-    const task = { ...question, questions: [{ ...question.questions[0], task: true }] };
-    const consent = { ...question, payload: { decisionAuthority: 'human' } };
-    const cases: [typeof question | typeof approval, 'answer' | 'approve' | 'deny' | 'pass', 'agent' | 'human', boolean][] = [
-      [approval, 'approve', 'human', true], [approval, 'deny', 'human', true], [approval, 'pass', 'human', false], [approval, 'answer', 'human', false],
-      [approval, 'approve', 'agent', false], [approval, 'deny', 'agent', false], [approval, 'pass', 'agent', false], [approval, 'answer', 'agent', false],
-      [question, 'answer', 'human', true], [question, 'approve', 'human', false], [question, 'deny', 'human', false], [question, 'pass', 'human', false],
-      [question, 'answer', 'agent', true], [question, 'approve', 'agent', false], [question, 'deny', 'agent', false], [question, 'pass', 'agent', true],
-      [task, 'answer', 'human', true], [task, 'answer', 'agent', false],
-      [consent, 'answer', 'human', true], [consent, 'answer', 'agent', false],
-    ];
+  it('allows any verified ancestor action regardless of legacy human-only labels', () => {
+    // risk: permissions — a legacy task/consent label must not lock ancestors out of answering or approving a worker decision.
+    const approval = { ...question, kind: 'approval' as const, payload: { decisionAuthority: 'human' } };
+    const taskQuestion = { ...question, questions: [{ ...question.questions[0], task: true }], route: { authority: 'human' } as any };
 
-    expect(policy.classify(approval)).toBe('human');
-    expect(policy.classify(task)).toBe('human');
-    expect(policy.classify({ ...question, questions: [...question.questions, { question: 'Do this?', task: true, options: [{ label: 'Done' }] }] })).toBe('human');
-    expect(policy.classify(consent)).toBe('human');
-    expect(policy.classify({ ...question, route: { authority: 'human' } as any })).toBe('human');
-    // A task-sounding title is display copy only; it must not change who may answer.
-    const titledQuestion = { ...question, title: 'Run this task?' };
-    expect(policy.classify(titledQuestion)).toBe('any');
-    for (const [record, action, actor, allowed] of cases) expect(policy.allows(record, action, actor)).toBe(allowed);
+    expect(policy.classify(approval)).toBe('any');
+    expect(policy.classify(taskQuestion)).toBe('any');
+    expect(policy.allows(approval, 'approve', 'agent')).toBe(true);
+    expect(policy.allows(approval, 'deny', 'agent')).toBe(true);
+    expect(policy.allows(approval, 'approve', 'human')).toBe(true);
+    expect(policy.allows(taskQuestion, 'answer', 'agent')).toBe(true);
+    expect(policy.allows(question, 'pass', 'agent')).toBe(true);
+    expect(policy.allows(question, 'answer', 'human')).toBe(true);
+  });
+
+  it('keeps action shape aligned with the decision kind', () => {
+    // risk: data integrity — an approval must not be persisted as an ordinary answer or a question as an approval.
+    const approval = { ...question, kind: 'approval' as const };
+    expect(policy.allows(approval, 'answer', 'agent')).toBe(false);
+    expect(policy.allows(approval, 'pass', 'human')).toBe(false);
+    expect(policy.allows(question, 'approve', 'agent')).toBe(false);
+    expect(policy.allows(question, 'deny', 'human')).toBe(false);
   });
 });

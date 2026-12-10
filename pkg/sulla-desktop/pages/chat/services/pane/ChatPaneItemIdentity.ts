@@ -15,6 +15,7 @@ export class ChatPaneItemIdentity {
   key(item: ChatPaneItem): string {
     if (item.kind === 'file') return `file:${ item.fileId }`;
     if (item.kind === 'artifact') return `artifact:${ item.artifactId }`;
+    if (item.kind === 'inline-browser') return `inline-browser:${ item.sessionId }`;
     return `url:${ this.address.normalize(item.url) ?? item.url }`;
   }
 
@@ -39,6 +40,11 @@ export class ChatPaneItemIdentity {
       const artifactId = text(raw.artifactId, 200);
       if (!artifactId) return null;
       return { kind: 'artifact', artifactId, ...(title ? { title } : {}) };
+    }
+    if (raw.kind === 'inline-browser') {
+      const sessionId = text(raw.sessionId, 200);
+      if (!sessionId) return null;
+      return { kind: 'inline-browser', sessionId, ...(title ? { title } : {}) };
     }
     if (raw.kind === 'url') {
       const url = this.address.normalize(text(raw.url) ?? '');

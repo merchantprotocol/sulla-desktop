@@ -15,7 +15,7 @@ Sulla uses PostgreSQL as its primary data store and Redis as a caching/pub-sub l
 - **User**: `sulla`
 - **Data volume**: `/var/lib/sulla/postgres` (persistent inside the VM)
 - **Auth method**: network clients (host port `30116`, and every container on `sulla_default`) authenticate with `scram-sha-256` using the install's service secret. The container's local socket stays `trust`, so `docker exec sulla_postgres psql -U sulla` needs no password. Agent containers share `sulla_default` and get no credentials, so they cannot log in.
-  - Fresh installs: the compose file sets no `POSTGRES_HOST_AUTH_METHOD`, so the image entrypoint appends `host all all all scram-sha-256` at initdb, and `POSTGRES_PASSWORD` is the service secret. `ComposeSecretGuard` refuses any compose file that sets `POSTGRES_HOST_AUTH_METHOD=trust`.
+  - Fresh installs: the compose file sets no `POSTGRES_HOST_AUTH_METHOD`, so the image entrypoint appends `host all all all scram-sha-256` at initdb, and `POSTGRES_PASSWORD` is the service secret.
   - Volumes initialised by older builds keep the `pg_hba.conf` stored in the volume (`host all all all trust`) until Desktop's Postgres auth migration rewrites it to the managed form (`# managed-by: sulla-desktop postgres-auth v1`, backup `pg_hba.conf.sulla-pre-scram`). An install whose stored secret is still the legacy development password stays on trust until that secret is rotated.
 - **Health check**: `pg_isready -U sulla` every 10 seconds
 

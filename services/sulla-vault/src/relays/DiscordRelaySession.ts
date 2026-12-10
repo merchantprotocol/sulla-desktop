@@ -49,7 +49,7 @@ export class DiscordRelaySession extends BaseRelaySession {
         op: 3,
         d:  {
           since:      typeof source.since === 'number' ? source.since : null,
-          activities: Array.isArray(source.activities) ? RelayPayloadCodec.sanitized(source.activities, this.sensitiveValues) : [],
+          activities: Array.isArray(source.activities) ? source.activities : [],
           status,
           afk:        source.afk === true,
         },
@@ -114,7 +114,6 @@ export class DiscordRelaySession extends BaseRelaySession {
     if (frame.t === 'READY') {
       if (typeof frame.d?.session_id === 'string') {
         this.sessionId = frame.d.session_id;
-        this.sensitiveValues.add(frame.d.session_id);
       }
       if (typeof frame.d?.resume_gateway_url === 'string') {
         this.resumeUrl = RelayDestinationPolicy.assertDiscordGateway(frame.d.resume_gateway_url).toString();

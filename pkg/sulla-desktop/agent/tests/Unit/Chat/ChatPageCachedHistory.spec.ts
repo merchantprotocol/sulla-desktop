@@ -157,14 +157,20 @@ describe('reopening a long chat from a tail-only browser cache', () => {
     expect(loads()).toBe(5);
   });
 
-  it('does not re-read a small complete cached chat from the database', async() => {
+  // Story: Jonathon reopens a cached chat and receives DB rows written while it was closed, without duplicates and in order
+  // Asked: 2026-12-09 · Source: ACCEPTANCE-chat-history-gap.md S7
+  // Catches: a localStorage cache hit hiding durable heartbeat/reply rows appended while the tab was closed
+  it('merges durable rows written while a small cached chat was closed', async() => {
     const full = canonicalThread(3);
     new LocalStoragePersister().save(full);
     localStorage.setItem(`chat:tab:${ TAB }`, full.thread.id as ThreadId);
+    const durable = canonicalThread(5);
+    f.responses.set('chat-messages:load', { success: true, data: durable });
     const controller = mountChat();
     await flushPromises();
-    expect(ids(controller())).toEqual(['m0', 'm1', 'm2']);
-    expect(loads()).toBe(0);
+    expect(ids(controller())).toEqual(['m0', 'm1', 'm2', 'm3', 'm4']);
+    expect(new Set(ids(controller())).size).toBe(5);
+    expect(loads()).toBe(1);
   });
 });
 

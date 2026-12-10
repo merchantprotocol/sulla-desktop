@@ -20,6 +20,7 @@ import type { AgentResultItem, SavedOutcomeReport } from '../../../shared/agentR
 import { ChatPaneReferenceHydrator } from '../../../shared/chatPaneReference';
 import { postgresClient } from '../PostgresClient';
 import { StoredThreadSettings } from './StoredThreadSettings';
+import type { ProducerIdentity } from '../../types/ProducerIdentity';
 
 export interface Queryable {
   query(text: string, params?: any[]): Promise<{ rows: any[]; rowCount?: number | null }>;
@@ -35,8 +36,19 @@ export interface ChatThreadState {
   [key: string]: any;
 }
 
+/** Optional renderer identity fields; kept local so storage does not depend on the renderer Message type. */
+interface ProducerAwareThreadMessage {
+  producer?: ProducerIdentity;
+  metadata?: { inputProducerId?: unknown; [key: string]: unknown };
+  disposition?: string;
+  replyDisposition?: string;
+  superseded?: boolean;
+  supersededBy?: ProducerIdentity;
+}
+
 export interface ConversationMessageRow {
   id:           string;
+  producer_id:  string | null;
   position:     number;
   kind:         string;
   role:         string;
@@ -48,8 +60,16 @@ export interface ConversationMessageRow {
   tool_result:  Record<string, any> | null;
   model:        string | null;
   status:       string | null;
+  meta:         Record<string, unknown>;
   created_ms:   number | null;
   payload:      any;
+}
+
+export interface ProducerAttributedConversationRow {
+  id:             string;
+  conversation_id: string;
+  meta:            Record<string, unknown>;
+  payload:         any;
 }
 
 const ASSISTANT_KINDS = new Set(['sulla', 'streaming', 'html', 'proactive', 'thinking']);
@@ -129,8 +149,34 @@ export function threadStateToRows(threadId: string, state: ChatThreadState | nul
       toolCalls = Array.isArray(m.tool_calls) ? m.tool_calls : null;
     }
 
+    const producerFields = m as ProducerAwareThreadMessage;
+    const candidate = producerFields.producer;
+    const producer = candidate && typeof candidate === 'object'
+      && candidate.producerKind === 'assistant_reply'
+      && typeof candidate.runId === 'string'
+      && typeof candidate.replyId === 'string'
+      && Number.isInteger(candidate.attempt)
+      && typeof candidate.streamId === 'string'
+      && Number.isInteger(candidate.segment)
+      ? candidate as ProducerIdentity
+      : null;
+    const disposition = typeof producerFields.disposition === 'string' ? producerFields.disposition : str(producerFields.replyDisposition);
+    const supersededBy = producerFields.supersededBy && typeof producerFields.supersededBy === 'object'
+      ? producerFields.supersededBy
+      : null;
+    const meta: Record<string, unknown> = producer ? {
+      ...producer,
+      ...(disposition ? { disposition } : {}),
+      ...(supersededBy ? { supersededBy } : {}),
+      ...(producerFields.superseded === true ? { superseded: true } : {}),
+    } : {};
+    const inputProducerId = typeof producerFields.metadata?.inputProducerId === 'string' && producerFields.metadata.inputProducerId
+      ? producerFields.metadata.inputProducerId
+      : null;
+
     rows.push({
       id,
+      producer_id: producer ? `${ producer.replyId }:s${ producer.segment }` : inputProducerId,
       position:     index,
       kind,
       role:         isUi ? roleForKind(kind) : (['user', 'assistant', 'tool', 'system'].includes(m.role) ? m.role : 'system'),
@@ -142,6 +188,7 @@ export function threadStateToRows(threadId: string, state: ChatThreadState | nul
       tool_result:  toolResult,
       model:        str(m.model),
       status:       str(m.status),
+      meta,
       created_ms:   typeof m.createdAt === 'number' && Number.isFinite(m.createdAt) ? m.createdAt : null,
       payload:      m,
     });
@@ -221,6 +268,27 @@ export async function resolveHeaderId(db: Queryable, idOrThreadId: string): Prom
   return r.rows[0]?.id ?? null;
 }
 
+/** Live tab headers explicitly linked to this backend thread; never matches backend-thread rows. */
+export async function resolveLinkedHeaderIds(
+  db: Queryable,
+  backendThreadId: string,
+): Promise<Array<{ id: string; localThreadId: string }>> {
+  if (!backendThreadId) return [];
+  const r = await db.query(`
+    SELECT id, thread_state->'thread'->>'id' AS local_thread_id FROM conversation_history
+    WHERE type = 'chat' AND deleted_at IS NULL
+      AND source IS DISTINCT FROM 'thread-placeholder'
+      AND thread_state->'thread'->>'backendThreadId' = $1
+      AND NULLIF(thread_state->'thread'->>'id', '') IS NOT NULL
+    ORDER BY last_active_at DESC NULLS LAST
+  `, [backendThreadId]);
+  return (r.rows as Array<{ id: string; local_thread_id?: string | null }>).flatMap(row =>
+    typeof row.local_thread_id === 'string' && row.local_thread_id
+      ? [{ id: row.id, localThreadId: row.local_thread_id }]
+      : [],
+  );
+}
+
 async function resolveOrCreateHeader(db: Queryable, threadId: string, title: string | null): Promise<string> {
   const existing = await resolveHeaderId(db, threadId);
   if (existing) return existing;
@@ -252,6 +320,88 @@ export async function refreshHeader(db: Queryable, headerId: string): Promise<vo
   `, [headerId]);
 }
 
+interface SupersededAttempt {
+  attempt: number;
+  streamId: string;
+}
+
+interface StoredProducerMessage {
+  id: string;
+  position: number;
+  producer_id: string | null;
+  meta: Record<string, unknown>;
+}
+
+/** Collapses replayed attempts onto one producer row before the SQL upsert. */
+class ConversationMessageProducerReconciler {
+  readonly supersededAttempts = new Map<string, SupersededAttempt[]>();
+  private readonly byId = new Map<string, StoredProducerMessage>();
+  private readonly byProducerId = new Map<string, StoredProducerMessage>();
+
+  constructor(stored: StoredProducerMessage[]) {
+    for (const row of stored) {
+      this.byId.set(String(row.id), row);
+      if (typeof row.producer_id === 'string') this.byProducerId.set(row.producer_id, row);
+    }
+  }
+
+  reconcile(rows: ConversationMessageRow[], firstNewPosition: number): ConversationMessageRow[] {
+    const idRows: ConversationMessageRow[] = [];
+    const producerRows = new Map<string, ConversationMessageRow>();
+    for (const row of rows) {
+      if (row.payload?.superseded === true) {
+        const producer = row.payload?.producer as ProducerIdentity | undefined;
+        if (row.producer_id && producer && Number.isInteger(producer.attempt) && typeof producer.streamId === 'string') {
+          const attempts = this.supersededAttempts.get(row.producer_id) ?? [];
+          if (!attempts.some(attempt => attempt.attempt === producer.attempt && attempt.streamId === producer.streamId)) {
+            attempts.push({ attempt: producer.attempt, streamId: producer.streamId });
+          }
+          this.supersededAttempts.set(row.producer_id, attempts);
+        }
+        continue;
+      }
+      if (!row.producer_id) {
+        idRows.push(row);
+        continue;
+      }
+      const previous = producerRows.get(row.producer_id);
+      if (!previous || this.isPreferred(row, previous)) producerRows.set(row.producer_id, row);
+    }
+
+    const reconciled = [...idRows, ...producerRows.values()].sort((left, right) => left.position - right.position);
+    let nextPosition = firstNewPosition;
+    for (const row of reconciled) {
+      const existing = row.producer_id
+        ? this.byProducerId.get(row.producer_id) ?? this.byId.get(row.id)
+        : this.byId.get(row.id);
+      if (existing) row.position = Number(existing.position);
+      else row.position = nextPosition++;
+    }
+    return reconciled;
+  }
+
+  retainedIds(rows: ConversationMessageRow[]): string[] {
+    const retained = new Set<string>();
+    for (const row of rows) {
+      retained.add(row.id);
+      const existing = row.producer_id ? this.byProducerId.get(row.producer_id) : null;
+      if (existing) retained.add(existing.id);
+    }
+    return [...retained];
+  }
+
+  private isPreferred(candidate: ConversationMessageRow, previous: ConversationMessageRow): boolean {
+    const attempt = candidate.meta.attempt;
+    const previousAttempt = previous.meta.attempt;
+    if (typeof attempt === 'number' && typeof previousAttempt === 'number' && attempt !== previousAttempt) return attempt > previousAttempt;
+    const dispositionRank = (disposition: unknown): number => disposition === 'final' ? 2 : disposition === 'interim' ? 1 : 0;
+    const rank = dispositionRank(candidate.meta.disposition);
+    const previousRank = dispositionRank(previous.meta.disposition);
+    if (rank !== previousRank) return rank > previousRank;
+    return true;
+  }
+}
+
 export async function saveThreadStateWith(db: Queryable, threadId: string, state: ChatThreadState): Promise<string> {
   if (!threadId) throw new Error('saveThreadState: threadId is required');
   await lockThread(db, threadId);
@@ -260,11 +410,18 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   const headerId = await resolveOrCreateHeader(db, threadId, title);
   // A tab row linked after the placeholder was written: fold the placeholder in.
   if (headerId !== threadId) await adoptThreadMessagesWith(db, headerId, threadId);
-  const rows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
+  const inputRows = threadStateToRows(threadId, state).filter(row => !remote || row.kind !== 'streaming');
+  const storedRows = inputRows.length > 0 ? await db.query(`
+    SELECT id, position, producer_id, meta FROM conversation_messages
+    WHERE conversation_id = $1 AND payload IS NOT NULL
+  `, [headerId]) as { rows: StoredProducerMessage[] } : { rows: [] as StoredProducerMessage[] };
+  const nextPosition = storedRows.rows.reduce((max, row) => Math.max(max, Number(row.position) || 0), -1) + 1;
+  const producerReconciler = new ConversationMessageProducerReconciler(storedRows.rows);
+  const rows = producerReconciler.reconcile(inputRows, nextPosition);
   if (remote && Array.isArray(remote.removedFromCache)) {
     const removals = (remote.removedFromCache as unknown[]).flatMap(id =>
       typeof id === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(id) ? [`${threadId}:${id}`] : []);
-    const retained = new Set(rows.map(row => row.id));
+    const retained = new Set(producerReconciler.retainedIds(rows));
     const ids = removals.filter(id => !retained.has(id));
     if (ids.length) await db.query(
       'UPDATE conversation_messages SET deleted_at = now(), updated_at = now() WHERE conversation_id = $1 AND payload IS NOT NULL AND id = ANY($2::text[])',
@@ -274,59 +431,114 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   // The renderer intentionally saves only a bounded window. Preserve the
   // durable transcript: existing rows keep their sequence position and new
   // ids are appended after the current tail instead of replacing old rows.
-  if (rows.length > 0) {
-    const stored = await db.query(`
-      SELECT id, position FROM conversation_messages
-      WHERE conversation_id = $1 AND payload IS NOT NULL
-    `, [headerId]);
-    const positions = new Map<string, number>(stored.rows.map(row => [String(row.id), Number(row.position)]));
-    let nextPosition = stored.rows.reduce((max, row) => Math.max(max, Number(row.position) || 0), -1) + 1;
-    for (const row of rows) {
-      const existingPosition = positions.get(row.id);
-      row.position = existingPosition === undefined ? nextPosition++ : existingPosition;
-    }
+  const producerRows = rows.filter(row => row.producer_id !== null);
+  const idRows = rows.filter(row => row.producer_id === null);
+  if (producerRows.length > 0) {
+    // An existing id-based row can acquire identity only when this exact id is
+    // explicitly written again; migrations never infer identity from old rows.
+    await db.query(`
+      UPDATE conversation_messages existing SET producer_id = incoming.producer_id
+      FROM jsonb_to_recordset($1::jsonb) AS incoming(id text, producer_id text)
+      WHERE existing.conversation_id = $2 AND existing.id = incoming.id
+        AND incoming.producer_id IS NOT NULL
+        AND existing.producer_id IS DISTINCT FROM incoming.producer_id
+        AND NOT EXISTS (
+          SELECT 1 FROM conversation_messages target
+          WHERE target.conversation_id = $2 AND target.producer_id = incoming.producer_id AND target.id <> existing.id
+        )
+    `, [JSON.stringify(producerRows.map(row => ({ id: row.id, producer_id: row.producer_id }))), headerId]);
+
+    // The partial unique index is the database arbiter; the advisory lock and
+    // read above preserve first-seen ordering and collapse same-snapshot retries.
+    await db.query(`
+      INSERT INTO conversation_messages (
+        id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
+        model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+      )
+      SELECT r.id, $2, r.producer_id, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
+             r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
+             CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
+             now()
+      FROM jsonb_to_recordset($1::jsonb) AS r(
+        id text, producer_id text, role text, content text, tool_calls jsonb, tool_call_id text, tool_name text,
+        tool_result jsonb, model text, status text, kind text, turn_id text, position integer,
+        meta jsonb, payload jsonb, created_ms double precision
+      )
+      ON CONFLICT (conversation_id, producer_id) WHERE producer_id IS NOT NULL DO UPDATE SET
+        role            = EXCLUDED.role,
+        content         = EXCLUDED.content,
+        tool_calls      = EXCLUDED.tool_calls,
+        tool_call_id    = EXCLUDED.tool_call_id,
+        tool_name       = EXCLUDED.tool_name,
+        tool_result     = EXCLUDED.tool_result,
+        model           = EXCLUDED.model,
+        status          = EXCLUDED.status,
+        kind            = EXCLUDED.kind,
+        turn_id         = EXCLUDED.turn_id,
+        position        = EXCLUDED.position,
+        meta            = CASE WHEN conversation_messages.meta ? 'supersededAttempts'
+                               THEN EXCLUDED.meta || jsonb_build_object('supersededAttempts', conversation_messages.meta->'supersededAttempts')
+                               ELSE EXCLUDED.meta END,
+        created_at      = CASE WHEN $3 THEN EXCLUDED.created_at ELSE conversation_messages.created_at END,
+        payload         = EXCLUDED.payload,
+        deleted_at      = NULL,
+        updated_at      = now()
+      WHERE CASE
+              WHEN (EXCLUDED.meta->>'attempt') ~ '^[0-9]+$'
+               AND (conversation_messages.meta->>'attempt') ~ '^[0-9]+$'
+              THEN (EXCLUDED.meta->>'attempt')::bigint > (conversation_messages.meta->>'attempt')::bigint
+                OR ((EXCLUDED.meta->>'attempt')::bigint = (conversation_messages.meta->>'attempt')::bigint
+                  AND CASE EXCLUDED.meta->>'disposition' WHEN 'final' THEN 2 WHEN 'interim' THEN 1 ELSE 0 END
+                    >= CASE conversation_messages.meta->>'disposition' WHEN 'final' THEN 2 WHEN 'interim' THEN 1 ELSE 0 END)
+              ELSE TRUE
+            END
+        AND (conversation_messages.payload IS DISTINCT FROM EXCLUDED.payload
+          OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
+          OR conversation_messages.position IS DISTINCT FROM EXCLUDED.position
+          OR conversation_messages.deleted_at IS NOT NULL)
+    `, [JSON.stringify(producerRows), headerId, Boolean(remote)]);
   }
 
   if (isPartialSnapshot(state)) {
     // A tail-only view: never delete, renumber or overwrite canonical rows it did not load.
-    // Only messages new to the store are appended once, after the current last position
-    // (the advisory thread lock above serialises concurrent writers).
-    if (rows.length > 0) {
+    // Null-key messages keep the id-based append path; producer rows above
+    // intentionally upsert their stable identity even in a bounded snapshot.
+    if (idRows.length > 0) {
       await db.query(`
         INSERT INTO conversation_messages (
           id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-          model, status, kind, turn_id, position, payload, created_at, updated_at
+          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
         )
         SELECT r.id, $2, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
                r.model, r.status, r.kind, r.turn_id,
                (SELECT COALESCE(MAX(m.position), -1) FROM conversation_messages m WHERE m.conversation_id = $2)
                  + ROW_NUMBER() OVER (ORDER BY r.position),
-               r.payload,
+               r.meta, r.payload,
                CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
                now()
         FROM jsonb_to_recordset($1::jsonb) AS r(
           id text, role text, content text, tool_calls jsonb, tool_call_id text, tool_name text,
           tool_result jsonb, model text, status text, kind text, turn_id text, position integer,
-          payload jsonb, created_ms double precision
+          meta jsonb, payload jsonb, created_ms double precision
         )
         WHERE NOT EXISTS (SELECT 1 FROM conversation_messages m WHERE m.id = r.id)
         ON CONFLICT (id) DO NOTHING
-      `, [JSON.stringify(rows), headerId]);
+      `, [JSON.stringify(idRows), headerId]);
     }
-  } else if (rows.length > 0) {
+  } else if (idRows.length > 0) {
     await db.query(`
       INSERT INTO conversation_messages (
         id, conversation_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
-        model, status, kind, turn_id, position, payload, created_at, updated_at
+        model, status, kind, turn_id, position, meta, payload, created_at, updated_at
       )
       SELECT r.id, $2, r.role, r.content, r.tool_calls, r.tool_call_id, r.tool_name, r.tool_result,
-             r.model, r.status, r.kind, r.turn_id, r.position, r.payload,
+             r.model, r.status, r.kind, r.turn_id, r.position, r.meta, r.payload,
              CASE WHEN r.created_ms IS NOT NULL THEN to_timestamp(r.created_ms / 1000.0) ELSE now() END,
              now()
       FROM jsonb_to_recordset($1::jsonb) AS r(
         id text, role text, content text, tool_calls jsonb, tool_call_id text, tool_name text,
         tool_result jsonb, model text, status text, kind text, turn_id text, position integer,
-        payload jsonb, created_ms double precision
+        meta jsonb, payload jsonb, created_ms double precision
       )
       ON CONFLICT (id) DO UPDATE SET
         conversation_id = EXCLUDED.conversation_id,
@@ -341,15 +553,35 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         kind            = EXCLUDED.kind,
         turn_id         = EXCLUDED.turn_id,
         position        = EXCLUDED.position,
+        meta            = EXCLUDED.meta,
         created_at      = CASE WHEN $3 THEN EXCLUDED.created_at ELSE conversation_messages.created_at END,
         payload         = EXCLUDED.payload,
         deleted_at      = NULL,
         updated_at      = now()
       WHERE conversation_messages.payload IS DISTINCT FROM EXCLUDED.payload
+         OR conversation_messages.meta IS DISTINCT FROM EXCLUDED.meta
          OR conversation_messages.position IS DISTINCT FROM EXCLUDED.position
          OR conversation_messages.conversation_id IS DISTINCT FROM EXCLUDED.conversation_id
          OR conversation_messages.deleted_at IS NOT NULL
-    `, [JSON.stringify(rows), headerId, Boolean(remote)]);
+    `, [JSON.stringify(idRows), headerId, Boolean(remote)]);
+  }
+
+  for (const [producerId, attempts] of producerReconciler.supersededAttempts) {
+    await db.query(`
+      UPDATE conversation_messages
+      SET meta = jsonb_set(
+            COALESCE(meta, '{}'::jsonb),
+            '{supersededAttempts}',
+            (SELECT COALESCE(jsonb_agg(DISTINCT attempt), '[]'::jsonb)
+             FROM jsonb_array_elements(
+               (CASE WHEN jsonb_typeof(meta->'supersededAttempts') = 'array'
+                 THEN meta->'supersededAttempts' ELSE '[]'::jsonb END) || $3::jsonb
+             ) AS attempts(attempt)),
+            TRUE
+          ),
+          updated_at = now()
+      WHERE conversation_id = $1 AND producer_id = $2
+    `, [headerId, producerId, JSON.stringify(attempts)]);
   }
 
   // Missing ids are not deletions: a bounded renderer save omits older
@@ -372,6 +604,100 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
   `, [headerId, JSON.stringify(stored), typeof stored.thread.title === 'string' ? stored.thread.title : null]);
   await refreshHeader(db, headerId);
   return headerId;
+}
+
+/** Append or update UI messages without touching thread settings or creating a header. */
+export async function appendThreadMessagesWith(
+  db: Queryable,
+  threadId: string,
+  messages: readonly any[],
+): Promise<string | null> {
+  if (!threadId || messages.length === 0) return null;
+  const headers = await resolveLinkedHeaderIds(db, threadId);
+  if (!headers.length) return null;
+
+  // Renderer saves lock their local thread id before the header; use the same
+  // order for every linked tab so append and snapshot writes serialize safely.
+  for (const header of [...headers].sort((a, b) => a.localThreadId.localeCompare(b.localThreadId))) {
+    await lockThread(db, header.localThreadId);
+  }
+  for (const header of [...headers].sort((a, b) => a.id.localeCompare(b.id))) {
+    await lockThread(db, header.id);
+  }
+
+  for (const header of headers) {
+    const rows = threadStateToRows(header.localThreadId, { thread: { id: header.localThreadId, messages: [...messages] } });
+    let changed = false;
+    for (const row of rows) {
+      const existing = await db.query(`
+        SELECT id, position FROM conversation_messages
+        WHERE conversation_id = $1
+          AND (id = $2 OR ($3::text IS NOT NULL AND producer_id = $3))
+        ORDER BY CASE
+          WHEN $3::text IS NOT NULL AND producer_id = $3 THEN 0
+          WHEN id = $2 THEN 1
+          ELSE 2
+        END, position
+        LIMIT 1
+      `, [header.id, row.id, row.producer_id]);
+      const prior = existing.rows[0];
+      if (prior) {
+        const update = await db.query(`
+          UPDATE conversation_messages SET
+            producer_id = COALESCE(producer_id, $3),
+            role = $4, content = $5, tool_calls = $6::jsonb, tool_call_id = $7,
+            tool_name = $8, tool_result = $9::jsonb, model = $10, status = $11,
+            kind = $12, turn_id = $13, meta = $14::jsonb, payload = $15::jsonb,
+            deleted_at = NULL, updated_at = now()
+          WHERE conversation_id = $1 AND id = $2
+            AND (producer_id IS DISTINCT FROM $3 OR role IS DISTINCT FROM $4 OR content IS DISTINCT FROM $5
+              OR tool_calls IS DISTINCT FROM $6::jsonb OR tool_call_id IS DISTINCT FROM $7
+              OR tool_name IS DISTINCT FROM $8 OR tool_result IS DISTINCT FROM $9::jsonb
+              OR model IS DISTINCT FROM $10 OR status IS DISTINCT FROM $11 OR kind IS DISTINCT FROM $12
+              OR turn_id IS DISTINCT FROM $13 OR meta IS DISTINCT FROM $14::jsonb OR payload IS DISTINCT FROM $15::jsonb
+              OR deleted_at IS NOT NULL)
+        `, [header.id, prior.id, row.producer_id, row.role, row.content, row.tool_calls === null ? null : JSON.stringify(row.tool_calls),
+          row.tool_call_id, row.tool_name, row.tool_result === null ? null : JSON.stringify(row.tool_result), row.model,
+          row.status, row.kind, row.turn_id, JSON.stringify(row.meta), JSON.stringify(row.payload)]);
+        changed ||= (update.rowCount ?? 0) > 0;
+        continue;
+      }
+
+      const createdAt = row.created_ms === null ? new Date() : new Date(row.created_ms);
+      // Preserve renderer-owned relative order. Insert before the first later
+      // timestamp in current position order, shifting only the required tail.
+      const positionResult = await db.query(`
+        SELECT COALESCE(
+          (SELECT position FROM conversation_messages
+            WHERE conversation_id = $1 AND deleted_at IS NULL AND created_at > $2
+            ORDER BY position ASC, seq ASC LIMIT 1),
+          (SELECT COALESCE(MAX(position) + 1, 0) FROM conversation_messages
+            WHERE conversation_id = $1 AND deleted_at IS NULL)
+        )::int AS position
+      `, [header.id, createdAt]);
+      const position = Number(positionResult.rows[0]?.position ?? 0);
+      await db.query(`
+        UPDATE conversation_messages SET position = position + 1, updated_at = now()
+        WHERE conversation_id = $1 AND deleted_at IS NULL AND position >= $2
+      `, [header.id, position]);
+      await db.query(`
+        INSERT INTO conversation_messages (
+          id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
+          model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::jsonb, $10, $11, $12, $13, $14,
+          $15::jsonb, $16::jsonb, $17, now()
+        )
+      `, [row.id, header.id, row.producer_id, row.role, row.content,
+        row.tool_calls === null ? null : JSON.stringify(row.tool_calls), row.tool_call_id, row.tool_name,
+        row.tool_result === null ? null : JSON.stringify(row.tool_result), row.model, row.status, row.kind,
+        row.turn_id, position, JSON.stringify(row.meta), JSON.stringify(row.payload), createdAt]);
+      changed = true;
+    }
+
+    if (changed) await refreshHeader(db, header.id);
+  }
+  return headers[0]?.id ?? null;
 }
 
 /** Stored "Showing in pane" chips are re-validated on every load (older builds saved full URLs). */
@@ -452,6 +778,22 @@ export async function loadMessagesBeforeWith(
   if (!anchor.rows[0]) return [];
   const result = await db.query(`SELECT payload FROM conversation_messages WHERE conversation_id = $1 AND position < $2 AND deleted_at IS NULL AND payload IS NOT NULL ORDER BY position DESC, seq DESC LIMIT $3`, [headerId, anchor.rows[0].position, safeLimit]);
   return chips.messages(result.rows.reverse().map(row => row.payload));
+}
+
+/** Returns every persisted row for one logical assistant reply with a single metadata query. */
+export async function findRowsByReplyWith(
+  db: Queryable,
+  runId: string,
+  replyId: string,
+): Promise<ProducerAttributedConversationRow[]> {
+  if (!runId || !replyId) return [];
+  const result = await db.query(`
+    SELECT id, conversation_id, meta, payload
+    FROM conversation_messages
+    WHERE meta->>'runId' = $1 AND meta->>'replyId' = $2
+    ORDER BY conversation_id, position, seq
+  `, [runId, replyId]);
+  return result.rows;
 }
 
 export async function deleteThreadStateWith(db: Queryable, idOrThreadId: string): Promise<void> {
@@ -549,12 +891,20 @@ export class ConversationThreadStore {
     return postgresClient.transaction(client => loadThreadStateWith(client, idOrThreadId));
   }
 
+  static appendMessages(threadId: string, messages: readonly any[]): Promise<string | null> {
+    return postgresClient.transaction(client => appendThreadMessagesWith(client, threadId, messages));
+  }
+
   static loadReportMessagesForThread(threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {
     return postgresClient.transaction(client => loadReportMessagesForThreadWith(client, threadId, conversationId));
   }
 
   static loadMessagesBefore(idOrThreadId: string, beforeMessageId: string, limit = 50): Promise<any[]> {
     return postgresClient.transaction(client => loadMessagesBeforeWith(client, idOrThreadId, beforeMessageId, limit));
+  }
+
+  static findRowsByReply(runId: string, replyId: string): Promise<ProducerAttributedConversationRow[]> {
+    return postgresClient.transaction(client => findRowsByReplyWith(client, runId, replyId));
   }
 
   static deleteThreadState(idOrThreadId: string): Promise<void> {

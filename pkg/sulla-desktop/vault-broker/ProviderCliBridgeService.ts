@@ -236,22 +236,18 @@ export class ProviderCliBridgeService {
         return;
       }
       const incoming = new URL(request.url ?? '/', 'http://provider-bridge.invalid');
-      if (request.method !== 'POST' || incoming.hash || !incoming.pathname.startsWith(scopedPrefix)) {
-        deny(404, 'unsupported_provider_route', { reason: request.method !== 'POST' ? 'method_not_post' : 'scope_prefix_mismatch' });
+      if (incoming.hash || !incoming.pathname.startsWith(scopedPrefix)) {
+        deny(404, 'unsupported_provider_route', { reason: 'scope_prefix_mismatch' });
         return;
       }
       const incomingPath = incoming.pathname.slice(scopedPrefix.length);
-      const isDefinedRoute = Object.prototype.hasOwnProperty.call(definition.routes, incomingPath);
-      const upstreamPath = isDefinedRoute ? definition.routes[incomingPath] : undefined;
-      const upstreamSearch = definition.cli === 'claude-code' && incoming.search === '?beta=true'
-        ? incoming.search
-        : '';
-      if (!upstreamPath || (incoming.search && !upstreamSearch)) {
-        deny(404, 'unsupported_provider_route', { reason: upstreamPath ? 'query_not_allowed' : 'route_not_allowed' });
-        return;
-      }
-      // This value is safe to log only after it has matched the fixed route table.
-      timingPath = incomingPath;
+      const relativePath = incomingPath.startsWith('/') ? incomingPath : `/${ incomingPath }`;
+      const upstreamPath = definition.integration === 'codex' && relativePath.startsWith('/v1/')
+        ? `/backend-api/codex/${ relativePath.slice('/v1/'.length) }`
+        : relativePath;
+      const upstreamSearch = incoming.search;
+      // Arbitrary caller paths may contain sensitive values; do not add them to timing logs.
+      timingPath = 'dynamic';
       stage = 'request_body';
       const bodyStartedAt = performance.now();
       const bodyResult = await ProviderCliBridgeTools.readJsonBody(request, requestAbort.signal);
@@ -266,8 +262,10 @@ export class ProviderCliBridgeService {
       }
       if (definition.integration === 'codex') {
         headers.originator = 'codex_cli_rs';
-        headers['session-id'] = context.thread_id!;
-        headers['thread-id'] = context.thread_id!;
+        if (context.thread_id) {
+          headers['session-id'] = context.thread_id;
+          headers['thread-id'] = context.thread_id;
+        }
       }
       stage = 'credential_upkeep';
       const upkeepStartedAt = performance.now();
@@ -455,6 +453,10 @@ export class ProviderCliBridgeService {
         ProviderCliBridgeResponsePolicy.sendError(response, status, failure.type, failure.transient
           ? { message: UNAVAILABLE_MESSAGE, reason: failure.reason, headers: { ...RETRY_HEADERS } }
           : { reason: failure.reason });
+      } else if (!response.writableEnded && !response.destroyed) {
+        // Headers are already on the wire; close a failed stream so the CLI
+        // observes the failure instead of waiting on an open response socket.
+        response.destroy();
       }
       // Destroying the request also destroys its socket: let a written error reply flush first.
       if (response.writableEnded && !response.writableFinished) response.once('finish', abort);
