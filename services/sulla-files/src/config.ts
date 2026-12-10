@@ -89,6 +89,10 @@ function fileRoots(filesRoot:string | undefined):FileRootConfig[] {
   }
 }
 export function loadConfig():Config {
+  const requestedMode = process.env.SULLA_FILES_MODE;
+  if (requestedMode && requestedMode !== 'desktop') {
+    throw new Error('SULLA_FILES_MODE must be desktop; server mode is not supported by Sulla Desktop');
+  }
   const databaseUrl = process.env.SULLA_FILES_DATABASE_URL;
   if (!databaseUrl) throw new Error('SULLA_FILES_DATABASE_URL is required');
   const installationSecret = process.env.SULLA_API_TOKEN ?? '';

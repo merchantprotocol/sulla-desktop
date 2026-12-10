@@ -1,0 +1,96 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+// "Sulla" is a trademark. See TRADEMARK.md.
+import { readFile } from 'node:fs/promises';
+import https from 'node:https';
+/** Files sync has its own vault policy with larger limits; every other Cloud path keeps the general one. */
+function brokerOperation(path, method) {
+    if (/^\/shares\/[A-Za-z0-9._~-]{1,200}\/content$/.test(path) && method === 'PUT')
+        return 'sulla-cloud.shares.content';
+    if (path === '/shares' || path.startsWith('/shares/'))
+        return 'sulla-cloud.shares';
+    if (path.startsWith('/files-sync/'))
+        return 'sulla-cloud.files-sync';
+    if (/^\/cloud-files\/v1\/catalog\/[A-Za-z0-9._~-]{1,200}$/.test(path) && method === 'PUT')
+        return 'sulla-cloud.cloud-files.catalog';
+    if (/^\/cloud-files\/v1\/catalog\/[A-Za-z0-9._~-]{1,200}\/desktop-requests$/.test(path) && method === 'GET')
+        return 'sulla-cloud.cloud-files.requests';
+    if (/^\/cloud-files\/v1\/catalog\/[A-Za-z0-9._~-]{1,200}\/desktop-requests\/[A-Za-z0-9._~-]{1,200}\/content$/.test(path) && method === 'PUT')
+        return 'sulla-cloud.cloud-files.content';
+    if (/^\/cloud-files\/v1\/catalog\/[A-Za-z0-9._~-]{1,200}\/desktop-requests\/[A-Za-z0-9._~-]{1,200}\/(?:link|fail)$/.test(path) && method === 'POST')
+        return 'sulla-cloud.cloud-files.result';
+    return 'sulla-cloud.api';
+}
+/** Cloud calls from Files stay inside the vault broker; credential material never enters this process. */
+export class FilesCloudBroker {
+    config;
+    origin;
+    ca;
+    principal;
+    constructor(config) {
+        this.config = config;
+        this.origin = new URL(config.vaultBrokerUrl ?? 'https://sulla_vault:8787');
+        if (this.origin.protocol !== 'https:' || this.origin.hostname !== 'sulla_vault')
+            throw new Error('Files Cloud broker requires the Sulla Vault HTTPS service');
+        if (!config.vaultBrokerServiceToken)
+            throw new Error('Files Cloud broker service identity is not configured');
+    }
+    async request(path, init = {}) {
+        const ca = this.config.vaultBrokerCaPath ? await (this.ca ??= readFile(this.config.vaultBrokerCaPath)) : undefined;
+        const payload = init.body === undefined ? undefined : Buffer.from(String(init.body));
+        return new Promise((resolve, reject) => {
+            const request = https.request(new URL(path, this.origin), {
+                method: init.method ?? 'GET', ca, signal: AbortSignal.timeout(120_000),
+                headers: { accept: 'application/json', 'x-sulla-service-id': this.config.vaultBrokerServiceId ?? 'sulla-tools', authorization: `Bearer ${this.config.vaultBrokerServiceToken}`, ...(payload ? { 'content-type': 'application/json', 'content-length': String(payload.byteLength) } : {}) },
+            }, response => {
+                const chunks = [];
+                response.on('data', chunk => chunks.push(Buffer.from(chunk)));
+                response.on('error', reject);
+                response.on('end', () => { let value = {}; try {
+                    value = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+                }
+                catch { /* preserve an empty sanitized response */ } if ((response.statusCode ?? 500) < 200 || (response.statusCode ?? 500) >= 300) {
+                    reject(Object.assign(new Error(`Vault broker request failed (${response.statusCode ?? 500})`), { status: response.statusCode ?? 500 }));
+                    return;
+                } resolve(value); });
+            });
+            request.on('error', reject);
+            request.end(payload);
+        });
+    }
+    async account() {
+        const metadata = await this.request('/v1/broker/integrations/sulla-cloud/metadata');
+        const accountId = metadata.activeAccountId ?? metadata.accounts?.find(account => account.active && account.connected)?.accountId;
+        if (!accountId)
+            throw Object.assign(new Error('Sign in to Sulla Cloud before sharing'), { status: 401 });
+        if (!this.principal)
+            this.principal = (await this.request('/v1/broker/status')).principalId;
+        if (!this.principal)
+            throw Object.assign(new Error('Vault broker did not return a local principal'), { status: 503 });
+        return { accountId, principal: this.principal };
+    }
+    async execute(path, method = 'GET', body, contentType, options = {}) {
+        const { accountId, principal } = await this.account();
+        const binary = body instanceof Uint8Array;
+        const requestBody = binary ? Buffer.from(body).toString('base64') : body;
+        const responseType = options.responseType ?? 'json';
+        const operation = brokerOperation(path, method.toUpperCase());
+        if (responseType === 'base64' && operation !== 'sulla-cloud.files-sync')
+            throw new Error('Binary responses are limited to Files sync');
+        const result = await this.request('/v1/broker/execute', {
+            method: 'POST', body: JSON.stringify({
+                claims: { v: 1, iss: 'sulla-files', aud: 'sulla-tools', sub: principal, agent_id: 'sulla-files', pod_id: 'sulla-files', credential_scope: { integration_id: 'sulla-cloud', account_id: accountId } },
+                operation,
+                ref: { integrationId: 'sulla-cloud', accountId },
+                url: `${this.config.cloudUrl}${path}`,
+                method,
+                headers: { accept: responseType === 'base64' ? 'application/octet-stream' : 'application/json', ...(contentType ? { 'content-type': contentType } : {}), ...(options.headers ?? {}) },
+                ...(requestBody === undefined ? {} : { body: requestBody, ...(binary ? { bodyEncoding: 'base64' } : {}) }),
+                injections: [{ field: 'api_token', target: 'header', name: 'authorization', scheme: 'Bearer' }],
+                responseType,
+            }),
+        });
+        return { status: result.status, headers: result.headers ?? {}, body: result.body };
+    }
+}
