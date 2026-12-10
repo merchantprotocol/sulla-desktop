@@ -215,7 +215,9 @@ it('rejects a batch that would exceed the live-storage cap without advancing its
   expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
 });
 
-// risk: retention — age and total-live-byte caps remove oldest records in bounded batches.
+// Story: Jonathon keeps the transcript storage cap while pruning only the oldest eligible rows and retaining exact live counters
+// Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S1 / ACCEPTANCE-db-hot-paths.md
+// Catches: lock-removal changing prune order, deleting extra rows, losing rows, or drifting live_bytes/live_rows
 it('prunes old and over-cap transcript rows oldest-first in bounded batches', async() => {
   const { db, repository } = await fixture();
   const first = {
@@ -233,7 +235,11 @@ it('prunes old and over-cap transcript rows oldest-first in bounded batches', as
     maxLiveBytes: Number.MAX_SAFE_INTEGER, limit: 1,
   });
   expect(aged.deletedRows).toBe(1);
-  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+  const afterAge = (await db.query<{ content: string; storage_bytes: string | number }>("SELECT raw_event->>'content' AS content, storage_bytes FROM agent_transcript_messages ORDER BY id")).rows;
+  expect(afterAge.map(row => row.content)).toEqual(['newer']);
+  const afterAgeStats = await repository.getStorageStats();
+  expect(afterAgeStats.rowCount).toBe(1);
+  expect(afterAgeStats.liveBytes).toBe(Number(afterAge[0].storage_bytes));
 
   const before = await repository.getStorageStats();
   await db.query("UPDATE agent_transcript_messages SET ingested_at=now()-interval '8 days'");
@@ -245,7 +251,9 @@ it('prunes old and over-cap transcript rows oldest-first in bounded batches', as
   expect((await repository.getStorageStats()).liveBytes).toBe(0);
 });
 
-// risk: retention — recent rows survive an over-cap protected window, and each sweep repairs drifted counters.
+// Story: Jonathon keeps transcript live_bytes/live_rows correct after append, prune, and reconciliation
+// Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S1 / ACCEPTANCE-db-hot-paths.md
+// Catches: atomic counter updates or reconciliation reporting values that differ from the live rows
 it('preserves recent transcript rows over cap and reconciles the live-byte counter', async() => {
   const { db, repository } = await fixture();
   await repository.appendBatch({
