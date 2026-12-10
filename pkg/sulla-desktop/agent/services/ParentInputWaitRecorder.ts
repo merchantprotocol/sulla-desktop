@@ -22,12 +22,17 @@ export interface ParentInputWaitLogger {
   log(line: string): void;
 }
 
+export interface ParentInputWaitAcknowledger {
+  acknowledge(waits: readonly ParentInputWaitRecord[], metadata?: Record<string, any>): Promise<void>;
+}
+
 export class ParentInputWaitRecorder {
   constructor(
     private readonly perf: ParentInputWaitLogger = Logging.perf,
     private readonly clock: () => number = Date.now,
     private readonly consumedInputs: ConsumedInputRegistry = new ConsumedInputRegistry(),
     private readonly acknowledgementRetrier: InputAcknowledgementRetrier = new InputAcknowledgementRetrier(perf),
+    private readonly parentInputAcknowledger?: ParentInputWaitAcknowledger,
   ) {}
 
   deferred(input: Omit<ParentInputWaitRecord, 'deferredAtMs'> & { deferredAtMs?: number }): ParentInputWaitRecord {
@@ -57,8 +62,7 @@ export class ParentInputWaitRecorder {
     const dwell = Math.max(0, consumed - deferredAt);
     const queueWait = Math.max(0, deferredAt - queuedAt);
     const totalWait = Math.max(0, consumed - queuedAt);
-    const event = boundary === 'followup' ? 'fallback-consumed' : 'consumed';
-    this.perf.log(`[ParentInputWait] event=${ event } kind=${ record.kind } threadId=${ this.id(record.threadId) } inputId=${ this.id(record.inputId) } queuedAtMs=${ queuedAt } deferredAtMs=${ deferredAt } consumedAtMs=${ consumed } queueWaitMs=${ queueWait } dwellMs=${ dwell } totalWaitMs=${ totalWait } boundary=${ boundary }${ record.runId ? ` runId=${ this.id(record.runId) }` : '' }`);
+    this.perf.log(`[ParentInputWait] event=delivered kind=${ record.kind } threadId=${ this.id(record.threadId) } inputId=${ this.id(record.inputId) } queuedAtMs=${ queuedAt } deferredAtMs=${ deferredAt } consumedAtMs=${ consumed } queueWaitMs=${ queueWait } dwellMs=${ dwell } totalWaitMs=${ totalWait } boundary=${ boundary } consumed=true${ record.runId ? ` runId=${ this.id(record.runId) }` : '' }`);
     return dwell;
   }
 
@@ -83,6 +87,11 @@ export class ParentInputWaitRecorder {
     });
     if (acknowledged) await this.consumedInputs.recordAcknowledged(inputIds).catch(() => undefined);
     return acknowledged;
+  }
+
+  acknowledgeParentInputWaits(waits: readonly ParentInputWaitRecord[], metadata?: Record<string, any>): Promise<void> {
+    if (!this.parentInputAcknowledger) throw new Error('No parent-input acknowledger is configured.');
+    return this.parentInputAcknowledger.acknowledge(waits, metadata);
   }
 
   private timestamp(value: number): number {

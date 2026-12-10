@@ -5,11 +5,13 @@
 import * as crypto from 'crypto';
 import { Repository } from '@sulla/foundation';
 import type { PostgresConnection } from '@sulla/foundation/postgres';
+import Logging from '@pkg/utils/logging';
 
 import { AgentJobMessage as AgentJobMessageModel } from '../Models/AgentJobMessage';
 import type { AgentJobTaskTarget, AgentJobMessage, AgentJobMessageKind, AgentJobCheckin, AgentJobCheckinReceipt, AgentJobTaskTelemetry } from '../../database/models/AgentJobMessagingModel';
 import { ConsumedInputRegistry } from '../../services/ConsumedInputRegistry';
 import { InputAcknowledgementRetrier } from '../../services/InputAcknowledgementRetrier';
+import { InputAcknowledgementDiagnostics } from '../../services/InputAcknowledgementDiagnostics';
 import { PostgresConsumedInputStore } from './PostgresConsumedInputStore';
 
 export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel> {
@@ -26,6 +28,7 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     connection: PostgresConnection,
     consumedInputRegistry?: ConsumedInputRegistry,
     acknowledgementRetrier?: InputAcknowledgementRetrier,
+    private readonly acknowledgementDiagnostics = new InputAcknowledgementDiagnostics(Logging.perf),
   ) {
     super(connection);
     this.consumedInputRegistry = consumedInputRegistry ?? new ConsumedInputRegistry(new PostgresConsumedInputStore(connection));
@@ -134,12 +137,14 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
     if (ids.length === 0) return;
     this.consumedInputRegistry.recordConsumed(ids);
     await this.consumedInputRegistry.persistConsumed(ids);
-    await this.connection.run(
+    const rows = await this.connection.select<{ id: string }>(
       `UPDATE agent_job_messages
           SET delivered_at = now(), delivery_thread_id = $2
-        WHERE id = ANY($1::text[]) AND delivered_at IS NULL`,
+        WHERE id = ANY($1::text[]) AND delivered_at IS NULL
+        RETURNING id`,
       [ids as unknown as string, threadId],
     );
+    this.acknowledgementDiagnostics.reportUnmatched(ids, (rows ?? []).map(row => row.id), 'orchestrator');
     await this.consumedInputRegistry.recordAcknowledged(ids).catch(() => undefined);
     this.telemetryChanged();
     for (const listener of this.deliveryListeners) {
