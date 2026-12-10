@@ -73,7 +73,11 @@ function mountChat() {
   return () => provides[ChatControllerKey as symbol] as ChatController;
 }
 
-const saves = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:save').map(([, id, state]) => ({ id: String(id), state: state as ThreadState }));
+const saves = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:save').map(([, id, payload]) => {
+  const delta = payload as { state: ThreadState; messages: ThreadState['thread']['messages'] };
+  return { id: String(id), state: { ...delta.state, thread: { ...delta.state.thread, messages: delta.messages } } as ThreadState };
+});
+const settleSave = () => new Promise(resolve => setTimeout(resolve, 25));
 const loads = () => vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:load').length;
 const ids = (controller: ChatController) => controller.messages.value.map(message => String(message.id));
 
@@ -112,6 +116,7 @@ describe('a restored tab whose browser-cache copy was evicted', () => {
 
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     expect(new Set(saves().map(save => save.id))).toEqual(new Set([full.thread.id]));
     expect(localStorage.getItem(`chat:tab:${ TAB }`)).toBe(full.thread.id);
   });
@@ -129,6 +134,7 @@ describe('a restored tab whose browser-cache copy was evicted', () => {
 
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     expect(ids(controller())).toEqual(['m0', 'm1', 'm2', 'm3', 'm4', 'live-new']);
     expect(controller().thread.value.title).toBe('T&B Staging Test');
     const last = saves().at(-1)!;
@@ -146,6 +152,7 @@ describe('a restored tab whose browser-cache copy was evicted', () => {
     liveArrival(controller(), 'live-new');
     release('chat-messages:load', { success: true, data: null });
     await flushPromises();
+    await settleSave();
     expect(String(controller().thread.value.id)).toBe(full.thread.id);
     expect(localStorage.getItem(`chat:tab:${ TAB }`)).toBe(full.thread.id);
     expect(saves().length).toBeGreaterThan(0);
@@ -198,6 +205,7 @@ describe('nothing made while a restore read is pending is lost', () => {
     expect(saves()).toHaveLength(0);
     release('chat-messages:load', { success: true, data: null });
     await flushPromises();
+    await settleSave();
     const last = saves().at(-1);
     expect(last?.id).toBe(full.thread.id);
     expect(last?.state.thread.backendThreadId).toBe('bt-held');
@@ -217,6 +225,7 @@ describe('nothing made while a restore read is pending is lost', () => {
 
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     const old = saves().filter(save => save.id === full.thread.id).at(-1);
     expect(old?.state.thread.messages.map(message => String(message.id))).toEqual(['m0', 'm1', 'm2', 'live-new']);
     expect(old?.state.thread.title).toBe('T&B Staging Test');
@@ -238,6 +247,7 @@ describe('nothing made while a restore read is pending is lost', () => {
     window.dispatchEvent(new CustomEvent('chat:new-chat'));
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     const old = saves().filter(save => save.id === full.thread.id).at(-1);
     expect(old?.state.thread.title).toBe('Renamed live');
     expect(old?.state.thread.messages.map(message => String(message.id))).toEqual(['m0', 'm1']);
@@ -302,6 +312,7 @@ describe('nothing made while a restore read is pending is lost', () => {
     controller().queue.value = [{ ...full.queue[0], id: 'q-live', sendId: 's2', text: 'live send' } as any];
     release('chat-messages:load', { success: true, data: full });
     await flushPromises();
+    await settleSave();
     expect(controller().queue.value.map(item => String(item.id))).toEqual(['q-stored', 'q-live']);
     expect(controller().staged.value.map(item => String(item.id))).toEqual(['a-stored', 'a-live']);
   });
