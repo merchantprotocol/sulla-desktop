@@ -17,7 +17,7 @@ import paths from '@pkg/utils/paths';
 
 import { SpeakerCaptureIntegrity } from '../services/SpeakerCaptureIntegrity';
 import { RecorderChunkQueue } from '../services/RecorderChunkQueue';
-import { RecordingEncoderPolicy, type RecordingEncoderSelection } from '../services/RecordingEncoderPolicy';
+import { RecordingEncoderPolicy, type RecordingContainer, type RecordingEncoderSelection } from '../services/RecordingEncoderPolicy';
 import type { QualityPreset } from './useMediaSources';
 
 const { randomUUID } = require('crypto');
@@ -38,6 +38,7 @@ interface StreamEntry {
   finalized: boolean;
   mimeType?: string;
   videoBitsPerSecond?: number;
+  container?: RecordingContainer;
 }
 
 interface ExternalStreamEntry {
@@ -57,10 +58,11 @@ const STREAM_FILENAMES: Record<StreamEntry['type'], string> = {
 };
 
 /** Keep historic primary filenames and give every additional video source its own file. */
-export function recordingFilename(type: StreamEntry['type'], id: string): string {
-  if ((type !== 'screen' || id === 'screen') && (type !== 'camera' || id === 'cam')) return STREAM_FILENAMES[type];
-  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
-  return `${ type }-${ safeId || 'extra' }.webm`;
+export function recordingFilename(type: StreamEntry['type'], id: string, container: RecordingContainer = 'webm'): string {
+  const base = (type !== 'screen' || id === 'screen') && (type !== 'camera' || id === 'cam')
+    ? STREAM_FILENAMES[type]
+    : `${ type }-${ id.replace(/[^a-zA-Z0-9_-]/g, '_') || 'extra' }.webm`;
+  return container === 'webm' ? base : base.replace(/\.webm$/, `.${ container }`);
 }
 
 export interface RecorderManifestStream {
@@ -68,10 +70,10 @@ export interface RecorderManifestStream {
   mimeType?: string; videoBitsPerSecond?: number;
 }
 
-export function toRecorderManifestStream(entry: Pick<StreamEntry, 'id' | 'type' | 'filename' | 'startOffset' | 'bytesWritten' | 'mimeType' | 'videoBitsPerSecond'>): RecorderManifestStream {
+export function toRecorderManifestStream(entry: Pick<StreamEntry, 'id' | 'type' | 'filename' | 'startOffset' | 'bytesWritten' | 'mimeType' | 'videoBitsPerSecond' | 'container'>): RecorderManifestStream {
   const manifestStream: RecorderManifestStream = {
     id: entry.id, type: entry.type, filename: entry.filename,
-    format: 'webm', startOffset: Math.round(entry.startOffset), bytes: entry.bytesWritten,
+    format: entry.container ?? 'webm', startOffset: Math.round(entry.startOffset), bytes: entry.bytesWritten,
   };
   if (entry.mimeType && entry.videoBitsPerSecond !== undefined) {
     manifestStream.mimeType = entry.mimeType;
@@ -178,8 +180,27 @@ export function useRecorder(
       const encoding = videoTrack
         ? encoderPolicy.select(videoTrack, src.type === 'screen' ? 'screen' : 'camera', src.quality ?? 'auto', src.stream.getAudioTracks().length > 0)
         : undefined;
-      const mimeType = encoding?.mimeType ?? pickAudioMimeType();
-      const filename = recordingFilename(src.type, src.id);
+      let mimeType = encoding?.mimeType ?? pickAudioMimeType();
+      let container: RecordingContainer = encoding?.container ?? 'webm';
+
+      let recorder: MediaRecorder | undefined;
+      // Try the selected encoder, then the next supported one for this frame size if the constructor rejects it.
+      for (let attempt = 0; attempt < 5 && !recorder; attempt++) {
+        try {
+          const recorderOpts: MediaRecorderOptions = { mimeType };
+          if (encoding) recorderOpts.videoBitsPerSecond = encoding.videoBitsPerSecond;
+          recorder = new MediaRecorder(src.stream, recorderOpts);
+        } catch (e: any) {
+          const next = encoding ? encoderPolicy.fallbackAfter(mimeType, encoding.width, encoding.height, src.stream.getAudioTracks().length > 0) : undefined;
+          console.error(`[useRecorder] Failed to create MediaRecorder for ${ src.type } with ${ mimeType }:`, e.message);
+          if (!next) break;
+          mimeType = next.mimeType;
+          container = next.container;
+        }
+      }
+      if (!recorder) continue;
+
+      const filename = recordingFilename(src.type, src.id, container);
       const filePath = path.join(sessionDir, filename);
 
       let ws: any;
@@ -189,40 +210,29 @@ export function useRecorder(
         console.error(`[useRecorder] Failed to create write stream for ${ filename }:`, e.message);
         continue;
       }
+      const activeRecorder: MediaRecorder = recorder;
 
       ws.on('error', (e: any) => {
         console.error(`[useRecorder] Write stream error for ${ filename }:`, e.message);
         error.value = `Disk write error: ${ e.message }`;
       });
 
-      let recorder: MediaRecorder;
-      try {
-        const recorderOpts: MediaRecorderOptions = { mimeType };
-        if (encoding) {
-          recorderOpts.videoBitsPerSecond = encoding.videoBitsPerSecond;
-        }
-        recorder = new MediaRecorder(src.stream, recorderOpts);
-      } catch (e: any) {
-        console.error(`[useRecorder] Failed to create MediaRecorder for ${ src.type }:`, e.message);
-        ws.end();
-        continue;
-      }
-
       const entry: StreamEntry = {
         id:           src.id,
         type:         src.type,
         filename,
         stream:       src.stream,
-        recorder,
+        recorder:     activeRecorder,
         writeStream:  ws,
         startOffset:  0,
         bytesWritten: 0,
         chunkQueue: new RecorderChunkQueue(),
         finalized: false,
-        ...(encoding ? { mimeType: encoding.mimeType, videoBitsPerSecond: encoding.videoBitsPerSecond } : {}),
+        container,
+        ...(encoding ? { mimeType, videoBitsPerSecond: encoding.videoBitsPerSecond } : {}),
       };
 
-      recorder.ondataavailable = (e: BlobEvent) => {
+      activeRecorder.ondataavailable = (e: BlobEvent) => {
         if (e.data.size > 0) {
           entry.chunkQueue.enqueue(async() => {
             const buffer = Buffer.from(await e.data.arrayBuffer());
@@ -240,12 +250,12 @@ export function useRecorder(
         }
       };
 
-      recorder.onerror = (e: any) => {
+      activeRecorder.onerror = (e: any) => {
         console.error(`[useRecorder] MediaRecorder error for ${ src.type }:`, e.error?.message || e);
         error.value = `Recording error on ${ src.type }: ${ e.error?.message || 'unknown' }`;
       };
 
-      prepared.push({ entry, recorder, ws, encoding });
+      prepared.push({ entry, recorder: activeRecorder, ws, encoding });
     }
 
     // Phase 2: Start all recorders in one tight loop — same JS tick, zero offset
@@ -257,7 +267,7 @@ export function useRecorder(
         entry.startOffset = performance.now() - sessionStartTime;
         entries.push(entry);
         if (encoding) {
-          console.info(`[useRecorder] Video track ${ entry.id }: ${ encoding.width }x${ encoding.height }@${ Number(encoding.frameRate.toFixed(2)) }fps, ${ encoding.mimeType }, ${ encoding.videoBitsPerSecond } bps`);
+          console.info(`[useRecorder] Video track ${ entry.id }: ${ encoding.width }x${ encoding.height }@${ Number(encoding.frameRate.toFixed(2)) }fps, ${ entry.mimeType }, ${ encoding.videoBitsPerSecond } bps`);
         }
       } catch (e: any) {
         console.error(`[useRecorder] MediaRecorder.start() failed for ${ entry.type }:`, e.message);
