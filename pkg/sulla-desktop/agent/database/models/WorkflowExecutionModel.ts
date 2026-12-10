@@ -5,6 +5,8 @@
 
 import { BaseModel } from '../BaseModel';
 import { postgresClient } from '../PostgresClient';
+import { WorkflowAdmissionRepository } from '../repositories/WorkflowAdmissionRepository';
+import { InProcessWorkflowAdmission } from '../../services/InProcessWorkflowAdmission';
 import { randomUUID } from 'node:crypto';
 import type { PoolClient } from 'pg';
 
@@ -13,7 +15,8 @@ interface WorkflowExecutionAttributes {
   workflow_id:      string;
   workflow_name:    string;
   workflow_slug:    string;
-  status:           'running' | 'suspended' | 'completed' | 'failed';
+  status:           'queued' | 'running' | 'suspended' | 'completed' | 'failed';
+  parent_execution_id: string | null;
   auto_restart:     boolean;
   trigger_input:    string | null;
   scope_task_id:    string | null;
@@ -45,6 +48,7 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
     'workflow_name',
     'workflow_slug',
     'status',
+    'parent_execution_id',
     'auto_restart',
     'trigger_input',
     'scope_task_id',
@@ -76,12 +80,13 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
     triggerInput?:    string;
     scopeTaskId?:     string;
     scopeGeneration?: number;
+    parentExecutionId?: string;
   }, client: PoolClient = postgresClient as unknown as PoolClient): Promise<void> {
     await client.query(
       `INSERT INTO workflow_executions
          (execution_id, workflow_id, workflow_name, workflow_slug, status, auto_restart, trigger_input,
-          scope_task_id, scope_generation, started_at, updated_at)
-       VALUES ($1, $2, $3, $4, 'running', $5, $6, $7, $8, NOW(), NOW())
+          scope_task_id, scope_generation, parent_execution_id, started_at, updated_at)
+       VALUES ($1, $2, $3, $4, 'running', $5, $6, $7, $8, $9, NOW(), NOW())
        ON CONFLICT (execution_id) DO UPDATE
          SET workflow_id = EXCLUDED.workflow_id,
              workflow_name = EXCLUDED.workflow_name,
@@ -90,6 +95,7 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
              trigger_input = EXCLUDED.trigger_input,
              scope_task_id = EXCLUDED.scope_task_id,
              scope_generation = EXCLUDED.scope_generation,
+             parent_execution_id = EXCLUDED.parent_execution_id,
              started_at = NOW(), completed_at = NULL, error = NULL, updated_at = NOW()`,
       [
         params.executionId,
@@ -100,6 +106,7 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
         params.triggerInput ?? null,
         params.scopeTaskId ?? null,
         params.scopeGeneration ?? null,
+        params.parentExecutionId ?? null,
       ],
     );
   }
@@ -114,28 +121,54 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
    */
   static async admit(
     params: Parameters<typeof WorkflowExecutionModel.markRunning>[0],
-    options: { maxConcurrentRuns: number; supersedesExecutionId?: string },
+    options: {
+      maxConcurrentRuns: number;
+      supersedesExecutionId?: string;
+      signal?: AbortSignal;
+      existingRunResume?: boolean;
+    },
   ): Promise<void> {
     const maxConcurrentRuns = Math.max(1, Math.floor(options.maxConcurrentRuns));
-    await postgresClient.transaction(async(client) => {
-      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`workflow-admission:${ params.workflowId }`]);
+    const repository = new WorkflowAdmissionRepository();
+    const admission = new InProcessWorkflowAdmission();
+    const requestedAt = admission.now();
+    await admission.waitForSlot(() => postgresClient.transaction(async(client) => {
+      // Keep the cross-process lock order identical to manager.startRun: workflow, then machine.
+      await repository.lockWorkflow(client, params.workflowId);
+      const active = await repository.activeExecutionIds(
+        client, params.workflowId, maxConcurrentRuns, options.supersedesExecutionId,
+      );
+      if (active.length >= maxConcurrentRuns) {
+        throw new Error(`Workflow has reached its ${ maxConcurrentRuns } concurrent run limit; active executions: ${ active.join(', ') }.`);
+      }
+
+      if (!params.parentExecutionId) {
+        await repository.lockMachine(client);
+        const cap = await repository.readMachineCap(client);
+        if (cap !== null && !options.existingRunResume) {
+          const reusesRunningSlot = options.supersedesExecutionId
+            ? await repository.isRunningTopLevelDesktop(client, options.supersedesExecutionId)
+            : false;
+          if (!reusesRunningSlot) {
+            const running = await repository.countRunningTopLevelDesktop(client);
+            const olderQueuedRun = await repository.hasOlderQueuedTopLevelDesktop(client, requestedAt);
+            if (running >= cap || olderQueuedRun) return false;
+          }
+        }
+      }
+
       if (options.supersedesExecutionId) {
         await WorkflowExecutionModel.supersede(options.supersedesExecutionId, params.executionId, client);
       }
-      const active = await client.query<{ execution_id: string }>(`SELECT execution_id FROM workflow_executions
-        WHERE workflow_id = $1 AND status IN ('running', 'suspended')
-        ORDER BY started_at ASC LIMIT $2`, [params.workflowId, maxConcurrentRuns]);
-      if (active.rows.length >= maxConcurrentRuns) {
-        throw new Error(`Workflow has reached its ${ maxConcurrentRuns } concurrent run limit; active executions: ${ active.rows.map(row => row.execution_id).join(', ') }.`);
-      }
       await WorkflowExecutionModel.markRunning(params, client);
-    });
+      return true;
+    }), options.signal);
   }
 
   /** Backward-compatible name for callers and tests written for singleton admission. */
   static async admitSingleton(
     params: Parameters<typeof WorkflowExecutionModel.markRunning>[0],
-    options: { supersedesExecutionId?: string } = {},
+    options: { supersedesExecutionId?: string; signal?: AbortSignal; existingRunResume?: boolean } = {},
   ): Promise<void> {
     return WorkflowExecutionModel.admit({ ...params, autoRestart: false }, { ...options, maxConcurrentRuns: 1 });
   }
@@ -143,7 +176,7 @@ export class WorkflowExecutionModel extends BaseModel<WorkflowExecutionAttribute
   static async countActiveByWorkflow(workflowId: string): Promise<number> {
     const row = await postgresClient.queryOne<{ count: string }>(
       `SELECT COUNT(*)::text AS count FROM workflow_executions
-       WHERE workflow_id = $1 AND status IN ('running', 'suspended')`,
+       WHERE workflow_id = $1 AND status IN ('running', 'suspended', 'queued')`,
       [workflowId],
     );
     return Number(row?.count ?? 0);

@@ -387,7 +387,9 @@ export class PlaybookController<TState = any> {
     this.workflowLeases.delete(executionId);
   }
 
-  private async admitNestedWorkflow(definition: WorkflowPlaybookState['definition'], payload: unknown): Promise<WorkflowPlaybookState> {
+  private async admitNestedWorkflow(
+    definition: WorkflowPlaybookState['definition'], payload: unknown, parentExecutionId: string,
+  ): Promise<WorkflowPlaybookState> {
     const playbook = createPlaybookState(definition, payload);
     const maxConcurrentRuns = workflowConcurrencyLimit(definition);
     const { WorkflowExecutionModel } = await import('../database/models/WorkflowExecutionModel');
@@ -398,6 +400,7 @@ export class PlaybookController<TState = any> {
       workflowSlug: (definition as any).slug ?? definition.id,
       autoRestart: maxConcurrentRuns > 1 && (definition as any).auto_restart !== false,
       triggerInput: typeof payload === 'string' ? payload : JSON.stringify(payload ?? null),
+      parentExecutionId,
     }, { maxConcurrentRuns });
     return playbook;
   }
@@ -2032,7 +2035,7 @@ export class PlaybookController<TState = any> {
             if (!subDefinition) {
               throw new Error(`Sub-workflow not found: ${ step.workflowId }`);
             }
-            admittedChild = await this.admitNestedWorkflow(subDefinition, step.payload);
+            admittedChild = await this.admitNestedWorkflow(subDefinition, step.payload, currentPlaybook.executionId);
 
             if (step.agentId) {
               console.log(`[PlaybookController] Delegating sub-workflow "${ subWfLabel }" to agent "${ step.agentId }"`);
@@ -2132,7 +2135,7 @@ export class PlaybookController<TState = any> {
             if (!targetDefinition) {
               throw new Error(`Transfer target workflow not found: ${ step.targetWorkflowId }`);
             }
-            admittedTarget = await this.admitNestedWorkflow(targetDefinition, step.payload);
+            admittedTarget = await this.admitNestedWorkflow(targetDefinition, step.payload, currentPlaybook.executionId);
 
             this.emitPlaybookEvent(state, 'node_completed', { nodeId: step.nodeId, nodeLabel: transferLabel, output: { transferred: step.targetWorkflowId } });
             await this.saveCheckpoint(step.updatedPlaybook, step.nodeId, transferLabel, 'transfer', { transferred: step.targetWorkflowId });

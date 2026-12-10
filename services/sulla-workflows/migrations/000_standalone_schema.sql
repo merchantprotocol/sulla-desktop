@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS workflow_executions (
   workflow_id TEXT NOT NULL,
   workflow_name TEXT,
   workflow_slug TEXT,
-  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','suspended','completed','failed')),
+  status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('queued','running','suspended','completed','failed')),
   auto_restart BOOLEAN NOT NULL DEFAULT TRUE,
   trigger_input TEXT,
   scope_task_id TEXT,
