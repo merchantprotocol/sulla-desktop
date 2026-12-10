@@ -11,6 +11,7 @@ export interface ChatRunLoopGuardMetadata {
   emptyRunMessageCount?: number;
   emptyRunInputKey?: string;
   lastEmptyRunAtMs?: number;
+  emptyRunBackoffDispatches?: number;
   consecutiveAgentRounds: number;
   stopped: boolean;
   stopReason?: string;
@@ -57,6 +58,7 @@ export class ChatRunLoopGuard {
   static readonly METADATA_KEY = 'chatRunLoopGuard';
   static readonly RETRY_BACKOFF_MS = 30_000;
   static readonly MAX_EMPTY_RETRIES = 2;
+  static readonly MAX_EMPTY_BACKOFF_DISPATCHES = ChatRunLoopGuard.MAX_EMPTY_RETRIES;
   static readonly MAX_EMPTY_RUNS = ChatRunLoopGuard.MAX_EMPTY_RETRIES + 1;
   static readonly AGENT_ROUND_CAP = 20;
   static readonly MAX_CACHED_THREADS = 512;
@@ -154,18 +156,31 @@ export class ChatRunLoopGuard {
     // Old metadata only remembered message count, which can collapse distinct
     // peer inputs that happen to share a transcript length. Drop that legacy
     // count-based backoff state on its first read after this upgrade.
-    if (turnInput.source === 'agent_heartbeat' || (state.consecutiveEmptyRuns > 0 && state.emptyRunInputKey !== inputKey)) {
+    if (turnInput.source === 'agent_heartbeat' || (state.consecutiveEmptyRuns > 0
+        && (state.emptyRunInputKey !== inputKey || state.emptyRunMessageCount !== messageCount))) {
       state.consecutiveEmptyRuns = 0;
       delete state.emptyRunMessageCount;
       delete state.emptyRunInputKey;
       delete state.lastEmptyRunAtMs;
+      delete state.emptyRunBackoffDispatches;
     }
 
-    const retryingSameEmptyInput = state.consecutiveEmptyRuns > 0 && state.emptyRunInputKey === inputKey;
+    const retryingSameEmptyInput = state.consecutiveEmptyRuns > 0
+      && state.emptyRunInputKey === inputKey
+      && state.emptyRunMessageCount === messageCount;
     if (!input.humanInput && retryingSameEmptyInput) {
+      // Keep the same-input suppression sticky after repeated backoff polls;
+      // otherwise the original completion timestamp expires and every replay starts.
+      if ((state.emptyRunBackoffDispatches ?? 0) >= ChatRunLoopGuard.MAX_EMPTY_BACKOFF_DISPATCHES) {
+        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=unchanged-input messages=${ messageCount }`);
+        this.persist(input.threadId, input.metadata, state);
+        return { shouldStart: false, reason: 'unchanged-input', alreadyAnswered: true };
+      }
+
       const elapsed = this.now() - (state.lastEmptyRunAtMs ?? 0);
       if (elapsed < ChatRunLoopGuard.RETRY_BACKOFF_MS) {
         this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=retry-backoff messages=${ messageCount }`);
+        state.emptyRunBackoffDispatches = (state.emptyRunBackoffDispatches ?? 0) + 1;
         this.dispositionLedger.record(input.metadata, turnInput, messageCount, false, this.now());
         this.persist(input.threadId, input.metadata, state);
         return { shouldStart: false, reason: 'retry-backoff', alreadyAnswered: true };
@@ -189,6 +204,7 @@ export class ChatRunLoopGuard {
     }
 
     if (!input.agentOriginated) state.consecutiveAgentRounds = 0;
+    if (retryingSameEmptyInput) state.emptyRunBackoffDispatches = 0;
     state.activeRunId = input.runId;
     this.persist(input.threadId, input.metadata, state);
     return {
@@ -232,11 +248,13 @@ export class ChatRunLoopGuard {
         state.emptyRunMessageCount = messageCount;
         state.emptyRunInputKey = inputKey;
         state.lastEmptyRunAtMs = this.now();
+        state.emptyRunBackoffDispatches = 0;
       } else {
         state.consecutiveEmptyRuns = 0;
         delete state.emptyRunMessageCount;
         delete state.emptyRunInputKey;
         delete state.lastEmptyRunAtMs;
+        delete state.emptyRunBackoffDispatches;
       }
 
       // agentOriginated is set only for actual peer inbox/A2A exchanges. A
@@ -276,6 +294,7 @@ export class ChatRunLoopGuard {
     delete state.emptyRunMessageCount;
     delete state.emptyRunInputKey;
     delete state.lastEmptyRunAtMs;
+    delete state.emptyRunBackoffDispatches;
     state.consecutiveAgentRounds = 0;
     state.stopped = false;
     delete state.stopReason;
