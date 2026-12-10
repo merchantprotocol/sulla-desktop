@@ -11,6 +11,7 @@ import { BookmarksIpcController } from '../bookmarksIpc';
 import { TabsIpcController } from '../browserTabs/tabsIpc';
 import { ChatArtifactsIpcController } from '../chatArtifactsIpc';
 import { ChatHeartbeatIpcController } from '../chatHeartbeatIpc';
+import { ChatWindowHistoryRecorder } from '../ChatWindowHistoryRecorder';
 import { ChatMessagesIpcController } from '../chatMessagesIpc';
 import { ConversationToolPayloadStore } from '../conversationToolPayloadStore';
 import { cloudRequest } from '../cloud/cloudFetch';
@@ -47,6 +48,7 @@ import { configureChatArtifactBookmarkSync, configureChatArtifactFilesRegistrati
 import { chatHeartbeatProvider } from '@pkg/agent/app/Providers/ChatHeartbeatServiceProvider';
 import { getIntegrationService } from '@pkg/agent/services/IntegrationService';
 import { IpcMessageBus } from '@pkg/agent/services/IpcMessageBus';
+import { BackendMessageProjector } from '@pkg/shared/BackendMessageProjector';
 import { getAgentThreadTokenUsageSummary, getUsageSummary } from '@pkg/agent/usage/providerUsage';
 import { getArtifactBookmarkSync } from '@pkg/main/bookmarks/artifactBookmarkSync';
 import { bookmarkService } from '@pkg/main/bookmarks/bookmarkService';
@@ -83,6 +85,7 @@ export class MainIpcControllersProvider {
   readonly conversationMessages: ConversationMessagesIpcController;
   readonly chatArtifacts:        ChatArtifactsIpcController;
   readonly chatHeartbeat:        ChatHeartbeatIpcController;
+  readonly chatWindowHistory:    ChatWindowHistoryRecorder;
   readonly usage:                UsageIpcController;
   readonly sullaBundle:          SullaBundleIpcController;
   readonly sullaPatch:           SullaPatchIpcController;
@@ -100,10 +103,16 @@ export class MainIpcControllersProvider {
       for (const win of BrowserWindow.getAllWindows()) win.webContents.send(channel, payload);
     };
 
+    this.chatWindowHistory = new ChatWindowHistoryRecorder(ConversationThreadStore, new BackendMessageProjector(), {
+      debug: (message, details) => log.log(message, details),
+      warn:  (message, details) => log.warn(message, details),
+    });
+    chatHeartbeatProvider.scheduler().setBeatRecorder(beat => this.chatWindowHistory.recordHeartbeat(beat));
     this.messageBus = new MessageBusIpcController(raw, {
       bus:            () => IpcMessageBus.getInstance(),
       allWebContents: () => webContents.getAllWebContents(),
       send:           (wc, channel, ...args) => safeSend(wc, channel, ...args),
+      recordOutbound: (channel, message) => this.chatWindowHistory.recordOutbound(channel, message),
       log:            (message, ...rest) => log.log(message, ...rest),
     });
     this.extensionUi = new ExtensionUiIpcController(raw, {

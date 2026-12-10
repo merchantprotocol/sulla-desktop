@@ -697,7 +697,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     const expiresAt = typeof ta?.expiresAt === 'number' && Number.isFinite(ta.expiresAt) ? ta.expiresAt : undefined;
 
     ctx.messages.push({
-      id:        `${ Number.isFinite(data?.timestamp) ? data.timestamp : Date.now() }_ws_tool_approval_${ approvalId }`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'tool_approval'),
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -745,7 +745,7 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
       message.toolQuestion?.questionId === questionId)) return;
 
     ctx.messages.push({
-      id:        `${ Date.now() }_ws_tool_question_${ questionId }`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'tool_question'),
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -791,7 +791,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (!exchange || !['to_agent', 'from_agent'].includes(exchange.direction)) return;
 
     ctx.messages.push({
-      id:        `${ Date.now() }_ws_sub_agent_exchange_${ exchange.jobId || exchange.taskIndex || '' }`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'sub_agent_exchange'),
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -822,7 +823,8 @@ function handleChatMessage(ctx: DispatchContext, agentId: string, msgThreadId: s
     if (!fp || typeof fp.path !== 'string' || !Array.isArray(fp.hunks)) return;
 
     ctx.messages.push({
-      id:        `${ Date.now() }_ws_file_patch`,
+      id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'file_patch'),
+      ...creationTime,
       channelId: agentId,
       threadId:  msgThreadId,
       role:      'assistant',
@@ -1370,7 +1372,7 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
     if (toolRunId) {
       const existingId = ctx.toolRunIdToMessageId.get(toolRunId);
       if (existingId && ctx.messages.some(message => message.id === existingId && message.threadId === msgThreadId)) return;
-      const messageId = `${ Date.now() }_tool_${ toolRunId }`;
+      const messageId = `tool_${ encodeURIComponent(toolRunId) }`;
       const rawDescription = (argsRecord as Record<string, unknown>).description;
       const description = typeof rawDescription === 'string' ? rawDescription : undefined;
       const display = formatToolCard(toolName, argsRecord);
@@ -1381,6 +1383,7 @@ function handleProgress(ctx: DispatchContext, agentId: string, msgThreadId: stri
         role:      'assistant',
         kind:      'tool',
         content:   '',
+        createdAt: Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
         toolCard:  {
           toolRunId,
           toolName,
@@ -1433,7 +1436,8 @@ function handleChatImage(ctx: DispatchContext, agentId: string, msgThreadId: str
     : 'assistant';
 
   ctx.messages.push({
-    id:        `${ Date.now() }_ws_chat_image`,
+    id:        chatEventMessageId(ctx, agentId, msgThreadId, msg, 'chat_image'),
+    createdAt: Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
     channelId: agentId,
     threadId:  msgThreadId,
     role,
@@ -1645,7 +1649,8 @@ function handleWorkflowExecutionEvent(ctx: DispatchContext, agentId: string, msg
       existing.subAgentActivity.latestThinking = thinkingContent;
     } else {
       ctx.messages.push({
-        id:               `${ Date.now() }_sub_agent_${ nodeId }`,
+        id:               chatEventMessageId(ctx, agentId, msgThreadId, msg, 'sub_agent_activity'),
+        createdAt:        Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now(),
         channelId:        agentId,
         threadId:         msgThreadId,
         role:             'assistant',

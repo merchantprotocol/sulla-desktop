@@ -218,6 +218,19 @@ const RESOLVE_SQL = `
   LIMIT 1
 `;
 
+const NORMALIZE_MESSAGE_POSITIONS_SQL = `
+  WITH ordered AS (
+    SELECT id, (ROW_NUMBER() OVER (ORDER BY created_at, position, seq) - 1)::integer AS next_position
+    FROM conversation_messages
+    WHERE conversation_id = $1 AND deleted_at IS NULL
+  )
+  UPDATE conversation_messages target
+  SET position = ordered.next_position
+  FROM ordered
+  WHERE target.conversation_id = $1 AND target.id = ordered.id
+    AND target.position IS DISTINCT FROM ordered.next_position
+`;
+
 const threadStateSaveTails = new Map<string, Promise<string>>();
 
 function canonicalJson(value: unknown): string {
@@ -265,6 +278,19 @@ async function lockThread(db: Queryable, key: string): Promise<void> {
 
 export async function resolveHeaderId(db: Queryable, idOrThreadId: string): Promise<string | null> {
   const r = await db.query(RESOLVE_SQL, [idOrThreadId]);
+  return r.rows[0]?.id ?? null;
+}
+
+/** A live chat header explicitly linked to this backend thread; never creates placeholders. */
+export async function resolveLinkedHeaderId(db: Queryable, threadId: string): Promise<string | null> {
+  if (!threadId) return null;
+  const r = await db.query(`
+    SELECT id FROM conversation_history
+    WHERE type = 'chat' AND deleted_at IS NULL AND thread_id = $1
+      AND source IS DISTINCT FROM 'thread-placeholder'
+    ORDER BY last_active_at DESC NULLS LAST
+    LIMIT 1
+  `, [threadId]);
   return r.rows[0]?.id ?? null;
 }
 
@@ -581,7 +607,91 @@ export async function saveThreadStateWith(db: Queryable, threadId: string, state
         title = CASE WHEN source = 'thread-placeholder' THEN COALESCE($3, title) ELSE title END
     WHERE id = $1
   `, [headerId, JSON.stringify(stored), typeof stored.thread.title === 'string' ? stored.thread.title : null]);
+  await db.query(NORMALIZE_MESSAGE_POSITIONS_SQL, [headerId]);
   await refreshHeader(db, headerId);
+  return headerId;
+}
+
+/** Append or update UI messages without touching thread settings or creating a header. */
+export async function appendThreadMessagesWith(
+  db: Queryable,
+  threadId: string,
+  messages: readonly any[],
+): Promise<string | null> {
+  if (!threadId || messages.length === 0) return null;
+  await lockThread(db, threadId);
+  const headerId = await resolveLinkedHeaderId(db, threadId);
+  if (!headerId) return null;
+  if (headerId !== threadId) await lockThread(db, headerId);
+
+  const rows = threadStateToRows(threadId, { thread: { id: threadId, messages: [...messages] } });
+  await db.query(NORMALIZE_MESSAGE_POSITIONS_SQL, [headerId]);
+  let changed = false;
+  for (const row of rows) {
+    const existing = await db.query(`
+      SELECT id, position FROM conversation_messages
+      WHERE conversation_id = $1
+        AND (id = $2 OR ($3::text IS NOT NULL AND producer_id = $3))
+      ORDER BY CASE
+        WHEN $3::text IS NOT NULL AND producer_id = $3 THEN 0
+        WHEN id = $2 THEN 1
+        ELSE 2
+      END, position
+      LIMIT 1
+    `, [headerId, row.id, row.producer_id]);
+    const prior = existing.rows[0];
+    if (prior) {
+      const update = await db.query(`
+        UPDATE conversation_messages SET
+          producer_id = COALESCE(producer_id, $3),
+          role = $4, content = $5, tool_calls = $6::jsonb, tool_call_id = $7,
+          tool_name = $8, tool_result = $9::jsonb, model = $10, status = $11,
+          kind = $12, turn_id = $13, meta = $14::jsonb, payload = $15::jsonb,
+          deleted_at = NULL, updated_at = now()
+        WHERE conversation_id = $1 AND id = $2
+          AND (producer_id IS DISTINCT FROM $3 OR role IS DISTINCT FROM $4 OR content IS DISTINCT FROM $5
+            OR tool_calls IS DISTINCT FROM $6::jsonb OR tool_call_id IS DISTINCT FROM $7
+            OR tool_name IS DISTINCT FROM $8 OR tool_result IS DISTINCT FROM $9::jsonb
+            OR model IS DISTINCT FROM $10 OR status IS DISTINCT FROM $11 OR kind IS DISTINCT FROM $12
+            OR turn_id IS DISTINCT FROM $13 OR meta IS DISTINCT FROM $14::jsonb OR payload IS DISTINCT FROM $15::jsonb
+            OR deleted_at IS NOT NULL)
+      `, [headerId, prior.id, row.producer_id, row.role, row.content, row.tool_calls === null ? null : JSON.stringify(row.tool_calls),
+        row.tool_call_id, row.tool_name, row.tool_result === null ? null : JSON.stringify(row.tool_result), row.model,
+        row.status, row.kind, row.turn_id, JSON.stringify(row.meta), JSON.stringify(row.payload)]);
+      changed ||= (update.rowCount ?? 0) > 0;
+      continue;
+    }
+
+    const createdAt = row.created_ms === null ? new Date() : new Date(row.created_ms);
+    const positionResult = await db.query(`
+      SELECT COUNT(*)::int AS position
+      FROM conversation_messages
+      WHERE conversation_id = $1 AND deleted_at IS NULL AND created_at <= $2
+    `, [headerId, createdAt]);
+    const position = Number(positionResult.rows[0]?.position ?? 0);
+    await db.query(`
+      UPDATE conversation_messages SET position = position + 1, updated_at = now()
+      WHERE conversation_id = $1 AND deleted_at IS NULL AND position >= $2
+    `, [headerId, position]);
+    await db.query(`
+      INSERT INTO conversation_messages (
+        id, conversation_id, producer_id, role, content, tool_calls, tool_call_id, tool_name, tool_result,
+        model, status, kind, turn_id, position, meta, payload, created_at, updated_at
+      ) VALUES (
+        $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9::jsonb, $10, $11, $12, $13, $14,
+        $15::jsonb, $16::jsonb, $17, now()
+      )
+    `, [row.id, headerId, row.producer_id, row.role, row.content,
+      row.tool_calls === null ? null : JSON.stringify(row.tool_calls), row.tool_call_id, row.tool_name,
+      row.tool_result === null ? null : JSON.stringify(row.tool_result), row.model, row.status, row.kind,
+      row.turn_id, position, JSON.stringify(row.meta), JSON.stringify(row.payload), createdAt]);
+    changed = true;
+  }
+
+  if (changed) {
+    await db.query(NORMALIZE_MESSAGE_POSITIONS_SQL, [headerId]);
+    await refreshHeader(db, headerId);
+  }
   return headerId;
 }
 
@@ -774,6 +884,10 @@ export class ConversationThreadStore {
 
   static loadThreadState(idOrThreadId: string): Promise<ChatThreadState | null> {
     return postgresClient.transaction(client => loadThreadStateWith(client, idOrThreadId));
+  }
+
+  static appendMessages(threadId: string, messages: readonly any[]): Promise<string | null> {
+    return postgresClient.transaction(client => appendThreadMessagesWith(client, threadId, messages));
   }
 
   static loadReportMessagesForThread(threadId: string, conversationId: string): Promise<SavedOutcomeReport[]> {
