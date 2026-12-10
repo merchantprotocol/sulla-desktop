@@ -83,7 +83,7 @@ describe('vault health from bridge failures', () => {
     fc.assert(fc.property(
       fc.array(fc.record({
         pod: fc.constantFrom(...pods),
-        action: fc.constantFrom('locked', 'unreachable', 'success'),
+        action: fc.constantFrom('locked' as const, 'unreachable' as const, 'success' as const),
       }), { maxLength: 120 }),
       events => {
         const health = new VaultHealthMonitor();
