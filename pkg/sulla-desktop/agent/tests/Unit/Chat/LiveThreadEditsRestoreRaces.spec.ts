@@ -42,6 +42,9 @@ function setup(load: () => Promise<ThreadState | null>) {
       return state ? { state, page: { hasMore: state.partialHistory === true, cursor: null } } : null;
     }),
     saveDelta: (delta: any, acknowledge: () => void) => { saves.push({ ...delta.cacheState, thread: { ...delta.cacheState.thread, messages: [...delta.messages] } }); acknowledge() },
+    load: vi.fn(() => null),
+    list: vi.fn(() => []),
+    remove: vi.fn(),
   };
   const holder = new RestoringThreadPersister(store);
   const chat = new ChatController({ threadId: ID, persister: holder });

@@ -33,12 +33,12 @@ it('keeps every row across first-page trim, live appends, and loading all older 
   for (let n = 121; n <= 140; n++) controller.appendMessage(row(n));
   invoke.mockImplementation(async(channel: string, request: any) => {
     expect(channel).toBe('chat-messages:load-before');
-    expect(request.threadId).toBe('paged-append-trim');
-    if (request.cursor === 'before-21') return { success: true, data: Array.from({ length: 20 }, (_, i) => row(i + 1)), hasMore: false, cursor: null };
-    throw new Error(`unexpected cursor ${ request.cursor }`);
+    expect(request).toMatchObject({ threadId: 'paged-append-trim', beforeMessageId: 'm-71', limit: 100 });
+    expect(request.cursor).toBeUndefined();
+    return { success: true, data: Array.from({ length: 70 }, (_, i) => row(i + 1)), hasMore: false, cursor: null };
   });
 
-  while (controller.hasMoreOlder) await controller.loadOlder(100);
+  await controller.loadOlder(100);
 
   const ids = controller.messages.value.map(message => String(message.id));
   expect(ids).toHaveLength(140);
