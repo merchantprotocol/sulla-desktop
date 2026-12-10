@@ -69,7 +69,7 @@ type ProducerAwareBackendMessage = BackendMessage & {
 };
 
 export class PersonaAdapter {
-  private readonly backendMessageProjector = new BackendMessageProjector();
+  private projectorInstance?: BackendMessageProjector;
   private readonly voiceAgentRouting = new VoiceAgentRouting();
   private readonly voiceTranscriptTagger = new VoiceTranscriptTagger();
   private readonly optimisticSendFeedback: OptimisticSendFeedback;
@@ -1051,9 +1051,16 @@ export class PersonaAdapter {
   }
 
   // ─── Mapping ───────────────────────────────────────────────────────
+  /** Created on first use so prototype-built adapters (no constructor run) still project. */
+  private get backendMessageProjector(): BackendMessageProjector {
+    this.projectorInstance ??= new BackendMessageProjector();
+
+    return this.projectorInstance;
+  }
+
   private mapBackendMessage(b: BackendMessage): Message | null {
     const projected = this.backendMessageProjector.project(b, {
-      graphRunning: this.ci.graphRunning.value,
+      graphRunning: this.ci?.graphRunning?.value ?? false,
       stableCreatedAt: (backendId, createdAt) => this.stableCreatedAt(backendId, createdAt),
       userText: (text, identity) => this.voiceTranscriptTagger.userText(text, identity),
       approvalDecision: approvalId => this.approvalDecision(approvalId),
