@@ -26,6 +26,9 @@ describe('VM storage retention safety', () => {
   it('only plans old unpinned and unused managed image generations', () => {
     const policy = new ManagedImageGenerationPolicy({ repositoryOf: () => 'merchant/sulla' });
     const plan = policy.plan({
+      complete: true,
+      observedAt: '2026-12-10T04:00:00Z',
+      usedBytes: 40,
       images: [
         image('current', '2026-12-10T04:00:00Z', 'merchant/sulla:current'),
         image('previous', '2026-12-10T03:00:00Z', 'merchant/sulla:previous'),
