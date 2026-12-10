@@ -335,10 +335,14 @@ jobs:
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
           SULLA_AGENT_TEST_LANE: direct
           SULLA_VITEST_REPORT: ${{ runner.temp }}/use-case-diagnostics-${{ matrix.shard }}.json
+          SULLA_AGENT_TEST_SHARD_LOG: ${{ runner.temp }}/agent-test-shard-${{ matrix.shard }}.log
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test -n "$SULLA_AGENT_TEST_PLAN"
-          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT"
+          set +e
+          yarn test:pr --shard=${{ matrix.shard }}/4 --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs --reporter=json --outputFile="$SULLA_VITEST_REPORT" 2>&1 | tee "$SULLA_AGENT_TEST_SHARD_LOG"
+          status=${PIPESTATUS[0]}
+          exit "$status"
       - name: Full diagnostics for failing Use Case specs
         if: always()
         env:
@@ -451,6 +455,7 @@ jobs:
         env:
           PRUNER_DIAGNOSTIC_REPORT: ${{ runner.temp }}/agent-container-pruner-focused.json
           PRUNER_DIAGNOSTIC_LOG: ${{ runner.temp }}/agent-container-pruner-focused.log
+          PRUNER_ORIGINAL_SHARD_LOG: ${{ runner.temp }}/agent-test-shard-2.log
         run: |
           set +e
           yarn vitest run --config vitest.agent.config.mts pkg/sulla-desktop/agent/tests/Unit/Services/AgentContainerPruner.spec.ts --reporter=default --reporter=json --outputFile="$PRUNER_DIAGNOSTIC_REPORT" >"$PRUNER_DIAGNOSTIC_LOG" 2>&1
@@ -460,10 +465,12 @@ jobs:
 
           const reportPath = process.env.PRUNER_DIAGNOSTIC_REPORT;
           const logPath = process.env.PRUNER_DIAGNOSTIC_LOG;
+          const originalShardLogPath = process.env.PRUNER_ORIGINAL_SHARD_LOG;
           const exitCode = Number(process.env.PRUNER_DIAGNOSTIC_EXIT_CODE);
           const escapeCommand = value => value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
           const escapeHtml = value => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
           const log = logPath && existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
+          const originalShardLog = originalShardLogPath && existsSync(originalShardLogPath) ? readFileSync(originalShardLogPath, 'utf8') : '(original shard log was not captured)';
           let report;
           if (reportPath && existsSync(reportPath)) {
             try { report = JSON.parse(readFileSync(reportPath, 'utf8')); } catch {}
@@ -484,12 +491,14 @@ jobs:
             : exitCode === 0
               ? 'Focused AgentContainerPruner spec rerun passed; the shard failure was not reproduced in isolation.'
               : log.trim() || `Focused AgentContainerPruner spec exited ${exitCode} without a readable Vitest report.`;
-          const firstLine = body.split(/\r?\n/).find(line => line.trim())?.trim() ?? `focused Vitest exit ${exitCode}`;
-          const title = `AgentContainerPruner ${exitCode === 0 ? 'rerun passed' : 'focused failure'}: ${firstLine.slice(0, 120)}`;
-          process.stdout.write(`::${exitCode === 0 ? 'notice' : 'error'} title=${escapeCommand(title)}::${escapeCommand(body)}\n`);
+          const outputLines = originalShardLog.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+          const failureLine = outputLines.find(line => /(?:error|failed|exception|unhandled|uncaught|exited\s+[1-9])/i.test(line));
+          const title = `AgentContainerPruner shard failure: ${(failureLine ?? body.split(/\r?\n/).find(line => line.trim()) ?? `focused Vitest exit ${exitCode}`).slice(0, 120)}`;
+          const fullDiagnostic = `${body}\n\nOriginal shard output (last 12,000 characters):\n${originalShardLog.slice(-12_000)}`;
+          process.stdout.write(`::error title=${escapeCommand(title)}::${escapeCommand(fullDiagnostic)}\n`);
           if (process.env.GITHUB_STEP_SUMMARY) {
             appendFileSync(process.env.GITHUB_STEP_SUMMARY,
-              `## AgentContainerPruner focused Vitest diagnostic\n\nExit code: ${exitCode}\n\n<pre>${escapeHtml(body)}</pre>\n`);
+              `## AgentContainerPruner focused Vitest diagnostic\n\nExit code: ${exitCode}\n\n<pre>${escapeHtml(body)}</pre>\n\n## Original shard output\n\n<pre>${escapeHtml(originalShardLog.slice(-12_000))}</pre>\n`);
           }
           NODE
 
