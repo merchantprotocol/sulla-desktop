@@ -394,14 +394,20 @@ interface UpsertedMessageRow {
  * Exact "became live in this conversation" counter for one delta write. Rows
  * already live here are updates; inserts (xmax = 0), revived rows and rows
  * moved in from another conversation are new to this header's count.
+ *
+ * A live payload-NULL row here may or may not already be in message_count
+ * (legacy writers recounted, raw repairs did not), so repairing one makes the
+ * delta unknowable and the header is recounted exactly instead.
  */
 class ConversationMessageLiveness {
   newlyLive = 0;
   readonly movedFrom = new Set<string>();
+  /** True when a live payload-NULL row here was repaired, so only an exact recount is safe. */
+  requiresExactCount = false;
 
   private constructor(
     private readonly headerId: string,
-    private readonly before: ReadonlyMap<string, { conversation_id: string; live: boolean }>,
+    private readonly before: ReadonlyMap<string, { conversation_id: string; live: boolean; repair: boolean }>,
   ) {}
 
   static async capture(db: Queryable, headerId: string, rows: readonly { id: string; producer_id: string | null }[]): Promise<ConversationMessageLiveness> {
@@ -409,9 +415,9 @@ class ConversationMessageLiveness {
     const producerIds = [...new Set(rows.flatMap(row => row.producer_id ? [row.producer_id] : []))];
     if (!ids.length && !producerIds.length) return new ConversationMessageLiveness(headerId, new Map());
     const prior = await db.query(`
-      SELECT id, conversation_id, (deleted_at IS NULL) AS live FROM conversation_messages
+      SELECT id, conversation_id, (deleted_at IS NULL) AS live, (payload IS NULL) AS repair FROM conversation_messages
       WHERE id = ANY($1::text[]) OR (conversation_id = $2 AND producer_id = ANY($3::text[]))
-    `, [ids, headerId, producerIds]) as { rows: Array<{ id: string; conversation_id: string; live: boolean }> };
+    `, [ids, headerId, producerIds]) as { rows: Array<{ id: string; conversation_id: string; live: boolean; repair: boolean }> };
     return new ConversationMessageLiveness(headerId, new Map((prior?.rows ?? []).map(row => [String(row.id), row])));
   }
 
@@ -419,6 +425,7 @@ class ConversationMessageLiveness {
     for (const row of rows ?? []) {
       if (row.inserted === true) { this.newlyLive++; continue; }
       const before = this.before.get(String(row.id));
+      if (before?.conversation_id === this.headerId && before.live && before.repair === true) this.requiresExactCount = true;
       if (!before || (before.conversation_id === this.headerId && before.live)) continue;
       this.newlyLive++;
       if (before.conversation_id !== this.headerId && before.live) this.movedFrom.add(before.conversation_id);
@@ -920,6 +927,7 @@ export class ConversationThreadDeltaWriter {
       WHERE id = $1
     `, [headerId, JSON.stringify(stored), typeof stored.thread.title === 'string' ? stored.thread.title : null]);
     await new ConversationThreadDeltaHeaderRefresher(db).refresh(headerId, liveness.newlyLive, deletedCount, newestAt);
+    if (liveness.requiresExactCount) await refreshHeader(db, headerId);
     // A row moved here by ON CONFLICT (id) left its old conversation's count stale.
     for (const sourceId of liveness.movedFrom) await refreshHeader(db, sourceId);
     return headerId;

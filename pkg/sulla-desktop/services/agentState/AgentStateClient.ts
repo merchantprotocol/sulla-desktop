@@ -55,15 +55,19 @@ export class AgentStateClient {
    */
   static readonly wakeSlackMs = 75_000;
   private readonly wakeGap: WakeGapDetector;
+  private readonly wakeWindowMs: number;
+  /** When this renderer last detected a wake itself (timer gap); null if never. */
+  private localWakeAt: number | null = null;
 
   constructor(
     private readonly transport: AgentStateTransport,
     private readonly host: AgentStateWindow,
     private readonly intervalMs = 60_000,
-    clock: WakeClock = Date,
+    private readonly clock: WakeClock = Date,
     wakeSlackMs = AgentStateClient.wakeSlackMs,
   ) {
-    this.wakeGap = new WakeGapDetector(clock, intervalMs + wakeSlackMs);
+    this.wakeWindowMs = intervalMs + wakeSlackMs;
+    this.wakeGap = new WakeGapDetector(clock, this.wakeWindowMs);
   }
 
   async start(): Promise<void> {
@@ -146,13 +150,24 @@ export class AgentStateClient {
    */
   private wokeUp(): boolean {
     if (!this.wakeGap.observe()) return false;
+    this.localWakeAt = this.clock.now();
     void this.resyncAfterResume();
     return true;
   }
 
+  /** True when this renderer already started (or finished) a resync for the current wake. */
+  private wakeAlreadyHandled(): boolean {
+    if (this.resumeInFlight) return true;
+    if (this.localWakeAt === null) return false;
+
+    return this.clock.now() - this.localWakeAt <= this.wakeWindowMs;
+  }
+
   private readonly onResumed = (): void => {
-    // The IPC handles this wake; keep the overdue tick from starting a second baseline.
+    // Keep a later overdue tick from starting a second baseline for this wake.
     this.wakeGap.reset();
+    // A local timer-gap wake already published this wake's baseline; the IPC is a duplicate.
+    if (this.wakeAlreadyHandled()) return;
     void this.resyncAfterResume();
   };
 
