@@ -19,6 +19,9 @@
       />
     </div>
     <slot name="sources" />
+    <!-- Holds the space the reply's action row (TurnActions) takes once streaming ends,
+         so finishing a reply doesn't grow the turn or push the transcript. -->
+    <div class="streaming-actions-space" aria-hidden="true" />
     <div class="writing-status">
       <span aria-hidden="true" />Writing…
     </div>
@@ -46,4 +49,6 @@ const timeLabel = computed(() => {
   display: none;
 }
 .streaming-paragraph-break { height: 1em; }
+/* Same footprint as a single-line .tact-sulla row: 6px top margin + 28px buttons. */
+.streaming-actions-space { flex: none; height: 28px; margin-top: 6px; }
 </style>
