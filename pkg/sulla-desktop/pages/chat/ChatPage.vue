@@ -515,6 +515,7 @@ const agentStateClient = inject(AGENT_STATE_CLIENT_KEY);
 if (!agentStateClient) throw new Error('AgentStateClient is not provided');
 const threadAgentActivity = useThreadAgentActivity({
   snapshot: agentStateClient.snapshot,
+  baseline: agentStateClient.baseline,
   threadId: subAgentParentThreadId,
   decisions: chatDecisionStore.decisions,
   // The primary agent's own tool calls and steps come from this chat's transcript.
