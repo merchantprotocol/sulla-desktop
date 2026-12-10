@@ -21,7 +21,16 @@ export class AgentCompletionServiceProvider {
       new CompletionFormatter(COMPLETION_RESULT_LIMIT),
     );
     this.recovery = new AgentCompletionRecoveryService(new PendingCompletionRegistrySource(), this.inbox);
+  }
+
+  registerIdleDispatcher(dispatcher: Parameters<AgentCompletionInboxService['registerIdleDispatcher']>[0]): void {
+    this.inbox.registerIdleDispatcher(dispatcher);
     this.recovery.start();
+  }
+
+  recover(): Promise<void> {
+    this.recovery.start();
+    return this.recovery.recover();
   }
 
   dispose(): void {
