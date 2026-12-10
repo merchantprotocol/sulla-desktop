@@ -183,7 +183,8 @@ export class PendingDecisionRepository {
       ORDER BY (NOT COALESCE(hidden,FALSE)) DESC,
         COALESCE(id=$1 OR thread_id=$1,FALSE) DESC,
         (source IS DISTINCT FROM 'thread-placeholder') DESC,
-        last_active_at DESC NULLS LAST
+        last_active_at DESC NULLS LAST,
+        id DESC
       LIMIT 1`, [conversationId, options.allowHiddenPlaceholder === true]);
     return rows[0] ?? null;
   }

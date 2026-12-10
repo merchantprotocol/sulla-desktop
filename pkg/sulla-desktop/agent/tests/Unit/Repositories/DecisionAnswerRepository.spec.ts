@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PGlite } from '@electric-sql/pglite';
 
 import { DecisionAnswerRepository } from '../../../repositories/DecisionAnswerRepository';
+import { loadThreadStateWith, saveThreadStateWith, type Queryable } from '../../../database/models/ConversationThreadStore';
 import type { DecisionRecord } from '@pkg/shared/decisions';
 
 class DecisionAnswerDatabase {
@@ -19,8 +20,9 @@ class DecisionAnswerDatabase {
     this.database = new PGlite();
     await this.database.exec(`
       CREATE TABLE conversation_history (
-        id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, agent_id TEXT, hidden BOOLEAN DEFAULT FALSE,
-        source TEXT, deleted_at TIMESTAMPTZ, last_active_at TIMESTAMPTZ DEFAULT now(),
+        id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, title TEXT, status TEXT DEFAULT 'active',
+        agent_id TEXT, pinned BOOLEAN DEFAULT FALSE, hidden BOOLEAN DEFAULT FALSE,
+        source TEXT, deleted_at TIMESTAMPTZ, created_at TIMESTAMPTZ DEFAULT now(), last_active_at TIMESTAMPTZ DEFAULT now(),
         message_count INTEGER DEFAULT 0, last_message_preview TEXT, thread_state JSONB
       );
       CREATE TABLE human_decisions (id TEXT PRIMARY KEY, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT now());
@@ -30,8 +32,11 @@ class DecisionAnswerDatabase {
         receiver_agent_id TEXT, delivered_at TIMESTAMPTZ, lease_owner TEXT, lease_expires_at TIMESTAMPTZ
       );
       CREATE TABLE conversation_messages (
-        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
-        kind TEXT NOT NULL, position INTEGER NOT NULL, payload JSONB, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq BIGINT GENERATED ALWAYS AS IDENTITY,
+        producer_id TEXT, role TEXT NOT NULL, content TEXT NOT NULL, tool_calls JSONB, tool_call_id TEXT,
+        tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, meta JSONB,
+        kind TEXT NOT NULL, turn_id TEXT, position INTEGER NOT NULL, payload JSONB,
+        created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, deleted_at TIMESTAMPTZ
       );
     `);
     this.repository = new DecisionAnswerRepository({
@@ -84,6 +89,15 @@ class DecisionAnswerDatabase {
       'SELECT id, message_count, last_message_preview FROM conversation_history WHERE id=$1', [id],
     );
     return result.rows[0];
+  }
+
+  queryable(): Queryable {
+    return {
+      query: async(sql: string, params?: unknown[]) => {
+        const result = await this.database!.query(sql, params ?? []);
+        return { rows: result.rows, rowCount: result.affectedRows ?? null };
+      },
+    };
   }
 
   async close(): Promise<void> {
@@ -191,7 +205,7 @@ describe('DecisionAnswerRepository', () => {
       receiver_thread_id: 'thread_backend_1', receiver_agent_id: 'sulla-desktop', body: 'Option A',
     })]);
     expect(await database.transcriptRows()).toEqual([{
-      id: 'thread_backend_1:user_decision-answer:desktop-top-level-q1',
+      id: 't_ui_1:user_decision-answer:desktop-top-level-q1',
       conversation_id: 'tab-1', role: 'user', content: 'Option A',
     }]);
     expect(await database.conversationSummary('tab-1')).toMatchObject({ id: 'tab-1', message_count: 1, last_message_preview: 'Option A' });
@@ -293,5 +307,74 @@ describe('DecisionAnswerRepository', () => {
     expect(await database.transcriptRows()).toEqual([]);
     expect(await database.conversationSummary('tab-deleted')).toMatchObject({ message_count: 0 });
     expect(await database.conversationSummary('tab-hidden')).toMatchObject({ message_count: 0 });
+  });
+
+  it('does not duplicate the transcript answer row across loadThreadStateWith and saveThreadStateWith on a top-level Desktop chat', async() => {
+    // risk: data accuracy — transcript row id must use the tab UI thread prefix so subsequent renderer saves upsert instead of duplicating the answer.
+    await database.insertConversation({
+      id: 'tab-1', type: 'chat', threadId: 't_ui_1', hidden: false, agentId: 'sulla-desktop',
+      threadState: { thread: { id: 't_ui_1', title: 'Top-level chat', backendThreadId: 'thread_backend_1', messages: [] } },
+    });
+    await database.insertConversation({
+      id: 'thread_backend_1', type: 'graph', threadId: 'thread_backend_1', hidden: false, agentId: 'sulla-desktop',
+    });
+    const record: DecisionRecord = {
+      id: 'desktop-roundtrip-q5', conversationId: 'thread_backend_1', channel: 'sulla-desktop', title: 'Confirm plan?',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Proceed?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      payload: { answerRoute: 'inbox' },
+    };
+    await database.insert(record);
+
+    await database.answer({ ...record, answeredBy: { kind: 'human' } }, [{ question: 'Proceed?', selected: ['Yes'] }], 'Yes, proceed');
+
+    const db = database.queryable();
+    const firstLoad = await loadThreadStateWith(db, 't_ui_1');
+    expect(firstLoad).not.toBeNull();
+    expect(firstLoad!.thread.messages).toHaveLength(1);
+    expect(firstLoad!.thread.messages[0]).toMatchObject({ id: 'user_decision-answer:desktop-roundtrip-q5', text: 'Yes, proceed' });
+
+    await saveThreadStateWith(db, 't_ui_1', firstLoad!);
+
+    const secondLoad = await loadThreadStateWith(db, 't_ui_1');
+    expect(secondLoad!.thread.messages).toHaveLength(1);
+    expect(await database.transcriptRows()).toEqual([{
+      id: 't_ui_1:user_decision-answer:desktop-roundtrip-q5',
+      conversation_id: 'tab-1', role: 'user', content: 'Yes, proceed',
+    }]);
+  });
+
+  it('falls back from thread_id to thread_state ui thread id and then record.conversationId for transcript row id', async() => {
+    // risk: backwards compatibility — rows with NULL thread_id must still produce the renderer UI thread prefix when present, or fall back to record.conversationId.
+    await database.insertConversation({
+      id: 'tab-ui-state-only', type: 'chat', threadId: null, hidden: false, agentId: 'sulla-desktop',
+      threadState: { thread: { id: 't_ui_state_only', backendThreadId: 'thread_backend_6' } },
+    });
+    const recordWithUiState: DecisionRecord = {
+      id: 'desktop-prefix-q6', conversationId: 'thread_backend_6', channel: 'sulla-desktop', title: 'Prefix UI?',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Prefix?', options: [{ label: 'A' }] }],
+      payload: { answerRoute: 'inbox' },
+    };
+    await database.insert(recordWithUiState);
+    await database.answer({ ...recordWithUiState, answeredBy: { kind: 'human' } }, [{ question: 'Prefix?', selected: ['A'] }], 'Answer A');
+
+    await database.insertConversation({
+      id: 'thread_backend_7', type: 'chat', threadId: null, hidden: false, agentId: 'sulla-desktop',
+      threadState: null,
+    });
+    const recordFallback: DecisionRecord = {
+      id: 'desktop-prefix-q7', conversationId: 'thread_backend_7', channel: 'sulla-desktop', title: 'Prefix fallback?',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Prefix?', options: [{ label: 'B' }] }],
+      payload: { answerRoute: 'inbox' },
+    };
+    await database.insert(recordFallback);
+    await database.answer({ ...recordFallback, answeredBy: { kind: 'human' } }, [{ question: 'Prefix?', selected: ['B'] }], 'Answer B');
+
+    expect(await database.transcriptRows()).toEqual([
+      { id: 't_ui_state_only:user_decision-answer:desktop-prefix-q6', conversation_id: 'tab-ui-state-only', role: 'user', content: 'Answer A' },
+      { id: 'thread_backend_7:user_decision-answer:desktop-prefix-q7', conversation_id: 'thread_backend_7', role: 'user', content: 'Answer B' },
+    ]);
   });
 });
