@@ -113,6 +113,12 @@ export async function sendJobMessage(input: {
     // provider-boundary acknowledgement path. An accepted injection remains
     // queued until the provider includes it in a model call.
     const { getBackendGraphWebSocketService } = await import('../../services/BackendGraphWebSocketService');
+    if (target.taskStatus === 'parked') {
+      // A real manager input supersedes the timed wait even when it is steered
+      // into an already-live graph instead of using the parked dispatch path.
+      const { agentWaitProvider } = await import('../../services/AgentWaitServices');
+      await agentWaitProvider.cancel(jobId, target.taskIndex);
+    }
     if (getBackendGraphWebSocketService().steerOrchestratorMessageIfBusy(job?.parentChannel ?? 'sulla-desktop', target.threadId, message, meta)) {
       continue;
     }
@@ -128,10 +134,6 @@ export async function sendJobMessage(input: {
     }
 
     if (target.taskStatus === 'parked') {
-      // A manager message wins the durable wait race. CAS cancellation makes
-      // the later timer a no-op before the existing parked-wake path runs.
-      const { agentWaitProvider } = await import('../../services/AgentWaitServices');
-      await agentWaitProvider.cancel(jobId, target.taskIndex);
       const { getBackendGraphWebSocketService } = await import('../../services/BackendGraphWebSocketService');
       // The ack is written by dispatchToAgent itself, only once the woken
       // turn actually consumed this message (graph.execute succeeded) — the
