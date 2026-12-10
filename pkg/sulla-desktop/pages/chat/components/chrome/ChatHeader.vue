@@ -66,7 +66,6 @@
       </button>
     </div>
     <button
-      v-if="drawerEnabled"
       class="ch-drawer-toggle"
       type="button"
       :aria-label="drawerOpen ? 'Close chat drawer' : 'Open chat drawer'"
@@ -86,7 +85,7 @@ import { useChatController } from '../../controller/useChatController';
 
 import type { ReportingLevel } from '../../models/ReportingLevel';
 
-withDefaults(defineProps<{ drawerEnabled?: boolean; drawerOpen?: boolean }>(), { drawerEnabled: false, drawerOpen: false });
+withDefaults(defineProps<{ drawerOpen?: boolean }>(), { drawerOpen: false });
 const emit = defineEmits<{ 'toggle-drawer': [] }>();
 const reportingLevel = defineModel<ReportingLevel>('reportingLevel', { default: 'info' });
 const controller = useChatController();
