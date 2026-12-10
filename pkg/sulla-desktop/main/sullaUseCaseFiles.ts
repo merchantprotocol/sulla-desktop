@@ -346,7 +346,7 @@ export class SullaUseCaseFiles {
         if (!parsed || parsed.slug !== slug) throw new Error(`skills/${ slug } has an invalid SKILL.md`);
         const c = parsed.content; const hash = hashSkillContent(c);
         await client.query(`INSERT INTO skill_definitions(id,slug,title,description,tags,triggers,body,frontmatter,frontmatter_text,files,version,source_kind,source_hash,content_hash,enabled,deleted_at,use_case_file_id,use_case_version_id)
-          VALUES('skill-'||gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'local',$11,$11,TRUE,NULL,$12,$13)
+          VALUES('skill-'||gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'user',$11,$11,TRUE,NULL,$12,$13)
           ON CONFLICT(slug) DO UPDATE SET title=EXCLUDED.title,description=EXCLUDED.description,tags=EXCLUDED.tags,triggers=EXCLUDED.triggers,body=EXCLUDED.body,frontmatter=EXCLUDED.frontmatter,frontmatter_text=EXCLUDED.frontmatter_text,files=EXCLUDED.files,version=EXCLUDED.version,content_hash=EXCLUDED.content_hash,enabled=TRUE,deleted_at=NULL,use_case_file_id=EXCLUDED.use_case_file_id,use_case_version_id=EXCLUDED.use_case_version_id,updated_at=NOW()`,
         [slug,c.title,c.description,c.tags,c.triggers,c.body,json(c.frontmatter),c.frontmatter_text,json(c.files),c.version,hash,anchor.id,versionId]);
       } else if (kind === 'routine') {
