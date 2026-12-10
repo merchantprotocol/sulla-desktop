@@ -21,7 +21,7 @@ class DecisionAnswerDatabase {
       CREATE TABLE conversation_history (
         id TEXT PRIMARY KEY, thread_id TEXT, type TEXT NOT NULL, agent_id TEXT, hidden BOOLEAN DEFAULT FALSE,
         source TEXT, deleted_at TIMESTAMPTZ, last_active_at TIMESTAMPTZ DEFAULT now(),
-        message_count INTEGER DEFAULT 0, last_message_preview TEXT
+        message_count INTEGER DEFAULT 0, last_message_preview TEXT, thread_state JSONB
       );
       CREATE TABLE human_decisions (id TEXT PRIMARY KEY, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ DEFAULT now());
       CREATE TABLE agent_inbox_messages (
@@ -57,9 +57,33 @@ class DecisionAnswerDatabase {
     return result.rows[0]?.record;
   }
 
-  async inboxRows(): Promise<Array<{ receiver_thread_id: string; body: string; ids: Record<string, unknown> }>> {
-    const result = await this.database!.query('SELECT receiver_thread_id, body, ids FROM agent_inbox_messages ORDER BY message_id');
-    return result.rows as Array<{ receiver_thread_id: string; body: string; ids: Record<string, unknown> }>;
+  async insertConversation(row: {
+    id: string; threadId?: string | null; type: string; agentId?: string | null; hidden?: boolean;
+    source?: string | null; deletedAt?: string | null; lastActiveAt?: string; threadState?: Record<string, unknown> | null;
+  }): Promise<void> {
+    await this.database!.query(
+      `INSERT INTO conversation_history (id, thread_id, type, agent_id, hidden, source, deleted_at, last_active_at, thread_state)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, COALESCE($8::timestamptz, now()), $9::jsonb)`,
+      [row.id, row.threadId ?? null, row.type, row.agentId ?? null, row.hidden ?? false, row.source ?? null,
+        row.deletedAt ?? null, row.lastActiveAt ?? null, row.threadState ? JSON.stringify(row.threadState) : null],
+    );
+  }
+
+  async inboxRows(): Promise<Array<{ receiver_thread_id: string; receiver_agent_id: string | null; body: string; ids: Record<string, unknown> }>> {
+    const result = await this.database!.query('SELECT receiver_thread_id, receiver_agent_id, body, ids FROM agent_inbox_messages ORDER BY message_id');
+    return result.rows as Array<{ receiver_thread_id: string; receiver_agent_id: string | null; body: string; ids: Record<string, unknown> }>;
+  }
+
+  async transcriptRows(): Promise<Array<{ id: string; conversation_id: string; role: string; content: string }>> {
+    const result = await this.database!.query('SELECT id, conversation_id, role, content FROM conversation_messages ORDER BY id');
+    return result.rows as Array<{ id: string; conversation_id: string; role: string; content: string }>;
+  }
+
+  async conversationSummary(id: string): Promise<{ id: string; message_count: number; last_message_preview: string | null } | undefined> {
+    const result = await this.database!.query<{ id: string; message_count: number; last_message_preview: string | null }>(
+      'SELECT id, message_count, last_message_preview FROM conversation_history WHERE id=$1', [id],
+    );
+    return result.rows[0];
   }
 
   async close(): Promise<void> {
@@ -140,5 +164,134 @@ describe('DecisionAnswerRepository', () => {
     expect(duplicate).toBeUndefined();
     expect(await database.savedRecord(record.id)).toMatchObject({ status: 'answered', answerDelivery: 'queued', answeredBy: rootAnswer });
     expect(await database.inboxRows()).toHaveLength(0);
+  });
+
+  it('writes transcript and receiver_agent_id for a top-level Desktop chat matched by thread_state backendThreadId', async() => {
+    // risk: user communication — real Desktop chat tabs store id=tabId, thread_id=uiThreadId, and backendThreadId inside thread_state while the graph row has type='graph'.
+    await database.insertConversation({
+      id: 'tab-1', type: 'chat', threadId: 't_ui_1', hidden: false, agentId: 'sulla-desktop',
+      threadState: { thread: { id: 't_ui_1', backendThreadId: 'thread_backend_1' } },
+    });
+    await database.insertConversation({
+      id: 'thread_backend_1', type: 'graph', threadId: 'thread_backend_1', hidden: false, agentId: 'sulla-desktop',
+    });
+    const record: DecisionRecord = {
+      id: 'desktop-top-level-q1', conversationId: 'thread_backend_1', channel: 'sulla-desktop', title: 'Which approach?',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Approach?', options: [{ label: 'Option A' }, { label: 'Option B' }] }],
+      payload: { answerRoute: 'inbox' },
+    };
+    await database.insert(record);
+
+    const saved = await database.answer({ ...record, answeredBy: { kind: 'human' } },
+      [{ question: 'Approach?', selected: ['Option A'] }], 'Option A');
+
+    expect(saved).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued' });
+    expect(await database.inboxRows()).toEqual([expect.objectContaining({
+      receiver_thread_id: 'thread_backend_1', receiver_agent_id: 'sulla-desktop', body: 'Option A',
+    })]);
+    expect(await database.transcriptRows()).toEqual([{
+      id: 'thread_backend_1:user_decision-answer:desktop-top-level-q1',
+      conversation_id: 'tab-1', role: 'user', content: 'Option A',
+    }]);
+    expect(await database.conversationSummary('tab-1')).toMatchObject({ id: 'tab-1', message_count: 1, last_message_preview: 'Option A' });
+    expect(await database.conversationSummary('thread_backend_1')).toMatchObject({ id: 'thread_backend_1', message_count: 0 });
+  });
+
+  it('recovers receiver_agent_id via visible backendThreadId rows and ignores hidden rows', async() => {
+    // risk: routing accuracy — when the selected tab lacks agent_id, receiver_origin must fall back to a visible backendThreadId tab and never a hidden row.
+    await database.insertConversation({
+      id: 'tab-empty', type: 'chat', threadId: 't_ui_2', hidden: false, agentId: null,
+      lastActiveAt: '2026-12-10T12:00:00Z',
+      threadState: { thread: { id: 't_ui_2', backendThreadId: 'thread_backend_2' } },
+    });
+    await database.insertConversation({
+      id: 'tab-with-agent', type: 'chat', threadId: 't_ui_3', hidden: false, agentId: 'custom-agent',
+      lastActiveAt: '2026-12-10T11:00:00Z',
+      threadState: { thread: { id: 't_ui_3', backendThreadId: 'thread_backend_2' } },
+    });
+    await database.insertConversation({
+      id: 'tab-hidden', type: 'chat', threadId: 't_ui_hidden', hidden: true, agentId: 'hidden-agent',
+      lastActiveAt: '2026-12-10T13:00:00Z',
+      threadState: { thread: { id: 't_ui_hidden', backendThreadId: 'thread_backend_2' } },
+    });
+    const record: DecisionRecord = {
+      id: 'desktop-fallback-q2', conversationId: 'thread_backend_2', channel: 'sulla-desktop', title: 'Fallback?',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Fallback?', options: [{ label: 'Yes' }] }],
+      payload: { answerRoute: 'inbox' },
+    };
+    await database.insert(record);
+
+    await database.answer({ ...record, answeredBy: { kind: 'human' } }, [{ question: 'Fallback?', selected: ['Yes'] }], 'Yes');
+
+    expect(await database.inboxRows()).toEqual([expect.objectContaining({
+      receiver_thread_id: 'thread_backend_2', receiver_agent_id: 'custom-agent',
+    })]);
+    expect(await database.transcriptRows()).toEqual([expect.objectContaining({
+      conversation_id: 'tab-empty', content: 'Yes',
+    })]);
+  });
+
+  it('prefers direct id/thread_id match over a newer backendThreadId match even when thread_id is null', async() => {
+    // risk: deterministic routing — SQL three-valued logic on NULL thread_id must not outrank a direct id/thread_id chat match.
+    await database.insertConversation({
+      id: 'tab-indirect', type: 'chat', threadId: null, hidden: false, agentId: 'indirect-agent',
+      lastActiveAt: '2026-12-10T13:00:00Z',
+      threadState: { thread: { backendThreadId: 'thread_backend_3' } },
+    });
+    await database.insertConversation({
+      id: 'tab-direct', type: 'chat', threadId: 'thread_backend_3', hidden: false, agentId: 'direct-agent',
+      lastActiveAt: '2026-12-10T11:00:00Z',
+    });
+    const record: DecisionRecord = {
+      id: 'desktop-direct-q3', conversationId: 'thread_backend_3', channel: 'sulla-desktop', title: 'Direct?',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Direct?', options: [{ label: 'Yes' }] }],
+      payload: { answerRoute: 'inbox' },
+    };
+    await database.insert(record);
+
+    await database.answer({ ...record, answeredBy: { kind: 'human' } }, [{ question: 'Direct?', selected: ['Yes'] }], 'Yes');
+
+    expect(await database.inboxRows()).toEqual([expect.objectContaining({
+      receiver_thread_id: 'thread_backend_3', receiver_agent_id: 'direct-agent',
+    })]);
+    expect(await database.transcriptRows()).toEqual([expect.objectContaining({
+      conversation_id: 'tab-direct', content: 'Yes',
+    })]);
+  });
+
+  it('does not match deleted or hidden chat rows by backendThreadId in eligible_origin or receiver_origin', async() => {
+    // risk: tenant/lifecycle isolation — deleted or hidden chats sharing a backendThreadId must never receive transcripts or become receiver_agent_id.
+    await database.insertConversation({
+      id: 'tab-deleted', type: 'chat', threadId: 't_ui_del', hidden: false, agentId: 'deleted-agent',
+      deletedAt: '2026-12-10T12:00:00Z',
+      threadState: { thread: { id: 't_ui_del', backendThreadId: 'thread_backend_4' } },
+    });
+    await database.insertConversation({
+      id: 'tab-hidden', type: 'chat', threadId: 't_ui_hid', hidden: true, agentId: 'hidden-agent',
+      threadState: { thread: { id: 't_ui_hid', backendThreadId: 'thread_backend_4' } },
+    });
+    await database.insertConversation({
+      id: 'thread_backend_4', type: 'graph', threadId: 'thread_backend_4', hidden: false, agentId: 'graph-agent',
+    });
+    const record: DecisionRecord = {
+      id: 'desktop-closed-q4', conversationId: 'thread_backend_4', channel: 'sulla-desktop', title: 'Closed?',
+      kind: 'question', status: 'pending', attention: 'active', createdAt: 1, expiresAt: Date.now() + 60_000,
+      questions: [{ question: 'Closed?', options: [{ label: 'Yes' }] }],
+      payload: { answerRoute: 'inbox' },
+    };
+    await database.insert(record);
+
+    const saved = await database.answer({ ...record, answeredBy: { kind: 'human' } }, [{ question: 'Closed?', selected: ['Yes'] }], 'Yes');
+
+    expect(saved).toMatchObject({ status: 'answered', answerDelivery: 'queued' });
+    expect(await database.inboxRows()).toEqual([expect.objectContaining({
+      receiver_thread_id: 'thread_backend_4', receiver_agent_id: null,
+    })]);
+    expect(await database.transcriptRows()).toEqual([]);
+    expect(await database.conversationSummary('tab-deleted')).toMatchObject({ message_count: 0 });
+    expect(await database.conversationSummary('tab-hidden')).toMatchObject({ message_count: 0 });
   });
 });

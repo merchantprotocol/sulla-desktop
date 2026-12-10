@@ -34,8 +34,12 @@ export class DecisionAnswerRepository {
     const rows = await this.client.query<{ record: DecisionRecord }>(`WITH eligible_origin AS MATERIALIZED (
       SELECT origin.id,origin.agent_id
       FROM conversation_history origin
-      WHERE origin.type='chat' AND (origin.id=$2 OR origin.thread_id=$2) AND origin.deleted_at IS NULL
-      ORDER BY (NOT COALESCE(origin.hidden,FALSE)) DESC,(origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
+      WHERE origin.type='chat'
+        AND (origin.id=$2 OR origin.thread_id=$2 OR (NOT COALESCE(origin.hidden,FALSE) AND origin.thread_state->'thread'->>'backendThreadId'=$2))
+        AND origin.deleted_at IS NULL
+      ORDER BY (NOT COALESCE(origin.hidden,FALSE)) DESC,
+        COALESCE(origin.id=$2 OR origin.thread_id=$2,FALSE) DESC,
+        (origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
         origin.last_active_at DESC NULLS LAST
       LIMIT 1
     ), chosen AS (
@@ -60,10 +64,12 @@ export class DecisionAnswerRepository {
         CASE WHEN $10::text='human' THEN COALESCE(
           NULLIF((SELECT agent_id FROM eligible_origin),''),
           (SELECT receiver_origin.agent_id FROM conversation_history receiver_origin
-            WHERE receiver_origin.type='chat' AND (receiver_origin.id=$2 OR receiver_origin.thread_id=$2)
+            WHERE receiver_origin.type='chat'
+              AND (receiver_origin.id=$2 OR receiver_origin.thread_id=$2 OR receiver_origin.thread_state->'thread'->>'backendThreadId'=$2)
               AND receiver_origin.deleted_at IS NULL AND NOT COALESCE(receiver_origin.hidden,FALSE)
               AND NULLIF(receiver_origin.agent_id,'') IS NOT NULL
-            ORDER BY (receiver_origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
+            ORDER BY COALESCE(receiver_origin.id=$2 OR receiver_origin.thread_id=$2,FALSE) DESC,
+              (receiver_origin.source IS DISTINCT FROM 'thread-placeholder') DESC,
               receiver_origin.last_active_at DESC NULLS LAST,receiver_origin.id DESC LIMIT 1))
           ELSE (SELECT agent_id FROM conversation_history WHERE (thread_id=$2 OR id=$2) AND deleted_at IS NULL AND NULLIF(agent_id,'') IS NOT NULL
             ORDER BY CASE WHEN thread_id=$2 THEN 0 ELSE 1 END,last_active_at DESC NULLS LAST,id DESC LIMIT 1) END,
