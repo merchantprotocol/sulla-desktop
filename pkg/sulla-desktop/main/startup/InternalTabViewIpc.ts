@@ -37,12 +37,14 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
     });
     Electron.ipcMain.on('internal-tab-view:chat-page-activity', (event: Electron.IpcMainEvent, tabId: string, input: unknown) => {
       if (!input || typeof input !== 'object') return;
-      const activity = input as { pageMounted?: unknown; turnActive?: unknown; microphoneActive?: unknown };
+      const activity = input as { pageMounted?: unknown; turnActive?: unknown; microphoneActive?: unknown; draftDirty?: unknown };
       if (typeof activity.pageMounted !== 'boolean' || typeof activity.turnActive !== 'boolean' || typeof activity.microphoneActive !== 'boolean') return;
       manager.notifyChatPageActivity(event.sender, tabId, {
-        pageMounted: activity.pageMounted,
-        turnActive: activity.turnActive,
+        pageMounted:      activity.pageMounted,
+        turnActive:       activity.turnActive,
         microphoneActive: activity.microphoneActive,
+        // A renderer that cannot say whether it holds a draft is treated as holding one.
+        draftDirty:       activity.draftDirty !== false,
       });
     });
     // One-way renderer updates need ipcMain.on; the proxy registrar only guarantees handle().

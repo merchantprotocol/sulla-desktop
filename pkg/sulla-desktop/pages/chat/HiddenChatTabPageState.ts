@@ -7,6 +7,8 @@ export interface HiddenChatTabActivity {
   pageMounted: boolean;
   turnActive: boolean;
   microphoneActive: boolean;
+  /** Composer holds unsent text, staged files, a reply target or a use-case intent. */
+  draftDirty: boolean;
 }
 
 /** Shared per-window chat-page state used by the shell and its isolated tab renderer. */
@@ -33,12 +35,20 @@ export class HiddenChatTabPageState {
       const raw = this.storage.getItem(this.activityStorageKey(windowKey, tabId));
       if (!raw) return null;
       const value = JSON.parse(raw) as Partial<HiddenChatTabActivity>;
-      if (typeof value.pageMounted !== 'boolean' || typeof value.turnActive !== 'boolean' || typeof value.microphoneActive !== 'boolean') return null;
-      return { pageMounted: value.pageMounted, turnActive: value.turnActive, microphoneActive: value.microphoneActive };
+      if (!HiddenChatTabPageState.isActivity(value)) return null;
+      return { pageMounted: value.pageMounted, turnActive: value.turnActive, microphoneActive: value.microphoneActive, draftDirty: value.draftDirty };
     } catch { return null }
   }
 
-/** Observe only the Composer's run/mic state; transcript streaming does not get scanned. */
+  /** A complete activity record; anything partial (e.g. from an older build) is rejected so release stays conservative. */
+  static isActivity(value: unknown): value is HiddenChatTabActivity {
+    if (!value || typeof value !== 'object') return false;
+    const candidate = value as Partial<HiddenChatTabActivity>;
+    return typeof candidate.pageMounted === 'boolean' && typeof candidate.turnActive === 'boolean'
+      && typeof candidate.microphoneActive === 'boolean' && typeof candidate.draftDirty === 'boolean';
+  }
+
+  /** Observe only the Composer's run/mic/draft state; transcript streaming does not get scanned. */
   observe(
     windowKey: string,
     tabId: string,
@@ -56,8 +66,10 @@ export class HiddenChatTabPageState {
         pageMounted: chatPageRoot.isConnected,
         turnActive: !!chatPageRoot.querySelector('.composer-capsule.is-running'),
         microphoneActive: !!chatPageRoot.querySelector('.composer.recording, .composer[data-sulla-active-mic="true"]'),
+        draftDirty:       !!chatPageRoot.querySelector('.composer[data-sulla-draft-dirty="true"]'),
       };
-      if (previous && previous.pageMounted === next.pageMounted && previous.turnActive === next.turnActive && previous.microphoneActive === next.microphoneActive) return;
+      if (previous && previous.pageMounted === next.pageMounted && previous.turnActive === next.turnActive
+        && previous.microphoneActive === next.microphoneActive && previous.draftDirty === next.draftDirty) return;
       previous = next;
       try { this.storage.setItem(this.activityStorageKey(windowKey, tabId), JSON.stringify(next)) } catch { /* inability to publish activity keeps release conservative */ }
       onActivity?.(next);
@@ -80,7 +92,7 @@ export class HiddenChatTabPageState {
         microphoneTarget = nextMicrophoneTarget;
         if (microphoneTarget) {
           microphoneObserver = this.createObserver(publish);
-          microphoneObserver.observe(microphoneTarget, { attributes: true, attributeFilter: ['class', 'data-sulla-active-mic'] });
+          microphoneObserver.observe(microphoneTarget, { attributes: true, attributeFilter: ['class', 'data-sulla-active-mic', 'data-sulla-draft-dirty'] });
         }
       }
     };
@@ -88,13 +100,12 @@ export class HiddenChatTabPageState {
     bindComposerSignals();
     publish();
     return () => {
+      const unmounted: HiddenChatTabActivity = { pageMounted: false, turnActive: false, microphoneActive: false, draftDirty: false };
       runObserver?.disconnect();
       microphoneObserver?.disconnect();
-      try { this.storage.setItem(this.activityStorageKey(windowKey, tabId), JSON.stringify({ pageMounted: false, turnActive: false, microphoneActive: false })) } catch { /* teardown must remain safe */ }
-      onActivity?.({ pageMounted: false, turnActive: false, microphoneActive: false });
-      this.events.dispatchEvent(new CustomEvent(HiddenChatTabPageState.ACTIVITY_EVENT, {
-        detail: { windowKey, tabId, pageMounted: false, turnActive: false, microphoneActive: false },
-      }));
+      try { this.storage.setItem(this.activityStorageKey(windowKey, tabId), JSON.stringify(unmounted)) } catch { /* teardown must remain safe */ }
+      onActivity?.(unmounted);
+      this.events.dispatchEvent(new CustomEvent(HiddenChatTabPageState.ACTIVITY_EVENT, { detail: { windowKey, tabId, ...unmounted } }));
     };
   }
 

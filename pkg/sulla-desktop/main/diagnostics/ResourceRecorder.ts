@@ -8,6 +8,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { DirectorySizeSampler } from './DirectorySizeSampler';
 import { FileWriteMonitor } from './FileWriteMonitor';
 import { RecorderLog } from './RecorderLog';
 
@@ -92,12 +93,14 @@ export class ResourceRecorder {
   private readonly normalSamplingMs = 15_000;
   private readonly fastSamplingDurationMs = 2 * 60_000;
   private readonly writeSummaryDurationMs = 5 * 60_000;
-  private readonly directorySampleIntervalMs = 15_000;
+  // Directory trees are walked at most once a minute and never in the fast window.
+  private readonly directorySampleIntervalMs = 60_000;
   private readonly pressureSampleIntervalMs = 60_000;
   private readonly lsofRateLimitMs = 5 * 60_000;
   private readonly burstThresholdBytes = 50 * 1024 * 1024;
   private readonly knownFilesLimit = 1_024;
-  private readonly directoryEntryLimit = 5_000;
+  // Sync stats per sample on the main thread stay in the low hundreds.
+  private readonly logDirectoryEntryLimit = 256;
   private readonly maxVmPids = 32;
   private log: RecorderLog | null = null;
   private writeMonitor: FileWriteMonitor | null = null;
@@ -135,6 +138,7 @@ export class ResourceRecorder {
     private readonly filesystem: typeof fs = fs,
     private readonly runCommand: typeof execFile = execFile,
     private readonly now: () => number = Date.now,
+    private readonly directorySizes: DirectorySizeSampler = new DirectorySizeSampler(filesystem.promises, 5_000, 2),
   ) {}
 
   adoptEarlyWriteMonitor(monitor: FileWriteMonitor | null, initialUsage: ProcessUsageSnapshot | null): void {
@@ -270,7 +274,7 @@ export class ResourceRecorder {
       const processMemory = this.nodeProcess.memoryUsage();
       const resourceUsage = this.readResourceUsageDelta();
       const fileSizes = this.measureKnownFileSizes();
-      const directoryAllocations = this.measureDirectoryAllocations(sampledAt);
+      const directoryAllocations = await this.measureDirectoryAllocations(sampledAt);
       const topPathsRecord = this.collectTopPaths(sampledAt);
       const writeAttribution = this.writeMonitor?.takeSampleTotals() ?? [];
       const wrapperBytes = writeAttribution.reduce((total, row) => total + row.bytes, 0);
@@ -365,7 +369,7 @@ export class ResourceRecorder {
     let logDirectoryBytes = 0;
     let logDirectoryAllocatedBytes = 0;
     try {
-      const entries = this.filesystem.readdirSync(this.logsDirectory, { withFileTypes: true }).slice(0, this.knownFilesLimit);
+      const entries = this.filesystem.readdirSync(this.logsDirectory, { withFileTypes: true }).slice(0, this.logDirectoryEntryLimit);
       for (const entry of entries) {
         if (!entry.isFile()) continue;
         const filePath = path.join(this.logsDirectory, entry.name);
@@ -419,10 +423,16 @@ export class ResourceRecorder {
     }
   }
 
-  private measureDirectoryAllocations(now: number): DirectoryAllocationDelta[] {
-    if (now - this.lastDirectorySampleAt < this.directorySampleIntervalMs) {
+  /**
+   * Directory sizing is async (DirectorySizeSampler, concurrency-capped) so it never blocks
+   * main-process IPC, and it is skipped entirely inside the fast post-launch/post-resume
+   * window, the moment this recorder exists to keep light.
+   */
+  private async measureDirectoryAllocations(now: number): Promise<DirectoryAllocationDelta[]> {
+    if (now < this.fastSamplingUntil || now - this.lastDirectorySampleAt < this.directorySampleIntervalMs) {
       return this.lastDirectoryAllocations.map(directory => ({ ...directory, deltaBytes: 0, deltaAllocatedBytes: 0 }));
     }
+    this.lastDirectorySampleAt = now;
     const directories = [
       path.join(this.userDataDirectory(), 'IndexedDB'),
       path.join(this.userDataDirectory(), 'Local Storage'),
@@ -431,7 +441,7 @@ export class ResourceRecorder {
     ];
     const result: DirectoryAllocationDelta[] = [];
     for (const directoryPath of directories) {
-      const current = this.measureDirectory(directoryPath);
+      const current = await this.directorySizes.measure(directoryPath);
       const previous = this.previousDirectorySizes.get(directoryPath);
       const allocation: DirectoryAllocationDelta = {
         ...current,
@@ -444,48 +454,8 @@ export class ResourceRecorder {
       });
       result.push(allocation);
     }
-    this.lastDirectorySampleAt = now;
     this.lastDirectoryAllocations = result;
     return result;
-  }
-
-  private measureDirectory(directoryPath: string): Omit<DirectoryAllocationDelta, 'deltaBytes' | 'deltaAllocatedBytes'> {
-    const pending = [directoryPath];
-    let fileCount = 0;
-    let bytes = 0;
-    let allocatedBytes = 0;
-    let visited = 0;
-    let truncated = false;
-    while (pending.length) {
-      if (visited >= this.directoryEntryLimit) {
-        truncated = true;
-        break;
-      }
-      const current = pending.pop()!;
-      visited++;
-      try {
-        const stats = this.filesystem.lstatSync(current);
-        if (stats.isSymbolicLink()) continue;
-        if (stats.isFile()) {
-          fileCount++;
-          bytes += stats.size;
-          allocatedBytes += stats.blocks * 512;
-          continue;
-        }
-        if (!stats.isDirectory()) continue;
-        for (const entry of this.filesystem.readdirSync(current, { withFileTypes: true })) {
-          if (entry.isSymbolicLink()) continue;
-          if (visited + pending.length >= this.directoryEntryLimit) {
-            truncated = true;
-            break;
-          }
-          pending.push(path.join(current, entry.name));
-        }
-      } catch {
-        // Missing and concurrently rotated directories are valid startup states.
-      }
-    }
-    return { path: directoryPath, fileCount, bytes, allocatedBytes, truncated };
   }
 
   private knownAllocatedGrowth(fileSizes: FileSizeDelta[], directories: DirectoryAllocationDelta[]): Array<{ path: string; bytes: number }> {

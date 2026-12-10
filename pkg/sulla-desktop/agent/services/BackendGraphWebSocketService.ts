@@ -1388,6 +1388,7 @@ export class BackendGraphWebSocketService {
 
   async drain(): Promise<void> {
     this.recoveryAbort.abort();
+    this.hiddenWorkerWakeRecovery.dispose();
     for (const waits of this.readinessWaits.values()) for (const wait of waits) wait.abort();
     this.unsubscribes.forEach(unsubscribe => unsubscribe());
     this.unsubscribes = [];
