@@ -11,6 +11,8 @@ const caller = { podId: 'calling-agent-container', workspacePath: '/workspace/pa
 
 class WorkspaceSeedRuntimeFixture {
   readonly events: string[] = [];
+  readonly createdTemporaryDirectories: string[] = [];
+  readonly removedTemporaryDirectories: string[] = [];
   readonly guest = vi.fn(async(args: string[]) => {
     if (args.includes('sulla-workspace-resolve')) {
       const [resolved, workspace, temporary] = this.resolution;
@@ -19,7 +21,9 @@ class WorkspaceSeedRuntimeFixture {
     if (args.includes('sulla-workspace-temp')) {
       const script = args[args.indexOf('-c') + 1];
       const kind = script.includes('directory-') ? 'directory' : 'seed';
-      return '/tmp/sulla-agent-workspace-' + kind + '-job-one-12345678';
+      const directory = '/tmp/sulla-agent-workspace-' + kind + '-job-one-12345678';
+      this.createdTemporaryDirectories.push(directory);
+      return directory;
     }
     if (args.includes('sulla-workspace-stage')) {
       this.events.push('bundle-stage');
@@ -33,6 +37,7 @@ class WorkspaceSeedRuntimeFixture {
     }
     if (args[0] === 'rm') {
       this.events.push('temp-remove');
+      this.removedTemporaryDirectories.push(args[args.length - 1]);
       return '';
     }
     if (args.includes('sulla-workspace-directory')) {
@@ -55,13 +60,14 @@ class WorkspaceSeedRuntimeFixture {
         operation === 'rev-parse refs/remotes/origin/worker-branch') return 'abc123';
       if (operation === 'symbolic-ref --quiet --short HEAD') return 'worker-branch';
       if (operation === 'remote get-url origin') return 'https://github.example.test/team/repo.git';
-      if (operation === 'status --porcelain=v1 --untracked-files=normal') return '';
+      if (operation === 'status --porcelain=v1 --untracked-files=normal') return this.dirty ? ' M marker' : '';
     }
     throw new Error('Unexpected guest command: ' + args.join(' '));
   });
 
   resolution: [string, string, string] = ['/workspace/parent/repo', '/workspace/parent', '/tmp'];
   failAt?: 'sulla-workspace-stage' | 'sulla-workspace-directory-stage';
+  dirty = false;
 }
 
 describe('ContainerWorkspaceSeeder', () => {
@@ -78,12 +84,29 @@ describe('ContainerWorkspaceSeeder', () => {
     expect(bundleStage).toBeDefined();
     expect(bundleStage?.join(' ')).toContain('docker cp');
     expect(bundleStage).toContain('calling-agent-container');
-    expect(bundleStage).toContain('worker-container:/tmp/sulla-agent-workspace-');
+    expect(bundleStage?.join(' ')).toContain('worker-container:/tmp/sulla-agent-workspace-');
     expect(fixture.events.indexOf('bundle-stage')).toBeLessThan(fixture.events.indexOf('start'));
     expect(fixture.events.indexOf('directory-stage')).toBeLessThan(fixture.events.indexOf('start'));
     expect(fixture.events.indexOf('seed-install')).toBeGreaterThan(fixture.events.indexOf('start'));
-    expect(fixture.events.filter(event => event === 'temp-remove')).toHaveLength(2);
+    expect(fixture.removedTemporaryDirectories).toEqual(fixture.createdTemporaryDirectories);
+    expect(fixture.removedTemporaryDirectories).toHaveLength(2);
     expect(start).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a dirty caller checkout before creating staging directories', async() => {
+    // risk: uncommitted source changes are silently omitted from the child checkout
+    const fixture = new WorkspaceSeedRuntimeFixture();
+    fixture.dirty = true;
+    const start = vi.fn(async() => {});
+    const seeder = new ContainerWorkspaceSeeder(fixture.guest as any, vi.fn() as any, vi.fn() as any);
+
+    await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
+      '/workspace/parent/repo', caller, 'job/one')).rejects.toThrow('must be clean');
+
+    expect(start).not.toHaveBeenCalled();
+    expect(fixture.createdTemporaryDirectories).toEqual([]);
+    expect(fixture.removedTemporaryDirectories).toEqual([]);
+    expect(fixture.events).not.toContain('bundle-stage');
   });
 
   it('rejects a path owned by another agent and never resolves it in that other container', async() => {
@@ -100,6 +123,10 @@ describe('ContainerWorkspaceSeeder', () => {
     expect(start).not.toHaveBeenCalled();
     expect(fixture.guest.mock.calls.every(([args]) => !args.includes('another-agent-container'))).toBe(true);
     expect(fixture.guest.mock.calls.some(([args]) => args.includes('calling-agent-container'))).toBe(true);
+    expect(fixture.createdTemporaryDirectories).toEqual([]);
+    expect(fixture.removedTemporaryDirectories).toEqual([]);
+    expect(fixture.events).not.toContain('bundle-stage');
+    expect(fixture.events).not.toContain('directory-stage');
   });
 
   it('rejects traversal and symlink resolutions that escape both authorized roots', async() => {
@@ -118,10 +145,14 @@ describe('ContainerWorkspaceSeeder', () => {
       '/workspace/parent/repo-link', caller, 'job/one'))
       .rejects.toThrow('inside the caller working directory or /tmp');
     expect(start).not.toHaveBeenCalled();
+    expect(fixture.createdTemporaryDirectories).toEqual([]);
+    expect(fixture.removedTemporaryDirectories).toEqual([]);
+    expect(fixture.events).not.toContain('bundle-stage');
+    expect(fixture.events).not.toContain('directory-stage');
   });
 
-  it('removes the job-scoped VM staging directory when bundle staging fails', async() => {
-    // risk: a failed child launch leaks a large temporary Git bundle on the shared VM disk
+  it('removes the job-scoped VM staging directory when the bundle copy fails midway', async() => {
+    // risk: a partial docker cp leaves a large temporary Git bundle on the shared VM disk
     const fixture = new WorkspaceSeedRuntimeFixture();
     fixture.failAt = 'sulla-workspace-stage';
     const start = vi.fn(async() => {});
@@ -130,7 +161,8 @@ describe('ContainerWorkspaceSeeder', () => {
     await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
       '/workspace/parent/repo', caller, 'job/one')).rejects.toThrow('bundle copy failed');
 
-    expect(fixture.events).toContain('temp-remove');
+    expect(fixture.removedTemporaryDirectories).toEqual(fixture.createdTemporaryDirectories);
+    expect(fixture.removedTemporaryDirectories).toHaveLength(1);
     expect(start).not.toHaveBeenCalled();
   });
 
@@ -144,7 +176,8 @@ describe('ContainerWorkspaceSeeder', () => {
     await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
       '/workspace/parent/repo', caller, 'job/one')).rejects.toThrow('directory copy failed');
 
-    expect(fixture.events.filter(event => event === 'temp-remove')).toHaveLength(2);
+    expect(fixture.removedTemporaryDirectories).toEqual(fixture.createdTemporaryDirectories);
+    expect(fixture.removedTemporaryDirectories).toHaveLength(2);
     expect(start).not.toHaveBeenCalled();
   });
 
@@ -154,12 +187,17 @@ describe('ContainerWorkspaceSeeder', () => {
     const start = vi.fn(async() => {});
     const seeder = new ContainerWorkspaceSeeder(fixture.guest as any, vi.fn() as any, vi.fn() as any);
 
+    fixture.resolution = ['/mnt/data/sulla/runtime/conversations/private/workspace', '/workspace/parent', '/tmp'];
     await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
-      '/mnt/data/sulla/runtime/conversations/private/workspace', undefined, 'job/one'))
-      .rejects.toThrow('verified caller container');
+      '/mnt/data/sulla/runtime/conversations/private/workspace', caller, 'job/one'))
+      .rejects.toThrow('inside the caller working directory or /tmp');
     await expect(seeder.startWithSeed('worker-container', '/workspace/job-0', identity, start,
       '/mnt/worktrees/../mnt/sulla/secrets', undefined, 'job/one'))
       .rejects.toThrow();
     expect(start).not.toHaveBeenCalled();
+    expect(fixture.createdTemporaryDirectories).toEqual([]);
+    expect(fixture.removedTemporaryDirectories).toEqual([]);
+    expect(fixture.events).not.toContain('bundle-stage');
+    expect(fixture.events).not.toContain('directory-stage');
   });
 });
