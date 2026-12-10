@@ -124,7 +124,9 @@ describe('useThreadAgentActivity', () => {
     expect(buffer.items.value).toEqual([]);
   });
 
-  // risk: stale status replay — snapshot, transcript and authorized history present before mount stay silent after attach.
+  // Story: Jonathon can open or recreate a large chat without historical status floats or avatar blinks
+  // Asked: 2026-12-10 · Source: wake-load epic PO request, story 1
+  // Catches: snapshot, transcript, or first-read trace history replaying a stale composer status
   it('does not deliver the current snapshot, transcript, or first history read after subscribing', async() => {
     const now = Date.parse('2026-11-26T12:00:00.000Z');
     const row = {
@@ -251,7 +253,9 @@ describe('useThreadAgentActivity', () => {
     expect(activity.traceHistories.value.has('grandchild-job:0')).toBe(false);
   });
 
-  // risk: transcript history privacy/scope — the same authorized history map feeds Transcript and is cleared on thread switch.
+  // Story: Jonathon keeps durable trace history and transcript messages unchanged while transient replay is suppressed
+  // Asked: 2026-12-10 · Source: wake-load epic PO request, story 3
+  // Catches: transient filtering removing authorized history from the detail timeline
   it('shares authorized trace histories with the transcript projection and clears them on thread switch', async() => {
     const rows = new RowFactory();
     const threadId = ref<string | undefined>('thread-a');
@@ -279,7 +283,9 @@ describe('useThreadAgentActivity', () => {
     expect(activity.traceHistories.value.size).toBe(0);
   });
 
-  // risk: source freshness — a check-in is surfaced immediately when its snapshot timestamp advances beyond the subscription.
+  // Story: Jonathon sees a new check-in once while the chat is open
+  // Asked: 2026-12-10 · Source: wake-load epic PO request, story 4
+  // Catches: live check-ins being suppressed with the historical baseline
   it('accepts a newly observed snapshot check-in without including the existing row history', async() => {
     let clock = 2_000_000;
     const oldRow = {

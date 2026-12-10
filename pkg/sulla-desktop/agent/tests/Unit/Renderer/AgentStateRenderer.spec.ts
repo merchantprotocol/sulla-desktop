@@ -13,14 +13,15 @@ class FakeTransport implements AgentStateTransport {
   snapshot:         AgentStateSnapshot;
   result:           AgentActionResult = { ok: true };
   snapshotReader?:  () => Promise<AgentStateSnapshot>;
-  private listener: ((event: unknown, snapshot: AgentStateSnapshot) => void) | null = null;
+  private readonly listeners = new Map<string, (event: unknown, snapshot: AgentStateSnapshot) => void>();
   constructor(snapshot: AgentStateSnapshot) { this.snapshot = snapshot }
   invoke(channel: string): Promise<unknown> { return channel === 'agents:state-snapshot'
     ? this.snapshotReader?.() ?? Promise.resolve(this.snapshot)
     : Promise.resolve(this.result) }
-  on(_channel: string, listener: (event: unknown, snapshot: AgentStateSnapshot) => void): unknown { this.listener = listener; return undefined }
-  removeListener(): unknown { this.listener = null; return undefined }
-  push(snapshot: AgentStateSnapshot): void { this.listener?.({}, snapshot) }
+  on(channel: string, listener: (event: unknown, snapshot: AgentStateSnapshot) => void): unknown { this.listeners.set(channel, listener); return undefined }
+  removeListener(channel: string): unknown { this.listeners.delete(channel); return undefined }
+  push(snapshot: AgentStateSnapshot): void { this.listeners.get('agents:state-changed')?.({}, snapshot) }
+  emit(channel: string): void { this.listeners.get(channel)?.({}, this.snapshot) }
 }
 class FakeHost implements AgentStateWindow {
   intervalMs = 0;
@@ -84,6 +85,34 @@ describe('AgentTreeBuilder', () => {
 });
 
 describe('AgentStateClient', () => {
+  // Story: Jonathon can wake the machine without replaying slept-through activity, while later live activity remains visible
+  // Asked: 2026-12-10 · Source: wake-load epic PO request, story 2
+  // Catches: duplicate wake resyncs or a resumed snapshot being published without a history baseline
+  it('coalesces wake resyncs and publishes a baseline before the resumed snapshot', async() => {
+    const factory = new RowFactory();
+    const beforeWake = snapshot(1, [factory.create('before-wake:0')]);
+    const afterWake = snapshot(2, [factory.create('during-sleep:0')]);
+    const transport = new FakeTransport(beforeWake);
+    const pending = deferred<AgentStateSnapshot>();
+    let reads = 0;
+    transport.snapshotReader = () => { reads += 1; return reads === 1 ? Promise.resolve(beforeWake) : pending.promise; };
+    const client = new AgentStateClient(transport, new FakeHost());
+    await client.start();
+
+    transport.emit('system-resumed');
+    transport.emit('system-resumed');
+    await Promise.resolve();
+
+    expect(reads).toBe(2);
+    expect(client.baseline.value?.snapshot).toEqual(beforeWake);
+    pending.resolve(afterWake);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(client.snapshot.value).toEqual(afterWake);
+    expect(client.baseline.value?.snapshot).toEqual(afterWake);
+    client.stop();
+  });
+
   it('backs off snapshot polling to 60 seconds and skips timer reads while hidden', async() => {
     // risk: idle or background views amplify agent-job database polling
     const transport = new FakeTransport(snapshot(1, []));
