@@ -9,6 +9,7 @@ import { SilentTurnLedger, type TurnInputIdentity } from './SilentTurnLedger';
 export interface ChatRunLoopGuardMetadata {
   consecutiveEmptyRuns: number;
   emptyRunMessageCount?: number;
+  emptyRunInputKey?: string;
   lastEmptyRunAtMs?: number;
   consecutiveAgentRounds: number;
   stopped: boolean;
@@ -29,7 +30,7 @@ export interface ChatRunLoopTicket {
 
 export interface ChatRunStartDecision {
   shouldStart: boolean;
-  reason?: 'unchanged-input' | 'retry-backoff' | 'guard-stopped';
+  reason?: 'unchanged-input' | 'already-delivered' | 'retry-backoff' | 'guard-stopped';
   alreadyAnswered?: boolean;
   stopNoticeRequired?: boolean;
   stopReason?: string;
@@ -77,9 +78,30 @@ export class ChatRunLoopGuard {
   }): ChatRunStartDecision {
     const state = this.stateFor(input.threadId, input.metadata);
     const messageCount = input.messages.length;
+    const latestInput = this.dispositionLedger.captureInput(input.messages);
+    const pendingSteerInputs = input.messages.flatMap((message, index) =>
+      index !== latestInput.messageIndex && message.metadata?.steerPending === true
+        ? [this.dispositionLedger.captureInput([message])]
+        : []);
+    const turnInput = this.dispositionLedger.combineInputs(latestInput, pendingSteerInputs);
+    const inputKey = this.dispositionLedger.identityKey(turnInput);
 
     if (input.humanInput) {
       this.resetForHumanInput(state, input.metadata);
+    }
+
+    if (!input.humanInput && this.dispositionLedger.alreadyAnswered(input.metadata, turnInput)) {
+      if (turnInput.stableInputIds.length) {
+        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=already-delivered input=${ turnInput.stableInputIds[0] }`);
+      } else {
+        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=unchanged-input messages=${ messageCount }`);
+      }
+      this.persist(input.threadId, input.metadata, state);
+      return {
+        shouldStart: false,
+        reason: turnInput.stableInputIds.length ? 'already-delivered' : 'unchanged-input',
+        alreadyAnswered: true,
+      };
     }
 
     if (state.stopped) {
@@ -94,25 +116,23 @@ export class ChatRunLoopGuard {
       };
     }
 
-    if (state.consecutiveEmptyRuns > 0 && state.emptyRunMessageCount !== messageCount) {
+    // Old metadata only remembered message count, which can collapse distinct
+    // peer inputs that happen to share a transcript length. Drop that legacy
+    // count-based backoff state on its first read after this upgrade.
+    if (state.consecutiveEmptyRuns > 0 && state.emptyRunInputKey !== inputKey) {
       state.consecutiveEmptyRuns = 0;
       delete state.emptyRunMessageCount;
+      delete state.emptyRunInputKey;
       delete state.lastEmptyRunAtMs;
     }
 
-    const turnInput = this.dispositionLedger.captureInput(input.messages);
-    if (this.dispositionLedger.alreadyAnswered(input.metadata, turnInput, messageCount)) {
-      this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=unchanged-input messages=${ messageCount }`);
-      this.persist(input.threadId, input.metadata, state);
-      return { shouldStart: false, reason: 'unchanged-input', alreadyAnswered: true };
-    }
-
-    if (state.consecutiveEmptyRuns > 0 && state.emptyRunMessageCount === messageCount) {
+    if (state.consecutiveEmptyRuns > 0 && state.emptyRunInputKey === inputKey) {
       const elapsed = this.now() - (state.lastEmptyRunAtMs ?? 0);
       if (elapsed < ChatRunLoopGuard.RETRY_BACKOFF_MS) {
         this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=retry-backoff messages=${ messageCount }`);
+        this.dispositionLedger.record(input.metadata, turnInput, messageCount, false, this.now());
         this.persist(input.threadId, input.metadata, state);
-        return { shouldStart: false, reason: 'retry-backoff' };
+        return { shouldStart: false, reason: 'retry-backoff', alreadyAnswered: true };
       }
     }
 
@@ -159,13 +179,16 @@ export class ChatRunLoopGuard {
     if (input.turnDone) {
       this.dispositionLedger.record(input.metadata, input.ticket.input, messageCount, usableOutput, this.now());
       if (!usableOutput && messageCount === input.ticket.startMessageCount) {
-        if (state.emptyRunMessageCount === messageCount) state.consecutiveEmptyRuns++;
+        const inputKey = this.dispositionLedger.identityKey(input.ticket.input);
+        if (state.emptyRunInputKey === inputKey) state.consecutiveEmptyRuns++;
         else state.consecutiveEmptyRuns = 1;
         state.emptyRunMessageCount = messageCount;
+        state.emptyRunInputKey = inputKey;
         state.lastEmptyRunAtMs = this.now();
       } else {
         state.consecutiveEmptyRuns = 0;
         delete state.emptyRunMessageCount;
+        delete state.emptyRunInputKey;
         delete state.lastEmptyRunAtMs;
       }
     }
@@ -190,6 +213,7 @@ export class ChatRunLoopGuard {
   private resetForHumanInput(state: ChatRunLoopGuardMetadata, metadata: Record<string, any>): void {
     state.consecutiveEmptyRuns = 0;
     delete state.emptyRunMessageCount;
+    delete state.emptyRunInputKey;
     delete state.lastEmptyRunAtMs;
     state.consecutiveAgentRounds = 0;
     state.stopped = false;

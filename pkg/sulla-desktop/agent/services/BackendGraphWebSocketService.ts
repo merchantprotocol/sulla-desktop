@@ -45,7 +45,7 @@ import { agentExecutionReadiness, executionAbort, waitForAutomaticAgentExecution
 import { acquireChatActivity, releaseChatActivity } from '@pkg/main/SleepPreventionService';
 import { inboundWakeHold } from '@pkg/main/power/InboundWakeHold';
 import { loadThreadState, saveThreadState } from '../nodes/ThreadStateStore';
-import { awaitSteerAcknowledgements, injectSteer, steerText, takePendingSteers } from '../utils/steerChannel';
+import { awaitSteerAcknowledgements, injectSteer, markSteerDelivered, steerText, takePendingSteers } from '../utils/steerChannel';
 import { resolveAgentIdentity } from '../utils/agentIdentity';
 import { cleanVoiceTurnId } from '../utils/voiceTurn';
 import { cliPinnedModelId } from '../languagemodels/ModelTierResolver';
@@ -2939,10 +2939,16 @@ export class BackendGraphWebSocketService {
         ? inputSource
         : typeof metadata?.inputSource === 'string' && metadata.inputSource
           ? metadata.inputSource
-          : metadata?.source && metadata.source !== 'backend' ? 'system' : 'keyboard';
-      const agentOriginSource = metadata?.source === 'agent_inbox' || typeof metadata?.replyToThread === 'string';
-      const humanInput = guardInputSource === 'keyboard' || decisionTurn;
-      const agentOriginated = !humanInput && (guardInputSource === 'system' || agentOriginSource);
+          : '';
+      const humanInput = this.isHumanRunInput(guardInputSource, metadata, decisionTurn);
+      // Only actual peer inbox messages (local agent-to-agent or remote A2A)
+      // consume the conversation-round budget. System wakes, completions,
+      // lifecycle notices, orchestrator messages and delegated briefs do not.
+      const agentOriginated = !humanInput
+        && guardInputSource === 'system'
+        && metadata?.source === 'agent_inbox'
+        && !metadata?.remoteA2aStop
+        && !metadata?.remoteA2aSkip;
       const outputCounter = new TurnOutputCounter(state.metadata as any);
       const guardStart: ChatRunStartDecision = this.chatRunLoopGuard.beginRun({
         threadId,
@@ -2956,9 +2962,16 @@ export class BackendGraphWebSocketService {
       if (!guardStart.shouldStart || !guardStart.ticket) {
         loopGuardRejected = true;
         if (guardStart.stopNoticeRequired) await this.postChatRunGuardStopNotice(channelId, threadId, state, guardStart);
-        if (guardStart.alreadyAnswered || guardStart.reason === 'guard-stopped') {
+        if (guardStart.alreadyAnswered || guardStart.reason === 'guard-stopped' || guardStart.reason === 'retry-backoff') {
           turnConsumedInput = true;
           completionConsumption.confirmSeen();
+          // The rejected run will not reach the normal graph-boundary ack.
+          // Consume any already-delivered inbox/orchestrator/completion steers
+          // and settle their durable acknowledgements here.
+          for (const pending of state.messages) {
+            if (pending.metadata?.steerPending === true) markSteerDelivered(pending);
+          }
+          await awaitSteerAcknowledgements(state as any);
           return 'accepted';
         }
         return 'deferred';
@@ -3232,6 +3245,12 @@ export class BackendGraphWebSocketService {
   // ------------------------------------------------------------------
   // Shared helpers
   // ------------------------------------------------------------------
+
+  private isHumanRunInput(inputSource: string, metadata: Record<string, any> | undefined, decisionTurn: boolean): boolean {
+    if (decisionTurn || metadata?.humanSend || metadata?.source === 'slack' || metadata?.remoteA2a?.authorKind === 'human') return true;
+    return ['keyboard', 'voice', 'microphone', 'secretary-chat', 'secretary-wake']
+      .includes(inputSource.trim().toLowerCase());
+  }
 
   private async postChatRunGuardStopNotice(
     channelId: string,

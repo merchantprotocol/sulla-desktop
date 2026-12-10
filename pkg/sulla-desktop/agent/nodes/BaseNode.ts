@@ -34,6 +34,7 @@ import { AgentModelStatusRegistry } from '../services/AgentModelStatusRegistry';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
 import { parseJson } from '../services/JsonParseService';
 import { RunActivity } from '../services/RunActivity';
+import { ChatRunLoopGuard } from '../services/ChatRunLoopGuard';
 import { ProviderToolActionRecorder, TurnToolActivity } from '../services/TurnToolActivity';
 import { ToolStepRecorder } from '../services/ToolStepRecorder';
 import type { ChatStallTraceFields } from '../services/ChatStallTraceRecorder';
@@ -1728,7 +1729,8 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     };
 
     const mergedMessages: ChatMessage[] = [
-      ...(state.messages || []).filter(msg => msg.role !== 'system').map(msg => ({
+      ...(state.messages || []).filter(msg =>
+        msg.role !== 'system' && msg.metadata?.source !== ChatRunLoopGuard.NOTICE_SOURCE).map(msg => ({
         ...msg,
         content: typeof msg.content === 'string'
           ? a2aMarkersToText(msg.content)
