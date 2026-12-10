@@ -64,7 +64,7 @@ import { IntegrationAccountService } from '../../../../../../services/sulla-vaul
 import { WebsiteLoginFillService } from '../../../../../../services/sulla-vault/src/localAuthority/WebsiteLoginFillService';
 import type { LocalAuthorityHost } from '../../../../../../services/sulla-vault/src/localAuthority/LocalAuthorityHost';
 import type { BrokerClaims } from '../../../../../../services/sulla-vault/src/contracts/BrokerContracts';
-// @ts-expect-error The console view is intentionally JavaScript-only and has no declaration file.
+// @ts-ignore The console view is intentionally JavaScript-only; some typecheck graphs resolve it and others do not.
 import { ItemEditorView } from '../../../../../../services/sulla-vault/console/local/app/ItemEditorView.js';
 import type { VaultItemPlaintext } from '@sulla/vault-crypto';
 import { LegacyVaultAuthorityDriver, LegacyVaultDatabase } from '../../Support/LegacyVaultHarness';

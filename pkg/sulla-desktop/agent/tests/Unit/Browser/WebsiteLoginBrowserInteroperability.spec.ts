@@ -205,7 +205,7 @@ class SyntheticEncryptedFillBroker {
       new TextEncoder().encode(JSON.stringify({ username: SYNTHETIC_USERNAME, password: SYNTHETIC_PASSWORD })),
     );
     const encryptedKey = await webcrypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, rawAesKey);
-    const encode = (value: ArrayBuffer | Uint8Array) => Buffer.from(value).toString('base64url');
+    const encode = (value: ArrayBuffer | Uint8Array) => Buffer.from(value as ArrayBuffer).toString('base64url');
     return { version: 1, encryptedKey: encode(encryptedKey), iv: encode(iv), ciphertext: encode(ciphertext), accountNameSafe: true };
   }
 }
@@ -325,7 +325,7 @@ describe('website login fill browser interoperability', () => {
     expect(clicked.successBoolean).toBe(true);
     expect(text.successBoolean).toBe(true);
     expect(screenshot.successBoolean).toBe(true);
-    expect(reader.title).toBe('Test sign in');
+    expect(reader!.title).toBe('Test sign in');
     expect(reader).not.toMatchObject({ title: 'Credential-filled page' });
     expect(evalJs.successBoolean).toBe(true);
     expect(evalJs.responseString).toContain(SYNTHETIC_PASSWORD);

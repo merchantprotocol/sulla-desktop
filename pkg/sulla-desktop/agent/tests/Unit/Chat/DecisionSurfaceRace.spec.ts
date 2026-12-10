@@ -119,7 +119,6 @@ class DecisionDesk {
   readonly service = new DecisionService(undefined, {
     decisions:         this.table as any,
     pendingDecisions:  this.table as any,
-    parentFyiNotifier: { notify: async() => undefined } as any,
     escalation:        { reconcile: async() => undefined } as any,
   });
 

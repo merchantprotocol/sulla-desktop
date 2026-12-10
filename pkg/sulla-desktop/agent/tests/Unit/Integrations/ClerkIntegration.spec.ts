@@ -51,7 +51,7 @@ import { ClerkWorker } from '../../../tools/clerk/ClerkWorker';
 import { clerkToolManifests } from '../../../tools/clerk/manifests';
 import { toolDecisionPort } from '../../../tools/toolDecisionPort';
 import { BaseTool, ToolInputValidationError } from '../../../tools/base';
-import { currentAgentContainerRuntime } from '../../../services/AgentContainerRuntimeRegistry';
+import { currentAgentContainerRuntime, type AgentContainerRuntimeBinding } from '../../../services/AgentContainerRuntimeRegistry';
 import { GraphRegistry } from '../../../services/GraphRegistry';
 
 import type { DecisionOutcome, DecisionRecord } from '@pkg/shared/decisions';
@@ -863,9 +863,9 @@ describe('Clerk guarded egress', () => {
     const host = new MCPServerHost();
     const name = 'clerk_update_user';
     const state = { metadata: { agentId: context.agent_id, threadId: context.thread_id, allowedToolNames: [name] } } as BaseThreadState;
-    const binding = mode === 'container' ? {
+    const binding: AgentContainerRuntimeBinding | undefined = mode === 'container' ? {
       podId: 'test-pod', subject: context.sub, agentId: context.agent_id, threadId: context.thread_id,
-      jobId: context.job_id, taskIndex: 0, deviceId: 'device', workspacePath: '/fixture',
+      jobId: context.job_id!, taskIndex: 0, deviceId: 'device', workspacePath: '/fixture',
     } : undefined;
     host['port'] = 1;
     const { id } = host.registerSession(state, 60_000, binding);
