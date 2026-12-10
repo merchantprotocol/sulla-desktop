@@ -20,7 +20,7 @@ export interface TranscriptReadRecord {
   model: string | null;
   provider: string | null;
   raw_event: unknown;
-  raw_line: string;
+  raw_line: string | null;
   raw_event_error: string | null;
   ingested_at: string;
 }

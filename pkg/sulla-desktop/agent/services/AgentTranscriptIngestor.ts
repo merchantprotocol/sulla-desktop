@@ -9,7 +9,11 @@ import type {
   AgentTranscriptMessageInput,
   AgentTranscriptRepositoryPort,
 } from '../database/models/AgentTranscriptRepository';
+import { AgentTranscriptStorageCapacityError } from '../database/models/AgentTranscriptRepository';
 import type { TranscriptReadBatch } from './AgentTranscriptFileReader';
+import type { AgentTranscriptDiskSpaceGuard } from './AgentTranscriptDiskSpaceGuard';
+import { AgentTranscriptPayloadSanitizer } from './AgentTranscriptPayloadSanitizer';
+import { AgentTranscriptStoragePolicy } from './AgentTranscriptStoragePolicy';
 import { WalletProvenanceFilter } from './WalletProvenanceFilter';
 
 export interface TranscriptJobTaskLookup {
@@ -19,6 +23,7 @@ export interface TranscriptJobTaskLookup {
 export interface TranscriptLogger {
   warn(message: string, ...args: unknown[]): void;
   error(message: string, ...args: unknown[]): void;
+  info?(message: string, ...args: unknown[]): void;
 }
 
 export interface TranscriptClock {
@@ -32,6 +37,8 @@ export interface TranscriptDrainSummary {
   malformed: number;
   skippedWallet: number;
   hasMore: boolean;
+  pausedForDisk?: boolean;
+  pausedForCapacity?: boolean;
 }
 
 export class AgentTranscriptIngestor {
@@ -39,6 +46,7 @@ export class AgentTranscriptIngestor {
   private readonly batchLines = 100;
   private readonly batchBytes = 1024 * 1024;
   private readonly maxBatchesPerDrain = 25;
+  private capacityPauseWarned = false;
 
   constructor(
     private readonly repository: AgentTranscriptRepositoryPort,
@@ -47,9 +55,15 @@ export class AgentTranscriptIngestor {
     private readonly walletFilter: WalletProvenanceFilter,
     private readonly logger: TranscriptLogger,
     private readonly clock: TranscriptClock,
+    private readonly payloadSanitizer = new AgentTranscriptPayloadSanitizer(),
+    private readonly diskSpaceGuard: Pick<AgentTranscriptDiskSpaceGuard, 'canIngest'> = { canIngest: async() => true },
+    private readonly storagePolicy = new AgentTranscriptStoragePolicy(),
   ) {}
 
   async ingestNextBatch(threadId: string, logFile: string): Promise<TranscriptDrainSummary> {
+    if (!await this.diskSpaceGuard.canIngest()) {
+      return { lines: 0, inserted: 0, skipped: 0, malformed: 0, skippedWallet: 0, hasMore: true, pausedForDisk: true };
+    }
     const cursor = await this.repository.getCursor(threadId);
     const cursorOffset = cursor?.byte_offset ?? 0;
     const firstRead = await this.fileReader.readBatch(logFile, cursorOffset, {
@@ -58,7 +72,8 @@ export class AgentTranscriptIngestor {
     });
     const forceReset = Boolean(cursor && (
       cursor.file_identity !== firstRead.fileIdentity ||
-      firstRead.fileSize < cursorOffset
+      firstRead.fileSize < cursorOffset ||
+      firstRead.startsAtLineBoundary === false
     ));
     const read = forceReset
       ? await this.fileReader.readBatch(logFile, 0, { maxLines: this.batchLines, maxBytes: this.batchBytes })
@@ -90,9 +105,13 @@ export class AgentTranscriptIngestor {
         }
         malformed += 1;
         this.logger.warn(`[AgentTranscriptIngestor] Stored malformed transcript line at byte ${ line.sourceOffset } (${ threadId })`);
-        messages.push(this.toMessage(threadId, read.fileIdentity, line.sourceOffset, line.rawLineBase64, {
-          raw_line: line.line,
-        }, 'malformed', jobTask, agentId));
+        const safeLine = this.payloadSanitizer.sanitizeMalformedLine(line.rawLineBase64);
+        messages.push(this.toMessage(
+          threadId, read.fileIdentity, line.sourceOffset, line.rawLineBase64, safeLine.base64,
+          { _transcript_storage: { malformed_json: true, original_byte_size: safeLine.originalBytes } },
+          'malformed', jobTask, agentId,
+          safeLine.truncated ? 'malformed_json,payload_truncated' : 'malformed_json',
+        ));
         continue;
       }
 
@@ -104,13 +123,13 @@ export class AgentTranscriptIngestor {
       const event = filtered.event && typeof filtered.event === 'object' && !Array.isArray(filtered.event)
         ? filtered.event as Record<string, unknown>
         : null;
-      if (event?.type === 'graph_started' && typeof event.agentId === 'string') agentId = event.agentId;
+      if (event?.type === 'graph_started') agentId = this.boundedMetadata(event.agentId) ?? agentId;
       skippedWallet += filtered.excluded;
-      const safeRawLineBase64 = filtered.excluded > 0
+      const hashSourceLine = filtered.excluded > 0
         ? Buffer.from(JSON.stringify(filtered.event), 'utf8').toString('base64')
         : line.rawLineBase64;
       messages.push(this.toMessage(
-        threadId, read.fileIdentity, line.sourceOffset, safeRawLineBase64,
+        threadId, read.fileIdentity, line.sourceOffset, hashSourceLine, null,
         filtered.event, null, jobTask, agentId,
         filtered.excluded > 0 ? 'wallet_entries_excluded' : null,
       ));
@@ -126,10 +145,22 @@ export class AgentTranscriptIngestor {
         forceReset,
         skippedWallet,
         walletCallIds: this.walletFilter.getThreadCallIds(threadId),
+        maxStorageBytes: this.storagePolicy.maxStorageBytes,
         jobTask,
         messages,
       });
+      this.capacityPauseWarned = false;
     } catch (error) {
+      if (error instanceof AgentTranscriptStorageCapacityError) {
+        if (!this.capacityPauseWarned) {
+          this.logger.warn(`[AgentTranscriptStorage] ingestion paused at the ${ this.storagePolicy.maxStorageBytes } byte live-storage cap`);
+          this.capacityPauseWarned = true;
+        }
+        return {
+          lines: read.lines.length, inserted: 0, skipped: read.lines.length, malformed,
+          skippedWallet, hasMore: true, pausedForCapacity: true,
+        };
+      }
       await this.repository.recordError(threadId, error).catch(() => undefined);
       const errorName = error instanceof Error ? error.name : 'UnknownError';
       this.logger.error(`[AgentTranscriptIngestor] Postgres transcript batch failed (${ errorName }); cursor retained for retry (${ threadId })`);
@@ -154,6 +185,10 @@ export class AgentTranscriptIngestor {
     return this.withThreadDrain(threadId, () => this.drainInBatches(threadId, logFile));
   }
 
+  canIngest(): Promise<boolean> {
+    return this.diskSpaceGuard.canIngest();
+  }
+
   async drainThreadUntil(threadId: string, logFile: string, deadlineMs: number): Promise<TranscriptDrainSummary> {
     return this.withThreadDrain(threadId, async() => {
       const total: TranscriptDrainSummary = {
@@ -169,6 +204,12 @@ export class AgentTranscriptIngestor {
         total.skippedWallet += result.skippedWallet;
         total.hasMore = result.hasMore;
         batchIndex += 1;
+        if (result.pausedForDisk || result.pausedForCapacity) {
+          total.pausedForDisk = result.pausedForDisk;
+          total.pausedForCapacity = result.pausedForCapacity;
+          total.hasMore = true;
+          return total;
+        }
         if (!result.hasMore) return total;
       }
       total.hasMore = true;
@@ -208,9 +249,15 @@ export class AgentTranscriptIngestor {
       total.malformed += result.malformed;
       total.skippedWallet += result.skippedWallet;
       total.hasMore = result.hasMore;
+      if (result.pausedForDisk || result.pausedForCapacity) {
+        total.pausedForDisk = result.pausedForDisk;
+        total.pausedForCapacity = result.pausedForCapacity;
+        total.hasMore = true;
+        break;
+      }
       if (!result.hasMore) break;
     }
-    if (total.hasMore) {
+    if (total.hasMore && !total.pausedForDisk && !total.pausedForCapacity) {
       this.logger.warn(`[AgentTranscriptIngestor] Bounded drain yielded for retry (${ threadId }, ${ this.clock.now().toISOString() })`);
     }
     return total;
@@ -228,7 +275,8 @@ export class AgentTranscriptIngestor {
     threadId: string,
     fileIdentity: string,
     sourceOffset: number,
-    rawLineBase64: string,
+    dedupeLineBase64: string,
+    rawLine: string | null,
     rawEvent: unknown,
     malformedType: string | null,
     jobTask: AgentTranscriptJobTask | null,
@@ -238,9 +286,12 @@ export class AgentTranscriptIngestor {
     const event = rawEvent && typeof rawEvent === 'object' && !Array.isArray(rawEvent)
       ? rawEvent as Record<string, unknown>
       : null;
-    const eventType = malformedType ?? (typeof event?.type === 'string' ? event.type : null);
-    const eventTimestamp = typeof event?.ts === 'string' && !Number.isNaN(Date.parse(event.ts))
-      ? new Date(event.ts).toISOString()
+    const sanitized = this.payloadSanitizer.sanitizeEvent(rawEvent);
+    const rawEventErrors = [rawEventError, sanitized.truncated ? 'payload_truncated' : null].filter(Boolean).join(',') || null;
+    const eventType = malformedType ?? this.boundedMetadata(event?.type);
+    const timestamp = this.boundedMetadata(event?.ts);
+    const eventTimestamp = timestamp && !Number.isNaN(Date.parse(timestamp))
+      ? new Date(timestamp).toISOString()
       : null;
     const enrichModel = eventType === 'llm_call' || eventType === 'cli_event';
 
@@ -248,20 +299,26 @@ export class AgentTranscriptIngestor {
       thread_id: threadId,
       file_identity: fileIdentity,
       source_offset: sourceOffset,
-      line_sha256: createHash('sha256').update(Buffer.from(rawLineBase64, 'base64')).digest('hex'),
-      raw_line: rawLineBase64,
+      line_sha256: createHash('sha256').update(Buffer.from(dedupeLineBase64, 'base64')).digest('hex'),
+      raw_line: rawLine,
       event_at: eventTimestamp,
       event_type: eventType,
-      role: typeof event?.role === 'string' ? event.role : null,
+      role: this.boundedMetadata(event?.role),
       job_id: jobTask?.job_id ?? null,
       task_index: jobTask?.task_index ?? null,
-      agent_id: (eventType === 'graph_started' && typeof event?.agentId === 'string' ? event.agentId : null)
-        ?? currentAgentId ?? jobTask?.agent_id ?? null,
-      model: enrichModel && typeof event?.model === 'string' ? event.model : null,
-      provider: enrichModel && typeof event?.provider === 'string' ? event.provider : null,
-      raw_event: rawEvent,
-      raw_event_error: rawEventError,
+      agent_id: (eventType === 'graph_started' ? this.boundedMetadata(event?.agentId) : null)
+        ?? this.boundedMetadata(currentAgentId)
+        ?? this.boundedMetadata(jobTask?.agent_id),
+      model: enrichModel ? this.boundedMetadata(event?.model) : null,
+      provider: enrichModel ? this.boundedMetadata(event?.provider) : null,
+      raw_event: sanitized.value,
+      raw_event_error: rawEventErrors,
     };
+  }
+
+  private boundedMetadata(value: unknown): string | null {
+    if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > 256) return null;
+    return value;
   }
 }
 
