@@ -32,17 +32,29 @@ export class AgentContainerInventory implements AgentContainerInventoryPort, Age
 
   /** All containers (not only agent-labelled ones), without the costly --size, so no reference is missed. */
   async listWorkspaceReferences(): Promise<AgentWorkspaceContainerReference[]> {
-    const output = await this.docker.run(['ps', '-aq', '--no-trunc']);
-    const ids = output.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
-    if (!ids.length) return [];
+    let inspected: AgentContainerInventoryItem[];
+    try {
+      inspected = await this.inspectAllContainers();
+    } catch {
+      // A container removed between `ps` and `inspect` fails the whole inspect; re-list once.
+      inspected = await this.inspectAllContainers();
+    }
 
-    return this.parseInspectOutput(await this.docker.run(['inspect', ...ids])).map(item => ({
+    return inspected.map(item => ({
       id:              item.id,
       name:            item.name,
       labels:          item.labels,
       mountSources:    item.mountSources ?? [],
       persistenceHash: item.persistenceHash ?? null,
     }));
+  }
+
+  private async inspectAllContainers(): Promise<AgentContainerInventoryItem[]> {
+    const output = await this.docker.run(['ps', '-aq', '--no-trunc']);
+    const ids = output.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    if (!ids.length) return [];
+
+    return this.parseInspectOutput(await this.docker.run(['inspect', ...ids]));
   }
 
   async listAgentContainers(): Promise<AgentContainerInventoryItem[]> {

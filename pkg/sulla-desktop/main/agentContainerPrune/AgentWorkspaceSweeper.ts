@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { AGENT_PERSISTENCE_KIND_LABEL } from './AgentContainerInventory';
 import { AGENT_WORKSPACE_REMOVE_BATCH_LIMIT } from './GuestConversationWorkspaceRemover';
 
 import type { AgentWorkspaceContainerReferencePort } from './AgentContainerInventory';
@@ -9,6 +10,7 @@ import type { AgentContainerPruneLogger } from './AgentContainerPruner';
 import type {
   AgentContainerInventoryItem,
   AgentContainerPrunePath,
+  AgentWorkspaceContainerReference,
   AgentWorkspaceDirectoryListing,
   AgentWorkspaceGitState,
   AgentWorkspaceGitStateReading,
@@ -18,7 +20,7 @@ import type {
   RemovedAgentWorkspace,
 } from './AgentContainerPruneTypes';
 import type { AgentWorkspaceGitStateReporter } from './AgentWorkspaceGitStateReporter';
-import type { AgentWorkspaceDelegatedEvidence, AgentWorkspaceOwnershipResolver } from './AgentWorkspaceOwnershipResolver';
+import type { AgentWorkspaceDelegatedEvidence, AgentWorkspaceOwnership, AgentWorkspaceOwnershipResolver } from './AgentWorkspaceOwnershipResolver';
 import type { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
 import type { AgentWorkspaceDirectoryPort } from './GuestConversationWorkspaceRemover';
 
@@ -56,22 +58,26 @@ interface PlannedRemoval {
 }
 
 /**
- * One sweep of conversation-workspace directories inside a single-flight prune pass. Directories of
- * containers pruned in this pass are swept immediately; the orphan sweep then covers the rest.
- * Dry runs only plan. Failures are recorded on the receipt and never escape to the container pruner.
+ * One sweep of conversation-workspace directories inside a single-flight prune pass. Containers
+ * pruned in this pass only contribute evidence while the container loop runs; one batched sweep
+ * after the loop covers their directories and the orphans together, so a pass lists directories,
+ * containers and thread rows once. Right before deleting, owning task rows are re-read and any
+ * hash that is no longer finished is dropped. Dry runs only plan. Failures are recorded on the
+ * receipt and never escape to the container pruner.
  */
 export class AgentWorkspaceSweepPass {
   private readonly now: () => number;
   private readonly maxRemovals: number;
-  private readonly deadline: number;
-  private readonly evaluated = new Set<string>();
+  private readonly timeBudgetMs: number;
   private readonly ignoredContainerIds = new Set<string>();
   private readonly delegatedEvidence = new Map<string, AgentWorkspaceDelegatedEvidence>();
   private readonly removed: RemovedAgentWorkspace[] = [];
   private readonly planned: RemovedAgentWorkspace[] = [];
   private readonly skippedCounts: Record<string, number> = {};
   private readonly warnings: string[] = [];
-  private listings?: AgentWorkspaceDirectoryListing[];
+  private references?: AgentWorkspaceContainerReference[];
+  private deadline?: number;
+  private swept = false;
   private failure?: string;
 
   constructor(
@@ -80,13 +86,16 @@ export class AgentWorkspaceSweepPass {
   ) {
     this.now = dependencies.now ?? Date.now;
     this.maxRemovals = Math.min(dependencies.maxRemovalsPerPass ?? AGENT_WORKSPACE_REMOVE_BATCH_LIMIT, AGENT_WORKSPACE_REMOVE_BATCH_LIMIT);
-    this.deadline = this.now() + (dependencies.timeBudgetMs ?? AGENT_WORKSPACE_SWEEP_TIME_BUDGET_MS);
+    this.timeBudgetMs = dependencies.timeBudgetMs ?? AGENT_WORKSPACE_SWEEP_TIME_BUDGET_MS;
   }
 
-  /** The checkout in a delegated container's writable layer dies with `docker rm -v`; log what it held. */
+  /**
+   * The checkout in a container's writable layer dies with `docker rm -v`; log what it held.
+   * Chat containers are reported too (their workspace directories are still never deleted).
+   */
   async reportBeforeContainerRemoval(container: AgentContainerInventoryItem): Promise<void> {
-    const jobId = this.delegatedJobId(container);
-    if (!jobId || this.options.dryRun) return;
+    if (this.options.dryRun) return;
+    const jobId = container.labels['com.sulla.job-id'] || undefined;
     const hash = container.persistenceHash ?? null;
     let reading: AgentWorkspaceGitStateReading = { gitState: null, gitStateError: 'container has no conversation workspace hash' };
     if (hash) {
@@ -100,22 +109,26 @@ export class AgentWorkspaceSweepPass {
     if (report.verdict !== 'clean') this.warnings.push(report.message);
   }
 
-  /** Same-step deletion: the pruned container was the last reference; the policy still decides. */
+  /** Records a pruned container's identity (its labels die with it) for the batched sweep. */
   async sweepPrunedContainer(container: AgentContainerInventoryItem): Promise<void> {
     const jobId = this.delegatedJobId(container);
     const hash = container.persistenceHash ?? null;
     if (!jobId || !hash) return;
     const taskText = container.labels['com.sulla.task-index'];
+    const persistenceKind = container.labels[AGENT_PERSISTENCE_KIND_LABEL];
     this.delegatedEvidence.set(hash, {
       jobId,
       ...(taskText !== undefined && /^\d+$/.test(taskText) ? { taskIndex: Number(taskText) } : {}),
+      ...(persistenceKind ? { persistenceKind } : {}),
     });
     // A dry run plans as if the planned container removal had happened.
     if (this.options.dryRun) this.ignoredContainerIds.add(container.id);
-    await this.sweep(new Set([hash]));
   }
 
+  /** The one batched sweep of this pass: pruned containers' directories and orphans together. */
   async sweepOrphans(): Promise<void> {
+    if (this.swept) return;
+    this.swept = true;
     await this.sweep();
   }
 
@@ -132,26 +145,17 @@ export class AgentWorkspaceSweepPass {
     };
   }
 
-  private async sweep(only?: Set<string>): Promise<void> {
+  private async sweep(): Promise<void> {
+    // The time budget covers the workspace phase only, not the container loop before it.
+    this.deadline = this.now() + this.timeBudgetMs;
     try {
-      const listings = (await this.listDirectories())
-        .filter(listing => !this.evaluated.has(listing.hash) && (!only || only.has(listing.hash)));
+      const listings = await this.dependencies.directories.list();
       if (!listings.length) return;
 
-      const references = (await this.dependencies.references.listWorkspaceReferences())
-        .filter(reference => !this.ignoredContainerIds.has(reference.id));
-      const gitStates = new Map<string, AgentWorkspaceGitState | null>(listings.map(listing => [listing.hash, listing.gitState]));
-      const owners = await this.dependencies.owners.resolve({
-        hashes:            listings.map(listing => listing.hash),
-        references,
-        gitStates,
-        delegatedEvidence: this.delegatedEvidence,
-      });
-
+      const owners = await this.resolveOwners(listings);
       const now = this.now();
       const candidates: PlannedRemoval[] = [];
       for (const listing of listings) {
-        this.evaluated.add(listing.hash);
         const ownership = owners.get(listing.hash) ?? { owner: { kind: 'unknown' as const }, referencedByContainer: true };
         const decision = this.dependencies.policy.assess({
           hash:                  listing.hash,
@@ -196,27 +200,33 @@ export class AgentWorkspaceSweepPass {
     const remaining = this.maxRemovals - this.removed.length;
     const batch = candidates.slice(0, Math.max(0, remaining));
     for (let index = batch.length; index < candidates.length; index++) this.increment('batch-limit-reached');
-    const budgetMs = this.deadline - this.now();
     if (!batch.length) return;
-    if (budgetMs <= 0) {
+    if (this.remainingBudgetMs() <= 0) {
       batch.forEach(() => this.increment('time-budget-exhausted'));
       return;
     }
+    const confirmed = await this.recheckOwners(batch);
+    if (!confirmed.length) return;
 
     // Log first: unpushed or unknown git state is visible before anything is deleted.
     const verdicts = new Map<string, RemovedAgentWorkspace['gitState']>();
-    for (const candidate of batch) {
+    for (const candidate of confirmed) {
       const report = this.dependencies.reporter.report(`agent workspace ${ candidate.listing.hash }`, candidate.decision.jobId, candidate.listing);
       verdicts.set(candidate.listing.hash, report.verdict);
       if (report.verdict !== 'clean') this.warnings.push(report.message);
     }
 
-    const requests: AgentWorkspaceRemovalRequest[] = batch.map(candidate => ({
+    const requests: AgentWorkspaceRemovalRequest[] = confirmed.map(candidate => ({
       hash:               candidate.listing.hash,
       notModifiedAfterMs: candidate.decision.notModifiedAfterMs,
     }));
-    const results = new Map((await this.dependencies.directories.remove(requests, budgetMs)).map(result => [result.hash, result]));
-    for (const candidate of batch) {
+    const remainingMs = this.remainingBudgetMs();
+    if (remainingMs <= 0) {
+      confirmed.forEach(() => this.increment('time-budget-exhausted'));
+      return;
+    }
+    const results = new Map((await this.dependencies.directories.remove(requests, remainingMs)).map(result => [result.hash, result]));
+    for (const candidate of confirmed) {
       const result = results.get(candidate.listing.hash);
       if (!result?.removed) {
         const reason = result?.skippedReason ?? 'not-returned';
@@ -230,16 +240,66 @@ export class AgentWorkspaceSweepPass {
     }
   }
 
-  private async listDirectories(): Promise<AgentWorkspaceDirectoryListing[]> {
-    this.listings ??= await this.dependencies.directories.list();
+  private async resolveOwners(listings: AgentWorkspaceDirectoryListing[]): Promise<Map<string, AgentWorkspaceOwnership>> {
+    return this.dependencies.owners.resolve({
+      hashes:            listings.map(listing => listing.hash),
+      references:        await this.workspaceReferences(),
+      gitStates:         new Map<string, AgentWorkspaceGitState | null>(listings.map(listing => [listing.hash, listing.gitState])),
+      delegatedEvidence: this.delegatedEvidence,
+    });
+  }
 
-    return this.listings;
+  /**
+   * A reopen, parked resume or restart recovery can launch for the same thread after the first
+   * read. Re-read ownership (fresh thread and job rows) and re-apply the policy; keep only hashes
+   * that are still removable. Any failure keeps the whole batch.
+   */
+  private async recheckOwners(batch: PlannedRemoval[]): Promise<PlannedRemoval[]> {
+    let owners: Map<string, AgentWorkspaceOwnership>;
+    try {
+      owners = await this.resolveOwners(batch.map(candidate => candidate.listing));
+    } catch (error) {
+      batch.forEach(() => this.increment('recheck-failed'));
+      this.dependencies.logger.warn(`Kept ${ batch.length } agent workspaces: ownership recheck before removal failed: ${ String(error) }`);
+
+      return [];
+    }
+    const now = this.now();
+
+    return batch.filter((candidate) => {
+      const ownership = owners.get(candidate.listing.hash) ?? { owner: { kind: 'unknown' as const }, referencedByContainer: true };
+      const decision = this.dependencies.policy.assess({
+        hash:                  candidate.listing.hash,
+        owner:                 ownership.owner,
+        referencedByContainer: ownership.referencedByContainer,
+        newestMtimeMs:         candidate.listing.newestShallowMtimeMs,
+        legacyRepoPresent:     candidate.listing.legacyRepoPresent,
+        unsafe:                candidate.listing.unsafe,
+      }, now, this.options.path);
+      if (decision.remove) return true;
+      this.increment(`recheck-${ decision.reason }`);
+      this.dependencies.logger.info(`Kept agent workspace ${ candidate.listing.hash }: ${ decision.reason } on the recheck before removal`);
+
+      return false;
+    });
+  }
+
+  private remainingBudgetMs(): number {
+    return (this.deadline ?? this.now() + this.timeBudgetMs) - this.now();
+  }
+
+  private async workspaceReferences(): Promise<AgentWorkspaceContainerReference[]> {
+    this.references ??= await this.dependencies.references.listWorkspaceReferences();
+
+    return this.references.filter(reference => !this.ignoredContainerIds.has(reference.id));
   }
 
   private delegatedJobId(container: AgentContainerInventoryItem): string | undefined {
     const jobId = container.labels['com.sulla.job-id'];
     if (!jobId || jobId.startsWith('chat-')) return undefined;
     if (container.labels['com.sulla.launch-kind'] === 'chat') return undefined;
+    // Tab agents launch as delegated jobs but own a conversation-keyed workspace.
+    if (container.labels[AGENT_PERSISTENCE_KIND_LABEL] === 'conversation') return undefined;
 
     return jobId;
   }

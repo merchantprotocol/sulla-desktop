@@ -64,3 +64,42 @@ export class GuestAtomicFileWriter implements GuestAtomicFileWriterPort {
     await this.guestCommand(['python3', '-c', GuestAtomicFileWriter.SCRIPT, directory, name], content, this.timeoutMs);
   }
 }
+
+/**
+ * Marks an existing conversation-workspace directory as in use right before a launch reuses it:
+ * bumps the directory's mtime and (re)writes `<hash>/.launch-lease`. The prune pass's guest
+ * remover refuses any tree with something newer than its cutoff, so a reopen, parked resume or
+ * restart recovery that races a sweep keeps its directory. A missing directory is left alone
+ * (the launch creates it fresh); links are never followed.
+ */
+export class GuestWorkspaceLaunchLease {
+  static readonly LEASE_FILE = '.launch-lease';
+
+  private static readonly SCRIPT = [
+    'import os, sys, time',
+    'root, name, lease = sys.argv[1:]',
+    'if os.path.realpath(root) != root: sys.exit(73)',
+    'rfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)',
+    'try:',
+    ' try:',
+    '  hfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=rfd)',
+    ' except FileNotFoundError:',
+    '  sys.exit(0)',
+    ' try:',
+    '  fd = os.open(lease, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=hfd)',
+    '  with os.fdopen(fd, "w") as out:',
+    '   out.write("%d\\n" % int(time.time() * 1000))',
+    '  os.utime(hfd)',
+    ' finally:',
+    '  os.close(hfd)',
+    'finally:',
+    ' os.close(rfd)',
+  ].join('\n');
+
+  constructor(private readonly guestCommand: GuestCommandPort, private readonly root: string, private readonly timeoutMs = 10_000) {}
+
+  async touch(hash: string): Promise<void> {
+    if (!/^[0-9a-f]{32}$/.test(hash)) throw new Error(`Refusing launch lease for invalid workspace hash ${ hash }`);
+    await this.guestCommand(['python3', '-c', GuestWorkspaceLaunchLease.SCRIPT, this.root, hash, GuestWorkspaceLaunchLease.LEASE_FILE], undefined, this.timeoutMs);
+  }
+}

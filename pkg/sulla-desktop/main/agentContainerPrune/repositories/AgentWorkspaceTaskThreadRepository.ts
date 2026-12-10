@@ -8,6 +8,8 @@ import type { AgentWorkspaceTaskThreadRow } from '../AgentContainerPruneTypes';
 
 export interface AgentWorkspaceTaskThreadPort {
   taskThreads(): Promise<AgentWorkspaceTaskThreadRow[]>;
+  /** Which of these job ids still have an agent_jobs row; a missing id is a truly missing job. */
+  existingJobIds(jobIds: string[]): Promise<Set<string>>;
 }
 
 type TaskThreadRecord = {
@@ -29,7 +31,7 @@ export class AgentWorkspaceTaskThreadRepository implements AgentWorkspaceTaskThr
 
   async taskThreads(): Promise<AgentWorkspaceTaskThreadRow[]> {
     const rows = await this.connection.select<TaskThreadRecord>(`SELECT t.thread_id, t.job_id, t.task_index,
-        t.task_status, t.finished_at_ms, t.visibility, j.status AS job_status
+        t.task_status, t.finished_at_ms, COALESCE(t.visibility, j.visibility) AS visibility, j.status AS job_status
       FROM agent_job_tasks t JOIN agent_jobs j ON j.job_id = t.job_id
       WHERE t.thread_id IS NOT NULL`);
 
@@ -48,5 +50,16 @@ export class AgentWorkspaceTaskThreadRepository implements AgentWorkspaceTaskThr
         visibility:   typeof row.visibility === 'string' ? row.visibility : null,
       }];
     });
+  }
+
+  async existingJobIds(jobIds: string[]): Promise<Set<string>> {
+    const unique = [...new Set(jobIds.filter(jobId => typeof jobId === 'string' && jobId))];
+    if (!unique.length) return new Set();
+    const rows = await this.connection.select<{ job_id: string }>(
+      'SELECT job_id FROM agent_jobs WHERE job_id = ANY($1::text[])',
+      [unique as unknown as string],
+    );
+
+    return new Set(rows.map(row => String(row.job_id)));
   }
 }

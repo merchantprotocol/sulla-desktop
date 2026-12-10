@@ -483,6 +483,7 @@ main()
       containerName: typeof value.containerName === 'string' ? value.containerName : '',
       jobId:         typeof value.jobId === 'string' && value.jobId ? value.jobId : null,
       taskIndex:     value.taskIndex !== null && Number.isSafeInteger(taskIndex) && taskIndex >= 0 ? taskIndex : null,
+      persistenceKind: value.persistenceKind === 'conversation' || value.persistenceKind === 'delegated' ? value.persistenceKind : null,
       repos,
       error:         typeof value.error === 'string' && value.error ? value.error : null,
     };
