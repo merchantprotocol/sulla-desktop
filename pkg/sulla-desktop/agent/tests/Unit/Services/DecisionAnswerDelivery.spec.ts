@@ -251,6 +251,15 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     CREATE TABLE human_decisions (
       id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+    CREATE TABLE agent_jobs (
+      job_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ,
+      task_count INTEGER NOT NULL DEFAULT 0, results JSONB NOT NULL DEFAULT '[]', tasks JSONB NOT NULL DEFAULT '[]', error TEXT,
+      parent_channel TEXT, parent_thread_id TEXT, parent_agent_id TEXT, visibility TEXT, parent_job_id TEXT,
+      parent_task_index INTEGER, project_task_ids JSONB NOT NULL DEFAULT '[]', completion_delivered_at TIMESTAMPTZ,
+      waiting_on_children INTEGER NOT NULL DEFAULT 0, restart_resume_count INTEGER NOT NULL DEFAULT 0,
+      dismissed_at TIMESTAMPTZ, stopped_by JSONB, stop_reason TEXT, orphaned_child_notices JSONB NOT NULL DEFAULT '[]'
+    );
+    CREATE TABLE agent_job_tasks (job_id TEXT NOT NULL, thread_id TEXT NOT NULL);
   `;
   const answer = (agentId?: string) => [{ target: agentId ? { agentId } : {}, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'decision-answer:qa-late-grok-role-20261117', answerAttempt: 'a' } } }];
   let pg: any;
@@ -272,6 +281,12 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     vi.spyOn(postgresClient, 'query').mockImplementation(async(text: string, params?: any[]) => (await db.query(text, params)).rows as any);
     vi.spyOn(postgresClient, 'queryAll').mockImplementation(async(text: string, params?: any[]) => (await db.query(text, params)).rows as any);
     vi.spyOn(postgresClient, 'queryOne').mockImplementation(async(text: string, params?: any[]) => ((await db.query(text, params)).rows[0] ?? null) as any);
+    // The agent-job repository uses DesktopPostgresConnection/queryWithResult;
+    // keep that admission lookup on the same isolated SQL fixture too.
+    vi.spyOn(postgresClient, 'queryWithResult').mockImplementation(async(text: string, params?: any[]) => {
+      const result = await pg.query(text, params ?? []);
+      return { ...result, rowCount: result.affectedRows ?? null } as any;
+    });
     return db;
   }
 

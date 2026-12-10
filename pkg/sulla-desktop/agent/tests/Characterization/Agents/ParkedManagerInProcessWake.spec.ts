@@ -92,10 +92,12 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
    * A bare, un-constructed instance — skips the constructor's initialize()
    * (WebSocket channel subscriptions, scheduler, completion-recovery sweep),
    * matching the convention ParkedManagerWakeBusyGuard.spec.ts already uses.
-   * Only handleCompletionWake's own reads (activeAborts) are seeded.
+   * Seed the lifecycle readiness signal and abort map used by the completion
+   * wake path, while keeping all unrelated constructor services absent.
    */
   function bareInstance(): InstanceType<typeof BackendGraphWebSocketService> {
     const instance = Object.create(BackendGraphWebSocketService.prototype);
+    (instance as any).recoveryAbort = new AbortController();
     (instance as any).activeAborts = new Map();
     (instance as any).resumeContexts = new Map();
     (instance as any).readinessWaits = new Map();
@@ -609,6 +611,10 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
       notices.stop();
       await agentWaitProvider.cancel(parent.jobId, 0);
       await database.query('DELETE FROM human_decisions WHERE id=$1', [decisionId]);
+      // Keep this intentionally unread lifecycle message scoped to this test;
+      // the following recovery characterization replays every pending notice.
+      await database.query(`DELETE FROM agent_inbox_messages
+        WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
     }
   });
 
