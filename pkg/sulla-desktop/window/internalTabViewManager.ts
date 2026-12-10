@@ -364,7 +364,7 @@ export class InternalTabViewManager {
     timeout = this.clock.setTimeout(() => {
       if (this.tabs.get(tabId) !== tab || tab.view !== view) return;
       if (!webContents.isDestroyed()) {
-        try { webContents.destroy(); } catch { /* close was already completed */ }
+        try { (webContents as Electron.WebContents & { destroy(): void }).destroy(); } catch { /* close was already completed */ }
       }
       if (webContents.isDestroyed()) finish();
     }, this.beforeUnloadTimeoutMs);
@@ -374,7 +374,7 @@ export class InternalTabViewManager {
       webContents.close({ waitForBeforeUnload: true });
     } catch {
       if (!webContents.isDestroyed()) {
-        try { webContents.destroy(); } catch { /* already gone */ }
+        try { (webContents as Electron.WebContents & { destroy(): void }).destroy(); } catch { /* already gone */ }
       }
       if (webContents.isDestroyed()) finish();
     }
