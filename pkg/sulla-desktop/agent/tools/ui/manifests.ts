@@ -55,4 +55,28 @@ export const uiToolManifests: ToolManifest[] = [
     sideEffect:      'read',
     loader:          () => import('./storage_cleanup_preview'),
   },
+  {
+    name:        'agent_container_prune',
+    description: 'Run one desktop-local pass over finished Sulla agent containers. Defaults to a dry run; set dryRun=false to remove only stopped, terminal-job agent containers. simulateUsagePercent can exercise the pressure path without changing disk usage.',
+    category:    'ui',
+    schemaDef:   {
+      dryRun: {
+        type:        'boolean',
+        optional:    true,
+        default:     true,
+        description: 'Report containers that would be removed without changing Docker state. Defaults to true.',
+      },
+      simulateUsagePercent: {
+        type:        'number',
+        optional:    true,
+        description: 'Simulate initial VM and Mac disk usage for this pass (0-100). Invalid readings fail closed for pressure pruning.',
+      },
+    },
+    operationTypes:  ['execute'],
+    executionTarget: 'desktop-local',
+    placements:      ['desktop'],
+    relayable:       false,
+    sideEffect:      'write',
+    loader:          () => import('./agent_container_prune'),
+  },
 ];
