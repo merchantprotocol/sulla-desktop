@@ -92,12 +92,12 @@ describe('VM storage retention safety', () => {
 });
 
 describe('provider CLI retention', () => {
-  // Story: Provider CLI cleanup keeps the selected version, its previous version, and delegates every deletion to the mounted-path safety guard
+  // Story: Provider CLI cleanup keeps the selected version, its previous version, and every version pinned by a reopenable task
   // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, L7
-  // Catches: selected or rollback CLI versions entering the deletion request
-  it('deletes only versions older than selected plus previous', async() => {
+  // Catches: selected, rollback, or task-pinned CLI versions entering the deletion request
+  it('deletes only old versions that are neither rollback nor task-pinned', async() => {
     const deleted: string[][] = [];
-    const versions = ['4.0.0', '3.0.0', '2.0.0', '1.0.0'];
+    const versions = ['4.0.0', '3.0.0', '2.0.0', '1.0.0', '0.5.0'];
     const pruner = new ProviderCliVersionPruner(
       { read: async() => ({ 'claude-code': '3.0.0' }) },
       {
@@ -105,12 +105,13 @@ describe('provider CLI retention', () => {
         delete: async(_root, names) => { deleted.push([...names]); return []; },
       },
       (current, candidate) => current === undefined || Number(candidate.split('.')[0]) > Number(current.split('.')[0]),
+      { pinnedVersions: async() => new Map([['claude-code', new Set(['1.0.0'])]]) },
     );
 
     const result = await pruner.prune();
     const claude = result.find(item => item.provider === 'claude-code');
 
-    expect(claude?.kept).toEqual(['4.0.0', '3.0.0', '2.0.0']);
-    expect(deleted).toContainEqual(['1.0.0']);
+    expect(claude?.kept).toEqual(['4.0.0', '3.0.0', '2.0.0', '1.0.0']);
+    expect(deleted).toContainEqual(['0.5.0']);
   });
 });

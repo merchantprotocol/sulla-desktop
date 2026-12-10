@@ -104,6 +104,30 @@ describe('GitMirrorCache', () => {
     expect(records).toHaveLength(2);
     expect(records.every(record => record.mirrorCount === 1 && record.mirrorBytes > 0)).toBe(true);
   });
+
+  // Story: Git-cache maintenance never prunes objects because container clones may borrow them through alternates
+  // Asked: 2026-12-10 · Source: Jonathon storage-retention review R2 relayed by Coding Manager
+  // Catches: pack consolidation dropping an unreachable object that an agent container still depends on
+  it('keeps unreachable objects while consolidating accumulated packs', async() => {
+    const fixture = await createFixture();
+    const cache = createCache(fixture, runGuest, async() => 'synthetic-github-pat-not-for-logs');
+    const mirror = await cache.ensure('acme', 'repo');
+    let borrowedObject = '';
+
+    for (let index = 0; index < 10; index += 1) {
+      const objectFile = path.join(fixture.root, `borrowed-${ index }.txt`);
+      await writeFile(objectFile, `borrowed object ${ index }\n`);
+      const objectId = await git(mirror, 'hash-object', '-w', objectFile);
+      if (index === 0) borrowedObject = objectId;
+      await runGuest(['git', '-C', mirror, 'pack-objects', path.join(mirror, 'objects/pack/pack')], `${ objectId }\n`);
+      await rm(path.join(mirror, 'objects', objectId.slice(0, 2), objectId.slice(2)), { force: true });
+    }
+
+    const [result] = await cache.maintain();
+
+    expect(result).toMatchObject({ repository: 'acme/repo', status: 'repacked', packsBefore: 10 });
+    await expect(git(mirror, 'cat-file', '-e', borrowedObject)).resolves.toBe('');
+  });
 });
 
 function createCache(fixture: Fixture, run: GitMirrorGuestRunner, tokenProvider: () => Promise<string | undefined>): GitMirrorCache {
