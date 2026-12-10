@@ -114,7 +114,7 @@
         @update:camera-shape="cameraShape = $event"
         @swap="swapAssignments"
         @show-screen-menu="showScreenContextMenu"
-        @show-camera-menu="showCameraContextMenu($event, pipSource?.id)"
+        @show-camera-menu="showCameraContextMenu"
       />
 
       <LayoutBar
@@ -476,6 +476,7 @@ import { listAudioDevices } from './capture-studio/composables/useMicCapture';
 import { useMicRecording, type MicQualityMode } from './capture-studio/composables/useMicRecording';
 import { CaptureSessionLifecycle } from './capture-studio/effects/CaptureSessionLifecycle';
 import { CapturePipAssignmentPolicy } from './capture-studio/services/CapturePipAssignmentPolicy';
+import { CapturePipSlotPicker, type CapturePipSlot } from './capture-studio/services/CapturePipSlotPicker';
 import { CaptureSourceTileReplacer } from './capture-studio/services/CaptureSourceTileReplacer';
 import { CaptureWatchDeviceCatalog } from './capture-studio/services/CaptureWatchDeviceCatalog';
 import { CaptureWatchSourceProjector, type CaptureWatchDeviceOption } from './capture-studio/services/CaptureWatchSourceProjector';
@@ -593,6 +594,7 @@ function toggleSourcePause(id: string): void {
 
 const assign = reactive({ primary: 'screen', pip: 'cam' });
 const pipAssignmentPolicy = new CapturePipAssignmentPolicy();
+const pipSlotPicker = new CapturePipSlotPicker();
 
 interface Source {
   id:      string;
@@ -1646,7 +1648,22 @@ function sourceActionItems(sourceId: string): CtxMenuItem[] {
   ];
 }
 
-async function showScreenContextMenu(e: MouseEvent, sourceId = 'screen') {
+function showPipSlotMenu(slot?: CapturePipSlot): CtxMenuItem | null {
+  if (currentLayout.value !== 'pip' || !slot) return null;
+  return {
+    id: 'sub-show',
+    label: 'Show',
+    children: pipSlotPicker.options(slot, assign, sources).map(option => ({
+      id: option.id,
+      label: option.label,
+      active: option.active,
+      action: () => pipSlotPicker.pick(slot, option.id, assign, sources),
+    })),
+    action: () => {},
+  };
+}
+
+async function showScreenContextMenu(e: MouseEvent, sourceId = 'screen', slot?: CapturePipSlot) {
   try {
     const targetSource = sources.find(source => source.id === sourceId && source.type === 'screen');
     if (!targetSource) return;
@@ -1686,7 +1703,9 @@ async function showScreenContextMenu(e: MouseEvent, sourceId = 'screen') {
       },
     ];
 
+    const showItem = showPipSlotMenu(slot);
     ctxMenu.items = [
+      ...(showItem ? [showItem] : []),
       ...sourceActionItems(sourceId),
       { id: 'sub-sources', label: 'Sources', children: sourceChildren, action: () => {} },
       { id: 'sub-quality', label: 'Quality', children: qualityChildren, action: () => {} },
@@ -1760,7 +1779,7 @@ const cameraContextItems = computed(() => {
 });
 watch(mediaSources.cameraEffectError, message => { if (message) statusMessage.value = message; });
 
-async function showCameraContextMenu(e: MouseEvent, sourceId = 'cam') {
+async function showCameraContextMenu(e: MouseEvent, sourceId = 'cam', slot?: CapturePipSlot) {
   try {
     activeCameraMenuSourceId.value = sourceId;
     const cameras = await mediaSources.listVideoDevices();
@@ -1777,7 +1796,9 @@ async function showCameraContextMenu(e: MouseEvent, sourceId = 'cam') {
       ['1080p', '720p', '480p'], 'Auto (device default)',
     );
 
+    const showItem = showPipSlotMenu(slot);
     ctxMenu.items = [
+      ...(showItem ? [showItem] : []),
       ...sourceActionItems(sourceId),
       { id: 'sub-sources', label: 'Sources', children: deviceChildren, action: () => {} },
       { id: 'sub-quality', label: 'Quality', children: qualityChildren, action: () => {} },
