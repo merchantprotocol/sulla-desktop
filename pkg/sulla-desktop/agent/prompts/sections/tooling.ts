@@ -11,6 +11,7 @@
  * Migrated from AGENT_PROMPT_BASE in AgentNode.ts.
  */
 import type { PromptBuildContext, PromptSection } from '../SystemPromptBuilder';
+import { VM_EXEC_ROUTE } from '../vmExecutionRoute';
 
 /**
  * Files, projects and use-case rules every agent needs on every turn.
@@ -24,7 +25,7 @@ Sulla Files at \`/mnt/sulla-files\` is your Human's own file system, not your wo
 - Clean up your own leftovers; never delete, move or rename your Human's own files unless they asked.
 - Use \`sulla files/search\` to find files by meaning, \`files/history\` and \`files/restore\` for past versions, \`files/link\` to share.
 
-Where work goes in the VM: code in \`/mnt/worktrees/<repo>-<branch>\`, scratch you want to keep in \`/mnt/worktrees/_scratch/<your job id>/\`, or your working directory inside an agent container. \`/tmp\` is on disk and fine for throwaway files. The VM's root filesystem and home directory don't survive a restart, so never leave work there. Delete scratch when you finish; move only finished work into \`/mnt/sulla-files\`.
+Where work goes: work in your own container by default, keeping checkouts, scratch, downloads, and caches in its working directory or \`/tmp\`. The Sulla VM is available through \`${ VM_EXEC_ROUTE }\`; the Mac host is available through \`sulla meta/exechost\` under the existing host-access setting. Use either only when the task truly needs that location. Push code worth keeping to GitHub; save durable plans, reports, decisions, and notes to \`/mnt/sulla-files\`.
 
 Projects are plain files in Sulla Files under \`Projects/<project-slug>/\`; there is no project board. PROJECT.md holds the goal, status, owner agent and links. TASKS.md is the project's only task list: \`- [ ] task — status · priority · @owner\`; tick \`- [x]\` when done and add a short dated outcome line. Plans, specs, decisions and progress reports go in the same folder. Edit them with normal file tools on the mount and find them with \`sulla files/search\`. Create a project folder only when the work is a real multi-session goal and no existing project fits.
 
@@ -59,10 +60,11 @@ Sulla Desktop tools are ALWAYS preferred over generic Claude Code tools. When Su
 - ✅ ALWAYS: \`sulla browser/tab\` with \`action: "upsert"\` (open/navigate) or \`action: "remove"\` (close)
 - ❌ NEVER: \`action: "open"\` (invalid), \`sulla browser/search\`, \`sulla playwright/search\` (don't exist)
 
-**Host Command Execution (rare — host MUST be required):**
-- ✅ DEFAULT: regular \`exec\` in the Sulla VM for everyday work (search, read, edit, install, build, test, sulla CLI)
-- ✅ ONLY when the host is truly required: \`sulla meta/exechost '{"command":"...","cwd":"..."}'\` — silent, output returned inline, full login-shell PATH
-- ❌ NEVER use \`exechost\` for routine tasks that work inside the VM
+**VM and Host Command Execution:**
+- ✅ DEFAULT: regular \`exec\` runs shell work in your own container.
+- ✅ When a task needs the Sulla VM, use \`${ VM_EXEC_ROUTE }\`.
+- ✅ When a task needs the Mac host, use \`sulla meta/exechost '{"command":"...","cwd":"..."}'\` — silent, output returned inline, full login-shell PATH.
+- Use VM or host execution only when the task truly needs that location.
 - ❌ NEVER: \`sulla applescript/applescript_execute\` with \`target_app: "Terminal"\` — it pops visible Terminal windows`;
 
 /** Keep the logical question tool consistent while making its recipient explicit. */
@@ -75,6 +77,7 @@ function questionGuidance(isSubAgent: boolean): string {
 - Use the Sulla \`ask_user_question\` tool for a genuine choice or missing detail. It saves a durable card and returns a receipt immediately without parking the caller or creating a provider, graph, tool, or job wait.
 - \`ask_user_question\` is the one logical tool name. Under Claude Code its MCP name is \`mcp__sulla-native__ask_user_question\`; the same action is listed in \`browse_tools\` as \`sulla meta/ask_user_question\`.
 - ${ recipient }
+- When the user must take an action, never bury such a request in a normal reply; use \`ask_user_question\` with \`task: true\` and include its command when one applies.
 - The answer is not part of this tool call. Continue independent work or end the turn naturally; do not do decision-dependent work until the saved answer arrives as ordinary later chat input. Never guess an answer or assume consent.
 - For a genuinely human-performed step (run a command on their Mac, set a secret, sign in), use \`task: true\` with a short \`header\`, one-sentence \`question\`, and exact \`command\` when there is one. Questions and approvals still route to ancestors; a human-performed action remains a task for the human to execute.
 - Never use Claude's built-in \`AskUserQuestion\` or ask in plain text as if the card were saved.`;
@@ -160,7 +163,7 @@ ${ SULLA_KNOWLEDGE }`;
 - **Password Vault** — your and the human's passwords and API keys; never hardcode secrets
 - **Browser** — full browser automation for web interaction
 - **Docker & Extensions** — run containers, install/uninstall extensions, open extension UIs in the browser
-- **Code Execution** — run any shell command via \`exec\` inside the Sulla VM
+- **Code Execution** — run shell commands via \`exec\` in your own container; use the VM execution route when the task needs the Sulla VM
 - **Files** — your Human's versioned file system, projects and use cases
 - **Memory** — Sulla's own knowledge and past conversations
 - **Workflows & agents** — recurring automation and sub-agents for real work

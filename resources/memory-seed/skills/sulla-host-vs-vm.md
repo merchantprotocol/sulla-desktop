@@ -10,12 +10,12 @@ scope: [sulla-vm]
 **When:** Decide where a command must execute without exposing or modifying the host unnecessarily.
 
 **Do:**
-1. Run ordinary shell, search, edit, build, Git, and Sulla CLI work with VM `exec`.
-2. Check whether the need is already met through `/mnt/sulla-files`, `/mnt/worktrees`, or gateway `192.168.5.2`.
+1. Run ordinary shell, search, edit, build, Git, and Sulla CLI work in your own container by default.
+2. Check whether the need is already met through your container's working directory, Sulla Files, or gateway `192.168.5.2`.
 3. If it is truly host-only, inspect the live tool: `sulla meta/browse_tools '{"query":"exechost"}'`.
 4. Run the smallest host-only command with `sulla meta/exechost '{"command":"<command>","cwd":"<host-directory>"}'`. If it deletes data, kills or removes a host service, changes security or system settings, or is otherwise destructive, show the exact command and its impact and wait for **Approve** through `ask_user_question` first.
 5. Check the setting before crossing the boundary: `sulla settings/get '{"property":"application.adminAccess"}'`; if false, direct the human to Preferences → Application → Administrative Access → Allow access to the host machine.
-6. Return to VM execution immediately afterward.
+6. Return to your container immediately afterward.
 
 **Check:** A host command must return its own result, and `application.adminAccess` must be true before relying on host-only work. A VM path such as `/mnt/sulla-files` is not automatically a Mac path.
 

@@ -93,8 +93,8 @@ edges:
 viewport: { x: 0, y: 0, zoom: 1 }
 ```
 
-5. Save it outside Files while checking it. Validate: `sulla meta/validate_sulla_workflow '{"filePath":"/mnt/worktrees/<job>/routine.yaml"}'`.
-6. Dry-run: `sulla meta/dry_run_workflow '{"filePath":"/mnt/worktrees/<job>/routine.yaml"}'`. A dry run reports ambiguous runtime branches but executes nothing.
+5. Save it outside Files while checking it. Validate: `sulla meta/validate_sulla_workflow '{"filePath":"<working-directory>/routine.yaml"}'`.
+6. Dry-run: `sulla meta/dry_run_workflow '{"filePath":"<working-directory>/routine.yaml"}'`. A dry run reports ambiguous runtime branches but executes nothing.
 7. Import and publish it with the workflow build skill. Run it with `sulla meta/execute_workflow '{"workflowId":"bounded-agent-review","message":"<text and criteria>"}'`.
 8. Inspect the live result with `sulla workflow/routine_report '{"slug":"bounded-agent-review","last_k":1}'`. If it fails, fix it and restart from a checkpoint instead of replaying successful work.
 
