@@ -306,7 +306,8 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           WHERE singleton_id = 1
           RETURNING live_bytes::text AS live_bytes
         `, [insertedBytes, inserted]);
-        const liveBytes = Number(storageRows.rows[0]?.live_bytes ?? 0);
+        // A missing state row counts as zero live bytes, as before: the batch alone must fit the cap.
+        const liveBytes = storageRows.rows[0] ? Number(storageRows.rows[0].live_bytes) : insertedBytes;
         if (liveBytes > (input.maxStorageBytes ?? Number.MAX_SAFE_INTEGER)) {
           throw new AgentTranscriptStorageCapacityError();
         }
