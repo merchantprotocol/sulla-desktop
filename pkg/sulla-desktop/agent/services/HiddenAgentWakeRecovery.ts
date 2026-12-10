@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { AgentJob } from '../tools/agents/jobRegistry';
+import { RecoveryScheduler, type RecoveryTask } from './RecoveryScheduler';
 
 export interface HiddenWorkerGraphStore { get(threadId: string): { metadata: any } | undefined }
 export interface ActiveAgentJobs { list(): Promise<AgentJob[]>; getJob(jobId: string): Promise<AgentJob | undefined> }
@@ -44,14 +45,18 @@ export class HiddenAgentWakeRecovery {
   private readonly resumesByThread = new Map<string, { jobId: string; taskIndex: number; generation: number; promise: Promise<void> }>();
   private readonly awakeWaiters = new Set<() => void>();
   private awake = true;
+  private readonly scheduler: RecoveryScheduler;
 
   constructor(
     private readonly jobs: ActiveAgentJobs,
     private readonly runs: HiddenAgentRunInterrupter,
     private readonly resumeTask: HiddenWorkerResume,
     private readonly decisions: PendingDecisionReader = { hasPendingDecision: async() => false },
-    private readonly backoff: WakeRetryBackoff = new WakeRetryBackoff(),
-  ) {}
+    backoff: WakeRetryBackoff = new WakeRetryBackoff(),
+    scheduler?: RecoveryScheduler,
+  ) {
+    this.scheduler = scheduler ?? new RecoveryScheduler({ initialDelayMs: backoff.delayFor(0), maxDelayMs: backoff.delayFor(6) });
+  }
 
   /** A repeated suspend before resume keeps every task interrupted so far, not just the latest capture. */
   suspend(): void {
@@ -63,14 +68,26 @@ export class HiddenAgentWakeRecovery {
       : capture;
   }
 
-  async resume(): Promise<void> {
+  async resume(additionalTasks: RecoveryTask[] = []): Promise<void> {
     const suspended = this.suspendedTasks;
     this.suspendedTasks = undefined;
     this.awake = true;
     for (const wake of this.awakeWaiters) wake();
     this.awakeWaiters.clear();
-    if (!suspended) return;
-    await Promise.all((await suspended).map(task => this.resumeSerialized(task)));
+    const interrupted = suspended ? await suspended : [];
+    const tasks = [
+      ...additionalTasks,
+      ...interrupted.map(task => this.toRecoveryTask(task)),
+    ];
+    await this.scheduler.runStage({ name: 'resumes', tasks, concurrency: 3 });
+  }
+
+  private toRecoveryTask(task: InterruptedHiddenTask): RecoveryTask {
+    return {
+      id: `agent-job:${ task.job.jobId }:${ task.taskIndex }`,
+      priority: task.job.createdAt ?? 0,
+      run: () => this.resumeSerialized(task),
+    };
   }
 
   private resumeSerialized(task: InterruptedHiddenTask): Promise<void> {
@@ -85,14 +102,12 @@ export class HiddenAgentWakeRecovery {
   }
 
   private async resumeUntilSettled(task: InterruptedHiddenTask): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
-      await this.waitUntilAwake();
-      if (!await this.isCurrentOwner(task)) return;
-      if (await this.resumeTask(task.job, task.taskIndex, task.generation, task.threadId) !== 'deferred') return;
-      // Decision delivery wakes a worker waiting on a decision; polling here would spin for as long as the human takes.
-      if (await this.decisions.hasPendingDecision(task.threadId).catch(() => false)) return;
-      await this.waitBeforeRetry(this.backoff.delayFor(attempt));
-    }
+    await this.waitUntilAwake();
+    if (!await this.isCurrentOwner(task)) return;
+    if (await this.resumeTask(task.job, task.taskIndex, task.generation, task.threadId) !== 'deferred') return;
+    // A pending decision has its own durable delivery path; retrying here would compete with it.
+    if (await this.decisions.hasPendingDecision(task.threadId).catch(() => false)) return;
+    throw new Error('Hidden worker recovery dispatch deferred');
   }
 
   private merge(first: InterruptedHiddenTask[], second: InterruptedHiddenTask[]): InterruptedHiddenTask[] {
@@ -111,13 +126,6 @@ export class HiddenAgentWakeRecovery {
   private async waitUntilAwake(): Promise<void> {
     if (this.awake) return;
     await new Promise<void>(resolve => this.awakeWaiters.add(resolve));
-  }
-
-  private waitBeforeRetry(delayMs: number): Promise<void> {
-    return new Promise(resolve => {
-      const timer = setTimeout(resolve, delayMs);
-      timer.unref?.();
-    });
   }
 
   private async captureInterruptedTasks(): Promise<InterruptedHiddenTask[]> {

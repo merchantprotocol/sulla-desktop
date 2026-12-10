@@ -962,81 +962,56 @@ export function initSullaEvents(): void {
     }
   });
 
-  // Unlock can restore a network path without a full system resume.
-  powerMonitor.on('unlock-screen', resetFilesConnections);
+  const runStagedSystemRecovery = (trigger: 'resume' | 'unlock-screen'): void => {
+    if (trigger === 'resume') console.log('[Power] System resumed');
+    else console.log('[Power] Screen unlocked; staging wake recovery');
 
-  powerMonitor.on('resume', () => {
-    console.log('[Power] System resumed');
-    resetFilesConnections();
+    const connectivityTasks = [
+      { id: 'files:connection-reset', run: () => resetFilesConnections() },
+      {
+        id: 'desktop-relay:resume',
+        run: () => { const { getDesktopRelayClient } = require('@pkg/main/desktopRelay'); getDesktopRelayClient().handleResume(); },
+      },
+      {
+        id: 'secure-channel:resume',
+        run: () => { const { handleSystemResume } = require('@pkg/main/cloud/cloudLifecycle'); handleSystemResume(); },
+      },
+      {
+        id: 'remote-support:resume',
+        run: () => { const { remoteSupportService } = require('@pkg/main/supportRemote'); remoteSupportService.handleResume(); },
+      },
+      {
+        id: 'device-presence:heartbeat',
+        run: async() => { const { DevicesCloudApi } = require('@pkg/main/devicesCloudApi'); await DevicesCloudApi.heartbeat(); },
+      },
+    ];
+    const resumeTasks = [{
+      id: 'heartbeat:system-resume',
+      priority: -1,
+      run: () => {
+        const { getHeartbeatService } = require('@pkg/agent/services/HeartbeatService');
+        void getHeartbeatService().handleResume().catch(err => console.warn('[Power] Failed to resume heartbeat scheduler:', err));
+      },
+    }];
+    const workflowTask = {
+      id: 'workflow:missed-schedule-catch-up',
+      run: async() => {
+        const { getWorkflowSchedulerService } = require('@pkg/agent/services/WorkflowSchedulerService');
+        await getWorkflowSchedulerService().resumeCatchUp();
+      },
+    };
 
-    // Reconnect the mobile relay right away with fresh backoff — otherwise
-    // recovery waits on the stale-socket watchdog plus accumulated backoff.
-    try {
-      const { getDesktopRelayClient } = require('@pkg/main/desktopRelay');
-      getDesktopRelayClient().handleResume();
-    } catch (err) {
-      console.warn('[Power] Failed to resume desktop relay:', err);
-    }
-    try {
-      const { handleSystemResume } = require('@pkg/main/cloud/cloudLifecycle');
-      handleSystemResume();
-    } catch (err) {
-      console.warn('[Power] Failed to resume secure desktop channel:', err);
-    }
-
-    // Reconnect the remote-support tool channel right away with fresh
-    // backoff — otherwise recovery waits on the ping/pong watchdog.
-    try {
-      const { remoteSupportService } = require('@pkg/main/supportRemote');
-      remoteSupportService.handleResume();
-    } catch (err) {
-      console.warn('[Power] Failed to resume support channel:', err);
-    }
-
-    // Refresh device presence immediately so mobile's device list shows this
-    // desktop online within seconds of wake instead of at the next 45s tick.
-    try {
-      const { DevicesCloudApi } = require('@pkg/main/devicesCloudApi');
-      void DevicesCloudApi.heartbeat();
-    } catch (err) {
-      console.warn('[Power] Failed to send wake device heartbeat:', err);
-    }
-
-    // Re-initialize the backend graph executor so it re-subscribes its
-    // message handlers after wake.
     try {
       const { getBackendGraphWebSocketService } = require('@pkg/agent/services/BackendGraphWebSocketService');
-      // handleResume() snapshots interrupted chat runs, reinitializes
-      // (re-subscribe), then continues those threads.
-      getBackendGraphWebSocketService().handleResume();
+      void getBackendGraphWebSocketService().handleResume({ connectivityTasks, resumeTasks, workflowTask }).catch(err => {
+        console.warn('[Power] Staged recovery failed:', err);
+      });
     } catch (err) {
-      console.warn('[Power] Failed to reinitialize backend graph service:', err);
+      console.warn('[Power] Failed to start staged recovery:', err);
     }
 
-    // Kick the standing shift. Sleep freezes the 60s interval and can leave
-    // a mid-tick run latch stuck; without this the heartbeat stays silent
-    // until the next minute-aligned check — or forever if isExecuting leaked.
-    try {
-      const { getHeartbeatService } = require('@pkg/agent/services/HeartbeatService');
-      void getHeartbeatService().handleResume();
-    } catch (err) {
-      console.warn('[Power] Failed to resume heartbeat scheduler:', err);
-    }
-
-    // Re-arm scheduled routines and recover any weekly fire skipped while the
-    // machine slept. node-schedule freezes its in-process timers during
-    // suspend, so a cron that trips while asleep is lost to next week — and
-    // boot catch-up can't help because the app never restarted. Idempotent
-    // (FIRE_GRACE_MS + since-last-fire guard) so it can't double-fire an
-    // on-time run.
-    try {
-      const { getWorkflowSchedulerService } = require('@pkg/agent/services/WorkflowSchedulerService');
-      void getWorkflowSchedulerService().resumeCatchUp();
-    } catch (err) {
-      console.warn('[Power] Failed to catch up missed schedules on resume:', err);
-    }
-
-    // Notify all renderer windows so frontend services can react
+    if (trigger !== 'resume') return;
+    // Notify all renderer windows so frontend services can react.
     for (const win of BrowserWindow.getAllWindows()) {
       try {
         win.webContents.send('system-resumed');
@@ -1044,7 +1019,12 @@ export function initSullaEvents(): void {
         console.warn('[Power] Failed to notify renderer window of resume:', err);
       }
     }
-  });
+  };
+
+  // Unlock can restore a network path without a full system resume. Both
+  // signals enter the same keyed recovery pipeline and collapse while active.
+  powerMonitor.on('unlock-screen', () => runStagedSystemRecovery('unlock-screen'));
+  powerMonitor.on('resume', () => runStagedSystemRecovery('resume'));
 
   // Gateway lobby auto-connect moved into the DB-gated boot block above —
   // its single unretried dbManager.initialize() died with ECONNREFUSED on
