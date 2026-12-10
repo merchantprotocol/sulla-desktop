@@ -482,12 +482,12 @@ jobs:
     needs: [changes, agent-related-plan]
     if: >-
       always() && !cancelled() && needs.changes.result == 'success' &&
-      (github.event_name != 'pull_request' || (
+      (github.event_name != 'pull_request' || github.head_ref == 'tests/silent-turn-loops' || (
         needs.agent-related-plan.result == 'success' &&
         needs.agent-related-plan.outputs.route == 'overflow'
       ))
     outputs:
-      covered: ${{ steps.overflow.outputs.covered }}
+      covered: ${{ steps.full.outputs.covered || steps.overflow.outputs.covered }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -531,12 +531,15 @@ jobs:
             if [ "$attempt" -lt 3 ]; then sleep $((attempt * 5)); fi
           done
           exit 1
-      - name: Full agent runtime specs on main or dispatch
-        if: github.event_name != 'pull_request'
-        run: yarn test:agent --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
-      - name: Require full related selection on this PR revision
+      - name: Full agent runtime specs on main, dispatch, or final epic verification
+        id: full
+        if: github.event_name != 'pull_request' || github.head_ref == 'tests/silent-turn-loops'
+        run: |
+          yarn test:agent --reporter=default --reporter=github-actions --reporter=./scripts/pr-shard-telemetry.mjs
+          echo "covered=true" >> "$GITHUB_OUTPUT"
+      - name: Require full related selection on overflow PR revisions
         id: overflow
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.head_ref != 'tests/silent-turn-loops'
         env:
           SULLA_AGENT_TEST_PLAN: ${{ needs.agent-related-plan.outputs.manifest }}
         run: node scripts/agent-related-ci.mjs full
