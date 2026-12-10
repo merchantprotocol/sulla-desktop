@@ -23,7 +23,9 @@ vi.mock('../../../languagemodels/codexExecutionAuth', () => ({ resolveCodexExecu
 vi.mock('../../../languagemodels/providerSessionStore', () => ({
   providerSessionStore: { get: vi.fn(async() => undefined), set: vi.fn(), delete: vi.fn(async() => {}) },
 }));
-vi.mock('../../../tools/agents/workerMessaging', () => ({ prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => prompt }));
+vi.mock('../../../tools/agents/workerMessaging', () => ({
+  prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => ({ prompt, acknowledge: async() => undefined }),
+}));
 
 import { vaultHealthMonitor } from '../../../../vault-broker/vaultHealth';
 import { CliFaultError, UnsafeCliRecoveryError } from '../../../languagemodels/cliFaultRecovery';
