@@ -35,6 +35,16 @@ export class InternalTabViewIpc implements MainProcessIpcStep {
     Electron.ipcMain.on('internal-tab-view:chat-running', (event: Electron.IpcMainEvent, tabId: string, running: boolean, activity?: unknown) => {
       if (typeof running === 'boolean') manager.notifyChatRunning(event.sender, tabId, running, activity);
     });
+    Electron.ipcMain.on('internal-tab-view:chat-page-activity', (event: Electron.IpcMainEvent, tabId: string, input: unknown) => {
+      if (!input || typeof input !== 'object') return;
+      const activity = input as { pageMounted?: unknown; turnActive?: unknown; microphoneActive?: unknown };
+      if (typeof activity.pageMounted !== 'boolean' || typeof activity.turnActive !== 'boolean' || typeof activity.microphoneActive !== 'boolean') return;
+      manager.notifyChatPageActivity(event.sender, tabId, {
+        pageMounted: activity.pageMounted,
+        turnActive: activity.turnActive,
+        microphoneActive: activity.microphoneActive,
+      });
+    });
     // One-way renderer updates need ipcMain.on; the proxy registrar only guarantees handle().
     // A host renderer reads its own tab synchronously at boot, before it builds its tab list.
     Electron.ipcMain.on('internal-tab-view:descriptor', (event: Electron.IpcMainEvent, tabId: string) => {

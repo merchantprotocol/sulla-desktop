@@ -178,6 +178,7 @@
           <div class="composer-halo composer-halo--stalled" aria-hidden="true" />
           <div
           :class="['composer', 'composer-pill', { recording: isRecording }]"
+          :data-sulla-active-mic="isRecording || screenRecording ? 'true' : 'false'"
           @mousedown="focusFromBar"
         >
           <span class="glyph">—</span>
@@ -843,6 +844,7 @@ function stopVoice(commit: boolean): void {
   void voiceAdapter.stop(commit);
 }
 
+// Hidden mounted tabs keep only the existing identity check; never refresh the remote chat session from a hidden tab.
 const refreshRemote = () => { if (tabActive?.value !== false) void remoteChat.refresh(); else void ipcRenderer.invoke('remote-chat:check-identity').catch(() => undefined) };
 const resumeRemote = () => { if (tabActive?.value !== false) void remoteChat.refresh(true) };
 let remoteRefreshTimer: ReturnType<typeof setInterval>;
