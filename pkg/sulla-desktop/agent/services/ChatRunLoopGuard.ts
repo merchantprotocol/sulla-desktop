@@ -100,25 +100,9 @@ export class ChatRunLoopGuard {
     }
 
     if (!input.humanInput && input.terminalTask) {
-      const alreadyAnswered = this.dispositionLedger.alreadyAnswered(input.metadata, turnInput, messageCount);
       this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=task-returned job=${ input.terminalTask.jobId } task=${ input.terminalTask.taskIndex }`);
       this.persist(input.threadId, input.metadata, state);
-      return { shouldStart: false, reason: 'task-returned', alreadyAnswered, repeatedSteerMessageIds };
-    }
-
-    if (!input.humanInput && this.dispositionLedger.alreadyAnswered(input.metadata, turnInput, messageCount)) {
-      if (turnInput.stableInputIds.length) {
-        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=already-delivered input=${ turnInput.stableInputIds[0] }`);
-      } else {
-        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=unchanged-input messages=${ messageCount }`);
-      }
-      this.persist(input.threadId, input.metadata, state);
-      return {
-        shouldStart: false,
-        reason: turnInput.stableInputIds.length ? 'already-delivered' : 'unchanged-input',
-        alreadyAnswered: true,
-        repeatedSteerMessageIds,
-      };
+      return { shouldStart: false, reason: 'task-returned', alreadyAnswered: true, repeatedSteerMessageIds };
     }
 
     if (state.stopped) {
@@ -139,9 +123,9 @@ export class ChatRunLoopGuard {
         && this.dispositionLedger.alreadyDelivered(input.metadata, latestInput);
       const unchangedAnonymousInput = !latestInput.stableInputIds.length
         && state.stoppedAtMessageCount === messageCount
-        && state.stoppedAtInputKey === inputKey;
-      if (!pendingSteerHasNewStableId && !pendingSteerHasNewAnonymousMessage && !hasNewAppendedInput
-          && (heartbeatWithoutStableId || repeatedStableInput || unchangedAnonymousInput)) {
+        && (!state.stoppedAtInputKey || state.stoppedAtInputKey === inputKey);
+      if (input.agentOriginated || (!pendingSteerHasNewStableId && !pendingSteerHasNewAnonymousMessage && !hasNewAppendedInput
+          && (heartbeatWithoutStableId || repeatedStableInput || unchangedAnonymousInput))) {
         this.persist(input.threadId, input.metadata, state);
         return {
           shouldStart: false,
@@ -156,8 +140,9 @@ export class ChatRunLoopGuard {
         };
       }
 
-      // A stopped chat is paused, not permanently closed. A new stable input
-      // (or a new anonymous transcript message) is allowed to start a fresh run.
+      // A stopped chat cannot be resumed by another autonomous peer exchange.
+      // Human input already cleared the stop above; other genuinely new inputs
+      // may start a fresh run.
       state.stopped = false;
       delete state.stopReason;
       delete state.stopRuns;
@@ -176,7 +161,8 @@ export class ChatRunLoopGuard {
       delete state.lastEmptyRunAtMs;
     }
 
-    if (state.consecutiveEmptyRuns > 0 && state.emptyRunInputKey === inputKey) {
+    const retryingSameEmptyInput = state.consecutiveEmptyRuns > 0 && state.emptyRunInputKey === inputKey;
+    if (!input.humanInput && retryingSameEmptyInput) {
       const elapsed = this.now() - (state.lastEmptyRunAtMs ?? 0);
       if (elapsed < ChatRunLoopGuard.RETRY_BACKOFF_MS) {
         this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=retry-backoff messages=${ messageCount }`);
@@ -184,6 +170,22 @@ export class ChatRunLoopGuard {
         this.persist(input.threadId, input.metadata, state);
         return { shouldStart: false, reason: 'retry-backoff', alreadyAnswered: true };
       }
+    }
+
+    if (!input.humanInput && !retryingSameEmptyInput
+        && this.dispositionLedger.alreadyAnswered(input.metadata, turnInput, messageCount)) {
+      if (turnInput.stableInputIds.length) {
+        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=already-delivered input=${ turnInput.stableInputIds[0] }`);
+      } else {
+        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=unchanged-input messages=${ messageCount }`);
+      }
+      this.persist(input.threadId, input.metadata, state);
+      return {
+        shouldStart: false,
+        reason: turnInput.stableInputIds.length ? 'already-delivered' : 'unchanged-input',
+        alreadyAnswered: true,
+        repeatedSteerMessageIds,
+      };
     }
 
     if (!input.agentOriginated) state.consecutiveAgentRounds = 0;
@@ -237,7 +239,10 @@ export class ChatRunLoopGuard {
         delete state.lastEmptyRunAtMs;
       }
 
-      if (input.ticket.agentOriginated && !usableOutput) state.consecutiveAgentRounds++;
+      // agentOriginated is set only for actual peer inbox/A2A exchanges. A
+      // non-empty reply can still perpetuate an autonomous peer loop, so those
+      // rounds consume the same capped budget as silent peer turns.
+      if (input.ticket.agentOriginated) state.consecutiveAgentRounds++;
       else state.consecutiveAgentRounds = 0;
     }
 
