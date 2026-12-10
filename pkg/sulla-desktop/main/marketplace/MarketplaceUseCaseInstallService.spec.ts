@@ -75,7 +75,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     expect(request.path).toContain('/versions/written-1/publish-request');
     expect(request.init.headers).toMatchObject({ 'x-sulla-publish-review': 'locked-v1' });
     expect(approve.body?.expectedReview).toMatchObject({ versionId: 'written-1', path: write.body?.path, publishedVersionId: null });
-    expect(files.calls.some(call => call.path.includes('decisions'))).toBe(false);
+    expect(files.calls.some(call => call.path.includes('decisions') || call.path.includes('request_publish'))).toBe(false);
   });
 
   // Story: Jonathon can update a marketplace install without losing the previous version from Files history.
@@ -113,7 +113,7 @@ describe('MarketplaceUseCaseInstallService', () => {
   // Catches: legacy content that has not changed being permanently stranded outside marketplace updates.
   it('installs over identical unmarked legacy content', async() => {
     const path = 'Use Cases/skills/example/SKILL.md';
-    const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'legacy-version', published_version_id: 'legacy-version' }]);
+    const files = new FakeFiles([{ id: FILE_ID, path, current_version_id: 'legacy-version', published_version_id: null }]);
     files.details.set('legacy-version', { message: 'Imported before marketplace attribution', created_by_id: 'human', content: '# Same\n' });
 
     const result = await new MarketplaceUseCaseInstallService(files as any).install(
@@ -138,6 +138,7 @@ describe('MarketplaceUseCaseInstallService', () => {
     );
 
     expect(result).toMatchObject({ state: 'local-edit-kept', updated: false });
+    expect(result.warning).toContain('Reinstall with overwrite');
     expect(files.calls.some(call => call.path === '/v1/agent-files' || call.path.endsWith('/approve'))).toBe(false);
   });
 
