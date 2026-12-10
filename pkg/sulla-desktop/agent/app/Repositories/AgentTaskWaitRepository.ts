@@ -43,6 +43,15 @@ export class AgentTaskWaitRepository {
     return rows[0] ? this.map(rows[0]) : null;
   }
 
+  /** Move a still-scheduled wait's durable deadline forward after a host/DB clock disagreement. */
+  async deferScheduled(jobId: string, taskIndex: number, wakeAt: Date, waitId?: string): Promise<AgentTaskWait | null> {
+    const rows = await this.database.query<any>(`UPDATE agent_task_waits
+      SET wake_at=GREATEST(wake_at,$3), updated_at=now()
+      WHERE job_id=$1 AND task_index=$2 AND ($4::text IS NULL OR wait_id=$4) AND state='scheduled'
+      RETURNING *`, [jobId, taskIndex, wakeAt, waitId ?? null]);
+    return rows[0] ? this.map(rows[0]) : null;
+  }
+
   async claim(jobId: string, taskIndex: number, waitId?: string): Promise<AgentTaskWait | null> {
     const rows = await this.database.query<any>(`UPDATE agent_task_waits
       SET state='claimed', claimed_until=now() + ($3 * interval '1 millisecond'), updated_at=now()

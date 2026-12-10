@@ -134,10 +134,11 @@ export class AgentWakeScheduler {
     if (!claimed) {
       if (wait.waitId && await this.waits.isConsumed?.(wait.waitId)) {
         this.refuseDuplicateWake(jobId, wait.waitId);
-      } else if (this.deliveryGenerations.get(key) === generation && wait.wakeAt.getTime() > this.now()) {
-        // A stale lease timer or replaced timer must not consume a future wait;
-        // keep its deadline armed after the repository rejects the early claim.
-        this.schedule(wait);
+      } else if (this.deliveryGenerations.get(key) === generation) {
+        // The host timer may fire before PostgreSQL's clock reaches wake_at
+        // (notably after sleep). Keep a scheduled row durable and retry later
+        // instead of silently dropping it because the host clock passed it.
+        await this.rearmScheduledWait(wait, key, generation);
       }
       return;
     }
@@ -177,5 +178,21 @@ export class AgentWakeScheduler {
 
   private refuseDuplicateWake(jobId: string, waitId: string): void {
     console.warn(`[AgentWait] duplicate wake refused job=${ jobId } wait=${ waitId }`);
+  }
+
+  private async rearmScheduledWait(wait: AgentTaskWait, key: string, generation: number): Promise<void> {
+    const { jobId, taskIndex } = wait;
+    if (this.deliveryGenerations.get(key) !== generation) return;
+    const retryAtFor = (current: AgentTaskWait) => new Date(Math.max(
+      current.wakeAt.getTime(),
+      this.now() + AgentWakeScheduler.RETRY_DELAY_MS,
+    ));
+    let scheduled = await this.waits.deferScheduled(jobId, taskIndex, retryAtFor(wait), wait.waitId);
+    if (!scheduled) {
+      const current = await this.waits.pending(jobId, taskIndex);
+      if (!current || this.deliveryGenerations.get(key) !== generation) return;
+      scheduled = await this.waits.deferScheduled(jobId, taskIndex, retryAtFor(current), current.waitId);
+    }
+    if (scheduled && this.deliveryGenerations.get(key) === generation) this.schedule(scheduled);
   }
 }

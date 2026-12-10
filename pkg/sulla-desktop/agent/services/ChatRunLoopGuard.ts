@@ -16,6 +16,7 @@ export interface ChatRunLoopGuardMetadata {
   stopReason?: string;
   stopRuns?: number;
   stoppedAtMessageCount?: number;
+  stoppedAtInputKey?: string;
   stopNoticePosted: boolean;
   stopGeneration: number;
   activeRunId?: string;
@@ -26,6 +27,7 @@ export interface ChatRunLoopTicket {
   input: TurnInputIdentity;
   startMessageCount: number;
   outputCountBefore: number;
+  agentOriginated: boolean;
 }
 
 export interface ChatRunStartDecision {
@@ -37,6 +39,7 @@ export interface ChatRunStartDecision {
   stopRuns?: number;
   stoppedAtMessageCount?: number;
   stopGeneration?: number;
+  repeatedSteerMessageIds?: string[];
   ticket?: ChatRunLoopTicket;
 }
 
@@ -82,10 +85,15 @@ export class ChatRunLoopGuard {
     const latestInput = this.dispositionLedger.captureInput(input.messages);
     const pendingSteerInputs = input.messages.flatMap((message, index) =>
       index !== latestInput.messageIndex && message.metadata?.steerPending === true
-        ? [this.dispositionLedger.captureInput([message])]
+        ? [this.dispositionLedger.captureInput([message], index)]
         : []);
     const turnInput = this.dispositionLedger.combineInputs(latestInput, pendingSteerInputs);
     const inputKey = this.dispositionLedger.identityKey(turnInput);
+    const repeatedSteerMessageIds = input.messages.flatMap(message => {
+      if (message.metadata?.steerPending !== true || typeof message.id !== 'string') return [];
+      const steerInput = this.dispositionLedger.captureInput([message]);
+      return this.dispositionLedger.alreadyDelivered(input.metadata, steerInput) ? [message.id] : [];
+    });
 
     if (input.humanInput) {
       this.resetForHumanInput(state, input.metadata);
@@ -93,12 +101,9 @@ export class ChatRunLoopGuard {
 
     if (!input.humanInput && input.terminalTask) {
       const alreadyAnswered = this.dispositionLedger.alreadyAnswered(input.metadata, turnInput, messageCount);
-      if (!alreadyAnswered) {
-        this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=task-returned job=${ input.terminalTask.jobId } task=${ input.terminalTask.taskIndex }`);
-        this.dispositionLedger.record(input.metadata, turnInput, messageCount, false, this.now());
-      }
+      this.log(`[ChatRunLoopGuard] skip chat=${ input.threadId } reason=task-returned job=${ input.terminalTask.jobId } task=${ input.terminalTask.taskIndex }`);
       this.persist(input.threadId, input.metadata, state);
-      return { shouldStart: false, reason: 'task-returned', alreadyAnswered: true };
+      return { shouldStart: false, reason: 'task-returned', alreadyAnswered, repeatedSteerMessageIds };
     }
 
     if (!input.humanInput && this.dispositionLedger.alreadyAnswered(input.metadata, turnInput, messageCount)) {
@@ -112,25 +117,59 @@ export class ChatRunLoopGuard {
         shouldStart: false,
         reason: turnInput.stableInputIds.length ? 'already-delivered' : 'unchanged-input',
         alreadyAnswered: true,
+        repeatedSteerMessageIds,
       };
     }
 
     if (state.stopped) {
-      return {
-        shouldStart: false,
-        reason: 'guard-stopped',
-        stopNoticeRequired: !state.stopNoticePosted,
-        stopReason: state.stopReason,
-        stopRuns: state.stopRuns,
-        stoppedAtMessageCount: state.stoppedAtMessageCount,
-        stopGeneration: state.stopGeneration,
-      };
+      const pendingSteerHasNewStableId = pendingSteerInputs.some(steerInput =>
+        steerInput.stableInputIds.length > 0 && !this.dispositionLedger.alreadyDelivered(input.metadata, steerInput));
+      const pendingSteerHasNewAnonymousMessage = pendingSteerInputs.some(steerInput =>
+        steerInput.stableInputIds.length === 0
+        && steerInput.source !== 'agent_heartbeat'
+        && state.stoppedAtMessageCount !== undefined
+        && steerInput.messageIndex >= state.stoppedAtMessageCount);
+      const hasNewAppendedInput = this.hasNewAppendedInput(
+        input.messages,
+        input.metadata,
+        state.stoppedAtMessageCount,
+      );
+      const heartbeatWithoutStableId = latestInput.source === 'agent_heartbeat' && !latestInput.stableInputIds.length;
+      const repeatedStableInput = latestInput.stableInputIds.length > 0
+        && this.dispositionLedger.alreadyDelivered(input.metadata, latestInput);
+      const unchangedAnonymousInput = !latestInput.stableInputIds.length
+        && state.stoppedAtMessageCount === messageCount
+        && state.stoppedAtInputKey === inputKey;
+      if (!pendingSteerHasNewStableId && !pendingSteerHasNewAnonymousMessage && !hasNewAppendedInput
+          && (heartbeatWithoutStableId || repeatedStableInput || unchangedAnonymousInput)) {
+        this.persist(input.threadId, input.metadata, state);
+        return {
+          shouldStart: false,
+          reason: 'guard-stopped',
+          alreadyAnswered: true,
+          repeatedSteerMessageIds,
+          stopNoticeRequired: !state.stopNoticePosted,
+          stopReason: state.stopReason,
+          stopRuns: state.stopRuns,
+          stoppedAtMessageCount: state.stoppedAtMessageCount,
+          stopGeneration: state.stopGeneration,
+        };
+      }
+
+      // A stopped chat is paused, not permanently closed. A new stable input
+      // (or a new anonymous transcript message) is allowed to start a fresh run.
+      state.stopped = false;
+      delete state.stopReason;
+      delete state.stopRuns;
+      delete state.stoppedAtMessageCount;
+      delete state.stoppedAtInputKey;
+      state.stopNoticePosted = false;
     }
 
     // Old metadata only remembered message count, which can collapse distinct
     // peer inputs that happen to share a transcript length. Drop that legacy
     // count-based backoff state on its first read after this upgrade.
-    if (state.consecutiveEmptyRuns > 0 && state.emptyRunInputKey !== inputKey) {
+    if (turnInput.source === 'agent_heartbeat' || (state.consecutiveEmptyRuns > 0 && state.emptyRunInputKey !== inputKey)) {
       state.consecutiveEmptyRuns = 0;
       delete state.emptyRunMessageCount;
       delete state.emptyRunInputKey;
@@ -147,17 +186,7 @@ export class ChatRunLoopGuard {
       }
     }
 
-    const countsAsAgentRound = input.agentOriginated && !input.humanInput;
-    if (countsAsAgentRound && state.consecutiveAgentRounds >= ChatRunLoopGuard.AGENT_ROUND_CAP) {
-      const stop = this.stop(input.threadId, input.metadata, state, 'agent-round-cap', state.consecutiveAgentRounds, messageCount);
-      return {
-        shouldStart: false,
-        reason: 'guard-stopped',
-        ...stop,
-      };
-    }
-
-    if (countsAsAgentRound) state.consecutiveAgentRounds++;
+    if (!input.agentOriginated) state.consecutiveAgentRounds = 0;
     state.activeRunId = input.runId;
     this.persist(input.threadId, input.metadata, state);
     return {
@@ -167,6 +196,7 @@ export class ChatRunLoopGuard {
         input: turnInput,
         startMessageCount: messageCount,
         outputCountBefore: input.outputCount,
+        agentOriginated: input.agentOriginated && !input.humanInput,
       },
     };
   }
@@ -189,7 +219,11 @@ export class ChatRunLoopGuard {
     const usableOutput = input.outputCount > input.ticket.outputCountBefore;
     if (input.turnDone) {
       this.dispositionLedger.record(input.metadata, input.ticket.input, messageCount, usableOutput, this.now());
-      if (!usableOutput && messageCount === input.ticket.startMessageCount) {
+      const latestInput = this.dispositionLedger.captureInput(input.messages);
+      const sameInputMessage = this.dispositionLedger.identityKey(latestInput)
+        === this.dispositionLedger.identityKey(input.ticket.input);
+      if (!usableOutput && input.ticket.input.source !== 'agent_heartbeat'
+          && sameInputMessage && messageCount === input.ticket.startMessageCount) {
         const inputKey = this.dispositionLedger.identityKey(input.ticket.input);
         if (state.emptyRunInputKey === inputKey) state.consecutiveEmptyRuns++;
         else state.consecutiveEmptyRuns = 1;
@@ -202,22 +236,33 @@ export class ChatRunLoopGuard {
         delete state.emptyRunInputKey;
         delete state.lastEmptyRunAtMs;
       }
+
+      if (input.ticket.agentOriginated && !usableOutput) state.consecutiveAgentRounds++;
+      else state.consecutiveAgentRounds = 0;
     }
 
-    if (state.consecutiveAgentRounds >= ChatRunLoopGuard.AGENT_ROUND_CAP) {
-      return this.stop(input.threadId, input.metadata, state, 'agent-round-cap', state.consecutiveAgentRounds, messageCount);
+    if (input.turnDone && input.ticket.agentOriginated
+        && state.consecutiveAgentRounds >= ChatRunLoopGuard.AGENT_ROUND_CAP) {
+      return this.stop(input.threadId, input.metadata, state, 'agent-round-cap', state.consecutiveAgentRounds,
+        this.dispositionLedger.identityKey(input.ticket.input), messageCount);
     }
     if (state.consecutiveEmptyRuns >= ChatRunLoopGuard.MAX_EMPTY_RUNS) {
-      return this.stop(input.threadId, input.metadata, state, 'repeated-empty-runs', state.consecutiveEmptyRuns, messageCount);
+      return this.stop(input.threadId, input.metadata, state, 'repeated-empty-runs', state.consecutiveEmptyRuns,
+        this.dispositionLedger.identityKey(input.ticket.input), messageCount);
     }
 
     this.persist(input.threadId, input.metadata, state);
     return { stoppedNow: false, stopNoticeRequired: false };
   }
 
-  markStopNoticePosted(threadId: string, metadata: Record<string, any>): void {
+  markStopNoticePosted(threadId: string, metadata: Record<string, any>, messageCount?: number): void {
     const state = this.stateFor(threadId, metadata);
     state.stopNoticePosted = true;
+    if (Number.isSafeInteger(messageCount) && messageCount! >= 0) {
+      state.stoppedAtMessageCount = messageCount;
+      const disposition = metadata[SilentTurnLedger.METADATA_KEY] as SilentTurnDispositionRecord | undefined;
+      if (disposition) disposition.messageCount = messageCount!;
+    }
     this.persist(threadId, metadata, state);
   }
 
@@ -231,9 +276,29 @@ export class ChatRunLoopGuard {
     delete state.stopReason;
     delete state.stopRuns;
     delete state.stoppedAtMessageCount;
+    delete state.stoppedAtInputKey;
     state.stopNoticePosted = false;
     delete state.activeRunId;
     this.dispositionLedger.clear(metadata);
+  }
+
+  private hasNewAppendedInput(
+    messages: readonly ChatMessage[],
+    metadata: Record<string, any>,
+    stoppedAtMessageCount: number | undefined,
+  ): boolean {
+    if (!Number.isSafeInteger(stoppedAtMessageCount)) return false;
+    for (let index = stoppedAtMessageCount!; index < messages.length; index++) {
+      const message = messages[index];
+      if (message.role !== 'user' && message.role !== 'system') continue;
+      const appendedInput = this.dispositionLedger.captureInput([message], index);
+      if (appendedInput.stableInputIds.length > 0) {
+        if (!this.dispositionLedger.alreadyDelivered(metadata, appendedInput)) return true;
+        continue;
+      }
+      if (appendedInput.source !== 'agent_heartbeat') return true;
+    }
+    return false;
   }
 
   private stop(
@@ -242,6 +307,7 @@ export class ChatRunLoopGuard {
     state: ChatRunLoopGuardMetadata,
     reason: string,
     runs: number,
+    inputKey: string,
     messageCount: number,
   ): ChatRunStartDecision & ChatRunCompletionDecision {
     if (!state.stopped) {
@@ -249,6 +315,7 @@ export class ChatRunLoopGuard {
       state.stopReason = reason;
       state.stopRuns = runs;
       state.stoppedAtMessageCount = messageCount;
+      state.stoppedAtInputKey = inputKey;
       state.stopNoticePosted = false;
       state.stopGeneration = Number.isSafeInteger(state.stopGeneration) && state.stopGeneration >= 0
         ? state.stopGeneration + 1

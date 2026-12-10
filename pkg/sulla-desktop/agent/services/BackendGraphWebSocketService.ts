@@ -510,17 +510,21 @@ export class BackendGraphWebSocketService {
   }
 
   /** Add each ordinary completion as its own actionable input in a non-completion turn. */
-  private appendCompletionInputs(state: AgentGraphState, entries: PendingCompletion[]): void {
+  private appendCompletionInputs(state: AgentGraphState, entries: PendingCompletion[]): string[] {
+    const appendedIds: string[] = [];
     for (const entry of entries) {
       if (CompletionKey.isStall(entry)) continue;
-      DeferredStallInput.appendActionable(state, {
+      const message = {
         id: nextMessageId(), role: 'user', content: formatCompletionBatch([entry]), timestamp: Date.now(),
         metadata: {
           source: 'sub_agent_completion', inputSource: 'system',
           inputProducerId: CompletionKey.inputProducerId(entry), completionEntries: [entry],
         },
-      } as any);
+      } as any;
+      DeferredStallInput.appendActionable(state, message);
+      appendedIds.push(message.id);
     }
+    return appendedIds;
   }
 
   private hasParentInput(state: AgentGraphState, kind: ParentInputWaitKind, inputId: string): boolean {
@@ -614,14 +618,24 @@ export class BackendGraphWebSocketService {
     return (heartbeat as (ChatHeartbeatDeliveryOptions & { busy?: boolean }) | undefined)?.busy === true;
   }
 
-  private appendQueuedHeartbeats(gate: ChatHeartbeatTurnGate | undefined, state: AgentGraphState | undefined): void {
-    if (!gate || !state) return;
+  private appendQueuedHeartbeats(gate: ChatHeartbeatTurnGate | undefined, state: AgentGraphState | undefined): string[] {
+    if (!gate || !state) return [];
+    const appendedIds: string[] = [];
     for (const heartbeat of gate.takeQueuedHeartbeats().filter(item => item.options.canDispatch?.() !== false)) {
+      const id = nextMessageId();
       injectSteer(state as any, {
-        id: nextMessageId(), role: 'user', content: heartbeat.message, timestamp: Date.now(),
+        id, role: 'user', content: heartbeat.message, timestamp: Date.now(),
         metadata: { ...heartbeat.metadata, source: heartbeat.metadata?.source || 'agent_heartbeat', inputSource: 'system' },
       } as any);
+      appendedIds.push(id);
     }
+    return appendedIds;
+  }
+
+  private removeLoopGuardInputMessages(state: AgentGraphState, messageIds: ReadonlySet<string>): void {
+    if (!messageIds.size) return;
+    const remaining = state.messages.filter(message => typeof message.id !== 'string' || !messageIds.has(message.id));
+    state.messages.splice(0, state.messages.length, ...remaining);
   }
 
   private parentInputAcknowledger(
@@ -1216,6 +1230,7 @@ export class BackendGraphWebSocketService {
       inputSource: 'system',
       inputProducerId: InputProducerId.agentInbox(inboxMessageId),
       inboxMessageIds: [inboxMessageId],
+      inboxMessageKinds: [entry.envelope.kind],
       ...(entry.envelope.ids.remoteA2a ? { remoteA2a: entry.envelope.ids.remoteA2a } : {}),
       ...(entry.envelope.ids.remoteA2aStop ? { remoteA2aStop: entry.envelope.ids.remoteA2aStop } : {}),
       ...(entry.envelope.ids.remoteA2aSkip ? { remoteA2aSkip: entry.envelope.ids.remoteA2aSkip } : {}),
@@ -1289,6 +1304,7 @@ export class BackendGraphWebSocketService {
         inputSource: 'system',
         inputProducerId: InputProducerId.agentInbox(inboxMessageId),
         inboxMessageIds,
+        inboxMessageKinds: steerEntries.map(entry => entry.envelope.kind),
         relayed: steerEntries[0].envelope.ids.relayed === true,
       }, inboxMessageIds, [], queuedAtById);
       const hasLiveWaiter = target.threadId ? agentJobLifecycle.hasLiveWaiter(target.threadId) : false;
@@ -1354,6 +1370,7 @@ export class BackendGraphWebSocketService {
           source: 'agent_inbox', workerMappingNewHumanTurn: human,
           inputProducerId: InputProducerId.agentInbox(entries[0].envelope.ids.messageId),
           inboxMessageIds: [entries[0].envelope.ids.messageId],
+          inboxMessageKinds: entries.map(entry => entry.envelope.kind),
           relayed: entries[0].envelope.ids.relayed === true,
           ...(humanDecisionId ? { humanSend: {
             sendId: DecisionAnswerDelivery.sendId(humanDecisionId), route: 'idle', path: 'sent_fresh',
@@ -2584,7 +2601,7 @@ export class BackendGraphWebSocketService {
       : typeof metadata?.inputSource === 'string' && metadata.inputSource
         ? metadata.inputSource
         : '';
-    const humanInput = this.isHumanRunInput(guardInputSource, metadata, decisionTurn);
+    const humanInput = this.isHumanRunInput(metadata, decisionTurn);
     if (decisionTurn && threadIdFromMsg && this.decisionThreadOwned(channelId, threadIdFromMsg)) return 'deferred';
     const knownTerminalTask = threadIdFromMsg && !humanInput
       ? await parkedAgentRehydrator.terminalDelegatedTask(threadIdFromMsg)
@@ -2648,6 +2665,7 @@ export class BackendGraphWebSocketService {
     let state: AgentGraphState | undefined;
     let turnConsumedInput = false;
     let loopGuardRejected = false;
+    const loopGuardInputMessageIds = new Set<string>();
     let turnTiming: TurnTiming | undefined;
     let turnTimingLifecycle: TurnTimingDispatchLifecycle | undefined;
     let turnOutcome: TurnTimingOutcome = 'ok';
@@ -2944,11 +2962,17 @@ export class BackendGraphWebSocketService {
       if (humanSend && this.cancelledHumanSend(channelId, threadId, humanSend)) return 'deferred';
 
       DeferredStallInput.beginDispatch(state);
-      if (deferredStalls.length) state.messages.push({
-        id: nextMessageId(), role: 'user', content: '', timestamp: Date.now(),
-        metadata: DeferredStallInput.metadata(channelId, threadId, deferredStalls),
-      });
-      if (separateCompletionInputs && regularCompletions?.length) this.appendCompletionInputs(state, regularCompletions);
+      if (deferredStalls.length) {
+        const message = {
+          id: nextMessageId(), role: 'user', content: '', timestamp: Date.now(),
+          metadata: DeferredStallInput.metadata(channelId, threadId, deferredStalls),
+        } as any;
+        state.messages.push(message);
+        loopGuardInputMessageIds.add(message.id);
+      }
+      if (separateCompletionInputs && regularCompletions?.length) {
+        for (const id of this.appendCompletionInputs(state, regularCompletions)) loopGuardInputMessageIds.add(id);
+      }
       const appendMainInput = !separateCompletionInputs || Boolean(contextualMessage) || hasAttachments || Boolean(humanSend);
       if (appendMainInput && (!deferredStalls.length || contextualMessage || hasAttachments || humanSend)) {
         const suppliedParentInputWait = Array.isArray(metadata?.parentInputWait) ? metadata.parentInputWait as ParentInputWaitRecord[] : [];
@@ -2975,6 +2999,7 @@ export class BackendGraphWebSocketService {
             inputSource: inputSource || 'keyboard',
           },
         } as any;
+        loopGuardInputMessageIds.add(inputMessage.id);
         if (!(state.metadata as any).isSubAgent) (state.metadata as any).clientRunId = inputMessage.id;
         if (Array.isArray(metadata?.parentInputWait) && metadata.parentInputWait.length) {
           injectSteer(state as any, inputMessage, {
@@ -2985,7 +3010,7 @@ export class BackendGraphWebSocketService {
         for (const record of generatedParentInputWait) this.parentInputWaitRecorder.injected(record);
         if (humanSend) this.acceptHumanSend(channelId, threadId, humanSend);
       }
-      this.appendQueuedHeartbeats(heartbeatGate, state);
+      for (const id of this.appendQueuedHeartbeats(heartbeatGate, state)) loopGuardInputMessageIds.add(id);
 
       // A runtime interruption can resume without masquerading as human input.
       const resumeNodeId = state.metadata.waitingForUser === true || state.metadata.graphAbort === 'interrupted'
@@ -3029,7 +3054,8 @@ export class BackendGraphWebSocketService {
       // lifecycle notices, orchestrator messages and delegated briefs do not.
       const agentOriginated = !humanInput
         && guardInputSource === 'system'
-        && metadata?.source === 'agent_inbox'
+        && this.isPeerAgentInboxInput(metadata)
+        && this.isPeerExchangeRun(state.messages, loopGuardInputMessageIds)
         && !metadata?.remoteA2aStop
         && !metadata?.remoteA2aSkip;
       const outputCounter = new TurnOutputCounter(state.metadata as any);
@@ -3046,17 +3072,22 @@ export class BackendGraphWebSocketService {
       });
       if (!guardStart.shouldStart || !guardStart.ticket) {
         loopGuardRejected = true;
+        const repeatedSteerIds = new Set(guardStart.repeatedSteerMessageIds ?? []);
+        const repeatedSteers = state.messages.filter(message => typeof message.id === 'string' && repeatedSteerIds.has(message.id));
+        for (const repeated of repeatedSteers) markSteerDelivered(repeated);
+        this.removeLoopGuardInputMessages(state, loopGuardInputMessageIds);
         if (guardStart.stopNoticeRequired) await this.postChatRunGuardStopNotice(channelId, threadId, state, guardStart);
+        await awaitSteerAcknowledgements({ messages: [...state.messages, ...repeatedSteers] });
+        if (guardStart.reason === 'task-returned') {
+          if (guardStart.alreadyAnswered) {
+            turnConsumedInput = true;
+            completionConsumption.confirmSeen();
+          }
+          return 'failed';
+        }
         if (guardStart.alreadyAnswered || guardStart.reason === 'guard-stopped' || guardStart.reason === 'retry-backoff') {
           turnConsumedInput = true;
           completionConsumption.confirmSeen();
-          // The rejected run will not reach the normal graph-boundary ack.
-          // Consume any already-delivered inbox/orchestrator/completion steers
-          // and settle their durable acknowledgements here.
-          for (const pending of state.messages) {
-            if (pending.metadata?.steerPending === true) markSteerDelivered(pending);
-          }
-          await awaitSteerAcknowledgements(state as any);
           return 'accepted';
         }
         return 'deferred';
@@ -3291,8 +3322,10 @@ export class BackendGraphWebSocketService {
               enqueuedAtMs: enqueuedAtTimes.length ? Math.min(...enqueuedAtTimes) : Date.now(),
             } : undefined;
             console.log(`[BackendGraphWS] ${ leftovers.length } steer(s) arrived as thread ${ threadId } finished — running them as a follow-up turn`);
-            this.dispatchToAgent(channelId, triggerType, text || (allCompletions.length ? '' : '(attached)'), threadId, scopedWorkflowId, overrideAgentId, inputSource, {
+            const continuationInputSource = continuationSend ? inputSource || 'keyboard' : 'system';
+            this.dispatchToAgent(channelId, triggerType, text || (allCompletions.length ? '' : '(attached)'), threadId, scopedWorkflowId, overrideAgentId, continuationInputSource, {
               source: allCompletions.length ? 'sub_agent_completion' : 'turn_continuation',
+              inputSource: continuationInputSource,
               ...(images.length || fileReferences.length ? { attachments: images, fileReferences } : {}),
               ...(continuationSend ? { humanSend: continuationSend } : {}),
               ...(allCompletions.length ? { completionEntries: allCompletions, renderCompletionEntries: true } : {}),
@@ -3323,8 +3356,8 @@ export class BackendGraphWebSocketService {
             if (deliverableJobMessages.length) {
               const text = deliverableJobMessages.map(entry => entry.message).join('\n\n');
               console.log(`[BackendGraphWS] ${ deliverableJobMessages.length } orchestrator message(s) arrived while thread ${ threadId } was busy — running them as a follow-up turn`);
-              this.dispatchToAgent(channelId, triggerType, `[Message from orchestrator]\n${ text }`, threadId, scopedWorkflowId, overrideAgentId, inputSource, {
-                source: 'orchestrator_job_message', jobMessageIds: deliverableJobMessages.map(entry => entry.id), jobMessageThreadId: threadId,
+              this.dispatchToAgent(channelId, triggerType, `[Message from orchestrator]\n${ text }`, threadId, scopedWorkflowId, overrideAgentId, 'system', {
+                source: 'orchestrator_job_message', inputSource: 'system', jobMessageIds: deliverableJobMessages.map(entry => entry.id), jobMessageThreadId: threadId,
               })
                 .catch(err => console.error('[BackendGraphWS] Failed to dispatch follow-up orchestrator message:', err));
             }
@@ -3339,10 +3372,24 @@ export class BackendGraphWebSocketService {
   // Shared helpers
   // ------------------------------------------------------------------
 
-  private isHumanRunInput(inputSource: string, metadata: Record<string, any> | undefined, decisionTurn: boolean): boolean {
+  private isHumanRunInput(metadata: Record<string, any> | undefined, decisionTurn: boolean): boolean {
     if (decisionTurn || metadata?.humanSend || metadata?.source === 'slack' || metadata?.remoteA2a?.authorKind === 'human') return true;
-    return ['keyboard', 'voice', 'microphone', 'secretary-chat', 'secretary-wake']
-      .includes(inputSource.trim().toLowerCase());
+    const inputSource = typeof metadata?.inputSource === 'string' ? metadata.inputSource.trim().toLowerCase() : '';
+    return ['keyboard', 'voice', 'microphone', 'secretary-chat', 'secretary-wake'].includes(inputSource);
+  }
+
+  private isPeerAgentInboxInput(metadata: Record<string, any> | undefined): boolean {
+    const kinds = metadata?.inboxMessageKinds;
+    return metadata?.source === 'agent_inbox'
+      && Array.isArray(kinds)
+      && kinds.length > 0
+      && kinds.every((kind: unknown) => kind === 'peer');
+  }
+
+  private isPeerExchangeRun(messages: readonly any[], dispatchInputIds: ReadonlySet<string>): boolean {
+    const runInputs = messages.filter(message => message?.metadata?.steerPending === true
+      || (typeof message?.id === 'string' && dispatchInputIds.has(message.id)));
+    return runInputs.length > 0 && runInputs.every(message => this.isPeerAgentInboxInput(message?.metadata));
   }
 
   private async postChatRunGuardStopNotice(
@@ -3381,7 +3428,7 @@ export class BackendGraphWebSocketService {
       });
     }
 
-    this.chatRunLoopGuard.markStopNoticePosted(threadId, state.metadata as any);
+    this.chatRunLoopGuard.markStopNoticePosted(threadId, state.metadata as any, state.messages.length);
     try {
       await saveThreadState(state);
     } catch (error) {
