@@ -11,6 +11,8 @@ vi.mock('electron', () => ({
     constructor(public options: any) {}
     webContents = {
       loadURL: vi.fn().mockResolvedValue(undefined),
+      send: vi.fn(),
+      setBackgroundThrottling: vi.fn(),
       on: vi.fn((event: string, listener: (...args: any[]) => void) => { (this as any).webContents.listeners[event] = listener; }),
       listeners: {} as Record<string, (...args: any[]) => void>,
       isDestroyed: () => false,
@@ -21,6 +23,7 @@ vi.mock('electron', () => ({
       isFocused: vi.fn(() => false),
     };
     setBounds = vi.fn();
+    setVisible = vi.fn();
     setBackgroundColor = vi.fn();
   },
 }));
