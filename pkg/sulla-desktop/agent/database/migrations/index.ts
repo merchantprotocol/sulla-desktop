@@ -346,3 +346,5 @@ export const migrationsRegistry = [
   { name: '0185_agent_task_wait_claim_leases', up: up_0185, down: down_0185 },
   { name: '0186_use_case_files_export_ledger', up: up_0186, down: down_0186 },
 ] as const;
+
+// CI selection probe only; this comment has no runtime effect.
