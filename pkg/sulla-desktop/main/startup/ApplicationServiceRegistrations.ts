@@ -11,6 +11,8 @@ import { ChatCompletionsServer, getChatCompletionsServer } from '@pkg/main/chatC
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { headlessBrowserReaper } from '@pkg/main/HeadlessBrowserReaper';
 import { getSullaFilesWatcher } from '@pkg/main/sullaFilesWatcher';
+import { AgentContainerPruneRuntimeFactory } from '@pkg/main/agentContainerPrune/AgentContainerPruneRuntimeFactory';
+import type { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
 import Logging from '@pkg/utils/logging';
 
 import type { LifecycleRegistrationProvider } from './LifecycleRegistrationProvider';
@@ -20,6 +22,7 @@ const console = Logging.sulla;
 /** Application services that depend on the database layer, plus the tool tunnels and accounts. */
 export class ApplicationServiceRegistrations implements LifecycleRegistrationProvider {
   readonly name = 'application';
+  private agentContainerPruneScheduler?: AgentContainerPruneScheduler;
 
   register(lifecycle: ServiceLifecycleManager): void {
     // ── Application services (depend on database-manager) ──────────────────
@@ -67,6 +70,21 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
       async() => {
         const { databaseRetentionService } = await import('@pkg/agent/services/DatabaseRetentionService');
         databaseRetentionService.shutdown();
+      },
+    );
+
+    lifecycle.registerOnce('agent-container-pruner', ['database-manager'],
+      async() => {
+        const scheduler = new AgentContainerPruneRuntimeFactory().createScheduler();
+        this.agentContainerPruneScheduler = scheduler;
+        scheduler.start();
+        console.log('[Background] Agent-container pruner scheduled');
+      },
+      async() => {
+        const scheduler = this.agentContainerPruneScheduler;
+        this.agentContainerPruneScheduler = undefined;
+        await scheduler?.stop();
+        console.log('[Background] Agent-container pruner stopped');
       },
     );
 

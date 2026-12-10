@@ -1,0 +1,370 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { describe, expect, it, vi } from 'vitest';
+
+import { AgentContainerInventory, type AgentContainerInventoryPort } from '@pkg/main/agentContainerPrune/AgentContainerInventory';
+import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
+import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
+import { AgentContainerDiskUsageProbe } from '@pkg/main/agentContainerPrune/AgentContainerPruneDiskUsageProbe';
+import { AgentContainerPruner, type AgentContainerPruneLogger } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
+import { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
+import type {
+  AgentContainerInventoryItem,
+  AgentContainerJobState,
+  AgentContainerPruneLastResult,
+  DiskUsageProbeOutcome,
+  DiskUsageSnapshot,
+} from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
+
+const NOW = Date.parse('2026-12-10T00:00:00.000Z');
+const RETENTION = 24 * 60 * 60 * 1_000;
+const TERMINAL: AgentContainerJobState = { jobStatus: 'completed', taskStatus: 'completed' };
+const ACTIVE: AgentContainerJobState = { jobStatus: 'running', taskStatus: 'running' };
+
+function container(overrides: Partial<AgentContainerInventoryItem> = {}): AgentContainerInventoryItem {
+  return {
+    id: '0123456789abcdef',
+    name: 'sulla-agent-job-1-0',
+    labels: { 'com.sulla.workload': 'agent', 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0' },
+    running: false,
+    status: 'exited',
+    finishedAtMs: NOW - RETENTION,
+    createdAtMs: NOW - RETENTION,
+    startedAt: '2026-12-09T00:00:00.000Z',
+    sizeRwBytes: 12_000,
+    ...overrides,
+  };
+}
+
+function usage(usedPercent: number): DiskUsageProbeOutcome {
+  const totalBytes = 1_000;
+
+  return { ok: true, reading: { usedPercent, totalBytes, freeBytes: (100 - usedPercent) * 10 } };
+}
+
+function snapshot(usedPercent: number): DiskUsageSnapshot {
+  const reading = usage(usedPercent);
+
+  return { vmData: reading, dockerRoot: reading, macData: reading };
+}
+
+function unavailableSnapshot(message = 'df unavailable'): DiskUsageSnapshot {
+  const failure = { ok: false as const, error: message };
+
+  return { vmData: failure, dockerRoot: failure, macData: failure };
+}
+
+function nonsenseSnapshot(): DiskUsageSnapshot {
+  return {
+    vmData: { ok: true, reading: { usedPercent: Number.NaN, totalBytes: 1_000, freeBytes: 0 } },
+    dockerRoot: usage(95),
+    macData: usage(95),
+  };
+}
+
+class InventoryHarness implements AgentContainerInventoryPort {
+  readonly removed: string[] = [];
+  private readonly reinspection = new Map<string, AgentContainerInventoryItem[]>();
+
+  constructor(private readonly initial: AgentContainerInventoryItem[]) {}
+
+  listAgentContainers(): Promise<AgentContainerInventoryItem[]> {
+    return Promise.resolve(this.initial);
+  }
+
+  inspect(id: string): Promise<AgentContainerInventoryItem> {
+    const queued = this.reinspection.get(id);
+    const next = queued?.shift() ?? this.initial.find(item => item.id === id);
+    if (!next) return Promise.reject(new Error('container disappeared'));
+
+    return Promise.resolve(next);
+  }
+
+  removeStopped(id: string): Promise<void> {
+    this.removed.push(id);
+    return Promise.resolve();
+  }
+
+  changeOnReinspection(id: string, next: AgentContainerInventoryItem): void {
+    this.reinspection.set(id, [next]);
+  }
+}
+
+class UsageHarness {
+  constructor(private readonly readings: DiskUsageSnapshot[]) {}
+
+  read = vi.fn(async(): Promise<DiskUsageSnapshot> => this.readings.shift() ?? snapshot(0));
+}
+
+class LockHarness {
+  tryAcquire = vi.fn(async() => true);
+  release = vi.fn(async() => {});
+}
+
+function loggerHarness() {
+  return {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  } satisfies AgentContainerPruneLogger;
+}
+
+function makePruner(input: {
+  containers?: AgentContainerInventoryItem[];
+  job?: AgentContainerJobState | undefined;
+  jobLookup?: (container: AgentContainerInventoryItem) => Promise<AgentContainerJobState | undefined>;
+  readings?: DiskUsageSnapshot[];
+  usageRead?: (simulateUsagePercent?: number) => Promise<DiskUsageSnapshot>;
+  inventory?: InventoryHarness;
+} = {}) {
+  const inventory = input.inventory ?? new InventoryHarness(input.containers ?? []);
+  const usageHarness = new UsageHarness(input.readings ?? [snapshot(50), snapshot(50)]);
+  const logger = loggerHarness();
+  const results = { save: vi.fn(async(_result: AgentContainerPruneLastResult) => {}), read: vi.fn(async() => undefined) };
+  const lock = new LockHarness();
+  const job = input.job === undefined ? TERMINAL : input.job;
+  const pruner = new AgentContainerPruner({
+    inventory,
+    jobs: { getTaskState: input.jobLookup ?? (async() => job) },
+    policy: new AgentContainerPruneEligibilityPolicy(RETENTION),
+    usage: input.usageRead ? { read: input.usageRead } : usageHarness,
+    results,
+    lock,
+    logger,
+    config: new AgentContainerPruneConfig(RETENTION, 90),
+    now: () => NOW,
+  });
+
+  return { pruner, inventory, usageHarness, logger, results, lock };
+}
+
+describe('AgentContainerPruneEligibilityPolicy', () => {
+  const policy = new AgentContainerPruneEligibilityPolicy(RETENTION);
+
+  // risk: data loss — a live worker may be pushing or committing even when disk pressure is high.
+  it('never prunes a running container', () => {
+    const decision = policy.assess(container({ running: true, status: 'running' }), TERMINAL, NOW, 'pressure');
+
+    expect(decision).toMatchObject({ eligible: false, reason: 'container-running' });
+  });
+
+  // risk: restart recovery — queued, running, parked, or resuming durable work must retain its workspace.
+  it.each(['queued', 'running', 'parked', 'resuming'])('keeps a container whose job is %s', jobStatus => {
+    const decision = policy.assess(container(), { jobStatus, taskStatus: 'completed' }, NOW, 'pressure');
+
+    expect(decision).toMatchObject({ eligible: false, reason: 'job-not-terminal' });
+  });
+
+  // risk: service data loss — fixed Sulla service containers and compose-owned services are outside the prune authority.
+  it.each([
+    'sulla_postgres', 'sulla_redis', 'sulla_accounts', 'sulla_vault', 'sulla_workflow_manager', 'sulla_relay',
+    'sulla_tools', 'sulla_files', 'sulla_files_fuse', 'sulla_threat_proxy', 'sulla-host-relay',
+  ])('protects the exact service name %s even with an agent label', name => {
+    const decision = policy.assess(container({ name }), TERMINAL, NOW, 'pressure');
+
+    expect(decision).toMatchObject({ eligible: false, reason: 'protected-container' });
+  });
+
+  // risk: service data loss — any compose project named sulla remains protected even if its workload label is forged.
+  it('protects every compose-labelled Sulla container', () => {
+    const decision = policy.assess(container({ labels: {
+      'com.sulla.workload': 'agent', 'com.sulla.job-id': 'job-1', 'com.sulla.task-index': '0',
+      'com.docker.compose.project': 'sulla',
+    } }), TERMINAL, NOW, 'pressure');
+
+    expect(decision).toMatchObject({ eligible: false, reason: 'protected-container' });
+  });
+
+  // risk: data loss — the 24-hour timer must include the exact boundary and must not prune one millisecond early.
+  it('uses an inclusive 24-hour timer boundary', () => {
+    expect(policy.assess(container({ finishedAtMs: NOW - RETENTION }), TERMINAL, NOW, 'timer').eligible).toBe(true);
+    expect(policy.assess(container({ finishedAtMs: NOW - RETENTION + 1 }), TERMINAL, NOW, 'timer'))
+      .toMatchObject({ eligible: false, reason: 'retention-not-met' });
+  });
+
+  // risk: data loss — missing or unrecognized durable state cannot authorize a container deletion.
+  it('does not prune when durable job state is unknown', () => {
+    expect(policy.assess(container(), undefined, NOW, 'pressure'))
+      .toMatchObject({ eligible: false, reason: 'job-state-unknown' });
+    expect(policy.assess(container(), { jobStatus: 'completed', taskStatus: 'unknown' }, NOW, 'pressure'))
+      .toMatchObject({ eligible: false, reason: 'task-not-terminal' });
+  });
+
+  // risk: orphaned workspace retention — a durably lost worker is terminal and must not leak its stopped container forever.
+  it('recognizes a durable lost job/task as terminal', () => {
+    expect(policy.assess(container(), { jobStatus: 'lost', taskStatus: 'lost' }, NOW, 'pressure'))
+      .toMatchObject({ eligible: true, reason: 'eligible' });
+  });
+});
+
+describe('AgentContainerInventory', () => {
+  // risk: service data loss — Docker inventory must be positively filtered and inspected in one batch.
+  it('uses a positive agent-label filter, then one batch docker inspect --size', async() => {
+    const docker = { run: vi.fn()
+      .mockResolvedValueOnce('id-a\nid-b\n')
+      .mockResolvedValueOnce(JSON.stringify([
+        { Id: 'id-a', Name: '/sulla-agent-a-0', Config: { Labels: { 'com.sulla.workload': 'agent' } }, State: { Running: false, Status: 'exited', FinishedAt: '2026-12-09T00:00:00.000Z' }, Created: '2026-12-08T00:00:00.000Z', SizeRw: 5 },
+        { Id: 'id-b', Name: '/sulla-agent-b-0', Config: { Labels: { 'com.sulla.workload': 'agent' } }, State: { Running: false, Status: 'dead', FinishedAt: '2026-12-09T00:00:00.000Z' }, Created: '2026-12-08T00:00:00.000Z', SizeRw: 10 },
+      ])),
+    };
+    const inventory = new AgentContainerInventory(docker);
+
+    await inventory.listAgentContainers();
+
+    expect(docker.run).toHaveBeenNthCalledWith(1, ['ps', '-a', '--filter', 'label=com.sulla.workload=agent', '--format', '{{.ID}}']);
+    expect(docker.run).toHaveBeenNthCalledWith(2, ['inspect', '--size', 'id-a', 'id-b']);
+  });
+
+  // risk: named-volume data loss — deletion must be limited to this stopped container and its anonymous volumes.
+  it('removes only the selected container with docker rm -v and never forces removal', async() => {
+    const docker = { run: vi.fn(async() => '') };
+    const inventory = new AgentContainerInventory(docker);
+
+    await inventory.removeStopped('container-id');
+
+    expect(docker.run).toHaveBeenCalledTimes(1);
+    expect(docker.run).toHaveBeenCalledWith(['rm', '-v', 'container-id']);
+  });
+});
+
+describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
+  // risk: resource exhaustion — NaN, negative, over-100%, or failed probes must never authorize pressure deletion.
+  it('turns nonsense or invalid simulated disk usage into an explicit failure', async() => {
+    expect(AgentContainerDiskUsageProbe.outcomeFromBytes(Number.NaN, 0)).toMatchObject({ ok: false });
+    const probe = new AgentContainerDiskUsageProbe(
+      { read: async() => ({ vmData: usage(20), dockerRoot: usage(20) }) },
+      { read: async() => usage(20) },
+    );
+
+    expect(await probe.read(Number.NaN)).toMatchObject({ vmData: { ok: false }, dockerRoot: { ok: false }, macData: { ok: false } });
+  });
+
+  // risk: resource exhaustion — probe failure may still allow age-based cleanup but must suppress the 90% path.
+  it.each([
+    ['failed probe', unavailableSnapshot()],
+    ['nonsense probe', nonsenseSnapshot()],
+  ])('fails closed on a %s and runs only the timer path', async(_label, initial) => {
+    const young = container({ finishedAtMs: NOW - 60 * 60 * 1_000 });
+    const { pruner, inventory } = makePruner({ containers: [young], readings: [initial, initial] });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.path).toBe('timer');
+    expect(result.removed).toHaveLength(0);
+    expect(inventory.removed).toHaveLength(0);
+    expect(result.skippedCounts['retention-not-met']).toBe(1);
+  });
+
+  // risk: disk exhaustion — pressure removes oldest eligible containers first, remeasures after each, then stops below threshold.
+  it('prunes oldest-first and stops when all measured filesystems fall under threshold', async() => {
+    const oldest = container({ id: 'oldest', finishedAtMs: NOW - 30 * 60 * 60 * 1_000 });
+    const middle = container({ id: 'middle', finishedAtMs: NOW - 28 * 60 * 60 * 1_000 });
+    const newest = container({ id: 'newest', finishedAtMs: NOW - 26 * 60 * 60 * 1_000 });
+    const inventory = new InventoryHarness([newest, middle, oldest]);
+    const { pruner } = makePruner({ inventory, readings: [snapshot(95), snapshot(92), snapshot(85)] });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.path).toBe('pressure');
+    expect(inventory.removed).toEqual(['oldest', 'middle']);
+    expect(result.removed.map(item => item.id)).toEqual(['oldest', 'middle']);
+    expect(result.after.vmData).toMatchObject({ ok: true, reading: { usedPercent: 85 } });
+  });
+
+  // risk: data loss — a 90% event with only running or active jobs must be explicit and touch nothing.
+  it('reports zero-candidate pressure plainly and removes no active worker', async() => {
+    const active = container({ id: 'active', name: 'sulla-agent-live-0', running: true, status: 'running' });
+    const inventory = new InventoryHarness([active]);
+    const { pruner } = makePruner({ inventory, job: ACTIVE, readings: [snapshot(92), snapshot(92)] });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(inventory.removed).toHaveLength(0);
+    expect(result.message).toBe('disk at 92.0%: nothing to prune, 1 agent containers still running/active');
+  });
+
+  // risk: data loss — an agent that resumes or starts between inventory and rm must be retained.
+  it('rechecks container and durable job eligibility immediately before rm', async() => {
+    const stopped = container({ id: 'race' });
+    const inventory = new InventoryHarness([stopped]);
+    inventory.changeOnReinspection('race', { ...stopped, running: true, status: 'running' });
+    let lookup = 0;
+    const { pruner } = makePruner({
+      inventory,
+      jobLookup: async() => ++lookup === 1 ? TERMINAL : ACTIVE,
+      readings: [snapshot(95), snapshot(95)],
+    });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(inventory.removed).toHaveLength(0);
+    expect(result.skippedCounts['recheck-container-running']).toBe(1);
+  });
+
+  // risk: accidental deletion — manual dry runs list exact eligible containers but never call Docker rm.
+  it('reports a simulated pressure plan without removing anything in dry-run mode', async() => {
+    const item = container({ id: 'planned', finishedAtMs: NOW - 60_000 });
+    const inventory = new InventoryHarness([item]);
+    const { pruner } = makePruner({ inventory, usageRead: async(simulation) => simulation === undefined ? snapshot(40) : snapshot(simulation) });
+
+    const result = await pruner.runManualPass({ dryRun: true, simulateUsagePercent: 95 });
+
+    expect(result).toMatchObject({ trigger: 'manual', path: 'pressure', dryRun: true, simulatedUsagePercent: 95 });
+    expect(result.planned.map(candidate => candidate.id)).toEqual(['planned']);
+    expect(inventory.removed).toHaveLength(0);
+  });
+
+  // risk: pressure-path verification — a manual simulated reading must remain in effect for the complete pass.
+  it('uses simulated usage again after a removal instead of reading the live VM', async() => {
+    const item = container({ id: 'simulated-pressure', finishedAtMs: NOW - 60_000 });
+    const inventory = new InventoryHarness([item]);
+    const usageReads: number[] = [];
+    const { pruner } = makePruner({
+      inventory,
+      usageRead: async(simulation) => {
+        usageReads.push(simulation ?? -1);
+        return snapshot(simulation ?? 10);
+      },
+    });
+
+    const result = await pruner.runManualPass({ dryRun: false, simulateUsagePercent: 95 });
+
+    expect(result.path).toBe('pressure');
+    expect(inventory.removed).toEqual([item.id]);
+    expect(usageReads).toEqual([95, 95]);
+    expect(result.after.vmData).toMatchObject({ ok: true, reading: { usedPercent: 95 } });
+  });
+
+  // risk: accidental deletion — a malformed simulation value cannot fall through to timer pruning or Docker inventory.
+  it('rejects invalid simulated pressure before inventory or removal', async() => {
+    const inventory = new InventoryHarness([container({ finishedAtMs: NOW - 30 * 60 * 60 * 1_000 })]);
+    const { pruner } = makePruner({ inventory });
+
+    const result = await pruner.runManualPass({ dryRun: false, simulateUsagePercent: Number.POSITIVE_INFINITY });
+
+    expect(result.status).toBe('failed');
+    expect(result.message).toContain('Invalid simulated disk usage percentage');
+    expect(inventory.removed).toHaveLength(0);
+  });
+});
+
+describe('AgentContainerPruneScheduler', () => {
+  // risk: data loss — simultaneous timer and pressure ticks must never start two rm sequences.
+  it('single-flights overlapping timer passes and logs the joined caller', async() => {
+    let settle!: (result: AgentContainerPruneLastResult) => void;
+    const result = {} as AgentContainerPruneLastResult;
+    const pruner = { runScheduledPass: vi.fn(() => new Promise<AgentContainerPruneLastResult>(resolve => { settle = value => resolve(value) })) };
+    const logger = loggerHarness();
+    const scheduler = new AgentContainerPruneScheduler(pruner, logger);
+
+    const first = scheduler.runNow();
+    await Promise.resolve();
+    const second = scheduler.runNow();
+    expect(pruner.runScheduledPass).toHaveBeenCalledTimes(1);
+    expect(logger.info).toHaveBeenCalledWith('Agent-container prune tick joined the active single-flight pass.');
+    settle(result);
+    await Promise.all([first, second]);
+  });
+});

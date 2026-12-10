@@ -20,6 +20,7 @@ import type {
   StorageCleanupReceipt,
   StorageCleanupTarget,
 } from '@pkg/main/storageCleanup/StorageCleanupService';
+import type { AgentContainerPruneStatus } from '@pkg/main/agentContainerPrune/AgentContainerPruneTypes';
 import { formatStorageMegabytes } from '@pkg/shared/storageCleanupUnits';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
@@ -67,6 +68,7 @@ const storageExpanded = ref(new Set<string>());
 const storagePlan = ref<StorageCleanupPlan>();
 const storageOutcome = ref<StorageCleanupReceipt>();
 const storageError = ref('');
+const agentContainerPruneStatus = ref<AgentContainerPruneStatus>();
 const EMPTY_DRAFT = {
   label:        '',
   subfolder:    '',
@@ -114,6 +116,26 @@ async function loadFinder() {
 
 function byteSize(value:number | null | undefined) {
   return formatStorageMegabytes(value);
+}
+
+const agentContainerPruneStatusText = computed(() => {
+  const config = agentContainerPruneStatus.value?.config;
+  const retentionHours = config ? config.retentionMs / (60 * 60 * 1_000) : 24;
+  const retentionLabel = Number.isInteger(retentionHours) ? String(retentionHours) : retentionHours.toFixed(1);
+  const threshold = config?.thresholdPercent ?? 90;
+  const lastResult = agentContainerPruneStatus.value?.lastResult;
+  const lastRun = lastResult ? new Date(lastResult.finishedAt).toLocaleString() : 'not yet run';
+  const freed = byteSize(lastResult?.totalBytesFreed ?? 0);
+
+  return `Finished agent containers are removed automatically after ${ retentionLabel } h, or right away when disk reaches ${ threshold }%. Last run: ${ lastRun }, freed ${ freed }.`;
+});
+
+async function loadAgentContainerPruneStatus() {
+  try {
+    agentContainerPruneStatus.value = await ipcRenderer.invoke('agent-container-prune:status') as AgentContainerPruneStatus;
+  } catch {
+    agentContainerPruneStatus.value = undefined;
+  }
 }
 
 async function loadStorage() {
@@ -425,7 +447,7 @@ async function addBackup() {
 
 onMounted(async() => {
   window.addEventListener('sulla:storage-cleanup-preview', loadPreparedStoragePreview);
-  await Promise.all([loadRoots(), loadBackups(), loadFinder(), loadStorage()]);
+  await Promise.all([loadRoots(), loadBackups(), loadFinder(), loadStorage(), loadAgentContainerPruneStatus()]);
   rootPoll = setInterval(() => {
     if (roots.value.some(root => root.state === 'scanning' || root.state === 'syncing')) {
       void loadRoots();
@@ -568,7 +590,7 @@ onBeforeUnmount(() => {
 
     <PrefCard
       title="Storage &amp; cleanup"
-      subtitle="Review inactive code workspaces. Nothing is removed automatically."
+      subtitle="Review inactive code workspaces and automatic agent-container cleanup status."
     >
       <template #actions>
         <div class="storage-actions">
@@ -598,6 +620,8 @@ onBeforeUnmount(() => {
           >Refresh</button>
         </div>
       </template>
+
+      <p class="note" role="status">{{ agentContainerPruneStatusText }}</p>
 
       <div class="storage-summary" aria-live="polite">
         <span><b>{{ storageAllocatedLabel.bytes }}</b><small>{{ storageAllocatedLabel.note }}</small></span>

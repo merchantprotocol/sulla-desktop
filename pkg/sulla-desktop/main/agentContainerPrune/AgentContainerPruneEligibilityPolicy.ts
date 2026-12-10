@@ -1,0 +1,73 @@
+// Sulla Desktop · https://sulladesktop.com
+// Copyright (c) 2025-2026 Merchant Protocol LLC.
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import { DEFAULT_AGENT_CONTAINER_RETENTION_MS } from './AgentContainerPruneConfig';
+
+import type {
+  AgentContainerInventoryItem,
+  AgentContainerJobState,
+  AgentContainerPruneDecision,
+  AgentContainerPrunePath,
+} from './AgentContainerPruneTypes';
+
+const PROTECTED_CONTAINER_NAMES = [
+  'sulla_postgres',
+  'sulla_redis',
+  'sulla_accounts',
+  'sulla_vault',
+  'sulla_workflow_manager',
+  'sulla_relay',
+  'sulla_tools',
+  'sulla_files',
+  'sulla_files_fuse',
+  'sulla_threat_proxy',
+  'sulla-host-relay',
+] as const;
+
+/** Pure safety policy. Unknown identity or job state is always a skip. */
+export class AgentContainerPruneEligibilityPolicy {
+  private readonly protectedNames = new Set<string>(PROTECTED_CONTAINER_NAMES);
+
+  constructor(private readonly retentionMs = DEFAULT_AGENT_CONTAINER_RETENTION_MS) {}
+
+  assess(
+    container: AgentContainerInventoryItem,
+    job: AgentContainerJobState | undefined,
+    now: number,
+    path: AgentContainerPrunePath,
+  ): AgentContainerPruneDecision {
+    if (container.labels['com.sulla.workload'] !== 'agent') return this.skip('not-agent-labelled');
+    if (this.protectedNames.has(container.name) || container.labels['com.docker.compose.project'] === 'sulla') {
+      return this.skip('protected-container');
+    }
+    if (!container.name.startsWith('sulla-agent-')) return this.skip('name-prefix-mismatch');
+    if (container.running) return this.skip('container-running');
+    if (!['exited', 'dead', 'created'].includes(container.status)) return this.skip('container-state-not-prunable');
+    if (container.finishedAtMs === null || !Number.isFinite(container.finishedAtMs) || container.finishedAtMs <= 0 || container.finishedAtMs > now) {
+      return this.skip('invalid-finished-at');
+    }
+
+    const jobId = container.labels['com.sulla.job-id'];
+    const taskText = container.labels['com.sulla.task-index'];
+    const taskIndex = taskText !== undefined && /^\d+$/.test(taskText) ? Number(taskText) : Number.NaN;
+    if (!container.id || !jobId || !Number.isSafeInteger(taskIndex) || taskIndex < 0) return this.skip('job-identity-missing');
+    if (!job) return this.skip('job-state-unknown', jobId, taskIndex);
+    if (!['completed', 'failed', 'stopped', 'lost'].includes(job.jobStatus)) return this.skip('job-not-terminal', jobId, taskIndex);
+    if (!['completed', 'failed', 'error', 'stopped', 'lost'].includes(job.taskStatus)) return this.skip('task-not-terminal', jobId, taskIndex);
+
+    const ageMs = now - container.finishedAtMs;
+    // A never-started container is an orphan from create/start, not a completed worker.
+    // Retain it for the same minimum age on both paths to avoid racing startup.
+    if (container.status === 'created' && ageMs < this.retentionMs) {
+      return this.skip('created-container-too-young', jobId, taskIndex);
+    }
+    if (path === 'timer' && ageMs < this.retentionMs) return this.skip('retention-not-met', jobId, taskIndex);
+
+    return { eligible: true, reason: 'eligible', finishedAtMs: container.finishedAtMs, jobId, taskIndex };
+  }
+
+  private skip(reason: string, jobId?: string, taskIndex?: number): AgentContainerPruneDecision {
+    return { eligible: false, reason, jobId, taskIndex };
+  }
+}
