@@ -26,7 +26,10 @@ export class AgentWaitServiceProvider {
       const { getBackendGraphWebSocketService } = await import('./BackendGraphWebSocketService');
       // false = deferred (a turn is already running); the scheduler retries it.
       return getBackendGraphWebSocketService().wakeParkedAgent(job.parentChannel ?? 'sulla-desktop', task.threadId,
-        `[Wait complete]\n${ wait.reason }`, task.agentId, { jobId: wait.jobId, taskIndex: wait.taskIndex, source: 'agent_wait_timer' });
+        `[Wait complete]\n${ wait.reason }`, task.agentId, {
+          jobId: wait.jobId, taskIndex: wait.taskIndex, source: 'agent_wait_timer',
+          ...(wait.waitId ? { waitId: wait.waitId, inputProducerId: `agent-wait:${ wait.waitId }` } : {}),
+        });
     }, () => Date.now(), waitForAutomaticAgentExecution);
     this.parking = new AgentTaskParkingService(this.repository, async(wait) => Boolean(await agentJobProvider.states.mutateJob(wait.jobId, current =>
       AgentTaskParkingService.parkedJob(current, wait))), this.scheduler);

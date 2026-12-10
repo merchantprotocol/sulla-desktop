@@ -2,10 +2,13 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { randomUUID } from 'node:crypto';
 import type { PostgresClient } from '../../database/PostgresClient';
 
-export type AgentTaskWaitState = 'scheduled' | 'claimed' | 'cancelled';
+export type AgentTaskWaitState = 'scheduled' | 'claimed' | 'cancelled' | 'consumed';
 export interface AgentTaskWait {
+  /** Stable identity for this specific wait, independent of a later wait by the same task. */
+  waitId?: string;
   jobId: string;
   taskIndex: number;
   wakeAt: Date;
@@ -17,19 +20,22 @@ export interface AgentTaskWait {
 export class AgentTaskWaitRepository {
   static readonly CLAIM_LEASE_MS = 5 * 60_000;
 
-  constructor(private readonly database: PostgresClient) {}
+  constructor(private readonly database: PostgresClient, private readonly createWaitId: () => string = randomUUID) {}
 
   private map(row: any): AgentTaskWait {
     return {
+      waitId: String(row.wait_id),
       jobId: String(row.job_id), taskIndex: Number(row.task_index), wakeAt: new Date(row.wake_at), reason: String(row.reason), state: row.state,
       claimedUntil: row.claimed_until == null ? null : new Date(row.claimed_until),
     };
   }
 
-  async schedule(wait: AgentTaskWait): Promise<void> {
-    await this.database.query(`INSERT INTO agent_task_waits (job_id, task_index, wake_at, reason, state, claimed_until) VALUES ($1,$2,$3,$4,'scheduled',NULL)
-      ON CONFLICT (job_id, task_index) DO UPDATE SET wake_at=EXCLUDED.wake_at, reason=EXCLUDED.reason, state='scheduled', claimed_until=NULL, updated_at=now()`,
-    [wait.jobId, wait.taskIndex, wait.wakeAt, wait.reason]);
+  async schedule(wait: AgentTaskWait): Promise<AgentTaskWait> {
+    const scheduled = { ...wait, waitId: wait.waitId ?? this.createWaitId(), state: 'scheduled' as const, claimedUntil: null };
+    const rows = await this.database.query<any>(`INSERT INTO agent_task_waits (wait_id, job_id, task_index, wake_at, reason, state, claimed_until) VALUES ($1,$2,$3,$4,$5,'scheduled',NULL)
+      ON CONFLICT (job_id, task_index) DO UPDATE SET wait_id=EXCLUDED.wait_id, wake_at=EXCLUDED.wake_at, reason=EXCLUDED.reason, state='scheduled', claimed_until=NULL, updated_at=now()
+      RETURNING *`, [scheduled.waitId, scheduled.jobId, scheduled.taskIndex, scheduled.wakeAt, scheduled.reason]);
+    return this.map(rows[0]);
   }
 
   async pending(jobId: string, taskIndex: number): Promise<AgentTaskWait | null> {
@@ -37,30 +43,45 @@ export class AgentTaskWaitRepository {
     return rows[0] ? this.map(rows[0]) : null;
   }
 
-  async claim(jobId: string, taskIndex: number): Promise<AgentTaskWait | null> {
+  async claim(jobId: string, taskIndex: number, waitId?: string): Promise<AgentTaskWait | null> {
     const rows = await this.database.query<any>(`UPDATE agent_task_waits
       SET state='claimed', claimed_until=now() + ($3 * interval '1 millisecond'), updated_at=now()
-      WHERE job_id=$1 AND task_index=$2 AND (state='scheduled' OR (state='claimed' AND claimed_until <= now()))
-      RETURNING *`, [jobId, taskIndex, AgentTaskWaitRepository.CLAIM_LEASE_MS]);
+      WHERE job_id=$1 AND task_index=$2 AND ($4::text IS NULL OR wait_id=$4) AND wake_at <= now()
+        AND (state='scheduled' OR (state='claimed' AND claimed_until <= now()))
+      RETURNING *`, [jobId, taskIndex, AgentTaskWaitRepository.CLAIM_LEASE_MS, waitId ?? null]);
     return rows[0] ? this.map(rows[0]) : null;
   }
 
   /** Hand a claimed wake that could not be delivered back to the schedule. Never revives a cancelled or replaced wait. */
-  async release(jobId: string, taskIndex: number, wakeAt: Date, claimedUntil: Date): Promise<AgentTaskWait | null> {
+  async release(jobId: string, taskIndex: number, wakeAt: Date, claimedUntil: Date, waitId?: string): Promise<AgentTaskWait | null> {
     const rows = await this.database.query<any>(`UPDATE agent_task_waits SET state='scheduled', wake_at=$3, claimed_until=NULL, updated_at=now()
-      WHERE job_id=$1 AND task_index=$2 AND state='claimed' AND claimed_until=$4 RETURNING *`, [jobId, taskIndex, wakeAt, claimedUntil]);
+      WHERE job_id=$1 AND task_index=$2 AND ($5::text IS NULL OR wait_id=$5) AND state='claimed' AND claimed_until=$4 RETURNING *`, [jobId, taskIndex, wakeAt, claimedUntil, waitId ?? null]);
     return rows[0] ? this.map(rows[0]) : null;
   }
 
-  /** Acknowledge delivery only for the exact lease that made the claim. */
-  async completeClaim(jobId: string, taskIndex: number, claimedUntil: Date): Promise<boolean> {
-    const rows = await this.database.query<any>(`UPDATE agent_task_waits SET claimed_until=NULL, updated_at=now()
-      WHERE job_id=$1 AND task_index=$2 AND state='claimed' AND claimed_until=$3 RETURNING job_id`, [jobId, taskIndex, claimedUntil]);
+  /** Atomically consume delivery only for the wait identity and lease that claimed it. */
+  async completeClaim(jobId: string, taskIndex: number, claimedUntil: Date, waitId?: string): Promise<boolean> {
+    const rows = await this.database.query<any>(`UPDATE agent_task_waits SET state='consumed', claimed_until=NULL, updated_at=now()
+      WHERE job_id=$1 AND task_index=$2 AND ($4::text IS NULL OR wait_id=$4) AND state='claimed' AND claimed_until=$3 RETURNING job_id`,
+    [jobId, taskIndex, claimedUntil, waitId ?? null]);
     return rows.length > 0;
   }
 
-  async cancel(jobId: string, taskIndex: number): Promise<boolean> {
-    const rows = await this.database.query<any>(`UPDATE agent_task_waits SET state='cancelled', updated_at=now() WHERE job_id=$1 AND task_index=$2 AND state='scheduled' RETURNING job_id`, [jobId, taskIndex]);
+  async isConsumed(waitId: string): Promise<boolean> {
+    const rows = await this.database.query<any>(`SELECT 1 FROM agent_task_waits WHERE wait_id=$1 AND state='consumed' LIMIT 1`, [waitId]);
+    return rows.length > 0;
+  }
+
+  async ownsClaim(jobId: string, taskIndex: number, claimedUntil: Date, waitId?: string): Promise<boolean> {
+    const rows = await this.database.query<any>(`SELECT 1 FROM agent_task_waits
+      WHERE job_id=$1 AND task_index=$2 AND ($4::text IS NULL OR wait_id=$4)
+        AND state='claimed' AND claimed_until=$3 LIMIT 1`, [jobId, taskIndex, claimedUntil, waitId ?? null]);
+    return rows.length > 0;
+  }
+
+  async cancel(jobId: string, taskIndex: number, waitId?: string): Promise<boolean> {
+    const rows = await this.database.query<any>(`UPDATE agent_task_waits SET state='cancelled', claimed_until=NULL, updated_at=now()
+      WHERE job_id=$1 AND task_index=$2 AND ($3::text IS NULL OR wait_id=$3) AND state IN ('scheduled','claimed') RETURNING job_id`, [jobId, taskIndex, waitId ?? null]);
     return rows.length > 0;
   }
 
