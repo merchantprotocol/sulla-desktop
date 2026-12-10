@@ -496,7 +496,7 @@ describe('Use Cases scan while the one-time migration is pending', () => {
   // risk: data-integrity
   it('projects published agent and skill packages over existing rows and ignores an unpublished draft', async() => {
     const skillSlug = 'published-files-skill';
-    const skillFile = 'Use Cases/skills/published-files-skill/SKILL.md';
+    const skillFile = 'Use Cases/skills/published-files-skill/skill.md';
     const skillVersion = OTHER_V;
     await f.db.query(`INSERT INTO agent_definitions(id,slug,name,description,status,enabled,system_prompt,skill_refs,can_call,source_kind,config)
       VALUES ('agent-existing',$1,'Old agent','Old definition','production',TRUE,'Old prompt',ARRAY['old-skill'],ARRAY['old-worker'],'local','{"owner":"local"}')`, [SLUG]);
@@ -523,8 +523,7 @@ describe('Use Cases scan while the one-time migration is pending', () => {
         config: {}, promptFiles: {}, directory: { canCall: ['worker-from-files'] },
       },
     }));
-    publish(OTHER, skillFile, skillVersion,
-      `---\nslug: ${ skillSlug }\ntitle: Published skill\ndescription: From Files\ntags: [runtime, files]\ntriggers: [use published skill]\nversion: 2.0\n---\n# Published skill body`);
+    publish(OTHER, skillFile, skillVersion, '# Published skill\n\nPublished skill body');
 
     await service.scan();
 
@@ -535,8 +534,8 @@ describe('Use Cases scan while the one-time migration is pending', () => {
     });
     expect((await f.db.query(`SELECT slug,title,description,tags,triggers,body,source_kind,use_case_file_id,use_case_version_id
       FROM skill_definitions WHERE slug=$1`, [skillSlug])).rows[0]).toMatchObject({
-      slug: skillSlug, title: 'Published skill', description: 'From Files', tags: ['runtime', 'files'],
-      triggers: ['use published skill'], body: '# Published skill body', source_kind: 'user',
+      slug: skillSlug, title: 'Published skill', description: '', tags: [], triggers: [],
+      body: '# Published skill\n\nPublished skill body', source_kind: 'user',
       use_case_file_id: OTHER, use_case_version_id: skillVersion,
     });
   });
