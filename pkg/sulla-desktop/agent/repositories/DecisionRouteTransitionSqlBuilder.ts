@@ -63,7 +63,7 @@ export class DecisionRouteTransitionSqlBuilder {
   private answerActorPredicate(threadParameter: string): string {
     return `($3 IN ('human','system') OR ($3='agent' AND ${threadParameter}::text<>record->>'conversationId' AND (
       EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(record#>'{route,chain}','[]'::jsonb)) ancestor
-        WHERE ancestor->>'kind'='agent' AND ancestor->>'threadId'=${threadParameter})))`;
+        WHERE ancestor->>'kind'='agent' AND ancestor->>'threadId'=${threadParameter}))))`;
   }
 
   private settlementPredicate(recordKind: DecisionRecord['kind'], statusParameter: string): string {
