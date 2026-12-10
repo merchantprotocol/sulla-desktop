@@ -53,6 +53,10 @@ export class AgentCompletionRecoveryService extends Service {
     (this.sweepTimer as any).unref?.();
   }
 
+  isRunning(): boolean {
+    return this.sweepTimer !== undefined;
+  }
+
   private sweepTimer?: ReturnType<typeof setInterval>;
   private sweepAgeMs = 0;
 
