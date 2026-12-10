@@ -66,8 +66,11 @@ export class DecisionExpiryRepository {
         END
       )
       UPDATE human_decisions SET status = 'expired',
-      record = jsonb_set(CASE WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb ELSE record END
-        || CASE WHEN id IN (SELECT id FROM asker_ended) THEN jsonb_build_object('expiredReason', '${ DecisionExpiryRepository.ASKER_ENDED }'::text) ELSE '{}'::jsonb END, '{status}', '"expired"'), updated_at = NOW()
+      -- An asker that ended leaves nothing to answer: drop attention so Decide lists and card delivery treat the row as history.
+      record = jsonb_set(CASE WHEN id IN (SELECT id FROM asker_ended)
+          THEN (record - 'attention') || jsonb_build_object('expiredReason', '${ DecisionExpiryRepository.ASKER_ENDED }'::text)
+          WHEN record->>'kind'='question' AND NOT record ? 'attention' THEN record || '{"attention":"active"}'::jsonb
+          ELSE record END, '{status}', '"expired"'), updated_at = NOW()
       WHERE status IN ('pending', 'deferred') ${ scoped }
         AND (id IN (SELECT id FROM asker_ended)
           OR (NOT (record->>'kind'='question' AND COALESCE(record#>>'{payload,answerRoute}','')='inbox')
