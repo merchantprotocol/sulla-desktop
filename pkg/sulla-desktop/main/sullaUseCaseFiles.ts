@@ -18,7 +18,7 @@ import { UseCaseRemovalRepository } from '@pkg/agent/database/repositories/UseCa
 import { UseCaseFilesStateRepository } from '@pkg/agent/database/repositories/UseCaseFilesStateRepository';
 import { UseCaseFilesMigrationRepository } from '@pkg/agent/database/repositories/UseCaseFilesMigrationRepository';
 import { isRetiredCodingManagerSlug, RETIRED_CODING_MANAGER_SLUGS } from '@pkg/agent/builtinAgents/index';
-import { hashSkillContent, parseSkillMarkdown } from '@pkg/agent/services/SkillDefinitionService';
+import { hashSkillContent, parseSkillMarkdown, splitSkillMarkdown } from '@pkg/agent/services/SkillDefinitionService';
 import { installMemoryPackForSkill, listPacks, uninstallPack } from '@pkg/agent/memory/MemoryPackLoader';
 import { bundleToArtifact, type InstallableKind } from '@pkg/main/marketplace/databaseInstaller';
 import Logging from '@pkg/utils/logging';
@@ -29,6 +29,7 @@ import type { UseCaseChangePublisher } from '@pkg/agent/useCases/UseCaseChangeBu
 import { FilesListingPager } from '../agent/files/FilesListingPager';
 import { agentPackageModels, readAgentPackage } from './marketplace/agentPackageManifest';
 import { UseCaseFilesMigrationService } from './UseCaseFilesMigrationService';
+import { PublishedSkillDocument } from './PublishedSkillDocument';
 import { UseCaseFilesWorkflowScheduleAdapter, type UseCaseWorkflowScheduleRefresher } from './UseCaseFilesWorkflowScheduleAdapter';
 
 const USE_CASE_ROW_LIMIT = 20_000;
@@ -94,6 +95,7 @@ export class SullaUseCaseFiles {
   private readonly packageOutcomes = new Map<string,string>();
   private readonly projectedRuntimePackages = new Map<string,string>();
   private readonly migration: UseCaseFilesMigrationService;
+  private readonly publishedSkillDocument = new PublishedSkillDocument(parseSkillMarkdown, splitSkillMarkdown, text);
 
   constructor(private readonly request:Request, private readonly notifier?:UseCaseChangePublisher,
     private readonly renamedPublications = new RenamedAgentPublicationRepository(postgresClient),
@@ -259,8 +261,13 @@ export class SullaUseCaseFiles {
     }
     const kind = kindFor(type);
     const artifact = bundleToArtifact(kind, files, packageSlug);
-    const anchorName = kind === 'agent' ? readAgentPackage(Object.fromEntries(Object.entries(files).map(([name, file]) => [name, text(file)])), packageSlug).anchor : kind === 'skill' ? 'SKILL.md' : kind === 'routine' ? (files['routine.yaml'] ? 'routine.yaml' : 'workflow.yaml') : kind === 'function' ? 'function.yaml' : (files['installation.yaml'] ? 'installation.yaml' : 'manifest.yaml');
-    const anchor = pending ? (pending.anchor.path === `${ ROOT }/${ type }/${ packageSlug }/${ anchorName }` ? pending.anchor : undefined) : published.find(row => row.path === `${ ROOT }/${ type }/${ packageSlug }/${ anchorName }`);
+    const skillFileName = kind === 'skill' ? this.publishedSkillDocument.rootFileName(files) : undefined;
+    const anchorName = kind === 'agent' ? readAgentPackage(Object.fromEntries(Object.entries(files).map(([name, file]) => [name, text(file)])), packageSlug).anchor : kind === 'skill' ? skillFileName ?? 'SKILL.md' : kind === 'routine' ? (files['routine.yaml'] ? 'routine.yaml' : 'workflow.yaml') : kind === 'function' ? 'function.yaml' : (files['installation.yaml'] ? 'installation.yaml' : 'manifest.yaml');
+    const anchor = pending
+      ? (pending.anchor.path === `${ ROOT }/${ type }/${ packageSlug }/${ anchorName }` ? pending.anchor : undefined)
+      : kind === 'skill'
+        ? this.publishedSkillDocument.findAnchor(published, `${ ROOT }/skills/${ packageSlug }`)
+        : published.find(row => row.path === `${ ROOT }/${ type }/${ packageSlug }/${ anchorName }`);
     if (!anchor) throw new Error(`${ type }/${ packageSlug } is missing ${ anchorName }`);
     if (renamed && anchor.id !== renamed.checkedRootId) {
       // The loader skipped the checked root. Only project if no folder-slug row owns any live root.
@@ -312,8 +319,7 @@ export class SullaUseCaseFiles {
     }
     if (alreadyIndexed) {
       if (kind === 'skill') {
-        const raw = text(files['SKILL.md']);
-        const parsed = parseSkillMarkdown(raw, slug, Object.fromEntries(Object.entries(files).filter(([name]) => name !== 'SKILL.md')));
+        const parsed = this.publishedSkillDocument.parse(files, slug);
         await installMemoryPackForSkill(slug, parsed?.content.frontmatter, files);
       }
       this.logPackageOutcome(type, slug, 'skipped', anchor, 'this published version is already indexed');
@@ -342,7 +348,7 @@ export class SullaUseCaseFiles {
           throw new Error(`agents/${ slug } ${ pending ? 'was registered concurrently' : 'changed during activation' }; the newer definition was preserved`);
         }
       } else if (kind === 'skill') {
-        const raw = text(files['SKILL.md']); const parsed = parseSkillMarkdown(raw, slug, Object.fromEntries(Object.entries(files).filter(([name]) => name !== 'SKILL.md')));
+        const parsed = this.publishedSkillDocument.parse(files, slug);
         if (!parsed || parsed.slug !== slug) throw new Error(`skills/${ slug } has an invalid SKILL.md`);
         const c = parsed.content; const hash = hashSkillContent(c);
         await client.query(`INSERT INTO skill_definitions(id,slug,title,description,tags,triggers,body,frontmatter,frontmatter_text,files,version,source_kind,source_hash,content_hash,enabled,deleted_at,use_case_file_id,use_case_version_id)
@@ -418,8 +424,7 @@ export class SullaUseCaseFiles {
     }
     if (kind !== 'integration') this.notifier?.announce({ type: kind === 'routine' ? 'workflow' : kind, slug, change: 'published' });
     if (kind === 'skill') {
-      const raw = text(files['SKILL.md']);
-      const parsed = parseSkillMarkdown(raw, slug, Object.fromEntries(Object.entries(files).filter(([name]) => name !== 'SKILL.md')));
+      const parsed = this.publishedSkillDocument.parse(files, slug);
       await installMemoryPackForSkill(slug, parsed?.content.frontmatter, files);
     }
     this.logPackageOutcome(type, slug, 'activated', anchor, 'published version projected into the runtime index');
@@ -513,7 +518,7 @@ export class SullaUseCaseFiles {
       const roots = group.type === 'agents' ? SullaUseCaseFiles.rootAgentAnchors(group.slug, group.rows) : [];
       const anchor = group.type === 'agents'
         ? roots[0]
-        : published.find(row => row.path === ROOT + '/skills/' + group.slug + '/SKILL.md');
+        : this.publishedSkillDocument.findAnchor(published, `${ ROOT }/skills/${ group.slug }`);
       if (!anchor) {
         const reason = group.type === 'agents' ? 'no published agent.json, agent.yaml, or agent.yml root manifest' : 'no published SKILL.md';
         failedPackages.push(key + ': ' + reason);
