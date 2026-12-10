@@ -20,6 +20,27 @@ function fixture() {
   return { decisions, send, handler: new LateDecisionAnswerHandler(decisions, { send }) };
 }
 describe('durable late answers', () => {
+  // Story: An asker-ended question refuses every answer without recording or delivering it, while ordinary time-expired questions still accept late answers
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-decide-expire-with-agent.md
+  // Catches: a stale answer being delivered to nobody, or deadline expiry incorrectly disabling the existing late-answer path
+  it('refuses an asker-ended answer without writes or delivery but keeps deadline-expired late answers working', async() => {
+    const ended = { ...record, expiredReason: 'asker_ended' } as DecisionRecord;
+    const refused = fixture();
+
+    await expect(refused.handler.handle(ended, response)).resolves.toEqual({
+      settled: false, conversationId: ended.conversationId, late: true,
+      reason: 'This request expired because the agent that asked it has ended.',
+    });
+    expect(refused.decisions.queueLateAnswer).not.toHaveBeenCalled();
+    expect(refused.decisions.findById).not.toHaveBeenCalled();
+    expect(refused.send).not.toHaveBeenCalled();
+
+    const timedOut = fixture();
+    await expect(timedOut.handler.handle(record, response)).resolves.toMatchObject({ settled: true, late: true });
+    expect(timedOut.decisions.queueLateAnswer).toHaveBeenCalledOnce();
+    expect(timedOut.send).toHaveBeenCalledOnce();
+  });
+
   it('persists one exact-thread transcript input before waking the durable claim path', async() => {
     // risk: user communication — the accepted choice must be durable, attributable and visible in the asking chat.
     const f = fixture(); await expect(f.handler.handle(record, response)).resolves.toMatchObject({ settled: true, late: true });
