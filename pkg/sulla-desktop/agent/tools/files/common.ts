@@ -51,14 +51,15 @@ class UseCaseDraftWriter {
 
     for (const [name, content] of Object.entries(files)) {
       const filePath = `${ folderPath }/${ name }`;
-      const expectedVersionId = this.useCurrentFileVersions
-        ? currentVersions.get(filePath) ?? callerBases?.[name]
-        : callerBases && Object.hasOwn(callerBases, name) ? callerBases[name] : undefined;
+      const callerBase = callerBases && Object.hasOwn(callerBases, name) ? callerBases[name] : undefined;
+      // A caller-supplied base asserts the version that caller edited and always wins.
+      const autoBase = this.useCurrentFileVersions && callerBase === undefined;
+      const expectedVersionId = autoBase ? currentVersions.get(filePath) : callerBase;
       let written: UseCaseDraftFile;
       try {
         written = await this.writeFile(collectionId, filePath, name, content, expectedVersionId, input, type, slug);
       } catch (error) {
-        if (!this.useCurrentFileVersions || !this.isVersionConflict(error)) throw error;
+        if (!autoBase || !this.isVersionConflict(error)) throw error;
         const refreshedVersions = await this.readCurrentVersions(collectionId, folderPath, input);
         const refreshedVersionId = refreshedVersions.get(filePath);
         if (!refreshedVersionId || refreshedVersionId === expectedVersionId) throw error;
