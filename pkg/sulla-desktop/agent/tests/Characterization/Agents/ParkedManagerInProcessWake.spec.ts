@@ -13,6 +13,7 @@ import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import type { AgentInboxEntry } from '../../../services/AgentInbox';
 import { workerModelRouting } from '../../../services/WorkerModelRouting';
+import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 
 vi.mock('../../../services/AgentExecutionReadiness', async(importOriginal) => ({
   ...await importOriginal<typeof import('../../../services/AgentExecutionReadiness')>(),
@@ -313,11 +314,16 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
         fakeState.metadata.cycleComplete = true;
         if (executeCalls.length === 2) {
           fakeState.messages.push({ role: 'assistant', content: 'worker 0 acknowledged; waiting for worker 1' });
+          // Keep the test graph's progress signal in sync with a real
+          // non-blank assistant reply; otherwise the fresh-turn runner quite
+          // correctly retries this scripted turn as empty.
+          new TurnOutputCounter(fakeState.metadata).record();
           return fakeState;
         }
         const rr = new ReturnResultHarness();
         const result = await rr.runHarness(managerThreadId, { result: { ok: true }, summary: 'epic done' });
         if (!result.successBoolean) throw new Error(`return_result failed: ${ result.responseString }`);
+        new TurnOutputCounter(fakeState.metadata).record();
         fakeState.metadata.cycleComplete = true;
         return fakeState;
       }),
