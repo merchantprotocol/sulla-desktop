@@ -224,7 +224,7 @@ describe('durable chat heartbeat', () => {
     expect(await f.service.read('a')).toMatchObject({ enabled: true, intervalMinutes: 60, revision: initial.revision });
     expect(await f.store.all()).toEqual(before);
     await vi.advanceTimersByTimeAsync(1);
-    expect(await f.service.read('a')).toMatchObject({ enabled: false, revision: initial.revision + 1, actor: 'system' });
+    expect(await f.service.read('a')).toMatchObject({ enabled: false, revision: initial.revision! + 1, actor: 'system' });
   });
 
   it('waits for a very long configured interval instead of letting Node overflow it', async() => {

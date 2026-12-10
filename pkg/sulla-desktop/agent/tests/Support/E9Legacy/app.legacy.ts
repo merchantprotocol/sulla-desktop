@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 
-import { LocalVaultAuthority, LocalVaultError } from '../../../../../../services/sulla-vault/src/localAuthority';
+import { LocalVaultAuthority, LocalVaultError, type BrokerStreamSink } from '../../../../../../services/sulla-vault/src/localAuthority';
 import { UPSTREAM_RETRY_AFTER_SECONDS, describeUpstreamError, isUpstreamNetworkError, upstreamFailurePhase, upstreamFailureReason } from '../../../../../../services/sulla-vault/src/upstreamEgress';
 import { FilesAuditEmitter } from '../../../../../../services/sulla-vault/src/filesAudit';
 import { VaultFilesKeyBundleAuthority } from '../../../../../../services/sulla-vault/src/filesKeyBundleAuthority';
@@ -489,14 +489,14 @@ export function createApp(db: Database, config: VaultConfig, options: { localAut
         response.once('drain', callback);
         return () => { response.removeListener('drain', callback) };
       },
-      reserveResponseBytes: bytes => {
+      reserveResponseBytes: (bytes: number) => {
         const reserve = response.locals.reserveBrokerResponseBytes as ((bytes: number) => boolean) | undefined;
         return reserve?.(bytes) ?? false;
       },
       end: () => response.end(),
       destroy: error => response.destroy(error),
       onAbort: callback => response.once('close', callback),
-    });
+    } satisfies BrokerStreamSink & { reserveResponseBytes(bytes: number): boolean });
   });
   app.post('/v1/broker/relay/session', async(request, response) => {
     const identity = serviceIdentity(request);

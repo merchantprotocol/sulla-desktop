@@ -54,7 +54,7 @@ class InMemoryDecisionServiceFixture {
     pendingDecisions: this.pendingRepository as any,
     parentFyiNotifier: { notify: async() => undefined } as any,
     cardWriter: this.cardWriter as any,
-  });
+  } as any);
 }
 
 const activeWorkers: Array<{ decisions:InMemoryDecisionServiceFixture; coordinator:PublishApprovalCoordinator }> = [];

@@ -214,7 +214,7 @@ describe('backend chat-heartbeat dispatch', () => {
         // Use the real backend entry point with its instance-level ownership
         // fence while the ordinary graph really is in flight on another channel.
         await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Competing beat', 1, { canDispatch: () => true })).resolves.toBe(true);
-        expect(state.messages.some(message => message.content?.includes('Competing beat'))).toBe(true);
+        expect(state.messages.some(message => String(message.content).includes('Competing beat'))).toBe(true);
         expect(f.execute).toHaveBeenCalledTimes(1);
       }
       expect(state.metadata.wsChannel).toBe(owner);
@@ -231,7 +231,7 @@ describe('backend chat-heartbeat dispatch', () => {
           // Even after activeAborts is clear, this turn still owns the save.
           await expect(f.service.wakeChatHeartbeat(channel, threadId, 'Beat during save', 1, { canDispatch: () => true }))
             .resolves.toBe(true);
-          expect(state.messages.some(message => message.content?.includes('Beat during save'))).toBe(true);
+          expect(state.messages.some(message => String(message.content).includes('Beat during save'))).toBe(true);
         }
         expect(f.execute).toHaveBeenCalledTimes(1);
       } finally {
