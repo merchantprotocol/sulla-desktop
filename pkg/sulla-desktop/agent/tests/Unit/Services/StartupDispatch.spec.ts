@@ -21,7 +21,7 @@ async function fixture() {
   service.hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery(
     { list: async() => [], getJob: async() => undefined },
     new HiddenAgentRunInterrupter({ get: () => undefined }),
-    async() => 'stale', { hasPendingDecision: async() => false }, undefined, service.recoveryScheduler,
+    async() => 'stale' as const, { hasPendingDecision: async() => false }, undefined, service.recoveryScheduler,
   );
   service.activeAborts = new Map();
   service.deliveringDecisionThreads = new Set();
