@@ -40,6 +40,7 @@ import { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
 import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
 import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './AgentWorkspaceTaskThreadRepository';
 import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
+import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -53,10 +54,18 @@ export class AgentContainerPruneRuntimeFactory {
     private readonly guestScript: GuestScriptRunnerPort = { run: (args, input, timeoutMs) => runGuest(args, input, timeoutMs) },
     private readonly taskThreads: () => AgentWorkspaceTaskThreadPort = () => new AgentWorkspaceTaskThreadRepository(new DesktopPostgresConnection(postgresClient)),
     private readonly conversationsRoot: string = GUEST_CONVERSATIONS_ROOT,
+    private readonly pruneSettings: () => Promise<AgentContainerPruneSettingsPort> = async() => {
+      const { vmStorageRetentionService } = await import('@pkg/main/vmStorageRetention/VmStorageRetentionService');
+
+      return vmStorageRetentionService.agentContainerPruneSettings();
+    },
   ) {}
 
-  createPruner(): AgentContainerPruner {
-    const config = AgentContainerPruneConfig.fromEnvironment(this.environment);
+  createPruner(retentionMs?: number): AgentContainerPruner {
+    const environmentConfig = AgentContainerPruneConfig.fromEnvironment(this.environment);
+    const config = retentionMs === undefined
+      ? environmentConfig
+      : new AgentContainerPruneConfig(retentionMs, environmentConfig.thresholdPercent);
     const docker: AgentContainerDockerCommandPort = new GuestDockerCommandRunner(this.guestCommand);
     const guest: GuestRuntimeCommandPort = { run: args => this.guestCommand(args) };
     const vmData = new DataDiskHealthService(new GuestVmExecutorAdapter(this.guestCommand));
@@ -97,7 +106,16 @@ export class AgentContainerPruneRuntimeFactory {
     });
   }
 
+  /** The scheduled pruner follows the user's storage settings (toggle + retention) on every pass. */
   createScheduler(): AgentContainerPruneScheduler {
-    return new AgentContainerPruneScheduler(this.createPruner(), this.logger);
+    const settingsDriven = new SettingsDrivenAgentContainerPruner(
+      this.pruneSettings,
+      retentionMs => this.createPruner(retentionMs),
+      AgentContainerPruneConfig.fromEnvironment(this.environment).retentionMs,
+      (this.environment.SULLA_AGENT_PRUNE_RETENTION_MS ?? '').trim() !== '',
+      this.logger,
+    );
+
+    return new AgentContainerPruneScheduler(settingsDriven, this.logger);
   }
 }
