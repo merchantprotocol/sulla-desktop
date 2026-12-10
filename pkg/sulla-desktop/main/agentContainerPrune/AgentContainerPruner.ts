@@ -6,7 +6,7 @@ import type { AgentContainerInventoryPort } from './AgentContainerInventory';
 import type { AgentContainerJobRegistryPort, AgentContainerPruneExecutionLockPort, AgentContainerPruneLastResultStorePort } from './AgentContainerPrunePersistence';
 import type {
   AgentContainerInventoryItem,
-  AgentContainerJobState,
+  AgentContainerPruneEvidence,
   AgentContainerPruneLastResult,
   AgentContainerPrunePath,
   AgentContainerPruneTrigger,
@@ -41,9 +41,8 @@ export interface AgentContainerPrunerDependencies {
 
 interface EvaluatedContainer {
   container: AgentContainerInventoryItem;
-  job?: AgentContainerJobState;
   jobId: string;
-  taskIndex: number;
+  taskIndex?: number;
   finishedAtMs: number;
 }
 
@@ -144,14 +143,14 @@ export class AgentContainerPruner {
     const initial: EvaluatedContainer[] = [];
     let activeContainerCount = 0;
     for (const container of inventory) {
-      const job = await this.readJobState(container);
-      if (this.isActive(container, job)) activeContainerCount++;
-      const decision = this.dependencies.policy.assess(container, job, this.now(), path);
-      if (!decision.eligible || decision.finishedAtMs === undefined || !decision.jobId || decision.taskIndex === undefined) {
+      const evidence = await this.readPruneEvidence(container);
+      if (this.isActive(container, evidence)) activeContainerCount++;
+      const decision = this.dependencies.policy.assess(container, evidence, this.now(), path);
+      if (!decision.eligible || decision.finishedAtMs === undefined || !decision.jobId) {
         this.increment(skippedCounts, decision.reason);
         continue;
       }
-      initial.push({ container, job, jobId: decision.jobId, taskIndex: decision.taskIndex, finishedAtMs: decision.finishedAtMs });
+      initial.push({ container, jobId: decision.jobId, taskIndex: decision.taskIndex, finishedAtMs: decision.finishedAtMs });
     }
     initial.sort((left, right) => left.finishedAtMs - right.finishedAtMs);
 
@@ -186,7 +185,7 @@ export class AgentContainerPruner {
         const record = this.removalRecord(current);
         removed.push(record);
         sizeRwBytes += current.container.sizeRwBytes ?? 0;
-        this.dependencies.logger.info(`Removed agent container name=${ record.name } job=${ record.jobId } task=${ record.taskIndex } finishedAt=${ record.finishedAt } SizeRw=${ String(record.sizeRwBytes) }`);
+        this.dependencies.logger.info(`Removed agent container name=${ record.name } job=${ record.jobId } task=${ record.taskIndex ?? 'chat' } finishedAt=${ record.finishedAt } SizeRw=${ String(record.sizeRwBytes) }`);
 
         if (path === 'pressure') {
           after = await this.readUsage(simulatedUsagePercent);
@@ -229,19 +228,21 @@ export class AgentContainerPruner {
       this.dependencies.logger.info(`Container ${ candidate.container.name } was not removed; immediate re-inspection failed: ${ String(error) }`);
       return undefined;
     }
-    const job = await this.readJobState(container);
-    const decision = this.dependencies.policy.assess(container, job, this.now(), path);
-    if (!decision.eligible || decision.finishedAtMs === undefined || !decision.jobId || decision.taskIndex === undefined) {
+    const evidence = await this.readPruneEvidence(container);
+    const decision = this.dependencies.policy.assess(container, evidence, this.now(), path);
+    if (!decision.eligible || decision.finishedAtMs === undefined || !decision.jobId) {
       this.increment(skippedCounts, `recheck-${ decision.reason }`);
       this.dependencies.logger.info(`Container ${ container.name } became ineligible before removal: ${ decision.reason }`);
       return undefined;
     }
 
-    return { container, job, jobId: decision.jobId, taskIndex: decision.taskIndex, finishedAtMs: decision.finishedAtMs };
+    return { container, jobId: decision.jobId, taskIndex: decision.taskIndex, finishedAtMs: decision.finishedAtMs };
   }
 
-  private async readJobState(container: AgentContainerInventoryItem): Promise<AgentContainerJobState> {
+  private async readPruneEvidence(container: AgentContainerInventoryItem): Promise<AgentContainerPruneEvidence> {
     const jobId = container.labels['com.sulla.job-id'];
+    if (jobId?.startsWith('chat-')) return { status: 'chat-lifecycle' };
+
     const taskText = container.labels['com.sulla.task-index'];
     if (!jobId || taskText === undefined || !/^\d+$/.test(taskText)) return { status: 'unknown' };
     try {
@@ -252,11 +253,11 @@ export class AgentContainerPruner {
     }
   }
 
-  private isActive(container: AgentContainerInventoryItem, job?: AgentContainerJobState): boolean {
-    if (container.running || !job || job.status === 'unknown') return true;
-    if (job.status === 'missing-job') return false;
-    const terminalJob = ['completed', 'failed', 'stopped', 'lost'].includes(job.jobStatus);
-    const terminalTask = ['completed', 'failed', 'error', 'stopped', 'lost'].includes(job.taskStatus);
+  private isActive(container: AgentContainerInventoryItem, evidence?: AgentContainerPruneEvidence): boolean {
+    if (container.running || !evidence || evidence.status === 'unknown') return true;
+    if (evidence.status === 'chat-lifecycle' || evidence.status === 'missing-job') return false;
+    const terminalJob = ['completed', 'failed', 'stopped'].includes(evidence.jobStatus);
+    const terminalTask = ['completed', 'blocked', 'error', 'stopped', 'lost'].includes(evidence.taskStatus);
 
     return !terminalJob || !terminalTask;
   }

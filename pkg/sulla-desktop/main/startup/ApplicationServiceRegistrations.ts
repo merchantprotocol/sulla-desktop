@@ -11,7 +11,6 @@ import { ChatCompletionsServer, getChatCompletionsServer } from '@pkg/main/chatC
 import { getMCPServerHost } from '@pkg/main/MCPServerHost';
 import { headlessBrowserReaper } from '@pkg/main/HeadlessBrowserReaper';
 import { getSullaFilesWatcher } from '@pkg/main/sullaFilesWatcher';
-import { AgentContainerPruneRuntimeFactory } from '@pkg/main/agentContainerPrune/AgentContainerPruneRuntimeFactory';
 import type { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
 import Logging from '@pkg/utils/logging';
 
@@ -75,6 +74,7 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
 
     lifecycle.registerOnce('agent-container-pruner', ['database-manager'],
       async() => {
+        const { AgentContainerPruneRuntimeFactory } = await import('@pkg/main/agentContainerPrune/AgentContainerPruneRuntimeFactory');
         const scheduler = new AgentContainerPruneRuntimeFactory().createScheduler();
         this.agentContainerPruneScheduler = scheduler;
         scheduler.start();

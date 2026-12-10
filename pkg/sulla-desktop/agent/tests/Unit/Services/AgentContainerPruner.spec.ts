@@ -40,6 +40,14 @@ function container(overrides: Partial<AgentContainerInventoryItem> = {}): AgentC
   };
 }
 
+function chatContainer(overrides: Partial<AgentContainerInventoryItem> = {}): AgentContainerInventoryItem {
+  return container({
+    name: 'sulla-agent-chat-thread-1',
+    labels: { 'com.sulla.workload': 'agent', 'com.sulla.job-id': 'chat-thread-1' },
+    ...overrides,
+  });
+}
+
 function usage(usedPercent: number): DiskUsageProbeOutcome {
   const totalBytes = 1_000;
 
@@ -153,10 +161,22 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
   });
 
   // risk: restart recovery — queued, running, parked, or resuming durable work must retain its workspace.
-  it.each(['queued', 'running', 'parked', 'resuming'])('keeps a container whose job is %s', jobStatus => {
+  it.each(['queued', 'running', 'parked', 'resuming', 'blocked', 'lost'])('keeps a container whose job is %s', jobStatus => {
     const decision = policy.assess(container(), { status: 'found', jobStatus, taskStatus: 'completed' }, NOW, 'pressure');
 
     expect(decision).toMatchObject({ eligible: false, reason: 'job-not-terminal' });
+  });
+
+  // risk: data loss — only the three terminal job rollups may authorize delegated-container cleanup.
+  it.each(['completed', 'failed', 'stopped'])('accepts terminal job rollup %s with a terminal task', jobStatus => {
+    expect(policy.assess(container(), { status: 'found', jobStatus, taskStatus: 'completed' }, NOW, 'pressure'))
+      .toMatchObject({ eligible: true, reason: 'eligible' });
+  });
+
+  // risk: orphaned workspace cleanup — blocked and other explicit terminal task states must not leak containers.
+  it.each(['completed', 'blocked', 'error', 'stopped', 'lost'])('accepts terminal task state %s with a completed job', taskStatus => {
+    expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus }, NOW, 'pressure'))
+      .toMatchObject({ eligible: true, reason: 'eligible' });
   });
 
   // risk: service data loss — fixed Sulla service containers and compose-owned services are outside the prune authority.
@@ -230,8 +250,30 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
 
   // risk: orphaned workspace retention — a durably lost worker is terminal and must not leak its stopped container forever.
   it('recognizes a durable lost job/task as terminal', () => {
-    expect(policy.assess(container(), { status: 'found', jobStatus: 'lost', taskStatus: 'lost' }, NOW, 'pressure'))
+    expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus: 'lost' }, NOW, 'pressure'))
       .toMatchObject({ eligible: true, reason: 'eligible' });
+  });
+
+  // risk: data loss — only terminal task states may authorize deletion; a task marked failed is not in the terminal contract.
+  it('does not treat an unlisted task state as terminal', () => {
+    expect(policy.assess(container(), { status: 'found', jobStatus: 'completed', taskStatus: 'failed' }, NOW, 'pressure'))
+      .toMatchObject({ eligible: false, reason: 'task-not-terminal' });
+  });
+
+  // risk: data loss — a lost job rollup alone is not one of the terminal job states.
+  it('does not treat a lost job rollup as terminal', () => {
+    expect(policy.assess(container(), { status: 'found', jobStatus: 'lost', taskStatus: 'completed' }, NOW, 'pressure'))
+      .toMatchObject({ eligible: false, reason: 'job-not-terminal' });
+  });
+
+  // risk: data loss — chat containers use Docker lifecycle evidence, never a fabricated delegated-job task index.
+  it('recognizes an exited chat container through the separate chat-lifecycle evidence path', () => {
+    const decision = policy.assess(chatContainer(), { status: 'chat-lifecycle' }, NOW, 'timer');
+
+    expect(decision).toMatchObject({ eligible: true, reason: 'eligible', jobId: 'chat-thread-1' });
+    expect(decision.taskIndex).toBeUndefined();
+    expect(policy.assess(chatContainer(), TERMINAL, NOW, 'timer'))
+      .toMatchObject({ eligible: false, reason: 'chat-lifecycle-evidence-missing' });
   });
 });
 
@@ -473,6 +515,169 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     expect(result.status).toBe('failed');
     expect(result.message).toContain('Invalid simulated disk usage percentage');
     expect(inventory.removed).toHaveLength(0);
+  });
+});
+
+describe('AgentContainerPruner chat-lifecycle containers', () => {
+  // risk: orphaned chat workspace retention — exited chats have no registry row but expire from Docker FinishedAt.
+  it('prunes an exited chat container after retention without querying the delegated-job registry', async() => {
+    const id = 'chat-expired';
+    const finishedAt = new Date(NOW - RETENTION - 1).toISOString();
+    const inspect = {
+      Id: id,
+      Name: '/sulla-agent-chat-thread-1',
+      Config: { Labels: { 'com.sulla.workload': 'agent', 'com.sulla.job-id': 'chat-thread-1' } },
+      State: { Running: false, Status: 'exited', FinishedAt: finishedAt },
+      Created: finishedAt,
+      SizeRw: 12_000,
+    };
+    const dockerCommands: string[][] = [];
+    const docker = {
+      run: vi.fn(async(argv: string[]) => {
+        dockerCommands.push([...argv]);
+        if (argv[0] === 'ps') return `${ id }\n`;
+        if (argv[0] === 'inspect') return JSON.stringify([inspect]);
+        if (argv[0] === 'rm') return '';
+        throw new Error(`unexpected Docker command: ${ argv.join(' ') }`);
+      }),
+    };
+    const inventory = new AgentContainerInventory(docker);
+    const jobRegistry = { getTaskState: vi.fn(async() => TERMINAL) };
+    const logger = loggerHarness();
+    const results = { save: vi.fn(async(_result: AgentContainerPruneLastResult) => {}), read: vi.fn(async() => undefined) };
+    const lock = new LockHarness();
+    const usageHarness = new UsageHarness([snapshot(50), snapshot(50)]);
+    const pruner = new AgentContainerPruner({
+      inventory,
+      jobs: jobRegistry,
+      policy: new AgentContainerPruneEligibilityPolicy(RETENTION),
+      usage: usageHarness,
+      results,
+      lock,
+      logger,
+      config: new AgentContainerPruneConfig(RETENTION, 90),
+      now: () => NOW,
+    });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.removed).toMatchObject([{ id, jobId: 'chat-thread-1', name: 'sulla-agent-chat-thread-1' }]);
+    expect(result.removed[0]).not.toHaveProperty('taskIndex');
+    expect(jobRegistry.getTaskState).not.toHaveBeenCalled();
+    expect(dockerCommands).toEqual([
+      ['ps', '-a', '--filter', 'label=com.sulla.workload=agent', '--format', '{{.ID}}'],
+      ['inspect', '--size', id],
+      ['inspect', '--size', id],
+      ['rm', '-v', id],
+    ]);
+  });
+
+  // risk: orphaned chat workspace retention — timer cleanup keeps chats younger than 24 hours.
+  it('keeps an exited chat container too young for the timer', async() => {
+    const young = chatContainer({ id: 'chat-young', finishedAtMs: NOW - 60 * 60 * 1_000 });
+    const inventory = new InventoryHarness([young]);
+    const jobLookup = vi.fn(async() => TERMINAL);
+    const { pruner } = makePruner({ inventory, jobLookup });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(inventory.removed).toHaveLength(0);
+    expect(result.skippedCounts['retention-not-met']).toBe(1);
+    expect(jobLookup).not.toHaveBeenCalled();
+  });
+
+  // risk: disk exhaustion — young chat containers follow the same immediate pressure path as delegated workers.
+  it('prunes a dead chat container under pressure before the retention timer', async() => {
+    const young = chatContainer({ id: 'chat-pressure-young', status: 'dead', finishedAtMs: NOW - 60 * 60 * 1_000 });
+    const inventory = new InventoryHarness([young]);
+    const jobLookup = vi.fn(async() => TERMINAL);
+    const { pruner } = makePruner({ inventory, jobLookup, readings: [snapshot(95), snapshot(95)] });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.path).toBe('pressure');
+    expect(inventory.removed).toEqual([young.id]);
+    expect(jobLookup).not.toHaveBeenCalled();
+  });
+
+  // risk: data loss — a chat container can never be removed while Docker reports it running.
+  it('never prunes a running chat container', async() => {
+    const running = chatContainer({ id: 'chat-running', running: true, status: 'running' });
+    const inventory = new InventoryHarness([running]);
+    const { pruner } = makePruner({ inventory, readings: [snapshot(95), snapshot(95)] });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(inventory.removed).toHaveLength(0);
+    expect(result.skippedCounts['container-running']).toBe(1);
+  });
+
+  // risk: service data loss — compose-owned containers remain protected even when carrying a chat job-id.
+  it('never prunes a compose-labelled chat container', async() => {
+    const protectedContainer = chatContainer({
+      id: 'chat-compose-protected',
+      labels: {
+        'com.sulla.workload': 'agent',
+        'com.sulla.job-id': 'chat-thread-1',
+        'com.docker.compose.project': 'sulla',
+      },
+    });
+    const inventory = new InventoryHarness([protectedContainer]);
+    const { pruner } = makePruner({ inventory, readings: [snapshot(95), snapshot(95)] });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(inventory.removed).toHaveLength(0);
+    expect(result.skippedCounts['protected-container']).toBe(1);
+  });
+
+  // risk: data loss — missing or malformed Docker FinishedAt timestamps cannot authorize deletion.
+  it.each([
+    ['missing', undefined],
+    ['invalid', 'not-a-timestamp'],
+  ])('keeps a chat container with a %s Docker FinishedAt', async(_label, finishedAt) => {
+    const id = `chat-finished-at-${ _label }`;
+    const state = { Running: false, Status: 'exited', ...(finishedAt === undefined ? {} : { FinishedAt: finishedAt }) };
+    const inspect = {
+      Id: id,
+      Name: '/sulla-agent-chat-thread-1',
+      Config: { Labels: { 'com.sulla.workload': 'agent', 'com.sulla.job-id': 'chat-thread-1' } },
+      State: state,
+      Created: new Date(NOW - 30 * 60 * 60 * 1_000).toISOString(),
+      SizeRw: 12_000,
+    };
+    const docker = {
+      run: vi.fn(async(argv: string[]) => {
+        if (argv[0] === 'ps') return `${ id }\n`;
+        if (argv[0] === 'inspect') return JSON.stringify([inspect]);
+
+        return '';
+      }),
+    };
+    const inventory = new AgentContainerInventory(docker);
+    const jobRegistry = { getTaskState: vi.fn(async() => TERMINAL) };
+    const logger = loggerHarness();
+    const results = { save: vi.fn(async(_result: AgentContainerPruneLastResult) => {}), read: vi.fn(async() => undefined) };
+    const lock = new LockHarness();
+    const usageHarness = new UsageHarness([snapshot(95), snapshot(95)]);
+    const pruner = new AgentContainerPruner({
+      inventory,
+      jobs: jobRegistry,
+      policy: new AgentContainerPruneEligibilityPolicy(RETENTION),
+      usage: usageHarness,
+      results,
+      lock,
+      logger,
+      config: new AgentContainerPruneConfig(RETENTION, 90),
+      now: () => NOW,
+    });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.skippedCounts['invalid-finished-at']).toBe(1);
+    expect(jobRegistry.getTaskState).not.toHaveBeenCalled();
+    expect(docker.run).toHaveBeenCalledTimes(2);
+    expect(docker.run.mock.calls.some(([argv]) => argv[0] === 'rm')).toBe(false);
   });
 });
 

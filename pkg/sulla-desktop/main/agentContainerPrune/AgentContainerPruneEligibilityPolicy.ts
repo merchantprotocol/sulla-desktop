@@ -6,7 +6,7 @@ import { DEFAULT_AGENT_CONTAINER_RETENTION_MS } from './AgentContainerPruneConfi
 
 import type {
   AgentContainerInventoryItem,
-  AgentContainerJobState,
+  AgentContainerPruneEvidence,
   AgentContainerPruneDecision,
   AgentContainerPrunePath,
 } from './AgentContainerPruneTypes';
@@ -33,7 +33,7 @@ export class AgentContainerPruneEligibilityPolicy {
 
   assess(
     container: AgentContainerInventoryItem,
-    job: AgentContainerJobState | undefined,
+    evidence: AgentContainerPruneEvidence | undefined,
     now: number,
     path: AgentContainerPrunePath,
   ): AgentContainerPruneDecision {
@@ -43,27 +43,38 @@ export class AgentContainerPruneEligibilityPolicy {
     }
     if (!container.name.startsWith('sulla-agent-')) return this.skip('name-prefix-mismatch');
     if (container.running) return this.skip('container-running');
-    if (!['exited', 'dead', 'created'].includes(container.status)) return this.skip('container-state-not-prunable');
     if (container.finishedAtMs === null || !Number.isFinite(container.finishedAtMs) || container.finishedAtMs <= 0 || container.finishedAtMs > now) {
       return this.skip('invalid-finished-at');
     }
 
     const jobId = container.labels['com.sulla.job-id'];
+    if (jobId?.startsWith('chat-')) {
+      if (!container.id || jobId.length <= 'chat-'.length) return this.skip('chat-identity-missing', jobId);
+      if (container.status !== 'exited' && container.status !== 'dead') return this.skip('chat-container-state-not-terminal', jobId);
+      if (evidence?.status !== 'chat-lifecycle') return this.skip('chat-lifecycle-evidence-missing', jobId);
+
+      const ageMs = now - container.finishedAtMs;
+      if (path === 'timer' && ageMs < this.retentionMs) return this.skip('retention-not-met', jobId);
+
+      return { eligible: true, reason: 'eligible', finishedAtMs: container.finishedAtMs, jobId };
+    }
+
+    if (!['exited', 'dead', 'created'].includes(container.status)) return this.skip('container-state-not-prunable');
     const taskText = container.labels['com.sulla.task-index'];
     const taskIndex = taskText !== undefined && /^\d+$/.test(taskText) ? Number(taskText) : Number.NaN;
     if (!container.id || !jobId || !Number.isSafeInteger(taskIndex) || taskIndex < 0) return this.skip('job-identity-missing');
     const ageMs = now - container.finishedAtMs;
-    if (!job || (job.status !== 'found' && job.status !== 'missing-job')) {
+    if (!evidence || (evidence.status !== 'found' && evidence.status !== 'missing-job')) {
       return this.skip('job-state-unknown', jobId, taskIndex);
     }
     // Terminal job rows expire; a confirmed missing row cannot authorize pruning until the same retention age.
-    if (job.status === 'missing-job' && ageMs <= this.retentionMs) {
+    if (evidence.status === 'missing-job' && ageMs <= this.retentionMs) {
       return this.skip('job-record-missing-too-young', jobId, taskIndex);
     }
-    if (job.status === 'found' && !['completed', 'failed', 'stopped', 'lost'].includes(job.jobStatus)) {
+    if (evidence.status === 'found' && !['completed', 'failed', 'stopped'].includes(evidence.jobStatus)) {
       return this.skip('job-not-terminal', jobId, taskIndex);
     }
-    if (job.status === 'found' && !['completed', 'failed', 'error', 'stopped', 'lost'].includes(job.taskStatus)) {
+    if (evidence.status === 'found' && !['completed', 'blocked', 'error', 'stopped', 'lost'].includes(evidence.taskStatus)) {
       return this.skip('task-not-terminal', jobId, taskIndex);
     }
 

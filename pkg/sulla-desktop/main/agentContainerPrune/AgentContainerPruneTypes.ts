@@ -41,6 +41,13 @@ export type AgentContainerJobState =
   | { status: 'missing-job' }
   | { status: 'unknown' };
 
+/** Docker-only evidence for chat containers, which have no durable delegated-job row. */
+export interface AgentContainerChatLifecycleEvidence {
+  status: 'chat-lifecycle';
+}
+
+export type AgentContainerPruneEvidence = AgentContainerJobState | AgentContainerChatLifecycleEvidence;
+
 export interface AgentContainerPruneDecision {
   eligible: boolean;
   reason: string;
@@ -53,7 +60,7 @@ export interface RemovedAgentContainer {
   id: string;
   name: string;
   jobId: string;
-  taskIndex: number;
+  taskIndex?: number;
   finishedAt: string;
   sizeRwBytes: number | null;
 }
