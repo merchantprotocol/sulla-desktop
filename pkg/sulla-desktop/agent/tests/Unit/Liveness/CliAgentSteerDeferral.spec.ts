@@ -41,12 +41,15 @@ afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() });
 describe('CLI agent "Send now" steer', () => {
   it('tells the human a mid-turn steer arrives after the current step, and leaves it pending for the next turn', async() => {
     // risk: a steer into a CLI without live input stays silently pending, so Send now looks like it did nothing
-    const state: any = { messages: [{ role: 'user', content: 'Test only.' }], metadata: {} };
+    const earlier: any = { role: 'user', content: 'sent before the turn', metadata: { steerPending: true } };
+    const state: any = { messages: [{ role: 'user', content: 'Test only.' }, earlier], metadata: {} };
     const onActivity = vi.fn();
     const service = createCursorAgentService('auto') as any;
     const run = service.runCli(state.messages, { onActivity }, { conversationId: 'cli-steer-test', state }).catch((error: Error) => error);
     await vi.advanceTimersByTimeAsync(0);
     const proc = children.list[0];
+    // A steer that is already part of this prompt is not "late".
+    expect(onActivity).not.toHaveBeenCalled();
 
     const steer: any = { role: 'user', content: 'also check staging', metadata: {} };
     expect(injectSteer(state, steer)).toBe(false);

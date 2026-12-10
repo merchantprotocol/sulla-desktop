@@ -59,6 +59,28 @@ describe('ChatController "Send now" feedback', () => {
     controller.dispose();
   });
 
+  it('never restores a delivered steer as a message to send again', async() => {
+    // risk: after a restart a steer the run already holds is re-sent and the agent sees it twice
+    const controller = runningController();
+    controller.setInjectHandler(async() => {});
+    controller.send('only once');
+    const queued = controller.queue.value[0];
+    controller.injectQueuedMessage(queued.id);
+    await flush();
+    controller.acknowledgeHumanSend({
+      sendId: queued.sendId, threadId: controller.thread.value.id,
+      route: 'steer', path: 'injected', enqueuedAtMs: queued.enqueuedAtMs, status: 'accepted', deliveredLive: false,
+    });
+    const saved = controller.serialize();
+    expect(saved.queue).toHaveLength(1);
+
+    const restored = new ChatController();
+    restored.hydrate(saved);
+    expect(restored.queue.value).toHaveLength(0);
+    controller.dispose();
+    restored.dispose();
+  });
+
   it('removes a steer the live turn already took', async() => {
     // risk: a steer the running CLI received immediately lingers as if it were still waiting
     const controller = runningController();

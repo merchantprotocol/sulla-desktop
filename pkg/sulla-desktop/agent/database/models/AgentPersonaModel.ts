@@ -594,6 +594,7 @@ export class AgentPersonaService {
           enqueuedAtMs: data.enqueuedAtMs,
           status: data.status,
           ...(data.path === 'injected' || data.path === 'queued' || data.path === 'sent_fresh' ? { path: data.path } : {}),
+          ...(typeof data.deliveredLive === 'boolean' ? { deliveredLive: data.deliveredLive } : {}),
         };
         for (const listener of this.humanSendReceiptListeners) listener(receipt);
       }
