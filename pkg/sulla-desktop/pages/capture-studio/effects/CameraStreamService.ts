@@ -61,12 +61,18 @@ export class CameraStreamService {
   }
 
   private async process(raw: MediaStream, generation: number): Promise<MediaStream> {
+    let opened: CameraEffectSession | undefined;
     const session = await this.effects.open(raw, this.options, error => {
       if (generation !== this.generation || this.disposed) return;
       this.options = { autoFrame: false, soften: 0, backgroundBlur: 0 };
       this.report(error);
       this.changed();
+      // A published effects track that fails later can freeze; when not recording, republish the raw camera.
+      if (opened && this.session === opened && !this.recording) {
+        void this.setOptions({ ...this.options }).catch(this.report);
+      }
     });
+    opened = session;
     if (generation !== this.generation || this.disposed) {
       await session.close();
       throw new Error('Camera processing superseded');
@@ -96,11 +102,14 @@ export class CameraStreamService {
     // Reacquiring is unnecessary: retain raw ownership and replace only the effect session.
     const generation = ++this.generation;
     const previous = this.session;
-    this.session = undefined;
-    this.publish(null);
-    await previous?.close();
-    if (this.raw && generation === this.generation) {
-      await this.process(this.raw, generation);
+    try {
+      if (this.raw && generation === this.generation) {
+        // Keep the currently published preview live until its fully initialized replacement is ready.
+        await this.process(this.raw, generation);
+      }
+    } finally {
+      // Never leak the old session, even when the camera ended or a newer change superseded this one.
+      if (this.session !== previous) await previous?.close();
     }
   }
 
