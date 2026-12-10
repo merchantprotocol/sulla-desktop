@@ -220,6 +220,7 @@
       "memory/recall_index_store",
       "memory/retire_item",
       "meta/exec",
+      "meta/exec_vm",
       "meta/exechost",
       "meta/execute_workflow",
       "meta/pause_workflow",

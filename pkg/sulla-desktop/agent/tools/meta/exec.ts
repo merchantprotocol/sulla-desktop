@@ -10,9 +10,9 @@ import { normalizeTimeoutMs } from '../util/timeoutUnits';
 /**
  * Exec Tool - Worker class for execution
  *
- * Commands run inside an isolated Sulla VM, so destructive operations
- * (rm -rf, package installs, service management, etc.) are safe —
- * they cannot affect the host machine.
+ * Commands run in the caller's current shell environment. Bound worker agents
+ * run inside their own container; use exec_vm only when a task truly needs the
+ * Sulla runtime VM.
  */
 export class ExecWorker extends BaseTool {
   name = '';
@@ -22,7 +22,7 @@ export class ExecWorker extends BaseTool {
     command:     { type: 'string' as const, optional: true, description: 'The exact shell command to run' },
     cmd:         { type: 'string' as const, optional: true, description: 'Alias for command' },
     description: { type: 'string' as const, optional: true, description: 'A short description of what this command does (e.g. "Install dependencies", "Check disk usage"). Displayed to the user.' },
-    cwd:         { type: 'string' as const, optional: true, description: 'Working directory inside the VM to run the command in' },
+    cwd:         { type: 'string' as const, optional: true, description: 'Working directory in the caller\'s environment to run the command in' },
     timeout:     { type: 'number' as const, optional: true, description: 'Timeout in milliseconds (default 120000). Use higher values for long-running installs.' },
     stdin:       { type: 'string' as const, optional: true, description: 'Optional stdin data to pipe into the command' },
   };
