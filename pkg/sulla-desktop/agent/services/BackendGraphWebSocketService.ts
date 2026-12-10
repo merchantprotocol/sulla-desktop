@@ -236,18 +236,22 @@ export class BackendGraphWebSocketService {
   private readonly dispatchedRuns = new Set<Promise<unknown>>();
   private readonly recoveryAbort = new AbortController();
   private readonly recoveryScheduler = new RecoveryScheduler();
+  /** Workflow and system-resume tasks never queue behind agent resume slots. */
+  private readonly workflowRecoveryScheduler = new RecoveryScheduler({ concurrency: 1 });
   private readonly hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery({
     list: () => agentJobProvider.jobs.jobsForList(1, false),
     getJob: jobId => agentJobProvider.jobs.job(jobId),
   }, new HiddenAgentRunInterrupter({ get: threadId => GraphRegistry.get(threadId)?.state }), (job, taskIndex, generation, threadId) =>
     this.resumeInterruptedTask(job, taskIndex, { jobId: job.jobId, taskIndex, generation, threadId }),
-  { hasPendingDecision: threadId => this.hasPendingDecision(threadId) }, undefined, this.recoveryScheduler);
+  { hasPendingDecision: threadId => this.hasPendingDecision(threadId) }, undefined, this.recoveryScheduler,
+  () => waitForAutomaticAgentExecution(this.recoveryAbort.signal));
   private recoveryStarted = false;
   private resolveStartupRecoveryStarted!: () => void;
   private readonly startupRecoveryStarted = new Promise<void>(resolve => { this.resolveStartupRecoveryStarted = resolve; });
   private resolveStartupResumeStageDrain!: () => void;
   private readonly startupResumeStageDrain = new Promise<void>(resolve => { this.resolveStartupResumeStageDrain = resolve; });
   private startupWorkflowGatePromise?: Promise<void>;
+  private startupWorkflowInitialization?: Promise<void>;
   private wakeRecoveryPromise?: Promise<void>;
   private suspendedSinceLastRecovery = false;
   private sleepResumeSequence = 0;
@@ -1475,9 +1479,10 @@ export class BackendGraphWebSocketService {
   }
 
   runStartupWorkflowInitialization(): Promise<void> {
-    return this.recoveryScheduler.runStage({
+    if (this.startupWorkflowInitialization) return this.startupWorkflowInitialization;
+    this.startupWorkflowInitialization = this.workflowRecoveryScheduler.runStage({
       name: 'workflow',
-      concurrency: 3,
+      concurrency: 1,
       tasks: [{
         id: 'workflow:startup-catch-up',
         run: async() => {
@@ -1486,6 +1491,7 @@ export class BackendGraphWebSocketService {
         },
       }],
     });
+    return this.startupWorkflowInitialization;
   }
 
   handleResume(options: {
@@ -1542,29 +1548,39 @@ export class BackendGraphWebSocketService {
     const previousRecovery = this.wakeRecoveryPromise;
     // resume() flips awake and wakes suspended waiters synchronously. Its
     // barrier keeps any queued redispatch behind socket re-subscription.
-    const resumePromise = this.hiddenWorkerWakeRecovery.resume(
-      [...chatTasks, ...(options.resumeTasks ?? [])],
-      resumeDispatchReady,
-    );
+    const resumePromise = this.hiddenWorkerWakeRecovery.resume(chatTasks, resumeDispatchReady);
     const recovery = (async(): Promise<void> => {
       try {
-        if (reinitializeAfterSuspend) {
-          const connectivityTasks: RecoveryTask[] = [
-            { id: `backend-graph:socket:${ wakeRecoverySequence }`, run: () => this.reinitialize() },
-            ...(options.connectivityTasks ?? []).map(task => ({ ...task, id: `${ task.id }:wake${ wakeRecoverySequence }` })),
-          ];
-          await this.recoveryScheduler.runStage({ name: 'connectivity', tasks: connectivityTasks, concurrency: 1 });
-        }
+        const connectivityTasks: RecoveryTask[] = [
+          ...(reinitializeAfterSuspend ? [{ id: `backend-graph:socket:${ wakeRecoverySequence }`, run: () => this.reinitialize() }] : []),
+          ...(options.connectivityTasks ?? []).map(task => ({ ...task, id: `${ task.id }:wake${ wakeRecoverySequence }` })),
+        ];
+        await this.recoveryScheduler.runStage({ name: 'connectivity', tasks: connectivityTasks, concurrency: 1 });
       } finally {
         for (const context of interrupted) {
           this.pendingSleepResumes.set(this.abortKey(context.channelId, context.threadId), context);
         }
         releaseResumeDispatch();
       }
-      await resumePromise;
-      if (options.workflowTask) {
-        await this.recoveryScheduler.runStage({ name: 'workflow', tasks: [options.workflowTask], concurrency: 3 });
-      }
+      const systemResumePromise = options.resumeTasks?.length
+        ? this.workflowRecoveryScheduler.runStage({
+          name: 'workflow',
+          concurrency: 1,
+          tasks: options.resumeTasks.map(task => ({ ...task, id: `${ task.id }:wake${ wakeRecoverySequence }` })),
+        })
+        : Promise.resolve();
+      // A readiness wait can outlive the 60s dispatch handoff. Keep workflow
+      // catch-up in its own lane, gated only by startup drain/readiness/timeout.
+      const workflowCatchUpPromise = options.workflowTask
+        ? this.waitForStartupWorkflowGate()
+          .then(() => this.runStartupWorkflowInitialization())
+          .then(() => this.workflowRecoveryScheduler.runStage({
+            name: 'workflow',
+            concurrency: 1,
+            tasks: [{ ...options.workflowTask!, id: `${ options.workflowTask!.id }:wake${ wakeRecoverySequence }` }],
+          }))
+        : Promise.resolve();
+      await Promise.all([resumePromise, systemResumePromise, workflowCatchUpPromise]);
     })();
     const joinedRecovery = previousRecovery
       ? Promise.allSettled([previousRecovery, recovery]).then(results => {
@@ -2012,6 +2028,7 @@ export class BackendGraphWebSocketService {
         reject(error);
       };
       const resolveWhenAdmitted = (): void => {
+        // Known S4 gap: this observes thread-key ownership, not a unique dispatch acceptance token.
         const current = this.activeAborts.get(key);
         if (current && current !== previous) finish('accepted');
       };

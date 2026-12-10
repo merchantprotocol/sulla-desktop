@@ -57,6 +57,7 @@ export class HiddenAgentWakeRecovery {
     private readonly decisions: PendingDecisionReader = { hasPendingDecision: async() => false },
     backoff: WakeRetryBackoff = new WakeRetryBackoff(),
     scheduler?: RecoveryScheduler,
+    private readonly waitUntilReady?: () => Promise<void>,
   ) {
     this.backoff = backoff;
     this.scheduler = scheduler ?? new RecoveryScheduler({ initialDelayMs: backoff.delayFor(0), maxDelayMs: backoff.delayFor(6) });
@@ -84,6 +85,11 @@ export class HiddenAgentWakeRecovery {
       ...additionalTasks.map(task => this.withResumeBarrier(task)),
       ...interrupted.map(task => this.toRecoveryTask(task)),
     ];
+    if (!tasks.length) return;
+    // Readiness can wait through a user pause; do it before the scheduler admits
+    // any task so paused workers do not consume one of the three resume slots.
+    await this.resumeBarrier;
+    await this.waitUntilReady?.();
     await this.scheduler.runStage({ name: 'resumes', tasks, concurrency: 3 });
   }
 
@@ -111,11 +117,11 @@ export class HiddenAgentWakeRecovery {
     const delayMs = this.backoff.delayFor(6);
     console.warn(`[HiddenAgentWakeRecovery] Resume deferred after bounded retries; scheduling round=${ retryRound } in ${ delayMs }ms for job=${ task.job.jobId } task=${ task.taskIndex }`);
     const timer = setTimeout(() => {
-      void this.scheduler.runStage({
+      void Promise.resolve().then(() => this.waitUntilReady?.()).then(() => this.scheduler.runStage({
         name: 'resumes',
         tasks: [this.toRecoveryTask(task, retryRound)],
         concurrency: 3,
-      }).catch(error => console.error('[HiddenAgentWakeRecovery] Long-tail resume retry could not be scheduled:', error));
+      })).catch(error => console.error('[HiddenAgentWakeRecovery] Long-tail resume retry could not be scheduled:', error));
     }, this.backoff.delayFor(6));
     timer.unref?.();
   }

@@ -966,8 +966,16 @@ export function initSullaEvents(): void {
     if (trigger === 'resume') console.log('[Power] System resumed');
     else console.log('[Power] Screen unlocked; staging wake recovery');
 
+    const filesConnectionReset = { id: 'files:connection-reset', run: () => resetFilesConnections() };
+    const devicePresenceHeartbeat = {
+      id: 'device-presence:heartbeat',
+      run: () => {
+        const { DevicesCloudApi } = require('@pkg/main/devicesCloudApi');
+        void DevicesCloudApi.heartbeat().catch(err => console.warn('[Power] Device presence heartbeat failed:', err));
+      },
+    };
     const connectivityTasks = [
-      { id: 'files:connection-reset', run: () => resetFilesConnections() },
+      filesConnectionReset,
       {
         id: 'desktop-relay:resume',
         run: () => { const { getDesktopRelayClient } = require('@pkg/main/desktopRelay'); getDesktopRelayClient().handleResume(); },
@@ -980,14 +988,9 @@ export function initSullaEvents(): void {
         id: 'remote-support:resume',
         run: () => { const { remoteSupportService } = require('@pkg/main/supportRemote'); remoteSupportService.handleResume(); },
       },
-      {
-        id: 'device-presence:heartbeat',
-        run: () => {
-          const { DevicesCloudApi } = require('@pkg/main/devicesCloudApi');
-          void DevicesCloudApi.heartbeat().catch(err => console.warn('[Power] Device presence heartbeat failed:', err));
-        },
-      },
+      devicePresenceHeartbeat,
     ];
+    const screenUnlockConnectivityTasks = [filesConnectionReset, devicePresenceHeartbeat];
     const resumeTasks = [{
       id: 'heartbeat:system-resume',
       priority: -1,
@@ -1008,7 +1011,7 @@ export function initSullaEvents(): void {
       const { getBackendGraphWebSocketService } = require('@pkg/agent/services/BackendGraphWebSocketService');
       const graph = getBackendGraphWebSocketService();
       if (trigger === 'unlock-screen') {
-        void graph.runConnectivityRecovery(connectivityTasks).catch(err => {
+        void graph.runConnectivityRecovery(screenUnlockConnectivityTasks).catch(err => {
           console.warn('[Power] Screen-unlock connectivity recovery failed:', err);
         });
       } else {
