@@ -84,6 +84,20 @@ afterEach(() => {
 });
 
 describe('recordingFilename', () => {
+  // Story: Jonathon receives recordings whose file extension and manifest format match the selected encoder container
+  // Asked: 2026-12-10 · Source: CAPTURE-QUALITY-BRIEF.md A8
+  // Catches: MP4 video being saved or advertised as WebM, making the recording fail to open reliably
+  it('keeps the selected container consistent across filenames and manifest metadata', () => {
+    const filename = recordingFilename('camera', 'cam', 'mp4');
+    const manifest = toRecorderManifestStream({
+      id: 'cam', type: 'camera', filename, startOffset: 0, bytesWritten: 2048,
+      mimeType: 'video/mp4;codecs=avc1', videoBitsPerSecond: 16_000_000, container: 'mp4',
+    });
+
+    expect(filename).toBe('camera.mp4');
+    expect(manifest).toEqual(expect.objectContaining({ filename: 'camera.mp4', format: 'mp4', mimeType: 'video/mp4;codecs=avc1' }));
+  });
+
   it('keeps primary filenames and gives every extra screen/camera a unique safe filename', () => {
     // risk: data integrity — independent screen streams must not overwrite one another or disappear from the manifest.
     expect(recordingFilename('screen', 'screen')).toBe('screen.webm');
