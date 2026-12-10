@@ -1573,7 +1573,7 @@ export class BackendGraphWebSocketService {
       // catch-up in its own lane, gated only by startup drain/readiness/timeout.
       const workflowCatchUpPromise = options.workflowTask
         ? this.waitForStartupWorkflowGate()
-          .then(() => this.runStartupWorkflowInitialization())
+          .then(() => this.startupWorkflowInitialization ?? Promise.resolve())
           .then(() => this.workflowRecoveryScheduler.runStage({
             name: 'workflow',
             concurrency: 1,
