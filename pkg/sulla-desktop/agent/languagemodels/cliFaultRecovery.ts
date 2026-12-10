@@ -8,7 +8,9 @@ import {
   legacyProviderFailure,
 } from './failures';
 import { InfrastructureFailure, ProviderBridgeDeniedFailure, isProviderBridgeDenial } from './providerRecovery';
-import { VaultAvailabilityGate, VaultLockedError, VaultUnavailableError, type VaultGate } from './vaultGate';
+import {
+  VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN, VaultAvailabilityGate, VaultLockedError, VaultUnavailableError, type VaultGate,
+} from './vaultGate';
 
 export const CLI_RECOVERY_MAX_ATTEMPTS = 2;
 export const CLI_RECOVERY_BACKOFF_MS = 750;
@@ -46,6 +48,16 @@ export class CliRecoveryExhaustedError extends CliExhausted {
     this.name = 'CliRecoveryExhaustedError';
     if (surfaceMessage) this.message = surfaceMessage;
     this.unsafeToFallback = Boolean((cause as any)?.unsafeToFallback);
+  }
+}
+
+/** A CLI action may already have run; keep the terminal infrastructure error free of CLI output. */
+export class UnsafeCliRecoveryError extends InfrastructureFailure {
+  readonly unsafeToFallback = true;
+
+  constructor(readonly faultKind: CliFaultKind, readonly vaultWaits: number, readonly podId?: string) {
+    super('The CLI outcome is uncertain; recovery stopped to avoid repeating a possible tool action.');
+    this.name = 'UnsafeCliRecoveryError';
   }
 }
 
@@ -195,15 +207,26 @@ export async function runWithCliFaultRecovery<T>(
     /** Told when the run pauses for a locked or unreachable vault. */
     onVaultWait?: (kind: 'locked' | 'unreachable') => void;
     vaultGate?:   VaultGate;
+    /** Current attempt's bridge pod, resolved after any guest lease is minted. */
+    podId?:       string | (() => string | undefined);
   },
 ): Promise<T> {
   const maxAttempts = options.maxAttempts ?? CLI_RECOVERY_MAX_ATTEMPTS;
   const vaultGate = options.vaultGate ?? new VaultAvailabilityGate();
   let lastFault: CliFaultError | undefined;
-  let vaultWaited = false;
+  let vaultWaits = 0;
+  let vaultWaitedMs = 0;
+
+  const currentPodId = (): string | undefined => typeof options.podId === 'function' ? options.podId() : options.podId;
+  const unsafeRecoveryError = (error: unknown): UnsafeCliRecoveryError => new UnsafeCliRecoveryError(
+    isCliFault(error) ? error.kind : 'protocol', vaultWaits, currentPodId(),
+  );
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (options.signal?.aborted) throw abortError();
+    // A tool may finish while the prior attempt's retry delay is running. Re-check
+    // immediately before every replay, not just when the failed operation settles.
+    if (lastFault && !options.canRetry()) throw unsafeRecoveryError(lastFault);
     const attemptStartedAt = Date.now();
     try {
       return await operation(attempt);
@@ -211,18 +234,34 @@ export async function runWithCliFaultRecovery<T>(
       if (isAbortFailure(error, options.signal)) throw abortError();
       // The CLI only saw failed requests; the bridge recorded that the vault was the cause.
       // Retry briefly without spending an attempt, then surface a typed Vault failure.
-      const vault = vaultGate.failureSince(attemptStartedAt);
+      const podId = currentPodId();
+      const vault = vaultGate.failureSince(attemptStartedAt, podId);
       if (vault) {
-        if (!vaultWaited && options.canRetry()) {
-          vaultWaited = true;
+        // Checked before any vault wait: an unsafe teardown or completed tool
+        // action is terminal even when the bridge also recorded an outage.
+        // Non-vault failures keep their existing classification below.
+        if (!options.canRetry() || (isCliFault(error) && (!error.retrySafe || error.unsafeToFallback))) {
+          throw unsafeRecoveryError(error);
+        }
+        if (vaultWaits < VAULT_UNAVAILABLE_MAX_WAITS_PER_RUN) {
+          vaultWaits++;
           options.onVaultWait?.(vault);
-          if (await vaultGate.waitUntilAvailable(options.signal)) {
+          const waitStartedAt = Date.now();
+          const available = await vaultGate.waitUntilAvailable(options.signal, podId);
+          vaultWaitedMs += Math.max(0, Date.now() - waitStartedAt);
+          if (available) {
+            if (!options.canRetry()) throw unsafeRecoveryError(error);
             attempt--;
             continue;
           }
           if (options.signal?.aborted) throw abortError();
+          throw vault === 'locked' ? new VaultLockedError() : new VaultUnavailableError(undefined, vaultWaitedMs);
         }
-        throw vault === 'locked' ? new VaultLockedError(error) : new VaultUnavailableError(error);
+        // The evidence is fresh for this exact pod and this attempt. After the
+        // wait budget is spent, preserve the vault failure instead of turning
+        // infrastructure loss into provider fallback eligibility.
+        if (vault === 'locked') throw new VaultLockedError();
+        throw new VaultUnavailableError(undefined, vaultWaitedMs);
       }
       if (isContainerLifecycleLost(error)) throw new ContainerLifecycleLostError(error);
       // The account cannot use this model: every re-run fails the same way, and
@@ -239,6 +278,8 @@ export async function runWithCliFaultRecovery<T>(
         // launch/transport fault. Wrap once so BaseNode can skip same-model
         // retries while still allowing a later category candidate.
         if (error.unsafeToFallback || error.kind === 'stall') break;
+        // A tool already ran: surface a fixed message, never raw CLI output.
+        if (!options.canRetry()) throw unsafeRecoveryError(error);
         throw error;
       }
       options.onRetry?.(error, attempt + 1);

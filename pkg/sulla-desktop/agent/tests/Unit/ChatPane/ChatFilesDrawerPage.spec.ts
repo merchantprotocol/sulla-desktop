@@ -37,11 +37,6 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
   },
 }));
 vi.mock('electron', () => ({ webUtils: { getPathForFile: () => '' } }));
-vi.mock('@pkg/pages/chat/composables/useChatDrawerSetting', async() => {
-  const { ref } = await import('vue');
-  return { useChatDrawerSetting: () => ref(false) };
-});
-vi.mock('@pkg/pages/chat/components/sidedock/SideDock.vue', () => ({ default: { name: 'SideDock', render: () => null } }));
 vi.mock('@pkg/composables/useBrowserTabs', () => ({
   useBrowserTabs: () => ({ createTab: vi.fn(() => ({ id: 'files-tab' })), tabs: [], updateTab: vi.fn() }),
   openWorkspaceTab: vi.fn(),
@@ -82,7 +77,10 @@ vi.mock('@pkg/pages/agent/AgentModelSelectorController', async() => {
 });
 vi.mock('@pkg/pages/chat/composables/useChatDecisions', async() => {
   const { ref } = await import('vue');
-  return { ChatDecisions: { provide: () => ({ decisions: ref([]) }) } };
+  return { ChatDecisions: {
+    provide: () => ({ decisions: ref([]) }),
+    useChatDecisions: () => ({ openCount: ref(0) }),
+  } };
 });
 vi.mock('@pkg/pages/chat/composables/useThreadAgentActivity', async() => {
   const { ref } = await import('vue');
@@ -183,7 +181,7 @@ describe('the per-chat Files drawer (left rail → File Explorer)', () => {
     const win = shallowMount(Window, {
       global: {
         provide: { [AGENT_STATE_CLIENT_KEY as symbol]: { snapshot: ref({ version: 1, generatedAt: '', rows: [] }) } },
-        stubs:   { Rail: false, ModeRail: false, ChatPage: false, ChatArtifactPane: false, ChatPaneHeader: false, ChatPaneDivider: false, ChatFilesDrawer: false },
+        stubs:   { Rail: false, ModeRail: false, ChatPage: false, SideDock: false, ChatArtifactPane: false, ChatPaneHeader: false, ChatPaneDivider: false, ChatFilesDrawer: false },
       },
     });
     wrappers.push(win);
@@ -202,7 +200,8 @@ describe('the per-chat Files drawer (left rail → File Explorer)', () => {
     await flushPromises();
 
     const drawer = page.get('aside.chat-files-drawer');
-    expect(page.get('.chat-root').classes()).toContain('chat-files-open');
+    expect(page.get('.chat-root').classes()).toContain('chat-drawer-open');
+    expect(page.get('.sdk').attributes('aria-label')).toBe('Chat drawer');
     const names = drawer.findAll('.file-meta b').map(b => b.text());
     expect(names).toEqual(['report.pdf', 'Playbook.html']);
     expect(drawer.findAll('h3').map(x => x.text())).toEqual(['Attached', 'Made here']);
@@ -216,7 +215,7 @@ describe('the per-chat Files drawer (left rail → File Explorer)', () => {
     await railButton(rail).trigger('click');
     await flushPromises();
     expect(page.find('.chat-files-drawer').exists()).toBe(false);
-    expect(page.get('.chat-root').classes()).not.toContain('chat-files-open');
+    expect(page.get('.chat-root').classes()).not.toContain('chat-drawer-open');
     expect(railButton(rail).attributes('aria-pressed')).toBe('false');
   });
 
@@ -254,17 +253,21 @@ describe('the per-chat Files drawer (left rail → File Explorer)', () => {
     await flushPromises();
 
     expect(page.find('.chat-files-drawer').exists()).toBe(true);
+    expect(page.get('.chat-root').classes()).toContain('chat-drawer-open');
     expect(page.find('.cpane').classes()).toContain('cpane--open');
     expect(page.find('.cpane-main').exists()).toBe(true);
     expect(page.find('.cpane-chat .chat-column').exists()).toBe(true);
-    // The drawer is a sibling of .main (it docks to the right edge), never inside the pane.
+    // The Files drawer is embedded in the chat drawer, never inside or over the artifact pane.
     expect(page.find('main.main .chat-files-drawer').exists()).toBe(false);
-    expect(page.find('.shell > .chat-files-drawer').exists()).toBe(true);
+    expect(page.find('.sdk .chat-files-drawer').exists()).toBe(true);
 
     // Closing the drawer leaves the pane open.
     await page.get('.chat-files-drawer button[aria-label="Close files drawer"]').trigger('click');
     await flushPromises();
     expect(page.find('.chat-files-drawer').exists()).toBe(false);
+    expect(page.find('.sdk').exists()).toBe(false);
+    expect(page.get('.chat-root').classes()).not.toContain('chat-drawer-open');
+    expect(page.find('.cpane').classes()).toContain('cpane--open');
     expect(page.find('.cpane-main').exists()).toBe(true);
     expect(railButton(rail).attributes('aria-pressed')).toBe('false');
   });
