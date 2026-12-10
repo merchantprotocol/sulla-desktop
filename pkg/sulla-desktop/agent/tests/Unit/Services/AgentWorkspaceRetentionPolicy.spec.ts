@@ -112,7 +112,7 @@ describe('AgentWorkspaceOwnershipResolver', () => {
         finishedAtMs: NOW - 7 * DAY,
         visibility: 'tab',
       }]),
-      existingJobIds: vi.fn(async() => new Set()),
+      existingJobIds: vi.fn(async() => new Set<string>()),
     }, hasher);
 
     const ownership = await resolver.resolve({
@@ -136,7 +136,7 @@ describe('AgentWorkspaceOwnershipResolver', () => {
     const hash = hasher.hash('tab-conversation-key');
     const resolver = new AgentWorkspaceOwnershipResolver({
       taskThreads: vi.fn(async() => []),
-      existingJobIds: vi.fn(async jobIds => new Set(jobIds)),
+      existingJobIds: vi.fn(async(jobIds: string[]) => new Set<string>(jobIds)),
     }, hasher);
 
     const ownership = await resolver.resolve({
@@ -168,7 +168,7 @@ describe('AgentWorkspaceOwnershipResolver', () => {
     const hash = hasher.hash(threadId);
     const resolver = new AgentWorkspaceOwnershipResolver({
       taskThreads: vi.fn(async() => []),
-      existingJobIds: vi.fn(async() => new Set()),
+      existingJobIds: vi.fn(async() => new Set<string>()),
     }, hasher);
     const reference = (id: string) => ({
       id,

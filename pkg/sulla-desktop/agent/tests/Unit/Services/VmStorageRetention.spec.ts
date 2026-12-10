@@ -9,6 +9,7 @@ import { SettingsDrivenAgentContainerPruner } from '@pkg/main/agentContainerPrun
 import { ManagedImageGenerationPolicy } from '@pkg/main/vmStorageRetention/ManagedImageGenerationPolicy';
 import { VmStorageMaintenanceSettings } from '@pkg/main/vmStorageRetention/VmStorageMaintenanceSettings';
 import { VmStorageRetentionRunner } from '@pkg/main/vmStorageRetention/VmStorageRetentionRunner';
+import { VmStorageRetentionStateStore } from '@pkg/main/vmStorageRetention/VmStorageRetentionStateStore';
 
 const image = (id: string, createdAt: string, tag: string) => ({
   id,
@@ -32,7 +33,7 @@ describe('VM storage retention safety', () => {
         image('old', '2026-12-10T01:00:00Z', 'merchant/sulla:old'),
       ],
       containers: [{ state: 'running', imageId: 'in-use', imageReferences: [] }],
-      pins: { managedRepositories: ['merchant/sulla'], references: ['merchant/sulla:current'], imageIds: [] },
+      pins: { complete: true, managedRepositories: ['merchant/sulla'], references: ['merchant/sulla:current'], imageIds: [] },
     });
 
     expect(plan.removals.map(item => item.imageId)).toEqual(['old']);
@@ -56,13 +57,13 @@ describe('VM storage retention safety', () => {
   it('continues after a task fails', async() => {
     const ran = vi.fn(async() => ({ status: 'completed' as const, bytesFreed: 7, notes: [] }));
     const schedule = () => ({ enabled: true, intervalMs: 1 });
+    const state = new VmStorageRetentionStateStore('/unused/vm-storage-retention-state.json');
+    vi.spyOn(state, 'read').mockResolvedValue({ version: 1, taskLastRunAt: {}, lastRun: null });
+    vi.spyOn(state, 'write').mockResolvedValue();
     const runner = new VmStorageRetentionRunner([
       { name: 'broken', schedule, run: vi.fn(async() => { throw new Error('boom'); }) },
       { name: 'later', schedule, run: ran },
-    ], {
-      read: vi.fn(async() => ({ version: 1 as const, taskLastRunAt: {}, lastRun: null })),
-      write: vi.fn(async() => {}),
-    }, { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, () => Date.parse('2026-12-10T18:00:00Z'));
+    ], state, { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, () => Date.parse('2026-12-10T18:00:00Z'));
 
     const result = await runner.runPass(VmStorageMaintenanceSettings.defaults(), { trigger: 'manual', dryRun: false });
 
