@@ -4,9 +4,11 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { BaseTool, ToolResponse } from '../base';
-import { runCommand } from '../util/CommandRunner';
+import { currentAgentContainerRuntime } from '../../services/AgentContainerRuntimeRegistry';
+import { commandExecutionTarget, runCommand } from '../util/CommandRunner';
 import { normalizeTimeoutMs } from '../util/timeoutUnits';
 import { ExecVmAuditLogger, type ExecVmAuditPort } from './ExecVmAuditLogger';
+import { VmCodeWorkGuard, type VmCodeWorkGuardPort, type VmCodeWorkVerdict } from './vmCodeWorkGuard/VmCodeWorkGuard';
 import type { BaseThreadState } from '../../nodes/Graph';
 
 export interface ExecCliSession {
@@ -25,6 +27,18 @@ export class McpExecCliSessionRegistrar implements ExecCliSessionRegistrar {
     const { getMCPServerHost } = await import('@pkg/main/MCPServerHost');
     const host = getMCPServerHost();
     return host.running ? host.registerSession(state, ttlMs) : undefined;
+  }
+}
+
+/** Where an exec call will actually run. */
+export interface ExecTargetResolver {
+  resolve(target: 'vm' | undefined): 'container' | 'vm' | 'host';
+}
+
+/** Mirrors runCommand's own placement: explicit VM, else the bound container, else the guest VM. */
+export class RuntimeExecTargetResolver implements ExecTargetResolver {
+  resolve(target: 'vm' | undefined): 'container' | 'vm' | 'host' {
+    return commandExecutionTarget(Boolean(currentAgentContainerRuntime()), true, target);
   }
 }
 
@@ -53,6 +67,8 @@ export class ExecWorker extends BaseTool {
     private readonly commandRunner: () => typeof runCommand = () => runCommand,
     private readonly auditLogger: ExecVmAuditPort = new ExecVmAuditLogger(),
     private readonly sessionRegistrar: ExecCliSessionRegistrar = new McpExecCliSessionRegistrar(),
+    private readonly vmCodeWorkGuard: VmCodeWorkGuardPort = VmCodeWorkGuard.fromEnvironment(),
+    private readonly targetResolver: ExecTargetResolver = new RuntimeExecTargetResolver(),
   ) {
     super();
   }
@@ -71,6 +87,23 @@ export class ExecWorker extends BaseTool {
     const timeoutMs = normalizeTimeoutMs(input.timeout, 120_000);
     const stdin = input.stdin ? String(input.stdin) : undefined;
 
+    const target = input.target === 'vm' ? 'vm' : undefined;
+    const caller = this.callerIdentity();
+
+    // Agent code work (checkouts, worktrees, dependency installs) belongs in the
+    // agent's own container, never under the VM's guarded roots.
+    if (caller.isAgent && this.targetResolver.resolve(target) === 'vm') {
+      const verdict = this.inspectCodeWork(command, cwd, stdin);
+      if (!verdict.allowed) {
+        try {
+          await this.auditLogger.recordRefusal?.(caller.agentId, caller.jobId, command, verdict.action);
+        } catch {
+          // The refusal stands even if the log write fails.
+        }
+        return { successBoolean: false, responseString: verdict.message };
+      }
+    }
+
     // Prepend cd if a working directory was requested
     let finalCommand = cwd ? `cd ${ cwd } && ${ command }` : command;
 
@@ -85,14 +118,8 @@ export class ExecWorker extends BaseTool {
           finalCommand = `export SULLA_TOOL_SESSION=${ quoted }; ${ finalCommand }`;
         }
       }
-      const target = input.target === 'vm' ? 'vm' : undefined;
       if (target === 'vm') {
-        const metadata = this.state?.metadata as Record<string, any> | undefined;
-        await this.auditLogger.record(
-          this.executionContext?.agent_id ?? metadata?.agentId ?? metadata?.wsChannel,
-          this.executionContext?.job_id ?? metadata?.delegatedJobId ?? metadata?.jobId ?? metadata?.modelDecisionTask?.jobId,
-          command,
-        );
+        await this.auditLogger.record(caller.agentId, caller.jobId, command);
       }
 
       const res = await this.commandRunner()(finalCommand, [], {
@@ -120,6 +147,29 @@ export class ExecWorker extends BaseTool {
         responseString: `Error executing command: ${ (error as Error).message }`,
       };
     } finally { revoke?.(); }
+  }
+
+  /** A guard defect must never block a command or crash the tool, so it fails open. */
+  private inspectCodeWork(command: string, cwd: string | undefined, stdin: string | undefined): VmCodeWorkVerdict {
+    try {
+      return this.vmCodeWorkGuard.inspect(command, cwd, stdin);
+    } catch {
+      return { allowed: true };
+    }
+  }
+
+  /**
+   * Who is calling. Any signed agent/job/thread identity, or a graph thread,
+   * means an agent; a bare call with none of these is the human or an ops path.
+   */
+  private callerIdentity(): { isAgent: boolean; agentId?: string; jobId?: string } {
+    const context = this.executionContext;
+    const metadata = this.state?.metadata as Record<string, any> | undefined;
+    const agentId = context?.agent_id ?? metadata?.agentId ?? metadata?.wsChannel;
+    const jobId = context?.job_id ?? metadata?.delegatedJobId ?? metadata?.jobId ?? metadata?.modelDecisionTask?.jobId;
+    const isAgent = Boolean(context?.agent_id || context?.job_id || context?.thread_id || metadata?.threadId || metadata?.agentId || jobId);
+
+    return { isAgent, agentId, jobId };
   }
 
 }

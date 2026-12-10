@@ -7,6 +7,8 @@ import type { TopicLog } from '../../services/SullaLogger';
 
 export interface ExecVmAuditPort {
   record(agentId: string | undefined, jobId: string | undefined, command: string): void | Promise<void>;
+  /** Records a VM command refused for agent code work. Optional so older ports keep working. */
+  recordRefusal?(agentId: string | undefined, jobId: string | undefined, command: string, action: string): void | Promise<void>;
 }
 
 /** Writes a payload-safe audit line for each explicit runtime-VM command. */
@@ -27,6 +29,17 @@ export class ExecVmAuditLogger implements ExecVmAuditPort {
       (await this.topic()).info('VM exec agent_id=%s job_id=%s command=%s', safeAgentId, safeJobId, safeCommand);
     } catch {
       // A diagnostic write must not prevent the requested command from running.
+    }
+  }
+
+  async recordRefusal(agentId: string | undefined, jobId: string | undefined, command: string, action: string): Promise<void> {
+    // Only the head of the command is kept, after redaction, so no secret or payload lands in the log.
+    const head = this.redactCommand(command).slice(0, 120);
+
+    try {
+      (await this.topic()).info('VM exec refused (agent code work) agent_id=%s job_id=%s action=%s command=%s', this.safeIdentifier(agentId), this.safeIdentifier(jobId), this.safeIdentifier(action), head);
+    } catch {
+      // Logging a refusal must never turn it into a crash.
     }
   }
 
