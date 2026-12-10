@@ -17,6 +17,7 @@ const HOUR_MS = 60 * 60 * 1_000;
  */
 export class GuestLogRotationTask implements VmRetentionTask {
   readonly name = 'guest-log-rotation';
+  readonly weight = 'light';
 
   constructor(private readonly scripts: GuestScriptRunner, private readonly logPath = GUEST_AGENT_LOG_PATH) {}
 

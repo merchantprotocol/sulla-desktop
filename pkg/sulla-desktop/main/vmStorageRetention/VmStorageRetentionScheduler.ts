@@ -8,6 +8,10 @@ import type { VmStorageRetentionLogger, VmStorageRetentionPassResult } from './V
 
 export const VM_STORAGE_RETENTION_STARTUP_DELAY_MS = 2 * 60 * 1_000;
 export const VM_STORAGE_RETENTION_TICK_MS = 60 * 60 * 1_000;
+/** Heavy tasks (image/build-cache prune, git repack, fstrim, ...) wait this long after start. */
+export const VM_STORAGE_RETENTION_HEAVY_TASK_GRACE_MS = 30 * 60 * 1_000;
+/** stop() waits at most this long for an in-flight pass, so it can never hold up app shutdown. */
+export const VM_STORAGE_RETENTION_STOP_WAIT_MS = 5_000;
 
 export interface VmStorageRetentionPassRunner {
   runPass(settings: VmStorageMaintenanceSettings, request: VmStorageRetentionPassRequest): Promise<VmStorageRetentionPassResult>;
@@ -27,9 +31,12 @@ export interface VmStorageRetentionTimers {
 
 /**
  * First pass about two minutes after start, then an hourly tick; each task
- * decides whether it is due from its own interval setting. Single-flight:
- * overlapping ticks join the running pass, a manual run waits for it and then
- * runs. Settings changes take effect without a restart.
+ * decides whether it is due from its own interval setting. Scheduled passes
+ * inside the heavy-task grace after start run only light tasks, so the I/O
+ * heavy work never competes with app startup. Single-flight: overlapping
+ * ticks join the running pass, a manual run waits for it and then runs.
+ * Settings changes take effect without a restart. stop() cancels the running
+ * pass between tasks and waits for it only briefly.
  */
 export class VmStorageRetentionScheduler {
   private startupTimer?: ReturnType<typeof setTimeout>;
@@ -37,6 +44,8 @@ export class VmStorageRetentionScheduler {
   private inFlight?: Promise<VmStorageRetentionPassResult | undefined>;
   private unsubscribe?: () => void;
   private started = false;
+  private startedAtMs = 0;
+  private cancellation = new AbortController();
 
   constructor(
     private readonly runner: VmStorageRetentionPassRunner,
@@ -50,11 +59,16 @@ export class VmStorageRetentionScheduler {
       setInterval:   (callback, milliseconds) => setInterval(callback, milliseconds),
       clearInterval: timer => clearInterval(timer),
     },
+    private readonly heavyTaskGraceMs = VM_STORAGE_RETENTION_HEAVY_TASK_GRACE_MS,
+    private readonly stopWaitMs = VM_STORAGE_RETENTION_STOP_WAIT_MS,
+    private readonly now: () => number = Date.now,
   ) {}
 
   async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.startedAtMs = this.now();
+    if (this.cancellation.signal.aborted) this.cancellation = new AbortController();
     this.unsubscribe = this.settings.onChange(settings => this.reschedule(settings));
     this.reschedule(await this.settings.read());
   }
@@ -64,7 +78,8 @@ export class VmStorageRetentionScheduler {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.clearTimers();
-    await this.inFlight;
+    this.cancellation.abort();
+    await this.settleWithin(this.inFlight, this.stopWaitMs);
   }
 
   /** Arms or disarms the timers for the given settings. */
@@ -89,14 +104,15 @@ export class VmStorageRetentionScheduler {
     return this.track(async() => {
       const settings = await this.settings.read();
       if (!settings.enabled) return undefined;
-      return this.runner.runPass(settings, { trigger: 'scheduled', dryRun: false });
+      const lightOnly = this.now() - this.startedAtMs < this.heavyTaskGraceMs;
+      return this.runner.runPass(settings, { trigger: 'scheduled', dryRun: false, lightOnly, signal: this.cancellation.signal });
     });
   }
 
   /** User-initiated pass: runs every enabled task now, or reports what it would do. */
   async runNow(options: { dryRun: boolean }): Promise<VmStorageRetentionPassResult> {
     while (this.inFlight) await this.inFlight;
-    const result = await this.track(async() => this.runner.runPass(await this.settings.read(), { trigger: 'manual', dryRun: options.dryRun }));
+    const result = await this.track(async() => this.runner.runPass(await this.settings.read(), { trigger: 'manual', dryRun: options.dryRun, signal: this.cancellation.signal }));
     if (!result) throw new Error('VM storage maintenance pass did not complete.');
     return result;
   }
@@ -111,6 +127,18 @@ export class VmStorageRetentionScheduler {
       return await current;
     } finally {
       if (this.inFlight === current) this.inFlight = undefined;
+    }
+  }
+
+  /** Resolves when `pending` settles or after `limitMs`, whichever comes first. */
+  private async settleWithin(pending: Promise<unknown> | undefined, limitMs: number): Promise<void> {
+    if (!pending) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<void>(resolve => { timer = this.timers.setTimeout(resolve, limitMs) });
+    try {
+      await Promise.race([pending.then(() => undefined, () => undefined), limit]);
+    } finally {
+      if (timer) this.timers.clearTimeout(timer);
     }
   }
 

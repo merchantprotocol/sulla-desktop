@@ -14,6 +14,7 @@ const HOUR_MS = 60 * 60 * 1_000;
 /** Retires the legacy per-thread docs copies nothing reads any more; only entries older than 7 days. */
 export class LegacyRuntimeDocsRetireTask implements VmRetentionTask {
   readonly name = 'legacy-runtime-docs';
+  readonly weight = 'light';
 
   constructor(
     private readonly janitor: GuestDirectoryJanitor,

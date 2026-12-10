@@ -62,6 +62,7 @@ export class MemorySeedDirectoryDigest implements MemorySeedCurrentDigestSource 
 /** Deletes stale memory-seed-<digest> dirs: never the current digest, the newest, or any mounted one. */
 export class MemorySeedDigestSweepTask implements VmRetentionTask {
   readonly name = 'memory-seed-digests';
+  readonly weight = 'light';
 
   constructor(
     private readonly janitor: GuestDirectoryJanitor,

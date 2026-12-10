@@ -14,6 +14,7 @@ import { VmRetentionReceipts, type VmRetentionReceipt, type VmRetentionTask, typ
  */
 export class DockerBuildCachePruneTask implements VmRetentionTask {
   readonly name = 'docker-build-cache';
+  readonly weight = 'heavy';
 
   constructor(private readonly scripts: GuestScriptRunner, private readonly sizes = new DockerDiskUsageParser()) {}
 

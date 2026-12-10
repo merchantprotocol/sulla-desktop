@@ -21,8 +21,12 @@ export class GuestScriptRunner {
  *   treated as in use (fail closed).
  * - `sulla_safe_delete <root> <path> <dry>` refuses symlinks, anything whose
  *   realpath differs from the path or is outside the real root, measures the
- *   size, re-checks mounts, then removes with a time bound and
- *   --one-file-system. Prints `ok <bytes> <path>` or `skip <code> <path>`.
+ *   size, re-checks mounts, then renames the target aside in the same
+ *   directory (`.sulla-removing-<name>-<pid>`) so a container launched during
+ *   a long rm can never bind the half-deleted path, re-checks mounts once more
+ *   (renaming back and skipping if the original path got mounted), and only
+ *   then removes the renamed path with a time bound and --one-file-system.
+ *   Prints `ok <bytes> <path>` or `skip <code> <path>`.
  */
 export const GUEST_DELETION_GUARD_SHELL = [
   'sulla_mount_sources() {',
@@ -43,7 +47,12 @@ export const GUEST_DELETION_GUARD_SHELL = [
   '  case "$real" in "$root"/?*) ;; *) echo "skip outside-root $cand"; return 0;; esac',
   '  bytes=$(timeout 120 du -sbx -- "$real" 2>/dev/null | awk \'{print $1}\'); case "$bytes" in ""|*[!0-9]*) bytes=0;; esac',
   '  if sulla_path_in_use "$real"; then echo "skip mounted-or-docker-unavailable $cand"; return 0; fi',
-  '  if [ "$dry" != 1 ]; then timeout 600 rm -rf --one-file-system -- "$real" || { echo "skip rm-failed $cand"; return 0; }; fi',
+  '  if [ "$dry" = 1 ]; then echo "ok $bytes $cand"; return 0; fi',
+  '  aside="${real%/*}/.sulla-removing-${real##*/}-$$"',
+  '  if [ -e "$aside" ] || [ -L "$aside" ]; then echo "skip aside-exists $cand"; return 0; fi',
+  '  mv -- "$real" "$aside" 2>/dev/null || { echo "skip rename-failed $cand"; return 0; }',
+  '  if sulla_path_in_use "$real"; then mv -- "$aside" "$real" 2>/dev/null; echo "skip mounted-after-rename $cand"; return 0; fi',
+  '  timeout 600 rm -rf --one-file-system -- "$aside" || { echo "skip rm-failed $cand"; return 0; }',
   '  echo "ok $bytes $cand"',
   '}',
   'sulla_real_root() {',

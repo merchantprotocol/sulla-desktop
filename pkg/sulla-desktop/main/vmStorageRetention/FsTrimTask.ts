@@ -18,6 +18,7 @@ export const FSTRIM_AFTER_FREED_BYTES = 1024 * 1024 * 1024;
  */
 export class FsTrimTask implements VmRetentionTask {
   readonly name = 'fstrim';
+  readonly weight = 'heavy';
 
   constructor(private readonly scripts: GuestScriptRunner) {}
 

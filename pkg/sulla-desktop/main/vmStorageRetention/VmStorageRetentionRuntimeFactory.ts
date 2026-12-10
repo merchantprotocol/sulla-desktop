@@ -2,6 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+import { DesktopPostgresConnection } from '@pkg/agent/app/Database/DesktopPostgresConnection';
+import { postgresClient } from '@pkg/agent/database/PostgresClient';
 import { SullaSettingsModel } from '@pkg/agent/database/models/SullaSettingsModel';
 import { GitMirrorCache } from '@pkg/agent/services/gitCache/GitMirrorCache';
 import { runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
@@ -25,6 +27,7 @@ import { LegacyRuntimeDocsRetireTask } from './LegacyRuntimeDocsRetireTask';
 import { ManagedImageGenerationPolicy } from './ManagedImageGenerationPolicy';
 import { MemorySeedDigestSweepTask, MemorySeedDirectoryDigest } from './MemorySeedDigestSweepTask';
 import { ProviderCliVersionPruneTask } from './ProviderCliVersionPruneTask';
+import { ProviderCliPinnedVersionRepository } from './repositories/ProviderCliPinnedVersionRepository';
 import type { RuntimeBackendPinSource } from './RuntimeBackendPinSource';
 import { VmStorageMaintenanceSettingsStore } from './VmStorageMaintenanceSettingsStore';
 import { VmStorageRetentionRunner } from './VmStorageRetentionRunner';
@@ -57,7 +60,11 @@ export class VmStorageRetentionRuntimeFactory {
     return { settings, state, scheduler: new VmStorageRetentionScheduler(runner, settings, this.logger) };
   }
 
-  /** Order matters: deletes first, Docker next, fstrim last so it returns everything freed. */
+  /**
+   * Order matters: deletes first, Docker next, fstrim last so it returns
+   * everything freed. Each task's `weight` decides whether it may run in the
+   * startup grace (light) or waits for it to pass (heavy).
+   */
   createTasks(): VmRetentionTask[] {
     const scripts = new GuestScriptRunner(this.guest);
     const janitor = new GuestDirectoryJanitor(scripts);
@@ -73,6 +80,7 @@ export class VmStorageRetentionRuntimeFactory {
       { read: async() => await SullaSettingsModel.get('approvedProviderCliVersions', {}) as Record<string, unknown> },
       janitor,
       newerCliRelease,
+      new ProviderCliPinnedVersionRepository(new DesktopPostgresConnection(postgresClient)),
     );
     return [
       new GuestLogRotationTask(scripts),

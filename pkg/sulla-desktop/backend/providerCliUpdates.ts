@@ -11,6 +11,7 @@ import {
 } from '@pkg/shared/providerCliSelection';
 import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
 
+import { ProviderCliPostInstallPrune, ProviderCliVersionPruner } from './ProviderCliVersionPruner';
 import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
 
 const PACKAGES: Record<(typeof VERSIONED_PROVIDER_CLI_IDS)[number], string> = {
@@ -367,27 +368,40 @@ async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, v
   } catch {
     throw new ProviderCliUpdateError('activation', typedProvider);
   }
-  await pruneOldProviderCliVersions();
+  await providerCliPostInstallPrune.run();
 }
 
-/** Keep the new selection plus one previous version; anything else no container mounts goes. Best-effort. */
-async function pruneOldProviderCliVersions(): Promise<void> {
-  try {
-    const [{ ProviderCliVersionPruner }, { GuestDirectoryJanitor, GuestScriptRunner }, { runGuest }] = await Promise.all([
-      import('./ProviderCliVersionPruner'),
+/**
+ * Wires the post-install prune: keep the new selection, one previous version and
+ * every task-pinned version; nothing else that no container mounts survives.
+ * Skipped while VM storage maintenance is off. Best-effort.
+ */
+const providerCliPostInstallPrune = new ProviderCliPostInstallPrune(
+  {
+    enabled: async() => {
+      const { VmStorageMaintenanceSettingsStore } = await import('@pkg/main/vmStorageRetention/VmStorageMaintenanceSettingsStore');
+      return (await new VmStorageMaintenanceSettingsStore({
+        get: (property, defaultValue) => SullaSettingsModel.get(property, defaultValue),
+        set: (property, value, cast) => SullaSettingsModel.set(property, value, cast),
+      }).read()).enabled;
+    },
+  },
+  async() => {
+    const [{ GuestDirectoryJanitor, GuestScriptRunner }, { runGuest }, { ProviderCliPinnedVersionRepository }, { DesktopPostgresConnection }, { postgresClient }] = await Promise.all([
       import('@pkg/main/vmStorageRetention/GuestShellScripts'),
       import('@pkg/agent/services/GuestRuntimeTransport'),
+      import('@pkg/main/vmStorageRetention/repositories/ProviderCliPinnedVersionRepository'),
+      import('@pkg/agent/app/Database/DesktopPostgresConnection'),
+      import('@pkg/agent/database/PostgresClient'),
     ]);
-    const janitor = new GuestDirectoryJanitor(new GuestScriptRunner({ run: (args, options) => runGuest(args, options?.input, options?.timeoutMs) }));
-    const pruner = new ProviderCliVersionPruner(
+    return new ProviderCliVersionPruner(
       { read: async() => await SullaSettingsModel.get(SETTING, {}) as Record<string, unknown> },
-      janitor,
+      new GuestDirectoryJanitor(new GuestScriptRunner({ run: (args, options) => runGuest(args, options?.input, options?.timeoutMs) })),
       newerCliRelease,
+      new ProviderCliPinnedVersionRepository(new DesktopPostgresConnection(postgresClient)),
     );
-    await pruner.prune();
-  } catch (error) {
-    console.warn('[provider-cli] Old CLI version cleanup after install failed:', error instanceof Error ? error.message : String(error));
-  }
-}
+  },
+  console,
+);
 
 export { providerCliContainerSettings, providerCliPrefix, PROVIDER_CLI_IDS };

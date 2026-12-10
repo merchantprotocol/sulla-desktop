@@ -14,13 +14,19 @@ import type {
 export interface VmStorageRetentionPassRequest {
   trigger: 'scheduled' | 'manual';
   dryRun: boolean;
+  /** Only `light` tasks run; heavy ones are skipped as `deferred-startup` (startup grace). */
+  lightOnly?: boolean;
+  /** Checked before every task; once aborted the remaining tasks are skipped as `cancelled`. */
+  signal?: AbortSignal;
 }
 
 /**
  * Runs one pass over the tasks in order. A task runs when it is enabled and
  * due (its interval since its last real run elapsed, a manual run, or the
  * pass already freed its `runWhenPassFreedBytes`). One failing task never
- * stops the others. Logs exactly one summary line per pass.
+ * stops the others. A pass can be cancelled between tasks (app shutdown) and
+ * can be limited to light tasks (startup grace). Logs exactly one summary
+ * line per pass.
  */
 export class VmStorageRetentionRunner {
   constructor(
@@ -38,6 +44,14 @@ export class VmStorageRetentionRunner {
 
     for (const task of this.tasks) {
       const started = this.now();
+      if (request.signal?.aborted) {
+        results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['cancelled'], durationMs: 0 });
+        continue;
+      }
+      if (request.lightOnly && task.weight !== 'light') {
+        results.push({ name: task.name, status: 'skipped', bytesFreed: 0, notes: ['deferred-startup'], durationMs: 0 });
+        continue;
+      }
       let schedule;
       try {
         schedule = task.schedule(settings);

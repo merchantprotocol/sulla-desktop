@@ -32,8 +32,18 @@ export interface VmRetentionTaskSchedule {
   runWhenPassFreedBytes?: number;
 }
 
+/**
+ * `light` tasks are cheap (small deletes, log rotation) and may run in the
+ * first scheduled pass after app start. Anything else is `heavy` (image and
+ * build-cache prunes, git repacks, fstrim, large directory deletes) and waits
+ * until the scheduler's startup grace has passed.
+ */
+export type VmRetentionTaskWeight = 'light' | 'heavy';
+
 export interface VmRetentionTask {
   readonly name: string;
+  /** Defaults to `heavy` when omitted, so a new task is deferred unless it opts in. */
+  readonly weight?: VmRetentionTaskWeight;
   schedule(settings: VmStorageMaintenanceSettings): VmRetentionTaskSchedule;
   run(context: VmRetentionTaskContext): Promise<VmRetentionReceipt>;
 }
