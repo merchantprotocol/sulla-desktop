@@ -113,6 +113,35 @@ describe('AgentStateClient', () => {
     client.stop();
   });
 
+  // Story: Jonathon sees one wake baseline even when a renderer detects sleep before the main-process resume event
+  // Asked: 2026-12-10 · Source: wake-load epic S6 review brief, F1
+  // Catches: a completed local wake resync followed by system-resumed creating a second baseline
+  it('does not create a second baseline when system-resumed follows a completed timer-gap resync', async() => {
+    const factory = new RowFactory();
+    const beforeWake = snapshot(1, [factory.create('before-gap:0')]);
+    const afterWake = snapshot(2, [factory.create('during-gap:0')]);
+    const transport = new FakeTransport(beforeWake);
+    let reads = 0;
+    transport.snapshotReader = async() => ++reads === 1 ? beforeWake : afterWake;
+    const host = new FakeHost();
+    let now = 1_000;
+    const client = new AgentStateClient(transport, host, 60_000, { now: () => now }, 75_000);
+    await client.start();
+
+    now += 135_001;
+    host.intervalHandler?.();
+    await Promise.resolve();
+    await Promise.resolve();
+    const localWakeSequence = client.baseline.value?.sequence;
+    expect(client.baseline.value?.snapshot).toEqual(afterWake);
+
+    transport.emit('system-resumed');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(client.baseline.value?.sequence).toBe(localWakeSequence);
+    client.stop();
+  });
+
   it('backs off snapshot polling to 60 seconds and skips timer reads while hidden', async() => {
     // risk: idle or background views amplify agent-job database polling
     const transport = new FakeTransport(snapshot(1, []));

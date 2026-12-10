@@ -251,3 +251,21 @@ describe('suspend-aware worker recovery', () => {
     expect(resumed).toEqual([[job.jobId, 0]]);
   });
 });
+
+// Story: Jonathon never loses chat continuations when suspend capture fails during wake recovery
+// Asked: 2026-12-10 · Source: wake-load epic W4 and review brief F2
+// Catches: a rejected hidden-worker capture poisoning resume before additional chat tasks dispatch
+it('dispatches chat continuation tasks when suspend capture rejects', async() => {
+  const chatContinuation = vi.fn().mockResolvedValue(undefined);
+  const recovery = new HiddenAgentWakeRecovery(
+    { list: async() => { throw new Error('database pausing'); }, getJob: async() => undefined },
+    new HiddenAgentRunInterrupter({ get: () => undefined }),
+    vi.fn(),
+  );
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+  recovery.suspend();
+  await recovery.resume([{ id: 'chat:continue', priority: 1, run: chatContinuation }]);
+
+  expect(chatContinuation).toHaveBeenCalledOnce();
+});
