@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const runtime = vi.hoisted(() => ({
   targetsForJob: vi.fn(async() => [{ jobId: 'parent-job', taskIndex: 0, jobStatus: 'running', taskStatus: 'parked', threadId: 'parent-thread' }]),
   queueMessage: vi.fn(async(_target: any, _message: string, messageKind = 'orchestrator') => ({ id: 'queued-message', messageKind })),
-  messagesForTask: vi.fn(async() => []),
+  messagesForTask: vi.fn(async(): Promise<Array<{ id: string; deliveredAt: number | null }>> => []),
   markMessagesDelivered: vi.fn(async() => undefined),
   wakeParkedAgent: vi.fn(async() => true),
   steerBusyMessage: vi.fn(() => false),
