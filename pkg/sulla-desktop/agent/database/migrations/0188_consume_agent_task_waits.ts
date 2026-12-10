@@ -4,6 +4,7 @@
 
 export const up = `
   ALTER TABLE agent_task_waits ADD COLUMN IF NOT EXISTS wait_id TEXT;
+  ALTER TABLE agent_task_waits ALTER COLUMN wait_id SET DEFAULT md5(random()::text || clock_timestamp()::text);
   UPDATE agent_task_waits
      SET wait_id=md5(job_id || ':' || task_index::text || ':' || wake_at::text || ':' || created_at::text)
    WHERE wait_id IS NULL;

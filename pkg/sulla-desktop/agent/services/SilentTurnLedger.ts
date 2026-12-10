@@ -14,6 +14,8 @@ export interface TurnInputIdentity {
   hasFingerprint: boolean;
   role: 'user' | 'system' | 'none';
   messageIndex: number;
+  messageKeys?: string[];
+  source?: string;
 }
 
 export interface SilentTurnDispositionRecord extends TurnInputIdentity {
@@ -28,10 +30,11 @@ export class SilentTurnLedger {
   static readonly DELIVERED_INPUT_IDS_KEY = 'silentTurnDeliveredInputIds';
   static readonly MAX_DELIVERED_INPUT_IDS = 200;
 
-  captureInput(messages: readonly ChatMessage[]): TurnInputIdentity {
+  captureInput(messages: readonly ChatMessage[], messageIndexOffset = 0): TurnInputIdentity {
     for (let index = messages.length - 1; index >= 0; index--) {
       const message = messages[index];
       if (message.role !== 'user' && message.role !== 'system') continue;
+      const messageIndex = messageIndexOffset + index;
 
       const content = this.serializeContent(message.content);
       const fingerprint = createHash('sha256')
@@ -44,7 +47,9 @@ export class SilentTurnLedger {
         fingerprint,
         hasFingerprint: stableInputIds.length === 0,
         role: message.role,
-        messageIndex: index,
+        messageIndex,
+        messageKeys: [typeof message.id === 'string' ? `id:${ message.id }` : `index:${ messageIndex }`],
+        ...(typeof message.metadata?.source === 'string' ? { source: message.metadata.source } : {}),
       };
     }
 
@@ -53,7 +58,8 @@ export class SilentTurnLedger {
       fingerprint: createHash('sha256').update('none\u0000-1').digest('hex'),
       hasFingerprint: true,
       role: 'none',
-      messageIndex: -1,
+      messageIndex: messageIndexOffset - 1,
+      messageKeys: [],
     };
   }
 
@@ -62,6 +68,7 @@ export class SilentTurnLedger {
     const inputs = [primary, ...additional];
     const stableInputIds = [...new Set(inputs.flatMap(input => input.stableInputIds))].sort();
     const fallbackFingerprints = inputs.filter(input => input.hasFingerprint).map(input => input.fingerprint);
+    const messageKeys = [...new Set(inputs.flatMap(input => input.messageKeys ?? []))];
     const fingerprint = fallbackFingerprints.length > 1
       ? createHash('sha256').update(JSON.stringify(fallbackFingerprints)).digest('hex')
       : fallbackFingerprints[0] ?? primary.fingerprint;
@@ -72,6 +79,10 @@ export class SilentTurnLedger {
       hasFingerprint: fallbackFingerprints.length > 0,
       role: primary.role,
       messageIndex: primary.messageIndex,
+      messageKeys: messageKeys.length > 1
+        ? [`group:${ createHash('sha256').update(JSON.stringify(messageKeys)).digest('hex') }`]
+        : messageKeys,
+      ...(primary.source ? { source: primary.source } : {}),
     };
   }
 
@@ -107,23 +118,33 @@ export class SilentTurnLedger {
 
   alreadyAnswered(metadata: Record<string, any>, input: TurnInputIdentity, messageCount: number): boolean {
     const previous = metadata[SilentTurnLedger.METADATA_KEY] as SilentTurnDispositionRecord | undefined;
-    const delivered = new Set(
-      Array.isArray(metadata[SilentTurnLedger.DELIVERED_INPUT_IDS_KEY])
-        ? metadata[SilentTurnLedger.DELIVERED_INPUT_IDS_KEY] as string[]
-        : [],
-    );
+    const delivered = this.deliveredIds(metadata);
     const allStableIdsDelivered = input.stableInputIds.every(id => delivered.has(id));
     // Anonymous fingerprints match only the same transcript snapshot; pure
     // stable-ID matches stay independent of message count.
+    const previousMessageKeys = Array.isArray(previous?.messageKeys) ? previous.messageKeys : undefined;
+    const sameMessageKeys = previousMessageKeys
+      ? JSON.stringify(previousMessageKeys) === JSON.stringify(input.messageKeys ?? [])
+      : previous?.messageId === input.messageId && previous?.messageIndex === input.messageIndex;
     const fallbackDelivered = !input.hasFingerprint || (
       previous?.fingerprint === input.fingerprint
       && previous?.messageCount === messageCount
+      && sameMessageKeys
     );
     return allStableIdsDelivered && fallbackDelivered;
   }
 
+  alreadyDelivered(metadata: Record<string, any>, input: TurnInputIdentity): boolean {
+    if (!input.stableInputIds.length) return false;
+    const delivered = this.deliveredIds(metadata);
+    return input.stableInputIds.every(id => delivered.has(id));
+  }
+
   identityKey(input: TurnInputIdentity): string {
-    return `${ input.stableInputIds.length ? `ids:${ JSON.stringify(input.stableInputIds) }` : '' }${ input.hasFingerprint ? `|fingerprint:${ input.fingerprint }` : '' }`;
+    const messageIdentity = input.messageKeys?.length
+      ? `messages:${ JSON.stringify(input.messageKeys) }`
+      : input.messageId ? `id:${ input.messageId }` : `index:${ input.messageIndex }`;
+    return `${ messageIdentity }${ input.source ? `|source:${ input.source }` : '' }${ input.stableInputIds.length ? `|ids:${ JSON.stringify(input.stableInputIds) }` : '' }${ input.hasFingerprint ? `|fingerprint:${ input.fingerprint }` : '' }`;
   }
 
   clear(metadata: Record<string, any>): void {
@@ -136,10 +157,19 @@ export class SilentTurnLedger {
     const metadata = value as Record<string, any> | undefined;
     if (!metadata) return [];
     const ids = new Set<string>();
+    const completionIds = new Set<string>();
+    const completionEntries = Array.isArray(metadata.completionEntries) ? metadata.completionEntries : [];
+    for (const entry of completionEntries) {
+      if (!entry || typeof entry !== 'object' || !CompletionKey.isTaskCompletion(entry)) continue;
+      try {
+        completionIds.add(CompletionKey.of(entry));
+        completionIds.add(CompletionKey.inputProducerId(entry));
+      } catch { /* Ignore malformed advisory metadata. */ }
+    }
     const add = (value: unknown) => {
       if (typeof value !== 'string') return;
       const id = value.trim();
-      if (id) ids.add(id.slice(0, 300));
+      if (id && !completionIds.has(id)) ids.add(id.slice(0, 300));
     };
     const addMany = (values: unknown) => {
       if (Array.isArray(values)) for (const id of values) add(id);
@@ -148,14 +178,14 @@ export class SilentTurnLedger {
     add(metadata.inputId);
     addMany(metadata.inputIds);
     for (const wait of Array.isArray(metadata.parentInputWait) ? metadata.parentInputWait : []) {
-      if (wait && typeof wait === 'object') add(wait.inputId);
+      if (wait && typeof wait === 'object' && wait.kind !== 'completion') add(wait.inputId);
     }
     add(metadata.jobMessageId);
     addMany(metadata.jobMessageIds);
     add(metadata.inboxMessageId);
     addMany(metadata.inboxMessageIds);
 
-    for (const entry of Array.isArray(metadata.completionEntries) ? metadata.completionEntries : []) {
+    for (const entry of completionEntries) {
       if (!entry || typeof entry !== 'object') continue;
       try { add(CompletionKey.of(entry)); } catch { /* Ignore malformed advisory metadata. */ }
     }
@@ -182,6 +212,14 @@ export class SilentTurnLedger {
     }
 
     return [...ids].sort();
+  }
+
+  private deliveredIds(metadata: Record<string, any>): Set<string> {
+    return new Set(
+      Array.isArray(metadata[SilentTurnLedger.DELIVERED_INPUT_IDS_KEY])
+        ? metadata[SilentTurnLedger.DELIVERED_INPUT_IDS_KEY] as string[]
+        : [],
+    );
   }
 
   private serializeContent(content: ChatMessage['content']): string {
