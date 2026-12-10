@@ -205,7 +205,7 @@ class SyntheticEncryptedFillBroker {
       new TextEncoder().encode(JSON.stringify({ username: SYNTHETIC_USERNAME, password: SYNTHETIC_PASSWORD })),
     );
     const encryptedKey = await webcrypto.subtle.encrypt({ name: 'RSA-OAEP' }, rsaKey, rawAesKey);
-    const encode = (value: ArrayBuffer | Uint8Array<ArrayBuffer>) => Buffer.from(value).toString('base64url');
+    const encode = (value: ArrayBuffer | Uint8Array<ArrayBuffer>) => Buffer.from(value as Uint8Array<ArrayBuffer>).toString('base64url');
     return { version: 1, encryptedKey: encode(encryptedKey), iv: encode(iv), ciphertext: encode(ciphertext), accountNameSafe: true };
   }
 }

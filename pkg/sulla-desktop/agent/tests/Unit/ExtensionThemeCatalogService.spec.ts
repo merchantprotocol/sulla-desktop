@@ -1000,7 +1000,7 @@ describe('headless extension theme catalog service', () => {
     hooks.replaceAll([{
       extensionId: owner,
       hook: 'on_theme_availability_changed',
-      handler: async(payload: Readonly<ExtensionThemeAvailabilityPayload>) => { replacementCalls.push(payload); },
+      handler: (async(payload: Readonly<ExtensionThemeAvailabilityPayload>) => { replacementCalls.push(payload); }) as (value: Readonly<unknown>) => unknown,
     }]);
     resolveSecondGrant(true);
     await pendingDispatch;
