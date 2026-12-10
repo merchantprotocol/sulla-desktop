@@ -51,6 +51,8 @@ import { GraphRegistry } from '@pkg/agent/services/GraphRegistry';
 import { SULLA_DESKTOP_CHANNEL_ID } from '@pkg/agent/services/ChatAgentRouting';
 import { agentWindowFromSender } from '@pkg/window/agentWindowTrust';
 import { ChatStallTraceIpcService } from './ChatStallTraceIpcService';
+import { InternalRendererBroadcaster } from './InternalRendererBroadcaster';
+import { RecoveryTaskIdSequence } from './RecoveryTaskIdSequence';
 
 const console = Logging.background;
 const ipcMainProxy = getIpcMainProxy(console);
@@ -917,7 +919,7 @@ export function initSullaEvents(): void {
   // System sleep / wake
   // ─────────────────────────────────────────────────────────────
 
-  const { powerMonitor, BrowserWindow, app } = require('electron') as typeof import('electron');
+  const { powerMonitor, app } = require('electron') as typeof import('electron');
   const resetFilesConnections = ():void => {
     try {
       const { resetFilesPinnedSessionConnections } = require('@pkg/main/sullaFilesTls');
@@ -962,6 +964,8 @@ export function initSullaEvents(): void {
     }
   });
 
+  const resumeBroadcaster = new InternalRendererBroadcaster();
+  const unlockTaskIds = new RecoveryTaskIdSequence('unlock');
   const runStagedSystemRecovery = (trigger: 'resume' | 'unlock-screen'): void => {
     if (trigger === 'resume') console.log('[Power] System resumed');
     else console.log('[Power] Screen unlocked; staging wake recovery');
@@ -990,7 +994,9 @@ export function initSullaEvents(): void {
       },
       devicePresenceHeartbeat,
     ];
-    const screenUnlockConnectivityTasks = [filesConnectionReset, devicePresenceHeartbeat];
+    // Each unlock gets its own ids, like the resume path's ':wake<n>', so a second
+    // unlock is not deduplicated against a stage still holding the first one's.
+    const screenUnlockConnectivityTasks = unlockTaskIds.next([filesConnectionReset, devicePresenceHeartbeat]);
     const resumeTasks = [{
       id: 'heartbeat:system-resume',
       priority: -1,
@@ -1024,14 +1030,10 @@ export function initSullaEvents(): void {
     }
 
     if (trigger !== 'resume') return;
-    // Notify all renderer windows so frontend services can react.
-    for (const win of BrowserWindow.getAllWindows()) {
-      try {
-        win.webContents.send('system-resumed');
-      } catch (err) {
-        console.warn('[Power] Failed to notify renderer window of resume:', err);
-      }
-    }
+    // Notify shell windows and every isolated chat tab host. In process-per-tab
+    // mode a chat's AgentStateClient lives in its tab host, and this event is
+    // what marks its wake baseline before sleep-time snapshots apply.
+    resumeBroadcaster.send('system-resumed');
   };
 
   // Unlock can restore a network path without a full system resume. It only
