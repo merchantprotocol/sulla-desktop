@@ -16,7 +16,7 @@ import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
 
 type HostLayoutListener = (bounds: Electron.Rectangle | null, raised: boolean) => void;
 
-interface InternalTabView { view?: WebContentsView; owner: Electron.BrowserWindow; windowKey: string; bounds: Electron.Rectangle; visible: boolean; crashed: boolean; transferring: boolean; releasing: boolean; turnActive: boolean; microphoneActive: boolean; releaseCloseTimer?: unknown; running?: boolean; activity?: ChatTabActivitySnapshot; activityForwarded: boolean; descriptor?: unknown }
+interface InternalTabView { view?: WebContentsView; owner: Electron.BrowserWindow; windowKey: string; bounds: Electron.Rectangle; visible: boolean; crashed: boolean; transferring: boolean; releasing: boolean; turnActive: boolean; microphoneActive: boolean; draftDirty: boolean; releaseCloseTimer?: unknown; running?: boolean; activity?: ChatTabActivitySnapshot; activityForwarded: boolean; descriptor?: unknown }
 
 export interface InternalTabViewManagerOptions {
   hiddenTabTimeoutMs?: number;
@@ -94,6 +94,7 @@ export class InternalTabViewManager {
       tab.releasing = false;
       tab.turnActive = false;
       tab.microphoneActive = false;
+      tab.draftDirty = false;
       tab.releaseCloseTimer !== undefined && this.clock.clearTimeout(tab.releaseCloseTimer);
       tab.releaseCloseTimer = undefined;
       this.hiddenTabReleaser.forget(tabId);
@@ -121,6 +122,7 @@ export class InternalTabViewManager {
         releasing:         false,
         turnActive:        false,
         microphoneActive:  false,
+        draftDirty:        false,
         activityForwarded: false,
         descriptor,
       };
@@ -272,12 +274,13 @@ export class InternalTabViewManager {
     this.hiddenTabReleaser.recheck(tabId);
   }
 
-  /** Composer DOM signals protect hidden views from release during a live turn or mic session. */
-  notifyChatPageActivity(sender: Electron.WebContents, tabId: string, activity: { pageMounted: boolean; turnActive: boolean; microphoneActive: boolean }): void {
+  /** Composer DOM signals protect hidden views from release during a live turn, a mic session or while an unsent draft exists. */
+  notifyChatPageActivity(sender: Electron.WebContents, tabId: string, activity: { pageMounted: boolean; turnActive: boolean; microphoneActive: boolean; draftDirty: boolean }): void {
     const tab = this.tabs.get(tabId);
     if (tab?.view?.webContents !== sender || tab.crashed || tab.owner.isDestroyed()) return;
     tab.turnActive = activity.pageMounted && activity.turnActive;
     tab.microphoneActive = activity.pageMounted && activity.microphoneActive;
+    tab.draftDirty = activity.pageMounted && activity.draftDirty;
     this.hiddenTabReleaser.recheck(tabId);
   }
 
@@ -314,7 +317,8 @@ export class InternalTabViewManager {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.visible || tab.transferring || tab.crashed || tab.releasing || tab.owner.isDestroyed()) return false;
     if (this.selectedTabIds.get(tab.owner.id) === tabId || !this.isReleasableChatTab(tab)) return false;
-    if (tab.running || tab.turnActive || tab.microphoneActive) return false;
+    // A composer draft exists only in the tab renderer; webContents.close() would destroy it.
+    if (tab.running || tab.turnActive || tab.microphoneActive || tab.draftDirty) return false;
     if (tab.activity?.state === 'working' || tab.activity?.state === 'stalled') return false;
     try {
       if (tab.view && !tab.view.webContents.isDestroyed() && tab.view.webContents.isLoading()) return false;

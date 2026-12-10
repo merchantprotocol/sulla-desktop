@@ -257,7 +257,8 @@ const legacyHiddenTabReleaser = new HiddenTabReleaser({
   },
   canRelease: tabId => {
     const activity = hiddenChatPageState.readActivity(windowKey, tabId);
-    return activity?.pageMounted === true && !activity.turnActive && !activity.microphoneActive;
+    // An unsent draft lives only in this renderer; releasing would destroy it.
+    return activity?.pageMounted === true && !activity.turnActive && !activity.microphoneActive && !activity.draftDirty;
   },
   release: tabId => releasedLegacyChatTabIds.add(tabId),
 });

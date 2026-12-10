@@ -12,11 +12,17 @@ export type HiddenWorkerResume = (job: AgentJob, taskIndex: number, generation: 
 
 export interface PendingDecisionReader { hasPendingDecision(threadId: string): Promise<boolean> }
 
-interface InterruptedHiddenTask { job: AgentJob; taskIndex: number; generation: number; threadId: string; recoveryRound: number }
+interface InterruptedHiddenTask { job: AgentJob; taskIndex: number; generation: number; threadId: string; recoveryRound: number; longTailRound?: number }
 
 /** Exponential retry delays with a ceiling, so a long-deferred wake does not poll every second for hours. */
 export class WakeRetryBackoff {
-  constructor(private readonly initialMs = 1_000, private readonly maxMs = 60_000, private readonly factor = 2) {}
+  constructor(
+    private readonly initialMs = 1_000,
+    private readonly maxMs = 60_000,
+    private readonly factor = 2,
+    /** Long-tail rounds after the scheduler's bounded retries; ~10 minutes at the 60s ceiling. */
+    readonly maxLongTailRounds = 10,
+  ) {}
 
   /** Delay before retry number `attempt` (0-based). */
   delayFor(attempt: number): number {
@@ -49,6 +55,8 @@ export class HiddenAgentWakeRecovery {
   private readonly scheduler: RecoveryScheduler;
   private readonly backoff: WakeRetryBackoff;
   private resumeBarrier: Promise<void> = Promise.resolve();
+  private readonly longTailTimers = new Set<ReturnType<typeof setTimeout>>();
+  private disposed = false;
 
   constructor(
     private readonly jobs: ActiveAgentJobs,
@@ -67,7 +75,12 @@ export class HiddenAgentWakeRecovery {
   suspend(): void {
     this.awake = false;
     const earlier = this.suspendedTasks;
-    const capture = this.captureInterruptedTasks(++this.suspendRound);
+    // Capture runs while the VM/DB may already be pausing. A failed capture must never
+    // poison resume(): chat continuations are scheduled regardless.
+    const capture = this.captureInterruptedTasks(++this.suspendRound).catch((error): InterruptedHiddenTask[] => {
+      console.error('[HiddenAgentWakeRecovery] Could not capture interrupted hidden tasks at suspend:', error);
+      return [];
+    });
     this.suspendedTasks = earlier
       ? Promise.all([earlier.catch((): InterruptedHiddenTask[] => []), capture]).then(([first, second]) => this.merge(first, second))
       : capture;
@@ -80,7 +93,12 @@ export class HiddenAgentWakeRecovery {
     this.resumeBarrier = beforeDispatch;
     for (const wake of this.awakeWaiters) wake();
     this.awakeWaiters.clear();
-    const interrupted = suspended ? await suspended : [];
+    const interrupted = suspended
+      ? await suspended.catch((error): InterruptedHiddenTask[] => {
+        console.error('[HiddenAgentWakeRecovery] Interrupted hidden tasks unavailable at resume; scheduling chat continuations only:', error);
+        return [];
+      })
+      : [];
     const tasks = [
       ...additionalTasks.map(task => this.withResumeBarrier(task)),
       ...interrupted.map(task => this.toRecoveryTask(task)),
@@ -112,18 +130,36 @@ export class HiddenAgentWakeRecovery {
     };
   }
 
+  /** Cancels pending long-tail retries; later retries and resumes become no-ops. */
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.longTailTimers) clearTimeout(timer);
+    this.longTailTimers.clear();
+  }
+
   private scheduleLongTailRetry(task: InterruptedHiddenTask, retryRound: number): void {
+    if (this.disposed) return;
+    const longTailRound = (task.longTailRound ?? 0) + 1;
+    if (longTailRound > this.backoff.maxLongTailRounds) {
+      // Durable recovery paths (decision delivery, ownership change, next wake) take over from here.
+      console.warn(`[HiddenAgentWakeRecovery] Giving up wake resume after ${ this.backoff.maxLongTailRounds } long-tail rounds for job=${ task.job.jobId } task=${ task.taskIndex }`);
+      return;
+    }
     this.suspendRound = Math.max(this.suspendRound, retryRound);
     const delayMs = this.backoff.delayFor(6);
-    console.warn(`[HiddenAgentWakeRecovery] Resume deferred after bounded retries; scheduling round=${ retryRound } in ${ delayMs }ms for job=${ task.job.jobId } task=${ task.taskIndex }`);
+    console.warn(`[HiddenAgentWakeRecovery] Resume deferred after bounded retries; scheduling round=${ retryRound } (long-tail ${ longTailRound }/${ this.backoff.maxLongTailRounds }) in ${ delayMs }ms for job=${ task.job.jobId } task=${ task.taskIndex }`);
+    const next: InterruptedHiddenTask = { ...task, longTailRound };
     const timer = setTimeout(() => {
-      void Promise.resolve().then(() => this.waitUntilReady?.()).then(() => this.scheduler.runStage({
+      this.longTailTimers.delete(timer);
+      if (this.disposed) return;
+      void Promise.resolve().then(() => this.waitUntilReady?.()).then(() => this.disposed ? undefined : this.scheduler.runStage({
         name: 'resumes',
-        tasks: [this.toRecoveryTask(task, retryRound)],
+        tasks: [this.toRecoveryTask(next, retryRound)],
         concurrency: 3,
       })).catch(error => console.error('[HiddenAgentWakeRecovery] Long-tail resume retry could not be scheduled:', error));
-    }, this.backoff.delayFor(6));
+    }, delayMs);
     timer.unref?.();
+    this.longTailTimers.add(timer);
   }
 
   private resumeSerialized(task: InterruptedHiddenTask): Promise<void> {

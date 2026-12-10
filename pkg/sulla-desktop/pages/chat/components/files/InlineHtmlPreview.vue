@@ -85,6 +85,7 @@ import {
   InlineHtmlPreviewReadiness,
   type InlineFileActionReference,
 } from './inlineFilePreview';
+import { PreviewMountHysteresis } from './PreviewMountHysteresis';
 
 const props = defineProps<{
   fileId:         string;
@@ -113,7 +114,17 @@ const fullscreenOpen = ref(false);
 const intersectsViewport = ref(false);
 const documentVisible = ref(typeof document === 'undefined' || !document.hidden);
 const canRunGuest = computed(() => tabActive?.value !== false && documentVisible.value);
-const shouldMountPreview = computed(() => intersectsViewport.value && canRunGuest.value);
+const previewWanted = computed(() => intersectsViewport.value && canRunGuest.value);
+const previewMounted = ref(false);
+// Keep the guest alive briefly after it scrolls away or its tab hides, so a quick
+// scroll or tab switch does not reload it and lose its interactive state.
+const INLINE_PREVIEW_UNMOUNT_GRACE_MS = 30_000;
+const previewMount = new PreviewMountHysteresis(INLINE_PREVIEW_UNMOUNT_GRACE_MS, {
+  setTimeout:   (callback, delayMs) => window.setTimeout(callback, delayMs),
+  clearTimeout: handle => window.clearTimeout(handle as number),
+}, mounted => { previewMounted.value = mounted });
+watch(previewWanted, wanted => previewMount.update(wanted), { immediate: true });
+const shouldMountPreview = computed(() => previewMounted.value);
 const shouldMountFullscreen = computed(() => fullscreenOpen.value && canRunGuest.value);
 const previewGeneration = ref(0);
 const renderError = ref('');
@@ -155,6 +166,7 @@ onBeforeUnmount(() => {
   intersectionObserver?.disconnect();
   document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
   previewReadiness.dispose();
+  previewMount.dispose();
 });
 
 function onDocumentVisibilityChange(): void {
