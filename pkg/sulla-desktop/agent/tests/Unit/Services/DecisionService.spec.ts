@@ -40,6 +40,9 @@ describe('DecisionService', () => {
       markJobAnswerUnavailable: vi.fn(async(id: string) => {
         if (stored?.id === id && stored.answerDelivery === 'queued') stored = { ...stored, answerDelivery: 'unavailable' };
       }),
+      expireOpenDecisions: vi.fn(async() => [] as any[]),
+      answeredRoutedQuestionsWithoutDelivery: vi.fn(async() => [] as any[]),
+      recoverInterruptedAnswers: vi.fn(async() => [] as any[]),
       markJobAnswerDelivered: vi.fn(async(id: string) => {
         if (stored?.id !== id || stored.answerDelivery !== 'queued') return false;
         stored = { ...stored, answerDelivery: 'delivered' };
@@ -52,7 +55,8 @@ describe('DecisionService', () => {
       decisions: decisions as any,
       pendingDecisions: pendingDecisions as any,
       cardTargets: { resolve: vi.fn(async(record: any) => ({ threadId: record.conversationId, channel: record.channel })) } as any,
-      cardWriter: { deliver: vi.fn(async() => true) } as any,
+      cardWriter: { deliver: vi.fn(async() => true), backfill: vi.fn(async() => []), replay: vi.fn(async() => []) } as any,
+      escalation: { start: vi.fn(async() => undefined), reconcile: vi.fn(async() => undefined) } as any,
     });
     const { record, result } = await service.request({
       kind: 'question', title: 'Pick one?', conversationId: 'origin-chat', channel: 'chat',
@@ -67,6 +71,40 @@ describe('DecisionService', () => {
     // risk: availability — decision handling must not depend on the renderer; constructing it outside the renderer must not crash or load the bus.
     expect(() => new DecisionService()).not.toThrow();
     expect(busFactory).not.toHaveBeenCalled();
+  });
+
+  // Story: Approving or denying an asker-ended approval returns the plain expiry reason and records nothing
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-decide-expire-with-agent.md
+  // Catches: stale consent being persisted after the agent that requested it has ended
+  it('refuses approve and deny actions for asker-ended approvals without settlement', async() => {
+    const record = { id: 'ended-approval', conversationId: 'worker-thread', kind: 'approval', status: 'expired', expiredReason: 'asker_ended' } as any;
+    const settle = vi.fn();
+    const service = new DecisionService(undefined, {
+      decisions: { settle } as any,
+      pendingDecisions: { findById: vi.fn(async() => record) } as any,
+    });
+
+    for (const action of ['approved', 'denied'] as const) {
+      await expect(service.resolve({ id: record.id, conversationId: record.conversationId, action }, { kind: 'human' }))
+        .resolves.toEqual({ settled: false, reason: 'This request expired because the agent that asked it has ended.' });
+    }
+    expect(settle).not.toHaveBeenCalled();
+  });
+
+  // Story: Sweeping an asker-ended item updates subscribers and releases a live approval waiter as expired
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-decide-expire-with-agent.md
+  // Catches: Decide/chat cards staying stale or an in-process approval promise hanging after its asker ends
+  it('announces asker-ended sweep expiry and releases its waiter', async() => {
+    const h = await activeInboxAnswer();
+    const expired = { ...h.record, status: 'expired' as const, expiredReason: 'asker_ended' };
+    h.pendingDecisions.expireOpenDecisions.mockResolvedValueOnce([expired]);
+    const changed: any[] = [];
+    h.service.subscribe(next => changed.push(next));
+
+    await h.service.reconcileExpired();
+
+    await expect(h.result).resolves.toMatchObject({ status: 'expired', answers: [] });
+    expect(changed).toEqual([expired]);
   });
 
   it('commits an active inbox answer before resolving its waiter', async() => {
