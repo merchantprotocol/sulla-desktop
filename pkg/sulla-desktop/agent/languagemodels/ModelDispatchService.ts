@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { BaseLanguageModel } from './BaseLanguageModel';
-import type { ModelCandidate } from './modelRouter';
+import type { ModelCandidate, ModelRouteTarget } from './modelRouter';
 import type { AgentModelChoice } from './modelRoutingTypes';
 
 export interface RoutedModelService {
@@ -19,11 +19,11 @@ export interface RoutedModelService {
  */
 export class ModelDispatchService {
   constructor(
-    private readonly resolveCandidates: (target: 'agents'|'subconscious', choice: AgentModelChoice) => Promise<ModelCandidate[]>,
+    private readonly resolveCandidates: (target: ModelRouteTarget, choice: AgentModelChoice) => Promise<ModelCandidate[]>,
     private readonly createService: (provider: string, model: string, effort?: string) => Promise<BaseLanguageModel>,
   ) {}
 
-  candidates(target: 'agents'|'subconscious', choice: AgentModelChoice): Promise<ModelCandidate[]> {
+  candidates(target: ModelRouteTarget, choice: AgentModelChoice): Promise<ModelCandidate[]> {
     return this.resolveCandidates(target, choice);
   }
 
@@ -33,7 +33,7 @@ export class ModelDispatchService {
       : this.createService(candidate.provider, candidate.model);
   }
 
-  async resolve(target: 'agents'|'subconscious', choice: AgentModelChoice): Promise<RoutedModelService | null> {
+  async resolve(target: ModelRouteTarget, choice: AgentModelChoice): Promise<RoutedModelService | null> {
     const candidates = await this.candidates(target, choice);
     const selected = candidates[0];
     if (!selected) return null;

@@ -24,6 +24,8 @@ import {
 } from './laneLogic';
 import { LedgerDrafts } from './ledgerDraft';
 import { LedgerText } from './ledgerText';
+import { startDrag } from './routingDom';
+import RoutingIcon from './RoutingIcon.vue';
 import { CLASS_LABELS, modelSelectionLabel, orderedClassModels, providerKind, providerName } from './routingLogic';
 
 import { effectiveEffort, isAutoEntry, isBlocked, resolveRule } from '@pkg/agent/languagemodels/modelCatalogRules';
@@ -127,13 +129,25 @@ function setEffort(c: ModelClass, i: number, effort: string | undefined) {
   if (effort) next.effort = effort; else delete next.effort;
   draft.value[c].splice(i, 1, next);
 }
-function move(c: ModelClass, i: number, delta: number) {
-  const lane = draft.value[c];
-  // Move past providers that aren't connected, so the visible order changes with one click.
-  let j = i + delta;
-  while (j >= 0 && j < lane.length && !connected(lane[j].provider)) j += delta;
-  if (j < 0 || j >= lane.length) return;
-  const [item] = lane.splice(i, 1); lane.splice(j, 0, item);
+function move(c: ModelClass, i: number, delta: number, grip?: HTMLElement) {
+  const visible = lines(c);
+  const from = visible.findIndex(row => row.i === i);
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= visible.length) return;
+  reorderVisible(c, visible, from, to);
+  if (grip) void nextTick(() => grip.focus({ preventScroll: true }));
+}
+function reorderVisible(c: ModelClass, visible: ReturnType<typeof lines>, from: number, to: number) {
+  const ordered = visible.map(row => row.m);
+  const [item] = ordered.splice(from, 1);
+  ordered.splice(to, 0, item);
+  visible.forEach(({ i }, index) => { draft.value[c][i] = ordered[index] });
+}
+function dragRole(e: PointerEvent, c: ModelClass) {
+  const list = (e.currentTarget as HTMLElement).closest<HTMLElement>('.ld-role-rows');
+  if (!list) return;
+  const visible = lines(c);
+  startDrag(e, { list, selector: '.ld-line[data-key]', onDrop: (from, to) => reorderVisible(c, visible, from, to) });
 }
 function remove(c: ModelClass, i: number) { draft.value[c].splice(i, 1); open.value = '' }
 function add(c: ModelClass, p: string) { draft.value[c].push({ provider: p, model: firstUsableModel(view.value, p), chosen: true }) }
@@ -228,6 +242,7 @@ function sourceText(c: ModelClass, i: number): string {
           type="button"
           class="ld-ghost"
           :aria-expanded="open === `add:${c}`"
+          :aria-label="`Add provider to ${CLASS_LABELS[c]}`"
           @click="toggle(`add:${c}`)"
         >
           {{ open === `add:${c}` ? 'Hide' : 'Add provider' }}
@@ -270,90 +285,104 @@ function sourceText(c: ModelClass, i: number): string {
         <span /><span class="ld-empty-t">No connected providers. Agents use another role.</span>
       </p>
 
-      <template
-        v-for="({ m, i }, k) in lines(c)"
-        :key="`${c}-${m.provider}`"
-      >
-        <div
-          class="ld-grid ld-line"
-          :class="{ bad: problems(c, i).length, open: open === `line:${c}:${i}` }"
+      <div class="ld-role-rows" :aria-label="`${CLASS_LABELS[c]} provider order`">
+        <template
+          v-for="({ m, i }, k) in lines(c)"
+          :key="`${c}-${m.provider}`"
         >
-          <span class="ld-ord">{{ k + 1 }}</span>
-          <span class="ld-prov">
-            <b>{{ providerName(state, m.provider) }}</b>
-            <small :class="{ ac: sourceText(c, i) === 'Unsaved' }"><template v-if="sourceText(c, i) !== 'You chose'">{{ sourceText(c, i) }} · </template>{{ providerKind(state, m.provider) }}</small>
-          </span>
-          <span class="ld-model-wrap">
+          <div
+            class="ld-grid ld-line"
+            :data-key="m.provider"
+            :class="{ bad: problems(c, i).length, open: open === `line:${c}:${i}` }"
+          >
             <button
               type="button"
-              class="ld-model"
-              :class="{ bad: chipHealth(view, m) === 'unlisted' || chipHealth(view, m) === 'blocked', ed: edited(c, i, 'model') }"
-              aria-haspopup="listbox"
-              :aria-expanded="menu?.c === c && menu.i === i"
-              :aria-label="`${providerName(state, m.provider)} model for ${CLASS_LABELS[c]}: ${label(m.provider, m.model)} (${modelSelectionLabel(state, m.provider, m.model)})`"
-              :title="modelSelectionLabel(state, m.provider, m.model)"
-              @click="openMenu(c, i)"
+              class="ld-grip"
+              :aria-label="`Reorder ${providerName(state, m.provider)} in ${CLASS_LABELS[c]}, position ${k + 1}. Use Up or Down to move.`"
+              title="Drag to reorder"
+              @pointerdown="dragRole($event, c)"
+              @keydown.up.prevent="move(c, i, -1, $event.currentTarget as HTMLElement)"
+              @keydown.down.prevent="move(c, i, 1, $event.currentTarget as HTMLElement)"
             >
-              <span class="ld-lbl">{{ label(m.provider, m.model) }}</span>
-              <svg
-                class="ld-i"
-                viewBox="0 0 16 16"
-                aria-hidden="true"
-              ><path d="M4 6l4 4 4-4" /></svg>
+              <RoutingIcon name="grip" />
+              <span class="ld-ord" aria-hidden="true">{{ k + 1 }}</span>
             </button>
-            <RoleLedgerMenu
-              v-if="menu?.c === c && menu.i === i"
-              v-model:query="menu.q"
+            <span class="ld-prov">
+              <b>{{ providerName(state, m.provider) }}</b>
+              <small :class="{ ac: sourceText(c, i) === 'Unsaved' }"><template v-if="sourceText(c, i) !== 'You chose'">{{ sourceText(c, i) }} · </template>{{ providerKind(state, m.provider) }}</small>
+            </span>
+            <span class="ld-model-wrap">
+              <button
+                type="button"
+                class="ld-model"
+                :class="{ bad: chipHealth(view, m) === 'unlisted' || chipHealth(view, m) === 'blocked', ed: edited(c, i, 'model') }"
+                aria-haspopup="listbox"
+                :aria-expanded="menu?.c === c && menu.i === i"
+                :aria-label="`${providerName(state, m.provider)} model for ${CLASS_LABELS[c]}: ${label(m.provider, m.model)} (${modelSelectionLabel(state, m.provider, m.model)})`"
+                :title="modelSelectionLabel(state, m.provider, m.model)"
+                @click="openMenu(c, i)"
+              >
+                <span class="ld-lbl">{{ label(m.provider, m.model) }}</span>
+                <svg
+                  class="ld-i"
+                  viewBox="0 0 16 16"
+                  aria-hidden="true"
+                ><path d="M4 6l4 4 4-4" /></svg>
+              </button>
+              <RoleLedgerMenu
+                v-if="menu?.c === c && menu.i === i"
+                v-model:query="menu.q"
+                :state="state"
+                :view="view"
+                :never="never"
+                :m="m"
+                :models="menuModels"
+                @pick="id => { pick(c, i, id); closePop() }"
+              />
+            </span>
+            <RoleLedgerEffort
               :state="state"
               :view="view"
-              :never="never"
               :m="m"
-              :models="menuModels"
-              @pick="id => { pick(c, i, id); closePop() }"
+              :role="CLASS_LABELS[c]"
+              :edited="edited(c, i, 'effort')"
+              @set="effort => setEffort(c, i, effort)"
             />
-          </span>
-          <RoleLedgerEffort
-            :state="state"
-            :view="view"
-            :m="m"
-            :role="CLASS_LABELS[c]"
-            :edited="edited(c, i, 'effort')"
-            @set="effort => setEffort(c, i, effort)"
+            <button
+              type="button"
+              class="ld-ghost ld-more"
+              :aria-expanded="open === `line:${c}:${i}`"
+              :aria-label="`Rule, order and never-use for ${providerName(state, m.provider)} in ${CLASS_LABELS[c]}`"
+              @click="toggle(`line:${c}:${i}`)"
+            >
+              {{ open === `line:${c}:${i}` ? 'Close' : 'More' }}
+            </button>
+          </div>
+
+          <RoleLedgerProblems
+            v-if="problems(c, i).length"
+            :problems="problems(c, i)"
           />
-          <button
-            type="button"
-            class="ld-ghost ld-more"
-            :aria-expanded="open === `line:${c}:${i}`"
-            :aria-label="`Rule, order and never-use for ${providerName(state, m.provider)} in ${CLASS_LABELS[c]}`"
-            @click="toggle(`line:${c}:${i}`)"
-          >
-            {{ open === `line:${c}:${i}` ? 'Close' : 'More' }}
-          </button>
-        </div>
 
-        <RoleLedgerProblems
-          v-if="problems(c, i).length"
-          :problems="problems(c, i)"
-        />
-
-        <RoleLedgerDetail
-          v-if="open === `line:${c}:${i}`"
-          :state="state"
-          :m="m"
-          :role="c"
-          :index="i"
-          :shown="k"
-          :count="lines(c).length"
-          :rule-text="ruleText[`${c}:${i}`]"
-          :preview="rule => rulePreview(c, i, rule)"
-          @update:rule-text="text => { ruleText[`${c}:${i}`] = text }"
-          @pick="model => pick(c, i, model)"
-          @rule="rule => useRule(c, i, rule)"
-          @move="delta => move(c, i, delta)"
-          @never="addPair"
-          @remove="remove(c, i)"
-        />
-      </template>
+          <RoleLedgerDetail
+            v-if="open === `line:${c}:${i}`"
+            :state="state"
+            :m="m"
+            :role="c"
+            :index="i"
+            :shown="k"
+            :count="lines(c).length"
+            :rule-text="ruleText[`${c}:${i}`]"
+            :preview="rule => rulePreview(c, i, rule)"
+            @update:rule-text="text => { ruleText[`${c}:${i}`] = text }"
+            @pick="model => pick(c, i, model)"
+            @rule="rule => useRule(c, i, rule)"
+            @move="delta => move(c, i, delta)"
+            @never="addPair"
+            @remove="remove(c, i)"
+          />
+        </template>
+      </div>
     </template>
 
     <RoleLedgerNever

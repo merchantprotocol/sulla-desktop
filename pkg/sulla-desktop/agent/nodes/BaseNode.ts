@@ -691,7 +691,7 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
     return {
       agent: agentId ? name || agentId : undefined,
       // Transport names, route tiers and CLI aliases do not identify a concrete model.
-      model: concrete && !/^(auto|default|codex|claude-code|fast|balanced|powerful|opus|sonnet|haiku)$/i.test(concrete)
+      model: concrete && !/^(auto|default|codex|claude-code|antigravity|fast|balanced|powerful|opus|sonnet|haiku)$/i.test(concrete)
         ? concrete : undefined,
     };
   }

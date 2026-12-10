@@ -40,15 +40,18 @@ export function providerForModelId(model: string): string {
   if (/^claude-[a-z]+-\d/.test(id)) return 'claude-code';
   if (/^gpt-\d/.test(id)) return 'codex';
   if (/^grok-\d/.test(id)) return 'grok';
+  if (/^gemini-(?:4-|pro-orchestrator)/.test(id)) return 'antigravity';
   return '';
 }
+
+const EFFORT_PROVIDERS = ['codex', 'claude-code', 'antigravity'];
 
 export function effectiveModelChoice(input: { provider?: unknown; model?: unknown; effort?: unknown; metadata?: unknown; agentChoice?: AgentModelChoice | null }): AgentModelChoice {
   const model = String(input.model ?? '').trim();
   const provider = String(input.provider ?? '').trim() || providerForModelId(model);
   if (input.effort !== undefined) {
-    if (typeof input.effort !== 'string' || !/^[a-z]{2,10}$/.test(input.effort) || provider !== 'codex' || !model || SLOT_ALIASES.includes(model)) {
-      throw new Error('Per-job effort requires a specific Codex model and a valid effort level. Omit effort to keep the existing default.');
+    if (typeof input.effort !== 'string' || !/^[a-z]{2,10}$/.test(input.effort) || !EFFORT_PROVIDERS.includes(provider) || !model || SLOT_ALIASES.includes(model)) {
+      throw new Error('Per-job effort requires a specific Codex, Claude Code, or Antigravity model and a valid effort level. Omit effort to keep the existing default.');
     }
   }
   if (provider && model && !SLOT_ALIASES.includes(model)) return { mode: 'pin', provider, model, ...(input.effort !== undefined ? { effort: input.effort } : {}) };

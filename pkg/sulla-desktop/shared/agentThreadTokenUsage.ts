@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-export type AgentTokenUsageProvider = 'claude-code' | 'codex';
+export type AgentTokenUsageProvider = 'claude-code' | 'codex' | 'antigravity';
 export type AgentTokenUsageSessionMode = 'new' | 'resume' | 'reseed';
 
 /** Provider counters only; deliberately excludes prompts, output text and credentials. */
