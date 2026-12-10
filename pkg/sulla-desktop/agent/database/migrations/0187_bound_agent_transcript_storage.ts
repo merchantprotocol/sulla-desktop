@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 export const up = `
-  DROP TRIGGER IF EXISTS sulla_pause_transcript_storage ON public.agent_transcript_messages;
-  DROP FUNCTION IF EXISTS public.sulla_pause_transcript_storage();
+  DROP TRIGGER IF EXISTS sulla_pause_transcript_storage ON agent_transcript_messages;
+  DROP FUNCTION IF EXISTS sulla_pause_transcript_storage();
 
   WITH ranked AS (
     SELECT id, row_number() OVER (PARTITION BY thread_id, line_sha256 ORDER BY id) AS duplicate_rank
@@ -15,23 +15,27 @@ export const up = `
   WHERE messages.id = ranked.id AND ranked.duplicate_rank > 1;
 
   DO $$
-  DECLARE old_constraint_name TEXT;
+  DECLARE
+    transcript_messages_table REGCLASS := to_regclass('agent_transcript_messages');
+    old_constraint_name TEXT;
   BEGIN
-    FOR old_constraint_name IN
-      SELECT constraint_row.conname
-      FROM pg_constraint AS constraint_row
-      WHERE constraint_row.conrelid = 'public.agent_transcript_messages'::regclass
-        AND constraint_row.contype = 'u'
-        AND (
-          SELECT array_agg(attribute.attname::text ORDER BY attribute.attname::text)
-          FROM unnest(constraint_row.conkey) AS constraint_column(attnum)
-          JOIN pg_attribute AS attribute
-            ON attribute.attrelid = constraint_row.conrelid
-           AND attribute.attnum = constraint_column.attnum
-        ) = ARRAY['file_identity', 'source_offset', 'thread_id']
-    LOOP
-      EXECUTE format('ALTER TABLE public.agent_transcript_messages DROP CONSTRAINT %I', old_constraint_name);
-    END LOOP;
+    IF transcript_messages_table IS NOT NULL THEN
+      FOR old_constraint_name IN
+        SELECT constraint_row.conname
+        FROM pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = transcript_messages_table
+          AND constraint_row.contype = 'u'
+          AND (
+            SELECT array_agg(attribute.attname::text ORDER BY attribute.attname::text)
+            FROM unnest(constraint_row.conkey) AS constraint_column(attnum)
+            JOIN pg_attribute AS attribute
+              ON attribute.attrelid = constraint_row.conrelid
+             AND attribute.attnum = constraint_column.attnum
+          ) = ARRAY['file_identity', 'source_offset', 'thread_id']
+      LOOP
+        EXECUTE format('ALTER TABLE agent_transcript_messages DROP CONSTRAINT %I', old_constraint_name);
+      END LOOP;
+    END IF;
   END $$;
 
   ALTER TABLE agent_transcript_messages ALTER COLUMN raw_line DROP NOT NULL;
