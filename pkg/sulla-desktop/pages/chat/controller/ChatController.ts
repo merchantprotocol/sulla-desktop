@@ -1268,8 +1268,10 @@ export class ChatController {
 
   private preferDurableTerminalMessage(live: Message, durable: Message): boolean {
     if (live.kind === 'streaming' && durable.kind === 'sulla') return true;
+    // Only a durable success settles a live running card; a stored failure may be stale
+    // while the backend run is still live, and idle settling owns that case.
     return live.kind === 'tool' && live.status === 'running'
-      && durable.kind === 'tool' && durable.status !== 'running';
+      && durable.kind === 'tool' && durable.status === 'ok';
   }
 
   /**
