@@ -15,12 +15,26 @@ import { AgentJobCompletionAcknowledger, ParentInputAcknowledger } from './Paren
 import { ParentInputWaitRecorder } from './ParentInputWaitRecorder';
 
 export class ParentInputWaitRecorderProvider {
-  private sharedRecorder?: ParentInputWaitRecorder;
+  private sharedResources?: {
+    recorder: ParentInputWaitRecorder;
+    consumedInputs: ConsumedInputRegistry;
+  };
 
-  constructor(private readonly createRecorder: () => ParentInputWaitRecorder) {}
+  constructor(private readonly createResources: () => {
+    recorder: ParentInputWaitRecorder;
+    consumedInputs: ConsumedInputRegistry;
+  }) {}
 
   get(): ParentInputWaitRecorder {
-    return this.sharedRecorder ??= this.createRecorder();
+    return this.resources().recorder;
+  }
+
+  getConsumedInputRegistry(): ConsumedInputRegistry {
+    return this.resources().consumedInputs;
+  }
+
+  private resources(): { recorder: ParentInputWaitRecorder; consumedInputs: ConsumedInputRegistry } {
+    return this.sharedResources ??= this.createResources();
   }
 }
 
@@ -38,5 +52,8 @@ export const parentInputWaitRecorderProvider = new ParentInputWaitRecorderProvid
   });
   const acknowledger = new ParentInputAcknowledger(agentJobMessages, agentInbox, Logging.perf, completions);
 
-  return new ParentInputWaitRecorder(Logging.perf, Date.now, consumedInputs, acknowledgementRetrier, acknowledger);
+  return {
+    consumedInputs,
+    recorder: new ParentInputWaitRecorder(Logging.perf, Date.now, consumedInputs, acknowledgementRetrier, acknowledger),
+  };
 });
