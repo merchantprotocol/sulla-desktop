@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  * "Sulla" is a trademark. See TRADEMARK.md.
  */
-import { computed, ref, watch, type ComputedRef, type Ref, type WatchStopHandle } from 'vue';
+import { computed, ref, type ComputedRef } from 'vue';
 
 export type ChatDrawerTab = 'sulla' | 'results' | 'for-you' | 'files' | 'artifacts';
 export type ChatDrawerMode = 'docked' | 'overlay';
@@ -14,7 +14,7 @@ export const CHAT_DRAWER_MIN_WIDTH = 180;
 export const CHAT_DRAWER_MAX_WIDTH = 640;
 export const CHAT_DRAWER_MIN_CHAT_WIDTH = 520;
 
-/** Per-chat drawer state. The setting gates both visibility and every state transition. */
+/** Per-chat drawer state. Each thread's drawer opens and closes independently. */
 export class ChatDrawerState {
   readonly open = ref(false);
   readonly tab = ref<ChatDrawerTab>('sulla');
@@ -22,33 +22,26 @@ export class ChatDrawerState {
   readonly width = ref(CHAT_DRAWER_DEFAULT_WIDTH);
   readonly preferredWidth = ref(CHAT_DRAWER_DEFAULT_WIDTH);
   readonly visible: ComputedRef<boolean>;
-  private readonly stopSettingWatch: WatchStopHandle;
 
-  constructor(private readonly enabled: Readonly<Ref<boolean>>) {
-    this.visible = computed(() => this.enabled.value && this.open.value);
-    this.stopSettingWatch = watch(this.enabled, isEnabled => {
-      if (!isEnabled) this.close();
-    }, { flush: 'sync' });
+  constructor() {
+    this.visible = computed(() => this.open.value);
   }
 
   toggle(): void {
-    if (!this.enabled.value) return;
     if (this.open.value) this.close();
     else this.openAt('sulla');
   }
 
   openAt(tab: ChatDrawerTab): void {
-    if (!this.enabled.value) return;
     this.tab.value = tab;
     this.open.value = true;
   }
 
   selectTab(tab: ChatDrawerTab): void {
-    if (this.enabled.value) this.tab.value = tab;
+    this.tab.value = tab;
   }
 
   toggleFiles(): boolean {
-    if (!this.enabled.value) return false;
     if (this.open.value && this.tab.value === 'files') {
       this.close();
       return false;
@@ -81,9 +74,5 @@ export class ChatDrawerState {
     this.mode.value = 'docked';
     this.width.value = Math.min(maximum, Math.max(CHAT_DRAWER_MIN_WIDTH, this.preferredWidth.value));
     return true;
-  }
-
-  dispose(): void {
-    this.stopSettingWatch();
   }
 }

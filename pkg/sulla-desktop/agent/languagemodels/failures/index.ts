@@ -217,6 +217,15 @@ export class VaultUnreachable extends ProviderFailure {
   }
 }
 
+/** Use an explicit lock response to distinguish a locked vault from a failed broker request. */
+export function vaultBrokerFailure(providerId: string, cause: unknown): VaultLocked | VaultUnreachable {
+  const failure = cause as { code?: unknown; status?: unknown } | null | undefined;
+
+  return failure?.code === 'vault_locked' || failure?.status === 423
+    ? new VaultLocked(providerId, { cause })
+    : new VaultUnreachable(providerId, { cause });
+}
+
 /** The vault failure anywhere in an error's cause chain, if there is one. */
 export function findVaultFailure(error: unknown): VaultLocked | VaultUnreachable | undefined {
   let current: any = error;

@@ -36,7 +36,11 @@ vi.mock('@pkg/agent/database/PostgresClient', () => ({ postgresClient: {
   } })),
 } }));
 vi.mock('@pkg/agent/database/repositories/UseCaseRemovalRepository', () => ({ UseCaseRemovalRepository: class { async listRemoved() { return [] } } }));
-vi.mock('@pkg/agent/services/SkillDefinitionService', () => ({ hashSkillContent: vi.fn(), parseSkillMarkdown: vi.fn() }));
+vi.mock('@pkg/agent/services/SkillDefinitionService', () => ({
+  hashSkillContent: vi.fn(),
+  parseSkillMarkdown: vi.fn(),
+  splitSkillMarkdown: vi.fn(),
+}));
 vi.mock('@pkg/agent/memory/MemoryPackLoader', () => ({ installMemoryPackForSkill: vi.fn(), listPacks: async() => [], uninstallPack: vi.fn() }));
 vi.mock('@pkg/agent/database/registry/SkillsRegistry', () => ({ skillsRegistry: { invalidate: vi.fn() } }));
 

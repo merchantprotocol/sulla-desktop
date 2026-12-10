@@ -1954,6 +1954,15 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
         return false;
       }
     }, STREAM_THROTTLE_MS);
+    let requestCheckpoint = {
+      contentBuffer,
+      displayBuffer,
+      pendingDisplayBreak,
+      streamingWsSent,
+      streamingOpen,
+      segments: segments.checkpoint(),
+      extractorStream: controller.checkpointStream?.() ?? [],
+    };
     const flushOpenSegmentText = (): boolean => {
       streamThrottle.reset();
       if (isVoiceMode) return false;
@@ -2192,7 +2201,31 @@ export abstract class BaseNode<T extends BaseThreadState = BaseThreadState> {
       nodeRunContext?.turnTiming?.markPreModelEnd();
       reply = await provider.chatStream(messages, {
         onToken, onActivity, onMessageBoundary: () => segments.providerBoundary(),
+        onStreamReset: () => {
+          const replaceVisibleBubble = streamingOpen;
+          streamThrottle.reset();
+          contentBuffer = requestCheckpoint.contentBuffer;
+          displayBuffer = requestCheckpoint.displayBuffer;
+          pendingDisplayBreak = requestCheckpoint.pendingDisplayBreak;
+          streamingWsSent = requestCheckpoint.streamingWsSent;
+          streamingOpen = requestCheckpoint.streamingOpen;
+          segments.restore(requestCheckpoint.segments);
+          controller.restoreStream?.(requestCheckpoint.extractorStream);
+          if (!isVoiceMode && replaceVisibleBubble) {
+            sendStreamingUpdate(stripProtocolTagsStreaming(displayBuffer));
+            streamingWsSent = true;
+          }
+        },
         onModelRequestStart: () => {
+          requestCheckpoint = {
+            contentBuffer,
+            displayBuffer,
+            pendingDisplayBreak,
+            streamingWsSent,
+            streamingOpen,
+            segments: segments.checkpoint(),
+            extractorStream: controller.checkpointStream?.() ?? [],
+          };
           for (const steer of promptSteers) {
             if (steer.metadata?.steerPending === true) markSteerDelivered(steer);
           }

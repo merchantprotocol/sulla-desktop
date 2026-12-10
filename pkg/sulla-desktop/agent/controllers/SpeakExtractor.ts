@@ -33,6 +33,14 @@ const MIN_SENTENCE_LENGTH = 20;
 // next sentence held the first sound back by a whole sentence of generation.
 const MIN_FIRST_SENTENCE_LENGTH = 4;
 
+interface SpeakStreamCheckpoint {
+  contentBuffer: string;
+  insideSpeakTag: boolean;
+  sentenceBuffer: string;
+  blockSentences: number;
+  spokenSentences: string[];
+}
+
 const ABBREVIATIONS = new Set([
   'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st', 'vs', 'etc',
   'inc', 'ltd', 'corp', 'dept', 'univ', 'approx', 'est', 'govt',
@@ -188,6 +196,25 @@ export class SpeakExtractor implements Extractor {
     this.sentenceBuffer = '';
     this.blockSentences = 0;
     this.spokenSentences.length = 0;
+  }
+
+  checkpointStream(): SpeakStreamCheckpoint {
+    return {
+      contentBuffer: this.contentBuffer,
+      insideSpeakTag: this.insideSpeakTag,
+      sentenceBuffer: this.sentenceBuffer,
+      blockSentences: this.blockSentences,
+      spokenSentences: [...this.spokenSentences],
+    };
+  }
+
+  restoreStream(checkpoint: unknown): void {
+    const state = checkpoint as SpeakStreamCheckpoint;
+    this.contentBuffer = state.contentBuffer;
+    this.insideSpeakTag = state.insideSpeakTag;
+    this.sentenceBuffer = state.sentenceBuffer;
+    this.blockSentences = state.blockSentences;
+    this.spokenSentences.splice(0, this.spokenSentences.length, ...state.spokenSentences);
   }
 
   // ─── Post-completion extraction (non-voice mode fallback) ───

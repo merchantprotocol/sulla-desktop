@@ -51,7 +51,7 @@ export const metaToolManifests: ToolManifest[] = [
   },
   {
     name:        'exec',
-    description: 'Run a shell command in the caller\'s own execution environment; worker-agent exec stays in its own container by default. Set target:"vm" only when the task truly needs the Sulla runtime VM (for example, Jonathon asks for a VM task); unbound calls keep their existing guest-shell behavior. Use cataloged sulla commands as usual.',
+    description: 'Run a shell command in the caller\'s own execution environment; worker-agent exec stays in its own container by default. Set target:"vm" only when the task truly needs the Sulla runtime VM (for example, Jonathon asks for a VM task), never for code work such as clones, worktrees, dependency installs or builds; unbound calls keep their existing guest-shell behavior. Use cataloged sulla commands as usual.',
     category:    'meta',
     schemaDef:   {
       command: { type: 'string', optional: true, description: 'The exact shell command to run in the caller\'s environment' },

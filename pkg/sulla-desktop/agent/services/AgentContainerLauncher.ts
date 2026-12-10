@@ -31,11 +31,14 @@ import {
   GUEST_RUNTIME_ROOT,
   ensureGuestRuntimeDirectories,
   getGuestRuntimeIdentity,
+  runGuest,
   seedContentAddressedDirectoryIntoGuest,
   ContainerWorkspaceSeeder,
   type GuestRuntimeIdentity,
 } from './GuestRuntimeTransport';
 import { getIntegrationService } from './IntegrationService';
+import { AgentPersistenceKey, AgentWorkspaceGitStateRecorder, type AgentWorkspaceGitStateSummary, type AgentWorkspaceGitStateTarget } from './AgentWorkspaceGitStateRecorder';
+import { GuestAtomicFileWriter, GuestDockerContainerExec, GuestWorkspaceLaunchLease } from './AgentWorkspaceGitStateGuestPorts';
 import { RunActivity } from './RunActivity';
 import { runTools } from './RunToolTracker';
 import { getServiceLifecycleManager } from './ServiceLifecycleManager';
@@ -54,7 +57,7 @@ import { providerSessionStore } from '../languagemodels/providerSessionStore';
 import { ProviderBridgeLeasePool } from './ProviderBridgeLeasePool';
 import { waitForDiskFloor } from './AgentLaunchDiskFloor';
 import { claudeCredentialResolver } from '../languagemodels/credentials/ClaudeCredentialResolver';
-import { VaultLocked } from '../languagemodels/failures';
+import { vaultBrokerFailure } from '../languagemodels/failures';
 import { assertWorkerSubscription } from '../languagemodels/workerSubscriptionGuard';
 import { providerCliContainerSettings, type ProviderCliSnapshot } from '@pkg/shared/providerCliSelection';
 import { onSteer, steerText } from '../utils/steerChannel';
@@ -183,6 +186,7 @@ async function waitForToolsService(timeoutMs = TOOLS_READY_TIMEOUT_MS): Promise<
 async function waitForVaultUnlock(timeoutMs = VAULT_UNLOCK_TIMEOUT_MS, signal?: AbortSignal): Promise<boolean> {
   const lifecycle = getServiceLifecycleManager();
 
+  if (signal?.aborted) return false;
   if (lifecycle.isVaultUnlocked()) return true;
 
   return await new Promise<boolean>((resolve) => {
@@ -288,6 +292,8 @@ export interface AgentContainerCleanupReceipt {
   retainedGuestPaths:      string[];
   recoveryWorkspacePath?:  string;
   workspaceDecisionReason: string;
+  /** Unpushed/uncommitted work found in the checkout just before the container stopped. */
+  workspaceGitState?:      AgentWorkspaceGitStateSummary;
 }
 
 export interface AgentContainerLifecycle {
@@ -1417,6 +1423,27 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   let closePromise: Promise<AgentContainerCleanupReceipt> | undefined;
   let closeRemoval = { reason: 'lifecycle-abort', caller: 'createAgentContainerLifecycle.abort' };
   let providerFiles: ContainerProviderFileTransport | undefined;
+  // Set once the container runs; close records its checkout's git state before stopping it.
+  let gitStateTarget: AgentWorkspaceGitStateTarget | undefined;
+  const gitStateRecorder = new AgentWorkspaceGitStateRecorder(
+    new GuestDockerContainerExec((args, input, timeoutMs) => runGuest(args, input, timeoutMs)),
+    new GuestAtomicFileWriter((args, input, timeoutMs) => runGuest(args, input, timeoutMs), GUEST_CONVERSATIONS_ROOT),
+    { now: () => Date.now() },
+    { info: message => log.info(message), warn: message => log.warn(message) },
+  );
+  const recordWorkspaceGitState = async(): Promise<AgentWorkspaceGitStateSummary | undefined> => {
+    const target = gitStateTarget;
+    gitStateTarget = undefined;
+    if (!target) return undefined;
+    try {
+      return await gitStateRecorder.record(target);
+    } catch (error) {
+      log.warn(`[AgentContainer] ${ target.containerName } git state recording failed: ${ (error as Error)?.message ?? String(error) }`);
+      return undefined;
+    }
+  };
+  const withGitState = (receipt: AgentContainerCleanupReceipt, gitState: AgentWorkspaceGitStateSummary | undefined): AgentContainerCleanupReceipt =>
+    gitState ? { ...receipt, workspaceGitState: gitState } : receipt;
 
   try {
     const launchStartedAt = Date.now();
@@ -1444,13 +1471,16 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       const signal = run.state.metadata.options?.abort?.signal;
 
       if (run.provider === 'claude-code') {
-        // Right after setup the vault unlocks a moment after the window
-        // closes; keep that grace period, but never turn a still-locked vault
-        // into a feature-level unlock prompt (one-password rule).
-        if (!await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal) && !signal?.aborted) {
-          throw new VaultLocked('claude-code', { cause: 'Vault not ready after the startup grace period' });
+        // Give first-run unlock a grace period, then check the broker directly.
+        // The lifecycle can lag the vault or be waiting for an unavailable broker.
+        await waitForVaultUnlock(VAULT_UNLOCK_TIMEOUT_MS, signal);
+        signal?.throwIfAborted();
+        try {
+          return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal);
+        } catch (error) {
+          signal?.throwIfAborted();
+          throw vaultBrokerFailure('claude-code', error);
         }
-        return await configuredVaultBrokerProvider.getLocalVaultPrincipalId(signal).catch(error => { throw new VaultLocked('claude-code', { cause: error }) });
       }
 
       // Other providers retain the startup grace period until their resolvers
@@ -1510,11 +1540,17 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       scopes, capabilityJti, deriveCapabilitySigningKey(installationSecret), LEASE_MS,
       new GuestSessionLeaseFiles(`/dev/shm/sulla-agent-secrets/${ containerName }-${ capabilityJti }`, identity), version);
     toolSession = getMCPServerHost().registerSession(run.state, IDLE_MS + 5 * 60_000, toolBinding, version);
-    const stableKey = run.persistenceKey
-      ? crypto.createHash('sha256').update(run.persistenceKey).digest('hex').slice(0, 32)
-      : undefined;
+    const persistence = AgentPersistenceKey.from(run.persistenceKey);
+    const stableKey = persistence?.hash;
     const dirsTask = phase('dirs', async() => {
       if (!stableKey) return { workspace: AgentContainerWorkspacePolicy.WORKSPACE_ROOT, claudeHome: undefined, codexHome: undefined, persistentRoot: undefined };
+      // Touch first: `install -d` alone leaves the tree's mtimes old, so a racing prune sweep could delete it.
+      // Only delegated workspaces are ever swept, so chat launches skip this guest call.
+      if (persistence?.kind === 'delegated') {
+        await new GuestWorkspaceLaunchLease((args, input, timeoutMs) => runGuest(args, input, timeoutMs), GUEST_CONVERSATIONS_ROOT)
+          .touch(stableKey)
+          .catch(error => log.warn(`[AgentContainer] ${ containerName } workspace launch lease failed: ${ (error as Error)?.message ?? String(error) }`));
+      }
       const [persistentRoot, , claudeHome, codexHome] = await ensureGuestRuntimeDirectories(
         GUEST_CONVERSATIONS_ROOT,
         [stableKey, `${ stableKey }/home`, `${ stableKey }/home/claude`, `${ stableKey }/home/codex`],
@@ -1615,6 +1651,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           'com.sulla.capability-jti': capabilityJti,
           ...(version === '2' ? { 'com.sulla.capability-scopes': JSON.stringify(scopes) } : {}),
           'com.sulla.capability-exp': String(issuer.expiresAt),
+          ...(persistence?.labels() ?? {}),
         },
         stdinOpen: true,
         env: {
@@ -1648,6 +1685,16 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       if (retainedContainer) await workspaceRecovery.start(retainedContainer);
       else await runtime.start(containerId!);
       liveAgentContainerNames.add(containerName);
+      if (dirs.persistentRoot) {
+        gitStateTarget = {
+          containerName,
+          persistenceDir: dirs.persistentRoot,
+          workspaceRoot:  dirs.workspace,
+          jobId:          run.jobId ?? null,
+          taskIndex:      Number.isSafeInteger(run.taskIndex) ? run.taskIndex : null,
+          persistenceKind: persistence?.kind ?? null,
+        };
+      }
     }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
     const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
     await workspaceSeeder.startWithSeed(
@@ -1709,9 +1756,13 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
             authMode = credential.kind === 'api-key' ? 'api-key' : 'oauth';
           } else {
             // No Claude account: keep the existing Anthropic API-key fallback.
-            const anthropicAccount = await getIntegrationService().getActiveAccountId('anthropic').catch(() => '');
+            const anthropicAccount = await getIntegrationService().getActiveAccountId('anthropic', { strict: true }).catch(error => {
+              if ((error as Error).message === 'No local vault account is configured for anthropic') return '';
+              throw vaultBrokerFailure('claude-code', error);
+            });
             if (!anthropicAccount) {
-              throw new VaultLocked('claude-code', { cause: credential.kind === 'none' && credential.unavailable ? 'Claude credential authority unavailable' : 'No connected Claude or Anthropic account' });
+              if (credential.kind === 'none' && credential.unavailable) throw vaultBrokerFailure('claude-code', credential.cause);
+              throw new AgentLaunchError('Connect a Claude or Anthropic account in Settings to use Claude Code.', false);
             }
             integrationId = 'anthropic';
             accountId = anthropicAccount;
@@ -1854,9 +1905,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
           await bridge.value.close().catch(() => {});
         }
         providerBridgeRefs.clear();
-        return await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
+        // While the container still runs: never blocks or fails close.
+        const gitState = await recordWorkspaceGitState();
+        return withGitState(await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
           name: containerName, reason: closeRemoval.reason, caller: closeRemoval.caller,
-        });
+        }), gitState);
       });
       return closePromise;
     };
@@ -1891,10 +1944,10 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       bridge.value.revoke();
       await bridge.value.close().catch(() => {});
     }
-    const receipt = await (closePromise ??
-      cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
+    const receipt = await (closePromise ?? recordWorkspaceGitState().then(async gitState => withGitState(
+      await cleanupContainerResources(runtime, containerId, secretDir, providerFiles, {
         name: containerName, reason: 'lifecycle-startup-failed', caller: 'createAgentContainerLifecycle.catch',
-      })).catch(cleanupError => {
+      }), gitState))).catch(cleanupError => {
       throw new AggregateError([error, cleanupError], 'Agent container startup and cleanup both failed');
     });
     if (receipt.recoveryWorkspacePath && error instanceof Error) {

@@ -322,7 +322,10 @@ describe('worker account lookup through the real vault broker path', () => {
 
   it('keeps the default Claude resolver tolerant, including execution, while strict metadata reports the outage', async() => {
     f.behavior['claude-code'] = [vaultError(503, 'database_unavailable')];
-    const unavailable = { kind: 'none', accountId: null, source: 'vault-broker', unavailable: true };
+    const unavailable = {
+      kind: 'none', accountId: null, source: 'vault-broker', unavailable: true,
+      cause: expect.objectContaining({ code: 'database_unavailable', status: 503 }),
+    };
     expect(await claudeCredentialResolver.resolve()).toEqual(unavailable);
     expect(await claudeCredentialResolver.resolve({ execution: true })).toEqual(unavailable);
     expect(await getIntegrationService().getAccounts('claude-code')).toEqual([]);

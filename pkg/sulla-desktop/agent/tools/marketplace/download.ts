@@ -4,7 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import { ToolResponse } from '../base';
-import { FilesTool, writeUseCaseDraft } from '../files/common';
+import { FilesTool, writeMarketplaceUseCaseDraft } from '../files/common';
 import { draftResponse } from '../useCaseDraft';
 import { getMarketplaceClient } from './MarketplaceClient';
 import { KINDS_HELP, normalizeKind } from './types';
@@ -43,8 +43,13 @@ export class MarketplaceDownloadWorker extends FilesTool {
       const files = readBundleFiles(fetched.rootPath) as Record<string, string>;
       const type = kind === 'workflow' ? 'workflows' : `${ kind }s` as 'agents' | 'skills' | 'workflows' | 'functions' | 'recipes';
       try {
-        const written = await writeUseCaseDraft(this, input, type, fetched.listing.slug, files);
-        return { successBoolean: true, responseString: draftResponse(type, fetched.listing.slug, files, written).responseString };
+        const written = await writeMarketplaceUseCaseDraft(this, input, type, fetched.listing.slug, files);
+        const response = draftResponse(type, fetched.listing.slug, files, written);
+        const result = JSON.parse(response.responseString) as Record<string, unknown>;
+        result.replaced_files = written
+          .filter(file => file.previousVersionId)
+          .map(file => ({ path: file.path, previous_version_id: file.previousVersionId }));
+        return { ...response, responseString: JSON.stringify(result) };
       } finally {
         fetched.cleanup();
       }

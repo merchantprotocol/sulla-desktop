@@ -322,7 +322,7 @@ async function submit(): Promise<void> {
   });
   sending.value = true;
   if (props.submitAnswers) {
-    try { await props.submitAnswers(answers) } catch { /* The inbox displays the error and preserves the draft. */ } finally { sending.value = false }
+    try { await props.submitAnswers(answers) } catch { /* The parent shows the shared store’s action error; keep the draft. */ } finally { sending.value = false }
   } else controller.answerQuestion(props.msg.id, answers);
 }
 </script>

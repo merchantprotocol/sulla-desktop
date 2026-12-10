@@ -21,7 +21,7 @@
 <template>
   <div
     class="chat-root"
-    :class="{ 'history-open': historyOpen, 'chat-files-open': chatFilesOpen && !drawerState.visible.value, 'chat-drawer-open': drawerState.visible.value && drawerState.mode.value === 'docked' }"
+    :class="{ 'history-open': historyOpen, 'chat-drawer-open': drawerState.visible.value && drawerState.mode.value === 'docked' }"
   >
     <Canvas />
     <ChatActionToast :controller="actionToasts" />
@@ -66,7 +66,6 @@
               <div class="composer-backdrop" aria-hidden="true" />
               <ChatHeader
                 v-model:reporting-level="reportingLevel"
-                :drawer-enabled="drawerSetting"
                 :drawer-open="drawerState.visible.value"
                 @toggle-drawer="toggleDrawer"
               />
@@ -97,17 +96,6 @@
         </ChatArtifactPane>
       </main>
 
-      <!--
-        This chat's Files drawer (left rail → File Explorer): every unique file
-        mentioned in the chat. It docks to the right edge at 300px; .main (and the
-        artifact pane inside it) shrinks to make room, so neither is covered.
-      -->
-      <ChatFilesDrawer
-        v-if="!drawerSetting"
-        :open="chatFilesOpen"
-        @close="chatFiles.close()"
-        @open-files="openFiles"
-      />
       <SideDock
         v-if="drawerState.visible.value"
         :selected-tab="drawerState.tab.value"
@@ -123,7 +111,7 @@
           <ChatFilesDrawer
             :open="true"
             embedded
-            @close="selectDrawerTab('sulla')"
+            @close="closeDrawer"
             @open-files="openFiles"
           />
         </template>
@@ -211,7 +199,6 @@ import { TraceDisclosureController } from './components/transcript/traceDisclosu
 import { TRANSCRIPT_SCROLL_MEMORY_KEY, TranscriptScrollMemory } from './components/transcript/TranscriptScrollMemory';
 import { ChatFilesDrawerState, TOGGLE_CHAT_FILES_EVENT } from './services/ChatFilesDrawerState';
 import { ChatDrawerState, type ChatDrawerTab } from './services/ChatDrawerState';
-import { useChatDrawerSetting } from './composables/useChatDrawerSetting';
 import type { Artifact } from './models/Artifact';
 import type { ChatPaneShowEvent } from '@pkg/shared/chatPane';
 import type { Thread, ThreadState } from './models/Thread';
@@ -260,8 +247,7 @@ const props = defineProps<{
   supportLocalChat?: boolean;
 }>();
 
-const drawerSetting = useChatDrawerSetting();
-const drawerState = new ChatDrawerState(drawerSetting);
+const drawerState = new ChatDrawerState();
 const shellRef = ref<HTMLElement | null>(null);
 let drawerWidthObserver: ResizeObserver | null = null;
 let artifactOpenSequence = 0;
@@ -559,7 +545,6 @@ onBeforeUnmount(() => {
   adapter.dispose();
   controller.dispose();
   modelSelector.dispose();
-  drawerState.dispose();
   drawerWidthObserver?.disconnect();
 });
 
@@ -981,19 +966,10 @@ onBeforeUnmount(() => {
 
 // The left rail's File Explorer button toggles this chat's Files drawer. Only the
 // visible chat answers, and it tells the rail its state so the button shows pressed.
-const chatFiles = new ChatFilesDrawerState(window, () => props.isActive !== false);
-const chatFilesOpen = chatFiles.open;
-watch(drawerSetting, enabled => {
-  if (enabled) {
-    if (chatFiles.open.value) drawerState.openAt('files');
-    return;
-  }
-  drawerState.close();
-  chatFiles.close();
-}, { flush: 'sync' });
+const chatFiles = new ChatFilesDrawerState(window);
 
 function toggleDrawer(): void {
-  if (props.isActive === false || !drawerSetting.value) return;
+  if (props.isActive === false) return;
   drawerState.toggle();
   chatFiles.set(drawerState.visible.value && drawerState.tab.value === 'files');
 }
@@ -1027,10 +1003,6 @@ function openArtifactInPane(artifact: Artifact): void {
 
 function onToggleChatFiles():void {
   if (props.isActive === false) return;
-  if (!drawerSetting.value) {
-    chatFiles.toggleFromRail();
-    return;
-  }
   chatFiles.set(drawerState.toggleFiles());
 }
 
@@ -1187,15 +1159,8 @@ onBeforeUnmount(() => {
 }
 
 .chat-root.history-open   .main { left: 260px; }
-/* The Files drawer takes the right 300px; the chat and its artifact pane share what is left. */
-.chat-root.chat-files-open .main { right: 300px; }
-/* The opt-in drawer reserves its own width so it never covers the chat/artifact split. */
+/* The drawer reserves its own width so it never covers the chat/artifact split. */
 .chat-root.chat-drawer-open .main { right: var(--chat-drawer-width, 420px); }
-
-@media (max-width: 1000px) {
-  .shell :deep(.chat-files-drawer:not(.chat-files-drawer--embedded)) { display: none; }
-  .chat-root.chat-files-open .main { right: 0; }
-}
 
 /* The history rail floats over the left edge at a fixed width. */
 .shell :deep(.history) {

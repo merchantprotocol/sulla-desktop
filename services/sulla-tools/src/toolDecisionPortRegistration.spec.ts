@@ -5,6 +5,7 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { agentCompletionProvider } from '../../../pkg/sulla-desktop/agent/app/Providers/AgentCompletionServiceProvider';
 import { BaseTool } from '../../../pkg/sulla-desktop/agent/tools/base';
 import { DecisionService, decisionService } from '../../../pkg/sulla-desktop/agent/services/DecisionService';
 import { toolDecisionPort, ToolDecisionPortRegistry, UnavailableToolDecisionPort } from '../../../pkg/sulla-desktop/agent/tools/toolDecisionPort';
@@ -33,6 +34,12 @@ describe('Tools container tool approval port', () => {
     // risk: an unregistered singleton makes base.ts refuse every tool in the container.
     expect(toolDecisionPort.resolve()).toBe(decisionService);
     expect(toolDecisionPort.resolve()).toBeInstanceOf(DecisionService);
+  });
+
+  it('does not arm Desktop completion recovery sweeps when loaded by the Tools container', () => {
+    // risk: DecisionService imports DecisionHolderNotifier -> AgentCompletionInbox; an import-time sweep timer
+    // inside sulla-tools fires every 2m and fails loading Desktop's jobRegistry / AgentResultCard modules.
+    expect(agentCompletionProvider.recovery.isRunning()).toBe(false);
   });
 
   it('runs a tool with no approval policy through BaseTool.call without a refusal', async() => {

@@ -88,6 +88,22 @@ export class ApplicationServiceRegistrations implements LifecycleRegistrationPro
       },
     );
 
+    // Scheduled VM storage maintenance: log caps, image generations, git-cache
+    // repack, stale CLI/seed/docs dirs, Docker caches, then fstrim. Independent
+    // of the graph/wake path; settings changes reschedule without a restart.
+    lifecycle.registerOnce('vm-storage-retention', ['database-manager'],
+      async() => {
+        const { vmStorageRetentionService } = await import('@pkg/main/vmStorageRetention/VmStorageRetentionService');
+        await vmStorageRetentionService.start();
+        console.log('[Background] VM storage retention scheduled');
+      },
+      async() => {
+        const { vmStorageRetentionService } = await import('@pkg/main/vmStorageRetention/VmStorageRetentionService');
+        await vmStorageRetentionService.stop();
+        console.log('[Background] VM storage retention stopped');
+      },
+    );
+
     lifecycle.registerOnce('workflow-recovery', ['database-manager'],
       async() => {
         const { workflowRecoveryService } = await import('@pkg/agent/app/Providers/WorkflowRecoveryServiceProvider');
