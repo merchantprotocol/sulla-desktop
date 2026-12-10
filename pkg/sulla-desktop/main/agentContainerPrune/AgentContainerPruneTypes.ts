@@ -34,6 +34,10 @@ export interface AgentContainerInventoryItem {
   createdAtMs: number | null;
   startedAt: string | null;
   sizeRwBytes: number | null;
+  /** Absolute bind-mount sources; optional so legacy fixtures stay valid. */
+  mountSources?: string[];
+  /** Conversation workspace hash from com.sulla.persistence-hash, or a /conversations/<hash>/ mount. */
+  persistenceHash?: string | null;
 }
 
 export type AgentContainerJobState =
@@ -86,6 +90,8 @@ export interface AgentContainerPruneLastResult {
   activeContainerCount: number;
   simulatedUsagePercent?: number;
   message?: string;
+  /** Conversation-workspace sweep that ran inside the same single-flight pass. */
+  workspaces?: AgentWorkspaceSweepReceipt;
 }
 
 export interface AgentContainerPruneStatus {
@@ -94,4 +100,121 @@ export interface AgentContainerPruneStatus {
     thresholdPercent: number;
   };
   lastResult?: AgentContainerPruneLastResult;
+}
+
+/** Shared S1/S2 contract: <conversations>/<hash>/.workspace-git-state.json written at task close. */
+export interface AgentWorkspaceGitStateRepo {
+  path: string;
+  branch: string | null;
+  head: string | null;
+  dirtyFiles: number;
+  unpushedCommits: number;
+  upstream: string | null;
+}
+
+export interface AgentWorkspaceGitState {
+  version: 1;
+  checkedAt: number;
+  containerName: string;
+  jobId: string | null;
+  taskIndex: number | null;
+  repos: AgentWorkspaceGitStateRepo[];
+  error: string | null;
+}
+
+/** A git-state receipt read from the guest; gitState is null when missing or unreadable. */
+export interface AgentWorkspaceGitStateReading {
+  gitState: AgentWorkspaceGitState | null;
+  gitStateError?: string;
+}
+
+/** Cheap per-directory facts gathered by one guest listing. */
+export interface AgentWorkspaceDirectoryListing extends AgentWorkspaceGitStateReading {
+  hash: string;
+  /** Newest mtime of the directory and its direct children; the remover re-checks the full tree. */
+  newestShallowMtimeMs: number | null;
+  legacyRepoPresent: boolean;
+  /** Symlinked, non-directory or cross-device entry: never removed. */
+  unsafe: boolean;
+}
+
+/** Any guest container (agent or not) as evidence that a workspace hash is still referenced. */
+export interface AgentWorkspaceContainerReference {
+  id: string;
+  name: string;
+  labels: Record<string, string>;
+  mountSources: string[];
+  persistenceHash: string | null;
+}
+
+export interface AgentWorkspaceDelegatedTask {
+  jobId: string;
+  taskIndex: number;
+  jobStatus: string;
+  taskStatus: string;
+  finishedAtMs: number | null;
+  visibility: string | null;
+}
+
+/** Durable thread row used to map hidden delegated threads to their workspace hash. */
+export interface AgentWorkspaceTaskThreadRow extends AgentWorkspaceDelegatedTask {
+  threadId: string;
+}
+
+export type AgentWorkspaceOwner =
+  | { kind: 'delegated'; tasks: AgentWorkspaceDelegatedTask[] }
+  | { kind: 'delegated-missing-job'; jobId: string; taskIndex?: number }
+  | { kind: 'conversation' }
+  | { kind: 'unknown' }
+  | { kind: 'lookup-failed' };
+
+export interface AgentWorkspaceCandidate {
+  hash: string;
+  owner: AgentWorkspaceOwner;
+  referencedByContainer: boolean;
+  newestMtimeMs: number | null;
+  legacyRepoPresent: boolean;
+  unsafe: boolean;
+}
+
+export interface AgentWorkspaceRetentionDecision {
+  remove: boolean;
+  reason: string;
+  /** The guest refuses removal when anything in the tree changed after this instant. */
+  notModifiedAfterMs?: number;
+  jobId?: string;
+  taskIndex?: number;
+}
+
+export interface AgentWorkspaceRemovalRequest {
+  hash: string;
+  notModifiedAfterMs: number;
+}
+
+export interface AgentWorkspaceRemovalResult extends AgentWorkspaceGitStateReading {
+  hash: string;
+  removed: boolean;
+  skippedReason: string | null;
+  bytes: number;
+}
+
+export type AgentWorkspaceGitStateVerdict = 'clean' | 'unpushed' | 'unknown';
+
+export interface RemovedAgentWorkspace {
+  hash: string;
+  jobId?: string;
+  taskIndex?: number;
+  bytes: number;
+  gitState: AgentWorkspaceGitStateVerdict;
+}
+
+export interface AgentWorkspaceSweepReceipt {
+  status: 'completed' | 'failed';
+  dryRun: boolean;
+  removed: RemovedAgentWorkspace[];
+  planned: RemovedAgentWorkspace[];
+  skippedCounts: Record<string, number>;
+  totalBytes: number;
+  warnings: string[];
+  message?: string;
 }
