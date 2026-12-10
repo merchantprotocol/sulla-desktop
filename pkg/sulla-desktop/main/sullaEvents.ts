@@ -982,7 +982,10 @@ export function initSullaEvents(): void {
       },
       {
         id: 'device-presence:heartbeat',
-        run: async() => { const { DevicesCloudApi } = require('@pkg/main/devicesCloudApi'); await DevicesCloudApi.heartbeat(); },
+        run: () => {
+          const { DevicesCloudApi } = require('@pkg/main/devicesCloudApi');
+          void DevicesCloudApi.heartbeat().catch(err => console.warn('[Power] Device presence heartbeat failed:', err));
+        },
       },
     ];
     const resumeTasks = [{
@@ -1003,9 +1006,16 @@ export function initSullaEvents(): void {
 
     try {
       const { getBackendGraphWebSocketService } = require('@pkg/agent/services/BackendGraphWebSocketService');
-      void getBackendGraphWebSocketService().handleResume({ connectivityTasks, resumeTasks, workflowTask }).catch(err => {
-        console.warn('[Power] Staged recovery failed:', err);
-      });
+      const graph = getBackendGraphWebSocketService();
+      if (trigger === 'unlock-screen') {
+        void graph.runConnectivityRecovery(connectivityTasks).catch(err => {
+          console.warn('[Power] Screen-unlock connectivity recovery failed:', err);
+        });
+      } else {
+        void graph.handleResume({ connectivityTasks, resumeTasks, workflowTask }).catch(err => {
+          console.warn('[Power] Staged recovery failed:', err);
+        });
+      }
     } catch (err) {
       console.warn('[Power] Failed to start staged recovery:', err);
     }
@@ -1021,8 +1031,8 @@ export function initSullaEvents(): void {
     }
   };
 
-  // Unlock can restore a network path without a full system resume. Both
-  // signals enter the same keyed recovery pipeline and collapse while active.
+  // Unlock can restore a network path without a full system resume. It only
+  // resets connectivity; reinitializing the graph is reserved for suspend/wake.
   powerMonitor.on('unlock-screen', () => runStagedSystemRecovery('unlock-screen'));
   powerMonitor.on('resume', () => runStagedSystemRecovery('resume'));
 

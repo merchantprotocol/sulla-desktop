@@ -64,6 +64,8 @@ interface ActiveRecovery {
   promise: Promise<void>;
   currentStage?: RecoveryStageName;
   readonly stages: Map<RecoveryStageName, StageState>;
+  readonly parallelRuns: Set<Promise<void>>;
+  parallelConnectivity?: StageState;
   readonly resolve: () => void;
 }
 
@@ -107,20 +109,24 @@ export class RecoveryScheduler {
       const active = this.active;
       if (!active.currentStage) return active.promise.then(() => this.runStages(plans));
       const currentIndex = active.currentStage ? STAGE_ORDER.indexOf(active.currentStage) : -1;
-      let needsNextRun = false;
+      const nextRunPlans: RecoveryStagePlan[] = [];
       for (const plan of plans) {
         const planIndex = STAGE_ORDER.indexOf(plan.name);
+        if (plan.name === 'connectivity' && currentIndex > planIndex) {
+          this.runParallelConnectivityStage(active, plan);
+          continue;
+        }
         const state = active.stages.get(plan.name);
         if (!state || state.finished || planIndex < currentIndex) {
-          if (plan.tasks.length && (!state || state.finished || planIndex < currentIndex)) needsNextRun = true;
+          if (plan.tasks.length && (!state || state.finished || planIndex < currentIndex)) nextRunPlans.push(plan);
           continue;
         }
         state.planned = true;
         if (plan.concurrency !== undefined) state.concurrency = this.normalizeConcurrency(plan.concurrency);
         this.enqueue(state, plan.tasks);
       }
-      return needsNextRun
-        ? active.promise.then(() => this.runStages(plans))
+      return nextRunPlans.length
+        ? active.promise.then(() => this.runStages(nextRunPlans))
         : active.promise;
     }
 
@@ -137,7 +143,7 @@ export class RecoveryScheduler {
 
     let resolve!: () => void;
     const promise = new Promise<void>(done => { resolve = done; });
-    const active: ActiveRecovery = { promise, stages, resolve };
+    const active: ActiveRecovery = { promise, stages, parallelRuns: new Set(), resolve };
     this.active = active;
     void this.execute(active).then(resolve, () => resolve()).finally(() => {
       if (this.active === active) this.active = undefined;
@@ -150,8 +156,11 @@ export class RecoveryScheduler {
     const active = this.active;
     if (!active) return this.runStages([plan]);
     if (!active.currentStage) return active.promise.then(() => this.runStage(plan));
-    const state = active.stages.get(plan.name)!;
     const currentIndex = active.currentStage ? STAGE_ORDER.indexOf(active.currentStage) : -1;
+    if (plan.name === 'connectivity' && currentIndex > STAGE_ORDER.indexOf(plan.name)) {
+      return this.runParallelConnectivityStage(active, plan);
+    }
+    const state = active.stages.get(plan.name)!;
     if (!state.finished && STAGE_ORDER.indexOf(plan.name) >= currentIndex) {
       state.planned = true;
       if (plan.concurrency !== undefined) state.concurrency = this.normalizeConcurrency(plan.concurrency);
@@ -217,7 +226,35 @@ export class RecoveryScheduler {
       this.log(`[RecoveryScheduler] stage end name=${ name } queued=${ stage.enqueued } completed=${ stage.completed } exhausted=${ stage.exhausted }`);
       stage.resolve();
     }
+    while (active.parallelRuns.size > 0) await Promise.all([...active.parallelRuns]);
     active.currentStage = undefined;
+  }
+
+  /** Connectivity must restore live subscriptions promptly, even while resumes are draining. */
+  private runParallelConnectivityStage(active: ActiveRecovery, plan: RecoveryStagePlan): Promise<void> {
+    let stage = active.parallelConnectivity;
+    if (!stage || stage.finished) {
+      stage = this.createStage('connectivity', this.normalizeConcurrency(plan.concurrency ?? this.concurrency));
+      stage.planned = true;
+      active.parallelConnectivity = stage;
+      this.enqueue(stage, plan.tasks);
+      const current = this.drain(stage).then(() => {
+        stage!.finished = true;
+        stage!.resolve();
+      }, () => {
+        this.log(`[RecoveryScheduler] stage end name=connectivity outcome=failed`);
+        stage!.finished = true;
+        stage!.resolve();
+      });
+      active.parallelRuns.add(current);
+      void current.finally(() => active.parallelRuns.delete(current));
+      return stage.promise;
+    }
+
+    stage.planned = true;
+    if (plan.concurrency !== undefined) stage.concurrency = this.normalizeConcurrency(plan.concurrency);
+    this.enqueue(stage, plan.tasks);
+    return stage.promise;
   }
 
   private async drain(stage: StageState): Promise<void> {
@@ -236,7 +273,7 @@ export class RecoveryScheduler {
       }
 
       if (stage.queue.length === 0 && stage.running === 0 && stage.retryTimers.size === 0) return;
-      if (running.size > 0) await Promise.race(running);
+      if (running.size > 0) await Promise.race([...running, this.waitForChange(stage)]);
       else await this.waitForChange(stage);
     }
   }

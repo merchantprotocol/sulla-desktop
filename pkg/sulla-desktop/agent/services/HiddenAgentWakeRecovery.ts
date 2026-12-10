@@ -7,12 +7,12 @@ import { RecoveryScheduler, type RecoveryTask } from './RecoveryScheduler';
 
 export interface HiddenWorkerGraphStore { get(threadId: string): { metadata: any } | undefined }
 export interface ActiveAgentJobs { list(): Promise<AgentJob[]>; getJob(jobId: string): Promise<AgentJob | undefined> }
-export type HiddenWorkerResumeResult = 'accepted' | 'deferred' | 'stale';
+export type HiddenWorkerResumeResult = 'accepted' | 'deferred' | 'stale' | 'failed' | 'handed-off';
 export type HiddenWorkerResume = (job: AgentJob, taskIndex: number, generation: number, threadId: string) => void | HiddenWorkerResumeResult | Promise<void | HiddenWorkerResumeResult>;
 
 export interface PendingDecisionReader { hasPendingDecision(threadId: string): Promise<boolean> }
 
-interface InterruptedHiddenTask { job: AgentJob; taskIndex: number; generation: number; threadId: string }
+interface InterruptedHiddenTask { job: AgentJob; taskIndex: number; generation: number; threadId: string; recoveryRound: number }
 
 /** Exponential retry delays with a ceiling, so a long-deferred wake does not poll every second for hours. */
 export class WakeRetryBackoff {
@@ -45,7 +45,10 @@ export class HiddenAgentWakeRecovery {
   private readonly resumesByThread = new Map<string, { jobId: string; taskIndex: number; generation: number; promise: Promise<void> }>();
   private readonly awakeWaiters = new Set<() => void>();
   private awake = true;
+  private suspendRound = 0;
   private readonly scheduler: RecoveryScheduler;
+  private readonly backoff: WakeRetryBackoff;
+  private resumeBarrier: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly jobs: ActiveAgentJobs,
@@ -55,6 +58,7 @@ export class HiddenAgentWakeRecovery {
     backoff: WakeRetryBackoff = new WakeRetryBackoff(),
     scheduler?: RecoveryScheduler,
   ) {
+    this.backoff = backoff;
     this.scheduler = scheduler ?? new RecoveryScheduler({ initialDelayMs: backoff.delayFor(0), maxDelayMs: backoff.delayFor(6) });
   }
 
@@ -62,32 +66,58 @@ export class HiddenAgentWakeRecovery {
   suspend(): void {
     this.awake = false;
     const earlier = this.suspendedTasks;
-    const capture = this.captureInterruptedTasks();
+    const capture = this.captureInterruptedTasks(++this.suspendRound);
     this.suspendedTasks = earlier
       ? Promise.all([earlier.catch((): InterruptedHiddenTask[] => []), capture]).then(([first, second]) => this.merge(first, second))
       : capture;
   }
 
-  async resume(additionalTasks: RecoveryTask[] = []): Promise<void> {
+  async resume(additionalTasks: RecoveryTask[] = [], beforeDispatch: Promise<void> = Promise.resolve()): Promise<void> {
     const suspended = this.suspendedTasks;
     this.suspendedTasks = undefined;
     this.awake = true;
+    this.resumeBarrier = beforeDispatch;
     for (const wake of this.awakeWaiters) wake();
     this.awakeWaiters.clear();
     const interrupted = suspended ? await suspended : [];
     const tasks = [
-      ...additionalTasks,
+      ...additionalTasks.map(task => this.withResumeBarrier(task)),
       ...interrupted.map(task => this.toRecoveryTask(task)),
     ];
     await this.scheduler.runStage({ name: 'resumes', tasks, concurrency: 3 });
   }
 
-  private toRecoveryTask(task: InterruptedHiddenTask): RecoveryTask {
+  private toRecoveryTask(task: InterruptedHiddenTask, retryRound = task.recoveryRound): RecoveryTask {
     return {
-      id: `agent-job:${ task.job.jobId }:${ task.taskIndex }`,
+      id: `agent-job:${ task.job.jobId }:${ task.taskIndex }:g${ task.generation }${ retryRound ? `:r${ retryRound }` : '' }`,
       priority: task.job.createdAt ?? 0,
       run: () => this.resumeSerialized(task),
+      onExhausted: () => this.scheduleLongTailRetry(task, retryRound + 1),
     };
+  }
+
+  private withResumeBarrier(task: RecoveryTask): RecoveryTask {
+    return {
+      ...task,
+      run: async() => {
+        await this.resumeBarrier;
+        await task.run();
+      },
+    };
+  }
+
+  private scheduleLongTailRetry(task: InterruptedHiddenTask, retryRound: number): void {
+    this.suspendRound = Math.max(this.suspendRound, retryRound);
+    const delayMs = this.backoff.delayFor(6);
+    console.warn(`[HiddenAgentWakeRecovery] Resume deferred after bounded retries; scheduling round=${ retryRound } in ${ delayMs }ms for job=${ task.job.jobId } task=${ task.taskIndex }`);
+    const timer = setTimeout(() => {
+      void this.scheduler.runStage({
+        name: 'resumes',
+        tasks: [this.toRecoveryTask(task, retryRound)],
+        concurrency: 3,
+      }).catch(error => console.error('[HiddenAgentWakeRecovery] Long-tail resume retry could not be scheduled:', error));
+    }, this.backoff.delayFor(6));
+    timer.unref?.();
   }
 
   private resumeSerialized(task: InterruptedHiddenTask): Promise<void> {
@@ -103,6 +133,7 @@ export class HiddenAgentWakeRecovery {
 
   private async resumeUntilSettled(task: InterruptedHiddenTask): Promise<void> {
     await this.waitUntilAwake();
+    await this.resumeBarrier;
     if (!await this.isCurrentOwner(task)) return;
     if (await this.resumeTask(task.job, task.taskIndex, task.generation, task.threadId) !== 'deferred') return;
     // A pending decision has its own durable delivery path; retrying here would compete with it.
@@ -128,7 +159,7 @@ export class HiddenAgentWakeRecovery {
     await new Promise<void>(resolve => this.awakeWaiters.add(resolve));
   }
 
-  private async captureInterruptedTasks(): Promise<InterruptedHiddenTask[]> {
+  private async captureInterruptedTasks(recoveryRound: number): Promise<InterruptedHiddenTask[]> {
     const interrupted: InterruptedHiddenTask[] = [];
     for (const job of await this.jobs.list()) {
       if (job.status !== 'running' || job.visibility === 'tab') continue;
@@ -136,7 +167,7 @@ export class HiddenAgentWakeRecovery {
         const generation = task.generation ?? 1;
         if (task.status === 'running' && !task.returnedAt && task.threadId && (task.visibility ?? job.visibility) !== 'tab' &&
           this.runs.interrupt(job.jobId, taskIndex, task.threadId, generation)) {
-          interrupted.push({ job, taskIndex, generation, threadId: task.threadId });
+        interrupted.push({ job, taskIndex, generation, threadId: task.threadId, recoveryRound });
         }
       });
     }
