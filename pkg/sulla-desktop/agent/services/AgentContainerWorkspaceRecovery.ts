@@ -94,6 +94,16 @@ export class AgentContainerWorkspaceRecovery {
       .sort((left, right) => String(right.details?.Created ?? '').localeCompare(String(left.details?.Created ?? '')))[0];
   }
 
+  async findForResume(
+    identity: RetainedAgentContainerIdentity,
+    messages: Array<{ role?: string; content?: unknown }>,
+    missingWorkspaceNotice: string,
+  ): Promise<RetainedAgentContainer | undefined> {
+    const retained = await this.find(identity);
+    if (!retained) this.appendNoticeToPrompt(messages, missingWorkspaceNotice);
+    return retained;
+  }
+
   async start(container: RetainedAgentContainer): Promise<void> {
     await this.runtime.start(container.id);
   }

@@ -5,12 +5,15 @@
 
 import type { ContainerSpec } from '@pkg/runtime/containerRuntime';
 import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
+import { ensureGuestRuntimeDirectory, GUEST_RUNTIME_ROOT } from './GuestRuntimeTransport';
 
 /** Owns the storage boundary shared by both worker-container launch paths. */
 export class AgentContainerWorkspacePolicy {
   static readonly WORKSPACE_ROOT = '/workspace';
   static readonly GIT_CACHE_HOST_PATH = VM_GIT_CACHE_ROOT;
   static readonly GIT_CACHE_CONTAINER_PATH = CONTAINER_GIT_CACHE_ROOT;
+
+  constructor(private readonly ensureRuntimeDirectory: typeof ensureGuestRuntimeDirectory = ensureGuestRuntimeDirectory) {}
 
   runtimeEnvironment(): Record<string, string> {
     return {
@@ -46,6 +49,12 @@ export class AgentContainerWorkspacePolicy {
 
   gitCacheBind(): string {
     return `${ AgentContainerWorkspacePolicy.GIT_CACHE_HOST_PATH }:${ AgentContainerWorkspacePolicy.GIT_CACHE_CONTAINER_PATH }:ro`;
+  }
+
+  /** A bind mount's host source must exist before Docker creates the worker. */
+  async createAfterGitCacheReady<T>(create: () => Promise<T>): Promise<T> {
+    await this.ensureRuntimeDirectory(GUEST_RUNTIME_ROOT, 'git-cache');
+    return await create();
   }
 
   /** Applies the worker-only storage policy without changing service containers. */

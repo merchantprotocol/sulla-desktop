@@ -8,6 +8,24 @@ import { AgentContainerWorkspacePolicy } from '../../../services/AgentContainerW
 import { AgentContainerNameGenerator, AgentContainerWorkspaceRecovery } from '../../../services/AgentContainerWorkspaceRecovery';
 
 describe('agent container workspace policy', () => {
+  it('ensures the shared Git-cache directory before either launcher creates a worker', async() => {
+    // risk: docker create fails on a fresh VM because the read-only bind source does not exist yet
+    const events: string[] = [];
+    const ensureDirectory = vi.fn(async(parent: string, name: string) => {
+      events.push('ensure:' + parent + '/' + name);
+      return parent + '/' + name;
+    });
+    const policy = new AgentContainerWorkspacePolicy(ensureDirectory as any);
+
+    await policy.createAfterGitCacheReady(async() => {
+      events.push('docker-create');
+      return 'container-id';
+    });
+
+    expect(ensureDirectory).toHaveBeenCalledExactlyOnceWith('/mnt/data/sulla/runtime', 'git-cache');
+    expect(events).toEqual(['ensure:/mnt/data/sulla/runtime/git-cache', 'docker-create']);
+  });
+
   it.each(['chat-lifecycle', 'delegated-job-runner'] as const)('isolates %s specs in the container layer', kind => {
     // risk: a worker checkout or scratch write still consumes shared VM workspace storage
     const policy = new AgentContainerWorkspacePolicy();
@@ -84,5 +102,23 @@ describe('agent container generation and recovery', () => {
     expect(retained).toMatchObject({ id, name, capabilityJti: 'lease-id' });
     await recovery.start(retained!);
     expect(runtime.start).toHaveBeenCalledExactlyOnceWith(id);
+  });
+
+  it('starts fresh after pruning and tells the resumed task to use its GitHub branch', async() => {
+    // risk: a resumed task silently assumes a pruned writable layer still exists
+    const runtime = { list: vi.fn(async() => []), start: vi.fn(async() => {}) } as any;
+    const recovery = new AgentContainerWorkspaceRecovery(runtime);
+    const messages = [{ role: 'user', content: 'Continue the task.' }];
+    const notice = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
+    const identity = {
+      jobId: 'job', taskIndex: 0, threadId: 'thread', subject: 'subject', deviceId: 'device',
+      launchKind: 'delegated' as const, agentId: 'agent',
+    };
+
+    await expect(recovery.findForResume(identity, messages, notice)).resolves.toBeUndefined();
+
+    expect(runtime.list).toHaveBeenCalledOnce();
+    expect(runtime.start).not.toHaveBeenCalled();
+    expect(messages[0].content).toContain(notice);
   });
 });

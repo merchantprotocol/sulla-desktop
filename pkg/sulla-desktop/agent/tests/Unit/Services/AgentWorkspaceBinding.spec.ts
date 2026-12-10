@@ -108,8 +108,8 @@ describe('durable Git workspace initialization', () => {
     expect(readFileSync(path.join(workspace, 'marker'), 'utf8')).toBe('uncommitted progress');
   });
 
-  it('accepts an existing checkout source outside the legacy worktrees directory', async() => {
-    // risk: existing checked-out work becomes unusable when workspacePath is no longer under /mnt/worktrees
+  it('rejects a VM checkout source outside the legacy worktrees directory', async() => {
+    // risk: arbitrary VM paths such as conversation workspaces become authorized seeds
     const source = local('runtime/conversations/task/source');
     mkdirSync(source, { recursive: true });
     git(source, 'init', '-b', 'worker-branch');
@@ -118,8 +118,12 @@ describe('durable Git workspace initialization', () => {
     git(source, '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-m', 'fixture');
     git(source, 'remote', 'add', 'origin', sourceRemote);
 
-    await expect(seedGitWorktreeIntoStableGuest(`${ GUEST_CONVERSATIONS_ROOT }/task/source`, target)).resolves.toBe(target);
-    expect(readFileSync(local('runtime/conversations/task/workspace/marker'), 'utf8')).toBe('committed');
+    await expect(seedGitWorktreeIntoStableGuest(GUEST_CONVERSATIONS_ROOT + '/task/source', target))
+      .rejects.toThrow('under /mnt/worktrees');
+    await expect(seedGitWorktreeIntoStableGuest('/mnt/worktrees/../mnt/data/sulla/runtime/conversations/task/source', target))
+      .rejects.toThrow('under /mnt/worktrees');
+    expect(readFileSync(path.join(source, 'marker'), 'utf8')).toBe('committed');
+    expect(existsSync(local('runtime/conversations/task/workspace/.git'))).toBe(false);
   });
 
   it('seeds an in-root linked worktree from its registered external primary checkout only', async() => {

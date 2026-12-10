@@ -244,12 +244,6 @@ async function connectServiceNetwork(containerName: string): Promise<void> {
   }
 }
 
-async function ensureGuestGitCacheDirectory(): Promise<void> {
-  await guestExec([
-    'sh', '-c', 'set -eu; sudo install -d -m 0755 "$1"; [ -d "$1" ] && [ ! -L "$1" ]',
-    'sulla-agent-git-cache', AgentContainerWorkspacePolicy.GIT_CACHE_HOST_PATH,
-  ]);
-}
 const RENEW_MS = 5 * 60_000;
 const TRANSPORT_IMAGE_LABEL = 'com.sulla.agent.transport-version';
 const WORKSPACE_RECOVERY_NOTICE = 'The previous container-local checkout is unavailable. Continue from your GitHub branch; do not assume the old working tree is available.';
@@ -375,7 +369,7 @@ function guestExec(args: string[], input?: string, signal?: AbortSignal): Promis
   return new Promise((resolve, reject) => {
     const proc = childProcess.spawn(paths.sullaRuntime, ['exec', '--', ...args], {
       env:   { ...process.env },
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
       ...(signal ? { signal } : {}),
     });
     let stdout = '';
@@ -1400,9 +1394,9 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   const workspacePolicy = new AgentContainerWorkspacePolicy();
   const workspaceRecovery = new AgentContainerWorkspaceRecovery(runtime);
   const workspaceSeeder = new ContainerWorkspaceSeeder();
-  const workspaceSourceContainerId = currentAgentContainerRuntime()?.podId;
+  const workspaceSourceBinding = currentAgentContainerRuntime();
   const shouldRecoverExistingWorkspace = Boolean(run.recoverExistingWorkspace || run.persistenceKey);
-  let containerName = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
+  let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let capabilityJti = crypto.randomUUID();
   let retainedContainer: RetainedAgentContainer | undefined;
   let workspaceRecoveryNotice: string | undefined;
@@ -1489,7 +1483,11 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     };
     if (shouldRecoverExistingWorkspace) {
       try {
-        retainedContainer = await workspaceRecovery.find({ ...restartIdentity, launchKind: run.kind });
+        retainedContainer = await workspaceRecovery.findForResume(
+          { ...restartIdentity, launchKind: run.kind },
+          run.state.messages as Array<{ role?: string; content?: unknown }>,
+          WORKSPACE_RECOVERY_NOTICE,
+        );
       } catch (error) {
         throw new AgentLaunchError('The matching worker container is still running and cannot be resumed twice.', true,
           (error as Error)?.message ?? String(error));
@@ -1498,7 +1496,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         containerName = retainedContainer.name;
         capabilityJti = retainedContainer.capabilityJti;
         containerId = retainedContainer.id;
-      } else if (run.recoverExistingWorkspace) {
+      } else {
         workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
       }
     }
@@ -1562,18 +1560,19 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
     const hasStoredProviderSession = await new ProviderWorkspaceSessionDetector(providerSessionStore)
       .hasExistingSession(run.provider, conversationId, run.model ?? undefined);
     if (!retainedContainer && hasStoredProviderSession) workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
-    const providerWorkspaceLayout = await new AgentProviderWorkspaceLayoutPolicy(
-      new AgentProviderWorkspaceResolver(),
-      new GuestProviderWorkspaceMarkerStore(),
-      () => log.warn('[AgentContainer] Provider workspace layout marker unavailable; using the private legacy cwd'),
-    ).resolve({
-      agentId,
-      storageWorkspacePath: dirs.workspace,
-      metadataRoot: dirs.persistentRoot,
-      sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey(run.provider, run.model ?? undefined),
-      hasExistingSession: Boolean(shouldRecoverExistingWorkspace || hasStoredProviderSession),
-    });
-    const providerWorkspace = providerWorkspaceLayout.providerWorkspacePath;
+    const providerWorkspace = dirs.persistentRoot
+      ? (await new AgentProviderWorkspaceLayoutPolicy(
+        new AgentProviderWorkspaceResolver(),
+        new GuestProviderWorkspaceMarkerStore(),
+        () => log.warn('[AgentContainer] Provider workspace layout marker unavailable; using the private legacy cwd'),
+      ).resolve({
+        agentId,
+        storageWorkspacePath: dirs.workspace,
+        metadataRoot: dirs.persistentRoot,
+        sessionKey: AgentProviderWorkspaceLayoutPolicy.sessionKey(run.provider, run.model ?? undefined),
+        hasExistingSession: Boolean(shouldRecoverExistingWorkspace || hasStoredProviderSession),
+      })).providerWorkspacePath
+      : dirs.workspace;
     workspacePath = providerWorkspace;
     const binding = { ...toolBinding, workspacePath };
     for (const pin of cliSettings.pinned) {
@@ -1597,9 +1596,8 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       ...egress.binds,
       ...cliSettings.binds,
     ];
-    await ensureGuestGitCacheDirectory();
     if (!retainedContainer) {
-      containerId = await phase('create', () => createAgentContainer(runtime, workspacePolicy.apply({
+      containerId = await workspacePolicy.createAfterGitCacheReady(() => phase('create', () => createAgentContainer(runtime, workspacePolicy.apply({
         name:   containerName,
         image,
         labels: {
@@ -1640,28 +1638,23 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
         memoryLimit: MEMORY,
         cpuLimit:    CPUS,
         oomScoreAdj: AGENT_OOM_SCORE_ADJ,
-      })));
+      }))));
     }
     await Promise.all([
       phase('filesActor', () => registerSullaFilesActor(containerId!, agentId, run.jobId)),
       phase('network', () => connectServiceNetwork(containerName)),
     ]);
-    await phase('start', () => retryIdempotent(async() => {
+    const startWorker = () => phase('start', () => retryIdempotent(async() => {
       if (retainedContainer) await workspaceRecovery.start(retainedContainer);
       else await runtime.start(containerId!);
       liveAgentContainerNames.add(containerName);
     }, STARTUP_RETRY_DELAYS_MS, 'agent container start', message => log.warn(`[AgentContainer] ${ message }`)));
-    await workspaceSeeder.ensureDirectory(containerId!, providerWorkspace, identity);
-    if (run.workspacePath) {
-      try {
-        await workspaceSeeder.seed(run.workspacePath, containerId!, providerWorkspace, identity, workspaceSourceContainerId);
-      } catch (error) {
-        if ((run.recoverExistingWorkspace || hasStoredProviderSession) && (error as NodeJS.ErrnoException).code === 'ENOENT') {
-          workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
-          log.warn(`[AgentContainer] ${ containerName } resumed without its pruned checkout`);
-        } else throw error;
-      }
-    }
+    const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
+    await workspaceSeeder.startWithSeed(
+      containerId!, providerWorkspace, identity, startWorker,
+      workspaceSeedSource,
+      workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
+    );
     if (workspaceRecoveryNotice) {
       workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, workspaceRecoveryNotice);
     }
@@ -1918,8 +1911,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
   const workspacePolicy = new AgentContainerWorkspacePolicy();
   const workspaceRecovery = new AgentContainerWorkspaceRecovery(runtime);
   const workspaceSeeder = new ContainerWorkspaceSeeder();
-  const workspaceSourceContainerId = currentAgentContainerRuntime()?.podId;
-  let containerName = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
+  const workspaceSourceBinding = currentAgentContainerRuntime();
+  let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let session: ReturnType<ReturnType<typeof getMCPServerHost>['registerSession']> | undefined;
   let secretDir: string | undefined;
   let capabilityJti = crypto.randomUUID();
@@ -1940,16 +1933,17 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       : metadata.userId;
     if (!subject) throw new Error('Agent capability requires an authenticated user identity');
     if (run.recoverExistingWorkspace) {
-      retainedContainer = await workspaceRecovery.find({
+      retainedContainer = await workspaceRecovery.findForResume({
         jobId: run.jobId, taskIndex: run.taskIndex, threadId: metadata.threadId ?? '', subject, deviceId,
         launchKind: 'delegated', agentId: metadata.agentId ?? run.state.metadata.wsChannel, orgId: metadata.orgId,
-      });
+      }, run.state.messages as Array<{ role?: string; content?: unknown }>,
+      WORKSPACE_RECOVERY_NOTICE);
       if (retainedContainer) {
         containerName = retainedContainer.name;
         capabilityJti = retainedContainer.capabilityJti;
         containerId = retainedContainer.id;
       } else {
-        workspaceRecoveryNotice = 'The previous container-local checkout is gone because its container was pruned. Continue from your GitHub branch; do not assume the old working tree is available.';
+        workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
       }
     }
     const scopes = new AgentDefinitionToolPolicy().scopes(metadata);
@@ -1981,9 +1975,8 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       ...sullaFilesGuestBinds(),
       ...egress.binds,
     ];
-    await ensureGuestGitCacheDirectory();
     if (!retainedContainer) {
-      containerId = await runtime.create(workspacePolicy.apply({
+      containerId = await workspacePolicy.createAfterGitCacheReady(() => runtime.create(workspacePolicy.apply({
         name:   containerName,
         image,
         labels: {
@@ -2016,27 +2009,24 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
         memoryLimit: MEMORY,
         cpuLimit:    CPUS,
         oomScoreAdj: AGENT_OOM_SCORE_ADJ,
-      }));
+      })));
     }
-    await registerSullaFilesActor(containerId, metadata.agentId ?? run.state.metadata.wsChannel, run.jobId);
+    const startedContainerId = containerId!;
+    await registerSullaFilesActor(startedContainerId, metadata.agentId ?? run.state.metadata.wsChannel, run.jobId);
     await connectServiceNetwork(containerName);
     const binding = { ...toolBinding, workspacePath };
     unregisterRuntime = registerAgentContainerRuntime(binding, version === '2' ? issuer : undefined);
-    const startedContainerId = containerId;
-    if (retainedContainer) await workspaceRecovery.start(retainedContainer);
-    else await runtime.start(startedContainerId);
-    liveAgentContainerNames.add(containerName);
-    await workspaceSeeder.ensureDirectory(startedContainerId, workspacePath, identity);
-    if (run.workspacePath) {
-      try {
-        await workspaceSeeder.seed(run.workspacePath, startedContainerId, workspacePath, identity, workspaceSourceContainerId);
-      } catch (error) {
-        if (run.recoverExistingWorkspace && (error as NodeJS.ErrnoException).code === 'ENOENT') {
-          workspaceRecoveryNotice = WORKSPACE_RECOVERY_NOTICE;
-          log.warn(`[AgentContainer] ${ containerName } resumed without its pruned checkout`);
-        } else throw error;
-      }
-    }
+    const workspaceSeedSource = !retainedContainer && !run.recoverExistingWorkspace ? run.workspacePath : undefined;
+    await workspaceSeeder.startWithSeed(
+      startedContainerId, workspacePath, identity,
+      async() => {
+        if (retainedContainer) await workspaceRecovery.start(retainedContainer);
+        else await runtime.start(startedContainerId);
+        liveAgentContainerNames.add(containerName);
+      },
+      workspaceSeedSource,
+      workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
+    );
     if (workspaceRecoveryNotice) {
       workspaceRecovery.appendNoticeToPrompt(run.state.messages as Array<{ role?: string; content?: unknown }>, workspaceRecoveryNotice);
     }
@@ -2050,7 +2040,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
       ];
       const proc = childProcess.spawn(paths.sullaRuntime, args, {
         env:   { ...process.env },
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
       });
       let output = '';
       let providerBuffer = '';
