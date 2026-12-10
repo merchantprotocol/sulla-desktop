@@ -249,6 +249,7 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     const records = [
       ...statuses.map((status, taskIndex) => row(`task-${ status }`, {
         conversationId: threads[taskIndex], kind: taskIndex === 0 ? 'question' : 'approval',
+        ...(taskIndex === 0 ? { questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] } : {}),
         payload: { askerJobId: jobId, askerTaskIndex: String(taskIndex), ...(taskIndex === 0 ? { answerRoute: 'inbox' } : {}) },
       })),
       row('missing-explicit', { payload: { askerJobId: `${ prefix }-deleted`, askerTaskIndex: '0' } }),
@@ -257,10 +258,14 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       row('legacy-alive', { conversationId: threads[5] }),
       row('top-level-unmapped'),
       row('files-request', { payload: { askerJobId: jobId, askerTaskIndex: '0', filesPublishRequestId: 'request-1' } }),
-      row('files-batch', { payload: { askerJobId: jobId, askerTaskIndex: '0', publishBatch: { items: [] } } }),
+      row('files-batch', { payload: { askerJobId: jobId, askerTaskIndex: '0', publishBatch: {
+        authorityId: 'test-authority', items: [], results: {},
+      } } }),
       row('already-answered', { status: 'answered', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
       row('already-approved', { status: 'approved', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
       row('already-denied', { status: 'denied', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
+      row('ordinary-expired-question', { kind: 'question', status: 'expired', attention: 'active',
+        questions: [{ question: 'Still answerable?', options: [{ label: 'Yes' }] }], payload: { answerRoute: 'inbox' } }),
       row('outside-scope', { payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
       row('deadline', { expiresAt: now - 1 }),
     ];
@@ -292,6 +297,19 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       for (const status of ['answered', 'approved', 'denied']) {
         await expect(repository.findById(`${ prefix }-already-${ status }`)).resolves.toMatchObject({ status });
       }
+      // Story: An asker-ended question is history rather than active, cannot be reused, while ordinary expired inbox questions stay late-answerable
+      // Asked: 2026-12-10 · Source: Coding Manager follow-up for #3696
+      // Catches: stale asker-ended questions returning to the active list or being reused, or ordinary late-answerable questions being closed
+      const history = await repository.listForConversation(threads[0], { at: now + 1, id: 'zzzz' });
+      expect(history).toContainEqual(expect.objectContaining({
+        id: `${ prefix }-task-completed`, status: 'expired', expiredReason: 'asker_ended',
+      }));
+      expect(history.find(item => item.id === `${ prefix }-task-completed`)).not.toHaveProperty('attention');
+      await expect(repository.findOpenQuestion({ conversationId: threads[0], channel: 'sulla-desktop', title: 'task-completed',
+        questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }]})).resolves.toBeUndefined();
+      const ordinaryExpired = await repository.findById(`${ prefix }-ordinary-expired-question`);
+      expect(ordinaryExpired).toMatchObject({ status: 'expired', attention: 'active' });
+      expect(ordinaryExpired).not.toHaveProperty('expiredReason');
     } finally {
       await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [ids]);
       await database.query('DELETE FROM agent_jobs WHERE job_id=$1', [jobId]);
