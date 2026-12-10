@@ -139,7 +139,7 @@ it('cancels debounced saves and sequences delete after an in-flight save', async
   vi.useFakeTimers();
   const id = asThreadId('remove-sequenced');
   const pending = Promise.withResolvers<any>();
-  vi.mocked(ipcRenderer.invoke).mockImplementation((channel: string) => channel === 'chat-messages:save' ? pending.promise : Promise.resolve({ success: true }));
+  vi.mocked(ipcRenderer.invoke).mockImplementation(((channel: string) => channel === 'chat-messages:save' ? pending.promise : Promise.resolve({ success: true })) as any);
   const persister = new LocalStoragePersister();
   const message = { id: asMessageId('m1'), kind: 'user', createdAt: 1, text: 'draft' } as any;
   persister.saveDelta({ state: deltaState(id), cacheState: deltaState(id, [message]), messages: [message], removedMessageIds: [] }, vi.fn());
@@ -147,9 +147,8 @@ it('cancels debounced saves and sequences delete after an in-flight save', async
   persister.remove(id);
   expect(vi.mocked(ipcRenderer.invoke).mock.calls.some(([channel]) => channel === 'chat-messages:delete')).toBe(false);
   pending.resolve({ success: true });
-  await Promise.resolve(); await Promise.resolve();
-  expect(vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:delete')).toHaveLength(1);
   await vi.runAllTimersAsync();
+  expect(vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:delete')).toHaveLength(1);
   expect(vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:save')).toHaveLength(1);
   expect(localStorage.getItem(`chat:thread:${ id }`)).toBeNull();
   vi.useRealTimers();

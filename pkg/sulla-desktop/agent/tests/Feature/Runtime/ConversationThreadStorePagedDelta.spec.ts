@@ -66,18 +66,18 @@ dbDescribe('paged conversation history preserves Jonathon’s data', () => {
     expect(new Set(seen.map((row: any) => row.id))).toEqual(new Set([...messages.filter(row => row.id !== 'm-100-interim').map(row => row.id), 'm-100-final']));
   }, 60_000);
 
-  // Story: Jonathon’s chat message count stays exact when a row is repaired or moves between chats.
+  // Story: Jonathon’s chat message count stays exact when a payload-NULL row is repaired.
   // Asked: 2026-12-10 · Source: wake-load epic W1/F3 brief
-  // Catches: payload-NULL repairs or cross-conversation ON CONFLICT moves drifting either header count.
-  it('keeps header counts exact for payload-null repairs and cross-conversation rows', async() => {
+  // Catches: payload-NULL repairs missing the target count or thread-scoped message ids being treated as global moves.
+  it('counts payload-null repairs without moving thread-scoped message ids', async() => {
     const source = 'count-source'; const target = 'count-target';
     await saveThreadDeltaWith(db, source, { state: thread(source), messages: [message('moving', 1)], removedMessageIds: [] });
     await saveThreadDeltaWith(db, target, { state: thread(target), messages: [], removedMessageIds: [] });
     await pool.query(`INSERT INTO conversation_messages (id, conversation_id, role, kind, position, meta, payload, created_at, updated_at) VALUES ($1,$2,'user','user',0,'{}',NULL,now(),now())`, [`${ target }:repair`, target]);
     await saveThreadDeltaWith(db, target, { state: thread(target), messages: [message('repair', 2), message('moving', 3)], removedMessageIds: [] });
     const counts = await pool.query(`SELECT id, message_count FROM conversation_history WHERE id = ANY($1::text[]) ORDER BY id`, [[source, target]]);
-    expect(counts.rows).toEqual([{ id: source, message_count: 0 }, { id: target, message_count: 2 }]);
-    expect(await getMessageCountWith(db, source)).toBe(0);
+    expect(counts.rows).toEqual([{ id: source, message_count: 1 }, { id: target, message_count: 2 }]);
+    expect(await getMessageCountWith(db, source)).toBe(1);
     expect(await getMessageCountWith(db, target)).toBe(2);
   }, 60_000);
 
