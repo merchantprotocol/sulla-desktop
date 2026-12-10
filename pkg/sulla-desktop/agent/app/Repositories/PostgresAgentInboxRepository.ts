@@ -3,12 +3,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { PostgresConnection } from '@sulla/foundation/postgres';
+import Logging from '@pkg/utils/logging';
 import type { AgentInboxClaim, AgentInboxEntry, AgentInboxRepository, AgentInboxTarget, AgentMessageKind } from '../../services/AgentInbox';
+import { ConsumedInputRegistry } from '../../services/ConsumedInputRegistry';
+import { InputAcknowledgementDiagnostics } from '../../services/InputAcknowledgementDiagnostics';
+import { PostgresConsumedInputStore } from './PostgresConsumedInputStore';
 
 const LEASE_SECONDS = 120;
 
 export class PostgresAgentInboxRepository implements AgentInboxRepository {
-  constructor(private readonly connection: PostgresConnection) {}
+  readonly consumedInputRegistry: ConsumedInputRegistry;
+  constructor(
+    private readonly connection: PostgresConnection,
+    consumedInputRegistry?: ConsumedInputRegistry,
+    private readonly acknowledgementDiagnostics = new InputAcknowledgementDiagnostics(Logging.perf),
+  ) {
+    this.consumedInputRegistry = consumedInputRegistry ?? new ConsumedInputRegistry(new PostgresConsumedInputStore(connection));
+  }
   async enqueue(entry: AgentInboxEntry): Promise<boolean> {
     const rows = await this.connection.select<{ message_id: string }>(`INSERT INTO agent_inbox_messages
       (message_id,receiver_channel,receiver_thread_id,receiver_agent_id,sender,kind,body,ids,host_seq)
@@ -33,18 +44,45 @@ export class PostgresAgentInboxRepository implements AgentInboxRepository {
     return { owner, target, entries: rows.map(row => this.map(row, target)) };
   }
   async acknowledge(claim: AgentInboxClaim): Promise<void> {
-    await this.connection.run(`UPDATE agent_inbox_messages SET delivered_at=now(),lease_owner=NULL,lease_expires_at=NULL
-      WHERE message_id=ANY($1::text[]) AND lease_owner=$2 AND delivered_at IS NULL`, [claim.entries.map(e => e.envelope.ids.messageId) as unknown as string, claim.owner]);
+    const messageIds = claim.entries.map(entry => entry.envelope.ids.messageId);
+    this.consumedInputRegistry.recordConsumed(messageIds);
+    await this.consumedInputRegistry.persistConsumed(messageIds);
+    const rows = await this.connection.select<{ message_id: string }>(`UPDATE agent_inbox_messages SET delivered_at=now(),lease_owner=NULL,lease_expires_at=NULL
+      WHERE message_id=ANY($1::text[]) AND delivered_at IS NULL RETURNING message_id`, [messageIds as unknown as string]);
+    this.acknowledgementDiagnostics.reportUnmatched(messageIds, (rows ?? []).map(row => row.message_id), 'agent_inbox');
+    await this.consumedInputRegistry.recordAcknowledged(messageIds).catch(() => undefined);
   }
   async acknowledgeIds(target: AgentInboxTarget, messageIds: string[]): Promise<void> {
     if (!messageIds.length) return;
+    this.consumedInputRegistry.recordConsumed(messageIds);
+    await this.consumedInputRegistry.persistConsumed(messageIds);
     // A running graph may consume an inbox steer while its original flush is
     // still releasing a lease. Ack only the exact input IDs, independent of
     // that lease, so the consumed message cannot be replayed after the turn.
-    await this.connection.run(`UPDATE agent_inbox_messages SET delivered_at=now(),lease_owner=NULL,lease_expires_at=NULL
-      WHERE message_id=ANY($1::text[]) AND receiver_channel=$2
-        AND receiver_thread_id IS NOT DISTINCT FROM $3::text AND delivered_at IS NULL`,
-    [messageIds as unknown as string, target.channel, target.threadId ?? null]);
+    // IDs are globally stable and this path runs only after provider consumption.
+    // Matching only those IDs makes the ack durable even if a concurrent retarget
+    // or lease renewal raced the original receiver metadata.
+    void target;
+    const rows = await this.connection.select<{ message_id: string }>(`UPDATE agent_inbox_messages SET delivered_at=now(),lease_owner=NULL,lease_expires_at=NULL
+      WHERE message_id=ANY($1::text[]) AND delivered_at IS NULL RETURNING message_id`, [messageIds as unknown as string]);
+    this.acknowledgementDiagnostics.reportUnmatched(messageIds, (rows ?? []).map(row => row.message_id), 'agent_inbox');
+    await this.consumedInputRegistry.recordAcknowledged(messageIds).catch(() => undefined);
+  }
+  /** Fallback for a restored parent-input wait that no longer has its callback's receiver object. */
+  async acknowledgeInputIdsForThread(threadId: string, messageIds: string[]): Promise<void> {
+    const uniqueIds = [...new Set(messageIds.map(String).filter(Boolean))];
+    if (!uniqueIds.length) return;
+    this.consumedInputRegistry.recordConsumed(uniqueIds);
+    await this.consumedInputRegistry.persistConsumed(uniqueIds);
+    const rows = await this.connection.select<{ message_id: string }>(`UPDATE agent_inbox_messages
+      SET receiver_thread_id=COALESCE(receiver_thread_id,$2),delivered_at=now(),lease_owner=NULL,lease_expires_at=NULL
+      WHERE message_id=ANY($1::text[]) AND (receiver_thread_id=$2 OR receiver_thread_id IS NULL) AND delivered_at IS NULL
+      RETURNING message_id`, [uniqueIds as unknown as string, threadId]);
+    this.acknowledgementDiagnostics.reportUnmatched(uniqueIds, (rows ?? []).map(row => row.message_id), 'agent_inbox');
+    // Clear only IDs now known delivered for this receiver; wrong-thread/missing rows stay suppressed for replay repair.
+    const delivered = await this.connection.select<{ message_id: string }>(`SELECT message_id FROM agent_inbox_messages
+      WHERE message_id=ANY($1::text[]) AND receiver_thread_id=$2 AND delivered_at IS NOT NULL`, [uniqueIds as unknown as string, threadId]);
+    await this.consumedInputRegistry.recordAcknowledged((delivered ?? []).map(row => row.message_id)).catch(() => undefined);
   }
   async retargetClaimEntries(claim: AgentInboxClaim, entries: AgentInboxEntry[]): Promise<void> {
     for (const entry of entries) {
