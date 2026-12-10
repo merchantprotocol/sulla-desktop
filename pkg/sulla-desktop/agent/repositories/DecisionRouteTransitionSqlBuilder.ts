@@ -50,7 +50,7 @@ export class DecisionRouteTransitionSqlBuilder {
   private openPredicate(recordKind: DecisionRecord['kind']): string {
     return recordKind === 'approval'
       ? "status IN ('pending','deferred')"
-      : "COALESCE(record->>'attention','active') NOT IN ('answered','dismissed')";
+      : "COALESCE(record->>'attention','active') NOT IN ('answered','dismissed') AND COALESCE(record->>'expiredReason','') <> 'asker_ended'";
   }
 
   private transitionActorPredicate(): string {
