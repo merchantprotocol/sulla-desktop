@@ -112,6 +112,7 @@ describe('AgentWorkspaceOwnershipResolver', () => {
         finishedAtMs: NOW - 7 * DAY,
         visibility: 'tab',
       }]),
+      existingJobIds: vi.fn(async() => new Set()),
     }, hasher);
 
     const ownership = await resolver.resolve({
@@ -127,6 +128,37 @@ describe('AgentWorkspaceOwnershipResolver', () => {
     });
   });
 
+  // Story: A visible agent job keeps its conversation-keyed workspace even when no task thread hashes to that key
+  // Asked: 2026-12-10 · Source: Jonathon review R1 must-fix relayed by Coding Manager
+  // Catches: a tab launch race or conversation persistence key being classified as a missing delegated job and removed
+  it('keeps a workspace whose persisted job ID still exists without a matching task thread', async() => {
+    const hasher = new PersistenceKeyHasher();
+    const hash = hasher.hash('tab-conversation-key');
+    const resolver = new AgentWorkspaceOwnershipResolver({
+      taskThreads: vi.fn(async() => []),
+      existingJobIds: vi.fn(async jobIds => new Set(jobIds)),
+    }, hasher);
+
+    const ownership = await resolver.resolve({
+      hashes: [hash],
+      references: [],
+      gitStates: new Map([[hash, null]]),
+      delegatedEvidence: new Map([[hash, {
+        jobId: 'agent-job-tab-1',
+        taskIndex: 0,
+      }]]),
+    });
+
+    const resolved = ownership.get(hash);
+    expect(resolved).toEqual({
+      owner: { kind: 'unknown' },
+      referencedByContainer: false,
+    });
+    expect(new AgentWorkspaceRetentionPolicy(DAY).assess(
+      candidate({ owner: resolved!.owner }), NOW, 'timer',
+    )).toMatchObject({ remove: false, reason: 'owner-unknown' });
+  });
+
   // Story: Two containers for one job keep the shared workspace while either container still exists
   // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, break-it case
   // Catches: ownership resolution ignoring the remaining container after its sibling is pruned
@@ -134,7 +166,10 @@ describe('AgentWorkspaceOwnershipResolver', () => {
     const hasher = new PersistenceKeyHasher();
     const threadId = 'delegated-thread-1';
     const hash = hasher.hash(threadId);
-    const resolver = new AgentWorkspaceOwnershipResolver({ taskThreads: vi.fn(async() => []) }, hasher);
+    const resolver = new AgentWorkspaceOwnershipResolver({
+      taskThreads: vi.fn(async() => []),
+      existingJobIds: vi.fn(async() => new Set()),
+    }, hasher);
     const reference = (id: string) => ({
       id,
       name: `sulla-agent-job-1-${ id }`,
@@ -172,6 +207,7 @@ describe('AgentWorkspaceSweeper', () => {
       containerName: 'sulla-agent-job-1-0',
       jobId: 'job-1',
       taskIndex: 0,
+      persistenceKind: 'delegated' as const,
       repos: [{ path: '/workspace/repo', branch: 'feature', head: 'abc', dirtyFiles: 1, unpushedCommits: 2, upstream: 'origin/feature' }],
       error: null,
     };

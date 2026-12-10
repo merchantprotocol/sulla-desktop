@@ -23,6 +23,7 @@ const TARGET = {
   workspaceRoot: '/workspace',
   jobId: 'job-1',
   taskIndex: 0,
+  persistenceKind: 'delegated' as const,
 };
 
 function logger() {
@@ -63,6 +64,7 @@ describe('AgentWorkspaceGitStateRecorder', () => {
       containerName: TARGET.containerName,
       jobId: TARGET.jobId,
       taskIndex: TARGET.taskIndex,
+      persistenceKind: TARGET.persistenceKind,
       repos: [
         { path: '/workspace/repo', branch: 'feature/work', head: 'abc123', dirtyFiles: 2, unpushedCommits: 3, upstream: 'origin/feature/work' },
         { path: '/workspace/clean', branch: 'main', head: 'def456', dirtyFiles: 0, unpushedCommits: 0, upstream: 'origin/main' },
