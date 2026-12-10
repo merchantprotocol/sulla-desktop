@@ -417,6 +417,8 @@ export class LocalStoragePersister implements ThreadPersister {
 
   private async dispatchPendingSave(threadId: ThreadId, pending: PendingThreadSave): Promise<void> {
     const sentState = pending.state;
+    // sendPendingSave only dispatches when state is set; this guard narrows the type for the IPC contract.
+    if (!sentState) { pending.saving = false; pending.inFlight = undefined; return; }
     const sentMessages = new Map(pending.messages);
     const sentMessageVersions = new Map(pending.messageVersions);
     const sentRemovals = new Map(pending.removedMessageIds);
