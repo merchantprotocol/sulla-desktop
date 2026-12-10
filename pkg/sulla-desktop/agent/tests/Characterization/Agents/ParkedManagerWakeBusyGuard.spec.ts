@@ -89,7 +89,7 @@ dbDescribe('BackendGraphWebSocketService wakeParkedAgent busy guard (real Postgr
     (instance as any).hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery(
       { list: async() => [], getJob: async() => undefined },
       new HiddenAgentRunInterrupter({ get: () => undefined }),
-      async() => 'stale', { hasPendingDecision: async() => false }, undefined, (instance as any).recoveryScheduler,
+      async() => 'stale' as const, { hasPendingDecision: async() => false }, undefined, (instance as any).recoveryScheduler,
     );
     (instance as any).parentInputWaitRecorder = new ParentInputWaitRecorder();
     (instance as any).wsService = { send: () => undefined, connect: () => undefined, onMessage: () => undefined };
