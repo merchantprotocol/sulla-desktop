@@ -306,3 +306,4 @@ export function matchesKnownLegacyRoutingPrompt(row: AgentDefinition, home: stri
     [home, BUILTIN_HOME_TOKEN],
   ])) === expected;
 }
+// Control-only change: preserve BuiltinIdentityBinding baseline behavior.
