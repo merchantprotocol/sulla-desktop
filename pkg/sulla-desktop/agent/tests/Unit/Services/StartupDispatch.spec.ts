@@ -10,9 +10,19 @@ vi.mock('../../../services/AgentExecutionReadiness', async importActual => {
 });
 async function fixture() {
   const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+  const { RecoveryScheduler } = await import('../../../services/RecoveryScheduler');
+  const { HiddenAgentRunInterrupter, HiddenAgentWakeRecovery } = await import('../../../services/HiddenAgentWakeRecovery');
   const service = Object.create(BackendGraphWebSocketService.prototype);
   service.readinessWaits = new Map();
   service.dispatchedRuns = new Set();
+  service.recoveryAbort = new AbortController();
+  service.recoveryScheduler = new RecoveryScheduler();
+  service.workflowRecoveryScheduler = new RecoveryScheduler({ concurrency: 1 });
+  service.hiddenWorkerWakeRecovery = new HiddenAgentWakeRecovery(
+    { list: async() => [], getJob: async() => undefined },
+    new HiddenAgentRunInterrupter({ get: () => undefined }),
+    async() => 'stale', { hasPendingDecision: async() => false }, undefined, service.recoveryScheduler,
+  );
   service.activeAborts = new Map();
   service.deliveringDecisionThreads = new Set();
   service.retryDecisionAnswers = vi.fn(() => Promise.resolve());
@@ -35,7 +45,7 @@ describe('startup-only dispatch guard', () => {
     runtime.ready = true;
     await vi.advanceTimersByTimeAsync(10);
     await expect(request).resolves.toBe('accepted');
-    expect(service.executeReadyTurn.mock.calls[0]).toEqual(['desktop', 'sulla-desktop', 'work', 'thread', undefined, 'chosen-agent', 'keyboard', metadata, undefined, undefined, undefined]);
+    expect(service.executeReadyTurn.mock.calls[0].slice(0, 11)).toEqual(['desktop', 'sulla-desktop', 'work', 'thread', undefined, 'chosen-agent', 'keyboard', metadata, undefined, undefined, undefined]);
   });
   it('does not serialize running chat turns after readiness', async() => {
     const service = await fixture(); runtime.ready = true;

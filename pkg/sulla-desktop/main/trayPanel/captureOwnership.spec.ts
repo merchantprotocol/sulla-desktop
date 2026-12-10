@@ -31,7 +31,7 @@ vi.mock('electron', async() => {
     destroy() { this.destroyed = true; this.emit('closed') }
   }
 
-  return {
+  const electron = {
     BrowserWindow: Window,
     app: { getAppPath: () => '/app', getPath: () => path.join(ports.directory, 'missing-downloads') },
     clipboard: { writeText: ports.clipboard },
@@ -42,6 +42,7 @@ vi.mock('electron', async() => {
     screen: { getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 800 } }) },
     shell: {},
   };
+  return { ...electron, default: electron };
 });
 
 vi.mock('@pkg/main/sullaFilesCapture', async importOriginal => {
