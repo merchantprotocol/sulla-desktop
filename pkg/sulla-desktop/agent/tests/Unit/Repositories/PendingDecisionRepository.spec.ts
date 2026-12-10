@@ -259,7 +259,7 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       row('top-level-unmapped'),
       row('files-request', { payload: { askerJobId: jobId, askerTaskIndex: '0', filesPublishRequestId: 'request-1' } }),
       row('files-batch', { payload: { askerJobId: jobId, askerTaskIndex: '0', publishBatch: {
-        authorityId: 'test-authority', items: [], results: [],
+        authorityId: 'test-authority', items: [], results: {},
       } } }),
       row('already-answered', { status: 'answered', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
       row('already-approved', { status: 'approved', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
