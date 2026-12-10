@@ -99,6 +99,8 @@
         <TypingBubble
           v-if="typingIndicator.shouldRender"
           :state="typingIndicator"
+          :can-stop="controller.isRunning.value"
+          @stop="controller.stop()"
           @retry="resend"
         />
       </div>
