@@ -222,6 +222,100 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
     }
   });
 
+  // Story: An agent's open Decide items expire when its exact asking task has ended so stale requests cannot be answered
+  // Asked: 2026-12-10 · Source: DECIDE-EXPIRE-WITH-AGENT-BRIEF.md
+  // Catches: ended, missing, or wrong task attribution leaving stale requests open or expiring a sibling task's live request
+  // Story: Files publish approvals remain open after their asking agent ends so only their seven-day deadline governs publication consent
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-decide-expire-with-agent.md
+  // Catches: an ended agent prematurely cancelling a Files publish approval
+  // Story: Settled Decide items and existing scoped/deadline expiry keep their prior behavior
+  // Asked: 2026-12-10 · Source: ACCEPTANCE-decide-expire-with-agent.md
+  // Catches: the asker-ended sweep rewriting settled rows or escaping the requested read scope
+  it('expires only open items owned by ended exact askers while preserving live, top-level, Files, and settled items', async() => {
+    const prefix = `asker-expiry-${ randomUUID() }`;
+    const jobId = `${ prefix }-job`;
+    const threads = Array.from({ length: 8 }, (_, index) => `${ prefix }-thread-${ index }`);
+    const statuses = ['completed', 'stopped', 'error', 'blocked', 'lost', 'running', 'parked', 'queued'];
+    const now = Date.now();
+    const ids: string[] = [];
+    const row = (name: string, patch: Partial<DecisionRecord> = {}): DecisionRecord => {
+      const record = {
+        id: `${ prefix }-${ name }`, conversationId: `${ prefix }-top-level`, channel: 'sulla-desktop', kind: 'approval',
+        status: 'pending', title: name, createdAt: now, expiresAt: now + 60_000, ...patch,
+      } as DecisionRecord;
+      ids.push(record.id);
+      return record;
+    };
+    const records = [
+      ...statuses.map((status, taskIndex) => row(`task-${ status }`, {
+        conversationId: threads[taskIndex], kind: taskIndex === 0 ? 'question' : 'approval',
+        ...(taskIndex === 0 ? { questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }] } : {}),
+        payload: { askerJobId: jobId, askerTaskIndex: String(taskIndex), ...(taskIndex === 0 ? { answerRoute: 'inbox' } : {}) },
+      })),
+      row('missing-explicit', { payload: { askerJobId: `${ prefix }-deleted`, askerTaskIndex: '0' } }),
+      row('requested-by-ended', { requestedBy: { agentId: 'worker', jobId, taskIndex: 1 } }),
+      row('legacy-ended', { conversationId: threads[2] }),
+      row('legacy-alive', { conversationId: threads[5] }),
+      row('top-level-unmapped'),
+      row('files-request', { payload: { askerJobId: jobId, askerTaskIndex: '0', filesPublishRequestId: 'request-1' } }),
+      row('files-batch', { payload: { askerJobId: jobId, askerTaskIndex: '0', publishBatch: {
+        authorityId: 'test-authority', items: [], results: {},
+      } } }),
+      row('already-answered', { status: 'answered', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
+      row('already-approved', { status: 'approved', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
+      row('already-denied', { status: 'denied', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
+      row('ordinary-expired-question', { kind: 'question', status: 'expired', attention: 'active',
+        questions: [{ question: 'Still answerable?', options: [{ label: 'Yes' }] }], payload: { answerRoute: 'inbox' } }),
+      row('outside-scope', { payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
+      row('deadline', { expiresAt: now - 1 }),
+    ];
+    try {
+      await jobs.insertJob({
+        jobId, status: 'running', createdAt: now, finishedAt: null, taskCount: statuses.length,
+        results: [], visibility: 'hidden', parentChannel: 'sulla-desktop', parentThreadId: `${ prefix }-parent`,
+        tasks: statuses.map((status, index) => ({ agentId: 'worker', label: status, prompt: 'work', status, threadId: threads[index], spawnMode: 'async' })),
+      } as any);
+      for (const record of records) await database.query(
+        'INSERT INTO human_decisions(id,session_id,status,record) VALUES($1,$2,$3,$4::jsonb)',
+        [record.id, 'current-session', record.status, JSON.stringify(record)],
+      );
+
+      const inScope = records.filter(record => record.id !== `${ prefix }-outside-scope`).map(record => record.id);
+      const expired = await repository.expireOpenDecisions('current-session', now, { ids: inScope });
+      const expiredIds = expired.map(record => record.id).sort();
+      const expected = [
+        ...statuses.slice(0, 5).map(status => `${ prefix }-task-${ status }`),
+        `${ prefix }-missing-explicit`, `${ prefix }-requested-by-ended`, `${ prefix }-legacy-ended`, `${ prefix }-deadline`,
+      ].sort();
+      expect(expiredIds).toEqual(expected);
+      expect(expired.filter(record => record.id !== `${ prefix }-deadline`))
+        .toEqual(expect.arrayContaining(expected.filter(id => id !== `${ prefix }-deadline`).map(id => expect.objectContaining({ id, status: 'expired', expiredReason: 'asker_ended' }))));
+
+      for (const name of ['task-running', 'task-parked', 'task-queued', 'legacy-alive', 'top-level-unmapped', 'files-request', 'files-batch', 'outside-scope']) {
+        await expect(repository.findById(`${ prefix }-${ name }`)).resolves.toMatchObject({ status: 'pending' });
+      }
+      for (const status of ['answered', 'approved', 'denied']) {
+        await expect(repository.findById(`${ prefix }-already-${ status }`)).resolves.toMatchObject({ status });
+      }
+      // Story: An asker-ended question is history rather than active, cannot be reused, while ordinary expired inbox questions stay late-answerable
+      // Asked: 2026-12-10 · Source: Coding Manager follow-up for #3696
+      // Catches: stale asker-ended questions returning to the active list or being reused, or ordinary late-answerable questions being closed
+      const history = await repository.listForConversation(threads[0], { at: now + 1, id: 'zzzz' });
+      expect(history).toContainEqual(expect.objectContaining({
+        id: `${ prefix }-task-completed`, status: 'expired', expiredReason: 'asker_ended',
+      }));
+      expect(history.find(item => item.id === `${ prefix }-task-completed`)).not.toHaveProperty('attention');
+      await expect(repository.findOpenQuestion({ conversationId: threads[0], channel: 'sulla-desktop', title: 'task-completed',
+        questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }]})).resolves.toBeUndefined();
+      const ordinaryExpired = await repository.findById(`${ prefix }-ordinary-expired-question`);
+      expect(ordinaryExpired).toMatchObject({ status: 'expired', attention: 'active' });
+      expect(ordinaryExpired).not.toHaveProperty('expiredReason');
+    } finally {
+      await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [ids]);
+      await database.query('DELETE FROM agent_jobs WHERE job_id=$1', [jobId]);
+    }
+  });
+
   it('resolves live and finished tasks, picks the newest duplicate thread, and returns null when missing', async() => {
     // risk: routing correctness — decision delivery must target the exact task row, including finished tasks, and never an older reused thread.
     const prefix = `indexed-decision-thread-${ randomUUID() }`;

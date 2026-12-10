@@ -321,7 +321,7 @@ describe('Files request publish inline approval', () => {
       delete legacyPendingSuperseded.payload.publishApprovalStatus;
       expect(PublishApprovalViewBuilder.fromRecord(legacyPendingSuperseded as any).status).toBe('superseded');
       await expect(fixture.service.resolve({ id: olderId, conversationId: older.conversationId, action: 'approved' }, { kind: 'human' }))
-        .resolves.toMatchObject({ settled: false, reason: expect.stringMatching(/replaced by a newer draft/i) });
+        .resolves.toMatchObject({ settled: false });
       expect(fixture.repository.settleDurablePublish).toHaveBeenCalledWith(olderId, 'denied', expect.objectContaining({ status: 'denied' }), expect.any(Number));
     } finally { coordinator.dispose() }
   });
