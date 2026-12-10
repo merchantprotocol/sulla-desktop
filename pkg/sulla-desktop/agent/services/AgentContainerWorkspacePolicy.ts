@@ -4,6 +4,7 @@
 // "Sulla" is a trademark. See TRADEMARK.md.
 
 import type { ContainerSpec } from '@pkg/runtime/containerRuntime';
+import { AgentContainerCacheTmpfsPolicy } from './AgentContainerCacheTmpfsPolicy';
 import { CONTAINER_GIT_CACHE_ROOT, VM_GIT_CACHE_ROOT } from './gitCache/GitCachePaths';
 import { ensureGuestRuntimeDirectory, GUEST_RUNTIME_ROOT } from './GuestRuntimeTransport';
 
@@ -13,7 +14,10 @@ export class AgentContainerWorkspacePolicy {
   static readonly GIT_CACHE_HOST_PATH = VM_GIT_CACHE_ROOT;
   static readonly GIT_CACHE_CONTAINER_PATH = CONTAINER_GIT_CACHE_ROOT;
 
-  constructor(private readonly ensureRuntimeDirectory: typeof ensureGuestRuntimeDirectory = ensureGuestRuntimeDirectory) {}
+  constructor(
+    private readonly ensureRuntimeDirectory: typeof ensureGuestRuntimeDirectory = ensureGuestRuntimeDirectory,
+    private readonly cacheTmpfs: AgentContainerCacheTmpfsPolicy = new AgentContainerCacheTmpfsPolicy(),
+  ) {}
 
   runtimeEnvironment(): Record<string, string> {
     return {
@@ -21,10 +25,10 @@ export class AgentContainerWorkspacePolicy {
       TMPDIR:              '/tmp',
       TMP:                 '/tmp',
       TEMP:                '/tmp',
-      XDG_CACHE_HOME:      '/tmp/.cache',
+      XDG_CACHE_HOME:      AgentContainerCacheTmpfsPolicy.XDG_CACHE_PATH,
       XDG_CONFIG_HOME:     '/tmp/.config',
-      npm_config_cache:    '/tmp/.npm',
-      NPM_CONFIG_CACHE:    '/tmp/.npm',
+      npm_config_cache:    AgentContainerCacheTmpfsPolicy.NPM_CACHE_PATH,
+      NPM_CONFIG_CACHE:    AgentContainerCacheTmpfsPolicy.NPM_CACHE_PATH,
       PIP_CACHE_DIR:       '/tmp/.cache/pip',
       UV_CACHE_DIR:        '/tmp/.cache/uv',
       POETRY_CACHE_DIR:    '/tmp/.cache/pypoetry',
@@ -57,7 +61,10 @@ export class AgentContainerWorkspacePolicy {
     return await create();
   }
 
-  /** Applies the worker-only storage policy without changing service containers. */
+  /**
+   * Applies the worker-only storage policy without changing service containers.
+   * Package-manager caches go on capped tmpfs so they never reach the writable layer.
+   */
   apply(spec: ContainerSpec): ContainerSpec {
     const binds = (spec.binds ?? []).filter(bind => !this.isSharedWorkspaceBind(bind));
     const gitCacheBind = this.gitCacheBind();
@@ -69,6 +76,7 @@ export class AgentContainerWorkspacePolicy {
       workingDir: spec.workingDir ?? AgentContainerWorkspacePolicy.WORKSPACE_ROOT,
       env: { ...spec.env, ...this.runtimeEnvironment() },
       binds,
+      tmpfs: this.cacheTmpfs.tmpfsFor({ tmpfs: spec.tmpfs, binds, user: spec.user }),
     };
   }
 
