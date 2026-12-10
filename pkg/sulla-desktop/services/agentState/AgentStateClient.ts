@@ -3,6 +3,7 @@ import { readonly, shallowRef, type ShallowRef } from 'vue';
 
 import { AGENT_STATE_CHANGED_EVENT, AGENT_STATE_SNAPSHOT_CHANNEL, type AgentStateSnapshot } from '@pkg/shared/agentState/AgentStateSnapshot';
 import { AgentStateSnapshotRevisionOrder } from './AgentStateSnapshotRevisionOrder';
+import { WakeGapDetector, type WakeClock } from './WakeGapDetector';
 
 export interface AgentStateTransport {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
@@ -47,7 +48,23 @@ export class AgentStateClient {
   readonly snapshot: Readonly<ShallowRef<AgentStateSnapshot>> = readonly(this.state) as Readonly<ShallowRef<AgentStateSnapshot>>;
   readonly error: Readonly<ShallowRef<string>> = readonly(this.loadError) as Readonly<ShallowRef<string>>;
 
-  constructor(private readonly transport: AgentStateTransport, private readonly host: AgentStateWindow, private readonly intervalMs = 60_000) {}
+  /**
+   * Extra time past the resync interval before a missed tick counts as a wake.
+   * Chromium's intensive throttling can hold a hidden page's minute timer up to
+   * one more minute, so the slack sits above that to avoid false wakes.
+   */
+  static readonly wakeSlackMs = 75_000;
+  private readonly wakeGap: WakeGapDetector;
+
+  constructor(
+    private readonly transport: AgentStateTransport,
+    private readonly host: AgentStateWindow,
+    private readonly intervalMs = 60_000,
+    clock: WakeClock = Date,
+    wakeSlackMs = AgentStateClient.wakeSlackMs,
+  ) {
+    this.wakeGap = new WakeGapDetector(clock, intervalMs + wakeSlackMs);
+  }
 
   async start(): Promise<void> {
     if (this.started) return;
@@ -58,6 +75,7 @@ export class AgentStateClient {
     this.host.addEventListener('online', this.onReconnect);
     this.host.document.addEventListener('visibilitychange', this.onVisibility);
     this.timer = this.host.setInterval(this.onReconnect, this.intervalMs);
+    this.wakeGap.reset();
     await this.resync();
   }
 
@@ -120,8 +138,37 @@ export class AgentStateClient {
     this.baselineMarker.value = { sequence: ++this.baselineSequence, snapshot };
   }
 
-  private readonly onResumed = (): void => { void this.resyncAfterResume() };
-  private readonly onSnapshot = (_event: unknown, snapshot: AgentStateSnapshot): void => { this.apply(snapshot) };
-  private readonly onReconnect = (): void => { if (this.host.document.visibilityState === 'visible') void this.resync() };
-  private readonly onVisibility = (): void => { if (this.host.document.visibilityState === 'visible') void this.resync(); };
+  /**
+   * Every entry point checks for a local wake first. On wake the overdue
+   * interval, focus, online, visibilitychange or a pushed snapshot can all run
+   * before the main process's 'system-resumed' IPC; whichever runs first starts
+   * the wake resync, so sleep-time work is read as history in any order.
+   */
+  private wokeUp(): boolean {
+    if (!this.wakeGap.observe()) return false;
+    void this.resyncAfterResume();
+    return true;
+  }
+
+  private readonly onResumed = (): void => {
+    // The IPC handles this wake; keep the overdue tick from starting a second baseline.
+    this.wakeGap.reset();
+    void this.resyncAfterResume();
+  };
+
+  private readonly onSnapshot = (_event: unknown, snapshot: AgentStateSnapshot): void => {
+    // After a local wake, resumeInFlight is already set, so apply() marks this push as a baseline.
+    this.wokeUp();
+    this.apply(snapshot);
+  };
+
+  private readonly onReconnect = (): void => {
+    if (this.wokeUp()) return;
+    if (this.host.document.visibilityState === 'visible') void this.resync();
+  };
+
+  private readonly onVisibility = (): void => {
+    if (this.wokeUp()) return;
+    if (this.host.document.visibilityState === 'visible') void this.resync();
+  };
 }

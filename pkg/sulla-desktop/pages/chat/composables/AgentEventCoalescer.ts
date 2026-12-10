@@ -8,9 +8,16 @@
 /**
  * Rate-limits avatar animations in the worker chart.
  *
- * Each event id is admitted once (bounded memory), and each agent gets at most
- * one avatar change per window. Events that arrive inside an agent's window are
- * coalesced into the change already showing instead of queuing behind it.
+ * Each event id is considered once (bounded memory), and each key gets at most
+ * one avatar change per window. An event that arrives inside its key's window is
+ * dropped, not queued: the change already showing stands in for it, and its id
+ * is still consumed so a later re-delivery cannot replay it as a late blink.
+ *
+ * Keys are opaque. Callers own their key space: in the worker chart, action
+ * blips are keyed by agent-state row key and snippet ticks by the status
+ * event's agent id, so the two streams are rate-limited independently and do
+ * not suppress each other. Both drive the same avatar, which is acceptable
+ * because each is an animation-only tick with no state behind it.
  */
 export class AgentEventCoalescer {
   static readonly windowMs = 250;
@@ -25,7 +32,7 @@ export class AgentEventCoalescer {
     private readonly maxRememberedEventIds = AgentEventCoalescer.maxRememberedEventIds,
   ) {}
 
-  /** Returns true when this agent may animate now for this event. */
+  /** True when `agentId` may animate now. A rejected event is dropped and its id stays consumed. */
   admit(agentId: string, eventId?: string): boolean {
     if (eventId !== undefined) {
       if (this.seenEventIds.has(eventId)) return false;
@@ -38,7 +45,7 @@ export class AgentEventCoalescer {
     return true;
   }
 
-  /** Filters a batch of agents to those that may animate now. */
+  /** Filters a batch of keys to those that may animate now; the rest are dropped. */
   admitAll(agentIds: readonly string[]): string[] {
     return agentIds.filter(agentId => this.admit(agentId));
   }
