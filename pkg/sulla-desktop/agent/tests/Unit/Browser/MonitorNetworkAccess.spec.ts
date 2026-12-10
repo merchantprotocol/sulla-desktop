@@ -50,7 +50,7 @@ describe('monitor_network requests from open inline sessions', () => {
       getWebContents: (sessionId: string) => ports.webContentsByAssetId.get(sessionId) ?? null,
       runAction: async(_sessionId: string, _description: string, operation: () => Promise<unknown>) => operation(),
     };
-    const worker = new MonitorNetworkProbe(undefined, sessions as ConstructorParameters<typeof MonitorNetworkWorker>[1]);
+    const worker = new MonitorNetworkProbe(undefined, sessions);
 
     const capturePromise = worker.run({ action: 'capture', durationSeconds: 0.01 });
     await new Promise(resolve => setTimeout(resolve, 0));
