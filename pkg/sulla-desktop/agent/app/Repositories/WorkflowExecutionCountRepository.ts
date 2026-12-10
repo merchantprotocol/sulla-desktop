@@ -22,9 +22,11 @@ export class WorkflowExecutionCountRepository {
   async count(): Promise<WorkflowExecutionCounts> {
     const [row] = await this.database.query<WorkflowExecutionCountRow>(`
       SELECT
-        COUNT(*) FILTER (WHERE status = 'running' AND parent_execution_id IS NULL)::int AS running,
-        COUNT(*) FILTER (WHERE status = 'queued')::int AS queued
-      FROM workflow_executions
+        COUNT(*) FILTER (WHERE e.status = 'running' AND e.parent_execution_id IS NULL)::int AS running,
+        COUNT(*) FILTER (WHERE e.status = 'queued')::int AS queued
+      FROM workflow_executions e
+      JOIN workflows w ON w.id = e.workflow_id
+      WHERE w.location = 'desktop'
     `);
 
     return {
