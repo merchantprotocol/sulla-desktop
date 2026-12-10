@@ -34,6 +34,10 @@ cmd = argv[argv.index('/usr/bin/python3'):]
 i = cmd.index('-c')
 uid, gid = map(int, cmd[i+2:i+4])
 operation = cmd[i+4]
+# Numeric Docker --user execution does not inherit the host runner's groups.
+# The unprivileged mock cannot change them, so model the isolated identity in
+# the helper process instead of spuriously failing its group-isolation check.
+cmd[i+1] = 'import os, sys\nos.getgroups = lambda: [int(sys.argv[2])]\n' + cmd[i+1]
 with (root / 'helper-calls').open('a') as log:
     log.write(json.dumps(dict(argv=argv[:argv.index(image)], operation=operation)) + '\n')
 paths = json.loads(cmd[i+5])
@@ -91,8 +95,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(125)
     os.chmod(tmp, 0o755)
     credentials = dict(user=uid, group=gid, extra_groups=[]) if os.geteuid() == 0 else {}
-    with (root / 'helper-stderr').open('wb') as stderr:
-        code = subprocess.run(cmd, env={'PATH': '/usr/bin:/bin'}, stderr=stderr, **credentials).returncode
+    code = subprocess.run(cmd, env={'PATH': '/usr/bin:/bin'}, **credentials).returncode
     if stage and not code:
         shutil.copytree(paths['stage'], stage, dirs_exist_ok=True)
     sys.exit(code)

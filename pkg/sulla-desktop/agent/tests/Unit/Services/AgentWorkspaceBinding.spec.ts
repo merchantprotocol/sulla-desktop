@@ -35,10 +35,7 @@ vi.mock('node:child_process', async(importActual) => {
         ...(guest.assumeDifferentGitOwner ? { GIT_TEST_ASSUME_DIFFERENT_OWNER: '1' } : {}),
       };
       return actual.execFile(program, command, options as any, (error, stdout, stderr) => {
-        const helperError = error && existsSync(path.join(guest.root, 'helper-stderr'))
-          ? readFileSync(path.join(guest.root, 'helper-stderr'), 'utf8')
-          : '';
-        callback(error, String(stdout).replaceAll(`${ guest.root }/runtime`, '/mnt/data/sulla/runtime'), [stderr, helperError].filter(Boolean).join('\n'));
+        callback(error, String(stdout).replaceAll(`${ guest.root }/runtime`, '/mnt/data/sulla/runtime'), stderr);
       });
     },
   };
