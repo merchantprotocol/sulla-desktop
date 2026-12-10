@@ -64,24 +64,25 @@ export function markSteerDelivered(message: ChatMessage, boundary: ParentInputWa
     const waits = Array.isArray(meta.parentInputWait) ? meta.parentInputWait as ParentInputWaitRecord[] : [];
     if (waits.length) {
       const recorder = ((message as any)[PARENT_INPUT_WAIT_RECORDER] as ParentInputWaitRecorder | undefined) ?? new ParentInputWaitRecorder();
-      for (const wait of waits) recorder.delivered(wait, deliveredBoundary, meta.steerDeliveredAt);
+      for (const wait of waits) recorder.consumed(wait, deliveredBoundary, meta.steerDeliveredAt);
       const onConsumed = (message as any)[STEER_CONSUMED_CALLBACK] as SteerInjectionOptions['onConsumed'] | undefined;
       delete (message as any)[STEER_CONSUMED_CALLBACK];
       delete (message as any)[PARENT_INPUT_WAIT_RECORDER];
       if (onConsumed) {
-        const settled = Promise.resolve().then(() => onConsumed(message, deliveredBoundary)).catch(error => {
-          console.warn('[steerChannel] parent input acknowledgement failed:', error?.name ?? 'unknown');
-        });
+        const inputIds = waits.map(wait => wait.inputId);
+        const settled = recorder.acknowledgeConsumed(inputIds, () => onConsumed(message, deliveredBoundary)).then(() => undefined);
         Object.defineProperty(message, STEER_CONSUMED_PROMISE, { value: settled, configurable: true });
       }
     }
     if (!waits.length && typeof meta.jobMessageId === 'string' && typeof meta.jobMessageThreadId === 'string') {
-      void import('../database/models/AgentJobMessagingModel')
-        .then(({ AgentJobMessagingModel }) => AgentJobMessagingModel.markMessagesDelivered(
-          [meta.jobMessageId],
-          meta.jobMessageThreadId,
-        ))
-        .catch(err => console.warn('[steerChannel] could not mark job message delivered:', (err as Error).message));
+      const recorder = ((message as any)[PARENT_INPUT_WAIT_RECORDER] as ParentInputWaitRecorder | undefined) ?? new ParentInputWaitRecorder();
+      const inputId = meta.jobMessageId as string;
+      recorder.recordConsumed(inputId);
+      const settled = recorder.acknowledgeConsumed([inputId], async() => {
+        const { AgentJobMessagingModel } = await import('../database/models/AgentJobMessagingModel');
+        await AgentJobMessagingModel.markMessagesDelivered([inputId], meta.jobMessageThreadId);
+      }).then(() => undefined);
+      Object.defineProperty(message, STEER_CONSUMED_PROMISE, { value: settled, configurable: true });
     }
   }
 }

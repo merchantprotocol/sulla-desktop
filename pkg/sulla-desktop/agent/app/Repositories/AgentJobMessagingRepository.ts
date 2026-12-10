@@ -4,18 +4,36 @@
 
 import * as crypto from 'crypto';
 import { Repository } from '@sulla/foundation';
+import type { PostgresConnection } from '@sulla/foundation/postgres';
 
 import { AgentJobMessage as AgentJobMessageModel } from '../Models/AgentJobMessage';
 import type { AgentJobTaskTarget, AgentJobMessage, AgentJobMessageKind, AgentJobCheckin, AgentJobCheckinReceipt, AgentJobTaskTelemetry } from '../../database/models/AgentJobMessagingModel';
+import { ConsumedInputRegistry } from '../../services/ConsumedInputRegistry';
+import { InputAcknowledgementRetrier } from '../../services/InputAcknowledgementRetrier';
+import { PostgresConsumedInputStore } from './PostgresConsumedInputStore';
 
 export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel> {
   protected readonly model = AgentJobMessageModel;
   private static readonly TELEMETRY_TTL_MS = 5_000;
+  private readonly acknowledgementRetrier: InputAcknowledgementRetrier;
+  readonly consumedInputRegistry: ConsumedInputRegistry;
   private telemetryVersion = 0;
   private readonly telemetryReads = new Map<string, { expiresAt: number; version: number; value: Record<string, Record<number, AgentJobTaskTelemetry>> }>();
   private readonly telemetryInFlight = new Map<string, Promise<Record<string, Record<number, AgentJobTaskTelemetry>>>>();
   private readonly deliveryListeners = new Set<(ids: string[], threadId: string) => void | Promise<void>>();
   private telemetryClock: () => number = Date.now;
+  constructor(
+    connection: PostgresConnection,
+    consumedInputRegistry?: ConsumedInputRegistry,
+    acknowledgementRetrier?: InputAcknowledgementRetrier,
+  ) {
+    super(connection);
+    this.consumedInputRegistry = consumedInputRegistry ?? new ConsumedInputRegistry(new PostgresConsumedInputStore(connection));
+    this.acknowledgementRetrier = acknowledgementRetrier ?? new InputAcknowledgementRetrier();
+  }
+
+  isConsumed(id: string): Promise<boolean> { return this.consumedInputRegistry.isConsumed(id); }
+
   onMessagesDelivered(listener: (ids: string[], threadId: string) => void | Promise<void>): () => void {
     this.deliveryListeners.add(listener);
     return () => this.deliveryListeners.delete(listener);
@@ -103,17 +121,26 @@ export class AgentJobMessagingRepository extends Repository<AgentJobMessageModel
       [threadId],
     );
 
-    return (rows ?? []).map(row => this.rowToMessage(row));
+    const messages = (rows ?? []).map(row => this.rowToMessage(row));
+    const consumedIds = [...await this.consumedInputRegistry.findConsumed(messages.map(message => message.id))];
+    if (consumedIds.length) {
+      await this.acknowledgementRetrier.acknowledge(consumedIds, () => this.markMessagesDelivered(consumedIds, threadId));
+    }
+    const consumed = new Set(consumedIds);
+    return messages.filter(message => !consumed.has(message.id));
   }
 
   async markMessagesDelivered(ids: string[], threadId: string): Promise<void> {
     if (ids.length === 0) return;
+    this.consumedInputRegistry.recordConsumed(ids);
+    await this.consumedInputRegistry.persistConsumed(ids);
     await this.connection.run(
       `UPDATE agent_job_messages
           SET delivered_at = now(), delivery_thread_id = $2
         WHERE id = ANY($1::text[]) AND delivered_at IS NULL`,
       [ids as unknown as string, threadId],
     );
+    await this.consumedInputRegistry.recordAcknowledged(ids).catch(() => undefined);
     this.telemetryChanged();
     for (const listener of this.deliveryListeners) {
       try { await listener(ids, threadId) }
