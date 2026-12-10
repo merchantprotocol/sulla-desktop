@@ -350,6 +350,7 @@ jobs:
           const targets = [
             'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesHomeArea.spec.ts',
             'pkg/sulla-desktop/agent/tests/Unit/Services/UseCaseFilesPendingRestart.spec.ts',
+            'pkg/sulla-desktop/agent/tests/Unit/Services/AgentContainerPruner.spec.ts',
           ];
           const reportPath = process.env.SULLA_VITEST_REPORT;
           const escapeCommand = value => value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C');
@@ -419,15 +420,25 @@ jobs:
           }
 
           if (failures.length) {
-            const groupCount = Math.min(10, failures.length);
+            const prunerFailures = failures.filter(failure => failure.file.endsWith('/AgentContainerPruner.spec.ts'));
+            const otherFailures = failures.filter(failure => !failure.file.endsWith('/AgentContainerPruner.spec.ts'));
+            for (const { file, name, diagnostic } of prunerFailures) {
+              const body = `${file} — ${name}\n${diagnostic}`;
+              process.stdout.write(`::error title=AgentContainerPruner focused Vitest failure::${escapeCommand(body)}\n`);
+            }
+            if (process.env.GITHUB_STEP_SUMMARY && prunerFailures.length) {
+              const sections = prunerFailures.map(({ file, name, diagnostic }) => `### ${escapeHtml(file)} — ${escapeHtml(name)}\n\n<pre>${escapeHtml(diagnostic)}</pre>`);
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## AgentContainerPruner focused Vitest failure\n\n${sections.join('\n\n')}\n`);
+            }
+            const groupCount = Math.min(10, otherFailures.length);
             const groups = Array.from({ length: groupCount }, () => []);
-            failures.forEach((failure, index) => groups[Math.floor(index * groupCount / failures.length)].push(failure));
+            otherFailures.forEach((failure, index) => groups[Math.floor(index * groupCount / otherFailures.length)].push(failure));
             for (const group of groups) {
               const body = group.map(({ file, name, diagnostic }) => `${file} — ${name}\n${diagnostic}`).join('\n\n-----\n\n');
               process.stdout.write(`::error title=Use Case full failure details::${escapeCommand(body)}\n`);
             }
-            if (process.env.GITHUB_STEP_SUMMARY) {
-              const sections = failures.map(({ file, name, diagnostic }) => `### ${escapeHtml(file)} — ${escapeHtml(name)}\n\n<pre>${escapeHtml(diagnostic)}</pre>`);
+            if (process.env.GITHUB_STEP_SUMMARY && otherFailures.length) {
+              const sections = otherFailures.map(({ file, name, diagnostic }) => `### ${escapeHtml(file)} — ${escapeHtml(name)}\n\n<pre>${escapeHtml(diagnostic)}</pre>`);
               appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## Full Use Case spec failure diagnostics\n\n${sections.join('\n\n')}\n`);
             }
           }
