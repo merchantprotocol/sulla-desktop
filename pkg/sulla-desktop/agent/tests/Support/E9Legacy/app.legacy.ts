@@ -496,7 +496,7 @@ export function createApp(db: Database, config: VaultConfig, options: { localAut
       end: () => response.end(),
       destroy: error => response.destroy(error),
       onAbort: callback => response.once('close', callback),
-    } satisfies BrokerStreamSink & { reserveResponseBytes(bytes: number): boolean });
+    } as BrokerStreamSink & { reserveResponseBytes(bytes: number): boolean });
   });
   app.post('/v1/broker/relay/session', async(request, response) => {
     const identity = serviceIdentity(request);
