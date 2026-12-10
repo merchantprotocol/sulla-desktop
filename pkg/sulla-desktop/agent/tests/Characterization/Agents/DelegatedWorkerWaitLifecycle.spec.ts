@@ -15,6 +15,7 @@ import { workerModelRouting } from '../../../services/WorkerModelRouting';
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
 }));
+vi.mock('../../../../backend/providerCliUpdates', () => ({ captureProviderCliSnapshot: async() => undefined }));
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;

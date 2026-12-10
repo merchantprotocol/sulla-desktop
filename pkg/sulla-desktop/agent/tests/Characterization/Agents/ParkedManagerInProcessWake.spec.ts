@@ -28,6 +28,7 @@ vi.mock('../../../../main/SleepPreventionService', () => ({ acquireChatActivity:
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
 }));
+vi.mock('../../../../backend/providerCliUpdates', () => ({ captureProviderCliSnapshot: async() => undefined }));
 
 // GraphRegistry pulls in the real tool catalog (`../tools/manifests`), which
 // transitively imports AgentContainerLauncher.ts's top-level `import Electron
@@ -66,7 +67,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     BackendGraphWebSocketService = (await import('../../../services/BackendGraphWebSocketService')).BackendGraphWebSocketService;
   }, 60_000);
   afterAll(async() => database.dispose());
-  afterEach(() => { inbox.clearCompletionInboxes(); vi.restoreAllMocks() });
+  afterEach(() => { inbox.clearCompletionInboxes(); inbox.registerCompletionIdleDispatcher(() => {}); vi.restoreAllMocks() });
   beforeEach(() => {
     // This suite exercises lifecycle delivery, not model selection. Do not let
     // the shared model registry decide whether a turn reaches its test graph.
@@ -166,6 +167,7 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
     const service = bareInstance();
+    inbox.registerCompletionIdleDispatcher((channel, threadId) => { (service as any).handleCompletionWake(channel, threadId) });
 
     await (service as any).dispatchToAgent(
       'coding-manager', 'sulla-desktop', 'child finished', parentThread,
@@ -209,7 +211,9 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     vi.spyOn(GraphRegistry, 'getOrCreateAgentGraph').mockResolvedValue({ graph, state } as any);
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ graph, state } as any);
 
-    await (bareInstance() as any).dispatchToAgent('coding-manager', 'sulla-desktop', 'resume', parentThread,
+    const service = bareInstance();
+    inbox.registerCompletionIdleDispatcher((channel, threadId) => { (service as any).handleCompletionWake(channel, threadId) });
+    await (service as any).dispatchToAgent('coding-manager', 'sulla-desktop', 'resume', parentThread,
       undefined, 'coding-manager', 'system', {});
 
     await vi.waitFor(() => expect(graph.execute).toHaveBeenCalledTimes(2), { timeout: 2_000, interval: 10 });
@@ -529,6 +533,12 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
     try {
       await registry.updateJobTask(child.jobId, 0, { status: 'blocked' });
       await vi.waitFor(() => expect(graph.execute).toHaveBeenCalledTimes(1), { timeout: 2_000, interval: 10 });
+      await vi.waitFor(async() => {
+        const [row] = await database.query<{ delivered_at: unknown }>(
+          `SELECT delivered_at FROM agent_inbox_messages
+           WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
+        expect(row?.delivered_at).toBeTruthy();
+      }, { timeout: 2_000, interval: 10 });
       const inboxRows = await database.query<{ message_id: string; delivered_at: unknown; body: string }>(
         `SELECT message_id, delivered_at, body FROM agent_inbox_messages
          WHERE ids->>'parentLifecycleNotice'='true' AND ids->>'jobId'=$1`, [child.jobId]);
