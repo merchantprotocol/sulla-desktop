@@ -108,7 +108,7 @@ export class GitMirrorCache implements GitMirrorCachePort {
           if (this.vaultAuthority()) {
             await this.brokerRemote(context, remote, proxyUrl => {
               brokerUrl = proxyUrl;
-              return this.runGuest(
+              return this.guest(
                 this.syncCommand(normalizedOwner, normalizedRepo, remote, 'broker'),
                 proxyUrl,
                 GUEST_COMMAND_TIMEOUT_MS,
@@ -116,7 +116,7 @@ export class GitMirrorCache implements GitMirrorCachePort {
             });
           } else {
             token = await this.integrationToken();
-            await this.runGuest(
+            await this.guest(
               this.syncCommand(normalizedOwner, normalizedRepo, remote, token ? 'token' : 'none'),
               token,
               GUEST_COMMAND_TIMEOUT_MS,
