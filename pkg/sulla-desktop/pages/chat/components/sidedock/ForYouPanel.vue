@@ -38,6 +38,7 @@
       <article v-for="record in past" :key="record.id" :data-decision-id="record.id" class="fy-past-item">
         <div class="fy-meta"><span>{{ DecisionAttention.heldByAgent(record, store.now.value) ? 'With an agent' : DecisionAttention.label(record, store.now.value) }} · {{ LineTimes.shortTime(record.createdAt) }}</span><button v-if="messageFor(record) || record.conversationId !== owner" type="button" @click="jump(record)">View in chat</button></div>
         <h3>{{ record.title }}</h3>
+        <p v-if="store.actionError(record.id)" role="alert">{{ store.actionError(record.id) }}</p>
         <p v-if="record.supersededBy" class="fy-muted">These same questions have a saved answer on a newer request. This older copy does not need another answer.</p>
         <p v-for="answer in record.answers" :key="answer.question" class="fy-answer"><b>{{ record.questions?.find(question => question.question === answer.question)?.header || answer.question }}</b><br>{{ answer.selected.join(', ') }}</p>
         <p v-if="record.answerDelivery === 'processing'" class="fy-muted">Sulla is handling your saved answer in the original chat.</p>
@@ -107,6 +108,10 @@ const requestGroups = computed(() => [
 ]);
 const past = computed(() => store.decisions.value.filter(record => !actionability.canDismiss(record, store.now.value)));
 const pastOpen = ref(false);
+// If a request closes between render and click, its refusal travels with it to Past.
+watch(() => past.value.filter(record => store.actionError(record.id)).map(record => record.id), (ids, previous) => {
+  if (ids.some(id => !previous?.includes(id))) pastOpen.value = true;
+}, { immediate: true });
 watch(owner, () => { pastOpen.value = false; });
 let focusedVersion = -1;
 watch(() => [store.openVersion.value, store.decisions.value] as const, async() => {

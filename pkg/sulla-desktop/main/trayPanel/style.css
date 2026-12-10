@@ -318,6 +318,142 @@ html, body {
   flex-shrink: 0;
 }
 
+/* ─── Tray app menu ────────────────────────────────────────── */
+
+.tray-open-sulla {
+  justify-content: flex-start;
+  padding: 10px 12px;
+  margin-top: 2px;
+}
+
+.tray-open-shortcut {
+  margin-left: auto;
+  font-family: "SF Mono", "Menlo", "Consolas", monospace;
+  font-size: 10px;
+  font-weight: 500;
+  opacity: .75;
+}
+
+.tray-menu-links {
+  gap: 1px;
+  padding: 6px 0 2px;
+}
+
+.tray-menu-link {
+  height: 23px;
+  min-height: 23px;
+  padding: 3px 10px;
+  gap: 10px;
+}
+
+.tray-menu-link svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tray-menu-link:hover svg { color: var(--accent); }
+.tray-menu-links .section-divider { margin: 4px 10px; }
+
+.tray-menu-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--border);
+}
+
+.tray-sec-mode {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  padding: 4px 2px;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.tray-sec-mode:hover { background: var(--surface); }
+.tray-sec-mode svg { width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; }
+.tray-menu-sync { min-width: 0; max-width: 66px; overflow: hidden; color: var(--text-dim); font: 10px "SF Mono", "Menlo", "Consolas", monospace; text-overflow: ellipsis; white-space: nowrap; }
+
+.tray-icon-btn {
+  display: grid;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.tray-icon-btn:hover { background: var(--surface); color: var(--text); }
+.tray-icon-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+
+/* ─── Docker read-only glance ─────────────────────────────── */
+
+.docker-panel {
+  height: 100%;
+  min-height: 350px;
+  max-height: 560px;
+  flex-direction: column;
+  padding: 0;
+}
+
+.docker-panel.active { display: flex; }
+.docker-pin { flex: none; padding: 12px 14px 0; }
+.docker-header { margin-bottom: 10px; gap: 8px; }
+.docker-meta { display: inline-flex; align-items: center; gap: 6px; color: var(--text-dim); font: 11px "SF Mono", "Menlo", "Consolas", monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.docker-open-tab { padding: 10px; }
+.docker-open-tab svg { width: 14px; height: 14px; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.docker-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 14px 10px; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.docker-foot { flex: none; border-top: 1px solid var(--border); padding: 4px 14px 6px; }
+.docker-status-row { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
+.docker-status-label { flex: 1; font-size: 12px; font-weight: 500; }
+.docker-status-value { max-width: 145px; overflow: hidden; color: var(--text-dim); font: 11px "SF Mono", "Menlo", "Consolas", monospace; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.docker-section-title { display: flex; align-items: center; margin: 12px 0 6px; color: var(--text-dim); font-size: 10px; font-weight: 600; letter-spacing: .5px; text-transform: uppercase; }
+.docker-section-count { margin-left: auto; font: 500 10px "SF Mono", "Menlo", "Consolas", monospace; font-variant-numeric: tabular-nums; letter-spacing: 0; text-transform: none; }
+.docker-list { display: flex; flex-direction: column; }
+.docker-row { display: grid; grid-template-columns: 6px minmax(0, 1fr) auto; align-items: center; column-gap: 9px; padding: 5px 6px; margin: 0 -6px; border-radius: 6px; }
+.docker-row:hover { background: var(--surface); }
+.docker-row-name { min-width: 0; }
+.docker-row-name strong { display: block; overflow: hidden; font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.docker-row-name small { display: block; overflow: hidden; margin-top: 1px; color: var(--text-dim); font: 10.5px "SF Mono", "Menlo", "Consolas", monospace; text-overflow: ellipsis; white-space: nowrap; }
+.docker-row-status { color: var(--text-dim); font: 10.5px "SF Mono", "Menlo", "Consolas", monospace; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.docker-row.is-stopped .docker-row-name strong { color: var(--text-dim); }
+.docker-row-status.is-warning { color: var(--warning); }
+.docker-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 18px 2px 8px; }
+.docker-empty strong { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 500; }
+.docker-empty span { padding-left: 14px; color: var(--text-dim); font-size: 11px; line-height: 1.5; }
+
+/* ─── Extensions empty state ──────────────────────────────── */
+
+.tray-ext { display: flex; flex-direction: column; align-items: center; padding: 56px 18px 24px; text-align: center; }
+.tray-ext-icon { display: grid; width: 36px; height: 36px; place-items: center; margin-bottom: 12px; border-radius: 50%; background: var(--surface); color: var(--text-dim); }
+.tray-ext-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.tray-ext b { font-size: 12px; font-weight: 500; }
+.tray-ext-copy { max-width: 230px; padding: 8px 0; line-height: 1.5; }
+.tray-textlink { display: inline-flex; align-items: center; gap: 5px; margin-top: 4px; padding: 4px 6px; border: 0; border-radius: 6px; background: none; color: var(--accent); font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
+.tray-textlink:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.tray-textlink svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
 /* ─── Info text ───────────────────────────────────────────── */
 
 .info-text {

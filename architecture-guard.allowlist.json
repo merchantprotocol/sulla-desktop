@@ -703,10 +703,9 @@
     },
     "pkg/sulla-desktop/agent/services/GuestRuntimeTransport.ts": {
       "rules": {
-        "mutable-state": 3,
-        "procedural-module": 14
+        "mutable-state": 3
       },
-      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider; pre-existing procedural module; convert to a Service/Repository class"
+      "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },
     "pkg/sulla-desktop/agent/services/HeartbeatService.ts": {
       "rules": {
@@ -2095,7 +2094,7 @@
     },
     "pkg/sulla-desktop/main/trayPanel/panel.js": {
       "rules": {
-        "mutable-state": 10
+        "mutable-state": 9
       },
       "reason": "pre-existing module-level mutable state; move into a class instance bound in a ServiceProvider"
     },

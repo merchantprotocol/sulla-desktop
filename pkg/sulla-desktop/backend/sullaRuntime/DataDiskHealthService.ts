@@ -23,7 +23,7 @@ export class DataDiskHealthParser {
     return { state: 'unknown', totalBytes: null, freeBytes: null, percentFree: null };
   }
 
-  parseDfOutput(output: string): DataDiskHealthStatus {
+  parseDfOutput(output: string, queriedPath = DATA_DISK_MOUNT_PATH): DataDiskHealthStatus {
     if (typeof output !== 'string' || !output.trim()) {
       return DataDiskHealthParser.unknown();
     }
@@ -35,14 +35,22 @@ export class DataDiskHealthParser {
       return DataDiskHealthParser.unknown();
     }
 
-    const row = lines.slice(1).find(line => line.split(/\s+/).at(-1) === DATA_DISK_MOUNT_PATH);
-
-    if (!row) {
+    if (typeof queriedPath !== 'string' || !queriedPath.startsWith('/') || /[\r\n\0]/.test(queriedPath)) {
       return DataDiskHealthParser.unknown();
     }
 
-    const columns = row.split(/\s+/);
-    if (columns.length !== 6 || columns[0] === '' || columns[5] !== DATA_DISK_MOUNT_PATH) {
+    const selectedRow = lines.slice(1)
+      .map(line => ({ line, mount: line.split(/\s+/).at(-1) ?? '' }))
+      .filter(({ mount }) => queriedPath === mount ||
+        (mount === '/' ? queriedPath.startsWith('/') : queriedPath.startsWith(`${ mount }/`)))
+      .sort((left, right) => right.mount.length - left.mount.length)[0];
+
+    if (!selectedRow) {
+      return DataDiskHealthParser.unknown();
+    }
+
+    const columns = selectedRow.line.split(/\s+/);
+    if (columns.length !== 6 || columns[0] === '' || columns[5] !== selectedRow.mount) {
       return DataDiskHealthParser.unknown();
     }
 
@@ -98,15 +106,15 @@ export class DataDiskHealthService {
     private readonly parser = new DataDiskHealthParser(),
   ) {}
 
-  async read(): Promise<DataDiskHealthStatus> {
+  async read(mountPath = DATA_DISK_MOUNT_PATH): Promise<DataDiskHealthStatus> {
     try {
       // `-k` keeps GNU and BusyBox output in 1024-byte units without relying on GNU-only --block-size.
       const output = await this.guest.execCommand(
         { capture: true, expectFailure: true },
-        'df', '-P', '-k', DATA_DISK_MOUNT_PATH,
+        'df', '-P', '-k', mountPath,
       );
 
-      return this.parser.parseDfOutput(output);
+      return this.parser.parseDfOutput(output, mountPath);
     } catch {
       return DataDiskHealthParser.unknown();
     }

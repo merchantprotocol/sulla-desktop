@@ -34,6 +34,23 @@ import { withGitHubBrokerRemote } from '../../../tools/github/gitBrokerTransport
 describe('withGitHubBrokerRemote response headers', () => {
   afterEach(() => vi.clearAllMocks());
 
+  it('advertises the VM-reachable host alias to guest Git commands', async() => {
+    // risk: clone reliability — Lima maps this alias to the host gateway inside the Sulla VM.
+    mocks.getActiveAccountId.mockResolvedValue('test-account');
+    mocks.requireConfiguredCredentialBroker.mockReturnValue({
+      requestFor:    mocks.requestFor,
+      executeStream: mocks.executeStream,
+    });
+
+    const hostname = await withGitHubBrokerRemote(
+      {} as never,
+      'https://github.com/merchantprotocol/sulla-desktop.git',
+      async proxyUrl => new URL(proxyUrl).hostname,
+    );
+
+    expect(hostname).toBe('host.sulla.internal');
+  });
+
   it('keeps decoded GitHub advertisement bytes and content type without forwarding stale encoding', async() => {
     // risk: data accuracy — dropping the smart-HTTP media type makes Git fall back to dumb HTTP; retaining a stale gzip label corrupts already-decoded bytes.
     const advertisement = Buffer.from([0x30, 0x30, 0x30, 0x38, 0x00, 0x47, 0xff, 0x00]);

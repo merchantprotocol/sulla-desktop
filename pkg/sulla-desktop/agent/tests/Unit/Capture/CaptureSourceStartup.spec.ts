@@ -112,14 +112,14 @@ describe('Capture Studio source startup (device privacy)', () => {
     const startup = new CaptureSourceStartup(lifecycle);
     const order: string[] = [];
     const running = new PendingStart<void>();
-    const enable = startup.startSource(async() => { order.push('enable started'); await running.promise; order.push('enable finished'); });
+    const enable = startup.startSource('cam', async() => { order.push('enable started'); await running.promise; order.push('enable finished'); });
     for (let tick = 0; tick < 10 && !order.length; tick++) await Promise.resolve();
     expect(order).toEqual(['enable started']);
     const closing = lifecycle.close(async() => { order.push('release'); });
     running.resolve();
     await enable;
     await closing;
-    await startup.startSource(async() => { order.push('late enable ran'); });
+    await startup.startSource('cam', async() => { order.push('late enable ran'); });
     expect(order).toEqual(['enable started', 'enable finished', 'release']);
   });
 
@@ -128,6 +128,6 @@ describe('Capture Studio source startup (device privacy)', () => {
     const sfc = readFileSync(path.resolve('pkg/sulla-desktop/pages/CaptureStudio.vue'), 'utf8');
     expect(sfc).toContain('sourceStartup.protectMediaSources(mediaSources);');
     expect(sfc).toContain('sourceStartup.protectAudio(audioDriver, speakerCapture);');
-    expect(sfc).toMatch(/async function toggleSrc\(src: Source\) \{\n {2}return sourceStartup\.startSource\(/);
+    expect(sfc).toContain('startSource: (sourceId, action) => sourceStartup.startSource(sourceId, action)');
   });
 });

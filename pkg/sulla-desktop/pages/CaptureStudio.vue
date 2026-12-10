@@ -114,7 +114,7 @@
         @update:camera-shape="cameraShape = $event"
         @swap="swapAssignments"
         @show-screen-menu="showScreenContextMenu"
-        @show-camera-menu="showCameraContextMenu($event, pipSource?.id)"
+        @show-camera-menu="showCameraContextMenu"
       />
 
       <LayoutBar
@@ -352,7 +352,17 @@
       class="playback-overlay"
     >
       <div class="playback-header">
-        <span class="playback-title">Session Playback</span>
+        <div class="playback-header-leading">
+          <button
+            class="playback-action-btn playback-back-btn"
+            aria-label="Back to Capture Studio"
+            title="Back to Capture Studio"
+            @click="closePlayback"
+          >
+            ← Back
+          </button>
+          <span class="playback-title">Session Playback</span>
+        </div>
         <div class="playback-header-actions">
           <button
             class="playback-action-btn"
@@ -465,10 +475,14 @@ import { useMediaSources, QUALITY_PRESETS, type CropRegion, type QualityPreset, 
 import { listAudioDevices } from './capture-studio/composables/useMicCapture';
 import { useMicRecording, type MicQualityMode } from './capture-studio/composables/useMicRecording';
 import { CaptureSessionLifecycle } from './capture-studio/effects/CaptureSessionLifecycle';
+import { CapturePipAssignmentPolicy } from './capture-studio/services/CapturePipAssignmentPolicy';
+import { CapturePipSlotPicker, type CapturePipSlot } from './capture-studio/services/CapturePipSlotPicker';
 import { CaptureSourceTileReplacer } from './capture-studio/services/CaptureSourceTileReplacer';
 import { CaptureWatchDeviceCatalog } from './capture-studio/services/CaptureWatchDeviceCatalog';
 import { CaptureWatchSourceProjector, type CaptureWatchDeviceOption } from './capture-studio/services/CaptureWatchSourceProjector';
 import { CaptureSourceStartup } from './capture-studio/services/CaptureSourceStartup';
+import { CaptureSourceController } from './capture-studio/services/CaptureSourceController';
+import { CaptureWatchDefaultSourceStartup } from './capture-studio/services/CaptureWatchDefaultSourceStartup';
 import { CaptureContextMenuRouter } from './capture-studio/services/CaptureContextMenuRouter';
 import { PlaybackTileController } from './capture-studio/services/PlaybackTileController';
 import { registerBrowserTabCloseGuard } from '@pkg/composables/useBrowserTabs';
@@ -579,6 +593,8 @@ function toggleSourcePause(id: string): void {
 }
 
 const assign = reactive({ primary: 'screen', pip: 'cam' });
+const pipAssignmentPolicy = new CapturePipAssignmentPolicy();
+const pipSlotPicker = new CapturePipSlotPicker();
 
 interface Source {
   id:      string;
@@ -589,6 +605,7 @@ interface Source {
   builtin: boolean;
   on:      boolean;
   isVideo: boolean;
+  errorReason?: string;
 }
 
 const sources = reactive<Source[]>([
@@ -597,6 +614,64 @@ const sources = reactive<Source[]>([
   { id: 'mic', type: 'mic', name: 'Microphone', color: 'mic', status: '—', builtin: true, on: false, isVideo: false },
   { id: 'system', type: 'system', name: 'System Audio', color: 'sys', status: '—', builtin: true, on: false, isVideo: false },
 ]);
+const sourceController = new CaptureSourceController({
+  startSource: (sourceId, action) => sourceStartup.startSource(sourceId, action),
+  isClosing: () => captureLifecycle.isClosing,
+  assertCameraMutable: sourceId => mediaSources.assertCameraMutable(sourceId),
+  acquireSource: async(source, options) => {
+    const studioSource = sources.find(candidate => candidate.id === source.id);
+    if (!studioSource) return;
+    if (studioSource.type === 'screen') {
+      await mediaSources.acquireScreenForSource(studioSource.id, deviceIdMap[studioSource.name]);
+      console.log('[CaptureStudio] Screen acquired, stream:', mediaSources.screenStream.value ? 'active' : 'null', 'tracks:', mediaSources.screenStream.value?.getVideoTracks().length);
+      if (!captureLifecycle.isClosing) updateStreamAssignments();
+    } else if (studioSource.type === 'camera') {
+      await mediaSources.acquireCameraForSource(studioSource.id, options.useSystemDefault ? undefined : deviceIdMap[studioSource.name]);
+      const stream = mediaSources.cameraStreams[studioSource.id];
+      console.log('[CaptureStudio] Camera acquired:', studioSource.id, stream ? 'active' : 'null', 'tracks:', stream?.getVideoTracks().length);
+      if (!captureLifecycle.isClosing) updateStreamAssignments();
+    } else if (studioSource.type === 'mic') {
+      await audioOwnership.acquireMic(['webm-opus', 'pcm-s16le'], () => captureLifecycle.isClosing);
+    } else if (studioSource.type === 'system') {
+      await enableSystemAudio();
+    }
+  },
+  releaseSource: async(source) => {
+    const studioSource = sources.find(candidate => candidate.id === source.id);
+    if (!studioSource) return;
+    if (studioSource.type === 'screen') {
+      mediaSources.releaseScreen(studioSource.id);
+    } else if (studioSource.type === 'camera') {
+      await mediaSources.releaseCamera(studioSource.id);
+    } else if (studioSource.type === 'mic') {
+      await audioOwnership.releaseMic();
+    } else if (studioSource.type === 'system') {
+      await disableSystemAudio();
+    }
+  },
+  setStatusMessage: message => { statusMessage.value = message; },
+  afterSourceChange: () => {
+    autoAssign();
+    updateStreamAssignments();
+    console.log('[CaptureStudio] After autoAssign:', {
+      layout: currentLayout.value,
+      primary: assign.primary,
+      pip: assign.pip,
+      videoSources: videoSources.value.map(source => source.id),
+      screenStream: mediaSources.screenStream.value ? 'active' : 'null',
+      cameraStream: mediaSources.cameraStream.value ? 'active' : 'null',
+      primaryStream: primaryStream.value ? 'active' : 'null',
+    });
+  },
+  reportFailure: (source, error) => console.error(`[CaptureStudio] Failed to acquire ${source.type}:`, error instanceof Error ? error.message : error),
+});
+const defaultSourceStartup = new CaptureWatchDefaultSourceStartup({
+  sources,
+  ensureSourceOn: (source, options) => {
+    const studioSource = sources.find(candidate => candidate.id === source.id);
+    return studioSource ? sourceController.ensureSourceOn(studioSource, options) : Promise.resolve();
+  },
+});
 const selectedScreenSourceIds = reactive<Record<string, string>>({});
 const selectedScreenAreas = reactive<Record<string, boolean>>({});
 const contextMenuRouter = new CaptureContextMenuRouter();
@@ -819,6 +894,8 @@ function autoAssign() {
   } else if (currentLayout.value === 'screenonly' || currentLayout.value === 'camonly') {
     if (vids.length >= 2) currentLayout.value = 'pip';
   }
+
+  pipAssignmentPolicy.apply(assign, vids, currentLayout.value);
 }
 
 function readManifestTrackFiles(sessionDir: string): Record<string, string> {
@@ -872,61 +949,8 @@ async function disableSystemAudio(): Promise<void> {
 }
 
 // ─── Source toggles (wired to real capture) ───
-async function toggleSrc(src: Source) {
-  return sourceStartup.startSource(async() => {
-  if (captureLifecycle.isClosing) return;
-  if (src.type === 'camera') {
-    try { mediaSources.assertCameraMutable(src.id); }
-    catch (error: any) { statusMessage.value = error.message; return; }
-  }
-  console.log('[CaptureStudio] toggleSrc:', src.id, src.type, 'currently on:', src.on, '→', !src.on);
-  src.on = !src.on;
-
-  if (src.on) {
-    try {
-      if (src.type === 'screen') {
-        await mediaSources.acquireScreenForSource(src.id, deviceIdMap[src.name]);
-        console.log('[CaptureStudio] Screen acquired, stream:', mediaSources.screenStream.value ? 'active' : 'null', 'tracks:', mediaSources.screenStream.value?.getVideoTracks().length);
-        if (!captureLifecycle.isClosing) updateStreamAssignments();
-      } else if (src.type === 'camera') {
-        await mediaSources.acquireCameraForSource(src.id, deviceIdMap[src.name]);
-        const stream = mediaSources.cameraStreams[src.id];
-        console.log('[CaptureStudio] Camera acquired:', src.id, stream ? 'active' : 'null', 'tracks:', stream?.getVideoTracks().length);
-        if (!captureLifecycle.isClosing) updateStreamAssignments();
-      } else if (src.type === 'mic') {
-        await audioOwnership.acquireMic(['webm-opus', 'pcm-s16le'], () => captureLifecycle.isClosing);
-      } else if (src.type === 'system') {
-        await enableSystemAudio();
-      }
-    } catch (e: any) {
-      console.error(`[CaptureStudio] Failed to acquire ${ src.type }:`, e.message || e);
-      src.on = false; // revert toggle on failure
-    }
-  } else {
-    if (src.type === 'screen') {
-      mediaSources.releaseScreen(src.id);
-    } else if (src.type === 'camera') {
-      await mediaSources.releaseCamera(src.id);
-    } else if (src.type === 'mic') {
-      await audioOwnership.releaseMic();
-    } else if (src.type === 'system') {
-      await disableSystemAudio();
-    }
-  }
-
-  if (captureLifecycle.isClosing) { src.on = false; return; }
-  autoAssign();
-  updateStreamAssignments();
-  console.log('[CaptureStudio] After autoAssign:', {
-    layout:        currentLayout.value,
-    primary:       assign.primary,
-    pip:           assign.pip,
-    videoSources:  videoSources.value.map(s => s.id),
-    screenStream:  mediaSources.screenStream.value ? 'active' : 'null',
-    cameraStream:  mediaSources.cameraStream.value ? 'active' : 'null',
-    primaryStream: primaryStream.value ? 'active' : 'null',
-  });
-  });
+function toggleSrc(src: Source, options: { useSystemDefault?: boolean } = {}) {
+  return sourceController.toggleSource(src, options);
 }
 
 // ─── Layout selection ───
@@ -1624,7 +1648,22 @@ function sourceActionItems(sourceId: string): CtxMenuItem[] {
   ];
 }
 
-async function showScreenContextMenu(e: MouseEvent, sourceId = 'screen') {
+function showPipSlotMenu(slot?: CapturePipSlot): CtxMenuItem | null {
+  if (currentLayout.value !== 'pip' || !slot) return null;
+  return {
+    id: 'sub-show',
+    label: 'Show',
+    children: pipSlotPicker.options(slot, assign, sources).map(option => ({
+      id: option.id,
+      label: option.label,
+      active: option.active,
+      action: () => pipSlotPicker.pick(slot, option.id, assign, sources),
+    })),
+    action: () => {},
+  };
+}
+
+async function showScreenContextMenu(e: MouseEvent, sourceId = 'screen', slot?: CapturePipSlot) {
   try {
     const targetSource = sources.find(source => source.id === sourceId && source.type === 'screen');
     if (!targetSource) return;
@@ -1664,7 +1703,9 @@ async function showScreenContextMenu(e: MouseEvent, sourceId = 'screen') {
       },
     ];
 
+    const showItem = showPipSlotMenu(slot);
     ctxMenu.items = [
+      ...(showItem ? [showItem] : []),
       ...sourceActionItems(sourceId),
       { id: 'sub-sources', label: 'Sources', children: sourceChildren, action: () => {} },
       { id: 'sub-quality', label: 'Quality', children: qualityChildren, action: () => {} },
@@ -1738,7 +1779,7 @@ const cameraContextItems = computed(() => {
 });
 watch(mediaSources.cameraEffectError, message => { if (message) statusMessage.value = message; });
 
-async function showCameraContextMenu(e: MouseEvent, sourceId = 'cam') {
+async function showCameraContextMenu(e: MouseEvent, sourceId = 'cam', slot?: CapturePipSlot) {
   try {
     activeCameraMenuSourceId.value = sourceId;
     const cameras = await mediaSources.listVideoDevices();
@@ -1755,7 +1796,9 @@ async function showCameraContextMenu(e: MouseEvent, sourceId = 'cam') {
       ['1080p', '720p', '480p'], 'Auto (device default)',
     );
 
+    const showItem = showPipSlotMenu(slot);
     ctxMenu.items = [
+      ...(showItem ? [showItem] : []),
       ...sourceActionItems(sourceId),
       { id: 'sub-sources', label: 'Sources', children: deviceChildren, action: () => {} },
       { id: 'sub-quality', label: 'Quality', children: qualityChildren, action: () => {} },
@@ -2035,6 +2078,7 @@ function onKeyDown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (addPopupOpen.value) { addPopupOpen.value = false; return }
     if (ctxMenu.visible) { ctxMenu.visible = false; return }
+    if (playbackOpen.value) { closePlayback(); return }
   }
 
   // Cmd+Shift+R: toggle recording
@@ -2303,12 +2347,10 @@ onMounted(async() => {
   watch(() => mediaSources.screenQuality.value, v => { settings.screenQuality.value = v });
   watch(() => mediaSources.cameraQuality.value, v => { settings.cameraQuality.value = v });
 
-  // 4. Auto-enable mic
-  loadingMessage.value = 'Enabling microphone...';
-  const micSrc = sources.find(s => s.id === 'mic');
-  if (micSrc && !micSrc.on) {
-    await toggleSrc(micSrc);
-  }
+  // 4. Auto-enable default camera and mic independently. Leaving the device ID
+  // unset lets the platform choose the current system default at this open.
+  loadingMessage.value = 'Enabling camera and microphone...';
+  await defaultSourceStartup.startDefaults();
 
   // 5. Set initial layout and start meters
   autoAssign();
@@ -2744,6 +2786,8 @@ html, body {
   display: flex; gap: 3px; padding: 4px; background: var(--bg-surface);
   border: 1px solid var(--border-default); border-radius: 10px; z-index: 10;
 }
+/* The layout bar is 30px tall with 4px vertical padding and a 1px border, positioned 16px from the top. */
+.capture-studio-app { --capture-studio-header-clearance: calc(16px + 30px + 8px + 2px); }
 .layout-btn {
   width: 40px; height: 30px; background: none; border: 1px solid transparent;
   border-radius: 6px; cursor: pointer; display: flex; align-items: center; justify-content: center;
@@ -3184,9 +3228,13 @@ html, body {
 
 .playback-header {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 12px 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 52px 16px 12px 88px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
 }
+
+.playback-header-leading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.playback-header button { -webkit-app-region: no-drag; }
+.playback-back-btn { white-space: nowrap; }
 
 .playback-title {
   font-size: 14px; font-weight: 600; color: var(--text-primary); letter-spacing: 0.02em;
@@ -3214,11 +3262,17 @@ html, body {
 
 .playback-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   padding: 16px;
   overflow-y: auto;
-  flex: 1;
+  overscroll-behavior: contain;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+@media (max-width: 760px) {
+  .playback-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 .playback-tile {

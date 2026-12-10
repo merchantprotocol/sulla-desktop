@@ -16,7 +16,7 @@
       :class="{ recording, hidden: cameraShape === 'hidden' }"
       :style="{ borderRadius: bubbleRadius }"
       @dblclick="$emit('swap')"
-      @contextmenu.prevent="$emit(pipSource?.type === 'screen' ? 'show-screen-menu' : 'show-camera-menu', $event, pipSource?.id)"
+      @contextmenu.prevent="$emit(pipSource?.type === 'screen' ? 'show-screen-menu' : 'show-camera-menu', $event, pipSource?.id, 'pip')"
     >
       <div class="live-source-controls">
         <button type="button" class="live-source-action" :aria-label="pausedSources[pipSource.id] ? `Resume ${pipSource.name || 'source'}` : `Pause ${pipSource.name || 'source'}`" @click.stop="$emit('toggle-pause', pipSource.id)">{{ pausedSources[pipSource.id] ? '▶' : 'Ⅱ' }}</button>
@@ -76,8 +76,8 @@ const props = defineProps<{
 defineEmits<{
   (e: 'update:cameraShape', shape: string): void;
   (e: 'swap'): void;
-  (e: 'show-camera-menu', event: MouseEvent, sourceId?: string): void;
-  (e: 'show-screen-menu', event: MouseEvent, sourceId?: string): void;
+  (e: 'show-camera-menu', event: MouseEvent, sourceId?: string, slot?: 'pip'): void;
+  (e: 'show-screen-menu', event: MouseEvent, sourceId?: string, slot?: 'pip'): void;
   (e: 'toggle-pause', sourceId: string): void;
   (e: 'remove-source', sourceId: string): void;
 }>();

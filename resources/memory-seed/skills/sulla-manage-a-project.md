@@ -16,7 +16,7 @@ scope: [sulla-projects]
 4. Keep task lines in this form: `- [ ] task — status · priority · @owner`. Allowed status values are `backlog`, `todo`, `doing`, `review`, `blocked`, `done`, and `cancelled`; priority is `critical`, `high`, `medium`, or `low`.
 5. Change only the task you own. Add a short outcome with evidence, links, and an undo path under that task. Preserve the file's version history.
 6. Mark a completed task `- [x]` with status `done`; cancel rather than delete a task and record the reason.
-7. Keep plans, specs, decisions, and progress notes in the same project folder. Do not leave agent scratch, logs, briefs, test data, or build output there; use `/mnt/worktrees/_scratch/<job>/` or the agent workspace and clean it up.
+7. Keep plans, specs, decisions, and progress notes in the same project folder. Do not leave agent scratch, logs, briefs, test data, or build output there; keep those in your own container's working directory or `/tmp` and clean them up before you finish.
 8. Create a new project only when the goal is durable, multi-session, and no existing project fits. Give its folder a real description immediately and create `PROJECT.md` plus `TASKS.md`.
 
 **Check:** `PROJECT.md` states the current goal and status, `TASKS.md` is the sole current checklist, your task has an outcome and evidence, and no scratch files or duplicate task lists remain. Projects normally publish immediately only when their collection does not require approval; inspect the version state instead of assuming.

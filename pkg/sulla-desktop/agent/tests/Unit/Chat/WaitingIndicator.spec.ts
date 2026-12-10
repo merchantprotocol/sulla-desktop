@@ -8,6 +8,7 @@
 import { mount } from '@vue/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import TypingBubble from '@pkg/pages/chat/components/transcript/TypingBubble.vue';
 import TurnWaiting from '@pkg/pages/chat/components/transcript/TurnWaiting.vue';
 import { NO_RESPONSE_AFTER_MS, waitingLabel, waitingOn } from '@pkg/pages/chat/messages/waitingStatus';
 
@@ -18,6 +19,18 @@ afterEach(() => { vi.useRealTimers() });
 
 describe('a sent message never looks like it vanished', () => {
   // risk: the user sent a message, the chat ran, and nothing at all was shown
+  it('shows a stalled turn and its last tool even after an interim reply', async() => {
+    const bubble = mount(TypingBubble, { props: {
+      state: { kind: 'stalled', shouldRender: true, bubbleVisible: true, waitingFallbackVisible: false,
+        toolName: 'read_file', agents: [], retryAvailable: false, errorMessage: null },
+      canStop: true,
+    } });
+    expect(bubble.get('[role="status"]').text()).toContain('No recent progress · Last tool: read_file');
+    await bubble.get('button').trigger('click');
+    expect(bubble.emitted('stop')).toHaveLength(1);
+    bubble.unmount();
+  });
+
   it('shows the wait while running with nothing from Sulla after the message', () => {
     expect(waitingOn([sulla('a', 1), user('b', 2)], true)?.message.id).toBe('b');
   });

@@ -133,7 +133,7 @@ memory_pack: true
 ```
 
 5. Implement only declared behavior. Keep credentials out of source and fixtures. Use exact typed inputs, bounded output, finite workflow loops, fixed image versions, persistent recipe data, and least privilege.
-6. Validate the saved artifact: `sulla marketplace/validate '{"kind":"function","slug":"my-helper"}'`. For workflows also run `sulla meta/validate_sulla_workflow '{"filePath":"/mnt/worktrees/<job>/routine.yaml"}'` and `sulla meta/dry_run_workflow '{"filePath":"/mnt/worktrees/<job>/routine.yaml"}'`.
+6. Validate the saved artifact: `sulla marketplace/validate '{"kind":"function","slug":"my-helper"}'`. For workflows also run `sulla meta/validate_sulla_workflow '{"filePath":"<working-directory>/routine.yaml"}'` and `sulla meta/dry_run_workflow '{"filePath":"<working-directory>/routine.yaml"}'`.
 7. Review every changed Files version with `sulla files/history '{"path":"/mnt/sulla-files/Use Cases/functions/my-helper/function.yaml"}'`. Request activation for each reviewed draft with `sulla files/request_publish '{"file_id":"<file-id>","version_id":"<version-id>","reason":"Validated plugin ready for local testing"}'`. Wait for approval in Decide; a draft is not installed.
 8. Test the active plugin through its real boundary:
    - Function: `sulla function/run '{"slug":"my-helper","inputs":{"text":"sample"}}'`, then inspect `sulla function/runs '{"slug":"my-helper","limit":1,"verbose":true}'`.

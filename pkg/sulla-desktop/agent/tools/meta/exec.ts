@@ -6,13 +6,34 @@
 import { BaseTool, ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 import { normalizeTimeoutMs } from '../util/timeoutUnits';
+import { ExecVmAuditLogger, type ExecVmAuditPort } from './ExecVmAuditLogger';
+import type { BaseThreadState } from '../../nodes/Graph';
+
+export interface ExecCliSession {
+  id: string;
+  prepareCliLease?: () => Promise<void>;
+  revoke: () => void;
+}
+
+export interface ExecCliSessionRegistrar {
+  register(state: BaseThreadState, ttlMs: number): Promise<ExecCliSession | undefined>;
+}
+
+/** Adapts the existing MCP session host into the exec worker's CLI identity port. */
+export class McpExecCliSessionRegistrar implements ExecCliSessionRegistrar {
+  async register(state: BaseThreadState, ttlMs: number): Promise<ExecCliSession | undefined> {
+    const { getMCPServerHost } = await import('@pkg/main/MCPServerHost');
+    const host = getMCPServerHost();
+    return host.running ? host.registerSession(state, ttlMs) : undefined;
+  }
+}
 
 /**
  * Exec Tool - Worker class for execution
  *
- * Commands run inside an isolated Sulla VM, so destructive operations
- * (rm -rf, package installs, service management, etc.) are safe —
- * they cannot affect the host machine.
+ * Bound worker agents run inside their own container by default. Use target
+ * `vm` only when a task truly needs the Sulla runtime VM; unbound calls retain
+ * their existing guest-shell behavior.
  */
 export class ExecWorker extends BaseTool {
   name = '';
@@ -22,10 +43,19 @@ export class ExecWorker extends BaseTool {
     command:     { type: 'string' as const, optional: true, description: 'The exact shell command to run' },
     cmd:         { type: 'string' as const, optional: true, description: 'Alias for command' },
     description: { type: 'string' as const, optional: true, description: 'A short description of what this command does (e.g. "Install dependencies", "Check disk usage"). Displayed to the user.' },
-    cwd:         { type: 'string' as const, optional: true, description: 'Working directory inside the VM to run the command in' },
+    cwd:         { type: 'string' as const, optional: true, description: 'Working directory in the caller\'s environment to run the command in' },
     timeout:     { type: 'number' as const, optional: true, description: 'Timeout in milliseconds (default 120000). Use higher values for long-running installs.' },
     stdin:       { type: 'string' as const, optional: true, description: 'Optional stdin data to pipe into the command' },
+    target:      { type: 'enum' as const, optional: true, enum: ['vm'], description: 'Set to "vm" only when a task truly needs the Sulla runtime VM; default worker-agent exec stays in its own container' },
   };
+
+  constructor(
+    private readonly commandRunner: () => typeof runCommand = () => runCommand,
+    private readonly auditLogger: ExecVmAuditPort = new ExecVmAuditLogger(),
+    private readonly sessionRegistrar: ExecCliSessionRegistrar = new McpExecCliSessionRegistrar(),
+  ) {
+    super();
+  }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const command = String(input.command ?? input.cmd ?? '').trim();
@@ -47,20 +77,29 @@ export class ExecWorker extends BaseTool {
     let revoke: (() => void) | undefined;
     try {
       if (this.state?.metadata?.threadId) {
-        const { getMCPServerHost } = await import('@pkg/main/MCPServerHost');
-        const host = getMCPServerHost();
-        if (host.running) {
-          const session = host.registerSession(this.state, timeoutMs + 60_000);
+        const session = await this.sessionRegistrar.register(this.state, timeoutMs + 60_000);
+        if (session) {
           revoke = session.revoke;
           await session.prepareCliLease?.();
           const quoted = "'" + session.id.replace(/'/g, "'\\''") + "'";
           finalCommand = `export SULLA_TOOL_SESSION=${ quoted }; ${ finalCommand }`;
         }
       }
-      const res = await runCommand(finalCommand, [], {
+      const target = input.target === 'vm' ? 'vm' : undefined;
+      if (target === 'vm') {
+        const metadata = this.state?.metadata as Record<string, any> | undefined;
+        await this.auditLogger.record(
+          this.executionContext?.agent_id ?? metadata?.agentId ?? metadata?.wsChannel,
+          this.executionContext?.job_id ?? metadata?.delegatedJobId ?? metadata?.jobId ?? metadata?.modelDecisionTask?.jobId,
+          command,
+        );
+      }
+
+      const res = await this.commandRunner()(finalCommand, [], {
         timeoutMs,
         maxOutputChars: 160_000,
         runInGuest: true,
+        ...(target ? { target } : {}),
         stdin,
       });
 
@@ -82,4 +121,5 @@ export class ExecWorker extends BaseTool {
       };
     } finally { revoke?.(); }
   }
+
 }

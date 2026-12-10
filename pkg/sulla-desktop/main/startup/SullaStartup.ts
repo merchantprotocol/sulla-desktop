@@ -24,6 +24,7 @@ import { VaultTransferIpc } from './VaultTransferIpc';
 import { VaultViewIpc } from './VaultViewIpc';
 import { InlineBrowserViewIpc } from './InlineBrowserViewIpc';
 import { WindowContextInitializer } from './WindowContextInitializer';
+import { AgentContainerPruneIpc } from '@pkg/main/agentContainerPrune/AgentContainerPruneIpc';
 
 /**
  * Composition root for Sulla's startup and shutdown. Constructing it does no
@@ -57,5 +58,6 @@ export class SullaStartup {
     new RuntimeIpc(),
     new VaultTransferIpc(),
     new InlineBrowserViewIpc(),
+    new AgentContainerPruneIpc(),
   ]);
 }

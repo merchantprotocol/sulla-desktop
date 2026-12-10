@@ -738,6 +738,8 @@ Edit hotspots are `agent/languagemodels/agentModelTiers.ts`, `agent/languagemode
 
 Focused verification passed 106 model/editor/Product Owner tests, with the existing database-backed restart case skipped when no disposable test database was configured. The wider changed-test run passed 281 runnable tests; database-gated suites remained skipped. The affected receipt, decision-routing and Product Owner suites then passed 56 tests after dependency reconciliation. The production agent bundle compiled successfully. The repository typecheck gate still reports unrelated baseline drift already present outside this chunk; no C3-owned production diagnostic remains in the direct high-heap TypeScript run. Native acceptance remains required after the chat consumer chunk is combined: edit a copied Team route, prove an existing parked task resumes once on its captured model, prove a new handoff uses the edited route, and verify both selected and actual response provenance in the UI.
 
+After a minute without a progress event, the chat tail shows “No recent progress” beside the yellow dots and names the last reported tool when available. A locally running turn can be stopped from that row. The status does not automatically replay the turn because its tool actions may already have run.
+
 ## Google Antigravity in Desktop chat
 
 Connect through Integrations and complete Google's browser sign-in. Sulla installs the CLI in its managed VM and keeps the Google profile there. A live, Desktop-owned chat container can request a sandboxed CLI turn for its own thread. Delegated, relayed, unbound and revoked contexts cannot launch it. Each chat resumes only its own saved provider conversation.

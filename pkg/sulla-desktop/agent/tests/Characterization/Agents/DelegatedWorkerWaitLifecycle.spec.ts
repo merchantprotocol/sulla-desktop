@@ -3,13 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import '../../Support/TestHomeEnv';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { TestDatabase } from '../../Support/TestDatabase';
+import { SullaSettingsModel } from '../../../database/models/SullaSettingsModel';
+import { modelRouter, recommendedState } from '../../../languagemodels/modelRouter';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import { AgentWaitRequest } from '../../../services/AgentWaitRequest';
 import { StopPrincipal } from '../../../app/ValueObjects/StopPrincipal';
+import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
@@ -20,6 +25,7 @@ const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? descri
 
 dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
   const database = new TestDatabase();
+  let settingsDirectory: string | undefined;
   let registry: typeof import('../../../tools/agents/jobRegistry');
   let GraphRegistry: typeof import('../../../services/GraphRegistry').GraphRegistry;
   let agentDefinitionService: typeof import('../../../services/AgentDefinitionService').agentDefinitionService;
@@ -27,6 +33,8 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
   let waits: typeof import('../../../services/AgentWaitServices').agentWaitProvider;
 
   beforeAll(async() => {
+    settingsDirectory = await mkdtemp(join(tmpdir(), 'sulla-delegated-wait-lifecycle-'));
+    SullaSettingsModel.setFallbackFilePath(join(settingsDirectory, 'settings.json'));
     await database.initialize();
     process.env.SULLA_DATABASE_URL = database.appUrl();
     process.env.PGOPTIONS = `-csearch_path=${ database.schema },public`;
@@ -41,7 +49,10 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
     lifecycle = (await import('../../../services/AgentJobLifecycleService')).agentJobLifecycle;
     waits = (await import('../../../services/AgentWaitServices')).agentWaitProvider;
   }, 60_000);
-  afterAll(async() => database.dispose());
+  afterAll(async() => {
+    await database.dispose();
+    if (settingsDirectory) await rm(settingsDirectory, { recursive: true, force: true });
+  });
   afterEach(() => vi.restoreAllMocks());
 
   class SpawnHarness extends SpawnAgentWorker {
@@ -56,12 +67,16 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
 
   const launch = async(execute: (state: any, threadId: string, call: number) => Promise<void>) => {
     vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ slug: 'codex-sol-worker', enabled: true, status: 'production', run_location: 'vm' } as any);
+    // Spawn setup reads model routing before executing the scripted graph; keep this legacy fixture independent of persisted user settings.
+    vi.spyOn(modelRouter, 'getEditableState').mockResolvedValue(recommendedState());
     let threadId = '';
     let calls = 0;
     const state: any = { metadata: { wsChannel: 'codex-sol-worker', options: {}, agent: {}, cycleComplete: false }, messages: [] };
     const graph = { execute: vi.fn(async() => {
       calls++;
       await execute(state, threadId, calls);
+      // A scripted graph response must advance output accounting before marking the cycle complete.
+      new TurnOutputCounter(state.metadata).record();
       state.metadata.cycleComplete = true;
       return state;
     }) };
@@ -115,6 +130,10 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
     await vi.waitFor(async() => expect((await waits.repository.pending(run.jobId, 0))?.reason).toBe('message-wait'), { timeout: 2_000, interval: 10 });
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const backend = Object.create(BackendGraphWebSocketService.prototype) as any;
+    backend.activeAborts = new Map();
+    backend.recoveryAbort = new AbortController();
+    const { AgentOrchestratorMessageFormatter } = await import('../../../services/AgentOrchestratorMessageFormatter');
+    backend.orchestratorMessageFormatter = new AgentOrchestratorMessageFormatter();
     expect(await backend.wakeParkedAgent('codex-sol-worker', run.threadId(), 'manager says continue', 'codex-sol-worker')).toBe(true);
     await vi.waitFor(async() => expect((await registry.getJob(run.jobId))?.status).toBe('completed'), { timeout: 2_000, interval: 10 });
     expect(await waits.repository.claim(run.jobId, 0)).toBeNull();

@@ -7,7 +7,7 @@ aliases: [Sulla Desktop, agent harness, environment, platform]
 ---
 
 ## Overview
-Sulla Desktop is an Electron application and agent harness. Its host process runs the UI and service orchestration. Agents do everyday work in an isolated Linux VM. `/mnt/sulla-files` exposes the human's managed Files, while `/mnt/worktrees` holds persistent code and scratch work. The `sulla` CLI reaches built-in tools, integrations, and MCP servers. Subject memory recalls relevant rules, facts, skills, and history before a turn. Agents handle delegated work, workflows automate recurring work, and Files holds durable deliverables and project state. Related pages are `sulla-desktop`, `sulla-vm`, `sulla-files`, `sulla-memory`, `sulla-identity`, `sulla-projects`, and the tool, agent, workflow, function, and Use Case subjects.
+Sulla Desktop is an Electron application and agent harness. Its host process runs the UI and service orchestration. Worker agents do everyday work in their own containers; the Sulla VM and Mac host stay available when a task needs those locations. `/mnt/sulla-files` exposes the human's managed Files. The `sulla` CLI reaches built-in tools, integrations, and MCP servers. Subject memory recalls relevant rules, facts, skills, and history before a turn. Agents handle delegated work, workflows automate recurring work, and Files holds durable deliverables and project state. Related pages are `sulla-desktop`, `sulla-vm`, `sulla-files`, `sulla-memory`, `sulla-identity`, `sulla-projects`, and the tool, agent, workflow, function, and Use Case subjects.
 
 ## Facts
 - Sulla Desktop has three main execution layers: the Electron main process, the Linux Sulla VM, and Vue renderer windows.
@@ -16,10 +16,10 @@ Sulla Desktop is an Electron application and agent harness. Its host process run
 - Integrations use `sulla <account_id>/<slug> '<json>'`; MCP tools use `sulla <account_id>/mcp/<tool> '<json>'`.
 
 ## Rules
-- DO: Run everyday commands with `exec` in the Sulla VM. Why: It isolates work from the host.
-- DON'T: Use `exechost` unless a task truly requires a host-only path, app, daemon, or binary. Why: Host execution affects the human's machine.
+- DO: Work in your own container by default, keeping checkouts, scratch, downloads, and caches in its working directory or `/tmp`. Why: Worker files stay with that worker.
+- DO: Use Sulla VM `exec` or Mac `exechost` when the task truly needs that location. Why: Both remain available for location-specific work.
 - DO: Search with `sulla meta/browse_tools '{"query":"<capability>"}'` before guessing a tool or command. Why: The live catalog is authoritative.
-- DON'T: Leave work in `/` or the VM home directory. Use `/mnt/worktrees`, the current agent workspace, or `/tmp` for throwaway files. Why: The VM root and home directory don't survive a restart; `/tmp` and `/mnt` are on disk.
+- DO: Push code worth keeping to GitHub and save durable plans, reports, decisions, and notes to Sulla Files.
 - DO: Put finished deliverables in `/mnt/sulla-files` after finding the right existing folder. Why: Files is the human-visible, versioned store.
 - DON'T: Put scratch, logs, build output, briefs, or duplicate `-final` files in Files. Why: Files is a shared desk, not a build workspace.
 - DO: Use `ask_user_question` for missing details or choices only the human can decide, and for product-enforced approvals such as Files publication in Decide; do not use it as a blanket action-confirmation gate. Why: blanket action confirmations stall work the human already asked for.

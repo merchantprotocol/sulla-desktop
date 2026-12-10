@@ -32,7 +32,7 @@ export const agentToolManifests: ToolManifest[] = [
             workspacePath: {
               type:        'string',
               optional:    true,
-              description: 'Container agents only: explicit existing worktree under /mnt/worktrees used to seed the job retained isolated clone. Shared Git metadata is never mounted.',
+              description: 'Seeds the job from an existing checkout path. Shared Git metadata is never mounted.',
             },
             label:     { type: 'string', description: 'Optional human-readable label for this task .', optional: true },
             visibility: { type: 'enum', enum: ['hidden', 'tab'], optional: true, description: '"hidden" (default) or "tab". A requested "tab" opens a visible tab when possible; otherwise the task runs hidden and the response and task record carry requestedVisibility and downgradeReason. Never silent.' },

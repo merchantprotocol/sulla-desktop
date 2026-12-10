@@ -33,6 +33,8 @@ export interface ChatHeartbeatStatus extends ChatHeartbeatConfig {
 }
 
 export interface ChatHeartbeatBeat {
+  /** Set by ChatHeartbeatAuthority once at beat production; optional for legacy IPC payloads. */
+  id?:             string;
   threadId:        string;
   createdAt:       number;
   intervalMinutes: number;
