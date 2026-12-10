@@ -42,6 +42,20 @@ export interface GitMirrorCachePort {
   ensure(owner: string, repo: string, context?: ToolExecutionContext): Promise<string>;
 }
 
+export interface GitMirrorMaintenanceResult {
+  repository: string;
+  status: 'repacked' | 'already-consolidated' | 'would-repack' | 'failed';
+  bytesBefore: number;
+  bytesAfter: number;
+  packsBefore: number;
+  /** Not refreshed for 30+ days. Never evicted: clones keep using it through alternates. */
+  unusedForEvictionWindow: boolean;
+}
+
+/** Mirrors unused this long are reported, not evicted (see maintain()). */
+const EVICTION_REPORT_AGE_SECONDS = 30 * 24 * 60 * 60;
+const MAINTENANCE_TIMEOUT_MS = 30 * 60_000;
+
 /** Serializes ensures for one repository inside a service instance. VM flock below
  * extends the same guarantee across graph-bound tool instances and app processes. */
 class GitMirrorCacheLock {
@@ -132,6 +146,90 @@ export class GitMirrorCache implements GitMirrorCachePort {
         await this.logStats(repository, outcome, reason);
       }
     });
+  }
+
+  /**
+   * Consolidates every mirror's packs so repeated fetches stop piling up pack
+   * files: `git pack-refs --all` then `git repack -a -d --keep-unreachable`
+   * under the same per-repo flock ensure() uses. Objects are NEVER pruned:
+   * clones made with --reference-if-able (no --dissociate) borrow them through
+   * objects/info/alternates, including clones inside agent container layers
+   * that the VM cannot enumerate. For the same reason a mirror is never
+   * evicted here; mirrors unused for 30 days are only reported.
+   */
+  async maintain(options: { dryRun?: boolean } = {}): Promise<GitMirrorMaintenanceResult[]> {
+    const listScript = [
+      'set -eu',
+      'root="$1"',
+      '[ -d "$root" ] && [ ! -L "$root" ] || exit 0',
+      '[ "$(realpath -e -- "$root")" = "$root" ] || exit 0',
+      'find "$root" -mindepth 2 -maxdepth 2 -type d -name "*.git" -printf "%P\\n"',
+    ].join('\n');
+    const listed = await this.guest(['sh', '-c', listScript, 'sulla-git-cache-list', this.root], undefined, 60_000);
+    const results: GitMirrorMaintenanceResult[] = [];
+    for (const relative of listed.split('\n').map(line => line.trim()).filter(Boolean)) {
+      const match = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\.git$/.exec(relative);
+      if (!match || ['.', '..'].includes(match[1]) || ['.', '..'].includes(match[2])) continue;
+      const repository = `${ match[1] }/${ match[2] }`;
+      await this.lock.run(repository, async() => {
+        try {
+          results.push(await this.maintainMirror(match[1], match[2], options.dryRun === true));
+        } catch {
+          results.push({ repository, status: 'failed', bytesBefore: 0, bytesAfter: 0, packsBefore: 0, unusedForEvictionWindow: false });
+        }
+      });
+    }
+    return results;
+  }
+
+  private async maintainMirror(owner: string, repo: string, dryRun: boolean): Promise<GitMirrorMaintenanceResult> {
+    const inner = [
+      'set -eu',
+      'cache_root="$1"; owner="$2"; repo="$3"; dry="$4"; evict_age="$5"',
+      'mirror="$cache_root/$owner/$repo.git"',
+      '[ -d "$mirror" ] && [ ! -L "$mirror" ] || { echo "mirror missing 0 0 0 0"; exit 0; }',
+      '[ "$(realpath -e -- "$mirror")" = "$mirror" ] || { echo "mirror missing 0 0 0 0"; exit 0; }',
+      'now="$(date +%s)"; last=0; marker="$mirror/sulla-cache-last-refresh"',
+      'if [ -f "$marker" ]; then last="$(cat "$marker")"; fi',
+      'case "$last" in ""|*[!0-9]*) last=0;; esac',
+      'stale=0; if [ "$last" -gt 0 ] && [ "$((now - last))" -ge "$evict_age" ]; then stale=1; fi',
+      'before="$(du -sb -- "$mirror" | awk \'{print $1}\')"',
+      'packs="$(find "$mirror/objects/pack" -maxdepth 1 -type f -name "*.pack" | wc -l | tr -d "[:space:]")"',
+      'loose="$(git -C "$mirror" count-objects | awk \'{print $1}\')"',
+      'case "$loose" in ""|*[!0-9]*) loose=0;; esac',
+      'if [ "$packs" -le 1 ] && [ "$loose" -eq 0 ]; then echo "mirror consolidated $before $before $packs $stale"; exit 0; fi',
+      'if [ "$dry" = 1 ]; then echo "mirror would-repack $before $before $packs $stale"; exit 0; fi',
+      'git -C "$mirror" -c gc.auto=0 pack-refs --all',
+      'git -C "$mirror" -c gc.auto=0 -c gc.pruneExpire=never -c maintenance.auto=false -c pack.threads=2 repack -a -d --keep-unreachable --quiet',
+      'after="$(du -sb -- "$mirror" | awk \'{print $1}\')"',
+      'echo "mirror repacked $before $after $packs $stale"',
+    ].join('\n');
+    const outer = [
+      'set -eu',
+      'cache_root="$1"; owner="$2"; repo="$3"',
+      'owner_root="$cache_root/$owner"',
+      '[ -d "$owner_root" ] && [ ! -L "$owner_root" ] || { echo "mirror missing 0 0 0 0"; exit 0; }',
+      `flock -x -w 600 "$owner_root/.$repo.lock" timeout 1500 sh -c ${ shellQuote(inner) } sulla-git-cache-maintain "$@"`,
+    ].join('\n');
+    const output = await this.guest(
+      ['sh', '-c', outer, 'sulla-git-cache', this.root, owner, repo, dryRun ? '1' : '0', String(EVICTION_REPORT_AGE_SECONDS)],
+      undefined,
+      MAINTENANCE_TIMEOUT_MS,
+    );
+    const parsed = /^mirror (\S+) (\d+) (\d+) (\d+) ([01])$/m.exec(output.trim());
+    const repository = `${ owner }/${ repo }`;
+    if (!parsed) return { repository, status: 'failed', bytesBefore: 0, bytesAfter: 0, packsBefore: 0, unusedForEvictionWindow: false };
+    const status = parsed[1] === 'repacked' ? 'repacked'
+      : parsed[1] === 'consolidated' ? 'already-consolidated'
+        : parsed[1] === 'would-repack' ? 'would-repack' : 'failed';
+    return {
+      repository,
+      status,
+      bytesBefore: Number(parsed[2]),
+      bytesAfter: Number(parsed[3]),
+      packsBefore: Number(parsed[4]),
+      unusedForEvictionWindow: parsed[5] === '1',
+    };
   }
 
   private async isFresh(owner: string, repo: string): Promise<boolean> {

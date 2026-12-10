@@ -294,7 +294,9 @@ export function buildProviderCliInstallCommand(provider: keyof typeof PACKAGES, 
     `  ${ containerSmoke('$prefix') }`,
     'else',
     '  stage=$(/bin/busybox mktemp -d "$parent/.install-XXXXXX")',
-    '  trap \'status=$?; /bin/busybox rm -rf "$stage"; emit_failure "$status"; exit "$status"\' EXIT',
+    // A throwaway npm cache keeps installs from growing root's ~/.npm in the VM.
+    '  npm_cache=$(/bin/busybox mktemp -d "$parent/.npm-cache-XXXXXX")',
+    '  trap \'status=$?; /bin/busybox rm -rf "$stage" "$npm_cache"; emit_failure "$status"; exit "$status"\' EXIT',
     '  phase=worker-abi',
     `  worker_abi=$(${ workerAbi })`,
     '  set -- $worker_abi',
@@ -306,11 +308,11 @@ export function buildProviderCliInstallCommand(provider: keyof typeof PACKAGES, 
     '  native_package=""',
     `  if [ "$cli_provider" = claude-code ]; then native_package=${ shellQuote(packageName) }-linux-"$worker_cpu"; if [ "$worker_libc" = musl ]; then native_package="$native_package-musl"; fi; fi`,
     '  phase=dependency-lock',
-    `  npm install --prefix "$stage" --package-lock-only --ignore-scripts --save-exact --no-fund --no-audit --registry=https://registry.npmjs.org ${ shellQuote(`${ packageName }@${ version }`) }`,
+    `  npm install --cache "$npm_cache" --prefix "$stage" --package-lock-only --ignore-scripts --save-exact --no-fund --no-audit --registry=https://registry.npmjs.org ${ shellQuote(`${ packageName }@${ version }`) }`,
     '  phase=dependency-audit',
     `  node -e ${ shellQuote(audit) } "$stage/package-lock.json" ${ shellQuote(packageName) } ${ shellQuote(version) } "$native_package"`,
     '  phase=dependency-install',
-    '  npm ci --prefix "$stage" --ignore-scripts --engine-strict --libc="$worker_libc" --os=linux --cpu="$worker_cpu" --no-fund --no-audit --registry=https://registry.npmjs.org',
+    '  npm ci --cache "$npm_cache" --prefix "$stage" --ignore-scripts --engine-strict --libc="$worker_libc" --os=linux --cpu="$worker_cpu" --no-fund --no-audit --registry=https://registry.npmjs.org',
     '  phase=native-materialization',
     `  node -e ${ shellQuote(nativeMaterialization) } "$stage" ${ shellQuote(packageName) } ${ shellQuote(version) } "$cli_provider" "$worker_cpu" "$worker_libc"`,
     '  phase=staged-binary-check',
@@ -320,6 +322,7 @@ export function buildProviderCliInstallCommand(provider: keyof typeof PACKAGES, 
     `  ${ containerSmoke('$stage') }`,
     '  phase=activation',
     '  /bin/busybox mv "$stage" "$prefix"',
+    '  /bin/busybox rm -rf "$npm_cache"',
     '  trap - EXIT',
     'fi',
   ].join('\n');
@@ -363,6 +366,27 @@ async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, v
     await SullaSettingsModel.set(SETTING, { ...saved, [typedProvider]: version }, 'json');
   } catch {
     throw new ProviderCliUpdateError('activation', typedProvider);
+  }
+  await pruneOldProviderCliVersions();
+}
+
+/** Keep the new selection plus one previous version; anything else no container mounts goes. Best-effort. */
+async function pruneOldProviderCliVersions(): Promise<void> {
+  try {
+    const [{ ProviderCliVersionPruner }, { GuestDirectoryJanitor, GuestScriptRunner }, { runGuest }] = await Promise.all([
+      import('./ProviderCliVersionPruner'),
+      import('@pkg/main/vmStorageRetention/GuestShellScripts'),
+      import('@pkg/agent/services/GuestRuntimeTransport'),
+    ]);
+    const janitor = new GuestDirectoryJanitor(new GuestScriptRunner({ run: (args, options) => runGuest(args, options?.input, options?.timeoutMs) }));
+    const pruner = new ProviderCliVersionPruner(
+      { read: async() => await SullaSettingsModel.get(SETTING, {}) as Record<string, unknown> },
+      janitor,
+      newerCliRelease,
+    );
+    await pruner.prune();
+  } catch (error) {
+    console.warn('[provider-cli] Old CLI version cleanup after install failed:', error instanceof Error ? error.message : String(error));
   }
 }
 
