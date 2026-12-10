@@ -39,6 +39,7 @@ interface DockerResponse<T> {
 export interface ContainerRuntimeDriver {
   create(spec: ContainerSpec): Promise<string>;
   start(id: string): Promise<void>;
+  stop?(id: string, timeoutSeconds?: number): Promise<void>;
   inspect(id: string): Promise<any>;
   remove(id: string, force?: boolean): Promise<void>;
   list(label?: string): Promise<any[]>;
@@ -107,6 +108,14 @@ export class DockerRuntimeDriver implements ContainerRuntimeDriver {
 
   async start(id: string): Promise<void> {
     await this.request('POST', `/containers/${ encodeURIComponent(id) }/start`);
+  }
+
+  async stop(id: string, timeoutSeconds = 5): Promise<void> {
+    try {
+      await this.request('POST', `/containers/${ encodeURIComponent(id) }/stop?t=${ Math.max(0, Math.floor(timeoutSeconds)) }`);
+    } catch (error) {
+      if (!String(error).includes('304') && !String(error).includes('404')) throw error;
+    }
   }
 
   async inspect(id: string): Promise<any> {

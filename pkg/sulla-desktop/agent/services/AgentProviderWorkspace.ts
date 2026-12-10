@@ -231,6 +231,17 @@ export class AgentProviderWorkspaceResolver {
     return storagePath;
   }
 
+  /** New worker containers own their workspace layer; no bind source exists to infer. */
+  containerLocalPathFromInventory(workingDir: string): string {
+    this.assertRawAbsolutePath(workingDir, 'Agent provider workspace inventory working directory');
+    const resolved = path.posix.resolve(workingDir);
+    if (resolved !== '/workspace' && !resolved.startsWith('/workspace/') &&
+      !resolved.startsWith(`${ path.posix.resolve(GUEST_CONVERSATIONS_ROOT) }/`)) {
+      throw new Error('Agent provider workspace inventory has an unexpected container-local working directory');
+    }
+    return resolved;
+  }
+
   private providerPathFor(agentId: string): string {
     this.assertAgentId(agentId);
     const aliasRoot = AgentProviderWorkspaceResolver.ALIAS_ROOT;
