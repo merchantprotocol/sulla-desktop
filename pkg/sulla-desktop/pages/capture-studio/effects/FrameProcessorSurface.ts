@@ -123,6 +123,19 @@ export class FrameProcessorSurface {
     return this.closeTask;
   }
 
+  /** Follow live camera size changes (applyConstraints while effects run) so output stays at native size. */
+  private matchFrameSize(frame: CameraFrame): void {
+    const sized = frame as unknown as { displayWidth?: number; displayHeight?: number };
+    const width = sized.displayWidth ?? 0; const height = sized.displayHeight ?? 0;
+    if (width <= 0 || height <= 0 || (width === this.input.width && height === this.input.height)) return;
+    for (const canvas of [this.input, this.output]) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const context = this.input.getContext('2d');
+    if (context) { context.imageSmoothingEnabled = true; context.imageSmoothingQuality = 'high'; }
+  }
+
   private async pump(
     compose: (timestampMilliseconds: number) => Promise<void>,
     resolveReady: () => void,
@@ -154,6 +167,7 @@ export class FrameProcessorSurface {
         const inputFrame = result.value;
         let outputFrame: CameraFrame | undefined;
         try {
+          this.matchFrameSize(inputFrame);
           context.drawImage(inputFrame, 0, 0, this.input.width, this.input.height);
           await compose(inputFrame.timestamp / 1000);
           if (this.stopped) return;
