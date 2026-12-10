@@ -378,7 +378,6 @@ def main(mounts):
     src, dst = Path(src), Path(dst)
     require(dst.name == 'workspace' and dst.parent.parent == Path(conversations) and
             re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]*', dst.parent.name), 'invalid conversation workspace')
-    require(src.is_relative_to('/mnt/worktrees') and src != Path('/mnt/worktrees'), 'invalid checkout')
     require(int(uid) > 0 and int(gid) > 0, 'invalid seed identity')
     with Handles() as h:
         home = Path(private)
