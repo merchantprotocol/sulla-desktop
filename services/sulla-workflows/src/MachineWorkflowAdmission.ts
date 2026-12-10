@@ -96,12 +96,11 @@ export class MachineWorkflowAdmission {
       await this.emitSafely(run, 'workflow_started', { workflowName: run.workflow_name ?? '' });
       try {
         // Submit in FIFO order without blocking manager startup on runner handshakes.
-        void this.launcher(run.execution_id).catch((error) => {
-          this.onError(error);
-          void this.drain().catch(drainError => this.onError(drainError));
+        void this.launcher(run.execution_id).catch(error => {
+          void this.handleLaunchFailure(run.execution_id, error).catch(failure => this.onError(failure));
         });
       } catch (error) {
-        this.onError(error);
+        void this.handleLaunchFailure(run.execution_id, error).catch(failure => this.onError(failure));
       }
     }
   }
@@ -126,6 +125,21 @@ export class MachineWorkflowAdmission {
       await this.emit(run.execution_id, run.workflow_id, type, payload);
     } catch (error) {
       this.onError(error);
+    }
+  }
+
+  private async handleLaunchFailure(executionId: string, error: unknown): Promise<void> {
+    this.onError(error);
+    try {
+      const failed = await this.repository.failUnownedRunnerLaunch(executionId);
+      if (failed) await this.emitSafely(failed, 'workflow_failed', { error: 'runner_launch_failed' });
+    } catch (settleError) {
+      this.onError(settleError);
+    }
+    try {
+      await this.drain();
+    } catch (drainError) {
+      this.onError(drainError);
     }
   }
 }

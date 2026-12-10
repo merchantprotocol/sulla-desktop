@@ -752,7 +752,6 @@ async function main(): Promise<void> {
   await establishLegacyOwnership();
   const reconciled = await abandonedRuns.reap();
   if (reconciled.length) console.warn(`[workflow-manager] Settled ${ reconciled.length } abandoned workflow run(s) at startup`);
-  await machineWorkflowAdmission.start();
   const lockClient = await pool.connect();
   lockClient.on('error', (error) => {
     if (schedulerLeader) guard.fatal('scheduler lock connection lost', error);
@@ -760,10 +759,11 @@ async function main(): Promise<void> {
   });
   schedulerLeader = (await lockClient.query(`SELECT pg_try_advisory_lock(hashtext('sulla-workflow-manager')) AS acquired`)).rows[0].acquired === true;
   if (!schedulerLeader) console.warn('[workflow-manager] Another manager owns triggers; API remains healthy without scheduling');
+  if (schedulerLeader) await machineWorkflowAdmission.start();
   await refreshSchedules();
   setInterval(() => resumeDueRuns().catch(error => console.error('[workflow-manager] wait scan failed:', error)), 1_000).unref();
   setInterval(() => abandonedRuns.reap()
-    .then(() => machineWorkflowAdmission.drain())
+    .then(() => schedulerLeader ? machineWorkflowAdmission.drain() : undefined)
     .catch(error => console.error('[workflow-manager] runner reconciliation failed:', error)), 5_000).unref();
   const server = app.listen(config.port, '0.0.0.0', () => console.log(`[workflow-manager] listening on :${ config.port }; schedulerLeader=${ schedulerLeader }`));
   guard.handleSignals(async() => {

@@ -665,6 +665,8 @@ export interface RoutineExecutionOptions {
   allowConcurrent?:    boolean;
   /** Queue behind protected-routine capacity instead of failing on backpressure. */
   waitForCapacity?:    boolean;
+  /** Propagated cancellation for in-process machine-admission waiting. */
+  signal?:             AbortSignal;
   /** Protected automation class used by the global mechanical-work limiter. */
   routineKind?:        'planning' | 'execution' | 'review' | 'repair' | 'dreaming' | 'other';
 }
@@ -725,9 +727,6 @@ async function executeRoutineInternal(
     throw new Error('executeRoutine: workflowId is required');
   }
 
-  const { getWorkflowManagerClient } = await import('@pkg/agent/services/WorkflowManagerClient');
-  await getWorkflowManagerClient().assertInProcessAdmissionPermitted();
-
   const { RoutineConcurrencyPolicy } = await import('@pkg/agent/services/RoutineConcurrencyPolicy');
   const { WorkflowModel } = await import('@pkg/agent/database/models/WorkflowModel');
   const workflow = await WorkflowModel.findById(workflowId);
@@ -778,6 +777,7 @@ async function executeRoutineInternal(
         executionScope:     options?.executionScope,
         executionId:        options?.executionId,
         allowConcurrent:    options?.allowConcurrent,
+        admissionSignal:    options?.signal,
       });
     } catch (error) {
       if (routineSlotId) { await RoutineConcurrencyPolicy.release(routineSlotId); routineSlotId = null }

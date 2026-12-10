@@ -38,9 +38,11 @@ export class MachineWorkflowAdmissionRepository {
 
   async counts(): Promise<WorkflowAdmissionCounts> {
     const row = (await this.pool.query<{ running: string | number; queued: string | number }>(
-      `SELECT COUNT(*) FILTER (WHERE status='running' AND parent_execution_id IS NULL)::int AS running,
-              COUNT(*) FILTER (WHERE status='queued')::int AS queued
-         FROM workflow_executions`,
+      `SELECT COUNT(*) FILTER (WHERE e.status='running' AND e.parent_execution_id IS NULL)::int AS running,
+              COUNT(*) FILTER (WHERE e.status='queued')::int AS queued
+         FROM workflow_executions e
+         JOIN workflows w ON w.id=e.workflow_id
+        WHERE w.location='desktop'`,
     )).rows[0];
     return { running: Number(row?.running ?? 0), queued: Number(row?.queued ?? 0) };
   }
@@ -51,8 +53,10 @@ export class MachineWorkflowAdmissionRepository {
 
   async countRunningTopLevel(client: PoolClient): Promise<number> {
     const row = (await client.query<{ count: string | number }>(
-      `SELECT COUNT(*)::int AS count FROM workflow_executions
-        WHERE status='running' AND parent_execution_id IS NULL`,
+      `SELECT COUNT(*)::int AS count
+         FROM workflow_executions e
+         JOIN workflows w ON w.id=e.workflow_id
+        WHERE e.status='running' AND e.parent_execution_id IS NULL AND w.location='desktop'`,
     )).rows[0];
     return Number(row?.count ?? 0);
   }
@@ -62,6 +66,20 @@ export class MachineWorkflowAdmissionRepository {
       'SELECT status FROM workflow_executions WHERE execution_id=$1', [executionId],
     )).rows[0];
     return row?.status ?? null;
+  }
+
+  /** A promoted row that failed before ownership/runner assignment must not hold a machine slot. */
+  async failUnownedRunnerLaunch(executionId: string): Promise<WorkflowAdmissionRun | null> {
+    const row = (await this.pool.query<WorkflowAdmissionRun>(
+      `UPDATE workflow_executions
+          SET status='failed',auto_restart=FALSE,completed_at=COALESCE(completed_at,NOW()),
+              terminal_at=COALESCE(terminal_at,NOW()),terminal_reason='runner_launch_failed',
+              error=COALESCE(error,'runner_launch_failed'),updated_at=NOW()
+        WHERE execution_id=$1 AND status='running' AND parent_execution_id IS NULL
+          AND runner_id IS NULL AND owner_id IS NULL
+        RETURNING execution_id,workflow_id,workflow_name`, [executionId],
+    )).rows[0];
+    return row ?? null;
   }
 
   async failUnlaunchableQueued(client: PoolClient): Promise<WorkflowAdmissionRun[]> {

@@ -409,8 +409,10 @@ export class MCPServerHost {
           resume:     z.boolean().optional().describe('Resume from the most recent checkpoint for this workflow instead of starting fresh.'),
         },
       },
-      async ({ workflowId, message, resume }) => {
-        const result = await activateWorkflowOnState(session.state, { workflowId, message, resume });
+      async ({ workflowId, message, resume }, extra: { signal?: AbortSignal }) => {
+        const result = await activateWorkflowOnState(session.state, {
+          workflowId, message, resume, admissionSignal: extra?.signal,
+        });
         return {
           content: [{ type: 'text' as const, text: result.responseString }],
           isError: !result.ok,
