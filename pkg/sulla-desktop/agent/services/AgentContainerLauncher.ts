@@ -1397,7 +1397,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
   const workspaceSourceBinding = currentAgentContainerRuntime();
   const shouldRecoverExistingWorkspace = Boolean(run.recoverExistingWorkspace || run.persistenceKey);
   let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
-  let capabilityJti = crypto.randomUUID();
+  let capabilityJti: string = crypto.randomUUID();
   let retainedContainer: RetainedAgentContainer | undefined;
   let workspaceRecoveryNotice: string | undefined;
   const lifecycleAbort = new AbortController();
@@ -1915,7 +1915,7 @@ export async function runAgentContainer(run: AgentContainerRun): Promise<AgentCo
   let containerName: string = new AgentContainerNameGenerator().next(run.jobId, run.taskIndex);
   let session: ReturnType<ReturnType<typeof getMCPServerHost>['registerSession']> | undefined;
   let secretDir: string | undefined;
-  let capabilityJti = crypto.randomUUID();
+  let capabilityJti: string = crypto.randomUUID();
   let leases: ContainerSessionLeases | undefined;
   let containerId: string | undefined;
   const workspacePath = AgentContainerWorkspacePolicy.WORKSPACE_ROOT;
