@@ -17,6 +17,8 @@ vi.mock('../../../database/models/AgentJobMessagingModel', () => ({ AgentJobMess
 
 import { CompletionConsumptionRecorder } from '../../../services/CompletionConsumptionRecorder';
 import { ParentInputWaitRecorder } from '../../../services/ParentInputWaitRecorder';
+import { ConsumedInputRegistry, InMemoryConsumedInputStore } from '../../../services/ConsumedInputRegistry';
+import { parentInputWaitRecorderProvider } from '../../../services/ParentInputWaitRecorderProvider';
 import { awaitSteerAcknowledgements, takePendingSteers, injectSteer, markSteerDelivered } from '../../../utils/steerChannel';
 
 const entry = { jobId: 'child-job', taskIndex: 0, results: [{ label: 'worker', status: 'completed' as const, output: 'ready' }] };
@@ -40,6 +42,90 @@ async function activeService() {
   service.dispatchToAgent = vi.fn();
   return { service, state, getGraph };
 }
+
+describe('restored parent-input acknowledgement', () => {
+  // Story: Jonathon's parent agent can consume a restored manager or agent-inbox steer once so that its durable source is not dispatched again
+  // Asked: 2026-12-10 · Source: epic "Silent agent turns stop instead of spinning" final test brief (S5 root cause)
+  // Catches: a saved/restored steer losing its runtime callback and leaving the source row pending for duplicate delivery
+  it.each([
+    ['orchestrator', 'job-message-restored'],
+    ['agent_inbox', 'cloud-a2a:remote-restored'],
+  ] as const)('durably acknowledges a callbackless restored %s steer', async(kind, inputId) => {
+    const pendingJobMessages = new Set(['job-message-restored']);
+    const pendingInboxMessages = new Set(['cloud-a2a:remote-restored']);
+    const consumedInputs = new ConsumedInputRegistry(new InMemoryConsumedInputStore());
+    const acknowledger = {
+      acknowledge: vi.fn(async(waits: any[]) => {
+        for (const wait of waits) {
+          if (wait.kind === 'orchestrator') pendingJobMessages.delete(wait.inputId);
+          if (wait.kind === 'agent_inbox') pendingInboxMessages.delete(wait.inputId);
+        }
+      }),
+    };
+    const recorder = new ParentInputWaitRecorder({ log: () => undefined }, () => 2000, consumedInputs, undefined, acknowledger);
+    const provider = vi.spyOn(parentInputWaitRecorderProvider, 'get').mockReturnValue(recorder);
+    const original: any = {
+      id: `steer-${ kind }`, role: 'user', content: 'restored input',
+      metadata: {
+        inputSource: 'system', steerPending: true,
+        parentInputWait: [{ kind, threadId: 'parent-thread', inputId, queuedAtMs: 1000, deferredAtMs: 1100 }],
+      },
+    };
+    const restored = JSON.parse(JSON.stringify(original));
+
+    markSteerDelivered(restored, 'api_prompt');
+    await awaitSteerAcknowledgements({ messages: [restored] });
+
+    expect(acknowledger.acknowledge).toHaveBeenCalledOnce();
+    expect(kind === 'orchestrator' ? [...pendingJobMessages] : [...pendingInboxMessages]).toEqual([]);
+    expect(await consumedInputs.isConsumed(inputId)).toBe(false);
+    provider.mockRestore();
+  });
+
+  // Story: Jonathon's parent agent can retry only the acknowledgement after a consumed input survives in a follow-up queue
+  // Asked: 2026-12-10 · Source: epic "Silent agent turns stop instead of spinning" final test brief (S5 root cause)
+  // Catches: the run finalizer starting a second model turn for input already recorded as consumed
+  it('filters a consumed restored input from follow-up dispatch while retrying only its source acknowledgement', async() => {
+    const { service, getGraph } = await activeService();
+    const inputId = 'job-message-ack-retry';
+    const pending = new Set([inputId]);
+    const consumedInputs = new ConsumedInputRegistry(new InMemoryConsumedInputStore());
+    await consumedInputs.persistConsumed(inputId);
+    const acknowledger = { acknowledge: vi.fn(async(waits: any[]) => waits.forEach(wait => pending.delete(wait.inputId))) };
+    service.consumedInputRegistry = consumedInputs;
+    service.parentInputWaitRecorder = new ParentInputWaitRecorder({ log: () => undefined }, () => 2000, consumedInputs, undefined, acknowledger);
+    const restored = {
+      id: 'restored', role: 'user', content: 'manager update',
+      metadata: { parentInputWait: [{ kind: 'orchestrator', threadId: 'parent-thread', inputId, queuedAtMs: 1000, deferredAtMs: 1100 }] },
+    };
+
+    const result = await service.filterConsumedFollowUpInputs([restored], []);
+
+    expect(result).toEqual({ leftovers: [], completions: [] });
+    expect(pending.size).toBe(0);
+    expect(service.dispatchToAgent).not.toHaveBeenCalled();
+    getGraph.mockRestore();
+  });
+
+  // Story: Jonathon's parent agent can receive a durable input again after its prior steer is no longer live
+  // Asked: 2026-12-10 · Source: epic "Silent agent turns stop instead of spinning" final test brief (S5 root cause)
+  // Catches: historical delivered messages suppressing a legitimate durable retry
+  it('deduplicates parent input only while an equivalent steer is live and pending', async() => {
+    const { service, state, getGraph } = await activeService();
+    const historical: any = {
+      role: 'user', content: 'old', metadata: {
+        steerPending: false,
+        parentInputWait: [{ kind: 'orchestrator', threadId: 'parent-thread', inputId: 'retry-id', queuedAtMs: 1, deferredAtMs: 2 }],
+      },
+    };
+    state.messages.push(historical);
+
+    expect(service.deferParentInputs('orchestrator', 'parent-thread', ['retry-id'], state)).toHaveLength(1);
+    historical.metadata.steerPending = true;
+    expect(service.deferParentInputs('orchestrator', 'parent-thread', ['retry-id'], state)).toEqual([]);
+    getGraph.mockRestore();
+  });
+});
 
 describe('busy parent input handoff', () => {
   it('injects one helper completion into the active graph and leaves exactly one post-run fallback if unseen', async() => {
