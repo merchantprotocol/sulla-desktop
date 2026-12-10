@@ -14,11 +14,14 @@ export interface CommandRunnerOptions {
   maxOutputChars?: number;
   stdin?:          string;
   runInGuest?: boolean;
+  /** Explicitly run in the Sulla runtime VM even inside a bound worker container. */
+  target?: 'vm';
   /** Override the canonical `paths.sullaRuntime` (rarely needed; tests/migrations only). */
   runtimePath?:    string;
 }
 
-export function commandExecutionTarget(hasContainerRuntime: boolean, runInGuest = false): 'container' | 'vm' | 'host' {
+export function commandExecutionTarget(hasContainerRuntime: boolean, runInGuest = false, target?: CommandRunnerOptions['target']): 'container' | 'vm' | 'host' {
+  if (target === 'vm') return 'vm';
   if (hasContainerRuntime) return 'container';
   return runInGuest ? 'vm' : 'host';
 }
@@ -129,11 +132,12 @@ export async function runCommand(
   options: CommandRunnerOptions = {},
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const runtime = currentAgentContainerRuntime();
+  const target = commandExecutionTarget(Boolean(runtime), options.runInGuest, options.target);
 
-  // An agent-local runtime is the security boundary. Legacy callers still
-  // say runInGuest because that used to mean "not the Electron host";
-  // once a graph is container-bound it must never punch back into the VM.
-  if (runtime && commandExecutionTarget(true, options.runInGuest) === 'container') {
+  // Bound agents remain container-local by default. Only an explicit VM-target
+  // caller may leave that boundary; legacy runInGuest callers still resolve to
+  // the container whenever a binding is active.
+  if (runtime && target === 'container') {
     const rawScript = args.length === 0
       ? command
       : [command, ...args.map(arg => quoteShellArg(arg))].join(' ');
@@ -142,7 +146,7 @@ export async function runCommand(
     return executeSpawn(resolveRuntimePath(options), dockerArgs, options);
   }
 
-  if (commandExecutionTarget(false, options.runInGuest) === 'vm') {
+  if (target === 'vm') {
     const rawScript = args.length === 0
       ? command
       : [command, ...args.map(arg => quoteShellArg(arg))].join(' ');

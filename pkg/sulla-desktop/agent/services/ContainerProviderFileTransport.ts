@@ -9,6 +9,7 @@ import * as path from 'node:path';
 import {
   chmodGuestPath,
   createGuestRuntimeDirectory,
+  ensureGuestRuntimeDirectory,
   GUEST_PROVIDER_FILES_ROOT,
   removeGuestPathAtomic,
   writeGuestFileAtomic,
@@ -59,6 +60,17 @@ export class ContainerProviderFileTransport implements ProviderFileTransport {
     // listing; the Docker bind remains read-only.
     await chmodGuestPath(storageRoot, 0o711);
     return new ContainerProviderFileTransport(storageRoot);
+  }
+
+  /** Reopens the exact bind source of a retained container after the guest was restarted. */
+  static async reopen(storageRoot: string): Promise<ContainerProviderFileTransport> {
+    if (path.posix.dirname(storageRoot) !== GUEST_PROVIDER_FILES_ROOT) {
+      throw new Error('Retained provider-file storage is outside its guest root');
+    }
+    const restored = await ensureGuestRuntimeDirectory(GUEST_PROVIDER_FILES_ROOT, path.posix.basename(storageRoot));
+    if (restored !== storageRoot) throw new Error('Retained provider-file storage path changed during resume');
+    await chmodGuestPath(restored, 0o711);
+    return new ContainerProviderFileTransport(restored);
   }
 
   async write(request: ProviderFileRequest): Promise<ProviderFileRef> {
