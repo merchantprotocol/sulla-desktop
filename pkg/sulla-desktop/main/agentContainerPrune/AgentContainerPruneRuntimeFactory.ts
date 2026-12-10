@@ -6,8 +6,10 @@ import Electron from 'electron';
 import { statfsSync } from 'node:fs';
 import path from 'node:path';
 
+import { DesktopPostgresConnection } from '@pkg/agent/app/Database/DesktopPostgresConnection';
 import { agentJobProvider } from '@pkg/agent/app/Providers/AgentJobServiceProvider';
-import { runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
+import { postgresClient } from '@pkg/agent/database/PostgresClient';
+import { GUEST_CONVERSATIONS_ROOT, runGuest } from '@pkg/agent/services/GuestRuntimeTransport';
 import { DataDiskHealthService } from '@pkg/backend/sullaRuntime/DataDiskHealthService';
 import Logging from '@pkg/utils/logging';
 
@@ -31,6 +33,13 @@ import {
 import { AgentContainerPruner } from './AgentContainerPruner';
 import { AgentContainerPruneScheduler } from './AgentContainerPruneScheduler';
 import type { AgentContainerPruneLogger } from './AgentContainerPruner';
+import { AgentWorkspaceGitStateReporter } from './AgentWorkspaceGitStateReporter';
+import { AgentWorkspaceOwnershipResolver } from './AgentWorkspaceOwnershipResolver';
+import { PersistenceKeyHasher } from './AgentWorkspacePersistenceKeyHasher';
+import { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
+import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
+import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './AgentWorkspaceTaskThreadRepository';
+import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 
 /** Main-process composition root. Behavior remains injectable in the component classes. */
 export class AgentContainerPruneRuntimeFactory {
@@ -41,6 +50,9 @@ export class AgentContainerPruneRuntimeFactory {
     private readonly jobsRepository: Pick<typeof agentJobProvider.jobs, 'job'> = agentJobProvider.jobs,
     private readonly readStatfs: StatfsReader = pathValue => statfsSync(pathValue),
     private readonly logger: AgentContainerPruneLogger = Logging['agent-prune'],
+    private readonly guestScript: GuestScriptRunnerPort = { run: (args, input, timeoutMs) => runGuest(args, input, timeoutMs) },
+    private readonly taskThreads: () => AgentWorkspaceTaskThreadPort = () => new AgentWorkspaceTaskThreadRepository(new DesktopPostgresConnection(postgresClient)),
+    private readonly conversationsRoot: string = GUEST_CONVERSATIONS_ROOT,
   ) {}
 
   createPruner(): AgentContainerPruner {
@@ -51,7 +63,8 @@ export class AgentContainerPruneRuntimeFactory {
     const vmProbe = new VmAgentContainerDiskUsageProbe(guest, vmData);
     const macProbe = new MacDataVolumeDiskUsageProbe(() => this.userDataPath, this.readStatfs);
     const diskUsage = new AgentContainerDiskUsageProbe(vmProbe, macProbe);
-    const inventory = new AgentContainerInventory(docker);
+    const hasher = new PersistenceKeyHasher();
+    const inventory = new AgentContainerInventory(docker, hasher);
     const jobs = new DurableAgentContainerJobRegistry(this.jobsRepository);
     const results = new AgentContainerPruneLastResultStore(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_RESULT_FILE));
     const lock = new FileAgentContainerPruneExecutionLock(path.join(this.userDataPath, AGENT_CONTAINER_PRUNE_LOCK_FILE));
@@ -65,6 +78,22 @@ export class AgentContainerPruneRuntimeFactory {
       lock,
       logger: this.logger,
       config,
+      workspaces: this.createWorkspaceSweeper(config, inventory, hasher),
+    });
+  }
+
+  private createWorkspaceSweeper(
+    config: AgentContainerPruneConfig,
+    inventory: AgentContainerInventory,
+    hasher: PersistenceKeyHasher,
+  ): AgentWorkspaceSweeper {
+    return new AgentWorkspaceSweeper({
+      directories: new GuestConversationWorkspaceRemover(this.guestScript, this.conversationsRoot),
+      references:  inventory,
+      owners:      new AgentWorkspaceOwnershipResolver(this.taskThreads(), hasher),
+      policy:      new AgentWorkspaceRetentionPolicy(config.retentionMs),
+      reporter:    new AgentWorkspaceGitStateReporter(this.logger),
+      logger:      this.logger,
     });
   }
 
