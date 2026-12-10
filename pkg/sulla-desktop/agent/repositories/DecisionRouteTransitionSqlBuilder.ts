@@ -57,7 +57,7 @@ export class DecisionRouteTransitionSqlBuilder {
     return `($3='human' OR (COALESCE((record#>>'{route,holderIndex}')::integer,-1)=$4
       AND ($3='system' OR ($3='agent' AND $5::text<>record->>'conversationId' AND (
         EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(record#>'{route,chain}','[]'::jsonb)) ancestor
-          WHERE ancestor->>'kind'='agent' AND ancestor->>'threadId'=$5)))))`;
+          WHERE ancestor->>'kind'='agent' AND ancestor->>'threadId'=$5))))))`;
   }
 
   private answerActorPredicate(threadParameter: string): string {
