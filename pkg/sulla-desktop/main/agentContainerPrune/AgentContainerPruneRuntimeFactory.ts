@@ -38,7 +38,7 @@ import { AgentWorkspaceOwnershipResolver } from './AgentWorkspaceOwnershipResolv
 import { PersistenceKeyHasher } from './AgentWorkspacePersistenceKeyHasher';
 import { AgentWorkspaceRetentionPolicy } from './AgentWorkspaceRetentionPolicy';
 import { AgentWorkspaceSweeper } from './AgentWorkspaceSweeper';
-import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './AgentWorkspaceTaskThreadRepository';
+import { AgentWorkspaceTaskThreadRepository, type AgentWorkspaceTaskThreadPort } from './repositories/AgentWorkspaceTaskThreadRepository';
 import { GuestConversationWorkspaceRemover, type GuestScriptRunnerPort } from './GuestConversationWorkspaceRemover';
 import { SettingsDrivenAgentContainerPruner, type AgentContainerPruneSettingsPort } from './SettingsDrivenAgentContainerPruner';
 
