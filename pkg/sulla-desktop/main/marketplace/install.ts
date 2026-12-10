@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-/** Database-only marketplace install pipeline. Bundle extraction is temporary. */
+/** Marketplace artifacts are staged and approved through Sulla Files; package and integration installs retain their specialized pipelines. */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,6 +39,7 @@ export interface InstallResult {
   name:              string;
   version:           string;
   alreadyInstalled?: boolean;
+  localEditKept?:    boolean;
   previousVersion?:  string;
   updated?:          boolean;
   warnings?:         string[];
@@ -158,35 +159,40 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
   if (detail.kind === 'agent' && !isSignedMarketplaceManifest(detail.manifest as Record<string, unknown>)) {
     // Unsigned agents keep the manifest-only install path until signatures are required.
     if (marketplaceSignaturesRequired()) throw new Error('Marketplace download is unsigned; installation was refused.');
-    const { installStandaloneArtifact } = await import('./databaseInstaller');
-    const outcome = await installStandaloneArtifact(detail, { manifest: detail.manifest as Record<string, any>, files: {} }, opts.overwrite === true);
+    const { MarketplaceUseCaseInstallService } = await import('./MarketplaceUseCaseInstallService');
+    const outcome = await new MarketplaceUseCaseInstallService().install(
+      'agent', detail.slug, detail.version, detail.id,
+      { 'agent.json': JSON.stringify(detail.manifest, null, 2) },
+    );
     return {
-      kind:             detail.kind,
-      slug:             detail.slug,
-      path:             `database:agent_definitions/${ detail.slug }`,
-      name:             detail.name ?? detail.slug,
-      version:          detail.version,
-      alreadyInstalled: !outcome.installed,
-      updated:          opts.overwrite === true && outcome.installed,
-      ...(outcome.reason ? { warnings: [outcome.reason] } : {}),
+      kind: detail.kind,
+      slug: detail.slug,
+      path: `/mnt/sulla-files/Use Cases/agents/${ detail.slug }`,
+      name: detail.name ?? detail.slug,
+      version: detail.version,
+      localEditKept: outcome.state === 'local-edit-kept',
+      updated: outcome.updated,
+      ...(outcome.warning ? { warnings: [outcome.warning] } : {}),
     };
   }
 
   if (detail.kind === 'agent') {
     const verified = await fetchAndExtract(templateId, detail.manifest);
     try {
-      const { bundleToArtifact, installStandaloneArtifact, readBundleFiles } = await import('./databaseInstaller');
-      const artifact = bundleToArtifact(detail.kind, readBundleFiles(verified.rootPath), detail.slug);
-      const outcome = await installStandaloneArtifact(detail, artifact, opts.overwrite === true);
-    return {
-      kind:             detail.kind,
-      slug:             detail.slug,
-      path:             `database:agent_definitions/${ detail.slug }`,
-      name:             detail.name ?? detail.slug,
-      version:          detail.version,
-      alreadyInstalled: !outcome.installed,
-      updated:          opts.overwrite === true && outcome.installed,
-        ...(outcome.reason ? { warnings: [outcome.reason] } : {}),
+      const { bundleToArtifact, readBundleFiles } = await import('./databaseInstaller');
+      const files = readBundleFiles(verified.rootPath);
+      bundleToArtifact(detail.kind, files, detail.slug);
+      const { MarketplaceUseCaseInstallService } = await import('./MarketplaceUseCaseInstallService');
+      const outcome = await new MarketplaceUseCaseInstallService().install('agent', detail.slug, detail.version, detail.id, files);
+      return {
+        kind: detail.kind,
+        slug: detail.slug,
+        path: `/mnt/sulla-files/Use Cases/agents/${ detail.slug }`,
+        name: detail.name ?? detail.slug,
+        version: detail.version,
+        localEditKept: outcome.state === 'local-edit-kept',
+        updated: outcome.updated,
+        ...(outcome.warning ? { warnings: [outcome.warning] } : {}),
       };
     } finally { rmrfSync(verified.tmpdir) }
   }
@@ -194,7 +200,23 @@ export async function installTemplate(templateId: string, opts: { overwrite?: bo
   const extracted = await fetchAndExtract(templateId, detail.manifest);
   try {
     const { bundleToArtifact, installStandaloneArtifact, isSignedIntegrationPackageManifest, readBundleFiles } = await import('./databaseInstaller');
-    const artifact = bundleToArtifact(detail.kind, readBundleFiles(extracted.rootPath), detail.slug);
+    const files = readBundleFiles(extracted.rootPath);
+    const artifact = bundleToArtifact(detail.kind, files, detail.slug);
+    if (detail.kind !== 'integration') {
+      const { MarketplaceUseCaseInstallService } = await import('./MarketplaceUseCaseInstallService');
+      const outcome = await new MarketplaceUseCaseInstallService().install(detail.kind, detail.slug, detail.version, detail.id, files);
+      const type = detail.kind === 'routine' ? 'workflows' : `${ detail.kind }s`;
+      return {
+        kind: detail.kind,
+        slug: detail.slug,
+        path: `/mnt/sulla-files/Use Cases/${ type }/${ detail.slug }`,
+        name: detail.name ?? detail.slug,
+        version: detail.version,
+        localEditKept: outcome.state === 'local-edit-kept',
+        updated: outcome.updated,
+        ...(outcome.warning ? { warnings: [outcome.warning] } : {}),
+      };
+    }
     const outcome = await installStandaloneArtifact(detail, artifact, opts.overwrite === true);
     return {
       kind:             detail.kind,
@@ -255,5 +277,16 @@ export async function installTemplateWithDependencies(templateId: string, opts: 
 export async function listInstalledIncludingAgents(kinds: MarketplaceKind[] = MARKETPLACE_KINDS): Promise<InstalledArtifact[]> {
   const { listInstalledArtifacts } = await import('./databaseInstaller');
   const allowed = new Set(kinds.filter(kind => kind !== 'package'));
-  return (await listInstalledArtifacts()).filter(item => allowed.has(item.kind)) as InstalledArtifact[];
+  const installed = new Map<string, InstalledArtifact>();
+  for (const item of await listInstalledArtifacts()) {
+    if (allowed.has(item.kind)) installed.set(`${ item.kind }:${ item.slug }`, item as InstalledArtifact);
+  }
+  try {
+    const { MarketplaceUseCaseInstallService } = await import('./MarketplaceUseCaseInstallService');
+    for (const item of await new MarketplaceUseCaseInstallService().listInstalled()) {
+      if (!allowed.has(item.kind)) continue;
+      installed.set(`${ item.kind }:${ item.slug }`, item as InstalledArtifact);
+    }
+  } catch { /* Marketplace inventory should remain available from existing local records while Files is offline. */ }
+  return [...installed.values()];
 }

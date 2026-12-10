@@ -642,6 +642,11 @@ async function onInstall(id: string, includeDependencies = false) {
   const replaces = overwrite && row ? mp.installedEntryFor(row)?.templateId : undefined;
   const result = await (includeDependencies ? mp.installAll(id, { overwrite, replaces }) : mp.install(id, { overwrite, replaces }));
   if (result) {
+    if (result.localEditKept) {
+      window.alert(result.warnings?.[0] || `Local edit kept for ${ result.name }; the Marketplace version was not applied.`);
+
+      return;
+    }
     if (result.alreadyInstalled) {
       window.alert(`${ result.name } is already installed → ${ result.path }`);
 
