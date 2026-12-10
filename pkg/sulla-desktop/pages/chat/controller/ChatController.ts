@@ -251,6 +251,7 @@ export class ChatController {
   private isLoadingOlder = false;
   private historyCursor: string | null = null;
   private historyHasMore = false;
+  private pendingEmptyTerminalCursor = false;
   /** Boundary of the first DB page, restored when scrolling down releases older pages. */
   private firstHistoryPage: ThreadHistoryPage | null = null;
   private readonly historyPage = ref<ThreadHistoryPage>({ hasMore: false, cursor: null });
@@ -285,7 +286,9 @@ export class ChatController {
     const initial: ThreadState = opts.hydrateFrom ?? this.fresh(opts.threadId);
 
     const mergedInitialMessages = this.mergeMessagesByProducerKey(initial.thread.messages, initial.thread.messages);
-    const initialMessages = initial.partialHistory ? mergedInitialMessages : new MessageWindow().trim(mergedInitialMessages);
+    // Database pages and cached tails are already bounded; trimming here would
+    // sever the first page from its keyset cursor before paging is initialized.
+    const initialMessages = mergedInitialMessages;
     this.thread = ref(initialMessages.length === initial.thread.messages.length
       ? initial.thread
       : { ...initial.thread, messages: initialMessages });
@@ -693,11 +696,27 @@ export class ChatController {
   }
 
   setHistoryPage(page: ThreadHistoryPage): void {
+    this.pendingEmptyTerminalCursor = false;
     this.historyCursor = page.cursor;
     this.historyHasMore = page.hasMore;
     this.historyPage.value = { ...page };
     this.partialHistory = page.hasMore;
     if (!page.hasMore) this.removedBeforeMerge.clear();
+  }
+
+  /** Keep a contiguous bounded suffix and re-anchor before it if its prefix was dropped. */
+  private trimToWindow(messages: Message[]): Message[] {
+    const trimmed = new MessageWindow().trim(messages);
+    if (trimmed.length < messages.length) {
+      const firstPage: ThreadHistoryPage = { hasMore: true, cursor: null };
+      this.historyCursor = null;
+      this.historyHasMore = true;
+      this.pendingEmptyTerminalCursor = false;
+      this.historyPage.value = { ...firstPage };
+      this.partialHistory = true;
+      this.firstHistoryPage = { ...firstPage };
+    }
+    return trimmed;
   }
 
   /** Controller-owned keyset paging; transcript components never call paging IPC directly. */
@@ -706,16 +725,21 @@ export class ChatController {
     this.isLoadingOlder = true;
     try {
       const { ipcRenderer } = await import('@pkg/utils/ipcRenderer');
+      const cursor = this.historyCursor;
+      const beforeMessageId = cursor ? undefined : this.thread.value.messages[0]?.id;
       const result = await ipcRenderer.invoke('chat-messages:load-before', {
         threadId: this.thread.value.id,
-        cursor: this.historyCursor ?? undefined,
+        cursor: cursor ?? undefined,
         // No cursor yet (e.g. a cached partial tail): page back from the oldest held message.
-        beforeMessageId: this.historyCursor ? undefined : this.thread.value.messages[0]?.id,
+        beforeMessageId,
         limit,
       });
       if (!result?.success) return 0;
+      // A live trim or restore may re-anchor while IPC is in flight. Discard
+      // that stale page so it cannot replace the newer contiguous boundary.
+      if (this.historyCursor !== cursor || (!cursor && this.thread.value.messages[0]?.id !== beforeMessageId)) return 0;
       const page = result as { data?: Message[]; hasMore?: boolean; cursor?: string | null };
-      this.prependOlder(page.data ?? [], { hasMore: page.hasMore === true, cursor: page.cursor ?? null });
+      this.prependOlder(page.data ?? [], { hasMore: page.hasMore === true, cursor: page.cursor ?? null }, cursor !== null);
       return page.data?.length ?? 0;
     } catch (error) {
       console.error('[ChatController] older message page failed:', error);
@@ -725,7 +749,7 @@ export class ChatController {
     }
   }
 
-  prependOlder(messages: Message[], page?: ThreadHistoryPage): void {
+  prependOlder(messages: Message[], page?: ThreadHistoryPage, cursorUsed = this.historyCursor !== null): void {
     const current = this.thread.value.messages;
     const ids = new Set(current.map(message => message.id));
     const producerKeys = new Set(current.map(message => this.producerKey(message)).filter((key): key is string => Boolean(key)));
@@ -736,13 +760,20 @@ export class ChatController {
       if (producerKey) producerKeys.add(producerKey);
       return true;
     });
-    // A successful page with rows (or a cursor that advances past duplicates)
-    // is authoritative. An empty response must not turn off hasMore/partial
-    // history or clear removals while a transient boundary mismatch is possible.
-    if (page && (prefixed.length > 0 || messages.length > 0 || page.hasMore)) {
+    // Preserve hasMore on a duplicate-only terminal cursor page; its advanced
+    // cursor gets one final empty request to confirm exhaustion.
+    const previousCursor = this.historyCursor;
+    const expectEmptyTerminalCursorPage = page && this.pendingEmptyTerminalCursor;
+    if (page) this.pendingEmptyTerminalCursor = false;
+    const duplicateOnlyTerminalCursorPage = Boolean(page && messages.length > 0 &&
+      prefixed.length === 0 && !page.hasMore && typeof page.cursor === 'string' && page.cursor !== previousCursor);
+    const emptyTerminalCursorPage = cursorUsed && expectEmptyTerminalCursorPage &&
+      messages.length === 0 && !page?.hasMore;
+    if (page && (prefixed.length > 0 || messages.length > 0 || page.hasMore || emptyTerminalCursorPage)) {
       this.setHistoryPage(messages.length > 0 && prefixed.length === 0 && !page.hasMore
         ? { ...page, hasMore: this.historyHasMore }
         : page);
+      if (duplicateOnlyTerminalCursorPage) this.pendingEmptyTerminalCursor = true;
     }
     if (!prefixed.length) return;
     this.olderPagesLoaded++;
@@ -752,12 +783,15 @@ export class ChatController {
   releaseOlderPages(): void {
     if (!this.olderPagesLoaded) return;
     this.olderPagesLoaded = 0;
-    const messages = new MessageWindow().trim(this.thread.value.messages);
+    const currentMessages = this.thread.value.messages;
+    const messages = this.trimToWindow(currentMessages);
+    const droppedRows = messages.length < currentMessages.length;
     this.thread.value = { ...this.thread.value, messages };
-    // The pages just dropped can be fetched again. Keep the initial cursor,
-    // not the cursor at the oldest page we discarded.
+    // If trimming dropped rows, trimToWindow already re-anchored before the
+    // visible suffix. Otherwise restore the initial page's cursor.
     const firstPage = this.firstHistoryPage;
-    if (firstPage) {
+    if (firstPage && !droppedRows) {
+      this.pendingEmptyTerminalCursor = false;
       this.historyCursor = firstPage.cursor;
       this.historyHasMore = firstPage.hasMore;
       this.historyPage.value = { ...firstPage };
@@ -767,7 +801,8 @@ export class ChatController {
 
   appendMessage(m: Message): void {
     m = this.stampAuthor(m);
-    const messages = this.olderPagesLoaded ? [...this.thread.value.messages, m] : new MessageWindow().trim([...this.thread.value.messages, m]);
+    const appended = [...this.thread.value.messages, m];
+    const messages = this.olderPagesLoaded ? appended : this.trimToWindow(appended);
     this.thread.value = {
       ...this.thread.value,
       messages,
@@ -796,7 +831,7 @@ export class ChatController {
     const stamped = this.stampAuthor(message);
     const next = [...messages];
     next.splice(retiredIndex + 1, 0, stamped);
-    const bounded = this.olderPagesLoaded ? next : new MessageWindow().trim(next);
+    const bounded = this.olderPagesLoaded ? next : this.trimToWindow(next);
     this.thread.value = { ...this.thread.value, messages: bounded, updatedAt: Date.now() };
     this.markMessageDirty(stamped);
     this.bus.emit({ kind: 'messageAppended', threadId: this.thread.value.id, message: stamped });
@@ -1374,12 +1409,19 @@ export class ChatController {
   }
 
   /** Requeue durable outbox entries after database restore/merge has settled. */
-  restoreOutbox(messageIds: readonly string[], removedMessageIds: readonly string[], messages: readonly Message[] = []): void {
+  restoreOutbox(messageIds: readonly string[], removedMessageIds: readonly string[], messages: readonly Message[] = []): string[] {
     const savedMessages = new Map(messages.map(message => [String(message.id), message]));
     const cachedMessages = new Map(this.thread.value.messages.map(message => [String(message.id), message]));
-    for (const id of messageIds) {
-      const message = savedMessages.get(String(id)) ?? cachedMessages.get(String(id));
-      if (message) this.dirtySet.markMessageDirty(message);
+    const unresolvedMessageIds: string[] = [];
+    let restoredMessage = false;
+    for (const id of new Set(messageIds.map(String))) {
+      const message = savedMessages.get(id) ?? cachedMessages.get(id);
+      if (message) {
+        this.dirtySet.markMessageDirty(message);
+        restoredMessage = true;
+      } else {
+        unresolvedMessageIds.push(id);
+      }
     }
     const removed = new Set(removedMessageIds.map(String));
     if (removed.size > 0) {
@@ -1390,7 +1432,8 @@ export class ChatController {
         this.thread.value = { ...this.thread.value, messages: messagesWithoutRemoved };
       }
     }
-    if (messageIds.length > 0 || removed.size > 0) this.persist();
+    if (restoredMessage || removed.size > 0) this.persist();
+    return unresolvedMessageIds;
   }
 
   // Every live write to queue / staged / artifacts goes through these, so an id the chat removes is
@@ -1612,10 +1655,10 @@ export class ChatController {
     const mergedMessages = this.mergeMessagesByProducerKey(state.thread.messages, state.thread.messages);
     // Keep every row in a paged database result: its cursor is anchored before
     // that full page. Only cache snapshots are reduced to 60 rows below.
-    const bounded = state.partialHistory ? mergedMessages : new MessageWindow().trim(mergedMessages);
-    const messagesChanged = bounded.length !== state.thread.messages.length ||
-      bounded.some((message, index) => message !== state.thread.messages[index]);
-    const restored = messagesChanged ? { ...state.thread, messages: bounded } : state.thread;
+    const restoredMessages = mergedMessages;
+    const messagesChanged = restoredMessages.length !== state.thread.messages.length ||
+      restoredMessages.some((message, index) => message !== state.thread.messages[index]);
+    const restored = messagesChanged ? { ...state.thread, messages: restoredMessages } : state.thread;
     this.thread.value = backendThreadId ? { ...restored, backendThreadId } : restored;
     // Never rehydrate a non-idle runState across a process restart.
     // The backend (ci.graphRunning via PersonaAdapter.syncRunState) is the

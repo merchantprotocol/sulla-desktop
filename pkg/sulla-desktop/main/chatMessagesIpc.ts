@@ -69,6 +69,7 @@ export class ChatMessagesIpcController implements IpcController {
           success: true,
           data: page.state,
           page: { hasMore: page.hasMore, cursor: page.cursor },
+          approxBytes: page.approxBytes,
         };
       } catch (err) {
         log.error('[ChatMessagesIpc] Failed to load thread state:', err);

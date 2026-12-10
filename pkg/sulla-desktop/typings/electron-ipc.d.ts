@@ -1379,7 +1379,7 @@ export interface IpcMainInvokeEvents {
 
   // #region Chat Messages (persistent storage with DB fallback)
   'chat-messages:save':          (id: string, delta: import('@pkg/agent/database/models/ConversationThreadStore').ChatThreadDelta) => { success: boolean; error?: string };
-  'chat-messages:load':          (id: string, options?: { full?: boolean }) => { success: boolean; data?: any; page?: { hasMore: boolean; cursor: string | null }; error?: string }; 'chat-messages:tool-payload': (input: { threadId: string; toolRunId: string }) => { success: boolean; data?: unknown; error?: string };
+  'chat-messages:load':          (id: string, options?: { full?: boolean }) => { success: boolean; data?: any; page?: { hasMore: boolean; cursor: string | null }; approxBytes?: number; error?: string }; 'chat-messages:tool-payload': (input: { threadId: string; toolRunId: string }) => { success: boolean; data?: unknown; error?: string };
   'chat-messages:load-before':   (input: { threadId: string; cursor?: string; beforeMessageId?: string; limit?: number }) => { success: boolean; data?: any[]; hasMore?: boolean; cursor?: string | null; error?: string };
   'chat-messages:delete':        (id: string) => { success: boolean; error?: string };
   'chat-messages:delete-messages': (input: { threadId: string; messageIds: string[] }) => { success: boolean; error?: string };

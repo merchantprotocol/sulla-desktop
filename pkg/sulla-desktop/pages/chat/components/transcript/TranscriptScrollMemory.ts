@@ -60,6 +60,24 @@ export class TranscriptScrollMemory {
     }
   }
 
+  /** Remove an anchor that cannot be restored so it does not trigger full-history paging next open. */
+  forget(threadId: string): void {
+    if (!threadId) return;
+    this.positions.delete(threadId);
+    try { this.storage?.removeItem(this.storageKey(threadId)); } catch { /* Storage is best-effort. */ }
+    if (!this.storage) return;
+    try {
+      const parsed = JSON.parse(this.storage.getItem(TranscriptScrollMemory.INDEX_KEY) ?? '[]');
+      if (!Array.isArray(parsed)) return;
+      const index = parsed.filter((id): id is string => typeof id === 'string' && id !== threadId);
+      if (index.length !== parsed.length) {
+        this.storage.setItem(TranscriptScrollMemory.INDEX_KEY, JSON.stringify(index));
+      }
+    } catch {
+      // A denied or full session store must not break chat navigation.
+    }
+  }
+
   /** Most-recent-last list of stored thread ids; evicts the oldest past the cap. */
   private touchIndex(threadId: string): void {
     if (!this.storage) return;

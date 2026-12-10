@@ -59,6 +59,8 @@ export interface RestoredThreadOutbox {
   messageIds: string[];
   removedMessageIds: string[];
   messages: Message[];
+  /** Snapshot lets unresolved ids be dropped only if no newer write replaced them. */
+  messageVersions?: Record<string, string>;
 }
 
 interface PendingThreadSave {
@@ -226,7 +228,48 @@ export class LocalStoragePersister implements ThreadPersister {
       messageIds: outbox.messageIds,
       removedMessageIds: outbox.removedMessageIds,
       messages: [...savedMessages.values()],
+      messageVersions: { ...outbox.messageVersions },
     };
+  }
+
+  /** Drop unreplayable message ids without deleting a newer outbox version. */
+  dropUnresolvedOutboxMessages(
+    id: ThreadId,
+    unresolvedIds: readonly string[],
+    expectedVersions: Readonly<Record<string, string | undefined>>,
+  ): void {
+    if (!unresolvedIds.length) return;
+    const current = this.readOutboxRecord(id);
+    const messageIds = new Set(current.messageIds);
+    const removedMessageIds = new Set(current.removedMessageIds);
+    const messageVersions = { ...current.messageVersions };
+    const removalVersions = { ...current.removalVersions };
+    const messages = { ...current.messages };
+    let droppedCount = 0;
+    for (const messageId of new Set(unresolvedIds.map(String))) {
+      if (!messageIds.has(messageId)) continue;
+      const expectedVersion = expectedVersions[messageId] ?? null;
+      const currentVersion = current.messageVersions[messageId] ?? null;
+      if (currentVersion !== expectedVersion) continue;
+      messageIds.delete(messageId);
+      delete messageVersions[messageId];
+      delete messages[messageId];
+      droppedCount++;
+    }
+    if (!droppedCount) return;
+    if (messageIds.size === 0 && removedMessageIds.size === 0) {
+      try { localStorage.removeItem(OUTBOX_KEY(id)); } catch { /* Storage is best-effort. */ }
+    } else {
+      this.writeOutboxRecord(id, {
+        messageIds: [...messageIds],
+        removedMessageIds: [...removedMessageIds],
+        messageVersions,
+        removalVersions,
+        messages,
+      });
+    }
+    console.warn('[LocalStoragePersister] dropped ' + droppedCount +
+      ' unresolved outbox message id(s) for threadId=' + id + '; no replay payload was available');
   }
 
   flushThread(id: ThreadId): void {
@@ -285,7 +328,7 @@ export class LocalStoragePersister implements ThreadPersister {
         };
         if (page.hasMore) loaded.partialHistory = true;
         else delete loaded.partialHistory;
-        const bytes = Number(result.approxBytes) || JSON.stringify(loaded).length * 2;
+        const bytes = typeof result.approxBytes === 'number' ? result.approxBytes : 0;
         console.info(`[LocalStoragePersister] open threadId=${ id } messages=${ loaded.thread.messages.length } bytes≈${ bytes } ms=${ Date.now() - startedAt }`);
         // Restore to localStorage for next time
         if (!opts.preferDatabase) {

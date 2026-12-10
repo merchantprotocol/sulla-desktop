@@ -263,6 +263,9 @@ async function onJump(event: Event): Promise<void> {
 }
 let loadingOlder = false;
 let historyExhausted = false;
+watch(() => controller.hasMoreOlder, hasMore => {
+  if (hasMore) historyExhausted = false;
+}, { flush: 'sync' });
 let pageEpoch = 0;
 let restoreGeneration = 0;
 watch(() => controller.thread.value.id, (_, previousThreadId) => {
@@ -494,15 +497,36 @@ async function restoreVisibleAnchor(anchor: { anchorMessageId: string; offset: n
 }
 
 async function loadPagesUntilAnchor(threadId: string, anchorMessageId: string, generation: number): Promise<void> {
+  const maxPages = 4;
+  const maxRows = 200;
+  let pagesLoaded = 0;
+  let rowsLoaded = 0;
   while (generation === restoreGeneration && controller.thread.value.id === threadId &&
     activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
-    if (controller.messages.value.some(message => String(message.id) === anchorMessageId)) return;
-    if (!controller.hasMoreOlder) { historyExhausted = true; return; }
-    const added = await controller.loadOlder(50);
-    if (generation !== restoreGeneration || controller.thread.value.id !== threadId || !added) return;
+    if (controller.messages.value.some(message => String(message.id) === anchorMessageId)) {
+      scrollMemory.forget(threadId);
+      scrollToBottom();
+      return;
+    }
+    if (!controller.hasMoreOlder) {
+      historyExhausted = true;
+      scrollMemory.forget(threadId);
+      scrollToBottom();
+      return;
+    }
+    if (pagesLoaded >= maxPages || rowsLoaded >= maxRows) break;
+    const added = await controller.loadOlder(Math.min(50, maxRows - rowsLoaded));
+    pagesLoaded++;
+    if (generation !== restoreGeneration || controller.thread.value.id !== threadId) return;
+    rowsLoaded += added;
     if (!controller.hasMoreOlder) historyExhausted = true;
     await nextTick();
     refreshWindowing();
+  }
+  if (generation === restoreGeneration && controller.thread.value.id === threadId &&
+    activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
+    scrollMemory.forget(threadId);
+    scrollToBottom();
   }
 }
 

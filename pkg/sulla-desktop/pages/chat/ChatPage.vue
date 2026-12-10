@@ -332,7 +332,8 @@ function adoptRestoredThread(state: ThreadState, page: { hasMore: boolean; curso
 function restorePendingOutbox(id: ThreadId): void {
   if (controller.thread.value.id !== id) return;
   const outbox = persister.readOutbox(id);
-  controller.restoreOutbox(outbox.messageIds, outbox.removedMessageIds, outbox.messages);
+  const unresolvedIds = controller.restoreOutbox(outbox.messageIds, outbox.removedMessageIds, outbox.messages);
+  persister.dropUnresolvedOutboxMessages(id, unresolvedIds, outbox.messageVersions ?? {});
 }
 
 // Same bounded retry as ThreadDbRestore. A failure keeps the cached tail and the
