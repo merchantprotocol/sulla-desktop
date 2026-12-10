@@ -258,7 +258,9 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       row('legacy-alive', { conversationId: threads[5] }),
       row('top-level-unmapped'),
       row('files-request', { payload: { askerJobId: jobId, askerTaskIndex: '0', filesPublishRequestId: 'request-1' } }),
-      row('files-batch', { payload: { askerJobId: jobId, askerTaskIndex: '0', publishBatch: { items: [] } } }),
+      row('files-batch', { payload: { askerJobId: jobId, askerTaskIndex: '0', publishBatch: {
+        authorityId: 'test-authority', items: [], results: [],
+      } } }),
       row('already-answered', { status: 'answered', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
       row('already-approved', { status: 'approved', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
       row('already-denied', { status: 'denied', payload: { askerJobId: jobId, askerTaskIndex: '0' } }),
@@ -298,9 +300,11 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       // Story: An asker-ended question is history rather than active, cannot be reused, while ordinary expired inbox questions stay late-answerable
       // Asked: 2026-12-10 · Source: Coding Manager follow-up for #3696
       // Catches: stale asker-ended questions returning to the active list or being reused, or ordinary late-answerable questions being closed
-      await expect(repository.listForConversation(threads[0], { at: now + 1, id: 'zzzz' })).resolves.toContainEqual(expect.objectContaining({
-        id: `${ prefix }-task-completed`, status: 'expired', expiredReason: 'asker_ended', attention: undefined,
+      const history = await repository.listForConversation(threads[0], { at: now + 1, id: 'zzzz' });
+      expect(history).toContainEqual(expect.objectContaining({
+        id: `${ prefix }-task-completed`, status: 'expired', expiredReason: 'asker_ended',
       }));
+      expect(history.find(item => item.id === `${ prefix }-task-completed`)).not.toHaveProperty('attention');
       await expect(repository.findOpenQuestion({ conversationId: threads[0], channel: 'sulla-desktop', title: 'task-completed',
         questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }]})).resolves.toBeUndefined();
       await expect(repository.findById(`${ prefix }-ordinary-expired-question`)).resolves.toMatchObject({

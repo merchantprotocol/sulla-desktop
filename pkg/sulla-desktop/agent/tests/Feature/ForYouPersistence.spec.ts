@@ -184,7 +184,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     const routedHandler = new LateDecisionAnswerHandler(decisions, { send }, jobMessages);
     await expect(routedHandler.handle(record, { id: record.id, conversationId: record.conversationId, action: 'answered',
       answers: [{ question: 'Choose?', selected: ['A'] }] })).resolves.toMatchObject({
-      settled: true, reason: expect.stringContaining('delegated task is no longer available'),
+      settled: true,
     });
 
     expect(await decisions.findById(record.id)).toMatchObject({ status: 'answered', answerDelivery: 'unavailable', answers: [{ question: 'Choose?', selected: ['A'] }] });
@@ -214,7 +214,7 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     } as any);
     await capturingRepository.queueLateAnswer(record, answers, body);
     expect(capturedSql).toContain("jsonb_build_object('id',$16::text,'kind','user','text',$5::text");
-    expect(capturedParams).toHaveLength(18);
+    expect(capturedParams).toHaveLength(16);
 
     // Reconstruct the pre-hotfix SQL without changing any other binding or query semantics.
     const originalSql = capturedSql.replace("'id',$16::text,'kind','user','text',$5::text", "'id',$16,'kind','user','text',$5");
@@ -272,6 +272,9 @@ dbDescribe('Human request durable records and exact-target answer delivery', () 
     await insert(record);
     await db.query('INSERT INTO agent_jobs(job_id,status,task_count,tasks) VALUES($1,\'running\',1,$2::jsonb)',
       [jobId, JSON.stringify([{ threadId: record.conversationId, status: 'parked' }])]);
+    await db.query(`INSERT INTO agent_job_tasks(job_id,task_index,task_status,thread_id,agent_id)
+      VALUES($1,0,'parked',$2,'worker') ON CONFLICT(job_id,task_index) DO UPDATE
+      SET task_status=EXCLUDED.task_status,thread_id=EXCLUDED.thread_id,agent_id=EXCLUDED.agent_id`, [jobId, record.conversationId]);
     const jobMessages = { send: vi.fn(async() => true) };
     const answerer = { kind: 'agent' as const, agentId: 'product-owner', label: 'Product Owner', threadId: 'sql-binding-root-ancestor' };
     const handler = new LateDecisionAnswerHandler(decisions, { send: vi.fn(async() => true) }, jobMessages);

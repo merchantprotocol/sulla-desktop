@@ -52,7 +52,7 @@ class InterruptedRowStore {
   };
 
   readonly service = new DecisionService(
-    new LateDecisionAnswerHandler(this.pending as any, { find: async(id: string) => ({ id }) }, { send: async() => true }),
+    new LateDecisionAnswerHandler(this.pending as any, { send: async() => true }, { send: async() => true }),
     { pendingDecisions: this.pending as any, decisions: {} as any, cardWriter: { deliver: async() => true, replay: async() => [] } as any },
   );
 }

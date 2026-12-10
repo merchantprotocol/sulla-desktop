@@ -225,13 +225,13 @@ postgresSuite('DecisionRouteTransition CAS with real Postgres', () => {
     await database.query('INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, $2, $3, $4::jsonb)',
       [approvalId, 'decision-cas-test', 'pending', JSON.stringify(makeRecord(approvalId))]);
 
-    await expect(repository.settleAs(approvalId, 0, { kind: 'agent', threadId: 'outsider-thread' }, 'denied',
+    await expect(approvals.settleAs(approvalId, 0, { kind: 'agent', threadId: 'outsider-thread' }, 'denied',
       { status: 'denied' } as any)).resolves.toBe(false);
-    await expect(repository.settleAs(approvalId, 0, { kind: 'agent', threadId: 'grandparent-thread' }, 'approved',
+    await expect(approvals.settleAs(approvalId, 0, { kind: 'agent', threadId: 'grandparent-thread' }, 'approved',
       { status: 'approved', answeredBy: { kind: 'agent', threadId: 'grandparent-thread', agentId: 'grandparent' } } as any, [
         { threadId: 'grandparent-thread', agentId: 'grandparent', action: 'approved', at: Date.now() },
       ])).resolves.toBe(true);
-    await expect(repository.settleAs(approvalId, 0, { kind: 'agent', threadId: 'parent-thread' }, 'denied',
+    await expect(approvals.settleAs(approvalId, 0, { kind: 'agent', threadId: 'parent-thread' }, 'denied',
       { status: 'denied' } as any)).resolves.toBe(false);
   });
 

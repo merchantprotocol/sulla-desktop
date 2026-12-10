@@ -47,6 +47,7 @@ class InMemoryDecisionServiceFixture {
   readonly cardWriter = { deliver: vi.fn(async() => true), replay: vi.fn(async() => []) };
   readonly pendingRepository = {
     ancestry: vi.fn(async() => []),
+    findById: vi.fn(async(id: string) => this.records.get(id)),
     findApproval: vi.fn(async(_session: string, key: string, value: string) => [...this.records.values()].find(record => record.kind === 'approval' && record.payload?.[key] === value)),
   };
   readonly service = new DecisionService(undefined, {
