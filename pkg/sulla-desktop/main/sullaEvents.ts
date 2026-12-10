@@ -41,7 +41,6 @@ import { initRemoteChatViewerIpc } from './cloud/remoteChat/ipc';
 import { getDatabaseReadGuard } from '@pkg/main/DatabaseReadGuard';
 import { getIpcMainProxy } from '@pkg/main/ipcMain';
 import { PRIMARY_COLOR_SETTING_KEY, sanitizePrimaryColor } from '@pkg/config/primaryColor';
-import { CHAT_DRAWER_SETTING_CHANGED_EVENT, CHAT_DRAWER_SETTING_KEY } from '@pkg/config/chatDrawerSetting';
 import Logging from '@pkg/utils/logging';
 import { HumanSendWaitRecorder, type HumanSendDispatch, type HumanSendPath, type HumanSendRoute } from '@pkg/shared/HumanSend';
 import { resolveSullaHomeDir } from '@pkg/agent/utils/sullaPaths';
@@ -169,13 +168,6 @@ export function initSullaEvents(): void {
       const { webContents } = await import('electron');
       for (const wc of webContents.getAllWebContents()) {
         try { wc.send('sulla:theme-changed', value); } catch { /* disposed */ }
-      }
-    }
-    if (property === CHAT_DRAWER_SETTING_KEY) {
-      const enabled = value === true || value === 'true' || value === '1';
-      const { webContents } = await import('electron');
-      for (const wc of webContents.getAllWebContents()) {
-        try { wc.send(CHAT_DRAWER_SETTING_CHANGED_EVENT, enabled); } catch { /* disposed */ }
       }
     }
     if (property === PRIMARY_COLOR_SETTING_KEY) {

@@ -2,7 +2,8 @@
 // Copyright (c) 2025-2026 Merchant Protocol LLC.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-import type { AgentContainerInventoryItem } from './AgentContainerPruneTypes';
+import type { AgentContainerInventoryItem, AgentWorkspaceContainerReference } from './AgentContainerPruneTypes';
+import { PersistenceKeyHasher } from './AgentWorkspacePersistenceKeyHasher';
 
 export interface AgentContainerDockerCommandPort {
   run(args: string[]): Promise<string>;
@@ -14,9 +15,47 @@ export interface AgentContainerInventoryPort {
   removeStopped(id: string): Promise<void>;
 }
 
+/** Every guest container, in any state, that could still reference a conversation workspace. */
+export interface AgentWorkspaceContainerReferencePort {
+  listWorkspaceReferences(): Promise<AgentWorkspaceContainerReference[]>;
+}
+
+export const AGENT_PERSISTENCE_HASH_LABEL = 'com.sulla.persistence-hash';
+export const AGENT_PERSISTENCE_KIND_LABEL = 'com.sulla.persistence-kind';
+
 /** Reads only positively-labelled agent containers and inspects them in one Docker batch. */
-export class AgentContainerInventory implements AgentContainerInventoryPort {
-  constructor(private readonly docker: AgentContainerDockerCommandPort) {}
+export class AgentContainerInventory implements AgentContainerInventoryPort, AgentWorkspaceContainerReferencePort {
+  constructor(
+    private readonly docker: AgentContainerDockerCommandPort,
+    private readonly hasher: PersistenceKeyHasher = new PersistenceKeyHasher(),
+  ) {}
+
+  /** All containers (not only agent-labelled ones), without the costly --size, so no reference is missed. */
+  async listWorkspaceReferences(): Promise<AgentWorkspaceContainerReference[]> {
+    let inspected: AgentContainerInventoryItem[];
+    try {
+      inspected = await this.inspectAllContainers();
+    } catch {
+      // A container removed between `ps` and `inspect` fails the whole inspect; re-list once.
+      inspected = await this.inspectAllContainers();
+    }
+
+    return inspected.map(item => ({
+      id:              item.id,
+      name:            item.name,
+      labels:          item.labels,
+      mountSources:    item.mountSources ?? [],
+      persistenceHash: item.persistenceHash ?? null,
+    }));
+  }
+
+  private async inspectAllContainers(): Promise<AgentContainerInventoryItem[]> {
+    const output = await this.docker.run(['ps', '-aq', '--no-trunc']);
+    const ids = output.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    if (!ids.length) return [];
+
+    return this.parseInspectOutput(await this.docker.run(['inspect', ...ids]));
+  }
 
   async listAgentContainers(): Promise<AgentContainerInventoryItem[]> {
     const output = await this.docker.run([
@@ -63,6 +102,11 @@ export class AgentContainerInventory implements AgentContainerInventoryPort {
       const labels = item.Config?.Labels && typeof item.Config.Labels === 'object'
         ? Object.fromEntries(Object.entries(item.Config.Labels).filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
         : {};
+      const mountSources = Array.isArray(item.Mounts)
+        ? item.Mounts
+          .map((mount: Record<string, unknown>) => mount?.Source)
+          .filter((source: unknown): source is string => typeof source === 'string' && source.startsWith('/'))
+        : [];
 
       return {
         id:          typeof item.Id === 'string' ? item.Id : '',
@@ -74,8 +118,22 @@ export class AgentContainerInventory implements AgentContainerInventoryPort {
         createdAtMs,
         startedAt,
         sizeRwBytes: Number.isSafeInteger(item.SizeRw) && item.SizeRw >= 0 ? item.SizeRw : null,
+        mountSources,
+        persistenceHash: this.persistenceHashOf(labels, mountSources),
       };
     });
+  }
+
+  /** Label first (new containers); a /conversations/<hash>/ bind mount for legacy ones. */
+  private persistenceHashOf(labels: Record<string, string>, mountSources: string[]): string | null {
+    const labelled = labels[AGENT_PERSISTENCE_HASH_LABEL];
+    if (this.hasher.isHash(labelled)) return labelled;
+    for (const source of mountSources) {
+      const hash = this.hasher.hashFromMountSource(source);
+      if (hash) return hash;
+    }
+
+    return null;
   }
 
   private static parseTimestamp(value: unknown): number | null {

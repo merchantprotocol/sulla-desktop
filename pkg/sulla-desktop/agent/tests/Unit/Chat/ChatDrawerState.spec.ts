@@ -5,38 +5,37 @@
  * "Sulla" is a trademark. See TRADEMARK.md.
  */
 import { describe, expect, it } from 'vitest';
-import { ref } from 'vue';
 
 import { ChatDrawerState } from '@pkg/pages/chat/services/ChatDrawerState';
 
-describe('ChatDrawerState opt-in gate', () => {
-  it('does not open or mount while disabled, and closes immediately when disabled live', () => {
-    // risk: disabled preference must not mount drawer panels that subscribe, fetch, or poll chat data.
-    const enabled = ref(false);
-    const drawer = new ChatDrawerState(enabled);
+describe('ChatDrawerState per-chat open state', () => {
+  it('opens and closes independently for each chat, with Files toggling its tab', () => {
+    // risk: the drawer button must work for new chats without an opt-in setting.
+    const drawer = new ChatDrawerState();
 
     expect(drawer.visible.value).toBe(false);
-    drawer.toggle();
-    drawer.openAt('files');
-    expect(drawer.open.value).toBe(false);
-    expect(drawer.visible.value).toBe(false);
-
-    enabled.value = true;
     drawer.toggle();
     expect(drawer.visible.value).toBe(true);
+    expect(drawer.tab.value).toBe('sulla');
+
     drawer.selectTab('for-you');
     expect(drawer.tab.value).toBe('for-you');
-
-    enabled.value = false;
-    expect(drawer.open.value).toBe(false);
+    expect(drawer.toggleFiles()).toBe(true);
+    expect(drawer.visible.value).toBe(true);
+    expect(drawer.tab.value).toBe('files');
+    expect(drawer.toggleFiles()).toBe(false);
     expect(drawer.visible.value).toBe(false);
-    drawer.dispose();
+
+    drawer.openAt('artifacts');
+    expect(drawer.visible.value).toBe(true);
+    expect(drawer.tab.value).toBe('artifacts');
+    drawer.toggle();
+    expect(drawer.visible.value).toBe(false);
   });
 
   it('switches between docked and overlay without closing or losing preferred width', () => {
     // risk: narrow and hidden chat tabs must not silently close the drawer or overwrite its chosen size.
-    const enabled = ref(true);
-    const drawer = new ChatDrawerState(enabled);
+    const drawer = new ChatDrawerState();
     drawer.openAt('sulla');
 
     expect(drawer.resize(900, 1400)).toBe(true);
@@ -62,6 +61,5 @@ describe('ChatDrawerState opt-in gate', () => {
     expect(drawer.mode.value).toBe('docked');
     expect(drawer.width.value).toBe(640);
     expect(drawer.open.value).toBe(true);
-    drawer.dispose();
   });
 });

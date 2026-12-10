@@ -24,12 +24,13 @@ describe('sulla-tools image import boundary', () => {
     expect(boundary.violations()).toEqual([]);
   });
 
-  it('ships the shared model catalog dependency used by the image import check', () => {
+  it('ships the shared dependencies used by the catalog import check', () => {
     const boundary = new ToolsImageImportBoundary({
       root:        repoRoot,
       dockerfile:  readFileSync(path.join(repoRoot, 'services/sulla-tools/Dockerfile'), 'utf8'),
       entrypoints: [
         'pkg/sulla-desktop/agent/languagemodels/sharedModelCatalog.ts',
+        'pkg/sulla-desktop/agent/services/AgentAwarenessDefaults.ts',
         // The scanner does not walk database/models/, so root the settings model the catalog imports.
         'pkg/sulla-desktop/agent/database/models/SullaSettingsModel.ts',
       ],

@@ -10,7 +10,7 @@
  */
 
 export type PreferencesSectionId =
-  'general' | 'appearance' | 'customizations' |
+  'general' | 'appearance' |
   'models' | 'personality' | 'heartbeat' | 'voice' | 'workflows' | 'extensions' |
   'account' | 'files' | 'security' | 'threat' |
   'docker' |
@@ -34,7 +34,6 @@ export const PREFERENCES_NAV: PreferencesNavGroup[] = [
     items: [
       { id: 'general', icon: 'app', label: 'General' },
       { id: 'appearance', icon: 'paint', label: 'Appearance' },
-      { id: 'customizations', icon: 'spark', label: 'Customizations' },
     ],
   },
   {

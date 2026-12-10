@@ -31,7 +31,7 @@ import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import {
   CliFaultError, CliHandoffFailure, isCliFault, isPermanentCliFailure, markSullaInternalFault, recoveryMessages, runWithCliFaultRecovery, terminateCliChild,
 } from './cliFaultRecovery';
-import { legacyProviderFailure, VaultLocked } from './failures';
+import { legacyProviderFailure, vaultBrokerFailure } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
@@ -320,7 +320,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const resolved = await claudeCredentialResolver.resolve({ execution: true, conversationId: convId, state, bridgeCorrelation });
     try { assertWorkerSubscription(state, 'claude-code', 'claude-code', resolved.accountId ?? '', resolved.kind === 'oauth-capability' ? 'oauth' : 'api-key') } catch (error) { if ('lease' in resolved) { resolved.lease?.revoke(); await resolved.lease?.close().catch(() => {}) } throw error }
     if (resolved.kind === 'none' && resolved.unavailable) {
-      throw new VaultLocked('claude-code', { cause: 'Claude credential authority unavailable' });
+      throw vaultBrokerFailure('claude-code', resolved.cause);
     }
     const oauthToken = resolved.kind === 'oauth-capability' || resolved.kind === 'oauth-pending'
       ? resolved.oauthToken ?? ''
@@ -506,12 +506,24 @@ export class ClaudeCodeService extends BaseLanguageModel {
   protected async sendRawRequest(messages: ChatMessage[], options: any): Promise<any> {
     const turn: ClaudeTurnState = { handedOff: false };
     const diagnostics = this.diagnostics.start('claude-code', options.state);
+    let attemptPodId: string | undefined;
+    let toolStarted = false;
+    const bufferedCallbacks: Partial<StreamCallbacks> = {
+      onToolStarted: () => { toolStarted = true },
+      onToolEvent:   () => { toolStarted = true },
+    };
     return diagnostics.execute(run => runWithCliFaultRecovery('Claude Code', attempt => {
       run.beginAttempt(attempt);
-      return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), {}, { ...options, diagnosticRun: run }, false, turn);
+      attemptPodId = undefined;
+      return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), bufferedCallbacks, {
+        ...options,
+        diagnosticRun: run,
+        onVaultPodId: (podId?: string) => { attemptPodId = podId },
+      }, false, turn);
     }, {
       signal:   options.signal,
-      canRetry: () => true,
+      canRetry: () => !toolStarted,
+      podId:    () => attemptPodId,
       maxAttempts: options.disableCliRecovery ? 1 : undefined,
       onRetry:  (error, attempt) => run.retry(error, attempt),
     }));
@@ -551,6 +563,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const diagnostics = this.diagnostics.start('claude-code', options.state);
 
     let toolStarted = false;
+    let attemptPodId: string | undefined;
     const guardedCallbacks: StreamCallbacks = {
       ...callbacks,
       onToken: (token: string) => {
@@ -585,10 +598,16 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const turn: ClaudeTurnState = { handedOff: false };
     const result = await diagnostics.execute(run => runWithCliFaultRecovery('Claude Code', attempt => {
       run.beginAttempt(attempt);
-      return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, { ...options, diagnosticRun: run }, false, turn);
+      attemptPodId = undefined;
+      return this.runClaude(attempt === 1 ? messages : recoveryMessages(messages), guardedCallbacks, {
+        ...options,
+        diagnosticRun: run,
+        onVaultPodId: (podId?: string) => { attemptPodId = podId },
+      }, false, turn);
     }, {
       signal:   options.signal,
       canRetry: () => !toolStarted,
+      podId:    () => attemptPodId,
       maxAttempts: options.disableCliRecovery ? 1 : undefined,
       onRetry:  (error, attempt) => run.retry(error, attempt),
     }));
@@ -877,7 +896,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
   private async runClaude(
     messages: ChatMessage[],
     callbacks: Partial<StreamCallbacks>,
-    options: { signal?: AbortSignal; conversationId?: string; state?: BaseThreadState; diagnosticRun?: ModelCliDiagnosticRun },
+    options: {
+      signal?: AbortSignal;
+      conversationId?: string;
+      state?: BaseThreadState;
+      diagnosticRun?: ModelCliDiagnosticRun;
+      onVaultPodId?: (podId?: string) => void;
+    },
     retryWithoutSession = false,
     turn: ClaudeTurnState = { handedOff: false },
   ): Promise<{ text: string; usage?: any; reportedModel?: string }> {
@@ -1020,6 +1045,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
     const { oauthToken, apiKey, baseUrl, lease: authLease } = transportContext.runtime === 'guest'
       ? await this.resolveClaudeCreds(convId, options.state, options.diagnosticRun?.bridgeCorrelation)
       : { oauthToken: '', apiKey: '', baseUrl: undefined, lease: undefined };
+    const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? authLease?.podId;
+    options.onVaultPodId?.(providerBridgePodId);
     markPhase('auth');
     log.log(`[ClaudeCodeService] runClaude: messages=${ messages.length } promptLen=${ prompt.length } conversationId=${ convId } session=${ existingSession ?? '(new)' } hasOAuth=${ !!oauthToken } hasApiKey=${ !!apiKey }`);
     if (transportContext.runtime === 'guest' && !oauthToken && !apiKey) {
@@ -1340,7 +1367,6 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const STALL_CHECK_MS = 30 * 1_000;
         const liveness = new RunLivenessClock(STALL_TIMEOUT_MS, LONG_TOOL_CEILING_MS, undefined, undefined, this.livenessClocks.create());
         const stallRecoveryPolicy = new CliStallRecoveryPolicy();
-        const providerBridgePodId = currentAgentContainerRuntime()?.podId ?? authLease?.podId;
         const unsubscribeProviderRetry = providerBridgeActivity.subscribeRetryStatus(
           providerBridgePodId,
           event => {
