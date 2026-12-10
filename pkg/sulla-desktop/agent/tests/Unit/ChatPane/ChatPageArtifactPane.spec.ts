@@ -30,10 +30,6 @@ vi.mock('@pkg/utils/ipcRenderer', () => ({
   },
 }));
 vi.mock('electron', () => ({ webUtils: { getPathForFile: () => '' } }));
-vi.mock('@pkg/pages/chat/composables/useChatDrawerSetting', async() => {
-  const { ref } = await import('vue');
-  return { useChatDrawerSetting: () => ref(false) };
-});
 vi.mock('@pkg/pages/chat/components/sidedock/SideDock.vue', () => ({ default: { name: 'SideDock', render: () => null } }));
 vi.mock('@pkg/composables/useBrowserTabs', () => ({
   useBrowserTabs: () => ({ createTab: vi.fn(() => ({ id: 'files-tab' })), tabs: [], updateTab: vi.fn() }),

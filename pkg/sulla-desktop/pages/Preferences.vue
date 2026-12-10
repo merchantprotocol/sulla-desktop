@@ -16,7 +16,6 @@ import PrefIcon from '@pkg/components/settings/PrefIcon.vue';
 import AccountSection from '@pkg/components/settings/sections/AccountSection.vue';
 import AdvancedSection from '@pkg/components/settings/sections/AdvancedSection.vue';
 import AppearanceSection from '@pkg/components/settings/sections/AppearanceSection.vue';
-import CustomizationsSection from '@pkg/components/settings/sections/CustomizationsSection.vue';
 import DockerSection from '@pkg/components/settings/sections/DockerSection.vue';
 import ExtensionsSection from '@pkg/components/settings/sections/ExtensionsSection.vue';
 import FilesSection from '@pkg/components/settings/sections/FilesSection.vue';
@@ -51,7 +50,6 @@ const buildIdentity = new BuildIdentityDisplay();
 const SECTIONS: Record<PreferencesSectionId, unknown> = {
   general:     GeneralSection,
   appearance:  AppearanceSection,
-  customizations: CustomizationsSection,
   models:      ModelsSection,
   personality: PersonalitySection,
   heartbeat:   HeartbeatSection,
@@ -70,7 +68,6 @@ const SECTIONS: Record<PreferencesSectionId, unknown> = {
 const KEYWORDS: Record<PreferencesSectionId, string> = {
   general:     'startup login background menu bar icon quit window updates release notes',
   appearance:  'theme color colour dark light mode noir',
-  customizations: 'custom customize optional feature chat drawer side panel',
   models:      'provider model anthropic openai grok ollama backup fallback retries timeout api key',
   personality: 'name instructions soul system prompt user',
   heartbeat:   'heartbeat interval autonomous',
