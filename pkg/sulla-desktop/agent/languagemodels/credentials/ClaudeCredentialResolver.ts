@@ -23,7 +23,7 @@ export type ClaudeCredentialResult =
   | (ClaudeCredentialBase & { kind: 'oauth-capability'; oauthToken?: string; baseUrl?: string; lease?: ProviderCliBridgeLease })
   | (ClaudeCredentialBase & { kind: 'oauth-pending'; oauthToken: string })
   | (ClaudeCredentialBase & { kind: 'api-key'; apiKey: string; baseUrl?: string; lease?: ProviderCliBridgeLease })
-  | (ClaudeCredentialBase & { kind: 'none'; unavailable?: boolean });
+  | (ClaudeCredentialBase & { kind: 'none'; unavailable?: boolean; cause?: unknown });
 
 export interface ClaudeCredentialResolveOptions {
   /** Mint an opaque, process-scoped broker capability. Catalog/status callers leave this false. */
@@ -52,8 +52,9 @@ export class ClaudeCredentialResolver {
     const integrations = getIntegrationService();
     if (usesContainerVaultAuthority()) {
       try {
-        const strict = options.strictMetadata ? { strict: true } : undefined;
+        const strict = { strict: true };
         const accounts = await integrations.getAccounts('claude-code', strict);
+        if (!accounts.length && !options.strictMetadata) return { kind: 'none', accountId: null, source: 'vault-broker' };
         const activeId = await integrations.getActiveAccountId('claude-code', strict);
         const account = accounts.find(candidate => candidate.account_id === activeId && candidate.connected)
           ?? accounts.find(candidate => candidate.connected);
@@ -78,7 +79,7 @@ export class ClaudeCredentialResolver {
       } catch (error) {
         if (options.strictMetadata) throw error;
         // A locked/unavailable authority is not permission to read stale legacy secrets.
-        return { kind: 'none', accountId: null, source: 'vault-broker', unavailable: true };
+        return { kind: 'none', accountId: null, source: 'vault-broker', unavailable: true, cause: error };
       }
       return { kind: 'none', accountId: null, source: 'vault-broker' };
     }

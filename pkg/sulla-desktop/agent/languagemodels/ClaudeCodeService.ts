@@ -31,7 +31,7 @@ import { ProviderToolActivityReporter } from './ProviderToolActivityReporter';
 import {
   CliFaultError, CliHandoffFailure, isCliFault, isPermanentCliFailure, markSullaInternalFault, recoveryMessages, runWithCliFaultRecovery, terminateCliChild,
 } from './cliFaultRecovery';
-import { legacyProviderFailure, VaultLocked } from './failures';
+import { legacyProviderFailure, vaultBrokerFailure } from './failures';
 import { systemPromptFromMessages } from './cliSystemPromptFile';
 import { AgentAwarenessPolicy } from '../services/AgentAwarenessPolicy';
 import { StreamSegmentPolicy } from '../services/StreamSegmentPolicy';
@@ -320,7 +320,7 @@ export class ClaudeCodeService extends BaseLanguageModel {
     const resolved = await claudeCredentialResolver.resolve({ execution: true, conversationId: convId, state, bridgeCorrelation });
     try { assertWorkerSubscription(state, 'claude-code', 'claude-code', resolved.accountId ?? '', resolved.kind === 'oauth-capability' ? 'oauth' : 'api-key') } catch (error) { if ('lease' in resolved) { resolved.lease?.revoke(); await resolved.lease?.close().catch(() => {}) } throw error }
     if (resolved.kind === 'none' && resolved.unavailable) {
-      throw new VaultLocked('claude-code', { cause: 'Claude credential authority unavailable' });
+      throw vaultBrokerFailure('claude-code', resolved.cause);
     }
     const oauthToken = resolved.kind === 'oauth-capability' || resolved.kind === 'oauth-pending'
       ? resolved.oauthToken ?? ''
@@ -564,6 +564,8 @@ export class ClaudeCodeService extends BaseLanguageModel {
 
     let toolStarted = false;
     let attemptPodId: string | undefined;
+    let streamedText = '';
+    let messageStartText = '';
     const guardedCallbacks: StreamCallbacks = {
       ...callbacks,
       onToken: (token: string) => {
@@ -575,7 +577,6 @@ export class ClaudeCodeService extends BaseLanguageModel {
       },
       onToolStarted: (event) => { toolStarted = true; callbacks.onToolStarted?.(event) },
     };
-    let streamedText = '';
     // Persist the reply with the live bubble's paragraph rule: a provider
     // message boundary becomes a paragraph break before the next text.
     // Never inside an open <channel:…> block, though: the persisted block
@@ -585,6 +586,20 @@ export class ClaudeCodeService extends BaseLanguageModel {
     // Tracks block boundaries only: its no-op onBlock routes nothing (BaseNode's extractor does).
     const channelBlocks = new ChannelTagStreamFilter(() => '');
     const trackingContext = {} as StreamContext;
+    let messageStartParagraphs = paragraphs.checkpoint();
+    let messageStartChannelBlocks = channelBlocks.checkpoint();
+    guardedCallbacks.onModelRequestStart = () => {
+      messageStartText = streamedText;
+      messageStartParagraphs = paragraphs.checkpoint();
+      messageStartChannelBlocks = channelBlocks.checkpoint();
+      callbacks.onModelRequestStart?.();
+    };
+    guardedCallbacks.onStreamReset = () => {
+      streamedText = messageStartText;
+      paragraphs.restore(messageStartParagraphs);
+      channelBlocks.restore(messageStartChannelBlocks);
+      callbacks.onStreamReset?.();
+    };
     guardedCallbacks.onToken = (token: string) => {
       const paragraphBreak = paragraphs.prefixFor(token, streamedText);
       streamedText += (channelBlocks.holding ? '' : paragraphBreak) + token;
@@ -1227,6 +1242,13 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         const assistantMessages = new ClaudeAssistantMessageStream(callbacks);
         // A tool call ran since the last text block; the next text block is a new paragraph.
         let toolSinceText = false;
+        let postToolParagraphPending = false;
+        let postToolParagraphBuffer = '';
+        let currentMessageStartText = '';
+        let currentMessageStartToolSinceText = false;
+        let currentMessageStartParagraphPending = false;
+        let currentMessageStartParagraphBuffer = '';
+        let currentMessageCanRetry = false;
         let capturedSessionId: string | undefined = existingSession;
         let lastUsage: any;
         let reportedModel: string | undefined;
@@ -1285,6 +1307,45 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
         let promptConsumed = false;
         let textDeltaCount = 0;
         let firstTextDeltaAt = 0;
+
+        const countLineBreaks = (text: string): number => (text.match(/\r?\n/g) ?? []).length;
+        const appendAssistantText = (text: string): void => {
+          if (!text) return;
+          let token = text;
+          if (postToolParagraphPending) {
+            const candidate = postToolParagraphBuffer + token;
+            const contentOffset = candidate.search(/\S/);
+            if (contentOffset < 0) {
+              postToolParagraphBuffer = candidate;
+              if (countLineBreaks(candidate) >= 2) {
+                textCollected += candidate;
+                try { callbacks.onToken?.(candidate) } catch { /* ignore */ }
+                postToolParagraphBuffer = '';
+                postToolParagraphPending = false;
+              }
+              return;
+            }
+
+            const leading = candidate.slice(0, contentOffset);
+            const trailing = textCollected.match(/(?:\r?\n[ \t]*)+$/)?.[0] ?? '';
+            const missingLineBreaks = Math.max(0, 2 - Math.min(2, countLineBreaks(trailing) + countLineBreaks(leading)));
+            token = `${ '\n'.repeat(missingLineBreaks) }${ candidate }`;
+            postToolParagraphBuffer = '';
+            postToolParagraphPending = false;
+          }
+          textCollected += token;
+          try { callbacks.onToken?.(token) } catch { /* ignore */ }
+        };
+        const flushPostToolParagraphBuffer = (): void => {
+          if (!postToolParagraphPending || !postToolParagraphBuffer) return;
+          const trailing = textCollected.match(/(?:\r?\n[ \t]*)+$/)?.[0] ?? '';
+          const missingLineBreaks = Math.max(0, 2 - Math.min(2, countLineBreaks(trailing) + countLineBreaks(postToolParagraphBuffer)));
+          const token = `${ '\n'.repeat(missingLineBreaks) }${ postToolParagraphBuffer }`;
+          textCollected += token;
+          try { callbacks.onToken?.(token) } catch { /* ignore */ }
+          postToolParagraphPending = false;
+          postToolParagraphBuffer = '';
+        };
 
         // ── Perf: per-tool execution timing inside the claude CLI ──────────
         // The tool-use loop (Grep/Glob/Read/Bash/etc.) runs INSIDE the spawned
@@ -1627,6 +1688,23 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             return;
           }
 
+          // Claude Code marks the preceding partial response as abandoned and
+          // emits this system event before retrying the API request. Roll back
+          // only that response's text; completed messages in the same CLI turn
+          // are still valid and must remain in the reply history.
+          if (parsed.type === 'system' && parsed.subtype === 'api_retry') {
+            if (promptConsumed && currentMessageCanRetry) {
+              textCollected = currentMessageStartText;
+              toolSinceText = currentMessageStartToolSinceText;
+              postToolParagraphPending = currentMessageStartParagraphPending;
+              postToolParagraphBuffer = currentMessageStartParagraphBuffer;
+              callbacks.onStreamReset?.();
+              assistantMessages.discardAbandonedMessage();
+            }
+            currentMessageCanRetry = false;
+            return;
+          }
+
           // Claude Code exposes its own context compaction in stream-json as
           // a system/compact_boundary event. Sulla records the boundary but
           // deliberately leaves compaction itself to the CLI.
@@ -1656,9 +1734,14 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
           if (ev) {
             if (ev.type === 'content_block_start') assistantMessages.noteBlockStart(ev.index);
             if (ev.type === 'message_start') {
-              callbacks.onModelRequestStart?.();
               thinkingStream.finishBlock();
               assistantMessages.onStreamEvent(ev.type);
+              currentMessageStartText = textCollected;
+              currentMessageStartToolSinceText = toolSinceText;
+              currentMessageStartParagraphPending = postToolParagraphPending;
+              currentMessageStartParagraphBuffer = postToolParagraphBuffer;
+              currentMessageCanRetry = true;
+              callbacks.onModelRequestStart?.();
               if (!firstStreamAt) firstStreamAt = Date.now();
             }
             if (ev.type === 'message_stop') {
@@ -1674,9 +1757,8 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
               if (!firstTokenAt) { firstTokenAt = Date.now(); logRunPhase() }
               textDeltaCount++;
               if (!firstTextDeltaAt) firstTextDeltaAt = Date.now();
-              textCollected += ev.delta.text;
               assistantMessages.noteText(ev.index, ev.delta.text);
-              try { callbacks.onToken?.(ev.delta.text) } catch { /* ignore */ }
+              appendAssistantText(ev.delta.text);
               return;
             }
 
@@ -1693,10 +1775,7 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             // any bubble that spans both don't read "…for Files:The cause…".
             // Text blocks split for other reasons (citations, thinking) stay joined.
             if (ev.type === 'content_block_start' && ev.content_block?.type === 'text') {
-              if (toolSinceText && promptConsumed && textCollected.trim() && !/\n\s*\n\s*$/.test(textCollected)) {
-                textCollected += '\n\n';
-                try { callbacks.onToken?.('\n\n') } catch { /* ignore */ }
-              }
+              if (toolSinceText && promptConsumed && textCollected.trim() && !/\n\s*\n\s*$/.test(textCollected)) postToolParagraphPending = true;
               toolSinceText = false;
               return;
             }
@@ -1756,14 +1835,10 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
             const blocks: unknown[] = Array.isArray(parsed.message.content) ? parsed.message.content : [];
             for (const b of assistantMessages.projectAssistantBlocks(blocks)) {
               if (b.type === 'text') {
-                if (toolSinceText && promptConsumed && textCollected.trim() && !/\n\s*\n\s*$/.test(textCollected)) {
-                  textCollected += '\n\n';
-                  try { callbacks.onToken?.('\n\n') } catch { /* ignore */ }
-                }
+                if (toolSinceText && promptConsumed && textCollected.trim() && !/\n\s*\n\s*$/.test(textCollected)) postToolParagraphPending = true;
                 toolSinceText = false;
                 if (!promptConsumed) continue;
-                textCollected += b.text;
-                try { callbacks.onToken?.(b.text) } catch { /* ignore */ }
+                appendAssistantText(b.text);
               } else if (b.name) {
                 noteIfNativeAsk(b.name);
                 // Fallback start for CLI versions that batch the whole assistant
@@ -1799,7 +1874,9 @@ This is a hard rule, not a suggestion: catalog and memory first, improvise last.
 
           if (parsed.type === 'result') {
             if (options.signal?.aborted) return;
+            currentMessageCanRetry = false;
             thinkingStream.finishBlock();
+            flushPostToolParagraphBuffer();
             const resultFallback = !parsed.is_error && typeof parsed.result === 'string' && !textCollected;
             perf.log(`[StreamHop:Claude] convId=${ convId } promptConsumed=${ promptConsumed } textDeltaCount=${ textDeltaCount } firstTextDeltaMs=${ firstTextDeltaAt ? firstTextDeltaAt - runStartedAt : -1 } resultFallback=${ resultFallback } ignoredPrePromptResult=false`);
             sawTerminalResult = true;

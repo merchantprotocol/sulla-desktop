@@ -76,6 +76,8 @@ export interface ChatMessage {
 export interface StreamCallbacks {
   /** Called for each text token/delta as it arrives from the LLM. */
   onToken:      (token: string) => void;
+  /** Called when a provider explicitly abandons its current partial assistant response. */
+  onStreamReset?: () => void;
   /** Called at each visible outbound provider-request boundary. */
   onModelRequestStart?: () => void;
   /**

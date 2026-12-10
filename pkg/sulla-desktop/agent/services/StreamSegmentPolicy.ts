@@ -15,6 +15,13 @@
  * expose that id directly; BaseNode maps it to main's call-scoped id plus a
  * monotonically increasing replySegment for missed-close recovery.
  */
+export interface StreamSegmentCheckpoint {
+  segmentId: string;
+  segmentHasText: boolean;
+  paragraphBreakPending: boolean;
+  visibleIds: string[];
+}
+
 export class StreamSegmentPolicy {
   private static readonly PARAGRAPH_BREAK = '\n\n';
 
@@ -50,6 +57,24 @@ export class StreamSegmentPolicy {
   get finalSegmentIndex(): number {
     const visibleIndex = this.visibleIds.indexOf(this.segmentId);
     return visibleIndex === -1 ? Math.max(0, this.visibleIds.length - 1) : visibleIndex;
+  }
+
+  /** Save state so a provider can roll back one explicitly abandoned response. */
+  checkpoint(): StreamSegmentCheckpoint {
+    return {
+      segmentId: this.segmentId,
+      segmentHasText: this.segmentHasText,
+      paragraphBreakPending: this.paragraphBreakPending,
+      visibleIds: [...this.visibleIds],
+    };
+  }
+
+  /** Restore the stream cursor after discarding an explicitly abandoned response. */
+  restore(checkpoint: StreamSegmentCheckpoint): void {
+    this.segmentId = checkpoint.segmentId;
+    this.segmentHasText = checkpoint.segmentHasText;
+    this.paragraphBreakPending = checkpoint.paragraphBreakPending;
+    this.visibleIds.splice(0, this.visibleIds.length, ...checkpoint.visibleIds);
   }
 
   /** Text to place before `token` in the open segment (a paragraph break after a provider boundary). */

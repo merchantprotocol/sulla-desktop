@@ -11,6 +11,7 @@ import {
 } from '@pkg/shared/providerCliSelection';
 import { assertConfirmedCliUpdate } from '@pkg/shared/providerCliUpdateAuthority';
 
+import { ProviderCliPostInstallPrune, ProviderCliVersionPruner } from './ProviderCliVersionPruner';
 import { WorkerImageCliVersionProbe, type WorkerImageCommandResult } from './WorkerImageCliVersionProbe';
 
 const PACKAGES: Record<(typeof VERSIONED_PROVIDER_CLI_IDS)[number], string> = {
@@ -294,7 +295,9 @@ export function buildProviderCliInstallCommand(provider: keyof typeof PACKAGES, 
     `  ${ containerSmoke('$prefix') }`,
     'else',
     '  stage=$(/bin/busybox mktemp -d "$parent/.install-XXXXXX")',
-    '  trap \'status=$?; /bin/busybox rm -rf "$stage"; emit_failure "$status"; exit "$status"\' EXIT',
+    // A throwaway npm cache keeps installs from growing root's ~/.npm in the VM.
+    '  npm_cache=$(/bin/busybox mktemp -d "$parent/.npm-cache-XXXXXX")',
+    '  trap \'status=$?; /bin/busybox rm -rf "$stage" "$npm_cache"; emit_failure "$status"; exit "$status"\' EXIT',
     '  phase=worker-abi',
     `  worker_abi=$(${ workerAbi })`,
     '  set -- $worker_abi',
@@ -306,11 +309,11 @@ export function buildProviderCliInstallCommand(provider: keyof typeof PACKAGES, 
     '  native_package=""',
     `  if [ "$cli_provider" = claude-code ]; then native_package=${ shellQuote(packageName) }-linux-"$worker_cpu"; if [ "$worker_libc" = musl ]; then native_package="$native_package-musl"; fi; fi`,
     '  phase=dependency-lock',
-    `  npm install --prefix "$stage" --package-lock-only --ignore-scripts --save-exact --no-fund --no-audit --registry=https://registry.npmjs.org ${ shellQuote(`${ packageName }@${ version }`) }`,
+    `  npm install --cache "$npm_cache" --prefix "$stage" --package-lock-only --ignore-scripts --save-exact --no-fund --no-audit --registry=https://registry.npmjs.org ${ shellQuote(`${ packageName }@${ version }`) }`,
     '  phase=dependency-audit',
     `  node -e ${ shellQuote(audit) } "$stage/package-lock.json" ${ shellQuote(packageName) } ${ shellQuote(version) } "$native_package"`,
     '  phase=dependency-install',
-    '  npm ci --prefix "$stage" --ignore-scripts --engine-strict --libc="$worker_libc" --os=linux --cpu="$worker_cpu" --no-fund --no-audit --registry=https://registry.npmjs.org',
+    '  npm ci --cache "$npm_cache" --prefix "$stage" --ignore-scripts --engine-strict --libc="$worker_libc" --os=linux --cpu="$worker_cpu" --no-fund --no-audit --registry=https://registry.npmjs.org',
     '  phase=native-materialization',
     `  node -e ${ shellQuote(nativeMaterialization) } "$stage" ${ shellQuote(packageName) } ${ shellQuote(version) } "$cli_provider" "$worker_cpu" "$worker_libc"`,
     '  phase=staged-binary-check',
@@ -320,6 +323,7 @@ export function buildProviderCliInstallCommand(provider: keyof typeof PACKAGES, 
     `  ${ containerSmoke('$stage') }`,
     '  phase=activation',
     '  /bin/busybox mv "$stage" "$prefix"',
+    '  /bin/busybox rm -rf "$npm_cache"',
     '  trap - EXIT',
     'fi',
   ].join('\n');
@@ -364,6 +368,40 @@ async function installCheckedProviderCli(typedProvider: keyof typeof PACKAGES, v
   } catch {
     throw new ProviderCliUpdateError('activation', typedProvider);
   }
+  await providerCliPostInstallPrune.run();
 }
+
+/**
+ * Wires the post-install prune: keep the new selection, one previous version and
+ * every task-pinned version; nothing else that no container mounts survives.
+ * Skipped while VM storage maintenance is off. Best-effort.
+ */
+const providerCliPostInstallPrune = new ProviderCliPostInstallPrune(
+  {
+    enabled: async() => {
+      const { VmStorageMaintenanceSettingsStore } = await import('@pkg/main/vmStorageRetention/VmStorageMaintenanceSettingsStore');
+      return (await new VmStorageMaintenanceSettingsStore({
+        get: (property, defaultValue) => SullaSettingsModel.get(property, defaultValue),
+        set: (property, value, cast) => SullaSettingsModel.set(property, value, cast),
+      }).read()).enabled;
+    },
+  },
+  async() => {
+    const [{ GuestDirectoryJanitor, GuestScriptRunner }, { runGuest }, { ProviderCliPinnedVersionRepository }, { DesktopPostgresConnection }, { postgresClient }] = await Promise.all([
+      import('@pkg/main/vmStorageRetention/GuestShellScripts'),
+      import('@pkg/agent/services/GuestRuntimeTransport'),
+      import('@pkg/main/vmStorageRetention/repositories/ProviderCliPinnedVersionRepository'),
+      import('@pkg/agent/app/Database/DesktopPostgresConnection'),
+      import('@pkg/agent/database/PostgresClient'),
+    ]);
+    return new ProviderCliVersionPruner(
+      { read: async() => await SullaSettingsModel.get(SETTING, {}) as Record<string, unknown> },
+      new GuestDirectoryJanitor(new GuestScriptRunner({ run: (args, options) => runGuest(args, options?.input, options?.timeoutMs) })),
+      newerCliRelease,
+      new ProviderCliPinnedVersionRepository(new DesktopPostgresConnection(postgresClient)),
+    );
+  },
+  console,
+);
 
 export { providerCliContainerSettings, providerCliPrefix, PROVIDER_CLI_IDS };

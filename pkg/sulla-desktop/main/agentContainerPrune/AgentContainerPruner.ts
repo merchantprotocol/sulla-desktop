@@ -12,10 +12,12 @@ import type {
   AgentContainerPruneTrigger,
   DiskUsageProbeOutcome,
   DiskUsageSnapshot,
+  AgentWorkspaceSweepReceipt,
   RemovedAgentContainer,
 } from './AgentContainerPruneTypes';
 import { AgentContainerPruneConfig } from './AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from './AgentContainerPruneEligibilityPolicy';
+import type { AgentWorkspaceSweeper, AgentWorkspaceSweepPass } from './AgentWorkspaceSweeper';
 
 export interface AgentContainerPruneLogger {
   info(message: string): void;
@@ -36,6 +38,8 @@ export interface AgentContainerPrunerDependencies {
   lock: AgentContainerPruneExecutionLockPort;
   logger: AgentContainerPruneLogger;
   config: AgentContainerPruneConfig;
+  /** Conversation-workspace sweep run in the same single-flight pass; absent keeps container-only behavior. */
+  workspaces?: AgentWorkspaceSweeper;
   now?: () => number;
 }
 
@@ -160,12 +164,14 @@ export class AgentContainerPruner {
     let estimatedBytesFreed = 0;
     let after = before;
     let message: string | undefined;
+    const workspaces = this.dependencies.workspaces?.beginPass({ dryRun, path });
 
     if (dryRun) {
       for (const candidate of initial) {
         const record = this.removalRecord(candidate);
         planned.push(record);
         estimatedBytesFreed += candidate.container.sizeRwBytes ?? 0;
+        await this.sweepPrunedWorkspace(workspaces, candidate.container);
       }
       if (path === 'pressure' && planned.length === 0) {
         message = this.noPressureCandidatesMessage(before, activeContainerCount);
@@ -175,6 +181,7 @@ export class AgentContainerPruner {
       for (const candidate of initial) {
         const current = await this.recheck(candidate, path, skippedCounts);
         if (!current) continue;
+        await this.reportWorkspaceBeforeRemoval(workspaces, current.container);
         try {
           await this.dependencies.inventory.removeStopped(current.container.id);
         } catch (error) {
@@ -186,6 +193,7 @@ export class AgentContainerPruner {
         removed.push(record);
         sizeRwBytes += current.container.sizeRwBytes ?? 0;
         this.dependencies.logger.info(`Removed agent container name=${ record.name } job=${ record.jobId } task=${ record.taskIndex ?? 'chat' } finishedAt=${ record.finishedAt } SizeRw=${ String(record.sizeRwBytes) }`);
+        await this.sweepPrunedWorkspace(workspaces, current.container);
 
         if (path === 'pressure') {
           after = await this.readUsage(simulatedUsagePercent);
@@ -200,7 +208,10 @@ export class AgentContainerPruner {
         message = this.noPressureCandidatesMessage(before, activeContainerCount + this.recheckedActiveCount(skippedCounts));
         this.dependencies.logger.warn(message);
       }
-      if (path === 'timer' || removed.length === 0) after = await this.readUsage(simulatedUsagePercent);
+    }
+    const workspaceReceipt = await this.sweepOrphanWorkspaces(workspaces);
+    if (!dryRun && (path === 'timer' || removed.length === 0 || (workspaceReceipt?.removed.length ?? 0) > 0)) {
+      after = await this.readUsage(simulatedUsagePercent);
     }
 
     const vmDiskBytesFreed = this.positiveFreeDelta(before.dockerRoot, after.dockerRoot);
@@ -208,11 +219,48 @@ export class AgentContainerPruner {
     const result = this.finishResult({
       trigger, path, status: 'completed', dryRun, startedAt, before, after, removed, planned,
       sizeRwBytes, estimatedBytesFreed, vmDiskBytesFreed, macDiskBytesFreed,
-      skippedCounts, activeContainerCount, simulatedUsagePercent, message,
+      skippedCounts, activeContainerCount, simulatedUsagePercent, message, workspaces: workspaceReceipt,
     });
     this.dependencies.logger.info(`Agent-container prune finished: trigger=${ trigger }, path=${ path }, before=${ JSON.stringify(before) }, after=${ JSON.stringify(after) }, SizeRw=${ sizeRwBytes }, VM df delta=${ vmDiskBytesFreed }, Mac statfs delta=${ macDiskBytesFreed }, total bytes freed=${ result.totalBytesFreed }, skipped=${ JSON.stringify(skippedCounts) }`);
 
     return result;
+  }
+
+  private async reportWorkspaceBeforeRemoval(
+    workspaces: AgentWorkspaceSweepPass | undefined,
+    container: AgentContainerInventoryItem,
+  ): Promise<void> {
+    if (!workspaces) return;
+    try {
+      await workspaces.reportBeforeContainerRemoval(container);
+    } catch (error) {
+      this.dependencies.logger.warn(`Could not read git state before removing ${ container.name }: ${ String(error) }`);
+    }
+  }
+
+  private async sweepPrunedWorkspace(
+    workspaces: AgentWorkspaceSweepPass | undefined,
+    container: AgentContainerInventoryItem,
+  ): Promise<void> {
+    if (!workspaces) return;
+    try {
+      await workspaces.sweepPrunedContainer(container);
+    } catch (error) {
+      this.dependencies.logger.warn(`Agent workspace sweep for ${ container.name } failed: ${ String(error) }`);
+    }
+  }
+
+  private async sweepOrphanWorkspaces(workspaces: AgentWorkspaceSweepPass | undefined): Promise<AgentWorkspaceSweepReceipt | undefined> {
+    if (!workspaces) return undefined;
+    try {
+      await workspaces.sweepOrphans();
+    } catch (error) {
+      this.dependencies.logger.warn(`Agent workspace orphan sweep failed: ${ String(error) }`);
+    }
+    const receipt = workspaces.receipt();
+    this.dependencies.logger.info(`Agent workspace sweep finished: dryRun=${ receipt.dryRun }, removed=${ receipt.removed.length }, planned=${ receipt.planned.length }, bytes=${ receipt.totalBytes }, warnings=${ receipt.warnings.length }, skipped=${ JSON.stringify(receipt.skippedCounts) }`);
+
+    return receipt;
   }
 
   private async recheck(
@@ -362,6 +410,7 @@ export class AgentContainerPruner {
     activeContainerCount: number;
     simulatedUsagePercent?: number;
     message?: string;
+    workspaces?: AgentWorkspaceSweepReceipt;
   }): AgentContainerPruneLastResult {
     const sizeRwBytes = input.sizeRwBytes ?? 0;
     const vmDiskBytesFreed = input.vmDiskBytesFreed ?? this.positiveFreeDelta(input.before.dockerRoot, input.after.dockerRoot);
@@ -386,6 +435,7 @@ export class AgentContainerPruner {
       activeContainerCount: input.activeContainerCount,
       simulatedUsagePercent: Number.isFinite(input.simulatedUsagePercent) ? input.simulatedUsagePercent : undefined,
       ...(input.message ? { message: input.message } : {}),
+      ...(input.workspaces ? { workspaces: input.workspaces } : {}),
     };
   }
 

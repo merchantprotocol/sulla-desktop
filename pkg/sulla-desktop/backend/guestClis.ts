@@ -31,8 +31,14 @@ const inflight = new Map<GuestCli, Promise<void>>();
 
 function install(cli: GuestCli): Promise<void> {
   const packageSpec = cli === 'antigravity' ? undefined : GUEST_CLI_PACKAGES[cli];
+  // A throwaway --cache keeps the global install from growing root's ~/.npm in the VM; it is removed either way.
   const script = packageSpec
-    ? `command -v ${ cli } >/dev/null 2>&1 && exit 0; nice -n 10 sudo npm install --global --no-fund --no-audit ${ packageSpec } && command -v ${ cli }`
+    ? [
+      `command -v ${ cli } >/dev/null 2>&1 && exit 0`,
+      'npm_cache=$(sudo mktemp -d /mnt/data/sulla/.guest-cli-npm-cache.XXXXXX) || exit 1',
+      'trap \'sudo rm -rf -- "$npm_cache"\' EXIT',
+      `nice -n 10 sudo npm install --global --cache "$npm_cache" --no-fund --no-audit ${ packageSpec } && command -v ${ cli }`,
+    ].join('; ')
     : [
       'set -eu',
       `target="${ ANTIGRAVITY_GUEST_BIN }"`,
