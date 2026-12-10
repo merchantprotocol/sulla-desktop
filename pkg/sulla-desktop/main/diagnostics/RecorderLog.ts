@@ -24,8 +24,9 @@ export class RecorderLog {
     directory: string,
     private readonly now: () => number = Date.now,
   ) {
-    this.currentPath = path.join(directory, 'resource-recorder.jsonl');
-    this.previousPath = path.join(directory, 'resource-recorder.1.jsonl');
+    const recorderDirectory = path.join(directory, 'recorder');
+    this.currentPath = path.join(recorderDirectory, 'resource-recorder.ndjson');
+    this.previousPath = path.join(recorderDirectory, 'resource-recorder.1.ndjson');
     this.lastSyncAt = this.now();
     this.openCurrent();
   }

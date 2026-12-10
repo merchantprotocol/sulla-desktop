@@ -35,9 +35,12 @@ export class FileWriteMonitor {
   private readonly pathsByDescriptor = new Map<number, string>();
   private readonly streamDescriptors = new Set<number>();
   private readonly trackedStreams = new WeakSet<fs.WriteStream>();
-  private readonly fileHandleRestorations = new Map<FileHandle, Map<string, PropertyDescriptor | undefined>>();
+  private readonly patchedFileHandlePrototypes = new Set<object>();
   private readonly windows = new Map<string, WriteWindow>();
   private readonly minuteTotals = new Map<string, number>();
+  private readonly sampleTotals = new Map<string, number>();
+  private readonly largeFilePaths = new Set<string>();
+  private sampleOverflowBytes = 0;
   private readonly ignoredPaths = new Set<string>();
   private readonly restorations: Array<() => void> = [];
   private installed = false;
@@ -48,29 +51,38 @@ export class FileWriteMonitor {
   ) {}
 
   install(ignoredPaths: string[] = []): void {
+    this.ignorePaths(ignoredPaths);
     if (this.installed) return;
     this.installed = true;
-    for (const ignoredPath of ignoredPaths) this.ignoredPaths.add(path.resolve(ignoredPath));
 
     this.patchOpen();
     this.patchWrite();
+    this.patchWritev();
     this.patchWriteFile();
     this.patchWriteStreams();
+    this.patchCreateWriteStream();
     this.patchPromises();
+    this.patchCopyOperations();
     syncBuiltinESMExports();
+  }
+
+  ignorePaths(paths: string[]): void {
+    for (const ignoredPath of paths) this.ignoredPaths.add(path.resolve(ignoredPath));
   }
 
   uninstall(): void {
     if (!this.installed) return;
-    for (const handle of this.fileHandleRestorations.keys()) this.restoreFileHandle(handle);
     for (const restore of this.restorations.reverse()) restore();
     this.restorations.length = 0;
     syncBuiltinESMExports();
     this.pathsByDescriptor.clear();
     this.streamDescriptors.clear();
-    this.fileHandleRestorations.clear();
     this.windows.clear();
     this.minuteTotals.clear();
+    this.sampleTotals.clear();
+    this.sampleOverflowBytes = 0;
+    this.largeFilePaths.clear();
+    this.patchedFileHandlePrototypes.clear();
     this.installed = false;
   }
 
@@ -85,6 +97,18 @@ export class FileWriteMonitor {
       .slice(0, 5);
     this.minuteTotals.clear();
     return result;
+  }
+
+  takeSampleTotals(): WriteTotal[] {
+    const result = [...this.sampleTotals.entries()].map(([filePath, bytes]) => ({ path: filePath, bytes }));
+    if (this.sampleOverflowBytes > 0) result.push({ path: '(other tracked paths)', bytes: this.sampleOverflowBytes });
+    this.sampleTotals.clear();
+    this.sampleOverflowBytes = 0;
+    return result;
+  }
+
+  trackedLargeFilePaths(): string[] {
+    return [...this.largeFilePaths];
   }
 
   private patchOpen(): void {
@@ -173,6 +197,38 @@ export class FileWriteMonitor {
     this.restorations.push(() => { if (fs.writeSync === wrappedWriteSync) fs.writeSync = originalWriteSync; });
   }
 
+  private patchWritev(): void {
+    const originalWritev = fs.writev;
+    const wrappedWritev = (...args: any[]) => {
+      const descriptor = args[0];
+      const targetPath = this.pathForTarget(descriptor);
+      const originHint = this.originHintFor(targetPath, this.buffersByteLength(args[1]));
+      const callbackIndex = args.length - 1;
+      const callback = args[callbackIndex];
+      if (typeof callback !== 'function') return originalWritev.apply(fs, args as any);
+      args[callbackIndex] = (...callbackArgs: any[]) => {
+        const bytes = !callbackArgs[0] && typeof callbackArgs[1] === 'number' ? callbackArgs[1] : 0;
+        if (typeof descriptor === 'number' && !this.streamDescriptors.has(descriptor) && targetPath) {
+          this.record(targetPath, bytes, originHint);
+        }
+        return callback(...callbackArgs);
+      };
+      return originalWritev.apply(fs, args as any);
+    };
+    fs.writev = wrappedWritev as typeof fs.writev;
+    this.restorations.push(() => { if (fs.writev === wrappedWritev) fs.writev = originalWritev; });
+
+    const originalWritevSync = fs.writevSync;
+    const wrappedWritevSync = (...args: any[]) => {
+      const bytes = originalWritevSync.apply(fs, args as any);
+      const descriptor = args[0];
+      if (typeof descriptor === 'number' && !this.streamDescriptors.has(descriptor)) this.recordByTarget(descriptor, bytes);
+      return bytes;
+    };
+    fs.writevSync = wrappedWritevSync as typeof fs.writevSync;
+    this.restorations.push(() => { if (fs.writevSync === wrappedWritevSync) fs.writevSync = originalWritevSync; });
+  }
+
   private patchWriteFile(): void {
     const originalWriteFile = fs.writeFile;
     const wrappedWriteFile = (...args: any[]) => {
@@ -255,6 +311,20 @@ export class FileWriteMonitor {
     this.restorations.push(() => { if (streamPrototype.end === wrappedEnd) streamPrototype.end = originalEnd; });
   }
 
+  private patchCreateWriteStream(): void {
+    const originalCreateWriteStream = fs.createWriteStream;
+    const monitor = this;
+    const wrappedCreateWriteStream = function(...args: any[]) {
+      const stream = originalCreateWriteStream.apply(fs, args as any);
+      monitor.trackWriteStream(stream, monitor.pathForTarget(args[0]));
+      return stream;
+    };
+    fs.createWriteStream = wrappedCreateWriteStream as typeof fs.createWriteStream;
+    this.restorations.push(() => {
+      if (fs.createWriteStream === wrappedCreateWriteStream) fs.createWriteStream = originalCreateWriteStream;
+    });
+  }
+
   private trackWriteStream(stream: fs.WriteStream, targetPath: string | undefined): void {
     if (!targetPath || this.trackedStreams.has(stream)) return;
     this.trackedStreams.add(stream);
@@ -311,71 +381,196 @@ export class FileWriteMonitor {
     };
     promises.open = wrappedOpen as typeof promises.open;
     this.restorations.push(() => { if (promises.open === wrappedOpen) promises.open = originalOpen; });
+
+    const originalCopyFile = promises.copyFile;
+    const wrappedCopyFile = async(...args: any[]) => {
+      const sourcePath = this.pathForTarget(args[0]);
+      const destinationPath = this.pathForTarget(args[1]);
+      const bytes = sourcePath ? this.copyTreeByteLength(sourcePath) : 0;
+      const result = await originalCopyFile.apply(promises, args as any);
+      const targetPath = sourcePath && destinationPath ? this.copyDestinationPath(sourcePath, destinationPath) : destinationPath;
+      if (targetPath) this.record(targetPath, bytes);
+      return result;
+    };
+    promises.copyFile = wrappedCopyFile as typeof promises.copyFile;
+    this.restorations.push(() => { if (promises.copyFile === wrappedCopyFile) promises.copyFile = originalCopyFile; });
+
+    const originalCp = promises.cp;
+    if (originalCp) {
+      const wrappedCp = async(...args: any[]) => {
+        const sourcePath = this.pathForTarget(args[0]);
+        const destinationPath = this.pathForTarget(args[1]);
+        const bytes = sourcePath ? this.copyTreeByteLength(sourcePath) : 0;
+        const result = await originalCp.apply(promises, args as any);
+        const targetPath = sourcePath && destinationPath ? this.copyDestinationPath(sourcePath, destinationPath) : destinationPath;
+        if (targetPath) this.record(targetPath, bytes);
+        return result;
+      };
+      promises.cp = wrappedCp as typeof promises.cp;
+      this.restorations.push(() => { if (promises.cp === wrappedCp) promises.cp = originalCp; });
+    }
+  }
+
+  private patchCopyOperations(): void {
+    const originalCopyFile = fs.copyFile;
+    const wrappedCopyFile = (...args: any[]) => {
+      const sourcePath = this.pathForTarget(args[0]);
+      const destinationPath = this.pathForTarget(args[1]);
+      const bytes = sourcePath ? this.copyTreeByteLength(sourcePath) : 0;
+      const callbackIndex = args.length - 1;
+      const callback = args[callbackIndex];
+      if (typeof callback !== 'function') return originalCopyFile.apply(fs, args as any);
+      args[callbackIndex] = (...callbackArgs: any[]) => {
+        if (!callbackArgs[0]) {
+          const targetPath = sourcePath && destinationPath ? this.copyDestinationPath(sourcePath, destinationPath) : destinationPath;
+          if (targetPath) this.record(targetPath, bytes);
+        }
+        return callback(...callbackArgs);
+      };
+      return originalCopyFile.apply(fs, args as any);
+    };
+    fs.copyFile = wrappedCopyFile as typeof fs.copyFile;
+    this.restorations.push(() => { if (fs.copyFile === wrappedCopyFile) fs.copyFile = originalCopyFile; });
+
+    const originalCopyFileSync = fs.copyFileSync;
+    const wrappedCopyFileSync = (...args: any[]) => {
+      const sourcePath = this.pathForTarget(args[0]);
+      const destinationPath = this.pathForTarget(args[1]);
+      const bytes = sourcePath ? this.copyTreeByteLength(sourcePath) : 0;
+      const result = originalCopyFileSync.apply(fs, args as any);
+      const targetPath = sourcePath && destinationPath ? this.copyDestinationPath(sourcePath, destinationPath) : destinationPath;
+      if (targetPath) this.record(targetPath, bytes);
+      return result;
+    };
+    fs.copyFileSync = wrappedCopyFileSync as typeof fs.copyFileSync;
+    this.restorations.push(() => { if (fs.copyFileSync === wrappedCopyFileSync) fs.copyFileSync = originalCopyFileSync; });
+
+    const originalCp = fs.cp;
+    if (originalCp) {
+      const wrappedCp = (...args: any[]) => {
+        const sourcePath = this.pathForTarget(args[0]);
+        const destinationPath = this.pathForTarget(args[1]);
+        const bytes = sourcePath ? this.copyTreeByteLength(sourcePath) : 0;
+        const callbackIndex = args.length - 1;
+        const callback = args[callbackIndex];
+        if (typeof callback !== 'function') return originalCp.apply(fs, args as any);
+        args[callbackIndex] = (...callbackArgs: any[]) => {
+          if (!callbackArgs[0]) {
+            const targetPath = sourcePath && destinationPath ? this.copyDestinationPath(sourcePath, destinationPath) : destinationPath;
+            if (targetPath) this.record(targetPath, bytes);
+          }
+          return callback(...callbackArgs);
+        };
+        return originalCp.apply(fs, args as any);
+      };
+      fs.cp = wrappedCp as typeof fs.cp;
+      this.restorations.push(() => { if (fs.cp === wrappedCp) fs.cp = originalCp; });
+    }
+
+    const originalCpSync = fs.cpSync;
+    if (originalCpSync) {
+      const wrappedCpSync = (...args: any[]) => {
+        const sourcePath = this.pathForTarget(args[0]);
+        const destinationPath = this.pathForTarget(args[1]);
+        const bytes = sourcePath ? this.copyTreeByteLength(sourcePath) : 0;
+        const result = originalCpSync.apply(fs, args as any);
+        const targetPath = sourcePath && destinationPath ? this.copyDestinationPath(sourcePath, destinationPath) : destinationPath;
+        if (targetPath) this.record(targetPath, bytes);
+        return result;
+      };
+      fs.cpSync = wrappedCpSync as typeof fs.cpSync;
+      this.restorations.push(() => { if (fs.cpSync === wrappedCpSync) fs.cpSync = originalCpSync; });
+    }
+  }
+
+  private copyTreeByteLength(sourcePath: string): number {
+    const pending = [sourcePath];
+    let total = 0;
+    let visited = 0;
+    while (pending.length && visited < 20_000) {
+      const current = pending.pop()!;
+      visited++;
+      try {
+        const stats = fs.lstatSync(current);
+        if (stats.isSymbolicLink()) continue;
+        if (stats.isFile()) {
+          total += stats.size;
+          continue;
+        }
+        if (!stats.isDirectory()) continue;
+        for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) continue;
+          if (visited + pending.length >= 20_000) break;
+          pending.push(path.join(current, entry.name));
+        }
+      } catch {
+        // A disappearing source entry should not interrupt the real copy.
+      }
+    }
+    return total;
+  }
+
+  private copyDestinationPath(sourcePath: string, destinationPath: string): string {
+    try {
+      if (fs.statSync(destinationPath).isDirectory()) return path.join(destinationPath, path.basename(sourcePath));
+    } catch {
+      // The destination may have disappeared after a successful copy.
+    }
+    return destinationPath;
   }
 
   private wrapFileHandle(handle: FileHandle, targetPath: string): void {
     const descriptor = handle.fd;
     this.pathsByDescriptor.set(descriptor, targetPath);
-    const mutableHandle = handle as unknown as Record<string, (...args: any[]) => any>;
-    const originalWrite = mutableHandle.write?.bind(handle);
-    if (originalWrite) {
-      this.installFileHandleMethod(handle, 'write', async(...args: any[]) => {
-        const originHint = this.originHintFor(targetPath, this.fileHandleWriteByteLength(args));
-        const result = await originalWrite(...args);
-        const written = typeof result?.bytesWritten === 'number' ? result.bytesWritten : 0;
-        this.record(targetPath, written, originHint);
-        return result;
-      });
-    }
-    for (const method of ['writeFile', 'appendFile']) {
-      const original = mutableHandle[method]?.bind(handle);
-      if (!original) continue;
-      this.installFileHandleMethod(handle, method, async(...args: any[]) => {
-        const bytes = this.byteLength(args[0], args[1]);
-        const originHint = this.originHintFor(targetPath, bytes);
-        const result = await original(...args);
-        this.record(targetPath, bytes, originHint);
-        return result;
-      });
-    }
-    const originalClose = mutableHandle.close?.bind(handle);
-    if (originalClose) {
-      this.installFileHandleMethod(handle, 'close', async(...args: any[]) => {
-        const result = await originalClose(...args);
-        this.pathsByDescriptor.delete(descriptor);
-        this.restoreFileHandle(handle);
-        return result;
-      });
-    }
-  }
-
-  private installFileHandleMethod(
-    handle: FileHandle,
-    method: string,
-    replacement: (...args: any[]) => any,
-  ): void {
-    const originals = this.fileHandleRestorations.get(handle) ?? new Map<string, PropertyDescriptor | undefined>();
-    try {
-      originals.set(method, Object.getOwnPropertyDescriptor(handle, method));
-      Object.defineProperty(handle, method, { value: replacement, configurable: true, writable: true });
-      this.fileHandleRestorations.set(handle, originals);
-    } catch {
-      // Instrumentation must not change whether a caller can open or write a file.
-    }
-  }
-
-  private restoreFileHandle(handle: FileHandle): void {
-    const originals = this.fileHandleRestorations.get(handle);
-    if (!originals) return;
-    for (const [method, descriptor] of originals) {
-      try {
-        if (descriptor) Object.defineProperty(handle, method, descriptor);
-        else delete (handle as unknown as Record<string, unknown>)[method];
-      } catch {
-        // A closed or frozen handle should not keep the recorder installed.
+    let prototype = Object.getPrototypeOf(handle) as Record<string, (...args: any[]) => any> | null;
+    while (prototype && prototype !== Object.prototype && !this.patchedFileHandlePrototypes.has(prototype)) {
+      const fileHandlePrototype = prototype;
+      const methods = ['write', 'writev', 'writeFile', 'appendFile', 'close'];
+      const descriptors = methods.map(method => ({ method, descriptor: Object.getOwnPropertyDescriptor(fileHandlePrototype, method) }));
+      if (descriptors.some(item => item.descriptor)) {
+        this.patchedFileHandlePrototypes.add(prototype);
+        for (const { method, descriptor } of descriptors) {
+          if (!descriptor || typeof descriptor.value !== 'function') continue;
+          const original = descriptor.value;
+          const monitor = this;
+          const wrapped = function(this: FileHandle, ...args: any[]) {
+            const targetPath = monitor.pathsByDescriptor.get(this.fd);
+            if (method === 'close') {
+              const closedDescriptor = this.fd;
+              return original.apply(this, args).then((result: unknown) => {
+                monitor.pathsByDescriptor.delete(closedDescriptor);
+                return result;
+              });
+            }
+            if (!targetPath) return original.apply(this, args);
+            const expectedBytes = method === 'write'
+              ? monitor.fileHandleWriteByteLength(args)
+              : method === 'writev'
+                ? monitor.buffersByteLength(args[0])
+                : monitor.byteLength(args[0], args[1]);
+            const originHint = monitor.originHintFor(targetPath, expectedBytes);
+            return original.apply(this, args).then((result: any) => {
+              const bytes = method === 'write' || method === 'writev'
+                ? (typeof result?.bytesWritten === 'number' ? result.bytesWritten : 0)
+                : expectedBytes;
+              monitor.record(targetPath, bytes, originHint);
+              return result;
+            });
+          };
+          try {
+            Object.defineProperty(fileHandlePrototype, method, { ...descriptor, value: wrapped });
+            this.restorations.push(() => {
+              if (Object.getOwnPropertyDescriptor(fileHandlePrototype, method)?.value === wrapped) {
+                Object.defineProperty(fileHandlePrototype, method, descriptor);
+              }
+            });
+          } catch {
+            // Instrumentation must not change whether callers can open/write a handle.
+          }
+        }
       }
+      prototype = Object.getPrototypeOf(prototype) as Record<string, (...args: any[]) => any> | null;
     }
-    this.fileHandleRestorations.delete(handle);
   }
 
   private recordByTarget(target: unknown, bytes: number): void {
@@ -437,6 +632,9 @@ export class FileWriteMonitor {
     if (this.minuteTotals.size < this.maxTrackedPaths || this.minuteTotals.has(targetPath)) {
       this.minuteTotals.set(targetPath, (this.minuteTotals.get(targetPath) ?? 0) + bytes);
     }
+    if (this.sampleTotals.size < this.maxTrackedPaths || this.sampleTotals.has(targetPath)) {
+      this.sampleTotals.set(targetPath, (this.sampleTotals.get(targetPath) ?? 0) + bytes);
+    } else this.sampleOverflowBytes += bytes;
 
     if (window.rollingBytes > this.thresholdBytes && !window.aboveThreshold) {
       const event: Record<string, unknown> = {
@@ -452,6 +650,7 @@ export class FileWriteMonitor {
         window.firstOriginLogged = true;
       }
       this.recordEvent(event);
+      this.largeFilePaths.add(targetPath);
       window.aboveThreshold = true;
     } else if (window.rollingBytes <= this.thresholdBytes) {
       window.aboveThreshold = false;
@@ -470,6 +669,9 @@ export class FileWriteMonitor {
     if (oldestPath) {
       this.windows.delete(oldestPath);
       this.minuteTotals.delete(oldestPath);
+      this.sampleOverflowBytes += this.sampleTotals.get(oldestPath) ?? 0;
+      this.sampleTotals.delete(oldestPath);
+      this.largeFilePaths.delete(oldestPath);
     }
   }
 
@@ -513,6 +715,11 @@ export class FileWriteMonitor {
     const offset = typeof args[1] === 'number' ? args[1] : 0;
     const length = typeof args[2] === 'number' ? args[2] : dataBytes - offset;
     return Math.max(0, Math.min(length, dataBytes - offset));
+  }
+
+  private buffersByteLength(value: unknown): number {
+    if (!Array.isArray(value)) return 0;
+    return value.reduce((total, buffer) => total + this.byteLength(buffer, undefined), 0);
   }
 
   private originHintFor(targetPath: string | undefined, bytes: number): string | null | undefined {
