@@ -113,7 +113,7 @@ describe('files_request_publish clear results', () => {
     expect(call.decisions.records.has(payload.decision_id)).toBe(true);
     expect(harness.containerRequest).toHaveBeenCalledWith(
       '/v1/files/file-1/versions/version-1/publish-request', expect.anything(),
-      expect.objectContaining({ method: 'POST', body: '{}' }),
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ reason: null }) }),
     );
     // The one chat card is saved with the decision by DecisionService; the tool emits none of its own.
     expect(call.decisions.repository.insert).toHaveBeenCalledWith(expect.objectContaining({ id: payload.decision_id }), expect.any(String),
