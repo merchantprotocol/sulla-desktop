@@ -45,6 +45,7 @@ export class BudgetStatusWorker extends BaseTool {
     const payload = {
       policy,
       workflowJobs,
+      workflowJobsNote: 'limit caps how many new top-level workflow runs start at once; extra runs wait in order. Child runs and resumed (previously suspended) runs are not held back, so running can briefly read above limit. Agents are never limited by it.',
       agents,
       providerLimits,
       ...(errors.length ? { error: errors.join(' ') } : {}),
