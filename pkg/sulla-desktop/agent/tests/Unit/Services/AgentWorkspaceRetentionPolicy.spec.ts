@@ -95,6 +95,38 @@ describe('AgentWorkspaceRetentionPolicy', () => {
 });
 
 describe('AgentWorkspaceOwnershipResolver', () => {
+  // Story: A tab agent uses chat persistence and must keep its workspace for the visible conversation to resume
+  // Asked: 2026-12-10 · Source: Jonathon review R1 must-fix relayed by Coding Manager
+  // Catches: a real tab job row being mistaken for a terminal hidden worker and authorizing conversation deletion
+  it('treats a tab job row as conversation-owned even after its container is gone', async() => {
+    const hasher = new PersistenceKeyHasher();
+    const threadId = 'tab-conversation-thread';
+    const hash = hasher.hash(threadId);
+    const resolver = new AgentWorkspaceOwnershipResolver({
+      taskThreads: vi.fn(async() => [{
+        threadId,
+        jobId: 'agent-job-tab-1',
+        taskIndex: 0,
+        taskStatus: 'completed',
+        jobStatus: 'completed',
+        finishedAtMs: NOW - 7 * DAY,
+        visibility: 'tab',
+      }]),
+    }, hasher);
+
+    const ownership = await resolver.resolve({
+      hashes: [hash],
+      references: [],
+      gitStates: new Map([[hash, null]]),
+      delegatedEvidence: new Map(),
+    });
+
+    expect(ownership.get(hash)).toEqual({
+      owner: { kind: 'conversation' },
+      referencedByContainer: false,
+    });
+  });
+
   // Story: Two containers for one job keep the shared workspace while either container still exists
   // Asked: 2026-12-10 · Source: ACCEPTANCE-agent-workspace-isolation.md, break-it case
   // Catches: ownership resolution ignoring the remaining container after its sibling is pruned
