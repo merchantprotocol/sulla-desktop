@@ -74,4 +74,22 @@ describe('CaptureWatchSourceProjector', () => {
       stream: null,
     });
   });
+
+  it('projects a concise start failure reason for a source that remains off', () => {
+    // risk: device privacy — users need to know why an automatically requested device stayed off.
+    const projector = new CaptureWatchSourceProjector(dependencies({
+      sources: [{ id: 'cam', type: 'camera', name: 'Camera', on: false, isVideo: true, errorReason: 'Camera permission denied' }],
+    }));
+
+    expect(projector.project()[0]).toMatchObject({ on: false, state: 'off', details: 'Camera permission denied' });
+  });
+
+  it('marks a live idle source On instead of Off in Watch', () => {
+    // risk: device privacy — Watch must accurately show that an active camera or mic is capturing.
+    const projector = new CaptureWatchSourceProjector(dependencies({
+      sources: [{ id: 'cam', type: 'camera', name: 'Camera', on: true, isVideo: true }],
+    }));
+
+    expect(projector.project()[0]).toMatchObject({ on: true, state: 'on' });
+  });
 });
