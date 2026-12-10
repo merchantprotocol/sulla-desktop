@@ -7,6 +7,26 @@ import { BaseTool, ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 import { normalizeTimeoutMs } from '../util/timeoutUnits';
 import { ExecVmAuditLogger, type ExecVmAuditPort } from './ExecVmAuditLogger';
+import type { BaseThreadState } from '../../nodes/Graph';
+
+export interface ExecCliSession {
+  id: string;
+  prepareCliLease?: () => Promise<void>;
+  revoke: () => void;
+}
+
+export interface ExecCliSessionRegistrar {
+  register(state: BaseThreadState, ttlMs: number): Promise<ExecCliSession | undefined>;
+}
+
+/** Adapts the existing MCP session host into the exec worker's CLI identity port. */
+export class McpExecCliSessionRegistrar implements ExecCliSessionRegistrar {
+  async register(state: BaseThreadState, ttlMs: number): Promise<ExecCliSession | undefined> {
+    const { getMCPServerHost } = await import('@pkg/main/MCPServerHost');
+    const host = getMCPServerHost();
+    return host.running ? host.registerSession(state, ttlMs) : undefined;
+  }
+}
 
 /**
  * Exec Tool - Worker class for execution
@@ -32,6 +52,7 @@ export class ExecWorker extends BaseTool {
   constructor(
     private readonly commandRunner: () => typeof runCommand = () => runCommand,
     private readonly auditLogger: ExecVmAuditPort = new ExecVmAuditLogger(),
+    private readonly sessionRegistrar: ExecCliSessionRegistrar = new McpExecCliSessionRegistrar(),
   ) {
     super();
   }
@@ -56,10 +77,8 @@ export class ExecWorker extends BaseTool {
     let revoke: (() => void) | undefined;
     try {
       if (this.state?.metadata?.threadId) {
-        const { getMCPServerHost } = await import('@pkg/main/MCPServerHost');
-        const host = getMCPServerHost();
-        if (host.running) {
-          const session = host.registerSession(this.state, timeoutMs + 60_000);
+        const session = await this.sessionRegistrar.register(this.state, timeoutMs + 60_000);
+        if (session) {
           revoke = session.revoke;
           await session.prepareCliLease?.();
           const quoted = "'" + session.id.replace(/'/g, "'\\''") + "'";
