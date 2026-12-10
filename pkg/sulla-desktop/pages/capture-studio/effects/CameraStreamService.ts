@@ -96,11 +96,10 @@ export class CameraStreamService {
     // Reacquiring is unnecessary: retain raw ownership and replace only the effect session.
     const generation = ++this.generation;
     const previous = this.session;
-    this.session = undefined;
-    this.publish(null);
-    await previous?.close();
     if (this.raw && generation === this.generation) {
       await this.process(this.raw, generation);
+      // Keep the currently published preview live until its fully initialized replacement is ready.
+      if (this.session !== previous) await previous?.close();
     }
   }
 

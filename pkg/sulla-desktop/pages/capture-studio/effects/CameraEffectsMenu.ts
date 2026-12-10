@@ -20,7 +20,7 @@ export class CameraEffectsMenu {
     return [
       { id: 'effects-section', label: 'Camera effects', divider: true, action: () => {} },
       {
-        id: 'effect-framing', label: 'Smooth auto-framing', active: options.autoFrame, disabled,
+        id: 'effect-framing', label: 'Auto-frame (zoom)', active: options.autoFrame, disabled,
         action: () => { void this.apply({ ...options, autoFrame: !options.autoFrame }); },
       },
       ...(['soften', 'backgroundBlur'] as const).map(key => ({

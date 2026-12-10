@@ -3,6 +3,7 @@ import type { PersonMask } from './PersonInference';
 
 export interface EffectOptions { autoFrame: boolean; soften: number; backgroundBlur: number }
 export interface Crop { x: number; y: number; width: number; height: number }
+export type EffectFrameSource = HTMLVideoElement | HTMLCanvasElement;
 
 /** Tracks the largest connected silhouette. Touching people are one subject, not instance-separated. */
 export class PersonFraming {
@@ -115,7 +116,7 @@ export class FrameCompositor {
     this.framing.close();
   }
 
-  draw(video: HTMLVideoElement, output: HTMLCanvasElement, mask: PersonMask | undefined, options: EffectOptions, timestamp: number): void {
+  draw(video: EffectFrameSource, output: HTMLCanvasElement, mask: PersonMask | undefined, options: EffectOptions, timestamp: number): void {
     if (mask) this.rasterizer.validate(mask);
     const width = output.width; const height = output.height;
     for (const canvas of [this.scene, this.layer]) {
@@ -132,10 +133,14 @@ export class FrameCompositor {
         layer.clearRect(0, 0, width, height);
         layer.drawImage(video, 0, 0, width, height);
         layer.globalCompositeOperation = 'destination-in';
+        layer.imageSmoothingEnabled = true;
+        layer.imageSmoothingQuality = 'high';
         layer.drawImage(this.maskCanvas, 0, 0, width, height);
         layer.globalCompositeOperation = 'source-over';
         // Blur at quarter resolution: a heavy blur hides the lost detail and costs ~16x fewer pixels.
         this.blurBackground(video, width, height, Math.min(12, options.backgroundBlur * 12));
+        scene.imageSmoothingEnabled = true;
+        scene.imageSmoothingQuality = 'high';
         scene.drawImage(this.blurred, 0, 0, width, height);
         scene.drawImage(this.layer, 0, 0);
       }
@@ -143,11 +148,14 @@ export class FrameCompositor {
         this.paintMask(mask, true);
         const layer = this.context(this.layer);
         layer.clearRect(0, 0, width, height);
-        // Softening = a half-resolution copy scaled back up (bilinear), no per-frame CSS blur filter.
+        // Softening is intentionally a half-resolution copy scaled back up; no per-frame CSS blur filter.
         this.shrink(this.small, video, width, height, 0.5);
         layer.imageSmoothingEnabled = true;
+        layer.imageSmoothingQuality = 'high';
         layer.drawImage(this.small, 0, 0, width, height);
         layer.globalCompositeOperation = 'destination-in';
+        layer.imageSmoothingEnabled = true;
+        layer.imageSmoothingQuality = 'high';
         layer.drawImage(this.maskCanvas, 0, 0, width, height);
         layer.globalCompositeOperation = 'source-over';
         scene.globalAlpha = Math.min(0.35, options.soften * 0.35);
@@ -158,6 +166,8 @@ export class FrameCompositor {
     const crop = this.framing.crop(mask, width, height, timestamp, options.autoFrame);
     const context = this.context(output);
     context.clearRect(0, 0, width, height);
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = 'high';
     context.drawImage(this.scene, crop.x, crop.y, crop.width, crop.height, 0, 0, width, height);
   }
 
@@ -171,10 +181,13 @@ export class FrameCompositor {
     const w = Math.max(1, Math.ceil(width * scale)); const h = Math.max(1, Math.ceil(height * scale));
     if (target.width !== w) target.width = w;
     if (target.height !== h) target.height = h;
-    this.context(target).drawImage(source, 0, 0, w, h);
+    const context = this.context(target);
+    context.imageSmoothingEnabled = true;
+    context.imageSmoothingQuality = 'high';
+    context.drawImage(source, 0, 0, w, h);
   }
 
-  private blurBackground(video: HTMLVideoElement, width: number, height: number, radius: number): void {
+  private blurBackground(video: EffectFrameSource, width: number, height: number, radius: number): void {
     const scale = 0.25;
     this.shrink(this.small, video, width, height, scale);
     const w = this.small.width; const h = this.small.height; const pad = 12;
