@@ -136,9 +136,6 @@ export class ClerkToolSessionResolver {
       if (!session.clerkGeneration || (pinnedGeneration && session.clerkGeneration !== pinnedGeneration)) {
         throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
       }
-      if (!session.executionContext && session.clerk !== 'local') {
-        throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
-      }
       const expiresAt = session.expiresAt;
       if (!Number.isFinite(expiresAt) || expiresAt <= this.now()) throw new ClerkError(403, 'The Clerk tool session is invalid or expired.');
       let runtime: AgentContainerRuntimeBinding | undefined;

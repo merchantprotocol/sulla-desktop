@@ -12,6 +12,7 @@ import { TestDatabase } from '../../Support/TestDatabase';
 import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import type { AgentInboxEntry } from '../../../services/AgentInbox';
+import { workerModelRouting } from '../../../services/WorkerModelRouting';
 
 vi.mock('../../../services/AgentExecutionReadiness', async(importOriginal) => ({
   ...await importOriginal<typeof import('../../../services/AgentExecutionReadiness')>(),
@@ -66,6 +67,11 @@ dbDescribe('a parked manager wakes itself through its own in-process loop (real 
   }, 60_000);
   afterAll(async() => database.dispose());
   afterEach(() => { inbox.clearCompletionInboxes(); vi.restoreAllMocks() });
+  beforeEach(() => {
+    // This suite exercises lifecycle delivery, not model selection. Do not let
+    // the shared model registry decide whether a turn reaches its test graph.
+    vi.spyOn(workerModelRouting, 'newRoute').mockResolvedValue(undefined);
+  });
 
   class SpawnHarness extends SpawnAgentWorker {
     runHarness(threadId: string, wsChannel: string, input: unknown) {
