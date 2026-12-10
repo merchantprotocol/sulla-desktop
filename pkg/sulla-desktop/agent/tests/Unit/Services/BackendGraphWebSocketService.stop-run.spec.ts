@@ -11,6 +11,15 @@ import { GraphRegistry } from '../../../services/GraphRegistry';
 import { SullaLogger } from '../../../services/SullaLogger';
 import type { ConversationEventAppender } from '../../../services/ConversationEventAppender';
 
+const stopLoggerRef = vi.hoisted(() => ({ current: null as any, useActualLogger: false }));
+
+vi.mock('../../../services/ConversationLogger', async() => {
+  const actual = await vi.importActual<typeof import('../../../services/ConversationLogger')>('../../../services/ConversationLogger');
+  return {
+    ...actual,
+    getConversationLogger: () => stopLoggerRef.useActualLogger ? actual.getConversationLogger() : stopLoggerRef.current,
+  };
+});
 vi.mock('../../../utils/sullaPaths', () => ({ resolveSullaLogsDir: () => '/tmp/sulla-chat-stall-stop-unit-logs' }));
 
 vi.mock('../../../tools/agents/jobRegistry', async() => {
@@ -60,6 +69,8 @@ class DeferredConversationAppender implements ConversationEventAppender {
 }
 
 afterEach(() => {
+  stopLoggerRef.current = null;
+  stopLoggerRef.useActualLogger = false;
   vi.restoreAllMocks();
 });
 
@@ -70,7 +81,7 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const { abortJob } = await import('../../../tools/agents/jobRegistry');
     const parentAbort = new AbortController();
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
-    service.activeAborts = new Map([['desktop|parent-thread', { stop: () => parentAbort.abort() }]]);
+    service.activeAborts = new Map([['desktop|parent-thread', { abort: () => parentAbort.abort() }]]);
 
     await service.handleChannelMessage('desktop', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'parent-thread' } });
 
@@ -84,7 +95,7 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     const current = new AbortController();
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
     service.relayRuns = new Map([['relay-thread', { id: 'next', controller: new AbortController() }]]);
-    service.activeAborts = new Map([['mobile-relay|relay-thread', { stop: () => current.abort() }]]);
+    service.activeAborts = new Map([['mobile-relay|relay-thread', { abort: () => current.abort() }]]);
     await service.handleChannelMessage('mobile-relay', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'relay-thread', relayRunId: 'stale' } });
     expect(current.signal.aborted).toBe(false);
     await service.handleChannelMessage('mobile-relay', 'sulla-desktop', { type: 'stop_run', data: { threadId: 'relay-thread', relayRunId: 'next' } });
@@ -94,12 +105,11 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
   it('does not synchronously touch disk before a cold Stop aborts', async() => {
     // risk: cancellation — constructing the diagnostics logger on a first Stop must not delay abort on filesystem I/O.
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
+    stopLoggerRef.useActualLogger = true;
     const mkdirSync = vi.spyOn(fs, 'mkdirSync');
-    const logger = new SullaLogger(new DeferredConversationAppender());
-    const recordTrace = vi.spyOn(logger, 'recordChatStallTrace').mockReturnValue('written');
+    const recordTrace = vi.spyOn(SullaLogger.prototype, 'recordChatStallTrace').mockReturnValue('written');
     const order: string[] = [];
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
-    service.getConversationLogger = () => logger;
     service.activeAborts = new Map([['desktop|cold-stop-thread', {
       stop: () => {
         order.push('abort');
@@ -132,12 +142,13 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     expect(await runState({ sender: 'desktop-window' }, 'sulla-desktop', 'cross-channel-thread')).toBeNull();
   });
 
-  it('snapshots immutable Stop diagnostics without waiting for deferred persistence', async() => {
+  it('snapshots immutable Stop diagnostics, aborts before deferred persistence, and contains writer rejection', async() => {
     // risk: cancellation — Stop must not wait on disk or lose the pre-mutation run/activity snapshot.
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const order: string[] = [];
     const appender = new DeferredConversationAppender(() => order.push('persist'));
     const logger = new SullaLogger(appender);
+    stopLoggerRef.current = logger;
     const traceError = vi.spyOn(globalThis.console, 'error').mockImplementation(() => undefined);
     const threadId = 'thread_1700000000000_1';
     const lastActivityMs = Date.now() - 15_000;
@@ -151,7 +162,6 @@ describe('BackendGraphWebSocketService stop_run scope', () => {
     } };
     vi.spyOn(GraphRegistry, 'get').mockReturnValue({ state } as any);
     const service = Object.create(BackendGraphWebSocketService.prototype) as any;
-    service.getConversationLogger = () => logger;
     service.activeAborts = new Map([[`sulla-desktop|${ threadId }`, {
       stop: () => {
         order.push('abort');

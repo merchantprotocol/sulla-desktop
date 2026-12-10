@@ -1068,8 +1068,6 @@ async function removeContainerSecrets(secretDir: string): Promise<void> {
 }
 
 async function registerSullaFilesActor(containerId: string, agentId: string | undefined, jobId: string): Promise<void> {
-  // A container without the Files guest mount has no actor-gated filesystem to authorize.
-  if (!getSullaFilesMountManager().guestMountAvailable()) return;
   if (!agentId || /[\r\n:]/.test(agentId) || /[\r\n:]/.test(jobId) || !/^[a-f0-9]{64}$/.test(containerId)) return;
   await guestExec(
     ['sh', '-c', 'sudo install -d -m 0700 /var/lib/sulla/files-fuse/actors; umask 077; base64 -d | sudo tee "/var/lib/sulla/files-fuse/actors/$1" >/dev/null; sudo chmod 0400 "/var/lib/sulla/files-fuse/actors/$1"', 'sh', containerId],

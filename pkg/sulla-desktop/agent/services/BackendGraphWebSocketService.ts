@@ -19,7 +19,6 @@ import { applyThreadAgentRoute, resolveDefaultRouteAgent, SULLA_DESKTOP_CHANNEL_
 import { LocalA2aAgentIdentity } from './LocalA2aAgentIdentity';
 import { A2aVisibleThreadRepository, DefaultSullaChatThreadRecorder, HumanTurnSequence, type ObservedChatTurn } from './A2aVisibleDmThread';
 import { SullaSettingsModel } from '../database/models/SullaSettingsModel';
-import type { SullaLogger } from './SullaLogger';
 import { GraphRegistry, getAgentIdForTrigger, nextThreadId, nextMessageId } from './GraphRegistry';
 import { WorkflowDecisionResumer } from '../workflow/WorkflowDecisionResumer';
 import { GraphRegistryWorkflowResumeThreads } from '../workflow/GraphRegistryWorkflowResumeThreads';
@@ -1964,13 +1963,9 @@ export class BackendGraphWebSocketService {
       ...(lastActivityAt ? { lastActivityAt, quietMs: Math.max(0, now - lastActivityAt) } : {}),
     });
     try {
-      this.getConversationLogger().recordChatStallTrace(snapshot, runId);
+      const { getConversationLogger } = require('./ConversationLogger');
+      getConversationLogger().recordChatStallTrace(snapshot, runId);
     } catch { /* Stop must not wait on or fail because of diagnostics. */ }
-  }
-
-  private getConversationLogger(): SullaLogger {
-    const { getConversationLogger } = require('./ConversationLogger');
-    return getConversationLogger();
   }
 
   private async handleChannelMessage(

@@ -65,7 +65,7 @@ test('PR runner forwards the shard to Vitest and annotates each shard phase', as
     'vitest', 'related', 'pkg/sulla-desktop/agent/tests/Unit/Example.spec.ts', '--run', '--config', 'vitest.agent.config.mts',
     '--shard=2/3', '--reporter=github-actions',
   ], PerPrTestRunner.budgetMs]);
-  assert.equal(PerPrTestRunner.budgetMs, 120_000);
+  assert.equal(PerPrTestRunner.budgetMs, 60_000);
   assert.ok(messages.some(message => message.includes('shard=2/3 phase=vitest status=complete')));
 });
 

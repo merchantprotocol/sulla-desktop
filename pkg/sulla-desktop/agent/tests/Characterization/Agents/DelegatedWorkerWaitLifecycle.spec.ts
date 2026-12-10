@@ -10,15 +10,10 @@ import { ReturnResultWorker } from '../../../tools/agents/return_result';
 import { SpawnAgentWorker } from '../../../tools/agents/spawn_agent';
 import { AgentWaitRequest } from '../../../services/AgentWaitRequest';
 import { StopPrincipal } from '../../../app/ValueObjects/StopPrincipal';
-import { workerModelRouting } from '../../../services/WorkerModelRouting';
-import { AgentOrchestratorMessageFormatter } from '../../../services/AgentOrchestratorMessageFormatter';
-import { ParentInputWaitRecorder } from '../../../services/ParentInputWaitRecorder';
-import { TurnOutputCounter } from '../../../services/TurnOutputCounter';
 
 vi.mock('../../../services/ModelProviderService', () => ({
   getModelProviderService: () => ({ isInitialized: () => true, getPrimaryProvider: () => 'anthropic' }),
 }));
-vi.mock('../../../../backend/providerCliUpdates', () => ({ captureProviderCliSnapshot: async() => undefined }));
 vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 
 const dbDescribe = TestDatabase.available() ? describe : process.env.CI ? describe : describe.skip;
@@ -61,18 +56,12 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
 
   const launch = async(execute: (state: any, threadId: string, call: number) => Promise<void>) => {
     vi.spyOn(agentDefinitionService, 'findBySlug').mockResolvedValue({ slug: 'codex-sol-worker', enabled: true, status: 'production', run_location: 'vm' } as any);
-    // Model selection is outside this lifecycle characterization; avoid reading the shared model registry.
-    vi.spyOn(workerModelRouting, 'newRoute').mockResolvedValue(undefined);
     let threadId = '';
     let calls = 0;
     const state: any = { metadata: { wsChannel: 'codex-sol-worker', options: {}, agent: {}, cycleComplete: false }, messages: [] };
     const graph = { execute: vi.fn(async() => {
       calls++;
       await execute(state, threadId, calls);
-      // This scripted graph callback represents a model/tool response. Match
-      // Graph.execute's real output accounting so fresh-turn retries only
-      // happen when the fake actually produced no output.
-      new TurnOutputCounter(state.metadata).record();
       state.metadata.cycleComplete = true;
       return state;
     }) };
@@ -124,19 +113,8 @@ dbDescribe('delegated worker durable wait lifecycle (real Postgres)', () => {
       state.messages.push({ role: 'assistant', content: 'done after manager message' });
     });
     await vi.waitFor(async() => expect((await waits.repository.pending(run.jobId, 0))?.reason).toBe('message-wait'), { timeout: 2_000, interval: 10 });
-    // Ensure this exercises the in-process wake path, not the parked-job
-    // rehydration path that can race durable wait persistence.
-    await vi.waitFor(() => expect(lifecycle.hasLiveWaiter(run.threadId())).toBe(true), { timeout: 2_000, interval: 10 });
     const { BackendGraphWebSocketService } = await import('../../../services/BackendGraphWebSocketService');
     const backend = Object.create(BackendGraphWebSocketService.prototype) as any;
-    // Object.create skips class field initializers. Seed the collaborators
-    // read by the existing-owner wake path, matching other bare service tests.
-    Object.assign(backend, {
-      activeAborts: new Map(),
-      recoveryAbort: new AbortController(),
-      orchestratorMessageFormatter: new AgentOrchestratorMessageFormatter(),
-      parentInputWaitRecorder: new ParentInputWaitRecorder({ log: () => undefined }),
-    });
     expect(await backend.wakeParkedAgent('codex-sol-worker', run.threadId(), 'manager says continue', 'codex-sol-worker')).toBe(true);
     await vi.waitFor(async() => expect((await registry.getJob(run.jobId))?.status).toBe('completed'), { timeout: 2_000, interval: 10 });
     expect(await waits.repository.claim(run.jobId, 0)).toBeNull();

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import '../../Support/TestHomeEnv';
 
@@ -248,18 +248,6 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
       tool_name TEXT, tool_result JSONB, model TEXT, status TEXT, meta JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), deleted_at TIMESTAMPTZ, kind TEXT, turn_id TEXT, position INTEGER, payload JSONB
     );
-    CREATE TABLE human_decisions (
-      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL, record JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    );
-    CREATE TABLE agent_jobs (
-      job_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), finished_at TIMESTAMPTZ,
-      task_count INTEGER NOT NULL DEFAULT 0, results JSONB NOT NULL DEFAULT '[]', tasks JSONB NOT NULL DEFAULT '[]', error TEXT,
-      parent_channel TEXT, parent_thread_id TEXT, parent_agent_id TEXT, visibility TEXT, parent_job_id TEXT,
-      parent_task_index INTEGER, project_task_ids JSONB NOT NULL DEFAULT '[]', completion_delivered_at TIMESTAMPTZ,
-      waiting_on_children INTEGER NOT NULL DEFAULT 0, restart_resume_count INTEGER NOT NULL DEFAULT 0,
-      dismissed_at TIMESTAMPTZ, stopped_by JSONB, stop_reason TEXT, orphaned_child_notices JSONB NOT NULL DEFAULT '[]'
-    );
-    CREATE TABLE agent_job_tasks (job_id TEXT NOT NULL, thread_id TEXT NOT NULL);
   `;
   const answer = (agentId?: string) => [{ target: agentId ? { agentId } : {}, envelope: { kind: 'human', body: 'saved', ids: { messageId: 'decision-answer:qa-late-grok-role-20261117', answerAttempt: 'a' } } }];
   let pg: any;
@@ -269,10 +257,8 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
   async function database() {
     const { PGlite } = await import('@electric-sql/pglite');
     const { postgresClient } = await import('@pkg/agent/database/PostgresClient');
-    if (!pg) {
-      pg = new PGlite();
-      await pg.exec(SCHEMA);
-    }
+    pg = new PGlite();
+    await pg.exec(SCHEMA);
     const db = { query: async(text: string, params?: any[]) => { const r = await pg.query(text, params ?? []); return { rows: r.rows, rowCount: r.affectedRows ?? null } } };
     vi.spyOn(postgresClient, 'transaction').mockImplementation(async(work: any) => {
       await pg.query('BEGIN');
@@ -281,12 +267,6 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     vi.spyOn(postgresClient, 'query').mockImplementation(async(text: string, params?: any[]) => (await db.query(text, params)).rows as any);
     vi.spyOn(postgresClient, 'queryAll').mockImplementation(async(text: string, params?: any[]) => (await db.query(text, params)).rows as any);
     vi.spyOn(postgresClient, 'queryOne').mockImplementation(async(text: string, params?: any[]) => ((await db.query(text, params)).rows[0] ?? null) as any);
-    // The agent-job repository uses DesktopPostgresConnection/queryWithResult;
-    // keep that admission lookup on the same isolated SQL fixture too.
-    vi.spyOn(postgresClient, 'queryWithResult').mockImplementation(async(text: string, params?: any[]) => {
-      const result = await pg.query(text, params ?? []);
-      return { ...result, rowCount: result.affectedRows ?? null } as any;
-    });
     return db;
   }
 
@@ -303,11 +283,6 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     ].map(line => JSON.stringify(line)).join('\n') + '\n');
     await pg.query(`INSERT INTO conversation_history (id, thread_id, type, channel_id, agent_id, log_file, last_active_at)
       VALUES ($1, $1, 'chat', 'sulla-desktop', 'sulla-desktop', $2, '2026-11-17T10:00:05Z')`, [BACKEND, logFile]);
-    const decisionId = 'qa-late-grok-role-20261117';
-    await pg.query(`INSERT INTO human_decisions (id, session_id, status, record) VALUES ($1, 'fixture-session', 'answered', $2::jsonb)`, [decisionId, JSON.stringify({
-      id: decisionId, kind: 'question', channel: 'sulla-desktop', conversationId: BACKEND, status: 'answered',
-      answeredBy: { kind: 'human' }, answerDelivery: 'queued', payload: {},
-    })]);
   }
 
   /** The renderer chat saved with its exact selection, then linked to the backend thread. */
@@ -338,18 +313,11 @@ describe('late answer receiver after the backend graph was rebuilt on the shared
     return { inbox, load, states, receiver: () => inbox.dispatchToAgent.mock.calls[0]?.[5] };
   }
 
-  beforeEach(async() => {
-    await database();
-    await pg.exec('DELETE FROM conversation_messages; DELETE FROM conversation_history; DELETE FROM human_decisions');
-    await backendConversation();
-  });
+  beforeEach(async() => { await database(); await backendConversation() });
   afterEach(async() => {
-    if (dir) {
-      (await import('node:fs')).rmSync(dir, { recursive: true, force: true });
-      dir = undefined;
-    }
+    await pg?.close();
+    if (dir) (await import('node:fs')).rmSync(dir, { recursive: true, force: true });
   });
-  afterAll(async() => { await pg?.close() });
 
   it.each([
     ['the recorded shared default', 'rebuilt from the conversation log', 'sulla-desktop'],

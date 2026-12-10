@@ -135,7 +135,7 @@ class ChangedFileSelector {
 }
 
 export class PerPrTestRunner {
-  static budgetMs = 120_000;
+  static budgetMs = 60_000;
   static smokeSpecs = [
     'pkg/sulla-desktop/agent/tests/Characterization/ModelRouting/modelRouting.spec.ts',
     'pkg/sulla-desktop/agent/tests/Characterization/Workflows/ExtensionHooks.spec.ts',
