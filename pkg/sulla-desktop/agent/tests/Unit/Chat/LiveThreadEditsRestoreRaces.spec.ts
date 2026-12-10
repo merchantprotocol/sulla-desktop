@@ -41,7 +41,8 @@ function setup(load: () => Promise<ThreadState | null>) {
       const state = await load();
       return state ? { state, page: { hasMore: state.partialHistory === true, cursor: null } } : null;
     }),
-    saveDelta: (delta: any, acknowledge: () => void) => { saves.push({ ...delta.cacheState, thread: { ...delta.cacheState.thread, messages: [...delta.messages] } }); acknowledge() },
+    save: vi.fn(),
+    saveDelta: (delta: any, acknowledge: () => void) => { saves.push({ ...delta.state, thread: { ...delta.state.thread, messages: [...delta.messages] } }); acknowledge() },
     load: vi.fn(() => null),
     list: vi.fn(() => []),
     remove: vi.fn(),

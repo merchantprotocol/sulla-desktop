@@ -31,8 +31,8 @@ it('keeps an unconfirmed large result inline in both saved copies and after relo
 
   const cached = persister.load(threadId)!;
   const browserTool = cached.thread.messages[0] as any;
-  const dbSave = vi.mocked(ipcRenderer.invoke).mock.calls.find(([channel]) => channel === 'chat-messages:save')?.[2] as ThreadState;
-  const databaseTool = dbSave.thread.messages[0] as any;
+  const dbSave = vi.mocked(ipcRenderer.invoke).mock.calls.find(([channel]) => channel === 'chat-messages:save')?.[2] as any;
+  const databaseTool = dbSave.messages[0] as any;
   for (const tool of [browserTool, databaseTool]) {
     expect(tool.output).toBe(result);
     expect(tool).not.toHaveProperty('toolPayloadRef');
@@ -59,9 +59,9 @@ it('retries a failed save and acknowledges only matching versions', async() => {
   await vi.advanceTimersByTimeAsync(20);
   persister.saveDelta({ state: deltaState(id), cacheState: deltaState(id, [two]), messages: [two], removedMessageIds: [] }, ack2);
   first.reject(new Error('synthetic outage'));
-  await Promise.resolve(); await vi.advanceTimersByTimeAsync(500);
+  await Promise.resolve(); await vi.advanceTimersByTimeAsync(499);
   expect(ack1).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(20);
+  await vi.advanceTimersByTimeAsync(21);
   expect(ack1).toHaveBeenCalledOnce();
   expect(ack2).toHaveBeenCalledOnce();
   const saves = vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:save');
@@ -84,8 +84,10 @@ it('keeps a re-added message when an older removal save is acknowledged', async(
   persister.saveDelta({ state: deltaState(id), cacheState: deltaState(id, [readded]), messages: [readded], removedMessageIds: [] }, vi.fn());
   removal.resolve({ success: true });
   await Promise.resolve(); await vi.advanceTimersByTimeAsync(20);
+  const saves = vi.mocked(ipcRenderer.invoke).mock.calls.filter(([channel]) => channel === 'chat-messages:save');
+  expect((saves.at(-1)?.[2] as any).messages).toMatchObject([{ id: 'm', text: 'back' }]);
   expect(persister.readOutbox(id).removedMessageIds).toEqual([]);
-  expect(persister.readOutbox(id).messageIds).toContain('m');
+  expect(persister.readOutbox(id).messageIds).toEqual([]);
   vi.useRealTimers();
 });
 
