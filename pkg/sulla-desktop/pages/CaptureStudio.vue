@@ -352,7 +352,17 @@
       class="playback-overlay"
     >
       <div class="playback-header">
-        <span class="playback-title">Session Playback</span>
+        <div class="playback-header-leading">
+          <button
+            class="playback-action-btn playback-back-btn"
+            aria-label="Back to Capture Studio"
+            title="Back to Capture Studio"
+            @click="closePlayback"
+          >
+            ← Back
+          </button>
+          <span class="playback-title">Session Playback</span>
+        </div>
         <div class="playback-header-actions">
           <button
             class="playback-action-btn"
@@ -2047,6 +2057,7 @@ function onKeyDown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (addPopupOpen.value) { addPopupOpen.value = false; return }
     if (ctxMenu.visible) { ctxMenu.visible = false; return }
+    if (playbackOpen.value) { closePlayback(); return }
   }
 
   // Cmd+Shift+R: toggle recording
@@ -3196,9 +3207,13 @@ html, body {
 
 .playback-header {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 12px 16px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 52px 16px 12px 88px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
 }
+
+.playback-header-leading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.playback-header button { -webkit-app-region: no-drag; }
+.playback-back-btn { white-space: nowrap; }
 
 .playback-title {
   font-size: 14px; font-weight: 600; color: var(--text-primary); letter-spacing: 0.02em;
@@ -3226,11 +3241,17 @@ html, body {
 
 .playback-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   padding: 16px;
   overflow-y: auto;
-  flex: 1;
+  overscroll-behavior: contain;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+@media (max-width: 760px) {
+  .playback-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 .playback-tile {
