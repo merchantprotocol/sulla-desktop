@@ -16,7 +16,7 @@ import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 beforeEach(() => { localStorage.clear(); vi.mocked(ipcRenderer.invoke).mockClear(); });
 
 // risk: data loss — a failed or unconfirmed log write must survive localStorage and database reload as the full inline result.
-it('keeps an unconfirmed large result inline in both saved copies and after reload', () => {
+it('keeps an unconfirmed large result inline in both saved copies and after reload', async() => {
   const threadId = asThreadId('thread-unconfirmed-payload');
   const result = `FULL_INLINE_RESULT:${ 'x'.repeat(180_000) }:END`;
   const state = {
@@ -28,6 +28,8 @@ it('keeps an unconfirmed large result inline in both saved copies and after relo
 
   const persister = new LocalStoragePersister();
   persister.save(state);
+  persister.flushThread(threadId);
+  await Promise.resolve();
 
   const cached = persister.load(threadId)!;
   const browserTool = cached.thread.messages[0] as any;

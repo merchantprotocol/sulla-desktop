@@ -42,7 +42,12 @@ function setup(load: () => Promise<ThreadState | null>) {
       return state ? { state, page: { hasMore: state.partialHistory === true, cursor: null } } : null;
     }),
     save: vi.fn(),
-    saveDelta: (delta: any, acknowledge: () => void) => { saves.push({ ...delta.state, thread: { ...delta.state.thread, messages: [...delta.messages] } }); acknowledge() },
+    saveDelta: (delta: any, acknowledge: () => void) => {
+      const observed = { ...delta.cacheState, ...delta.state, thread: { ...delta.cacheState.thread, ...delta.state.thread, messages: [...delta.messages] } };
+      saves.push(observed);
+      acknowledge();
+    },
+    flushThread: vi.fn(),
     load: vi.fn(() => null),
     list: vi.fn(() => []),
     remove: vi.fn(),
@@ -50,6 +55,8 @@ function setup(load: () => Promise<ThreadState | null>) {
   const holder = new RestoringThreadPersister(store);
   const chat = new ChatController({ threadId: ID, persister: holder });
   const restore = new ThreadDbRestore({ id: ID, chat, holder, store, adopt: (state, _page) => chat.adoptRestoredState(state), linkTab: () => undefined });
+  const run = restore.run.bind(restore);
+  vi.spyOn(restore, 'run').mockImplementation(async() => { await run(); chat.flushPersistence() });
   return { saves, chat, restore };
 }
 
@@ -196,6 +203,7 @@ describe('a remote send never overlaps a pending restore', () => {
       expect(chat.thread.value.remote).toMatchObject({ threadId: sent.conversationId, deviceId: 'mac', pending: { id: held.id } });
       transport.emit({ type: 'ack', conversationId: sent.conversationId, userMessageId: held.id, deviceId: 'mac' });
       await vi.waitFor(() => expect(chat.thread.value.remote?.pending).toBeUndefined());
+      chat.flushPersistence();
       const after = userMessages(chat.messages.value);
       expect(after).toHaveLength(1);
       expect(after[0].id).toBe(held.id);
@@ -216,6 +224,7 @@ describe('a remote send never overlaps a pending restore', () => {
       const send = viewer.sendDraft('hello');
       await vi.advanceTimersByTimeAsync(ThreadDbRestore.DEADLINE_MS + 1);
       await send;
+      chat.flushPersistence();
       expect(transport.chats()).toHaveLength(1);
       expect(chat.thread.value.remote).toBeUndefined();
       const save = saves.at(-1)!;

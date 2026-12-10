@@ -37,7 +37,12 @@ function setup(load: () => Promise<ThreadState | null>, adopt?: (chat: ChatContr
       return state ? { state, page: { hasMore: state.partialHistory === true, cursor: null } } : null;
     }),
     save: vi.fn(),
-    saveDelta: (delta: any, acknowledge: () => void) => { saves.push({ ...delta.state, thread: { ...delta.state.thread, messages: [...delta.messages] } }); acknowledge() },
+    saveDelta: (delta: any, acknowledge: () => void) => {
+      const observed = { ...delta.cacheState, ...delta.state, thread: { ...delta.cacheState.thread, ...delta.state.thread, messages: [...delta.messages] } };
+      saves.push(observed);
+      acknowledge();
+    },
+    flushThread: vi.fn(),
     load: vi.fn(() => null),
     list: vi.fn(() => []),
     remove: vi.fn(),
@@ -49,6 +54,8 @@ function setup(load: () => Promise<ThreadState | null>, adopt?: (chat: ChatContr
     adopt:   (state, _page) => (adopt ?? ((c, s) => c.adoptRestoredState(s)))(chat, state),
     linkTab: () => undefined,
   });
+  const run = restore.run.bind(restore);
+  vi.spyOn(restore, 'run').mockImplementation(async() => { await run(); chat.flushPersistence() });
   return { saves, chat, restore };
 }
 
@@ -155,7 +162,7 @@ describe('settings a person changed during the restore read (explicit, never inf
     expect(saved.model).toEqual(OPUS);
     expect(saved.thread.providerId).toBe('p-stored');
     expect(saved.thread.agentId).toBe('a-stored');
-    expect(saved.settingsPatch).toBeUndefined();
+    expect(saved.settingsPatch).toEqual({});
   });
 
   // risk: data integrity — system normalisation during the read replaced the stored model (found path).
@@ -210,7 +217,7 @@ describe('settings a person changed during the restore read (explicit, never inf
     const detachedMissing = await detachedSave(async() => null, pick);
     expect(detachedMissing.model).toEqual(LUNA);
     expect(detachedMissing.thread.providerId).toBe('codex');
-    expect(detachedMissing.settingsPatch).toBeUndefined();
+    expect(detachedMissing.settingsPatch).toEqual({ model: LUNA, providerId: 'codex', agentId: null });
   });
 
   // risk: data integrity — a timeout/flush save must carry only the human changes, never placeholders.
