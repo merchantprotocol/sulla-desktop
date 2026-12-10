@@ -247,7 +247,7 @@ export class BackendGraphWebSocketService {
   private readonly recoveryCutoff = Date.now();
   private readonly agentInbox: AgentInbox;
   private readonly parentInputWaitRecorder: ParentInputWaitRecorder;
-  private readonly consumedInputRegistry: ConsumedInputRegistry;
+  private readonly consumedInputRegistry?: ConsumedInputRegistry;
   private readonly parentLifecycleNotices: AgentParentLifecycleNoticeService;
   private readonly parentLifecycleWakePolicy: AgentParentLifecycleWakePolicy;
   private readonly decisionAnswerTaskPolicy = new AgentJobTaskStatusPolicy();
@@ -663,6 +663,10 @@ export class BackendGraphWebSocketService {
     };
   }
 
+  private getConsumedInputRegistry(): ConsumedInputRegistry {
+    return this.consumedInputRegistry ?? sharedParentInputWaitRecorderProvider.getConsumedInputRegistry();
+  }
+
   /** A consumed input may still be present in a replay queue after its source ack failed. */
   private async filterConsumedFollowUpInputs(
     leftovers: any[],
@@ -681,7 +685,7 @@ export class BackendGraphWebSocketService {
       ...waitsByMessage.flatMap(({ waits }) => waits.map(wait => wait.inputId)),
       ...completionEntries.map(CompletionKey.of),
     ].filter(Boolean))];
-    const consumedIds = new Set(await this.consumedInputRegistry.findConsumed(inputIds));
+    const consumedIds = new Set(await this.getConsumedInputRegistry().findConsumed(inputIds));
     if (!consumedIds.size) return { leftovers, completions };
 
     const acknowledgedWaitIds = new Set<string>();
@@ -3346,7 +3350,7 @@ export class BackendGraphWebSocketService {
               console.warn('[BackendGraphWS] Failed to check for stranded orchestrator messages:', (err as Error).message);
               return [];
             });
-            const consumedJobMessageIds = [...await this.consumedInputRegistry.findConsumed(pendingJobMessages.map(entry => entry.id))];
+            const consumedJobMessageIds = [...await this.getConsumedInputRegistry().findConsumed(pendingJobMessages.map(entry => entry.id))];
             if (consumedJobMessageIds.length) {
               await this.parentInputWaitRecorder.acknowledgeConsumed(consumedJobMessageIds, () =>
                 AgentJobMessagingModel.markMessagesDelivered(consumedJobMessageIds, threadId));
