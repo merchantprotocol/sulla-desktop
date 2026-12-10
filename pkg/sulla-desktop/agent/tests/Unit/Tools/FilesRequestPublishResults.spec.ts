@@ -42,6 +42,11 @@ class InMemoryDecisionServiceFixture {
       this.records.set(id, next);
       return true;
     }),
+    settleDurablePublish: vi.fn(async(id: string, _action: string, next: any) => {
+      if (!this.records.has(id)) return false;
+      this.records.set(id, next);
+      return true;
+    }),
     expirePending: vi.fn(async(id: string) => this.records.get(id)),
   };
   readonly cardWriter = { deliver: vi.fn(async() => true), replay: vi.fn(async() => []) };

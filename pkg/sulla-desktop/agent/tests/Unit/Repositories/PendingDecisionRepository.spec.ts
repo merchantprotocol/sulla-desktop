@@ -307,9 +307,9 @@ databaseDescribe('PendingDecisionRepository human override delivery against Post
       expect(history.find(item => item.id === `${ prefix }-task-completed`)).not.toHaveProperty('attention');
       await expect(repository.findOpenQuestion({ conversationId: threads[0], channel: 'sulla-desktop', title: 'task-completed',
         questions: [{ question: 'Continue?', options: [{ label: 'Yes' }] }]})).resolves.toBeUndefined();
-      await expect(repository.findById(`${ prefix }-ordinary-expired-question`)).resolves.toMatchObject({
-        status: 'expired', attention: 'active', expiredReason: undefined,
-      });
+      const ordinaryExpired = await repository.findById(`${ prefix }-ordinary-expired-question`);
+      expect(ordinaryExpired).toMatchObject({ status: 'expired', attention: 'active' });
+      expect(ordinaryExpired).not.toHaveProperty('expiredReason');
     } finally {
       await database.query('DELETE FROM human_decisions WHERE id=ANY($1::text[])', [ids]);
       await database.query('DELETE FROM agent_jobs WHERE job_id=$1', [jobId]);

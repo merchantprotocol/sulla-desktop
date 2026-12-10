@@ -44,7 +44,10 @@ databaseDescribe('decision card backfill against PostgreSQL', () => {
     const [first, second] = await Promise.all([backfill.run(), backfill.run()]);
     const third = await backfill.run();
 
-    const rows = await database.query<{ decision_id: string; kind: string }>('SELECT decision_id, kind FROM decision_chat_cards ORDER BY decision_id');
+    const rows = await database.query<{ decision_id: string; kind: string }>(
+      'SELECT decision_id, kind FROM decision_chat_cards WHERE decision_id=ANY($1::text[]) ORDER BY decision_id',
+      [['late-answerable', 'live-approval', 'live-question']],
+    );
     expect(rows).toEqual([
       { decision_id: 'late-answerable', kind: 'tool_question' },
       { decision_id: 'live-approval', kind: 'tool_approval' },

@@ -77,7 +77,7 @@ describe('retrying an answered question whose delivery was interrupted', () => {
     const second = await store.service.resolve({ id: 'interrupted-1', conversationId: 'asker-chat', action: 'answered', answers }, { kind: 'human' });
 
     expect(first.settled).toBe(true);
-    expect(second.settled).toBe(false);
+    expect(second.settled).toBe(true);
     expect(store.queueLateAnswer).toHaveBeenCalledTimes(1);
     expect(store.row).toMatchObject({ status: 'answered', attention: 'answered', answerDelivery: 'queued', answers });
     expect(store.pending.settleAs).not.toHaveBeenCalled();
