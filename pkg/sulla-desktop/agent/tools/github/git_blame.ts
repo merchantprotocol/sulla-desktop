@@ -3,15 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { GitToolBase } from './GitToolBase';
-import type { ToolResponse } from '../base';
+import { BaseTool, ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 
 /**
  * Git Blame Tool - Show who last modified each line of a file.
  * Runs inside the Sulla VM for filesystem consistency with exec tool.
  */
-export class GitBlameWorker extends GitToolBase {
+export class GitBlameWorker extends BaseTool {
   name = '';
   description = '';
 

@@ -6,8 +6,7 @@
 import { withGitHubBrokerRemote } from './gitBrokerTransport';
 import { usesContainerVaultAuthority } from '../../../vault-broker';
 import { getIntegrationService } from '../../services/IntegrationService';
-import { GitToolBase } from './GitToolBase';
-import type { ToolResponse } from '../base';
+import { BaseTool, ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 
 class GitPushNameValidator {
@@ -42,7 +41,7 @@ class GitPushNameValidator {
  * host `gh` helper (absent in the VM) to avoid its `gh: not found` noise.
  * Mirrors git_pull.ts.
  */
-export class GitPushWorker extends GitToolBase {
+export class GitPushWorker extends BaseTool {
   name = '';
   description = '';
 

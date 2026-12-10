@@ -6,8 +6,7 @@
 import { withGitHubBrokerRemote } from './gitBrokerTransport';
 import { usesContainerVaultAuthority } from '../../../vault-broker';
 import { getIntegrationService } from '../../services/IntegrationService';
-import { GitToolBase } from './GitToolBase';
-import type { ToolResponse } from '../base';
+import { BaseTool, ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 
 /**
@@ -23,7 +22,7 @@ import { runCommand } from '../util/CommandRunner';
  * in the VM and otherwise spews `gh: not found` noise) and force `--no-rebase`
  * so behaviour doesn't depend on the user's ambient `pull.rebase` config.
  */
-export class GitPullWorker extends GitToolBase {
+export class GitPullWorker extends BaseTool {
   name = '';
   description = '';
 

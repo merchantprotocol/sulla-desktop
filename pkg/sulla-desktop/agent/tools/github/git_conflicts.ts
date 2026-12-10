@@ -3,15 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // "Sulla" is a trademark. See TRADEMARK.md.
 
-import { GitToolBase } from './GitToolBase';
-import type { ToolResponse } from '../base';
+import { BaseTool, ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 
 /**
  * Git Conflicts Tool - List files with merge conflicts and show the conflict diffs.
  * Runs inside the Sulla VM for filesystem consistency with exec tool.
  */
-export class GitConflictsWorker extends GitToolBase {
+export class GitConflictsWorker extends BaseTool {
   name = '';
   description = '';
 

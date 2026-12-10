@@ -7,8 +7,7 @@ import { withGitHubBrokerRemote } from './gitBrokerTransport';
 import { GitTraceSummary } from './gitTraceSummary';
 import { usesContainerVaultAuthority } from '../../../vault-broker';
 import { getIntegrationService } from '../../services/IntegrationService';
-import { GitToolBase } from './GitToolBase';
-import type { ToolResponse } from '../base';
+import { BaseTool, ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 
 function quote(value: string): string {
@@ -30,7 +29,7 @@ async function remoteRefs(repoRoot: string, remote: string): Promise<Map<string,
   return refs;
 }
 
-export class GitFetchWorker extends GitToolBase {
+export class GitFetchWorker extends BaseTool {
   name = '';
   description = '';
 

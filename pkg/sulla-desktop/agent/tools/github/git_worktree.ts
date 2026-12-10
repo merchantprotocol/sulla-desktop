@@ -5,29 +5,29 @@
 
 import path from 'node:path';
 
-import { GitToolBase } from './GitToolBase';
-import type { ToolResponse } from '../base';
+import { BaseTool, ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
+
+const WORKTREE_ROOT = '/mnt/worktrees';
+
+function worktreeSlug(value: string): string {
+  return value
+    .replace(/^refs\/(?:heads|remotes\/[^/]+)\//, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'detached';
+}
 
 /**
  * Git Worktree Tool - Add, list, remove, or prune linked working trees.
- * Runs in the caller's execution environment (its container when bound, otherwise the VM).
+ * Runs inside the Sulla VM for filesystem consistency with the exec tool.
  *
  * Worktrees let you check out multiple branches of one repo into separate
  * directories simultaneously — the standard way to review/build several PRs in
  * parallel without stashing or disturbing the primary checkout.
  */
-export class GitWorktreeWorker extends GitToolBase {
+export class GitWorktreeWorker extends BaseTool {
   name = '';
   description = '';
-
-  private defaultWorktreePath(repoRoot: string, branchOrCommitish: string): string {
-    const slug = branchOrCommitish
-      .replace(/^refs\/(?:heads|remotes\/[^/]+)\//, '')
-      .replace(/[^a-zA-Z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'detached';
-    return path.join(path.dirname(repoRoot), `${ path.basename(repoRoot) }-${ slug }`);
-  }
 
   protected async _validatedCall(input: any): Promise<ToolResponse> {
     const {
@@ -52,7 +52,7 @@ export class GitWorktreeWorker extends GitToolBase {
       }
       const repoRoot = rootResult.stdout.trim();
       const worktreePath = requestedWorktreePath || (action === 'add'
-        ? this.defaultWorktreePath(repoRoot, branch || commitish)
+        ? path.join(WORKTREE_ROOT, `${ path.basename(repoRoot) }-${ worktreeSlug(branch || commitish) }`)
         : '');
 
       let cmd: string;
