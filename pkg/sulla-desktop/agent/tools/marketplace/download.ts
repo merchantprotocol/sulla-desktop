@@ -44,7 +44,12 @@ export class MarketplaceDownloadWorker extends FilesTool {
       const type = kind === 'workflow' ? 'workflows' : `${ kind }s` as 'agents' | 'skills' | 'workflows' | 'functions' | 'recipes';
       try {
         const written = await writeMarketplaceUseCaseDraft(this, input, type, fetched.listing.slug, files);
-        return { successBoolean: true, responseString: draftResponse(type, fetched.listing.slug, files, written).responseString };
+        const response = draftResponse(type, fetched.listing.slug, files, written);
+        const result = JSON.parse(response.responseString) as Record<string, unknown>;
+        result.replaced_files = written
+          .filter(file => file.previousVersionId)
+          .map(file => ({ path: file.path, previous_version_id: file.previousVersionId }));
+        return { ...response, responseString: JSON.stringify(result) };
       } finally {
         fetched.cleanup();
       }

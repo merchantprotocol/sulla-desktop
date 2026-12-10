@@ -24,6 +24,7 @@ export interface UseCaseDraftFile {
   fileId: string;
   versionId: string;
   path: string;
+  previousVersionId?: string;
 }
 
 interface UseCaseFileVersionRow {
@@ -55,6 +56,7 @@ class UseCaseDraftWriter {
       // A caller-supplied base asserts the version that caller edited and always wins.
       const autoBase = this.useCurrentFileVersions && callerBase === undefined;
       const expectedVersionId = autoBase ? currentVersions.get(filePath) : callerBase;
+      let writtenAgainstVersionId = expectedVersionId;
       let written: UseCaseDraftFile;
       try {
         written = await this.writeFile(collectionId, filePath, name, content, expectedVersionId, input, type, slug);
@@ -64,9 +66,13 @@ class UseCaseDraftWriter {
         const refreshedVersionId = refreshedVersions.get(filePath);
         if (!refreshedVersionId || refreshedVersionId === expectedVersionId) throw error;
         // Retry once on the newly observed CAS base. A second conflict is returned to the caller.
+        writtenAgainstVersionId = refreshedVersionId;
         written = await this.writeFile(collectionId, filePath, name, content, refreshedVersionId, input, type, slug);
       }
-      result.push(written);
+      result.push({
+        ...written,
+        ...(this.useCurrentFileVersions && writtenAgainstVersionId ? { previousVersionId: writtenAgainstVersionId } : {}),
+      });
     }
 
     return result;
@@ -74,13 +80,16 @@ class UseCaseDraftWriter {
 
   private async readCurrentVersions(collectionId: string, folderPath: string, input: unknown): Promise<Map<string, string>> {
     const versions = new Map<string, string>();
-    for await (const page of FilesListingPager.pages<UseCaseFileVersionRow>(
-      url => this.tool.agentFilesRequest(url, input),
-      '/v1/files',
-      { collectionId, path: folderPath },
-    )) {
-      for (const row of page) {
-        if (row.path && row.current_version_id) versions.set(row.path, row.current_version_id);
+    for (const trash of [false, true]) {
+      const parameters = { collectionId, path: folderPath, ...(trash ? { trash: 'true' } : {}) };
+      for await (const page of FilesListingPager.pages<UseCaseFileVersionRow>(
+        url => this.tool.agentFilesRequest(url, input),
+        '/v1/files',
+        parameters,
+      )) {
+        for (const row of page) {
+          if (row.path && row.current_version_id) versions.set(row.path, row.current_version_id);
+        }
       }
     }
     return versions;
