@@ -6,6 +6,7 @@ import '../../../Support/TestHomeEnv';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
+import { HiddenAgentTaskRunner } from '@pkg/agent/services/HiddenAgentTaskRunner';
 import { SpawnAgentWorker } from '@pkg/agent/tools/agents/spawn_agent';
 
 const { readPolicy } = vi.hoisted(() => ({
@@ -31,17 +32,17 @@ describe('spawn_agent workflow-job policy', () => {
     worker.name = 'spawn_agent';
     worker.schemaDef = agentToolManifests.find(manifest => manifest.name === 'spawn_agent')!.schemaDef!;
     worker.setState({ metadata: { subAgentDepth: 0, wsChannel: 'synthetic', threadId: 'parent-thread' } } as any);
-    const launchHidden = vi.spyOn(worker as any, 'launchHidden').mockResolvedValue({
-      successBoolean: true,
-      responseString: JSON.stringify({ mode: 'async', taskCount: 10 }),
-      result: { mode: 'async', taskCount: 10 },
+    const started: number[] = [];
+    vi.spyOn(HiddenAgentTaskRunner.prototype, 'run').mockImplementation(async input => {
+      started.push(input.taskIndex);
+      return await new Promise(() => {});
     });
     const tasks = Array.from({ length: 10 }, (_, index) => ({ prompt: `synthetic task ${ index }`, visibility: 'hidden' as const }));
 
     const response = await worker.call({ tasks, parallel: true, async: true });
 
     expect(response.success, JSON.stringify(response)).toBe(true);
-    expect(launchHidden).toHaveBeenCalledOnce();
-    expect(launchHidden.mock.calls[0][0]).toHaveLength(10);
+    await vi.waitFor(() => expect(started).toHaveLength(10));
+    expect(started.sort((a, b) => a - b)).toEqual(Array.from({ length: 10 }, (_, index) => index));
   });
 });
