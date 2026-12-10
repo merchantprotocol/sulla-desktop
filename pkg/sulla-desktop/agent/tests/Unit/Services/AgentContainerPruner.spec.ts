@@ -265,6 +265,76 @@ describe('AgentContainerInventory', () => {
   });
 });
 
+describe('AgentContainerPruner protected-container boundary', () => {
+  const protectedNames = [
+    'sulla_postgres', 'sulla_redis', 'sulla_accounts', 'sulla_vault', 'sulla_workflow_manager', 'sulla_relay',
+    'sulla_tools', 'sulla_files', 'sulla_files_fuse', 'sulla_threat_proxy', 'sulla-host-relay',
+  ];
+  const protectedCases = [
+    ...protectedNames.flatMap(name => ['timer', 'pressure'].map(path => ({ name, path, composeLabel: false }))),
+    ...['timer', 'pressure'].map(path => ({ name: 'sulla-agent-compose-worker', path, composeLabel: true })),
+  ];
+
+  // risk: service/workspace data loss — protected identities must never reach rm or any Docker prune command.
+  it.each(protectedCases)('never removes $name on the $path path with real removal enabled', async({ name, path, composeLabel }) => {
+    const id = 'protected-agent-container';
+    const finishedAt = new Date(NOW - RETENTION - 1).toISOString();
+    const labels = {
+      'com.sulla.workload': 'agent',
+      'com.sulla.job-id': 'job-1',
+      'com.sulla.task-index': '0',
+      ...(composeLabel ? { 'com.docker.compose.project': 'sulla' } : {}),
+    };
+    const inspect = {
+      Id: id,
+      Name: `/${ name }`,
+      Config: { Labels: labels },
+      State: { Running: false, Status: 'exited', FinishedAt: finishedAt },
+      Created: finishedAt,
+      SizeRw: 12_000,
+    };
+    const dockerCommands: string[][] = [];
+    const docker = {
+      run: vi.fn(async(argv: string[]) => {
+        dockerCommands.push([...argv]);
+        if (argv[0] === 'ps') return `${ id }\n`;
+        if (argv[0] === 'inspect') return JSON.stringify([inspect]);
+
+        return '';
+      }),
+    };
+    const inventory = new AgentContainerInventory(docker);
+    const removeStopped = vi.spyOn(inventory, 'removeStopped');
+    const logger = loggerHarness();
+    const lock = new LockHarness();
+    const results = { save: vi.fn(async(_result: AgentContainerPruneLastResult) => {}), read: vi.fn(async() => undefined) };
+    const usageHarness = new UsageHarness(path === 'pressure' ? [snapshot(95), snapshot(95)] : [snapshot(50), snapshot(50)]);
+    const pruner = new AgentContainerPruner({
+      inventory,
+      jobs: { getTaskState: async() => TERMINAL },
+      policy: new AgentContainerPruneEligibilityPolicy(RETENTION),
+      usage: usageHarness,
+      results,
+      lock,
+      logger,
+      config: new AgentContainerPruneConfig(RETENTION, 90),
+      now: () => NOW,
+    });
+
+    const result = await pruner.runManualPass({ dryRun: false });
+
+    expect(result.path).toBe(path);
+    expect(result.dryRun).toBe(false);
+    expect(result.removed).toHaveLength(0);
+    expect(removeStopped).not.toHaveBeenCalled();
+    expect(dockerCommands).toEqual([
+      ['ps', '-a', '--filter', 'label=com.sulla.workload=agent', '--format', '{{.ID}}'],
+      ['inspect', '--size', id],
+    ]);
+    expect(dockerCommands.some(argv => argv.includes('prune'))).toBe(false);
+  });
+});
+
 describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
   // risk: resource exhaustion — NaN, negative, over-100%, or failed probes must never authorize pressure deletion.
   it('turns nonsense or invalid simulated disk usage into an explicit failure', async() => {
