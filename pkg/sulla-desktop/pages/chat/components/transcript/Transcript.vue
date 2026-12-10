@@ -431,7 +431,6 @@ const detailedWindowing = new TranscriptWindowingController<DetailedWindowEntry>
   ...(resizeObserverFactory ? { resizeObserverFactory } : {}),
 });
 watch(standardWindowEntries, entries => standardWindowing.setItems(entries), { immediate: true, flush: 'sync' });
-watch(detailedWindowEntries, entries => detailedWindowing.setItems(entries), { immediate: true, flush: 'sync' });
 watch(() => props.reportingLevel, async () => { await nextTick(); refreshWindowing(); }, { flush: 'post' });
 const standardWindow = computed(() => { void windowingRevision.value; return standardWindowing.window; });
 const detailedWindow = computed(() => { void windowingRevision.value; return detailedWindowing.window; });
@@ -641,6 +640,9 @@ const typingInput = computed(() => typingInputBuilder.build({
   retryAvailable: canRetryLatestUserMessage.value,
 }));
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
+// The detailed timeline reads typingIndicator, so its eager window watcher must run after
+// typingIndicator is declared; registering it earlier threw a TDZ ReferenceError on mount.
+watch(detailedWindowEntries, entries => detailedWindowing.setItems(entries), { immediate: true, flush: 'sync' });
 const stopSnapshotUnsubscribe = controller.on('stopRequested', () => {
   const snapshot = typingInput.value;
   if (!controller.isRunning.value && !controller.remoteRunning.value) return;
