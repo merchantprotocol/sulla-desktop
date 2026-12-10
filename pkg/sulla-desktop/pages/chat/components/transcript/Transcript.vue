@@ -186,7 +186,7 @@ watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThrea
 const scroller = ref<HTMLElement | null>(null);
 const dialogue = ref<HTMLElement | null>(null);
 const inheritedScrollMemory = inject<TranscriptScrollMemory | undefined>(TRANSCRIPT_SCROLL_MEMORY_KEY, undefined);
-const scrollMemory = inheritedScrollMemory ?? new TranscriptScrollMemory(typeof window === 'undefined' ? undefined : window.sessionStorage);
+const scrollMemory = inheritedScrollMemory ?? new TranscriptScrollMemory(typeof window === 'undefined' ? undefined : window.localStorage);
 const reporting = new TranscriptReporting();
 const decisions = ChatDecisions.useChatDecisions();
 const approvalProjector = new ApprovalTranscriptProjector();
