@@ -58,8 +58,11 @@ function savedChat(tabId: string, options: { keepLocal: boolean }) {
   saved.selectForChat(opus, 'claude-code', null);
   const state = saved.serialize();
   persister.setTabThread(tabId, saved.thread.value.id);
-  // A thread missing from this renderer's localStorage is reopened from the durable DB backup.
-  if (!options.keepLocal) localStorage.removeItem(`chat:thread:${ saved.thread.value.id }`);
+  // Model a completed previous-session write. Current saves are debounced deltas,
+  // so this fixture must not race the still-live persister's pending timer.
+  const key = `chat:thread:${ saved.thread.value.id }`;
+  if (options.keepLocal) localStorage.setItem(key, JSON.stringify(state));
+  else localStorage.removeItem(key);
   return state;
 }
 
