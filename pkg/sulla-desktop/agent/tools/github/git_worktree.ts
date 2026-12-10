@@ -5,7 +5,8 @@
 
 import path from 'node:path';
 
-import { BaseTool, ToolResponse } from '../base';
+import { GitToolBase } from './GitToolBase';
+import type { ToolResponse } from '../base';
 import { runCommand } from '../util/CommandRunner';
 
 /**
@@ -16,7 +17,7 @@ import { runCommand } from '../util/CommandRunner';
  * directories simultaneously — the standard way to review/build several PRs in
  * parallel without stashing or disturbing the primary checkout.
  */
-export class GitWorktreeWorker extends BaseTool {
+export class GitWorktreeWorker extends GitToolBase {
   name = '';
   description = '';
 
