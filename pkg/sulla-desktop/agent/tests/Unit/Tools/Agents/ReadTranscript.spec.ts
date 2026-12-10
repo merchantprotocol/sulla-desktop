@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { PGlite } from '@electric-sql/pglite';
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { TranscriptReadRepository } from '@pkg/agent/app/Repositories/TranscriptReadRepository';
 import { TranscriptReadService } from '@pkg/agent/app/Services/TranscriptReadService';
 import { AgentAwarenessPolicy } from '@pkg/agent/services/AgentAwarenessPolicy';
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
+import { up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
 import { ReadTranscriptWorker } from '@pkg/agent/tools/agents/read_transcript';
 import { agentToolManifests } from '@pkg/agent/tools/agents/manifests';
 import { ToolRegistry } from '@pkg/agent/tools/registry';
@@ -24,6 +26,7 @@ async function fixture(): Promise<TranscriptFixture> {
   const database = new PGlite();
   databases.push(database);
   await database.exec(createAgentTranscriptTables);
+  await database.exec(boundAgentTranscriptStorage);
   const client = {
     query: async<T = unknown>(sql: string, params: unknown[] = []) => (await database.query<T>(sql, params as never)).rows,
   };
@@ -45,7 +48,7 @@ type TranscriptInsert = {
   eventType?: string;
   role?: string;
   rawEvent: unknown;
-  rawLine: string;
+  rawLine?: string | null;
   createdAt?: string;
 };
 
@@ -54,10 +57,11 @@ async function insertRow(database: PGlite, input: TranscriptInsert): Promise<str
     INSERT INTO agent_transcript_messages (
       thread_id, file_identity, source_offset, line_sha256, event_type, role,
       job_id, task_index, raw_event, raw_line, ingested_at
-    ) VALUES ($1, 'fixture:1', (SELECT COALESCE(MAX(source_offset) + 1, 0) FROM agent_transcript_messages WHERE thread_id = $1), 'fixture-hash', $2, $3, $4, $5, $6::jsonb, $7, $8::timestamptz)
+    ) VALUES ($1, 'fixture:1', (SELECT COALESCE(MAX(source_offset) + 1, 0) FROM agent_transcript_messages WHERE thread_id = $1), $9, $2, $3, $4, $5, $6::jsonb, $7, $8::timestamptz)
     RETURNING id::text AS id
   `, [input.threadId, input.eventType ?? 'message', input.role ?? 'assistant', input.jobId, input.taskIndex,
-    JSON.stringify(input.rawEvent), Buffer.from(input.rawLine, 'utf8').toString('base64'), input.createdAt ?? '2026-12-09T00:00:00.000Z']);
+    JSON.stringify(input.rawEvent), input.rawLine === null ? null : Buffer.from(input.rawLine ?? JSON.stringify(input.rawEvent), 'utf8').toString('base64'),
+    input.createdAt ?? '2026-12-09T00:00:00.000Z', createHash('sha256').update(input.rawLine ?? JSON.stringify(input.rawEvent)).digest('hex')]);
   return rows.rows[0].id;
 }
 
@@ -130,6 +134,18 @@ describe('agents/read_transcript', () => {
     const page = await read(tool, { jobId: 'finished-job' });
     expect(page.rows).toHaveLength(1);
     expect(page.rows[0]).toMatchObject({ id: expectedId, jobId: 'finished-job', taskIndex: 0, rawLine: '{"status":"stopped","content":"last checkpoint"}' });
+  });
+
+  // risk: audit compatibility — new parsed rows without raw_line remain readable through their stored JSONB event.
+  it('reconstructs a reader line for compact parsed rows without a raw_line copy', async() => {
+    const { database, tool } = await fixture();
+    const rawEvent = { type: 'message', role: 'assistant', content: 'stored once' };
+    const id = await insertRow(database, {
+      threadId: 'compact-thread', jobId: 'compact-job', taskIndex: 0, rawEvent, rawLine: null,
+    });
+
+    const page = await read(tool, { jobId: 'compact-job' });
+    expect(page.rows).toMatchObject([{ id, rawEvent, rawLine: JSON.stringify(rawEvent) }]);
   });
 
   // risk: worker attribution — explicit threadId lookup must return only that thread's transcript.

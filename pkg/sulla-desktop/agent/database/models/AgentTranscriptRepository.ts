@@ -21,8 +21,8 @@ export interface AgentTranscriptMessageInput {
   file_identity: string;
   source_offset: number;
   line_sha256: string;
-  /** Base64 of source line bytes, or the safe filtered event if wallet content was excluded. */
-  raw_line: string;
+  /** Base64 of malformed source bytes only; parsed events are stored as JSONB once. */
+  raw_line: string | null;
   event_at: string | null;
   event_type: string | null;
   role: string | null;
@@ -41,6 +41,19 @@ export interface AgentTranscriptJobTask {
   agent_id: string | null;
 }
 
+export interface AgentTranscriptStorageStats {
+  liveBytes: number;
+  tableBytes: number;
+  rowCount: number;
+}
+
+export class AgentTranscriptStorageCapacityError extends Error {
+  constructor() {
+    super('Agent transcript storage is at its configured size cap');
+    this.name = 'AgentTranscriptStorageCapacityError';
+  }
+}
+
 export interface AgentTranscriptRepositoryPort {
   getCursor(threadId: string): Promise<AgentTranscriptCursor | null>;
   initializeCursor(threadId: string, logFile: string, fileIdentity: string): Promise<void>;
@@ -56,9 +69,12 @@ export interface AgentTranscriptRepositoryPort {
     forceReset: boolean;
     skippedWallet: number;
     walletCallIds: string[];
+    maxStorageBytes?: number;
     jobTask?: AgentTranscriptJobTask | null;
     messages: AgentTranscriptMessageInput[];
   }): Promise<number>;
+  getStorageStats(): Promise<AgentTranscriptStorageStats>;
+  pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number }): Promise<{ deletedRows: number; deletedBytes: number }>;
   updateCursorLogFile(threadId: string, logFile: string): Promise<void>;
   deleteCursor(threadId: string, fileIdentity: string): Promise<void>;
   recordError(threadId: string, error: unknown): Promise<void>;
@@ -71,7 +87,7 @@ interface EncodedRawEvent {
   error: string | null;
 }
 
-/** Keeps JSONB valid while the exact original line remains available in raw_line. */
+/** Keeps JSONB valid for transcript records before they enter the database. */
 class AgentTranscriptRawEventSanitizer {
   sanitize(value: unknown): EncodedRawEvent {
     let changed = false;
@@ -206,11 +222,18 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
     forceReset: boolean;
     skippedWallet: number;
     walletCallIds: string[];
+    maxStorageBytes?: number;
     jobTask?: AgentTranscriptJobTask | null;
     messages: AgentTranscriptMessageInput[];
   }): Promise<number> {
     return this.database.transaction(async(client: PoolClient) => {
       let inserted = 0;
+      let insertedBytes = 0;
+      const storageRows = await client.query<{ live_bytes: string }>(`
+        SELECT live_bytes::text AS live_bytes
+        FROM agent_transcript_storage_state WHERE singleton_id = 1 FOR UPDATE
+      `);
+      const liveBytes = Number(storageRows.rows[0]?.live_bytes ?? 0);
       if (input.jobTask) {
         await client.query(`
           UPDATE agent_transcript_messages
@@ -221,13 +244,23 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
       for (const message of input.messages) {
         const rawEvent = this.rawEventSanitizer.sanitize(message.raw_event);
         const rawEventErrors = [...new Set([message.raw_event_error, rawEvent.error].filter((value): value is string => Boolean(value)))];
-        const rows = await client.query<{ id: string }>(`
+        const rows = await client.query<{ id: string; storage_bytes: string }>(`
           INSERT INTO agent_transcript_messages (
             thread_id, file_identity, source_offset, line_sha256, event_at, event_type, role,
-            job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error
-          ) VALUES ($1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15)
-          ON CONFLICT (thread_id, file_identity, source_offset) DO NOTHING
-          RETURNING id
+            job_id, task_index, agent_id, model, provider, raw_event, raw_line, raw_event_error, storage_bytes
+          ) VALUES (
+            $1,$2,$3,$4,$5::timestamptz,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,
+            GREATEST(1,
+              COALESCE(pg_column_size($13::jsonb),0)
+              + COALESCE(pg_column_size($14::text),0)
+              + COALESCE(pg_column_size($1::text),0)
+              + COALESCE(pg_column_size($2::text),0)
+              + COALESCE(pg_column_size($4::text),0)
+              + 2048
+            )
+          )
+          ON CONFLICT (thread_id, line_sha256) DO NOTHING
+          RETURNING id, storage_bytes::text AS storage_bytes
         `, [
           message.thread_id, message.file_identity, message.source_offset, message.line_sha256, message.event_at,
           message.event_type, message.role, message.job_id, message.task_index,
@@ -235,7 +268,17 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           rawEventErrors.length > 0 ? rawEventErrors.join(',') : null,
         ]);
         inserted += rows.rowCount ?? rows.rows.length;
+        insertedBytes += rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
       }
+
+      if (insertedBytes > 0 && liveBytes + insertedBytes > (input.maxStorageBytes ?? Number.MAX_SAFE_INTEGER)) {
+        throw new AgentTranscriptStorageCapacityError();
+      }
+      await client.query(`
+        UPDATE agent_transcript_storage_state
+        SET live_bytes = live_bytes + $1, live_rows = live_rows + $2, updated_at = now()
+        WHERE singleton_id = 1
+      `, [insertedBytes, inserted]);
 
       await client.query(`
         INSERT INTO agent_transcript_cursors (
@@ -255,6 +298,50 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
           last_error = NULL
       `, [input.threadId, input.logFile, input.fileIdentity, input.nextOffset, input.skippedWallet, input.forceReset, input.walletCallIds]);
       return inserted;
+    });
+  }
+
+  async getStorageStats(): Promise<AgentTranscriptStorageStats> {
+    const rows = await this.database.query<{
+      live_bytes: string; table_bytes: string; row_count: string;
+    }>(`
+      SELECT state.live_bytes::text AS live_bytes,
+             pg_total_relation_size('agent_transcript_messages')::text AS table_bytes,
+             state.live_rows::text AS row_count
+      FROM agent_transcript_storage_state state
+      WHERE state.singleton_id = 1
+    `);
+    const row = rows[0];
+    return row ? {
+      liveBytes: Number(row.live_bytes),
+      tableBytes: Number(row.table_bytes),
+      rowCount: Number(row.row_count),
+    } : { liveBytes: 0, tableBytes: 0, rowCount: 0 };
+  }
+
+  async pruneOldest(input: { olderThan: string; maxLiveBytes: number; limit: number }): Promise<{ deletedRows: number; deletedBytes: number }> {
+    return this.database.transaction(async(client: PoolClient) => {
+      await client.query(`SELECT singleton_id FROM agent_transcript_storage_state WHERE singleton_id = 1 FOR UPDATE`);
+      const rows = await client.query<{ storage_bytes: string }>(`
+        DELETE FROM agent_transcript_messages
+        WHERE id IN (
+          SELECT id FROM agent_transcript_messages
+          WHERE ingested_at < $1::timestamptz
+             OR (SELECT live_bytes FROM agent_transcript_storage_state WHERE singleton_id = 1) > $2
+          ORDER BY ingested_at, id
+          LIMIT $3
+        )
+        RETURNING storage_bytes::text AS storage_bytes
+      `, [input.olderThan, input.maxLiveBytes, input.limit]);
+      const deletedBytes = rows.rows.reduce((sum, row) => sum + Number(row.storage_bytes), 0);
+      await client.query(`
+        UPDATE agent_transcript_storage_state
+        SET live_bytes = GREATEST(0, live_bytes - $1),
+            live_rows = GREATEST(0, live_rows - $2),
+            updated_at = now()
+        WHERE singleton_id = 1
+      `, [deletedBytes, rows.rowCount ?? rows.rows.length]);
+      return { deletedRows: rows.rowCount ?? rows.rows.length, deletedBytes };
     });
   }
 
@@ -293,4 +380,5 @@ export class AgentTranscriptRepository implements AgentTranscriptRepositoryPort 
       WHERE job_id = $1 AND task_index = $2 ORDER BY id
     `, [jobId, taskIndex]);
   }
+
 }

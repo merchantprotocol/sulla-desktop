@@ -3,14 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import { PGlite } from '@electric-sql/pglite';
+import { createHash } from 'node:crypto';
 import { afterEach, expect, it } from 'vitest';
 
 import { up as createAgentTranscriptTables } from '@pkg/agent/database/migrations/0183_agent_transcript_messages';
-import { AgentTranscriptRepository, type AgentTranscriptMessageInput } from '@pkg/agent/database/models/AgentTranscriptRepository';
+import { up as boundAgentTranscriptStorage } from '@pkg/agent/database/migrations/0187_bound_agent_transcript_storage';
+import { AgentTranscriptRepository, AgentTranscriptStorageCapacityError, type AgentTranscriptMessageInput } from '@pkg/agent/database/models/AgentTranscriptRepository';
 
 const databases: PGlite[] = [];
 
-async function fixture(): Promise<{ db: PGlite; repository: AgentTranscriptRepository }> {
+async function fixture(applyStorageMigration = true): Promise<{ db: PGlite; repository: AgentTranscriptRepository }> {
   const db = new PGlite();
   databases.push(db);
   await db.exec('CREATE TABLE conversation_history (id text primary key, log_file text)');
@@ -20,6 +22,7 @@ async function fixture(): Promise<{ db: PGlite; repository: AgentTranscriptRepos
     );
   `);
   await db.exec(createAgentTranscriptTables);
+  if (applyStorageMigration) await db.exec(boundAgentTranscriptStorage);
   const client = {
     query: async(sql: string, params: unknown[] = []) => (await db.query(sql, params)).rows,
     transaction: async<T>(callback: (transactionClient: { query: (sql: string, params?: unknown[]) => Promise<any> }) => Promise<T>) => {
@@ -41,11 +44,33 @@ afterEach(async() => {
   await Promise.all(databases.splice(0).map(database => database.close()));
 });
 
+// risk: migration safety — populated legacy tables deduplicate by content and seed accurate storage accounting.
+it('migrates a populated transcript table and removes duplicate file generations', async() => {
+  const { db } = await fixture(false);
+  await db.query(`
+    INSERT INTO agent_transcript_messages (
+      thread_id, file_identity, source_offset, line_sha256, raw_event, raw_line
+    ) VALUES
+      ('thread-1', 'old-generation', 0, 'same-line-hash', '{"type":"message","content":"same"}'::jsonb, 'c2FtZQ=='),
+      ('thread-1', 'new-generation', 0, 'same-line-hash', '{"type":"message","content":"same"}'::jsonb, 'c2FtZQ==')
+  `);
+
+  await db.exec(boundAgentTranscriptStorage);
+
+  const rows = (await db.query('SELECT file_identity, raw_line, storage_bytes FROM agent_transcript_messages')).rows;
+  const state = (await db.query('SELECT live_bytes, live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1')).rows[0];
+  expect(rows).toHaveLength(1);
+  expect(rows[0].raw_line).toBe('c2FtZQ==');
+  expect(Number(rows[0].storage_bytes)).toBeGreaterThan(Buffer.byteLength('{"type":"message","content":"same"}'));
+  expect(Number(state.live_rows)).toBe(1);
+  expect(Number(state.live_bytes)).toBe(Number(rows[0].storage_bytes));
+});
+
 function message(sourceOffset: number, rawEvent: unknown, eventAt: string | null = null): AgentTranscriptMessageInput {
   const line = JSON.stringify(rawEvent);
   return {
     thread_id: 'thread-1', file_identity: '1:1', source_offset: sourceOffset,
-    line_sha256: `hash-${ sourceOffset }`, raw_line: Buffer.from(line, 'utf8').toString('base64'),
+    line_sha256: createHash('sha256').update(line).digest('hex'), raw_line: null,
     event_at: eventAt, event_type: 'message', role: 'user', job_id: 'job-1', task_index: 2,
     agent_id: 'agent-1', model: null, provider: null, raw_event: rawEvent,
   };
@@ -95,8 +120,8 @@ it('reads transcripts by thread and by job/task in byte-offset order', async() =
   expect(byTask.map(row => Number(row.source_offset))).toEqual([0, 45]);
 });
 
-// risk: data loss — force-reset generations at the same byte offset must both be retained and read in ingestion order.
-it('uses file identity in the deduplication key and id order across generations', async() => {
+// risk: data loss — genuinely changed events in a replacement generation must remain readable in ingestion order.
+it('retains changed content across file generations', async() => {
   const { db, repository } = await fixture();
   const oldMessage = message(0, { type: 'message', content: 'old generation' });
   const newMessage = { ...message(0, { type: 'message', content: 'new generation' }), file_identity: '2:2' };
@@ -117,29 +142,86 @@ it('uses file identity in the deduplication key and id order across generations'
   expect((await db.query('SELECT file_identity FROM agent_transcript_messages ORDER BY id')).rows.map(row => row.file_identity)).toEqual(['1:1', '2:2']);
 });
 
-// risk: data loss — one NUL or lone-surrogate value must not poison a transactional transcript batch.
-it('stores exact raw lines while escaping JSONB-incompatible NUL and lone-surrogate values', async() => {
+// risk: storage duplication — parsed records keep their sanitized JSONB event without a second raw-line copy.
+it('stores parsed events once while escaping JSONB-incompatible NUL and lone-surrogate values', async() => {
   const { db, repository } = await fixture();
   const nulRawEvent = { type: 'message', content: 'nul\u0000value' };
   const surrogateRawEvent = { type: 'message', content: 'lone\ud800value' };
-  const nulLine = JSON.stringify(nulRawEvent);
-  const surrogateLine = JSON.stringify(surrogateRawEvent);
-  const makeMessage = (sourceOffset: number, rawEvent: unknown, line: string): AgentTranscriptMessageInput => ({
+  const makeMessage = (sourceOffset: number, rawEvent: unknown): AgentTranscriptMessageInput => ({
     ...message(sourceOffset, rawEvent),
-    raw_line: Buffer.from(line, 'utf8').toString('base64'),
+    raw_line: null,
   });
 
   await repository.appendBatch({
     threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
     nextOffset: 100, forceReset: false, skippedWallet: 0, walletCallIds: [],
-    messages: [makeMessage(0, nulRawEvent, nulLine), makeMessage(50, surrogateRawEvent, surrogateLine)],
+    messages: [makeMessage(0, nulRawEvent), makeMessage(50, surrogateRawEvent)],
   });
 
   const rows = (await db.query('SELECT raw_event, raw_line, raw_event_error FROM agent_transcript_messages ORDER BY id')).rows;
-  expect(rows.map(row => Buffer.from(row.raw_line, 'base64').toString('utf8'))).toEqual([nulLine, surrogateLine]);
+  expect(rows.map(row => row.raw_line)).toEqual([null, null]);
   expect(rows.map(row => row.raw_event_error)).toEqual(['unsafe_unicode_escaped', 'unsafe_unicode_escaped']);
   expect(rows[0].raw_event.content).toBe('nul\\u0000value');
   expect(rows[1].raw_event.content).toBe('lone\\ud800value');
+});
+
+// risk: audit duplication — replaying identical content from a new file identity must not add a second transcript row.
+it('deduplicates the same conversation line across rewritten file identities and offsets', async() => {
+  const { db, repository } = await fixture();
+  const original = message(0, { type: 'message', content: 'same transcript line' });
+  const rewritten = { ...original, file_identity: 'replacement:2', source_offset: 4096 };
+  const append = (fileIdentity: string, sourceOffset: number, item: AgentTranscriptMessageInput) => repository.appendBatch({
+    threadId: 'thread-1', logFile: `/logs/${ fileIdentity }.jsonl`, fileIdentity,
+    nextOffset: sourceOffset + 50, forceReset: true, skippedWallet: 0, walletCallIds: [], messages: [item],
+  });
+
+  expect(await append('1:1', 0, original)).toBe(1);
+  expect(await append('replacement:2', 4096, rewritten)).toBe(0);
+  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+  expect((await repository.getStorageStats()).rowCount).toBe(1);
+});
+
+// risk: storage exhaustion — new writes stop transactionally at the configured live-byte cap.
+it('rejects a batch that would exceed the live-storage cap without advancing its cursor', async() => {
+  const { db, repository } = await fixture();
+  const first = {
+    threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
+    nextOffset: 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { type: 'message', content: 'first' })],
+  };
+  await repository.appendBatch(first);
+  const current = await repository.getStorageStats();
+  await expect(repository.appendBatch({
+    ...first, nextOffset: 40,
+    messages: [{ ...message(20, { type: 'message', content: 'second' }) }],
+    maxStorageBytes: current.liveBytes + 1,
+  })).rejects.toBeInstanceOf(AgentTranscriptStorageCapacityError);
+
+  expect((await repository.getCursor('thread-1'))?.byte_offset).toBe(20);
+  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+});
+
+// risk: retention — age and total-live-byte caps remove oldest records in bounded batches.
+it('prunes old and over-cap transcript rows oldest-first in bounded batches', async() => {
+  const { db, repository } = await fixture();
+  const first = {
+    threadId: 'thread-1', logFile: '/logs/conv_thread-1.jsonl', fileIdentity: '1:1',
+    nextOffset: 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { type: 'message', content: 'oldest' })],
+  };
+  await repository.appendBatch(first);
+  await repository.appendBatch({ ...first, nextOffset: 40, messages: [message(20, { type: 'message', content: 'newer' })] });
+  const oldestId = (await db.query("SELECT id::text AS id FROM agent_transcript_messages WHERE raw_event->>'content'='oldest'")).rows[0].id;
+  await db.query("UPDATE agent_transcript_messages SET ingested_at=now()-interval '20 days' WHERE id=$1", [oldestId]);
+
+  const aged = await repository.pruneOldest({ olderThan: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString(), maxLiveBytes: Number.MAX_SAFE_INTEGER, limit: 1 });
+  expect(aged.deletedRows).toBe(1);
+  expect((await db.query('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(1);
+
+  const before = await repository.getStorageStats();
+  const overCap = await repository.pruneOldest({ olderThan: '1970-01-01T00:00:00.000Z', maxLiveBytes: before.liveBytes - 1, limit: 1 });
+  expect(overCap.deletedRows).toBe(1);
+  expect((await repository.getStorageStats()).liveBytes).toBe(0);
 });
 
 // risk: parent custody — a late job/task row must annotate already-persisted prompt turns in the same transaction.

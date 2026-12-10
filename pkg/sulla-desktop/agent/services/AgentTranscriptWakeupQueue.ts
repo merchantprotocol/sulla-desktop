@@ -113,7 +113,9 @@ export class AgentTranscriptWakeupQueue {
   private async ingest(threadId: string, work: PendingTranscript): Promise<void> {
     try {
       const result: TranscriptDrainSummary = await this.ingestor.drainThread(threadId, work.logFile);
-      if (result.hasMore && !this.disposed && this.isCurrentGeneration(threadId, work.generation)) {
+      if (result.pausedForDisk || result.pausedForCapacity) {
+        if (!this.disposed && this.isCurrentGeneration(threadId, work.generation)) this.schedulePausedRetry(threadId, work);
+      } else if (result.hasMore && !this.disposed && this.isCurrentGeneration(threadId, work.generation)) {
         const alreadyQueued = this.pending.get(threadId);
         if (!alreadyQueued) {
           this.pending.set(threadId, { logFile: work.logFile, attempts: work.attempts, generation: work.generation });
@@ -151,6 +153,21 @@ export class AgentTranscriptWakeupQueue {
 
   private isCurrentGeneration(threadId: string, generation: number): boolean {
     return (this.generations.get(threadId) ?? 0) === generation;
+  }
+
+  private schedulePausedRetry(threadId: string, work: PendingTranscript): void {
+    if (this.retryTimers.has(threadId)) return;
+    if (!this.pending.has(threadId)) {
+      this.pending.set(threadId, { logFile: work.logFile, attempts: work.attempts, generation: work.generation });
+    }
+    this.delayed.add(threadId);
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(threadId);
+      this.delayed.delete(threadId);
+      this.schedule(0);
+    }, 30_000);
+    (timer as NodeJS.Timeout).unref?.();
+    this.retryTimers.set(threadId, timer);
   }
 
   private totalThreads(): number {
