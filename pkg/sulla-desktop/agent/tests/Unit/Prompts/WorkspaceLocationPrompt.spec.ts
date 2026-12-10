@@ -17,7 +17,7 @@ describe('workspace prompt section', () => {
 
       expect(content).not.toContain('/mnt/worktrees');
       expect(content).toContain('Do everyday work in your own container by default;');
-      expect(content).toContain('Shell commands via `exec` execute in this container.');
+      expect(content).toContain('All shell commands via the `exec` tool execute inside this container.');
       expect(content).toContain(VM_EXEC_ROUTE);
       expect(content).toContain('sulla meta/exechost');
       expect(content).toContain('when the task truly needs that location');
