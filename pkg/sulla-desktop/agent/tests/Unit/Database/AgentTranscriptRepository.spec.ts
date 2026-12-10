@@ -317,3 +317,60 @@ it('loads job/task enrichment from agent_job_tasks by thread id', async() => {
 
   await expect(repository.getJobTask('worker-thread')).resolves.toEqual({ job_id: 'job-9', task_index: 4, agent_id: 'codex' });
 });
+
+// Story: Transcript storage caps still reject an oversized batch when the singleton counter row is missing
+// Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S1 / Opus cross-company review
+// Catches: a deleted storage-state row silently disabling the cap and committing transcript rows or cursor progress
+it('rejects an oversized batch when the storage-state row is missing', async() => {
+  const { db, repository } = await fixture();
+  await db.exec('DELETE FROM agent_transcript_storage_state WHERE singleton_id = 1');
+
+  await expect(repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 100, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    maxStorageBytes: 1,
+    messages: [message(0, { type: 'message', content: 'larger than one byte' })],
+  })).rejects.toBeInstanceOf(AgentTranscriptStorageCapacityError);
+
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_cursors')).rows[0].count).toBe(0);
+});
+
+// Story: Non-reconciling transcript pruning uses the stored cap counter and decrements that same counter exactly
+// Asked: 2026-12-10 · Source: DB-HOT-PATHS-BRIEF.md S1 / Opus cross-company review
+// Catches: pruneOldest ignoring stored drift, reconciling despite opt-out, or replacing instead of decrementing stored bytes/rows
+it('uses and decrements drifted stored counters when reconciliation is disabled', async() => {
+  const { db, repository } = await fixture();
+  await repository.appendBatch({
+    threadId: 'thread-1', logFile: '/logs/thread.jsonl', fileIdentity: '1:1',
+    nextOffset: 20, forceReset: false, skippedWallet: 0, walletCallIds: [],
+    messages: [message(0, { type: 'message', content: 'eligible old row' })],
+  });
+  await db.exec("UPDATE agent_transcript_messages SET ingested_at = now() - interval '8 days'");
+  const before = (await db.query<{ live_bytes: string; live_rows: string }>(
+    'SELECT live_bytes::text AS live_bytes, live_rows::text AS live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1',
+  )).rows[0];
+  const driftBytes = 50_000;
+  const driftRows = 20;
+  await db.query(`
+    UPDATE agent_transcript_storage_state
+    SET live_bytes = live_bytes + $1, live_rows = live_rows + $2
+    WHERE singleton_id = 1
+  `, [driftBytes, driftRows]);
+
+  const result = await repository.pruneOldest({
+    olderThan: '1970-01-01T00:00:00.000Z',
+    maxLiveBytes: Number(before.live_bytes) + driftBytes - 1,
+    limit: 1,
+    reconcileLiveBytes: false,
+  });
+
+  expect(result.deletedRows).toBe(1);
+  expect(result.deletedBytes).toBe(Number(before.live_bytes));
+  const state = (await db.query<{ live_bytes: string; live_rows: string }>(
+    'SELECT live_bytes::text AS live_bytes, live_rows::text AS live_rows FROM agent_transcript_storage_state WHERE singleton_id = 1',
+  )).rows[0];
+  expect(Number(state.live_bytes)).toBe(driftBytes);
+  expect(Number(state.live_rows)).toBe(driftRows);
+  expect((await db.query<{ count: number }>('SELECT count(*)::int AS count FROM agent_transcript_messages')).rows[0].count).toBe(0);
+});
