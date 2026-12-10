@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import type { Clock } from '@sulla/foundation';
+import { AgentJobTaskStatusPolicy } from '../../services/AgentJobTaskStatusPolicy';
 import { JobAbortScope } from './JobAbortScope';
 import { JobIdGenerator } from './JobIdGenerator';
 import { JobRecoveryService } from './JobRecoveryService';
@@ -19,9 +20,23 @@ export interface SpawnJobStateWriter {
   create(job: AgentJob): Promise<unknown>;
 }
 
+export interface SpawnParentTaskLocator {
+  findTaskByThread(threadId: string): Promise<{ job: AgentJob; taskIndex: number } | undefined>;
+}
+
 /** Creates durable jobs and serializes labeled spawn retries. */
 export class SpawnJobCreator {
-  constructor(private readonly repository: SpawnJobRepository, private readonly runtime: JobRuntimeRegistry, private readonly recovery: JobRecoveryService, private readonly clock: Clock, private readonly ids: JobIdGenerator, private readonly dedupe: SpawnDedupeGuard, private readonly states: SpawnJobStateWriter) {}
+  constructor(
+    private readonly repository: SpawnJobRepository,
+    private readonly runtime: JobRuntimeRegistry,
+    private readonly recovery: JobRecoveryService,
+    private readonly clock: Clock,
+    private readonly ids: JobIdGenerator,
+    private readonly dedupe: SpawnDedupeGuard,
+    private readonly states: SpawnJobStateWriter,
+    private readonly taskLocator?: SpawnParentTaskLocator,
+    private readonly taskStatusPolicy = new AgentJobTaskStatusPolicy(),
+  ) {}
 
   async create(taskInput: number | AgentJobTask[], parentChannel?: string, parentThreadId?: string, options: CreateJobOptions = {}): Promise<AgentJob> {
     await this.recovery.ensureHydrated();
@@ -53,14 +68,24 @@ export class SpawnJobCreator {
   }
 
   private async insert(tasks: AgentJobTask[], parentChannel: string | undefined, parentThreadId: string | undefined, options: CreateJobOptions): Promise<AgentJob> {
+    const parentJobDetached = await this.shouldDetachFromCompletedOwner(parentThreadId);
     const job: AgentJob = {
       jobId: this.ids.next(), status: 'running', createdAt: this.clock.now().getTime(), finishedAt: null,
       taskCount: tasks.length, results: [], tasks, parentChannel, parentThreadId, parentAgentId: options.parentAgentId,
+      ...(parentJobDetached ? { parentJobDetached: true, parentJobId: null, parentTaskIndex: null } : {}),
       visibility: options.visibility ?? 'hidden', completionDeliveredAt: null, dismissedAt: null,
     };
     await this.states.create(job);
     this.runtime.abortScopes.set(job.jobId, new JobAbortScope());
     void import('../../extensions/HookRegistry').then(({ extensionHooks }) => extensionHooks.runAction('on_agent_job_start', { jobId: job.jobId, taskCount: tasks.length, parentAgentId: options.parentAgentId }));
     return job;
+  }
+
+  private async shouldDetachFromCompletedOwner(parentThreadId: string | undefined): Promise<boolean> {
+    if (!parentThreadId || !this.taskLocator) return false;
+    const owner = await this.taskLocator.findTaskByThread(parentThreadId);
+    const ownerTask = owner?.job.tasks[owner.taskIndex];
+    if (!owner || !ownerTask) return false;
+    return this.taskStatusPolicy.isCompletedDelegatedOwner(owner.job.status, ownerTask.status);
   }
 }

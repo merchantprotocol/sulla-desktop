@@ -81,7 +81,7 @@ export class TabVisibilityResolver {
 
 /** Walks job parent links up to the top-level chat thread (the one with no job above it). */
 export class JobLineageRootChatThreadFinder implements RootChatThreadFinder {
-  constructor(private readonly findTask: (threadId: string) => Promise<{ job: { parentThreadId?: string } } | undefined>) {}
+  constructor(private readonly findTask: (threadId: string) => Promise<{ job: { parentThreadId?: string; parentJobDetached?: boolean } } | undefined>) {}
 
   async findRootChatThreadId(threadId: string): Promise<string | undefined> {
     const seen = new Set<string>();
@@ -90,6 +90,7 @@ export class JobLineageRootChatThreadFinder implements RootChatThreadFinder {
       seen.add(current);
       const owner = await this.findTask(current);
       if (!owner) return current;
+      if (owner.job.parentJobDetached) return owner.job.parentThreadId;
       current = owner.job.parentThreadId;
     }
     return undefined;

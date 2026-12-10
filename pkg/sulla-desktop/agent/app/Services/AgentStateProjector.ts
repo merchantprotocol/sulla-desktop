@@ -106,7 +106,7 @@ export class AgentStateProjector {
       const waitingOnChildren = task.threadId ? waitingByThread.get(task.threadId) ?? 0 : 0;
       rows.push({ key: `${ job.jobId }:${ taskIndex }`, jobId: job.jobId, taskIndex,
         parentJobId: job.parentJobId ?? null, parentTaskIndex: job.parentTaskIndex ?? null,
-        rootThreadId: lineage.rootThreadId, threadId: task.threadId ?? null,
+        rootThreadId: lineage.rootThreadId, parentThreadId: job.parentThreadId ?? null, threadId: task.threadId ?? null,
         depth: lineage.depth, agentId: task.agentId || null,
         canLaunchAgents: launchableAgentIds.has(task.agentId), label: task.label || task.agentId,
         taskId:             task.taskId,
@@ -160,7 +160,7 @@ export class AgentStateProjector {
     let rootThreadId = job.parentThreadId ?? null;
     let depth = 0;
     const visited = new Set<string>([job.jobId]);
-    while (current.parentJobId && current.parentTaskIndex !== null && current.parentTaskIndex !== undefined) {
+    while (!current.parentJobDetached && current.parentJobId && current.parentTaskIndex !== null && current.parentTaskIndex !== undefined) {
       if (!tasks.has(`${ current.parentJobId }:${ current.parentTaskIndex }`)) break;
       const parent = jobs.get(current.parentJobId);
       if (!parent || visited.has(parent.jobId)) break;

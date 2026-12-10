@@ -903,4 +903,26 @@ describe('authoritative live agent state', () => {
       expect.objectContaining({ jobId: 'heartbeat-owner', status: 'completed', tasks: [expect.objectContaining({ status: 'completed' })] }),
     );
   });
+
+  it('projects parentThreadId on rows and roots detached children and grandchildren at the reused chat thread', async() => {
+    // risk: without parentThreadId and detached root resolution, reused delegated chat tabs project empty activity charts.
+    const completedOwner = job('old-owner', [task({ status: 'completed', finishedAt: 1_000, threadId: 'reused-tab' })], {
+      status: 'completed', finishedAt: 1_000, parentThreadId: 'old-root',
+    });
+    const detachedChild = job('detached-child', [task({ threadId: 'child-tab' })], {
+      parentThreadId: 'reused-tab', parentJobId: null, parentTaskIndex: null,
+      ...({ parentJobDetached: true } as any),
+    });
+    const grandchild = job('detached-grandchild', [task({ threadId: 'grandchild-tab' })], {
+      parentThreadId: 'child-tab', parentJobId: 'detached-child', parentTaskIndex: 0,
+    });
+    const { states } = harness([completedOwner, detachedChild, grandchild]);
+
+    const snapshot = await new AgentStateProjector(states, new EmptyTelemetry(), () => 500_000).snapshot();
+    const childRow = snapshot.rows.find(row => row.key === 'detached-child:0');
+    const grandchildRow = snapshot.rows.find(row => row.key === 'detached-grandchild:0');
+
+    expect(childRow).toMatchObject({ parentThreadId: 'reused-tab', rootThreadId: 'reused-tab', depth: 0 });
+    expect(grandchildRow).toMatchObject({ parentThreadId: 'child-tab', rootThreadId: 'reused-tab', depth: 1 });
+  });
 });
