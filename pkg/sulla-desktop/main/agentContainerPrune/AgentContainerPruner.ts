@@ -328,7 +328,7 @@ export class AgentContainerPruner {
       id: candidate.container.id,
       name: candidate.container.name,
       jobId: candidate.jobId,
-      taskIndex: candidate.taskIndex,
+      ...(candidate.taskIndex !== undefined ? { taskIndex: candidate.taskIndex } : {}),
       finishedAt: new Date(candidate.finishedAtMs).toISOString(),
       sizeRwBytes: candidate.container.sizeRwBytes,
     };
