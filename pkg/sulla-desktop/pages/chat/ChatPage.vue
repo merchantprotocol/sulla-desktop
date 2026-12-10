@@ -329,6 +329,12 @@ function adoptRestoredThread(state: ThreadState, page: { hasMore: boolean; curso
   restoreSelectorFromThread();
 }
 
+function restorePendingOutbox(id: ThreadId): void {
+  if (controller.thread.value.id !== id) return;
+  const outbox = persister.readOutbox(id);
+  controller.restoreOutbox(outbox.messageIds, outbox.removedMessageIds, outbox.messages);
+}
+
 // Same bounded retry as ThreadDbRestore. A failure keeps the cached tail and the
 // tab pointer; each read is limited to the newest page.
 async function mergeCanonicalHistoryFromDatabase(id: ThreadId): Promise<void> {
@@ -358,12 +364,15 @@ const restore = restoreId
     linkTab: id => { if (props.tabId) persister.setTabThread(props.tabId, id) },
   })
   : null;
-void restore?.run();
+if (restore) void restore.run().finally(() => restorePendingOutbox(restore.id));
 // Closing the tab or quitting mid-restore saves the live state instead of losing it.
 const flushRestore = (): void => restore?.flush();
 onMounted(() => window.addEventListener('beforeunload', flushRestore));
 onMounted(() => {
-  if (cachedHistoryId) void mergeCanonicalHistoryFromDatabase(cachedHistoryId);
+  if (cachedHistoryId) {
+    const id = cachedHistoryId;
+    void mergeCanonicalHistoryFromDatabase(id).finally(() => restorePendingOutbox(id));
+  }
 });
 onMounted(async() => {
   const threadId = controller.thread.value.backendThreadId;

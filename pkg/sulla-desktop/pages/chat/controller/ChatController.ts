@@ -58,6 +58,7 @@ import type { ProducerIdentity } from '@pkg/agent/types/ProducerIdentity';
 const DEFAULT_MODEL: ModelDescriptor = {
   id: '', name: 'Connect an AI', tier: 'hosted', ctx: '',
 };
+const CACHE_TAIL_MESSAGES = 60;
 
 // ─── Controller options ───────────────────────────────────────────
 export interface ChatControllerOptions {
@@ -158,6 +159,53 @@ export interface ThreadSaveDelta {
   removedMessageIds: readonly string[];
 }
 
+interface ThreadDirtySnapshot {
+  messages: Message[];
+  removals: string[];
+  messageRefs: Map<MessageId, Message>;
+  removalVersions: Map<MessageId, number>;
+}
+
+/** Owns the unacknowledged message-id changes for one controller. */
+export class ThreadDirtySet {
+  private readonly messages = new Map<MessageId, Message>();
+  private readonly removals = new Map<MessageId, number>();
+  private removalGeneration = 0;
+
+  markMessageDirty(message: Message): void {
+    this.removals.delete(message.id);
+    this.messages.set(message.id, message);
+  }
+
+  markMessageRemoved(id: MessageId): void {
+    this.messages.delete(id);
+    this.removals.set(id, ++this.removalGeneration);
+  }
+
+  discardMessage(id: MessageId): void { this.messages.delete(id); }
+
+  clear(): void {
+    this.messages.clear();
+    this.removals.clear();
+  }
+
+  snapshot(): ThreadDirtySnapshot {
+    const messageRefs = new Map(this.messages);
+    const removalVersions = new Map(this.removals);
+    return {
+      messages: [...messageRefs.values()],
+      removals: [...removalVersions.keys()].map(String),
+      messageRefs,
+      removalVersions,
+    };
+  }
+
+  acknowledge(snapshot: ThreadDirtySnapshot): void {
+    for (const [id, sent] of snapshot.messageRefs) if (this.messages.get(id) === sent) this.messages.delete(id);
+    for (const [id, version] of snapshot.removalVersions) if (this.removals.get(id) === version) this.removals.delete(id);
+  }
+}
+
 // ─── Controller ───────────────────────────────────────────────────
 /** Work blocks that show which agent and model produced them. */
 const STAMPED_KINDS: readonly Message['kind'][] = ['thinking', 'tool', 'patch', 'error'];
@@ -198,9 +246,7 @@ export class ChatController {
   /** Message ids removed while the history was partial; an older stored copy must not bring them back. */
   private readonly removedBeforeMerge = new Set<MessageId>();
   /** Per-thread deltas stay dirty until the persister receives a successful DB acknowledgement. */
-  private readonly dirtyMessages = new Map<MessageId, Message>();
-  private readonly dirtyRemovedMessageIds = new Map<MessageId, number>();
-  private removalGeneration = 0;
+  private readonly dirtySet = new ThreadDirtySet();
   private persistenceTimer: ReturnType<typeof setTimeout> | undefined;
   private isLoadingOlder = false;
   private historyCursor: string | null = null;
@@ -289,9 +335,10 @@ export class ChatController {
    * existing watchers or be notified separately.
    */
   newChat(): void {
+    // saveDelta writes its durable outbox synchronously before this reset clears
+    // the in-memory dirty set. The old thread's outbox is intentionally retained.
     this.flushPersistence();
-    this.dirtyMessages.clear();
-    this.dirtyRemovedMessageIds.clear();
+    this.dirtySet.clear();
     const blank = this.fresh();
     this.olderPagesLoaded = 0;
     this.partialHistory = false;
@@ -689,7 +736,14 @@ export class ChatController {
       if (producerKey) producerKeys.add(producerKey);
       return true;
     });
-    if (page) this.setHistoryPage(page);
+    // A successful page with rows (or a cursor that advances past duplicates)
+    // is authoritative. An empty response must not turn off hasMore/partial
+    // history or clear removals while a transient boundary mismatch is possible.
+    if (page && (prefixed.length > 0 || messages.length > 0 || page.hasMore)) {
+      this.setHistoryPage(messages.length > 0 && prefixed.length === 0 && !page.hasMore
+        ? { ...page, hasMore: this.historyHasMore }
+        : page);
+    }
     if (!prefixed.length) return;
     this.olderPagesLoaded++;
     this.thread.value = { ...this.thread.value, messages: [...prefixed, ...current], updatedAt: Date.now() };
@@ -1319,6 +1373,26 @@ export class ChatController {
     return this.snapshotCacheTail();
   }
 
+  /** Requeue durable outbox entries after database restore/merge has settled. */
+  restoreOutbox(messageIds: readonly string[], removedMessageIds: readonly string[], messages: readonly Message[] = []): void {
+    const savedMessages = new Map(messages.map(message => [String(message.id), message]));
+    const cachedMessages = new Map(this.thread.value.messages.map(message => [String(message.id), message]));
+    for (const id of messageIds) {
+      const message = savedMessages.get(String(id)) ?? cachedMessages.get(String(id));
+      if (message) this.dirtySet.markMessageDirty(message);
+    }
+    const removed = new Set(removedMessageIds.map(String));
+    if (removed.size > 0) {
+      this.recordRemovals([...removed].map(id => id as MessageId));
+      for (const id of removed) this.dirtySet.markMessageRemoved(id as MessageId);
+      const messagesWithoutRemoved = this.thread.value.messages.filter(message => !removed.has(String(message.id)));
+      if (messagesWithoutRemoved.length !== this.thread.value.messages.length) {
+        this.thread.value = { ...this.thread.value, messages: messagesWithoutRemoved };
+      }
+    }
+    if (messageIds.length > 0 || removed.size > 0) this.persist();
+  }
+
   // Every live write to queue / staged / artifacts goes through these, so an id the chat removes is
   // recorded at the removal (LiveThreadEdits) and an older stored copy can't bring it back.
   private writeQueue(next: QueuedMessage[]): void {
@@ -1372,7 +1446,24 @@ export class ChatController {
       const key = this.producerKey(message);
       return key ? [[key, message] as const] : [];
     }));
-    const preferredLive = current.map(message => {
+    const matchesCanonical = (message: Message): boolean => canonicalById.has(message.id)
+      || canonicalByProducer.has(this.producerKey(message) ?? '');
+    const oldestCanonical = canonical[0];
+    const firstCanonicalCurrentIndex = current.findIndex(matchesCanonical);
+    // A byte-bounded newest page can be shorter than the 60-row cache tail.
+    // Rows before its oldest boundary belong to the older-page query; keeping
+    // them after the canonical page would silently reorder the transcript.
+    const liveRows = page?.hasMore && oldestCanonical
+      ? current.filter((message, index) => {
+        if (matchesCanonical(message)) return true;
+        if (firstCanonicalCurrentIndex >= 0) return index >= firstCanonicalCurrentIndex;
+        if (message.createdAt !== oldestCanonical.createdAt) return message.createdAt > oldestCanonical.createdAt;
+        return this.thread.value.remote
+          ? String(message.id).localeCompare(String(oldestCanonical.id)) > 0
+          : false;
+      })
+      : current;
+    const preferredLive = liveRows.map(message => {
       const durable = canonicalById.get(message.id) ?? canonicalByProducer.get(this.producerKey(message) ?? '');
       return durable && this.preferDurableTerminalMessage(message, durable) ? durable : message;
     });
@@ -1382,13 +1473,13 @@ export class ChatController {
     // resent just because the first page omitted them.
     const newestCanonicalAt = canonical.at(-1)?.createdAt;
     let newestCanonicalCurrentIndex = -1;
-    for (let index = 0; index < current.length; index++) {
-      const message = current[index];
+    for (let index = 0; index < liveRows.length; index++) {
+      const message = liveRows[index];
       if (canonicalById.has(message.id) || canonicalByProducer.has(this.producerKey(message) ?? '')) newestCanonicalCurrentIndex = index;
     }
     let recoveredLocalTail = false;
-    for (let index = 0; index < current.length; index++) {
-      const message = current[index];
+    for (let index = 0; index < liveRows.length; index++) {
+      const message = liveRows[index];
       const durable = canonicalById.get(message.id) ?? canonicalByProducer.get(this.producerKey(message) ?? '');
       if (durable) {
         if (this.preferDurableTerminalMessage(message, durable)) continue;
@@ -1519,7 +1610,9 @@ export class ChatController {
     // (heartbeat, sub-agent cards) unable to find their backend thread.
     const backendThreadId = this.thread.value.backendThreadId ?? state.thread.backendThreadId;
     const mergedMessages = this.mergeMessagesByProducerKey(state.thread.messages, state.thread.messages);
-    const bounded = new MessageWindow().trim(mergedMessages);
+    // Keep every row in a paged database result: its cursor is anchored before
+    // that full page. Only cache snapshots are reduced to 60 rows below.
+    const bounded = state.partialHistory ? mergedMessages : new MessageWindow().trim(mergedMessages);
     const messagesChanged = bounded.length !== state.thread.messages.length ||
       bounded.some((message, index) => message !== state.thread.messages[index]);
     const restored = messagesChanged ? { ...state.thread, messages: bounded } : state.thread;
@@ -1619,19 +1712,36 @@ export class ChatController {
 
   // ─── Helpers ────────────────────────────────────────────────────
   private markMessageDirty(message: Message): void {
-    this.dirtyRemovedMessageIds.delete(message.id);
-    this.dirtyMessages.set(message.id, message);
+    this.dirtySet.markMessageDirty(message);
   }
 
   /** Compare one remote message at a time; never stringify a full thread for change detection. */
   private sameMessage(left: Message, right: Message): boolean {
-    try { return JSON.stringify(left) === JSON.stringify(right); }
-    catch { return left === right; }
+    if (left === right) return true;
+    if (left.id !== right.id || left.kind !== right.kind || left.createdAt !== right.createdAt) return false;
+    const leftFields = left as unknown as Record<string, unknown>;
+    const rightFields = right as unknown as Record<string, unknown>;
+    const keys = Object.keys(leftFields);
+    if (keys.length !== Object.keys(rightFields).length) return false;
+    return keys.every(key => Object.hasOwn(rightFields, key) && this.sameRevisionValue(leftFields[key], rightFields[key], 2));
+  }
+
+  private sameRevisionValue(left: unknown, right: unknown, depth: number): boolean {
+    if (left === right) return true;
+    if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object' || depth <= 0) return false;
+    if (Array.isArray(left) || Array.isArray(right)) {
+      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+      return left.every((value, index) => this.sameRevisionValue(value, right[index], depth - 1));
+    }
+    const leftRecord = left as Record<string, unknown>;
+    const rightRecord = right as Record<string, unknown>;
+    const keys = Object.keys(leftRecord);
+    if (keys.length !== Object.keys(rightRecord).length) return false;
+    return keys.every(key => Object.hasOwn(rightRecord, key) && this.sameRevisionValue(leftRecord[key], rightRecord[key], depth - 1));
   }
 
   private markMessageRemoved(messageId: MessageId): void {
-    this.dirtyMessages.delete(messageId);
-    this.dirtyRemovedMessageIds.set(messageId, ++this.removalGeneration);
+    this.dirtySet.markMessageRemoved(messageId);
   }
 
   private snapshotMetadata(): ThreadState {
@@ -1662,7 +1772,7 @@ export class ChatController {
     const allMessages = this.thread.value.remote
       ? this.thread.value.messages.filter(message => message.kind !== 'streaming' || message.superseded === true)
       : this.thread.value.messages;
-    const tail = allMessages.slice(-60);
+    const tail = allMessages.slice(-CACHE_TAIL_MESSAGES);
     const cacheIsPartial = this.partialHistory || tail.length < allMessages.length;
     return {
       ...metadata,
@@ -1693,24 +1803,17 @@ export class ChatController {
     if (!this.persister) return;
     const metadata = this.snapshotMetadata();
     const cacheState = this.snapshotCacheTail(metadata);
+    const dirty = this.dirtySet.snapshot();
     const messages: Message[] = [];
-    for (const [id, message] of this.dirtyMessages) {
+    for (const message of dirty.messages) {
       if (this.thread.value.remote && message.kind === 'streaming' && message.superseded !== true) {
-        this.dirtyMessages.delete(id);
+        this.dirtySet.discardMessage(message.id);
         continue;
       }
       messages.push(message);
     }
-    const removals = [...this.dirtyRemovedMessageIds.keys()];
-    const removalVersions = new Map(removals.map(id => [id, this.dirtyRemovedMessageIds.get(id)!]));
-    const dirtyAtDispatch = new Map(messages.map(message => [message.id, message]));
-    const saveDelta: ThreadSaveDelta = { state: metadata, cacheState, messages, removedMessageIds: removals };
-    const acknowledge = (): void => {
-      for (const [id, sent] of dirtyAtDispatch) if (this.dirtyMessages.get(id) === sent) this.dirtyMessages.delete(id);
-      for (const [id, version] of removalVersions) {
-        if (this.dirtyRemovedMessageIds.get(id) === version) this.dirtyRemovedMessageIds.delete(id);
-      }
-    };
+    const saveDelta: ThreadSaveDelta = { state: metadata, cacheState, messages, removedMessageIds: dirty.removals };
+    const acknowledge = (): void => this.dirtySet.acknowledge(dirty);
     try {
       if (this.persister.saveDelta) {
         void Promise.resolve(this.persister.saveDelta(saveDelta, acknowledge)).catch(error => {

@@ -13,11 +13,11 @@ import type { IpcController, IpcRegistrar } from './ipc/IpcController';
 import type { ChatMessagePage, ChatThreadDelta, ChatThreadStatePage } from '../agent/database/models/ConversationThreadStore';
 
 export interface ChatThreadStatePort {
-  saveThreadDelta?(id: string, delta: ChatThreadDelta): Promise<unknown>;
+  saveThreadDelta(id: string, delta: ChatThreadDelta): Promise<unknown>;
   /** Legacy full-snapshot writer remains available for non-renderer callers. */
   saveThreadState?(id: string, state: unknown): Promise<unknown>;
   loadThreadState(id: string): Promise<unknown>;
-  loadThreadStatePage?(id: string, limit: number): Promise<ChatThreadStatePage>;
+  loadThreadStatePage(id: string, limit: number): Promise<ChatThreadStatePage>;
   loadMessagesBefore(id: string, beforeMessageId: string, limit: number): Promise<any[]>;
   loadMessagesBeforePage?(id: string, cursor: string | undefined, beforeMessageId: string | undefined, limit: number): Promise<ChatMessagePage>;
   deleteThreadState(id: string): Promise<unknown>;
@@ -41,7 +41,6 @@ export class ChatMessagesIpcController implements IpcController {
 
     this.ipc.handle('chat-messages:save', async(_event, id: string, delta: ChatThreadDelta) => {
       try {
-        if (!store.saveThreadDelta) throw new Error('Delta persistence is unavailable');
         await store.saveThreadDelta(id, delta);
         const approxBytes = typeof delta?.approxBytes === 'number'
           ? delta.approxBytes
@@ -62,7 +61,6 @@ export class ChatMessagesIpcController implements IpcController {
           const state = await store.loadThreadState(id);
           return { success: true, data: state, page: { hasMore: false, cursor: null } };
         }
-        if (!store.loadThreadStatePage) throw new Error('Paged chat reads are unavailable');
         const startedAt = Date.now();
         const page = await store.loadThreadStatePage(id, 100);
         const messagesLoaded = page.state?.thread?.messages?.length ?? 0;

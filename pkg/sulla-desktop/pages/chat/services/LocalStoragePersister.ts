@@ -15,14 +15,15 @@
 
 import { ChatPaneReferenceHydrator } from '@pkg/shared/chatPaneReference';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
-import { MessageWindow } from '../messages/MessageWindow';
 import type { ThreadHistoryPage, ThreadPersister, ThreadSaveDelta } from '../controller/ChatController';
+import type { Message } from '../models/Message';
 import type { ThreadState }     from '../models/Thread';
 import type { ThreadId }        from '../types/chat';
 
 const INDEX_KEY = 'chat:index';
 const KEY = (id: ThreadId) => `chat:thread:${ id }`;
 const TAB_KEY = (tabId: string) => `chat:tab:${ tabId }`;
+const OUTBOX_KEY = (id: ThreadId) => `chat:outbox:${ id }`;
 
 // One thread's cache blob may not squeeze every other thread out of
 // localStorage. Only a bounded tail is cached; Postgres keeps history in
@@ -43,11 +44,28 @@ const CHAT_CACHE_BUDGET_UNITS = 3_500_000;
 const SAVE_DEBOUNCE_MS = 20;
 const SAVE_RETRY_BASE_MS = 500;
 const SAVE_RETRY_MAX_MS = 30_000;
+const MAX_THREAD_OUTBOX_UNITS = 750_000;
+
+interface DurableThreadOutbox {
+  messageIds: string[];
+  removedMessageIds: string[];
+  messageVersions: Record<string, string>;
+  removalVersions: Record<string, string>;
+  /** Payloads are stored only for dirty rows not represented by the cached tail. */
+  messages: Record<string, Message>;
+}
+
+export interface RestoredThreadOutbox {
+  messageIds: string[];
+  removedMessageIds: string[];
+  messages: Message[];
+}
 
 interface PendingThreadSave {
   state: ThreadState | null;
-  messages: Map<string, unknown>;
-  removedMessageIds: Map<string, number>;
+  messages: Map<string, Message>;
+  messageVersions: Map<string, string>;
+  removedMessageIds: Map<string, string>;
   acknowledgements: Array<() => void>;
   retryAttempt: number;
   timer?: ReturnType<typeof setTimeout>;
@@ -75,7 +93,7 @@ function linkHistoryThreads(links: { id: string; threadId: string }[]): void {
 
 export class LocalStoragePersister implements ThreadPersister {
   private readonly pendingSaves = new Map<ThreadId, PendingThreadSave>();
-  private removalGeneration = 0;
+  private outboxVersion = 0;
 
   /** Chips read back from the cache or the DB are re-validated before the transcript sees them. */
   constructor(private readonly chips: ChatPaneReferenceHydrator = new ChatPaneReferenceHydrator()) {
@@ -111,20 +129,44 @@ export class LocalStoragePersister implements ThreadPersister {
     const threadId = delta.state.thread.id;
     const pending = this.pendingSaves.get(threadId) ?? {
       state: null,
-      messages: new Map<string, unknown>(),
-      removedMessageIds: new Map<string, number>(),
+      messages: new Map<string, Message>(),
+      messageVersions: new Map<string, string>(),
+      removedMessageIds: new Map<string, string>(),
       acknowledgements: [],
       retryAttempt: 0,
       saving: false,
     };
     pending.state = delta.state;
+    const outbox = this.readOutboxRecord(threadId);
+    const messageIds = new Set(outbox.messageIds);
+    const removedIds = new Set(outbox.removedMessageIds);
+    const messageVersions = { ...outbox.messageVersions };
+    const removalVersions = { ...outbox.removalVersions };
+    const outboxMessages = { ...outbox.messages };
     for (const message of delta.messages) {
-      pending.messages.set(String(message.id), message);
-      pending.removedMessageIds.delete(String(message.id));
+      const id = String(message.id);
+      const version = this.nextOutboxVersion();
+      pending.messages.set(id, message);
+      pending.messageVersions.set(id, version);
+      pending.removedMessageIds.delete(id);
+      messageIds.add(id);
+      removedIds.delete(id);
+      messageVersions[id] = version;
+      delete removalVersions[id];
+      // Reconcile this payload with the actual cache after its synchronous write.
+      outboxMessages[id] = message;
     }
     for (const id of delta.removedMessageIds) {
-      pending.messages.delete(String(id));
-      pending.removedMessageIds.set(String(id), ++this.removalGeneration);
+      const key = String(id);
+      const version = this.nextOutboxVersion();
+      pending.messages.delete(key);
+      pending.messageVersions.delete(key);
+      pending.removedMessageIds.set(key, version);
+      messageIds.delete(key);
+      removedIds.add(key);
+      delete messageVersions[key];
+      delete outboxMessages[key];
+      removalVersions[key] = version;
     }
     pending.acknowledgements.push(acknowledge);
     this.pendingSaves.set(threadId, pending);
@@ -139,7 +181,52 @@ export class LocalStoragePersister implements ThreadPersister {
         console.warn(`[LocalStoragePersister] cache write failed for threadId=${ threadId }; relying on DB`);
       }
     }
+    if (!delta.cacheState.settingsPatch) {
+      const cachedMessages = this.readCachedMessages(threadId);
+      for (const id of messageIds) {
+        const pendingMessage = pending.messages.get(id);
+        const cachedMessage = cachedMessages.get(id);
+        if (pendingMessage) {
+          if (cachedMessage && this.sameMessagePayload(cachedMessage, pendingMessage)) delete outboxMessages[id];
+          else outboxMessages[id] = pendingMessage;
+        }
+      }
+    } else {
+      // A settings patch marks the cache entry as a restore placeholder, so
+      // it cannot be relied on to carry even a row that would normally be in
+      // the tail.
+      for (const id of messageIds) {
+        const pendingMessage = pending.messages.get(id);
+        if (pendingMessage) outboxMessages[id] = pendingMessage;
+      }
+    }
+    // The write-ahead record is synchronous: a renderer teardown after this
+    // call can still replay edits to rows outside the bounded cache tail and
+    // explicit removals. Cache first, then record the delta before dispatch.
+    this.writeOutboxRecord(threadId, {
+      messageIds: [...messageIds],
+      removedMessageIds: [...removedIds],
+      messageVersions,
+      removalVersions,
+      messages: outboxMessages,
+    });
     this.scheduleSave(threadId, SAVE_DEBOUNCE_MS);
+  }
+
+  /** Read the durable unacknowledged ids/removals after history restoration settles. */
+  readOutbox(id: ThreadId): RestoredThreadOutbox {
+    const outbox = this.readOutboxRecord(id);
+    const savedMessages = new Map(Object.entries(outbox.messages));
+    // Include payloads still present in the cached tail. The canonical page
+    // merge may omit old cached rows when its byte budget is smaller than 60.
+    const cached = this.readCachedMessages(id);
+    const wanted = new Set(outbox.messageIds);
+    for (const [key, message] of cached) if (wanted.has(key) && !savedMessages.has(key)) savedMessages.set(key, message);
+    return {
+      messageIds: outbox.messageIds,
+      removedMessageIds: outbox.removedMessageIds,
+      messages: [...savedMessages.values()],
+    };
   }
 
   flushThread(id: ThreadId): void {
@@ -234,6 +321,7 @@ export class LocalStoragePersister implements ThreadPersister {
     pending.saving = true;
     const sentState = pending.state;
     const sentMessages = new Map(pending.messages);
+    const sentMessageVersions = new Map(pending.messageVersions);
     const sentRemovals = new Map(pending.removedMessageIds);
     const sentAcknowledgements = [...pending.acknowledgements];
     try {
@@ -251,7 +339,14 @@ export class LocalStoragePersister implements ThreadPersister {
       const result = await ipcRenderer.invoke('chat-messages:save', threadId, delta);
       if (!result?.success) throw new Error(result?.error || 'chat-messages:save failed');
 
-      for (const [id, message] of sentMessages) if (pending.messages.get(id) === message) pending.messages.delete(id);
+      this.acknowledgeOutbox(threadId, sentMessageVersions, sentRemovals);
+
+      for (const [id, message] of sentMessages) {
+        if (pending.messages.get(id) === message && pending.messageVersions.get(id) === sentMessageVersions.get(id)) {
+          pending.messages.delete(id);
+          pending.messageVersions.delete(id);
+        }
+      }
       for (const [id, version] of sentRemovals) {
         if (pending.removedMessageIds.get(id) === version) pending.removedMessageIds.delete(id);
       }
@@ -278,7 +373,10 @@ export class LocalStoragePersister implements ThreadPersister {
 
   private boundCacheState(state: ThreadState): ThreadState {
     const messages = Array.isArray(state.thread?.messages) ? state.thread.messages : [];
-    const windowed = new MessageWindow().trim(messages.slice(-CACHE_TAIL_MESSAGES));
+    // Keep the full 60-row persistence tail. MessageWindow's renderer window
+    // is intentionally 50 turns, but applying it here silently dropped ten
+    // cache rows before the next transcript ever rendered.
+    const windowed = messages.slice(-CACHE_TAIL_MESSAGES);
     const metadata = { ...state, thread: { ...state.thread, messages: [] } };
     const budget = Math.max(0, MAX_THREAD_CACHE_UNITS - JSON.stringify(metadata).length - 4);
     const bounded: typeof windowed = [];
@@ -360,6 +458,7 @@ export class LocalStoragePersister implements ThreadPersister {
   remove(id: ThreadId): void {
     try {
       localStorage.removeItem(KEY(id));
+      localStorage.removeItem(OUTBOX_KEY(id));
       const index = this.readIndex().filter(x => x !== id);
       localStorage.setItem(INDEX_KEY, JSON.stringify(index));
 
@@ -431,14 +530,20 @@ export class LocalStoragePersister implements ThreadPersister {
 
     // Evict least-recently-saved threads (tail first) until the write succeeds or we run out.
     const index = this.readIndex().filter(id => id !== keepId);
+    const evictedIds: ThreadId[] = [];
     for (let i = index.length - 1; i >= 0; i--) {
       const evictId = index[i];
+      // A cache tail can contain the payload for an outbox id, so it is not
+      // safe to evict while that thread still has unacknowledged deltas.
+      if (localStorage.getItem(OUTBOX_KEY(evictId))) continue;
       localStorage.removeItem(KEY(evictId));
+      evictedIds.push(evictId);
       try {
         localStorage.setItem(key, value);
         console.warn(`[LocalStoragePersister] localStorage full — evicted ${ index.length - i } old thread(s) to make room`);
         // Drop the evicted ids from the persisted index so they aren't chased on load.
-        const survivors = this.readIndex().filter(id => id === keepId || index.slice(0, i).includes(id));
+        const evicted = new Set(evictedIds);
+        const survivors = this.readIndex().filter(id => !evicted.has(id));
         try { localStorage.setItem(INDEX_KEY, JSON.stringify(survivors)); } catch { /* index write best-effort */ }
         return;
       } catch (e) {
@@ -456,6 +561,122 @@ export class LocalStoragePersister implements ThreadPersister {
       const raw = localStorage.getItem(INDEX_KEY);
       return raw ? JSON.parse(raw) as ThreadId[] : [];
     } catch { return []; }
+  }
+
+  private readOutboxRecord(id: ThreadId): DurableThreadOutbox {
+    const empty: DurableThreadOutbox = { messageIds: [], removedMessageIds: [], messageVersions: {}, removalVersions: {}, messages: {} };
+    try {
+      const raw = localStorage.getItem(OUTBOX_KEY(id));
+      if (!raw) return empty;
+      const parsed = JSON.parse(raw) as Partial<DurableThreadOutbox>;
+      const messageIds = Array.isArray(parsed.messageIds) ? parsed.messageIds.filter((value): value is string => typeof value === 'string') : [];
+      const removedMessageIds = Array.isArray(parsed.removedMessageIds) ? parsed.removedMessageIds.filter((value): value is string => typeof value === 'string') : [];
+      const messageVersions = this.validVersions(parsed.messageVersions);
+      const removalVersions = this.validVersions(parsed.removalVersions);
+      const messages = parsed.messages && typeof parsed.messages === 'object' ? parsed.messages : {};
+      return { messageIds, removedMessageIds, messageVersions, removalVersions, messages: messages as Record<string, Message> };
+    } catch { return empty; }
+  }
+
+  private readCachedMessages(id: ThreadId): Map<string, Message> {
+    try {
+      const raw = localStorage.getItem(KEY(id));
+      if (!raw) return new Map();
+      const cached = JSON.parse(raw) as ThreadState;
+      return new Map((cached.thread?.messages ?? []).map(message => [String(message.id), message]));
+    } catch { return new Map(); }
+  }
+
+  private nextOutboxVersion(): string {
+    const sequence = (++this.outboxVersion).toString(36);
+    const random = globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
+    return `${ Date.now().toString(36) }-${ sequence }-${ random }`;
+  }
+
+  private sameMessagePayload(left: Message, right: Message): boolean {
+    try { return JSON.stringify(left) === JSON.stringify(right); }
+    catch { return left === right; }
+  }
+
+  private validVersions(input: unknown): Record<string, string> {
+    if (!input || typeof input !== 'object') return {};
+    return Object.fromEntries(Object.entries(input).filter((entry): entry is [string, string] =>
+      typeof entry[1] === 'string' && entry[1].length > 0,
+    ));
+  }
+
+  private writeOutboxRecord(id: ThreadId, outbox: DurableThreadOutbox): void {
+    try {
+      const messageIds = [...new Set(outbox.messageIds)];
+      const removedMessageIds = [...new Set(outbox.removedMessageIds)];
+      const messageVersions = { ...outbox.messageVersions };
+      const removalVersions = { ...outbox.removalVersions };
+      const messages = { ...outbox.messages };
+      const serialize = (): string => JSON.stringify({ messageIds, removedMessageIds, messageVersions, removalVersions, messages });
+      let serialized = serialize();
+      // Payloads are optional when the cached tail still carries the row. Drop
+      // the oldest detached payloads first, keeping every unacked id/removal.
+      const detachedIds = messageIds.filter(messageId => messages[messageId]);
+      while (serialized.length > MAX_THREAD_OUTBOX_UNITS && detachedIds.length > 0) {
+        delete messages[detachedIds.shift()!];
+        serialized = serialize();
+      }
+      // A pathological number of pending ids can also exceed the origin quota.
+      // Retain the newest bounded suffix and make the loss of older overflow loud.
+      while (serialized.length > MAX_THREAD_OUTBOX_UNITS && messageIds.length > 0) {
+        const dropped = messageIds.shift()!;
+        delete messageVersions[dropped];
+        delete messages[dropped];
+        serialized = serialize();
+      }
+      while (serialized.length > MAX_THREAD_OUTBOX_UNITS && removedMessageIds.length > 0) {
+        const dropped = removedMessageIds.shift()!;
+        delete removalVersions[dropped];
+        serialized = serialize();
+      }
+      if (serialized.length > MAX_THREAD_OUTBOX_UNITS) {
+        console.warn(`[LocalStoragePersister] outbox exceeds cap for threadId=${ id }; durable replay is incomplete`);
+        return;
+      }
+      this.setItemWithEviction(OUTBOX_KEY(id), serialized, id);
+    } catch (error) {
+      console.warn(`[LocalStoragePersister] outbox write failed for threadId=${ id }; relying on live retry`, error);
+    }
+  }
+
+  private acknowledgeOutbox(
+    id: ThreadId,
+    messages: ReadonlyMap<string, string>,
+    removals: ReadonlyMap<string, string>,
+  ): void {
+    const current = this.readOutboxRecord(id);
+    const messageIds = new Set(current.messageIds);
+    const removedMessageIds = new Set(current.removedMessageIds);
+    const messageVersions = { ...current.messageVersions };
+    const removalVersions = { ...current.removalVersions };
+    const outboxMessages = { ...current.messages };
+    for (const [messageId, sentVersion] of messages) {
+      if (messageVersions[messageId] !== sentVersion) continue;
+      messageIds.delete(messageId);
+      delete messageVersions[messageId];
+      delete outboxMessages[messageId];
+    }
+    for (const [messageId, sentVersion] of removals) {
+      if (removalVersions[messageId] !== sentVersion) continue;
+      removedMessageIds.delete(messageId);
+      delete removalVersions[messageId];
+    }
+    if (messageIds.size === 0 && removedMessageIds.size === 0) {
+      try { localStorage.removeItem(OUTBOX_KEY(id)); } catch {}
+      return;
+    }
+    this.writeOutboxRecord(id, {
+      messageIds: [...messageIds],
+      removedMessageIds: [...removedMessageIds],
+      messageVersions,
+      removalVersions,
+      messages: outboxMessages,
+    });
   }
 
   /**
@@ -501,9 +722,12 @@ export class LocalStoragePersister implements ThreadPersister {
       const survivors = [...index];
 
       // Least-recently-saved threads live at the index tail; keep at least one.
-      while (total > CHAT_CACHE_BUDGET_UNITS && survivors.length > 1) {
-        const evict = survivors.pop() as ThreadId;
-
+      for (const evict of [...index].reverse()) {
+        if (total <= CHAT_CACHE_BUDGET_UNITS || survivors.length <= 1) break;
+        if (localStorage.getItem(OUTBOX_KEY(evict))) continue;
+        const position = survivors.indexOf(evict);
+        if (position < 0) continue;
+        survivors.splice(position, 1);
         total -= sizes.get(evict) ?? 0;
         localStorage.removeItem(KEY(evict));
         evicted++;
