@@ -36,10 +36,10 @@ export interface AgentContainerInventoryItem {
   sizeRwBytes: number | null;
 }
 
-export interface AgentContainerJobState {
-  jobStatus: string;
-  taskStatus: string;
-}
+export type AgentContainerJobState =
+  | { status: 'found'; jobStatus: string; taskStatus: string }
+  | { status: 'missing-job' }
+  | { status: 'unknown' };
 
 export interface AgentContainerPruneDecision {
   eligible: boolean;

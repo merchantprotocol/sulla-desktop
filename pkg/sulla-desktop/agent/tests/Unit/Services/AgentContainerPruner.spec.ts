@@ -8,6 +8,7 @@ import { AgentContainerInventory, type AgentContainerInventoryPort } from '@pkg/
 import { AgentContainerPruneConfig } from '@pkg/main/agentContainerPrune/AgentContainerPruneConfig';
 import { AgentContainerPruneEligibilityPolicy } from '@pkg/main/agentContainerPrune/AgentContainerPruneEligibilityPolicy';
 import { AgentContainerDiskUsageProbe } from '@pkg/main/agentContainerPrune/AgentContainerPruneDiskUsageProbe';
+import { DurableAgentContainerJobRegistry } from '@pkg/main/agentContainerPrune/AgentContainerPrunePersistence';
 import { AgentContainerPruner, type AgentContainerPruneLogger } from '@pkg/main/agentContainerPrune/AgentContainerPruner';
 import { AgentContainerPruneScheduler } from '@pkg/main/agentContainerPrune/AgentContainerPruneScheduler';
 import type {
@@ -20,8 +21,9 @@ import type {
 
 const NOW = Date.parse('2026-12-10T00:00:00.000Z');
 const RETENTION = 24 * 60 * 60 * 1_000;
-const TERMINAL: AgentContainerJobState = { jobStatus: 'completed', taskStatus: 'completed' };
-const ACTIVE: AgentContainerJobState = { jobStatus: 'running', taskStatus: 'running' };
+const TERMINAL: AgentContainerJobState = { status: 'found', jobStatus: 'completed', taskStatus: 'completed' };
+const ACTIVE: AgentContainerJobState = { status: 'found', jobStatus: 'running', taskStatus: 'running' };
+const UNKNOWN_JOB: AgentContainerJobState = { status: 'unknown' };
 
 function container(overrides: Partial<AgentContainerInventoryItem> = {}): AgentContainerInventoryItem {
   return {
@@ -114,7 +116,7 @@ function loggerHarness() {
 function makePruner(input: {
   containers?: AgentContainerInventoryItem[];
   job?: AgentContainerJobState | undefined;
-  jobLookup?: (container: AgentContainerInventoryItem) => Promise<AgentContainerJobState | undefined>;
+  jobLookup?: (container: AgentContainerInventoryItem) => Promise<AgentContainerJobState>;
   readings?: DiskUsageSnapshot[];
   usageRead?: (simulateUsagePercent?: number) => Promise<DiskUsageSnapshot>;
   inventory?: InventoryHarness;
@@ -124,7 +126,7 @@ function makePruner(input: {
   const logger = loggerHarness();
   const results = { save: vi.fn(async(_result: AgentContainerPruneLastResult) => {}), read: vi.fn(async() => undefined) };
   const lock = new LockHarness();
-  const job = input.job === undefined ? TERMINAL : input.job;
+  const job = input.job ?? TERMINAL;
   const pruner = new AgentContainerPruner({
     inventory,
     jobs: { getTaskState: input.jobLookup ?? (async() => job) },
@@ -152,7 +154,7 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
 
   // risk: restart recovery — queued, running, parked, or resuming durable work must retain its workspace.
   it.each(['queued', 'running', 'parked', 'resuming'])('keeps a container whose job is %s', jobStatus => {
-    const decision = policy.assess(container(), { jobStatus, taskStatus: 'completed' }, NOW, 'pressure');
+    const decision = policy.assess(container(), { status: 'found', jobStatus, taskStatus: 'completed' }, NOW, 'pressure');
 
     expect(decision).toMatchObject({ eligible: false, reason: 'job-not-terminal' });
   });
@@ -186,15 +188,49 @@ describe('AgentContainerPruneEligibilityPolicy', () => {
 
   // risk: data loss — missing or unrecognized durable state cannot authorize a container deletion.
   it('does not prune when durable job state is unknown', () => {
-    expect(policy.assess(container(), undefined, NOW, 'pressure'))
+    const younger = container({ finishedAtMs: NOW - 60 * 60 * 1_000 });
+
+    expect(policy.assess(younger, UNKNOWN_JOB, NOW, 'pressure'))
       .toMatchObject({ eligible: false, reason: 'job-state-unknown' });
-    expect(policy.assess(container(), { jobStatus: 'completed', taskStatus: 'unknown' }, NOW, 'pressure'))
+    expect(policy.assess(container(), UNKNOWN_JOB, NOW, 'timer'))
+      .toMatchObject({ eligible: false, reason: 'job-state-unknown' });
+    expect(policy.assess(younger, { status: 'found', jobStatus: 'completed', taskStatus: 'unknown' }, NOW, 'pressure'))
       .toMatchObject({ eligible: false, reason: 'task-not-terminal' });
+  });
+
+  // risk: data loss — missing registry rows are safe only after the workspace's configured retention age.
+  it('prunes a confirmed missing job record only after retention age', () => {
+    const missingJob: AgentContainerJobState = { status: 'missing-job' };
+    const old = container({ finishedAtMs: NOW - RETENTION - 1 });
+    const boundary = container({ finishedAtMs: NOW - RETENTION });
+    const young = container({ finishedAtMs: NOW - 60 * 60 * 1_000 });
+
+    expect(policy.assess(old, missingJob, NOW, 'timer')).toMatchObject({ eligible: true, reason: 'eligible' });
+    expect(policy.assess(old, missingJob, NOW, 'pressure')).toMatchObject({ eligible: true, reason: 'eligible' });
+    expect(policy.assess(boundary, missingJob, NOW, 'timer'))
+      .toMatchObject({ eligible: false, reason: 'job-record-missing-too-young' });
+    expect(policy.assess(young, missingJob, NOW, 'timer'))
+      .toMatchObject({ eligible: false, reason: 'job-record-missing-too-young' });
+    expect(policy.assess(young, missingJob, NOW, 'pressure'))
+      .toMatchObject({ eligible: false, reason: 'job-record-missing-too-young' });
+  });
+
+  // risk: retention correctness — a missing Postgres row is different from a failed/unknown state lookup.
+  it('distinguishes a deleted job row from a missing task in an existing row', async() => {
+    const jobs = {
+      job: vi.fn()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ status: 'completed', tasks: [] }),
+    };
+    const registry = new DurableAgentContainerJobRegistry(jobs as any);
+
+    await expect(registry.getTaskState('deleted-job', 0)).resolves.toEqual({ status: 'missing-job' });
+    await expect(registry.getTaskState('present-job', 0)).resolves.toEqual({ status: 'unknown' });
   });
 
   // risk: orphaned workspace retention — a durably lost worker is terminal and must not leak its stopped container forever.
   it('recognizes a durable lost job/task as terminal', () => {
-    expect(policy.assess(container(), { jobStatus: 'lost', taskStatus: 'lost' }, NOW, 'pressure'))
+    expect(policy.assess(container(), { status: 'found', jobStatus: 'lost', taskStatus: 'lost' }, NOW, 'pressure'))
       .toMatchObject({ eligible: true, reason: 'eligible' });
   });
 });
@@ -255,6 +291,22 @@ describe('AgentContainerDiskUsageProbe and AgentContainerPruner', () => {
     expect(result.removed).toHaveLength(0);
     expect(inventory.removed).toHaveLength(0);
     expect(result.skippedCounts['retention-not-met']).toBe(1);
+  });
+
+  // risk: orphaned workspace retention — records expire, so an old stopped container with no row must still be reclaimed.
+  it('prunes a stopped container on the timer path after its terminal job row expired', async() => {
+    const expired = container({ id: 'expired-row', finishedAtMs: NOW - RETENTION - 1 });
+    const inventory = new InventoryHarness([expired]);
+    const { pruner } = makePruner({
+      inventory,
+      job: { status: 'missing-job' },
+      readings: [snapshot(50), snapshot(50)],
+    });
+
+    const result = await pruner.runScheduledPass();
+
+    expect(result.path).toBe('timer');
+    expect(inventory.removed).toEqual([expired.id]);
   });
 
   // risk: disk exhaustion — pressure removes oldest eligible containers first, remeasures after each, then stops below threshold.

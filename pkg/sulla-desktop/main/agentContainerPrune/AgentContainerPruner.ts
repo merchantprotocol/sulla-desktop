@@ -240,20 +240,21 @@ export class AgentContainerPruner {
     return { container, job, jobId: decision.jobId, taskIndex: decision.taskIndex, finishedAtMs: decision.finishedAtMs };
   }
 
-  private async readJobState(container: AgentContainerInventoryItem): Promise<AgentContainerJobState | undefined> {
+  private async readJobState(container: AgentContainerInventoryItem): Promise<AgentContainerJobState> {
     const jobId = container.labels['com.sulla.job-id'];
     const taskText = container.labels['com.sulla.task-index'];
-    if (!jobId || taskText === undefined || !/^\d+$/.test(taskText)) return undefined;
+    if (!jobId || taskText === undefined || !/^\d+$/.test(taskText)) return { status: 'unknown' };
     try {
       return await this.dependencies.jobs.getTaskState(jobId, Number(taskText));
     } catch (error) {
       this.dependencies.logger.warn(`Could not read durable state for agent job ${ jobId }; keeping its container: ${ String(error) }`);
-      return undefined;
+      return { status: 'unknown' };
     }
   }
 
   private isActive(container: AgentContainerInventoryItem, job?: AgentContainerJobState): boolean {
-    if (container.running || !job) return true;
+    if (container.running || !job || job.status === 'unknown') return true;
+    if (job.status === 'missing-job') return false;
     const terminalJob = ['completed', 'failed', 'stopped', 'lost'].includes(job.jobStatus);
     const terminalTask = ['completed', 'failed', 'error', 'stopped', 'lost'].includes(job.taskStatus);
 

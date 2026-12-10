@@ -10,19 +10,21 @@ import type { AgentJobRepository } from '@pkg/agent/app/Repositories/AgentJobRep
 import type { AgentContainerPruneLastResult } from './AgentContainerPruneTypes';
 
 export interface AgentContainerJobRegistryPort {
-  getTaskState(jobId: string, taskIndex: number): Promise<AgentContainerJobState | undefined>;
+  getTaskState(jobId: string, taskIndex: number): Promise<AgentContainerJobState>;
 }
 
-/** Reads the durable Postgres job/task state; missing or rejected rows remain unknown to policy. */
+/** Reads durable Postgres state; confirmed missing job rows stay distinct from lookup failures. */
 export class DurableAgentContainerJobRegistry implements AgentContainerJobRegistryPort {
   constructor(private readonly jobs: Pick<AgentJobRepository, 'job'>) {}
 
-  async getTaskState(jobId: string, taskIndex: number): Promise<AgentContainerJobState | undefined> {
+  async getTaskState(jobId: string, taskIndex: number): Promise<AgentContainerJobState> {
     const job = await this.jobs.job(jobId);
-    const task = job?.tasks[taskIndex];
-    if (!job || !task || typeof job.status !== 'string' || typeof task.status !== 'string') return undefined;
+    if (!job) return { status: 'missing-job' };
 
-    return { jobStatus: job.status, taskStatus: task.status };
+    const task = job.tasks[taskIndex];
+    if (!task || typeof job.status !== 'string' || typeof task.status !== 'string') return { status: 'unknown' };
+
+    return { status: 'found', jobStatus: job.status, taskStatus: task.status };
   }
 }
 
