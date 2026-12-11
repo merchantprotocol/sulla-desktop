@@ -136,8 +136,8 @@ export async function resolveTierToModelId(
   providerId: string,
   tier: ModelTier,
 ): Promise<string | undefined> {
-  // claude-code / codex delegate model selection to the CLI — never override
-  if (providerId === 'claude-code' || providerId === 'codex' || providerId === 'opencode' || providerId === 'cursor') return undefined;
+  // claude-code / codex / antigravity delegate model selection to the CLI — never override
+  if (providerId === 'claude-code' || providerId === 'codex' || providerId === 'antigravity' || providerId === 'opencode' || providerId === 'cursor') return undefined;
 
   try {
     const { sharedModelCatalog } = await import('./sharedModelCatalog');

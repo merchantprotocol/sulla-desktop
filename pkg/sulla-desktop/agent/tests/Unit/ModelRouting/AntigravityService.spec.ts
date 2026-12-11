@@ -5,6 +5,7 @@
 
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { tmpdir } from 'node:os';
 import { PassThrough } from 'node:stream';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,16 +18,20 @@ import { ensureGuestCli } from '@pkg/backend/guestClis';
 
 import type { BaseThreadState } from '../../../nodes/Graph';
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), revoke: vi.fn(), mcpRunning: false }));
+const mocks = vi.hoisted(() => ({ spawn: vi.fn(), getSession: vi.fn(), setSession: vi.fn(), deleteSession: vi.fn(), registerSession: vi.fn(), revoke: vi.fn(), acknowledgeWorkerPrompt: vi.fn(() => Promise.resolve()), mcpRunning: false }));
 
+vi.mock('electron', () => ({ app: { getPath: () => tmpdir(), getVersion: () => '0.0.0-test', isPackaged: false }, safeStorage: {} }));
 vi.mock('@pkg/main/MCPServerHost', () => ({ getMCPServerHost: () => ({ running: mocks.mcpRunning, registerSession: mocks.registerSession }) }));
 vi.mock('child_process', async(importOriginal) => ({ ...await importOriginal<object>(), spawn: mocks.spawn }));
 vi.mock('@pkg/utils/logging', () => ({ default: new Proxy({}, { get: (_target, topic) => typeof topic === 'string' ? console : undefined }) }));
 vi.mock('../../../languagemodels/providerSessionStore', () => ({
   providerSessionStore: { get: mocks.getSession, set: mocks.setSession, delete: mocks.deleteSession },
 }));
+vi.mock('../../../languagemodels/antigravityProfile', () => ({
+  antigravityConversationKey: (threadId: string) => Promise.resolve(threadId),
+}));
 vi.mock('../../../tools/agents/workerMessaging', () => ({
-  prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve({ prompt, acknowledge: () => Promise.resolve() }),
+  prepareWorkerTurnPrompt: (_state: unknown, prompt: string) => Promise.resolve({ prompt, acknowledge: mocks.acknowledgeWorkerPrompt }),
 }));
 vi.mock('../../../usage/providerUsage', () => ({ recordCliUsage: () => Promise.resolve(), recordAgentThreadTokenUsage: () => Promise.resolve() }));
 vi.mock('../../../database/models/MeterableUsageModel', () => ({ MeterableUsageModel: { accrue: () => Promise.resolve() } }));
@@ -562,5 +567,124 @@ describe('Antigravity CLI turns', () => {
     expect(methods).toEqual(['initialize', 'session/new', 'session/set_config_option', 'session/set_config_option', 'session/prompt']);
     expect(requests[2].params).toEqual({ sessionId: 'worker-session-1', configId: 'model', value: 'gemini-4-neon' });
     expect(requests[3].params).toEqual({ sessionId: 'worker-session-1', configId: 'thought_level', value: 'xhigh' });
+  });
+
+  it('prepares container CLI lease before spawning, stages base64 images, acknowledges worker prompt, and emits tool activity + message boundaries', async() => {
+    mocks.mcpRunning = true;
+    mocks.acknowledgeWorkerPrompt.mockClear();
+    const order: string[] = [];
+    const prepareCliLease = vi.fn(async() => { order.push('prepareCliLease'); });
+    mocks.registerSession.mockReturnValue({
+      id:     'container-lease-1',
+      url:    'http://host.sulla.internal:54005/mcp',
+      header: 'Bearer container-lease-1',
+      prepareCliLease,
+      revoke: mocks.revoke,
+    });
+
+    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+    const emit = (event: object) => child.stdout.write(`${ JSON.stringify(event) }\n`);
+    const update = (event: object) => ({ method: 'session/update', params: { sessionId: 's-img', update: event } });
+    let capturedPrompt = '';
+    child.stdin.on('data', chunk => {
+      for (const line of chunk.toString().split('\n').filter(Boolean)) {
+        const request = JSON.parse(line);
+        queueMicrotask(() => {
+          if (request.method === 'initialize') emit({ id: request.id, result: { agentCapabilities: { mcpCapabilities: { http: true } } } });
+          if (request.method === 'session/new') emit({ id: request.id, result: { sessionId: 's-img' } });
+          if (request.method === 'session/prompt') {
+            capturedPrompt = request.params?.prompt?.[0]?.text ?? '';
+            emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Inspecting screenshot.' } }));
+            emit(update({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'run_command', status: 'in_progress' }));
+            emit(update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', name: 'run_command', status: 'completed', rawOutput: 'ok' }));
+            emit(update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All clear.' } }));
+            emit({ id: request.id, result: { stopReason: 'end_turn' } });
+          }
+        });
+      }
+    });
+    child.stdin.on('end', () => child.emit('close', 0));
+
+    const disposeAttachment = vi.fn(async() => {});
+    const writeFile = vi.fn(async() => ({ path: '/run/sulla-provider-files/att-1.png', dispose: disposeAttachment }));
+    const transport: ProviderExecutionTransport = {
+      runtime: 'container',
+      context: vi.fn(async() => {
+        order.push('context');
+        return {
+          runtime:        'container' as const,
+          provider:       'antigravity' as const,
+          conversationId: 'container:chat-1',
+          workspaceRoot:  '/workspace/sulla-agents/session-1',
+          auth:           { kind: 'broker' as const, opaqueConfigRef: 'ref-img' },
+          session:        {
+            opaqueProviderConfigRef: 'ref-img',
+            providerConfig:          { opaqueConfigRef: 'ref-img', baseUrl: 'http://sulla-host-relay:30124/_sulla/45002/scoped', environment: {} },
+            opaqueToolConfigRef:     'tool-img',
+            toolConfig:              { opaqueConfigRef: 'tool-img', mcpUrl: 'http://sulla-host-relay:30124/_sulla/54005/mcp', environment: { SULLA_MCP_SESSION_TOKEN: 'container-lease-1', SULLA_TOOL_SESSION: 'container-lease-1' } },
+          },
+        };
+      }),
+      spawn: vi.fn(() => {
+        order.push('spawn');
+        return child as unknown as ChildProcessWithoutNullStreams;
+      }),
+      terminate: vi.fn(),
+      files:     { write: writeFile },
+    };
+
+    const activities: Array<[string, string | undefined]> = [];
+    const onMessageBoundary = vi.fn();
+    const result = await withProviderExecutionTransport(transport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream(
+        [{
+          role:    'user',
+          content: [
+            { type: 'text', text: 'Look at this screenshot' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: Buffer.from('pngbytes').toString('base64') } },
+          ],
+        }],
+        {
+          onToken:           vi.fn(),
+          onActivity:        (msg, kind) => activities.push([msg, kind]),
+          onMessageBoundary,
+        },
+        { state },
+      )));
+
+    expect(result?.content).toBe('Inspecting screenshot.All clear.');
+    expect(order).toEqual(['prepareCliLease', 'context', 'spawn']);
+    expect(prepareCliLease).toHaveBeenCalledTimes(1);
+    expect(mocks.acknowledgeWorkerPrompt).toHaveBeenCalledTimes(1);
+    expect(writeFile).toHaveBeenCalledTimes(1);
+    expect(capturedPrompt).toContain('[Image attached — read it at: /run/sulla-provider-files/att-1.png]');
+    expect(disposeAttachment).toHaveBeenCalledTimes(1);
+    expect(onMessageBoundary).toHaveBeenCalledTimes(1);
+    expect(activities).toContainEqual(['Running a shell command', 'tool']);
+  });
+
+  it('revokes MCP session and never spawns if prepareCliLease fails', async() => {
+    mocks.mcpRunning = true;
+    mocks.registerSession.mockReturnValue({
+      id:              'broken-lease',
+      url:             'http://host.sulla.internal:54005/mcp',
+      header:          'Bearer broken-lease',
+      prepareCliLease: vi.fn(async() => { throw new Error('lease write failed'); }),
+      revoke:          mocks.revoke,
+    });
+    const spawn = vi.fn();
+    const transport: ProviderExecutionTransport = {
+      runtime:   'container',
+      context:   vi.fn(),
+      spawn,
+      terminate: vi.fn(),
+      files:     { write: vi.fn() },
+    };
+
+    await expect(withProviderExecutionTransport(transport, () =>
+      desktopChatTurn(() => new AntigravityService().chatStream([{ role: 'user', content: 'Hi' }], { onToken: vi.fn() }, { state }))))
+      .rejects.toThrow('lease write failed');
+    expect(mocks.revoke).toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
   });
 });
