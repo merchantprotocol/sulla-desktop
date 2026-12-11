@@ -5,6 +5,7 @@
 import Electron, { WebContentsView } from 'electron';
 
 import { agentWindowUrl } from './agentWindowUrl';
+import { HiddenTabReleaser, type HiddenTabReleaseClock } from '../shared/HiddenTabReleaser';
 import { isChatTabActivitySnapshot, type ChatTabActivitySnapshot } from '../shared/ChatTabActivity';
 import type { DecisionRecord } from '../shared/decisions';
 import { DURABLE_FILE_ID_PATTERN } from '../shared/filesReferences';
@@ -15,7 +16,14 @@ import type { WorkspaceTabRequest } from '@pkg/shared/workspaceTabRequest';
 
 type HostLayoutListener = (bounds: Electron.Rectangle | null, raised: boolean) => void;
 
-interface InternalTabView { view: WebContentsView; owner: Electron.BrowserWindow; bounds: Electron.Rectangle; visible: boolean; crashed: boolean; transferring: boolean; running?: boolean; activity?: ChatTabActivitySnapshot; activityForwarded: boolean; descriptor?: unknown }
+interface InternalTabView { view?: WebContentsView; owner: Electron.BrowserWindow; windowKey: string; bounds: Electron.Rectangle; visible: boolean; crashed: boolean; transferring: boolean; releasing: boolean; turnActive: boolean; microphoneActive: boolean; draftDirty: boolean; releaseCloseTimer?: unknown; running?: boolean; activity?: ChatTabActivitySnapshot; activityForwarded: boolean; descriptor?: unknown }
+
+export interface InternalTabViewManagerOptions {
+  hiddenTabTimeoutMs?: number;
+  hiddenTabRetryMs?: number;
+  beforeUnloadTimeoutMs?: number;
+  clock?: HiddenTabReleaseClock;
+}
 
 /** Owns one isolated Electron renderer for each mounted internal tab. */
 export class InternalTabViewManager {
@@ -27,57 +35,117 @@ export class InternalTabViewManager {
   private readonly selectedTabIds = new Map<number, string>();
   private shuttingDown = false;
   private readonly chromeReadyTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  private readonly clock: HiddenTabReleaseClock;
+  private readonly hiddenTabReleaser: HiddenTabReleaser;
+  private readonly beforeUnloadTimeoutMs: number;
 
   static getInstance(): InternalTabViewManager {
     this.instance ??= new InternalTabViewManager();
     return this.instance;
   }
 
+  constructor(options: InternalTabViewManagerOptions = {}) {
+    this.clock = options.clock ?? {
+      now: () => Date.now(),
+      setTimeout: (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
+      clearTimeout: handle => globalThis.clearTimeout(handle as ReturnType<typeof globalThis.setTimeout>),
+    };
+    this.beforeUnloadTimeoutMs = Math.max(0, options.beforeUnloadTimeoutMs ?? 3_000);
+    this.hiddenTabReleaser = new HiddenTabReleaser(this.clock, {
+      timeoutMs: options.hiddenTabTimeoutMs,
+      retryMs: options.hiddenTabRetryMs,
+      isHidden: tabId => {
+        const tab = this.tabs.get(tabId);
+
+        return !!tab && !tab.visible && this.isReleasableChatTab(tab);
+      },
+      canRelease: tabId => this.canReleaseHiddenTab(tabId),
+      release: tabId => this.releaseHiddenTab(tabId),
+    });
+  }
+
+  private createView(tabId: string, tab: InternalTabView): WebContentsView {
+    const view = new WebContentsView({ webPreferences: {
+      devTools: !Electron.app.isPackaged,
+      nodeIntegration: true,
+      contextIsolation: false,
+      webviewTag: true,
+      webSecurity: false,
+      backgroundThrottling: !(tab.descriptor && typeof tab.descriptor === 'object'
+        && (tab.descriptor as { mode?: unknown }).mode === 'capture-studio'),
+    } });
+    view.setBackgroundColor(STARTUP_BACKGROUND);
+    tab.view = view;
+    tab.crashed = false;
+    tab.releasing = false;
+    tab.activityForwarded = false;
+    view.setVisible(tab.visible);
+    view.webContents.on('did-finish-load', () => {
+      // The shell can still be settling its layout while the isolated host boots.
+      // Ask it to re-read the live DOM rect rather than trusting activation bounds.
+      if (this.tabs.get(tabId) !== tab || tab.view !== view || tab.owner.isDestroyed()) return;
+      view.webContents.send('internal-tab-view:visibility', tab.visible);
+      tab.owner.webContents.send('internal-tab-view:loaded', tabId);
+    });
+    view.webContents.on('render-process-gone', () => {
+      if (this.tabs.get(tabId) !== tab || tab.view !== view) return;
+      tab.visible = false;
+      tab.crashed = true;
+      tab.releasing = false;
+      tab.turnActive = false;
+      tab.microphoneActive = false;
+      tab.draftDirty = false;
+      tab.releaseCloseTimer !== undefined && this.clock.clearTimeout(tab.releaseCloseTimer);
+      tab.releaseCloseTimer = undefined;
+      this.hiddenTabReleaser.forget(tabId);
+      this.clearChatRunning(tabId, tab);
+      try { tab.owner.contentView.removeChildView(view); } catch { /* already detached */ }
+      this.notifyHostDisposed(tabId);
+      if (!tab.owner.isDestroyed()) tab.owner.webContents.send('internal-tab-view:crashed', tabId);
+    });
+    const url = agentWindowUrl(`tabHost=1&tabId=${ encodeURIComponent(tabId) }&windowKey=${ encodeURIComponent(tab.windowKey) }&startupId=${ encodeURIComponent(AppStartupTelemetry.startupId) }`);
+    void view.webContents.loadURL(url);
+
+    return view;
+  }
+
   activate(owner: Electron.BrowserWindow, tabId: string, windowKey: string, bounds: Electron.Rectangle, descriptor?: unknown): void {
     let tab = this.tabs.get(tabId);
     if (!tab) {
-      const view = new WebContentsView({ webPreferences: { devTools: !Electron.app.isPackaged, nodeIntegration: true, contextIsolation: false, webviewTag: true, webSecurity: false, backgroundThrottling: !(descriptor && typeof descriptor === 'object' && (descriptor as { mode?: unknown }).mode === 'capture-studio') } });
-      view.setBackgroundColor(STARTUP_BACKGROUND);
-      // The descriptor must be stored before the renderer loads: the host reads it synchronously at boot.
       tab = {
-        view,
         owner,
+        windowKey,
         bounds,
         visible:           true,
         crashed:           false,
         transferring:      false,
+        releasing:         false,
+        turnActive:        false,
+        microphoneActive:  false,
+        draftDirty:        false,
         activityForwarded: false,
         descriptor,
       };
       this.tabs.set(tabId, tab);
       this.trackOwner(owner);
       this.armChromeReadyFallback(owner);
-      view.webContents.on('did-finish-load', () => {
-        // The shell can still be settling its layout while the isolated host boots.
-        // Ask it to re-read the live DOM rect rather than trusting activation bounds.
-        if (this.tabs.get(tabId) === tab && !tab!.owner.isDestroyed()) {
-          tab!.owner.webContents.send('internal-tab-view:loaded', tabId);
-        }
-      });
-      view.webContents.on('render-process-gone', () => {
-        tab!.visible = false;
-        tab!.crashed = true;
-        this.clearChatRunning(tabId, tab!);
-        try { tab!.owner.contentView.removeChildView(view); } catch { /* already detached */ }
-        this.notifyHostDisposed(tabId);
-        tab!.owner.webContents.send('internal-tab-view:crashed', tabId);
-      });
-      const url = agentWindowUrl(`tabHost=1&tabId=${ encodeURIComponent(tabId) }&windowKey=${ encodeURIComponent(windowKey) }&startupId=${ encodeURIComponent(AppStartupTelemetry.startupId) }`);
-      void view.webContents.loadURL(url);
+      this.createView(tabId, tab);
     } else if (tab.owner !== owner) {
       this.moveToWindow(tabId, owner);
       tab = this.tabs.get(tabId)!;
     }
     tab.bounds = bounds;
+    tab.windowKey = windowKey;
     if (descriptor !== undefined) tab.descriptor = descriptor;
     this.selectedTabIds.set(owner.id, tabId);
-    if (tab.crashed) return;
     tab.visible = true;
+    this.hiddenTabReleaser.show(tabId);
+    if (tab.releasing) return;
+    if (!tab.view || tab.view.webContents.isDestroyed()) {
+      if (tab.crashed) return;
+      this.createView(tabId, tab);
+    }
+    if (tab.crashed) return;
     if (this.chromeReadyOwners.has(owner.id)) {
       this.attach(tab);
       this.forwardChatActivity(tabId, tab);
@@ -94,6 +162,7 @@ export class InternalTabViewManager {
     owner.webContents.send('internal-tab-view:chrome-ready');
     for (const [tabId, tab] of this.tabs) {
       if (tab.owner !== owner || tab.crashed) continue;
+      if (!tab.view || tab.releasing) continue;
       if (tab.visible) this.attach(tab);
       this.refreshChatDecisions(tab);
       this.forwardChatActivity(tabId, tab);
@@ -103,14 +172,14 @@ export class InternalTabViewManager {
   /** Decision changes must reach isolated chat renderers as well as the host shell. */
   broadcastDecisionChanged(record: DecisionRecord): void {
     for (const tab of this.tabs.values()) {
-      if (tab.crashed || !this.isChatTabDescriptor(tab.descriptor) || tab.view.webContents.isDestroyed()) continue;
+      if (tab.crashed || !this.isChatTabDescriptor(tab.descriptor) || !tab.view || tab.view.webContents.isDestroyed()) continue;
       tab.view.webContents.send('decisions:changed', record);
     }
   }
 
   /** Reconcile cached tab badges against the durable decision store after the shell reloads. */
   private refreshChatDecisions(tab: InternalTabView): void {
-    if (tab.crashed || !this.isChatTabDescriptor(tab.descriptor) || tab.view.webContents.isDestroyed()) return;
+    if (tab.crashed || !this.isChatTabDescriptor(tab.descriptor) || !tab.view || tab.view.webContents.isDestroyed()) return;
     tab.view.webContents.send('decisions:refresh');
   }
 
@@ -127,9 +196,13 @@ export class InternalTabViewManager {
   }
 
   private attach(tab: InternalTabView): void {
-    if (this.shuttingDown || tab.owner.isDestroyed() || tab.crashed || !tab.visible) return;
-    tab.owner.contentView.addChildView(tab.view);
-    tab.view.setBounds(tab.bounds);
+    const view = tab.view;
+    if (this.shuttingDown || tab.owner.isDestroyed() || tab.crashed || !tab.visible || !view || tab.releasing) return;
+    view.setVisible(true);
+    if (this.isReleasableChatTab(tab)) view.webContents.setBackgroundThrottling(false);
+    view.webContents.send('internal-tab-view:visibility', true);
+    tab.owner.contentView.addChildView(view);
+    view.setBounds(tab.bounds);
     this.notifyHostLayout(tab, true);
   }
 
@@ -137,14 +210,20 @@ export class InternalTabViewManager {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.owner !== owner) return;
     tab.bounds = bounds;
-    if (tab.visible) tab.view.setBounds(bounds);
+    if (tab.visible && tab.view) tab.view.setBounds(bounds);
     this.notifyHostLayout(tab);
   }
 
   notifyTabUpdate(sender: Electron.WebContents, tabId: string, descriptor: unknown): void {
     const tab = this.tabs.get(tabId);
-    if (tab && tab.view.webContents === sender && !tab.owner.isDestroyed()) {
+    if (tab && tab.view?.webContents === sender && !tab.owner.isDestroyed()) {
+      const wasReleasableChat = this.isReleasableChatTab(tab);
       tab.descriptor = descriptor;
+      if (wasReleasableChat && !this.isReleasableChatTab(tab) && tab.view) {
+        tab.view.webContents.setBackgroundThrottling(true);
+      }
+      if (!this.isReleasableChatTab(tab)) this.hiddenTabReleaser.forget(tabId);
+      else if (!tab.visible) this.hiddenTabReleaser.hide(tabId);
       tab.owner.webContents.send('internal-tab-view:updated', tabId, descriptor);
     }
   }
@@ -186,18 +265,31 @@ export class InternalTabViewManager {
 
   notifyChatRunning(sender: Electron.WebContents, tabId: string, running: boolean, input?: unknown): void {
     const tab = this.tabs.get(tabId);
-    if (tab?.view.webContents !== sender || tab.crashed || tab.owner.isDestroyed()) return;
+    if (tab?.view?.webContents !== sender || tab.crashed || tab.owner.isDestroyed()) return;
     const activity = isChatTabActivitySnapshot(input) ? input : tab.activity;
     if (tab.running === running && sameActivity(tab.activity, activity) && tab.activityForwarded) return;
     tab.running = running;
     tab.activity = activity;
     this.forwardChatActivity(tabId, tab);
+    this.hiddenTabReleaser.recheck(tabId);
+  }
+
+  /** Composer DOM signals protect hidden views from release during a live turn, a mic session or while an unsent draft exists. */
+  notifyChatPageActivity(sender: Electron.WebContents, tabId: string, activity: { pageMounted: boolean; turnActive: boolean; microphoneActive: boolean; draftDirty: boolean }): void {
+    const tab = this.tabs.get(tabId);
+    if (tab?.view?.webContents !== sender || tab.crashed || tab.owner.isDestroyed()) return;
+    tab.turnActive = activity.pageMounted && activity.turnActive;
+    tab.microphoneActive = activity.pageMounted && activity.microphoneActive;
+    tab.draftDirty = activity.pageMounted && activity.draftDirty;
+    this.hiddenTabReleaser.recheck(tabId);
   }
 
   private clearChatRunning(tabId: string, tab: InternalTabView): void {
     const wasActive = tab.running || (tab.activity && !sameActivity(tab.activity, this.idleChatActivity()));
     tab.running = tab.running === undefined && !tab.activity ? undefined : false;
     tab.activity = undefined;
+    tab.turnActive = false;
+    tab.microphoneActive = false;
     if (wasActive) this.forwardChatActivity(tabId, tab);
   }
 
@@ -216,6 +308,78 @@ export class InternalTabViewManager {
     return { state: 'idle', detail: 'nothing running or scheduled' };
   }
 
+  private isReleasableChatTab(tab: InternalTabView): boolean {
+    return !!tab.descriptor && typeof tab.descriptor === 'object'
+      && (tab.descriptor as { mode?: unknown }).mode === 'chat';
+  }
+
+  private canReleaseHiddenTab(tabId: string): boolean {
+    const tab = this.tabs.get(tabId);
+    if (!tab || tab.visible || tab.transferring || tab.crashed || tab.releasing || tab.owner.isDestroyed()) return false;
+    if (this.selectedTabIds.get(tab.owner.id) === tabId || !this.isReleasableChatTab(tab)) return false;
+    // A composer draft exists only in the tab renderer; webContents.close() would destroy it.
+    if (tab.running || tab.turnActive || tab.microphoneActive || tab.draftDirty) return false;
+    if (tab.activity?.state === 'working' || tab.activity?.state === 'stalled') return false;
+    try {
+      if (tab.view && !tab.view.webContents.isDestroyed() && tab.view.webContents.isLoading()) return false;
+    } catch { return false; }
+    return true;
+  }
+
+  private releaseHiddenTab(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    const view = tab?.view;
+    if (!tab || !view || view.webContents.isDestroyed() || !this.canReleaseHiddenTab(tabId)) return;
+
+    const webContents = view.webContents;
+    tab.releasing = true;
+    this.notifyHostLayout(tab);
+    view.setVisible(false);
+    webContents.setBackgroundThrottling(true);
+    try { tab.owner.contentView.removeChildView(view); } catch { /* already detached */ }
+
+    let finished = false;
+    let timeout: unknown;
+    const finish = (): void => {
+      if (finished) return;
+      finished = true;
+      webContents.removeListener('destroyed', finish);
+      if (timeout !== undefined) this.clock.clearTimeout(timeout);
+      if (tab.releaseCloseTimer === timeout) tab.releaseCloseTimer = undefined;
+      if (this.tabs.get(tabId) !== tab || tab.view !== view) return;
+
+      tab.view = undefined;
+      tab.releasing = false;
+      this.notifyHostDisposed(tabId);
+      if (!tab.visible || tab.owner.isDestroyed() || this.shuttingDown) return;
+
+      this.createView(tabId, tab);
+      if (this.chromeReadyOwners.has(tab.owner.id)) {
+        this.attach(tab);
+        this.refreshChatDecisions(tab);
+        this.forwardChatActivity(tabId, tab);
+      }
+    };
+
+    timeout = this.clock.setTimeout(() => {
+      if (this.tabs.get(tabId) !== tab || tab.view !== view) return;
+      if (!webContents.isDestroyed()) {
+        try { (webContents as Electron.WebContents & { destroy(): void }).destroy(); } catch { /* close was already completed */ }
+      }
+      if (webContents.isDestroyed()) finish();
+    }, this.beforeUnloadTimeoutMs);
+    tab.releaseCloseTimer = timeout;
+    webContents.once('destroyed', finish);
+    try {
+      webContents.close({ waitForBeforeUnload: true });
+    } catch {
+      if (!webContents.isDestroyed()) {
+        try { (webContents as Electron.WebContents & { destroy(): void }).destroy(); } catch { /* already gone */ }
+      }
+      if (webContents.isDestroyed()) finish();
+    }
+  }
+
   private isChatTabDescriptor(descriptor: unknown): boolean {
     if (!descriptor || typeof descriptor !== 'object') return false;
     const mode = (descriptor as { mode?: unknown }).mode;
@@ -228,7 +392,7 @@ export class InternalTabViewManager {
    */
   descriptorFor(sender: Electron.WebContents, tabId: string): unknown {
     const tab = this.tabs.get(tabId);
-    return tab && tab.view.webContents === sender ? tab.descriptor ?? null : null;
+    return tab && tab.view?.webContents === sender ? tab.descriptor ?? null : null;
   }
 
   setVisible(owner: Electron.BrowserWindow, tabId: string, visible: boolean): void {
@@ -237,20 +401,38 @@ export class InternalTabViewManager {
     tab.visible = visible;
     if (visible) {
       this.selectedTabIds.set(owner.id, tabId);
+      this.hiddenTabReleaser.show(tabId);
+      if (tab.releasing) return;
+      if ((!tab.view || tab.view.webContents.isDestroyed()) && !tab.crashed) this.createView(tabId, tab);
       if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
     } else {
       if (this.selectedTabIds.get(owner.id) === tabId) this.selectedTabIds.delete(owner.id);
       this.notifyHostLayout(tab);
-      owner.contentView.removeChildView(tab.view);
+      if (tab.view && !tab.view.webContents.isDestroyed()) {
+        if (this.isReleasableChatTab(tab)) {
+          tab.view.webContents.send('internal-tab-view:visibility', false);
+          tab.view.setVisible(false);
+          tab.view.webContents.setBackgroundThrottling(true);
+        }
+        try { owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
+      }
+      if (this.isReleasableChatTab(tab)) this.hiddenTabReleaser.hide(tabId);
+      else this.hiddenTabReleaser.forget(tabId);
     }
   }
 
   reload(owner: Electron.BrowserWindow, tabId: string, force = false): void {
     const tab = this.tabs.get(tabId);
-    if (tab?.owner === owner && !tab.view.webContents.isDestroyed()) {
+    if (tab?.owner === owner) {
+      this.hiddenTabReleaser.show(tabId);
       this.clearChatRunning(tabId, tab);
       tab.crashed = false;
       tab.visible = true;
+      if (!tab.view || tab.view.webContents.isDestroyed()) {
+        this.createView(tabId, tab);
+        if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
+        return;
+      }
       if (this.chromeReadyOwners.has(owner.id)) this.attach(tab);
       if (force) tab.view.webContents.reloadIgnoringCache();
       else tab.view.webContents.reload();
@@ -264,7 +446,7 @@ export class InternalTabViewManager {
   visibleTabFor(owner: Electron.BrowserWindow): string | null {
     let firstVisible: string | null = null;
     for (const [tabId, tab] of this.tabs) {
-      if (tab.owner !== owner || !tab.visible || tab.crashed || tab.transferring || tab.view.webContents.isDestroyed()) continue;
+      if (tab.owner !== owner || !tab.visible || tab.crashed || tab.transferring || !tab.view || tab.view.webContents.isDestroyed()) continue;
       if (tab.view.webContents.isFocused?.()) return tabId;
       firstVisible ??= tabId;
     }
@@ -276,7 +458,7 @@ export class InternalTabViewManager {
     // Renderer crashes detach and mark the selected view hidden, but the host
     // route still identifies it as the tab the user is looking at. Preserve
     // that target so Cmd+R can run reload() and recover its renderer.
-    if (!selectedTabId || selectedTab?.owner !== owner || !selectedTab.crashed || selectedTab.transferring || selectedTab.view.webContents.isDestroyed()) return null;
+    if (!selectedTabId || selectedTab?.owner !== owner || !selectedTab.crashed || selectedTab.transferring || !selectedTab.view || selectedTab.view.webContents.isDestroyed()) return null;
     return selectedTabId;
   }
 
@@ -295,7 +477,9 @@ export class InternalTabViewManager {
       const previousOwner = tab.owner;
       const wasSelected = this.selectedTabIds.get(previousOwner.id) === tabId;
       this.notifyHostDisposed(tabId);
-      try { previousOwner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
+      if (tab.view) {
+        try { previousOwner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
+      }
       const running = tab.running;
       const activity = tab.activity;
       this.clearChatRunning(tabId, tab);
@@ -317,8 +501,13 @@ export class InternalTabViewManager {
 
   /** Live chat tab renderers for the chat pane router. Read-only: never attaches, shows or focuses. */
   chatTabHosts(): { tabId: string; contents: Electron.WebContents; descriptor: unknown }[] {
-    return [...this.tabs].filter(([, tab]) => !tab.crashed && !tab.transferring && !tab.owner.isDestroyed() && !tab.view.webContents.isDestroyed() && this.isChatTabDescriptor(tab.descriptor))
-      .map(([tabId, tab]) => ({ tabId, contents: tab.view.webContents, descriptor: tab.descriptor }));
+    const hosts: { tabId: string; contents: Electron.WebContents; descriptor: unknown }[] = [];
+    for (const [tabId, tab] of this.tabs) {
+      const view = tab.view;
+      if (!view || tab.crashed || tab.transferring || tab.owner.isDestroyed() || view.webContents.isDestroyed() || !this.isChatTabDescriptor(tab.descriptor)) continue;
+      hosts.push({ tabId, contents: view.webContents, descriptor: tab.descriptor });
+    }
+    return hosts;
   }
 
   /** Find the live host window for a tab descriptor matching the predicate. */
@@ -330,19 +519,22 @@ export class InternalTabViewManager {
   }
 
   resolveOwner(sender: Electron.WebContents): Electron.BrowserWindow | null {
-    for (const tab of this.tabs.values()) if (tab.view.webContents === sender && !tab.owner.isDestroyed()) return tab.owner;
+    for (const tab of this.tabs.values()) if (tab.view?.webContents === sender && !tab.owner.isDestroyed()) return tab.owner;
     return null;
   }
 
   /** Resolve only the registered tab host that owns this renderer. */
   hostViewForSender(sender: Electron.WebContents): WebContentsView | null {
-    for (const tab of this.tabs.values()) if (tab.view.webContents === sender && !sender.isDestroyed()) return tab.view;
+    for (const tab of this.tabs.values()) {
+      const view = tab.view;
+      if (view?.webContents === sender && !sender.isDestroyed()) return view;
+    }
     return null;
   }
 
   /** Report the tab's window-relative rectangle while its native view is attached. */
   observeHostLayout(sender: Electron.WebContents, listener: HostLayoutListener): () => void {
-    const tab = [...this.tabs.values()].find(candidate => candidate.view.webContents === sender);
+    const tab = [...this.tabs.values()].find(candidate => candidate.view?.webContents === sender);
     if (!tab || sender.isDestroyed()) {
       listener(null, false);
       return () => {};
@@ -370,7 +562,7 @@ export class InternalTabViewManager {
 
   /** Subscribe to terminal host disposal without treating a tab switch as closure. */
   onHostDisposed(sender: Electron.WebContents, listener: () => void): (() => void) | null {
-    const tabId = [...this.tabs].find(([, tab]) => tab.view.webContents === sender)?.[0];
+    const tabId = [...this.tabs].find(([, tab]) => tab.view?.webContents === sender)?.[0];
     if (!tabId || sender.isDestroyed()) return null;
     let listeners = this.hostDisposalListeners.get(tabId);
     if (!listeners) this.hostDisposalListeners.set(tabId, listeners = new Set());
@@ -395,11 +587,18 @@ export class InternalTabViewManager {
   destroy(owner: Electron.BrowserWindow, tabId: string): void {
     const tab = this.tabs.get(tabId);
     if (!tab || tab.owner !== owner || tab.transferring) return;
+    this.hiddenTabReleaser.forget(tabId);
+    if (tab.releaseCloseTimer !== undefined) {
+      this.clock.clearTimeout(tab.releaseCloseTimer);
+      tab.releaseCloseTimer = undefined;
+    }
     this.clearChatRunning(tabId, tab);
     if (this.selectedTabIds.get(owner.id) === tabId) this.selectedTabIds.delete(owner.id);
-    try { owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
+    if (tab.view) {
+      try { owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
+    }
     this.notifyHostDisposed(tabId);
-    if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+    if (tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.close();
     this.tabs.delete(tabId);
   }
 
@@ -408,7 +607,7 @@ export class InternalTabViewManager {
     this.stopReadinessFallbacks();
     for (const tab of this.tabs.values()) {
       this.notifyHostLayout(tab);
-      if (tab.owner.isDestroyed()) continue;
+      if (tab.owner.isDestroyed() || !tab.view) continue;
       try { tab.owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
     }
   }
@@ -417,10 +616,16 @@ export class InternalTabViewManager {
   destroyAll(): void {
     this.stopReadinessFallbacks();
     for (const [tabId, tab] of this.tabs) {
-      try { tab.owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
+      if (tab.releaseCloseTimer !== undefined) {
+        this.clock.clearTimeout(tab.releaseCloseTimer);
+        tab.releaseCloseTimer = undefined;
+      }
+      if (tab.view) {
+        try { tab.owner.contentView.removeChildView(tab.view); } catch { /* already detached */ }
+      }
       this.clearChatRunning(tabId, tab);
       this.notifyHostDisposed(tabId);
-      if (!tab.view.webContents.isDestroyed()) {
+      if (tab.view && !tab.view.webContents.isDestroyed()) {
         try { tab.view.webContents.close({ waitForBeforeUnload: false }); } catch { /* already gone */ }
       }
       this.tabs.delete(tabId);
@@ -431,6 +636,7 @@ export class InternalTabViewManager {
   private stopReadinessFallbacks(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    this.hiddenTabReleaser.dispose();
     for (const timer of this.chromeReadyTimers.values()) clearTimeout(timer);
     this.chromeReadyTimers.clear();
   }

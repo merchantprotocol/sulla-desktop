@@ -37,6 +37,11 @@ export async function forceStopOwnedSullaRuntime(): Promise<void> {
   await activeRuntime?.forceStop();
 }
 
+/** PID of the foreground runtime child that owns the guest VM, when running. */
+export function getOwnedRuntimePid(): number | null {
+  return activeRuntime?.processId ?? null;
+}
+
 export interface RuntimeProcessSpawner {
   spawn(binary: string, args: string[], options: RuntimeProcessOptions): ChildProcess;
   spawnFile(binary: string, args: string[], options: RuntimeProcessOptions): Promise<{ stdout: string }>;
@@ -125,6 +130,10 @@ export class NativeRuntime {
 
   get running(): boolean {
     return !!this.#child?.pid && this.#child.exitCode === null && this.#child.signalCode === null;
+  }
+
+  get processId(): number | null {
+    return this.running ? this.#child?.pid ?? null : null;
   }
 
   /**

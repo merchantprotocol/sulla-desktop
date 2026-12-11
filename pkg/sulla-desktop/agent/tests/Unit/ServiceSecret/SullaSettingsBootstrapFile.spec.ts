@@ -27,6 +27,10 @@ describe('SullaSettingsModel bootstrap file (pre-database store)', () => {
     directory = await fs.mkdtemp(path.join(os.tmpdir(), 'sulla-settings-'));
     file = path.join(directory, 'sulla-settings-fallback.json');
     SullaSettingsModel.setFallbackFilePath(file);
+    // Static caches intentionally survive production calls; each spec needs a clean process boundary.
+    (SullaSettingsModel as unknown as { localCache: Map<string, unknown> }).localCache.clear();
+    (SullaSettingsModel as unknown as { pendingBootstrapWrites: Map<string, unknown> }).pendingBootstrapWrites.clear();
+    (SullaSettingsModel as unknown as { isReady: boolean }).isReady = false;
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
   });

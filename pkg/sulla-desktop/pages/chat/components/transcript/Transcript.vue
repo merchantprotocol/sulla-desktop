@@ -23,7 +23,7 @@
       <div v-if="$slots.aside" class="scroller-aside">
         <slot name="aside" />
       </div>
-      <div class="chat-dialogue">
+      <div ref="dialogue" class="chat-dialogue">
         <!-- Time marker for today (phase-0 scaffold) -->
         <TimeMarker
           v-if="showTodayMarker"
@@ -33,18 +33,30 @@
         <DetailedTimeline
           v-if="reportingLevel === 'debug'"
           :items="detailedTimeline"
+          :segments="detailedSegments"
+          :window-start="detailedWindow.start"
+          :window-end="detailedWindow.end"
+          :top-spacer="detailedWindow.topSpacer"
+          :bottom-spacer="detailedWindow.bottomSpacer"
           :browser-sessions="browserSessions"
           :toast-controller="actionToasts"
-          :register-element="(id, element) => jumper.register(id, element)"
+          :register-element="registerDetailedJumpElement"
+          :register-window-element="registerDetailedWindowElement"
           @stop="controller.stop()"
           @resend="resend"
           @toggle-browser="browserExpansion.toggle($event)"
         />
         <template v-else>
-          <template v-for="(entry, index) in renderedEntries" :key="entry.id">
+          <div
+            v-if="standardWindow.topSpacer > 0"
+            class="transcript-window-spacer"
+            :style="{ height: `${standardWindow.topSpacer}px` }"
+            aria-hidden="true"
+          />
+          <template v-for="entry in visibleStandardEntries" :key="entry.id">
             <div
               v-if="entry.kind === 'browser'"
-              :ref="el => jumper.register(entry.id, el)"
+              :ref="el => registerStandardRow(entry.id, el)"
               class="report-entry browser-report-entry"
             >
               <AgentBrowserCard
@@ -56,8 +68,8 @@
               />
             </div>
             <div
-              v-else-if="!replyCitations.attached.has(entry.id)"
-              :ref="el => jumper.register(entry.id, el)"
+              v-else
+              :ref="el => registerStandardRow(entry.id, el)"
               class="report-entry"
             >
               <span
@@ -68,7 +80,7 @@
               <MessageRouter
                 v-if="entry.kind === 'card'"
                 :msg="entry.message"
-                :streaming-paragraph-break="reporting.isStreamingContinuation(transcriptEntries, transcriptEntries.findIndex(candidate => candidate.id === entry.id))"
+                :streaming-paragraph-break="reporting.isStreamingContinuation(transcriptEntries, transcriptEntryIndex.get(entry.id) ?? -1)"
               >
                 <template v-if="replyCitations.byReply.has(entry.id)" #sources>
                   <div
@@ -85,6 +97,12 @@
               </div>
             </div>
           </template>
+          <div
+            v-if="standardWindow.bottomSpacer > 0"
+            class="transcript-window-spacer"
+            :style="{ height: `${standardWindow.bottomSpacer}px` }"
+            aria-hidden="true"
+          />
           <div v-if="waiting && typingIndicator.waitingFallbackVisible" :key="waiting.since" class="report-entry">
             <span class="report-label">Status</span>
             <TurnWaiting
@@ -119,7 +137,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue';
+import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, provide, ref, watch } from 'vue';
 import { ipcRenderer } from '@pkg/utils/ipcRenderer';
 
 import AgentBrowserCard from '../browser/AgentBrowserCard.vue';
@@ -129,7 +147,10 @@ import CitationRow from '../citation/CitationRow.vue';
 import { AGENT_STATE_CLIENT_KEY } from '@pkg/services/agentState/AgentStateInjection';
 import { ReplyCitationProjection } from './ReplyCitationProjection';
 import { DetailedTraceProjection } from './DetailedTraceProjection';
-import { DetailedTimelineProjection } from './DetailedTimelineProjection';
+import { DetailedTimelineProjection, DetailedTimelineSegmenter, type DetailedTimelineItem } from './DetailedTimelineProjection';
+import { TranscriptWindowingController } from './TranscriptWindowingController';
+import { TRANSCRIPT_SCROLL_MEMORY_KEY, TranscriptScrollMemory } from './TranscriptScrollMemory';
+import { TranscriptScrollReleaseSaver } from './TranscriptScrollReleaseSaver';
 import ScrollPill from './ScrollPill.vue';
 import TimeMarker from './TimeMarker.vue';
 import TurnWaiting from './TurnWaiting.vue';
@@ -151,7 +172,7 @@ import { TypingIndicatorInputBuilder } from './TypingIndicatorInputBuilder';
 import { ChatStallTraceClient } from '../../services/ChatStallTraceClient';
 import { CHAT_ACTION_TOAST_KEY } from '../../services/browser/ChatActionToastController';
 import { INLINE_BROWSER_SESSION_STORE_KEY } from '../../services/browser/InlineBrowserSessionStore';
-import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection } from '../../services/browser/InlineBrowserTranscriptProjection';
+import { InlineBrowserCardExpansionState, InlineBrowserTranscriptProjection, type RenderedTranscriptEntry } from '../../services/browser/InlineBrowserTranscriptProjection';
 
 const props = defineProps<{ reportingLevel: ReportingLevel }>();
 const controller = useChatController();
@@ -166,6 +187,16 @@ const chatBrowserSessions = computed(() => browserSessions.forThread(rootThreadI
 watch(rootThreadId, rootId => { void browserSessions.load(rootId); }, { immediate: true });
 watch(chatBrowserSessions, sessions => browserExpansion.sync(sessions, rootThreadId.value), { immediate: true });
 const scroller = ref<HTMLElement | null>(null);
+const dialogue = ref<HTMLElement | null>(null);
+const inheritedScrollMemory = inject<TranscriptScrollMemory | undefined>(TRANSCRIPT_SCROLL_MEMORY_KEY, undefined);
+const scrollMemory = inheritedScrollMemory ?? new TranscriptScrollMemory(typeof window === 'undefined' ? undefined : window.localStorage);
+// A released hidden tab closes its webContents without unmounting Vue; save the anchor first.
+const scrollReleaseSaver = new TranscriptScrollReleaseSaver(
+  () => saveScrollPosition(controller.thread.value.id),
+  typeof window === 'undefined' ? undefined : window,
+  typeof document === 'undefined' ? undefined : document,
+  ipcRenderer as any,
+);
 const reporting = new TranscriptReporting();
 const decisions = ChatDecisions.useChatDecisions();
 const approvalProjector = new ApprovalTranscriptProjector();
@@ -195,6 +226,7 @@ const transcriptEntries = computed(() => reporting.standardEntries(
   transcriptDecisionRecords.value,
   controller.isRunning.value,
 ));
+const transcriptEntryIndex = computed(() => new Map(transcriptEntries.value.map((entry, index) => [entry.id, index] as const)));
 const renderedEntries = computed(() => browserProjection.project(
   transcriptEntries.value,
   chatBrowserSessions.value,
@@ -207,7 +239,7 @@ function reportLabelVisible(entry: TranscriptEntry): boolean {
   if (entry.message.kind === 'proactive' && entry.message.result) return false;
   return !['Message', 'Reply', 'Evidence', 'Handoff'].includes(entry.label);
 }
-const { showPill, scrollToBottom } = useScrollAnchor(scroller, transcriptEntries);
+const { showPill, scrollToBottom: followToBottom } = useScrollAnchor(scroller, transcriptEntries);
 
 // Detailed activity has its own timestamps; only cards participate in
 // the existing shared card-minute stamps.
@@ -220,18 +252,40 @@ provide(LineTimeKey, id => times.value.get(id));
 // "Jump to" from the side dock, status line or quick switcher: whichever
 // transcript shows the message scrolls to it.
 const jumper = new TranscriptJump();
-function onJump(event: Event): void {
+async function onJump(event: Event): Promise<void> {
   const messageId = (event as CustomEvent<{ messageId?: string }>).detail?.messageId;
-  if (messageId) jumper.jump(props.reportingLevel === 'debug' ? detailedJumpEntries() : transcriptEntries.value,
-    String(messageId), matchMedia('(prefers-reduced-motion: reduce)').matches);
+  if (!messageId) return;
+  const id = String(messageId);
+  const entries = props.reportingLevel === 'debug' ? detailedJumpEntries() : transcriptEntries.value;
+  const windowing = activeWindowing();
+  let index = windowing.indexOfAnchorMessage(id);
+  if (index === undefined && props.reportingLevel !== 'debug') {
+    const parentReplyId = [...replyCitations.value.byReply.entries()]
+      .find(([, citations]) => citations.some(citation => String(citation.id) === id))?.[0];
+    if (parentReplyId) index = standardWindowing.indexOf(parentReplyId);
+  }
+  const el = scroller.value;
+  if (el && index !== undefined && windowing.scrollIndexIntoView(el, activeListStart(), index)) {
+    refreshWindowing();
+    await nextTick();
+  }
+  jumper.jump(entries, id, matchMedia('(prefers-reduced-motion: reduce)').matches);
 }
 let loadingOlder = false;
 let historyExhausted = false;
+watch(() => controller.hasMoreOlder, hasMore => {
+  if (hasMore) historyExhausted = false;
+}, { flush: 'sync' });
 let pageEpoch = 0;
-watch(() => controller.thread.value.id, () => {
+let restoreGeneration = 0;
+watch(() => controller.thread.value.id, (_, previousThreadId) => {
+  saveScrollPosition(previousThreadId);
   pageEpoch++;
+  restoreGeneration++;
   loadingOlder = false;
   historyExhausted = false;
+  resetWindowingControllers();
+  void nextTick().then(() => restoreSavedScrollPosition(controller.thread.value.id));
 }, { flush: 'sync' });
 async function loadOlderOnScroll(): Promise<void> {
   const el = scroller.value;
@@ -243,27 +297,56 @@ async function loadOlderOnScroll(): Promise<void> {
   if (!oldest) return;
   const threadId = controller.thread.value.id;
   const epoch = pageEpoch;
+  if (!controller.hasMoreOlder) { historyExhausted = true; return; }
   loadingOlder = true;
   try {
-    const count = await ipcRenderer.invoke('chat-messages:message-count', threadId);
-    if (epoch !== pageEpoch) return;
-    if (!count.success || count.count <= messages.length) { historyExhausted = true; return; }
+    const anchor = activeWindowing().captureAnchor(el);
     const prevHeight = el.scrollHeight;
     const prevTop = el.scrollTop;
-    const page = await ipcRenderer.invoke('chat-messages:load-before', { threadId, beforeMessageId: oldest.id, limit: 50 });
-    if (epoch !== pageEpoch || !page.success) return;
-    const older = page.data ?? [];
-    controller.prependOlder(older);
-    if (older.length < 50) historyExhausted = true;
+    // Controller-owned keyset paging: the cursor lives in ChatController, never here.
+    const added = await controller.loadOlder(50);
+    if (epoch !== pageEpoch || controller.thread.value.id !== threadId) return;
+    if (!controller.hasMoreOlder) historyExhausted = true;
+    if (!added) return;
     await nextTick();
-    if (epoch === pageEpoch) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+    if (epoch !== pageEpoch) return;
+    refreshWindowing();
+    if (!anchor || !await restoreVisibleAnchor(anchor, threadId)) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
   } finally { if (epoch === pageEpoch) loadingOlder = false; }
 }
-onMounted(() => { window.addEventListener('chat:jump-to-message', onJump); scroller.value?.addEventListener('scroll', loadOlderOnScroll, { passive: true }); });
+onMounted(async () => {
+  window.addEventListener('chat:jump-to-message', onJump);
+  scroller.value?.addEventListener('scroll', onTranscriptScroll, { passive: true });
+  scroller.value?.addEventListener('wheel', cancelPendingRestore, { passive: true });
+  scroller.value?.addEventListener('touchstart', cancelPendingRestore, { passive: true });
+  scroller.value?.addEventListener('pointerdown', cancelPendingRestore, { passive: true });
+  scroller.value?.addEventListener('keydown', cancelPendingRestore, { passive: true });
+  scrollReleaseSaver.attach();
+  await nextTick();
+  refreshWindowing();
+  await restoreSavedScrollPosition(controller.thread.value.id);
+});
+onActivated(() => {
+  scrollReleaseSaver.attach();
+  void restoreSavedScrollPosition(controller.thread.value.id);
+});
+onDeactivated(() => {
+  saveScrollPosition(controller.thread.value.id);
+  // A kept-alive, detached transcript has no live layout to capture on a later release.
+  scrollReleaseSaver.detach();
+});
 onBeforeUnmount(() => {
+  saveScrollPosition(controller.thread.value.id);
+  scrollReleaseSaver.detach();
   pageEpoch++;
+  restoreGeneration++;
   window.removeEventListener('chat:jump-to-message', onJump);
-  scroller.value?.removeEventListener('scroll', loadOlderOnScroll);
+  scroller.value?.removeEventListener('scroll', onTranscriptScroll);
+  scroller.value?.removeEventListener('wheel', cancelPendingRestore);
+  scroller.value?.removeEventListener('touchstart', cancelPendingRestore);
+  scroller.value?.removeEventListener('pointerdown', cancelPendingRestore);
+  scroller.value?.removeEventListener('keydown', cancelPendingRestore);
+  disposeWindowingControllers();
 });
 
 // Sent but nothing back yet: show a live "working" row instead of nothing.
@@ -280,6 +363,229 @@ const detailedTimeline = computed(() => browserProjection.projectDetailed(
   rootThreadId.value,
   browserExpansion,
 ));
+interface DetailedWindowEntry {
+  id: string;
+  item: DetailedTimelineItem;
+  anchorMessageId?: string;
+  spacingBefore: number;
+  spacingAfter: number;
+}
+
+const detailedSegmenter = new DetailedTimelineSegmenter();
+const detailedSegments = computed(() => detailedSegmenter.segment(detailedTimeline.value));
+const detailedWindowEntries = computed<DetailedWindowEntry[]>(() => {
+  const firstEventIds = new Set(detailedSegments.value.flatMap(segment => segment.items[0] ? [segment.items[0].id] : []));
+  const segmentEndIds = new Set(detailedSegments.value.flatMap(segment => {
+    const lastRow = segment.items[segment.items.length - 1] ?? segment.header;
+    return lastRow ? [lastRow.id] : [];
+  }));
+  return detailedTimeline.value.map(item => ({
+    id: item.id,
+    item,
+    ...(item.kind === 'message' ? { anchorMessageId: item.entry.sourceId }
+      : item.kind === 'trace' ? { anchorMessageId: item.row.sourceMessageId }
+        : item.kind === 'waiting' ? { anchorMessageId: String(item.message.id) } : {}),
+    spacingBefore: firstEventIds.has(item.id) ? 6 : 0,
+    spacingAfter: segmentEndIds.has(item.id) ? 8 : 0,
+  }));
+});
+const standardWindowEntries = computed(() => renderedEntries.value.filter(entry =>
+  entry.kind === 'browser' || !replyCitations.value.attached.has(entry.id)));
+const windowingRevision = ref(0);
+const resizeObserverFactory = typeof ResizeObserver === 'undefined'
+  ? undefined
+  : (callback: ResizeObserverCallback) => new ResizeObserver(callback);
+const standardWindowing = new TranscriptWindowingController<RenderedTranscriptEntry>({
+  idOf: entry => entry.id,
+  anchorMessageIdOf: entry => entry.kind === 'browser' ? undefined : entry.sourceId,
+  estimateHeightOf: entry => {
+    if (entry.kind === 'browser') return entry.expanded ? 320 : 74;
+    if (entry.kind === 'activity') return 36;
+    switch (entry.message.kind) {
+      case 'user': return 68;
+      case 'sulla': case 'html': case 'streaming': case 'proactive': return 160;
+      default: return 96;
+    }
+  },
+  onChange: () => { windowingRevision.value++; },
+  overscan: 8,
+  gap: 18,
+  ...(resizeObserverFactory ? { resizeObserverFactory } : {}),
+});
+const detailedWindowing = new TranscriptWindowingController<DetailedWindowEntry>({
+  idOf: entry => entry.id,
+  anchorMessageIdOf: entry => entry.anchorMessageId,
+  estimateHeightOf: entry => {
+    switch (entry.item.kind) {
+      case 'header': return 48 + entry.spacingAfter;
+      case 'trace': return 38 + entry.spacingAfter;
+      case 'browser': return (entry.item.expanded ? 320 : 74) + entry.spacingAfter;
+      case 'waiting': return 80 + entry.spacingAfter;
+      case 'message': return (entry.item.entry.kind === 'activity' ? 36
+        : entry.item.entry.message.kind === 'user' ? 108 : 140) + entry.spacingAfter;
+    }
+  },
+  spacingBeforeOf: entry => entry.spacingBefore,
+  onChange: () => { windowingRevision.value++; },
+  overscan: 8,
+  ...(resizeObserverFactory ? { resizeObserverFactory } : {}),
+});
+watch(standardWindowEntries, entries => standardWindowing.setItems(entries), { immediate: true, flush: 'sync' });
+watch(() => props.reportingLevel, async () => { await nextTick(); refreshWindowing(); }, { flush: 'post' });
+const standardWindow = computed(() => { void windowingRevision.value; return standardWindowing.window; });
+const detailedWindow = computed(() => { void windowingRevision.value; return detailedWindowing.window; });
+const visibleStandardEntries = computed(() => {
+  void windowingRevision.value;
+  const { start, end } = standardWindowing.window;
+  return standardWindowEntries.value.slice(start, end);
+});
+
+function resetWindowingControllers(): void {
+  standardWindowing.reset();
+  detailedWindowing.reset();
+}
+
+function disposeWindowingControllers(): void {
+  standardWindowing.dispose();
+  detailedWindowing.dispose();
+}
+
+function standardListStart(): number {
+  const el = scroller.value;
+  const root = dialogue.value;
+  if (!el || !root) return 0;
+  const marker = root.querySelector<HTMLElement>('.time-marker');
+  const scrollerTop = el.getBoundingClientRect().top;
+  if (!marker) return root.getBoundingClientRect().top - scrollerTop + el.scrollTop;
+  const markerStyle = marker.ownerDocument.defaultView?.getComputedStyle(marker);
+  const dialogueStyle = root.ownerDocument.defaultView?.getComputedStyle(root);
+  const marginBottom = Number.parseFloat(markerStyle?.marginBottom ?? '0') || 0;
+  const rowGap = Number.parseFloat(dialogueStyle?.rowGap ?? '18') || 18;
+  return marker.getBoundingClientRect().bottom - scrollerTop + el.scrollTop + marginBottom + rowGap;
+}
+
+function detailedListStart(): number {
+  const el = scroller.value;
+  const root = dialogue.value?.querySelector<HTMLElement>('.dtr-conversation');
+  if (!el || !root) return 0;
+  const style = root.ownerDocument.defaultView?.getComputedStyle(root);
+  const paddingTop = Number.parseFloat(style?.paddingTop ?? '0') || 0;
+  return root.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop + paddingTop;
+}
+
+function activeWindowing(): TranscriptWindowingController<RenderedTranscriptEntry> | TranscriptWindowingController<DetailedWindowEntry> {
+  return props.reportingLevel === 'debug' ? detailedWindowing : standardWindowing;
+}
+
+function activeListStart(): number {
+  return props.reportingLevel === 'debug' ? detailedListStart() : standardListStart();
+}
+
+function refreshWindowing(): void {
+  const el = scroller.value;
+  if (!el) return;
+  activeWindowing().refreshViewport(el, activeListStart());
+}
+
+function onTranscriptScroll(): void {
+  refreshWindowing();
+  void loadOlderOnScroll();
+}
+
+function cancelPendingRestore(): void { restoreGeneration++; }
+
+function saveScrollPosition(threadId: string): void {
+  const el = scroller.value;
+  if (!el) return;
+  const anchor = activeWindowing().captureAnchor(el);
+  if (anchor) scrollMemory.save(threadId, anchor);
+}
+
+async function restoreVisibleAnchor(anchor: { anchorMessageId: string; offset: number }, threadId: string): Promise<boolean> {
+  const el = scroller.value;
+  if (!el || controller.thread.value.id !== threadId) return false;
+  const windowing = activeWindowing();
+  if (!windowing.restoreAnchor(el, activeListStart(), anchor.anchorMessageId, anchor.offset)) return false;
+  await nextTick();
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  if (controller.thread.value.id !== threadId) return false;
+  windowing.restoreAnchor(el, activeListStart(), anchor.anchorMessageId, anchor.offset);
+  refreshWindowing();
+  return true;
+}
+
+async function loadPagesUntilAnchor(threadId: string, anchorMessageId: string, generation: number): Promise<void> {
+  const maxPages = 4;
+  const maxRows = 200;
+  let pagesLoaded = 0;
+  let rowsLoaded = 0;
+  while (generation === restoreGeneration && controller.thread.value.id === threadId &&
+    activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
+    if (controller.messages.value.some(message => String(message.id) === anchorMessageId)) {
+      scrollMemory.forget(threadId);
+      scrollToBottom();
+      return;
+    }
+    if (!controller.hasMoreOlder) {
+      historyExhausted = true;
+      scrollMemory.forget(threadId);
+      scrollToBottom();
+      return;
+    }
+    if (pagesLoaded >= maxPages || rowsLoaded >= maxRows) break;
+    const added = await controller.loadOlder(Math.min(50, maxRows - rowsLoaded));
+    pagesLoaded++;
+    if (generation !== restoreGeneration || controller.thread.value.id !== threadId) return;
+    rowsLoaded += added;
+    if (!controller.hasMoreOlder) historyExhausted = true;
+    await nextTick();
+    refreshWindowing();
+  }
+  if (generation === restoreGeneration && controller.thread.value.id === threadId &&
+    activeWindowing().indexOfAnchorMessage(anchorMessageId) === undefined) {
+    scrollMemory.forget(threadId);
+    scrollToBottom();
+  }
+}
+
+async function restoreSavedScrollPosition(threadId: string): Promise<void> {
+  const position = scrollMemory.get(threadId);
+  const el = scroller.value;
+  if (!position || !el) return;
+  const generation = ++restoreGeneration;
+  await nextTick();
+  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  if (generation !== restoreGeneration || controller.thread.value.id !== threadId) return;
+  if (activeWindowing().indexOfAnchorMessage(position.anchorMessageId) === undefined) {
+    await loadPagesUntilAnchor(threadId, position.anchorMessageId, generation);
+    await nextTick();
+  }
+  if (generation !== restoreGeneration || controller.thread.value.id !== threadId) return;
+  // Mark this programmatic return as a reader-position change so the existing
+  // stick-to-bottom controller does not immediately pull the restored chat down.
+  el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 0 }));
+  if (activeWindowing().restoreAnchor(el, activeListStart(), position.anchorMessageId, position.offset)) {
+    await nextTick();
+    refreshWindowing();
+  }
+}
+
+function scrollToBottom(): void {
+  followToBottom();
+  requestAnimationFrame(refreshWindowing);
+}
+
+function registerStandardRow(id: string, element: unknown): void {
+  jumper.register(id, element);
+  standardWindowing.registerElement(id, element);
+}
+
+function registerDetailedJumpElement(id: string, element: unknown): void { jumper.register(id, element); }
+
+function registerDetailedWindowElement(id: string, element: unknown): void {
+  detailedWindowing.registerElement(id, element);
+}
+
 function detailedJumpEntries(): Array<{ id: string; sourceId?: string }> {
   const entries: Array<{ id: string; sourceId?: string }> = [];
   for (const item of detailedTimeline.value) {
@@ -334,6 +640,9 @@ const typingInput = computed(() => typingInputBuilder.build({
   retryAvailable: canRetryLatestUserMessage.value,
 }));
 watch(typingInput, input => typingState.update(input), { immediate: true, flush: 'sync' });
+// The detailed timeline reads typingIndicator, so its eager window watcher must run after
+// typingIndicator is declared; registering it earlier threw a TDZ ReferenceError on mount.
+watch(detailedWindowEntries, entries => detailedWindowing.setItems(entries), { immediate: true, flush: 'sync' });
 const stopSnapshotUnsubscribe = controller.on('stopRequested', () => {
   const snapshot = typingInput.value;
   if (!controller.isRunning.value && !controller.remoteRunning.value) return;
@@ -420,6 +729,7 @@ defineExpose({ scroller, scrollToBottom });
 /* The jump pill stays centred over the messages, not the gutter. */
 .transcript :deep(.scroll-pill) { left: calc(50% - var(--chart-gutter-w, 0px) / 2); }
 .report-entry { display: flex; flex-direction: column; min-width: 0; }
+.transcript-window-spacer { box-sizing: border-box; width: 100%; flex: none; pointer-events: none; }
 .report-label {
   color: var(--text-muted); margin-bottom: 4px;
   font: 10px var(--font-mono, ui-monospace, monospace); letter-spacing: .06em;

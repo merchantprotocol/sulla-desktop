@@ -176,6 +176,7 @@ import { up as up_0183, down as down_0183 } from './0183_agent_transcript_messag
 import { up as up_0184, down as down_0184 } from './0184_conversation_message_producer_id';
 import { up as up_0186, down as down_0186 } from './0186_use_case_files_export_ledger';
 import { up as up_0187, down as down_0187 } from './0187_bound_agent_transcript_storage';
+import { ConversationBackendThreadIndex } from './0188_conversation_backend_thread_index';
 
 export const migrationsRegistry = [
   { name: '0001_create_migrations_and_seeders_table', up: up_0001, down: down_0001 },
@@ -347,4 +348,5 @@ export const migrationsRegistry = [
   { name: '0185_agent_task_wait_claim_leases', up: up_0185, down: down_0185 },
   { name: '0186_use_case_files_export_ledger', up: up_0186, down: down_0186 },
   { name: '0187_bound_agent_transcript_storage', up: up_0187, down: down_0187 },
+  { name: '0188_conversation_backend_thread_index', up: ConversationBackendThreadIndex.up, down: ConversationBackendThreadIndex.down, transactional: false },
 ] as const;
