@@ -53,7 +53,7 @@ async function fixture(saved: BaseThreadState | null = null) {
   const readiness = vi.spyOn(await import('../../../services/AgentExecutionReadiness'), 'waitForAutomaticAgentExecution').mockResolvedValue(undefined);
   vi.spyOn(agentExecutionReadiness, 'wait').mockResolvedValue(undefined);
   vi.spyOn((await import('../../../services/WorkerModelRouting')).workerModelRouting, 'newRoute').mockResolvedValue(undefined);
-  const firstDelivered = vi.spyOn(agentJobProvider.service, 'markTaskCompletionFirstDelivered').mockResolvedValue(true);
+  const firstDelivered = vi.spyOn(agentJobProvider.service, 'markTaskCompletionFirstDelivered').mockResolvedValue(undefined);
   const delivered = vi.spyOn(agentJobProvider.service, 'markTaskCompletionDelivered').mockResolvedValue(undefined);
 
   // Run the real transport admission, graph registry and inbox. Stop at the
@@ -398,7 +398,7 @@ describe('backend chat-heartbeat dispatch', () => {
     expect(f.delivered).not.toHaveBeenCalled();
     const consumed: unknown[] = [];
     f.execute.mockImplementationOnce(async state => {
-      consumed.push(state.messages.flatMap(message => Array.isArray(message.metadata?.completionEntries)
+      consumed.push(state.messages.flatMap((message: BaseThreadState['messages'][number]) => Array.isArray(message.metadata?.completionEntries)
         ? message.metadata.completionEntries : []));
       expect(f.delivered).not.toHaveBeenCalled();
       return state;
