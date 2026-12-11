@@ -1922,6 +1922,7 @@ export async function createAgentContainerLifecycle(run: AgentContainerLifecycle
       containerId!, providerWorkspace, identity, startAndValidateWorker,
       workspaceSeedSource,
       workspaceSourceBinding, run.jobId, Boolean(retainedContainer),
+      retainedContainer?.details?.Config?.WorkingDir,
     );
     await launchGate?.release();
     launchGate = undefined;

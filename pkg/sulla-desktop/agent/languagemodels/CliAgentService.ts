@@ -815,7 +815,8 @@ export class CliAgentService extends BaseLanguageModel {
           void this.deleteSession(conversationId).then(() => this.runCli(messages, callbacks, options, true)).then(resolve, reject);
           return;
         }
-        if (code === 127) {
+        const isContainerExecError = /OCI runtime exec failed|chdir to cwd/i.test(combinedError);
+        if (code === 127 && !isContainerExecError) {
           reject(new InfrastructureFailure(this.spec.missingMessage));
           return;
         }

@@ -390,6 +390,30 @@ export class ContainerWorkspaceSeeder {
     ]);
   }
 
+  async ensurePreservedDirectory(
+    containerId: string,
+    target: string,
+    identity: GuestRuntimeIdentity,
+    legacyWorkingDir?: string,
+  ): Promise<void> {
+    this.assertContainerPath(target);
+    this.assertIdentity(identity);
+    const fallbackDir = legacyWorkingDir && legacyWorkingDir !== target && !/[\r\n\0]/.test(legacyWorkingDir) && path.posix.isAbsolute(legacyWorkingDir)
+      ? path.posix.resolve(legacyWorkingDir)
+      : '';
+    await this.runGuestCommand([
+      'docker', 'exec', '--user', '0:0', containerId, 'sh', '-c', [
+        'set -eu',
+        '[ -d "$1" ] && exit 0',
+        'if [ -n "$4" ] && [ "$4" != "$1" ] && [ -d "$4" ]; then mkdir -p -- "$(dirname -- "$1")"; ln -s -- "$4" "$1"; exit 0; fi',
+        'mkdir -p -- "$1"',
+        'chown "$2:$3" -- "$1"',
+        'chmod u+rwx -- "$1"',
+      ].join('; '),
+      'sulla-workspace-preserved-directory', target, String(identity.uid), String(identity.gid), fallbackDir,
+    ]);
+  }
+
   /** Stages caller-container seeds and the in-container working directory before Docker starts the worker. */
   async startWithSeed(
     containerId: string,
@@ -400,6 +424,7 @@ export class ContainerWorkspaceSeeder {
     caller?: ContainerWorkspaceSeedCaller,
     jobId = 'workspace',
     preserveExistingWorkspace = false,
+    legacyWorkingDir?: string,
   ): Promise<void> {
     this.assertContainerIdentity(containerId, 'worker');
     this.assertContainerPath(target);
@@ -414,7 +439,9 @@ export class ContainerWorkspaceSeeder {
       }
       if (!preserveExistingWorkspace) await this.prepareDirectoryBeforeStart(containerId, target, jobId);
       await start();
-      if (!preserveExistingWorkspace) {
+      if (preserveExistingWorkspace) {
+        await this.ensurePreservedDirectory(containerId, target, identity, legacyWorkingDir);
+      } else {
         await this.ensureDirectory(containerId, target, identity);
         if (staged) await this.installStagedSeed(staged, containerId, target, identity);
       }
